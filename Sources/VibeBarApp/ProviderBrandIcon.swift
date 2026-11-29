@@ -822,8 +822,17 @@ struct HarnessBrandIconView: View {
     var body: some View {
         if let mark = harness.brandMark {
             BrandMarkIconView(mark: mark, size: size, brandColored: brandColored)
+        } else if let tool = harness.quotaTool ?? harness.brandTool {
+            ToolBrandIconView(tool: tool, size: size, brandColored: brandColored)
         } else {
-            ToolBrandIconView(tool: harness.quotaTool, size: size, brandColored: brandColored)
+            // A session-only harness this build has no mark for: the same
+            // SF Symbol placeholder a misc provider without an SVG gets.
+            Image(systemName: harness.placeholderSystemImage)
+                .resizable()
+                .scaledToFit()
+                .frame(width: size, height: size)
+                .foregroundStyle(brandColored ? Theme.harnessAccent(for: harness) : .primary)
+                .accessibilityHidden(true)
         }
     }
 }
@@ -855,6 +864,26 @@ extension Harness {
         case .grokBot: return .grokBot
         case .codex:   return .codex
         default:       return nil
+        }
+    }
+
+    /// The tool whose mark and tint a **session-only** harness borrows —
+    /// brand only, never a quota claim (`quotaTool` stays `nil`). OpenCode
+    /// wears OpenCode's own mark, which ships as OpenCode Go's file.
+    var brandTool: ToolType? {
+        switch self {
+        case .openCode: return .openCodeGo
+        default:        return nil
+        }
+    }
+
+    /// The placeholder for a session-only harness with no mark in this build.
+    var placeholderSystemImage: String {
+        switch self {
+        case .deepSeekHarness: return "fish"
+        case .workBuddy:       return "briefcase"
+        case .codeBuddy:       return "curlybraces"
+        default:               return "terminal"
         }
     }
 }

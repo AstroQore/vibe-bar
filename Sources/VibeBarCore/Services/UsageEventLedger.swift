@@ -2580,7 +2580,7 @@ public actor UsageEventLedger: CostUsageEventSink {
         harnesses: [Harness]?
     ) -> [ToolType]? {
         let fromTools = tools.map(Set.init)
-        let fromHarnesses = harnesses.map { Set($0.map(\.quotaTool)) }
+        let fromHarnesses = harnesses.map { Set($0.compactMap(\.quotaTool)) }
         let selected: Set<ToolType>? = switch (fromTools, fromHarnesses) {
         case let (explicit?, derived?): explicit.intersection(derived)
         case let (explicit?, nil): explicit

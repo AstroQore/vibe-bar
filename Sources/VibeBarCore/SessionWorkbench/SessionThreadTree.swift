@@ -37,6 +37,21 @@ public struct SessionThreadTree: Sendable, Hashable {
             self.kind = kind
             self.parentID = parentID
         }
+
+        /// The entry for a listed row. The structure parse wins where there
+        /// is one (Codex, Claude); otherwise a row the kit marks as a child
+        /// (`providerVariant` `subagent:<parent id>` — DeepSeek Harness's
+        /// delegated sessions, OpenCode's child sessions, Mistral Vibe's
+        /// unified-store sub-agents) nests under its parent as a subagent.
+        public init(id: String, summary: SessionSummary, structureKind: SessionStructureKind?, structureParentID: String?) {
+            let kitParent = summary.parentSessionID
+            self.init(
+                id: id,
+                sessionID: summary.sessionID,
+                kind: structureKind ?? (kitParent == nil ? nil : .subagent),
+                parentID: structureParentID ?? kitParent
+            )
+        }
     }
 
     public struct Node: Sendable, Hashable {

@@ -252,7 +252,7 @@ struct OverviewUsageMixCard: View {
                     detail: row.harness.companyName,
                     tokens: row.totalTokens,
                     costMicros: row.costMicros,
-                    color: Theme.providerAccent(for: row.harness.company)
+                    color: row.harness.usageTint
                 )
             }
         case .models:

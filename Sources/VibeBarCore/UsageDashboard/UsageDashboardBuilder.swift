@@ -936,11 +936,14 @@ private struct Context {
         }
         var companies: [ToolType: (tokens: Int64, cost: Int64, requests: Int)] = [:]
         for (harness, value) in harnesses {
-            var entry = companies[harness.company] ?? (0, 0, 0)
+            // A session-only harness has no company on the quota axis; it
+            // never reaches the ledger, so nothing is dropped in practice.
+            guard let company = harness.company else { continue }
+            var entry = companies[company] ?? (0, 0, 0)
             entry.tokens += value.tokens
             entry.cost += value.cost
             entry.requests += value.requests
-            companies[harness.company] = entry
+            companies[company] = entry
         }
         return UsageDashboardSnapshot.Mix(
             harnesses: harnesses

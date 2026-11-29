@@ -3,10 +3,14 @@ import SwiftUI
 import VibeBarCore
 
 extension SessionProvider {
-    /// The provider's identity elsewhere in the app. Every session provider
-    /// is also a tool Vibe Bar tracks usage for, so brand badge, accent, and
-    /// name all come from the one table rather than a second one here.
-    var tool: ToolType {
+    /// The provider's identity elsewhere in the app. A session provider that
+    /// is also a tool Vibe Bar tracks usage for takes its brand badge,
+    /// accent, and name from that one table rather than a second one here.
+    ///
+    /// `nil` for a session-only provider (DeepSeek Harness, OpenCode,
+    /// WorkBuddy): Vibe Bar tracks no quota for it, so its tint comes from
+    /// `Theme.harnessAccent` instead.
+    var tool: ToolType? {
         switch self {
         case .claude, .claudeCowork: .claude
         case .codex:                 .codex
@@ -23,10 +27,13 @@ extension SessionProvider {
         case .museAgent:             .museAgent
         case .devin:                 .devin
         case .mistralVibe:           .mistralVibe
+        case .deepSeekHarness, .openCode, .workBuddy: nil
         }
     }
 
-    var accent: Color { Theme.providerAccent(for: tool) }
+    var accent: Color {
+        tool.map(Theme.providerAccent(for:)) ?? Theme.harnessAccent(for: defaultHarness)
+    }
 }
 
 /// The Sessions page with its harness column: everything right of the

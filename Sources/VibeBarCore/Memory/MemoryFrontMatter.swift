@@ -97,11 +97,18 @@ public struct MemoryNoteDocument: Sendable, Equatable {
         func stripped(_ line: String) -> String {
             line.hasSuffix("\r") ? String(line.dropLast()) : line
         }
+        // A delimiter starts in column 0 (trailing blanks allowed): an
+        // indented `---` or `...` is content, e.g. inside a block scalar.
+        func delimiter(_ line: String) -> String {
+            var text = Substring(stripped(line))
+            while let last = text.last, last == " " || last == "\t" { text = text.dropLast() }
+            return String(text)
+        }
         guard allLines.count >= 2,
-              stripped(allLines[0]).trimmingCharacters(in: .whitespaces) == "---",
+              delimiter(allLines[0]) == "---",
               let closing = allLines.indices.dropFirst().first(where: {
-                  let trimmed = stripped(allLines[$0]).trimmingCharacters(in: .whitespaces)
-                  return trimmed == "---" || trimmed == "..."
+                  let marker = delimiter(allLines[$0])
+                  return marker == "---" || marker == "..."
               })
         else {
             hasFrontMatter = false
@@ -247,11 +254,14 @@ public struct MemoryNoteDocument: Sendable, Equatable {
                 if next.hasPrefix(" ") || next.hasPrefix("\t") || next.hasPrefix("- ") || next == "-" {
                     continuation.append(next)
                     end += 1
-                } else if nextTrimmed.isEmpty,
-                          end + 1 < lines.count,
-                          lines[end + 1].hasPrefix(" ") || lines[end + 1].hasPrefix("\t") {
-                    continuation.append(next)
-                    end += 1
+                } else if nextTrimmed.isEmpty {
+                    // A run of blank lines belongs to the value when an
+                    // indented line follows it (a block scalar's paragraphs).
+                    var after = end
+                    while after < lines.count, lines[after].trimmingCharacters(in: .whitespaces).isEmpty { after += 1 }
+                    guard after < lines.count, lines[after].hasPrefix(" ") || lines[after].hasPrefix("\t") else { break }
+                    continuation += lines[end..<after]
+                    end = after
                 } else {
                     break
                 }

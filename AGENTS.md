@@ -170,7 +170,7 @@ there, not in the package.
 
 **Where it comes from.** `Package.swift` pins the package to an exact
 tag on GitHub (`.package(url: "https://github.com/AstroQore/agent-session-kit.git",
-exact: "0.13.0")`), so a plain clone builds and a release build resolves the
+exact: "0.14.0")`), so a plain clone builds and a release build resolves the
 same package the developer built against — `Package.resolved` is
 gitignored here, and the exact pin is what stands in for it.
 
@@ -1302,7 +1302,9 @@ capture against § 8 before committing it — a screenshot is source content.
   block of a hub under `hubs/`, `<domain>/hubs/` or `user/preferences.md`,
   only where the markers already exist; `_system/BRIEF.md` and
   `<domain>/_BRIEF.md`; `_system/memory.json` (initialise, and the
-  `generator` key at bind or on a confirmed takeover); and
+  `generator` keys when a maintenance pass finds the vault unclaimed or
+  settles two automatic claims a sync delay let through, or on a confirmed
+  takeover — written only if the file is unchanged since it was read); and
   `_system/views/*.base` on initialise of an empty vault. Before any write
   every path component is checked: vault-relative, no `.`/`..`, no
   component starting with `.` (so `.obsidian/`, `.git/`, `.trash/` are never
@@ -1956,12 +1958,16 @@ display names). The mapping from a harness onto the quota axis —
 | Gemini CLI    | Google AI  | `~/.gemini/tmp/*/chats/session-*.jsonl`, telemetry log |
 | AntiGravity   | Google AI  | `~/.gemini/antigravity{,-cli,-ide}/conversations`    |
 | Grok Build    | SpaceXAI   | `~/.grok/sessions/**/updates.jsonl` — usage from each `turn_completed`'s `usage.modelUsage`, cost from its `costUsdTicks` |
-| Cursor        | SpaceXAI   | `~/.cursor/chats/**/store.db` for sessions; dashboard events for cost |
+| Cursor        | SpaceXAI   | `~/.cursor/chats/**/store.db` and, since 2026-10, `~/.cursor/projects/<slug>/agent-transcripts/<id>/<id>.jsonl` for sessions; dashboard events for cost |
 | Grok Bot      | SpaceXAI   | `~/Library/Application Support/Grok Bot/sand-client-persistence` — sessions only; quota rides in on Cursor's `grok_bot_weekly` bucket |
 | Muse Code     | Meta AI    | `~/.local/share/muse/sessions/YYYY/MM/DD/<id>/session.jsonl`, plus `<id>/subagent/*` for reminder children |
 | Muse          | Meta AI    | `~/Library/Caches/ConversationCache/hatch-*.json` (Muse.app) — sessions only; the UUID-named files beside them are Meta AI.app's |
 | Devin         | Cognition  | `~/.local/share/devin/cli/sessions.db` — one database for every session of the `devin` CLI and the Devin app |
-| Mistral Vibe  | Mistral AI | `~/.vibe/logs/session/session_<utc>_<id8>/{meta.json,messages.jsonl}`, sub-agents under `agents/` |
+| Mistral Vibe  | Mistral AI | `~/.vibe/logs/session/session_<utc>_<id8>/{meta.json,messages.jsonl}`, sub-agents under `agents/`; Vibe 3.1's unified store `~/.vibe/logs/session/unified/<id>/` (sessions only — the cost scan still reads the legacy `meta.json` totals) |
+| DeepSeek Harness | DeepSeek (session-only) | `~/.dsh/sessions/<cwd>/<id>/session[.v<N>].jsonl[.zstd]` (`dsh` CLI and app) |
+| OpenCode      | OpenCode (session-only) | `~/.local/share/opencode/opencode.db`, one row per session |
+| WorkBuddy     | Tencent (session-only) | `~/.workbuddy{,-ai}/workbuddy.db` rows and `projects/**/<id>.jsonl` logs |
+| CodeBuddy Code | Tencent (session-only) | `~/.codebuddy/projects/**/<id>.jsonl` (same `WorkBuddySessionAdapter`) |
 
 Consequences worth stating out loud:
 
@@ -1999,7 +2005,27 @@ Sessions page; "Delete" is § 5's read-only rule.
 | Muse Code     | ✅ `model_completed.model`         | ✅ local logs, API rates  | ✅ `MuseSessionAdapter`, read-only | ❌ the CLI indexes and locks it |
 | Muse          | ❌ never recorded locally          | ❌ no tokens in the cache | ✅ `MuseAgentSessionAdapter`, read-only | ❌ the app's own cache |
 | Devin         | ✅ `metadata.generation_model`     | ✅ per response, by model | ✅ `DevinSessionAdapter`, read-only | ❌ rows in another app's live database |
-| Mistral Vibe  | ⚠️ the session's last model only   | ⚠️ per session (no per-turn usage in the log), dated at its start, API rates | ✅ `MistralVibeSessionAdapter`, read-only | ❌ |
+| Mistral Vibe  | ⚠️ the session's last model only   | ⚠️ per session (no per-turn usage in the log), dated at its start, API rates; unified-store sessions not costed yet | ✅ `MistralVibeSessionAdapter` (legacy + unified), read-only | ❌ |
+| DeepSeek Harness | ✅ the reply's own response     | ❌ not scanned (kit reports per-reply tokens) | ✅ `DeepSeekHarnessSessionAdapter`, read-only | ❌ a running `dsh` holds `session.lock` |
+| OpenCode      | ✅ per message                     | ❌ not scanned (kit reports per-message tokens) | ✅ `OpenCodeSessionAdapter`, read-only | ❌ rows in a live database |
+| WorkBuddy / CodeBuddy Code | ⚠️ logs only, mapping unverified | ❌ not scanned (kit reports log tokens) | ✅ `WorkBuddySessionAdapter`, read-only | ❌ |
+
+**Session-only harnesses.** DeepSeek Harness, OpenCode, WorkBuddy and
+CodeBuddy Code (agent-session-kit 0.14) have sessions and a maker but no
+`ToolType`: they run whatever model or plan the user points them at, so
+`Harness.quotaTool` is `nil` for them (`isSessionOnly`) and `company` with
+it. `companyName` still names the maker (DeepSeek, OpenCode, Tencent). They
+appear on the Sessions page and in `sessions.*`, never on a quota, usage or
+cost surface; the ledger's harness filter narrows them to no tool. Their mark
+is OpenCode's own (`ProviderIcon-opencodego`) for OpenCode and an SF Symbol
+placeholder for the rest (`Harness.placeholderSystemImage`), tinted by
+`Theme.harnessAccent`. A child row the kit marks `subagent:<parent id>`
+(`SessionSummary.parentSessionID`) nests under its parent on the Sessions
+page through `SessionThreadTree.Entry(id:summary:…)`, since these providers
+have no structure parser. Placeholder titles (AntiGravity's `Conversation …`,
+Cursor's `Agent …`) are the kit's call — `SessionSummary.hasPlaceholderTitle`
+/ `placeholderTitle(provider:sessionID:)` — and `SessionDisplayTitle` skips
+them.
 
 Where a ⚠️ appears the log genuinely does not carry the value — an aborted
 Cursor conversation records no `modelName` at all, and old Gemini CLI
