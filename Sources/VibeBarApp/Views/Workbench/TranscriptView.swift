@@ -132,7 +132,12 @@ struct TranscriptView: View {
             // Keyed on an identity, not on the document: `TranscriptDocument`
             // is `Equatable`, and `onChange` would compare two
             // hundred-thousand-message values on every body evaluation.
-            .onChange(of: transcriptIdentity) { _, _ in focusOnSearchHit(proxy: proxy) }
+            .onChange(of: transcriptIdentity) { _, _ in
+                // A new or re-read transcript: no highlight built for the
+                // old one may be served for it.
+                TranscriptHighlightCache.shared.removeAll()
+                focusOnSearchHit(proxy: proxy)
+            }
         }
     }
 
@@ -823,30 +828,25 @@ enum TranscriptFormatting {
 /// fold state) and reused across renders: a card's `body` runs on every
 /// hover and scroll, and rebuilding an attributed string per pass for a
 /// long tool result was work repeated for nothing. Small and main-actor:
-/// only cards on screen ask, and a different term or session simply misses.
+/// only cards on screen ask. Each entry is validated against the exact text
+/// it was built from (`SessionHighlightMemo`), because a seq can hold a
+/// different message after the session is re-read, and the whole cache is
+/// dropped when the transcript on screen is replaced.
 @MainActor
 final class TranscriptHighlightCache {
     static let shared = TranscriptHighlightCache()
 
-    struct Key: Hashable {
-        let subjectID: String
-        let seq: Int
-        let query: String
-        let isExpanded: Bool
-    }
+    typealias Key = SessionHighlightMemo<AttributedString>.Key
 
-    private static let capacity = 64
-    private var entries: [Key: AttributedString] = [:]
-    private var order: [Key] = []
+    private let memo = SessionHighlightMemo<AttributedString>(capacity: 64)
 
     func highlighted(_ text: String, key: Key, accent: Color) -> AttributedString {
-        if let hit = entries[key] { return hit }
-        let built = TranscriptFormatting.highlighted(text, query: key.query, accent: accent)
-        entries[key] = built
-        order.append(key)
-        if order.count > Self.capacity {
-            entries[order.removeFirst()] = nil
+        memo.value(for: key, text: text) {
+            TranscriptFormatting.highlighted($0, query: key.query, accent: accent)
         }
-        return built
+    }
+
+    func removeAll() {
+        memo.removeAll()
     }
 }

@@ -266,3 +266,36 @@ final class SessionConversationSearchFocusTests: XCTestCase {
         XCTAssertNil(model.searchHit)
     }
 }
+
+/// The raw view's highlight memo: a seq is a position, not an identity.
+final class SessionHighlightMemoTests: XCTestCase {
+    func testChangedBodyAtTheSameKeyIsRebuilt() {
+        let memo = SessionHighlightMemo<String>(capacity: 8)
+        let key = SessionHighlightMemo<String>.Key(subjectID: "codex:s", seq: 4, query: "build", isExpanded: true)
+        var builds = 0
+        let build: (String) -> String = { text in builds += 1; return "<" + text + ">" }
+
+        XCTAssertEqual(memo.value(for: key, text: "old build log", build: build), "<old build log>")
+        XCTAssertEqual(memo.value(for: key, text: "old build log", build: build), "<old build log>")
+        XCTAssertEqual(builds, 1, "the same body is served from the memo")
+
+        // The session was re-read and another message now sits at seq 4.
+        XCTAssertEqual(memo.value(for: key, text: "new build output", build: build), "<new build output>")
+        XCTAssertEqual(builds, 2)
+        XCTAssertEqual(memo.count, 1, "the stale entry is replaced, not kept beside it")
+    }
+
+    func testRemoveAllAndCapacity() {
+        let memo = SessionHighlightMemo<String>(capacity: 2)
+        func key(_ seq: Int) -> SessionHighlightMemo<String>.Key {
+            .init(subjectID: "s", seq: seq, query: "q", isExpanded: false)
+        }
+        for seq in 0..<3 { _ = memo.value(for: key(seq), text: "t\(seq)") { $0 } }
+        XCTAssertEqual(memo.count, 2)
+        var rebuilt = false
+        _ = memo.value(for: key(0), text: "t0") { rebuilt = true; return $0 }
+        XCTAssertTrue(rebuilt, "the oldest entry was evicted")
+        memo.removeAll()
+        XCTAssertEqual(memo.count, 0)
+    }
+}
