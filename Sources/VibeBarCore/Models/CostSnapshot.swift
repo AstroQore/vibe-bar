@@ -71,6 +71,11 @@ public struct CostSnapshot: Sendable, Equatable, Codable {
     public let hourlyModelBreakdown: [Date: [ModelBreakdown]]
     public let jsonlFilesFound: Int
     public let updatedAt: Date
+    /// What the local scan that produced this snapshot actually read; `nil`
+    /// for snapshots that did not come straight from such a scan (merged,
+    /// cached, remote, mock). Never persisted. `CostHistoryStore` needs it
+    /// to tell a complete re-derivation from a partial one.
+    public var scanCoverage: CostScanCoverage? = nil
 
     public struct ModelBreakdown: Sendable, Equatable, Identifiable, Codable {
         public let modelName: String
@@ -676,5 +681,24 @@ public enum CostTimeframe: String, CaseIterable, Identifiable, Sendable {
         case .month: return snapshot.last30DaysTokens
         case .all:   return snapshot.allTimeTokens
         }
+    }
+}
+
+/// How much of a tool's source logs one local cost scan covered.
+public struct CostScanCoverage: Sendable, Equatable {
+    /// Every source file was read (or replayed from a cache entry cooked by
+    /// the current parser): the pass ran to the end, and no file failed to
+    /// read. A timed-out scan never produces a snapshot at all.
+    public let isComplete: Bool
+    /// Local start-of-day of every day some file the scan read was active
+    /// on — from the rollout's start (its file name, else its first request)
+    /// to its last write. A day missing here may still have had usage in
+    /// files that are gone; a day listed here was re-derived from what is
+    /// left. Bounded to the recent days a correction can touch.
+    public let coveredDays: Set<Date>
+
+    public init(isComplete: Bool, coveredDays: Set<Date>) {
+        self.isComplete = isComplete
+        self.coveredDays = coveredDays
     }
 }

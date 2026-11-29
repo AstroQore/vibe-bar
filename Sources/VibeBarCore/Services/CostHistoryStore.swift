@@ -63,22 +63,30 @@ public actor CostHistoryStore {
         /// re-scan can't lower under max-merge, without wiping every tool the
         /// way a `calculationVersion` bump does. `nil` on pre-correction files.
         var historyCorrectionVersion: Int?
+        /// Tools whose recent days the next complete scan must *replace*
+        /// rather than max-merge — a correction that needs fresh scan data,
+        /// so it cannot finish at load time. See
+        /// `applyHistoryCorrectionsIfNeeded` (v3) and `mergeAndAugment`.
+        /// `nil` when nothing is pending.
+        var pendingRecentDayReplacements: [String]?
         var entries: [Entry]
 
         init(
             schemaVersion: Int = CostHistoryStore.storageSchemaVersion,
             calculationVersion: Int? = CostUsagePricing.calculationVersion,
             historyCorrectionVersion: Int? = CostHistoryStore.currentHistoryCorrectionVersion,
+            pendingRecentDayReplacements: [String]? = nil,
             entries: [Entry]
         ) {
             self.schemaVersion = schemaVersion
             self.calculationVersion = calculationVersion
             self.historyCorrectionVersion = historyCorrectionVersion
+            self.pendingRecentDayReplacements = pendingRecentDayReplacements
             self.entries = entries
         }
 
         private enum CodingKeys: String, CodingKey {
-            case schemaVersion, calculationVersion, historyCorrectionVersion, entries
+            case schemaVersion, calculationVersion, historyCorrectionVersion, pendingRecentDayReplacements, entries
         }
 
         init(from decoder: Decoder) throws {
@@ -86,6 +94,9 @@ public actor CostHistoryStore {
             self.schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
             self.calculationVersion = try c.decodeIfPresent(Int.self, forKey: .calculationVersion)
             self.historyCorrectionVersion = try c.decodeIfPresent(Int.self, forKey: .historyCorrectionVersion)
+            self.pendingRecentDayReplacements = try c.decodeIfPresent(
+                [String].self, forKey: .pendingRecentDayReplacements
+            )
             self.entries = try c.decode([Entry].self, forKey: .entries)
         }
     }
@@ -128,7 +139,18 @@ public actor CostHistoryStore {
     /// such as `gemini-default`, so the precise per-turn model labels can
     /// rebuild both the ranking and daily cost without max-merge pinning the
     /// old, usually higher Gemini Pro fallback price.
-    private static let currentHistoryCorrectionVersion = 2
+    /// v3: Codex counted a resumed / forked thread's whole history again on
+    /// the first request of each new rollout file
+    /// (`CostUsageScanner.codexParserVersion` 1). Max-merge can never lower
+    /// those days, so the first complete Codex scan after this replaces the
+    /// recent Codex days it re-derived (see `mergeAndAugment`). Older days
+    /// are kept as they are.
+    private static let currentHistoryCorrectionVersion = 3
+
+    /// How far back a pending recent-day replacement reaches, counting
+    /// today: the request ledger's detail window, so the cost cards and the
+    /// Workbench are corrected over the same days.
+    public static let recentDayReplacementDays = 30
 
     init(
         fileURL: URL = CostHistoryStore.defaultFileURL(),
@@ -167,7 +189,44 @@ public actor CostHistoryStore {
         retentionDays: Int = CostDataSettings.defaultRetentionDays,
         dailyModels: [Date: [CostSnapshot.ModelBreakdown]] = [:]
     ) {
+        mergeSeries(
+            series, tool: tool, retentionDays: retentionDays,
+            dailyModels: dailyModels, replacement: nil
+        )
+    }
+
+    /// A one-time correction carried by a complete scan: from `fromKey` on,
+    /// what the scan re-derived replaces what is stored.
+    private struct RecentDayReplacement {
+        /// First day key (inclusive) the replacement reaches.
+        let fromKey: String
+        /// Day keys the scan read source files for. A day here that the
+        /// series has nothing for was re-derived as empty, so its stored
+        /// entry goes; a day missing here may have lost its source files
+        /// and keeps what is stored.
+        let coveredKeys: Set<String>
+    }
+
+    /// With a `replacement`, a day from its `fromKey` on that the series
+    /// reports replaces the stored one instead of being max-merged, and a
+    /// covered day the series has nothing for is removed (an absent day is
+    /// a zero everywhere this store is read).
+    private func mergeSeries(
+        _ series: [DailyCostPoint],
+        tool: ToolType,
+        retentionDays: Int,
+        dailyModels: [Date: [CostSnapshot.ModelBreakdown]],
+        replacement: RecentDayReplacement?
+    ) {
+        let replacingFrom = replacement?.fromKey
         var storage = load()
+        if replacement != nil {
+            // Cleared in the same write as the replacement it stands for.
+            storage.pendingRecentDayReplacements?.removeAll { $0 == tool.rawValue }
+            if storage.pendingRecentDayReplacements?.isEmpty == true {
+                storage.pendingRecentDayReplacements = nil
+            }
+        }
         let toolKey = tool.rawValue
         let cutoffKey = retentionCutoffKey(retentionDays: retentionDays)
         var modelsByKey: [String: [CostSnapshot.ModelBreakdown]] = [:]
@@ -177,7 +236,13 @@ public actor CostHistoryStore {
         for point in series {
             let key = dateFormatter.string(from: point.date)
             if let cutoffKey, key < cutoffKey { continue }
-            if let idx = storage.entries.firstIndex(where: { $0.tool == toolKey && $0.date == key }) {
+            if let replacingFrom, key >= replacingFrom,
+               point.costUSD > 0 || point.totalTokens > 0,
+               let idx = storage.entries.firstIndex(where: { $0.tool == toolKey && $0.date == key }) {
+                storage.entries[idx].costUSD = point.costUSD
+                storage.entries[idx].totalTokens = point.totalTokens
+                storage.entries[idx].models = Self.persistedModels(from: modelsByKey[key])
+            } else if let idx = storage.entries.firstIndex(where: { $0.tool == toolKey && $0.date == key }) {
                 // The models follow whichever side won the token max: a
                 // fresh scan that saw at least as much of the day is the
                 // better witness; a rotated-away day keeps its stored mix.
@@ -197,21 +262,55 @@ public actor CostHistoryStore {
                 ))
             }
         }
+        if let replacement {
+            let reported = Set(series.lazy
+                .filter { $0.costUSD > 0 || $0.totalTokens > 0 }
+                .map { self.dateFormatter.string(from: $0.date) })
+            storage.entries.removeAll { entry in
+                entry.tool == toolKey
+                    && entry.date >= replacement.fromKey
+                    && replacement.coveredKeys.contains(entry.date)
+                    && !reported.contains(entry.date)
+            }
+        }
         prune(&storage, retentionDays: retentionDays)
         save(storage)
     }
 
     /// Merge a CostSnapshot's daily history with stored data and return a fresh
     /// snapshot whose totals reflect the max-merged daily series.
+    ///
+    /// When a history correction left this tool pending
+    /// (`pendingRecentDayReplacements`) and the snapshot says its scan was
+    /// complete (`CostScanCoverage.isComplete`), the days within
+    /// `recentDayReplacementDays` that the scan covered are replaced once,
+    /// and the marker is cleared in the same write — so the correction is
+    /// applied exactly once, and re-applied (with the same result) only if
+    /// that write never reached disk. An incomplete scan, or one that says
+    /// nothing about its coverage, is max-merged and leaves the marker for
+    /// the next pass.
     public func mergeAndAugment(
         _ snapshot: CostSnapshot,
         retentionDays: Int = CostDataSettings.defaultRetentionDays
     ) -> CostSnapshot {
+        var replacement: RecentDayReplacement?
+        if load().pendingRecentDayReplacements?.contains(snapshot.tool.rawValue) == true,
+           let coverage = snapshot.scanCoverage, coverage.isComplete {
+            let today = calendar.startOfDay(for: snapshot.updatedAt)
+            let start = calendar.date(
+                byAdding: .day, value: -(Self.recentDayReplacementDays - 1), to: today
+            ) ?? today
+            replacement = RecentDayReplacement(
+                fromKey: dateFormatter.string(from: start),
+                coveredKeys: Set(coverage.coveredDays.map { dateFormatter.string(from: $0) })
+            )
+        }
         mergeSeries(
             snapshot.dailyHistory,
             tool: snapshot.tool,
             retentionDays: retentionDays,
-            dailyModels: snapshot.dailyModelBreakdown
+            dailyModels: snapshot.dailyModelBreakdown,
+            replacement: replacement
         )
         return augmentedSnapshot(snapshot, retentionDays: retentionDays)
     }
@@ -555,15 +654,28 @@ public actor CostHistoryStore {
     /// nothing recomputable from rotated-away logs survives), this targets
     /// only the specific bad data a correction addresses.
     private func applyHistoryCorrectionsIfNeeded(_ storage: inout Storage) -> Bool {
-        guard storage.historyCorrectionVersion != Self.currentHistoryCorrectionVersion else {
+        let applied = storage.historyCorrectionVersion ?? 0
+        guard applied < Self.currentHistoryCorrectionVersion else {
             return false
         }
         // v1 fixed cumulative-cache over-counting; v2 fixes pricing from
         // coarse routed model aliases. Both corrections need the same narrow
         // repair: drop only AntiGravity history, then let the corrected
-        // `.db`/`.pb` scanner rebuild it. Other tools stay untouched.
-        let antigravityKey = ToolType.antigravity.rawValue
-        storage.entries.removeAll { $0.tool == antigravityKey }
+        // `.db`/`.pb` scanner rebuild it. Other tools stay untouched. A file
+        // that already took v2 must not lose its rebuilt AntiGravity days
+        // again just because a later correction exists.
+        if applied < 2 {
+            let antigravityKey = ToolType.antigravity.rawValue
+            storage.entries.removeAll { $0.tool == antigravityKey }
+        }
+        // v3: Codex days inflated by resumed-thread double counting. Nothing
+        // is dropped — days whose rollouts are gone could never come back —
+        // the next complete Codex scan replaces the recent days it covers.
+        if applied < 3 {
+            var pending = storage.pendingRecentDayReplacements ?? []
+            if !pending.contains(ToolType.codex.rawValue) { pending.append(ToolType.codex.rawValue) }
+            storage.pendingRecentDayReplacements = pending
+        }
         storage.historyCorrectionVersion = Self.currentHistoryCorrectionVersion
         return true
     }

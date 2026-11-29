@@ -2549,6 +2549,33 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
   `token_usage_record` instead. Lines the usage parse skips are probed from
   their bytes (`JSONLLineProbe`), never JSON-parsed, so the scan stays as
   cheap as it was.
+- **Codex `total_token_usage` is a thread counter, not a file counter.**
+  A thread resumed into a new rollout file, a fork, and a reused guardian
+  reviewer all start their file with the counter already carrying every
+  earlier request; differencing from the file's first snapshot counted
+  that history again (#460). The cost scan reads each request from
+  `token_count.info.last_token_usage` and falls back to the counter's
+  growth only without one; a re-sent snapshot (same total, or the same
+  `(total, last)` again from one `rate_limits.limit_id`) adds nothing, and
+  a thread-spawned subagent's copied parent lines (below
+  `subagent_history_start_ordinal`, never for guardians) are a baseline
+  only — `CodexUsageTracker`. A parser correction like this one is
+  carried through every store that holds its output, each with its own
+  one-time marker: `CostUsageScanner.codexParserVersion` re-reads Codex
+  rollouts only (stamped after a complete pass with no unreadable file);
+  the ledger replaces a re-ingested rollout's rows as a set (Codex rows
+  carry the rollout's `fileKey` in `source_key`) and dropped the pre-key
+  rows once (`codex_thread_counter_v1`); and `cost_history.json` —
+  max-merged, so a re-scan can never lower it — replaces the recent
+  Codex days on the first complete scan after
+  `historyCorrectionVersion` 3. "Complete" is explicit, never inferred:
+  the scan hands `CostSnapshot.scanCoverage` over, with `isComplete` set
+  by the same rule as the parser-version stamp and the days its rollouts
+  spanned; a covered day the scan found empty is removed, a day no read
+  rollout reaches keeps its value, and an incomplete pass leaves the
+  correction pending. Days already folded into ledger rollups
+  or older than the window keep their old values: nothing is left to
+  recompute them from.
 - **Avoid `TimelineView(.periodic(...))` in deep view trees** that may
   be eagerly instantiated. Scope live timers to the visible surface.
 - **New persistent state** goes through `VibeBarLocalStore` and lives
