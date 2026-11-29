@@ -196,11 +196,19 @@ public actor ChatGPTChatAllowanceStore {
         var features: [String: ChatGPTChatAllowanceLearning] = [:]
     }
     private let url: URL
-    public init(url: URL = VibeBarLocalStore.chatGPTChatLearningURL) { self.url = url }
+    /// The learned totals take days of observations to reconverge, so a
+    /// corrupt file falls back to its last good generation instead of to an
+    /// empty start that the next observation would save over it.
+    private var stateFile: LastGoodStateFile
+    public init(url: URL = VibeBarLocalStore.chatGPTChatLearningURL) {
+        self.url = url
+        self.stateFile = LastGoodStateFile(url: url, maxBytes: 4 * 1024 * 1024)
+    }
 
     public func observe(localAccount: String, identity: String, plan: String?,
                         samples: [ChatGPTChatAllowanceSample]) throws -> [String: Projection] {
-        var all = (try? VibeBarLocalStore.readJSON([String: AccountState].self, from: url)) ?? [:]
+        let read = stateFile.read { try JSONDecoder().decode([String: AccountState].self, from: $0) }
+        var all = read.value ?? [:]
         let key = ChatGPTChatParser.identity(localAccount)
         var state = all[key] ?? AccountState(identity: identity, plan: plan)
         let planChanged = plan != nil && state.plan != nil && state.plan != plan
@@ -216,7 +224,15 @@ public actor ChatGPTChatAllowanceStore {
             state.features[sample.id] = feature
         }
         all[key] = state
-        try VibeBarLocalStore.writeJSON(all, to: url)
+        // Unreadable: answer from this observation alone and leave the file
+        // for a later read, rather than replace what it learned with it.
+        guard !read.isUnreadable else { return result }
+        try VibeBarLocalStore.ensureDirectory(url.deletingLastPathComponent())
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try stateFile.write(encoder.encode(all)) {
+            (try? JSONDecoder().decode([String: AccountState].self, from: $0)) != nil
+        }
         return result
     }
 }
