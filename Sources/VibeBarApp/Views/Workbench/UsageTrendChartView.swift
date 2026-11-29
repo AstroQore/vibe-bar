@@ -111,7 +111,7 @@ struct UsageTrendPlan: Equatable {
                 .prefix(Self.harnessLimit).map(\.key)
         }
         var shadeByHarness: [Harness: Double] = [:]
-        var seenPerCompany: [ToolType: Int] = [:]
+        var seenPerCompany: [ToolType?: Int] = [:]
         for harness in keep {
             let index = seenPerCompany[harness.company, default: 0]
             seenPerCompany[harness.company] = index + 1

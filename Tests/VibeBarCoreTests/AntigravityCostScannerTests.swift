@@ -152,9 +152,9 @@ final class AntigravityCostScannerTests: XCTestCase {
         let turn = try XCTUnwrap(AntigravitySessionReader.decodeTurn(blob: blob))
         XCTAssertEqual(turn.inputTokens, 2056)
         XCTAssertEqual(turn.outputTokens, 245)
-        XCTAssertEqual(turn.cumulativeCacheReadTokens, 16_284)
-        XCTAssertEqual(turn.thoughtsTokens, 158)
-        XCTAssertEqual(turn.toolTokens, 87)
+        XCTAssertEqual(turn.cacheReadTokens, 16_284)
+        XCTAssertEqual(turn.reasoningTokens, 158)
+        XCTAssertEqual(turn.visibleOutputTokens, 87)
         XCTAssertEqual(turn.requestId, "req-001")
         XCTAssertEqual(turn.model, "gemini-3-flash-a")
         XCTAssertEqual(turn.date.timeIntervalSince1970,
@@ -175,9 +175,9 @@ final class AntigravityCostScannerTests: XCTestCase {
         let turn = try XCTUnwrap(AntigravitySessionReader.decodeTurn(blob: blob))
         XCTAssertEqual(turn.inputTokens, 16_738)
         XCTAssertEqual(turn.outputTokens, 780)
-        XCTAssertEqual(turn.cumulativeCacheReadTokens, 0)
-        XCTAssertEqual(turn.thoughtsTokens, 0)
-        XCTAssertEqual(turn.toolTokens, 0)
+        XCTAssertEqual(turn.cacheReadTokens, 0)
+        XCTAssertEqual(turn.reasoningTokens, 0)
+        XCTAssertEqual(turn.visibleOutputTokens, 0)
         XCTAssertEqual(turn.model, "gemini-3-flash-a")
     }
 

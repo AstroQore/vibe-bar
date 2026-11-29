@@ -279,9 +279,9 @@ enum HarnessPickerRows {
                         searchKeys: [
                             harness.displayName,
                             harness.companyName,
-                            harness.quotaTool.menuTitle,
+                            harness.quotaTool?.menuTitle,
                             harness.rawValue,
-                        ]
+                        ].compactMap { $0 }
                     )
                 }
             )
