@@ -28,6 +28,11 @@ branch first, and release artifacts should be rebuilt from the fixed source.
 - Secrets should stay in Keychain or existing provider credential stores.
 - Derived usage and cost history should stay under `~/.vibebar/`.
 - Logs and diagnostics should be sanitized before they are shared.
+- The optional model-calling layer (`ModelGateway`) is the only code that
+  sends request text to a model endpoint. It is off by default, sends only to
+  the base URL the user configured (`https`, or `http` to loopback only),
+  follows no redirect, keeps keys in the Keychain Vault, and never writes a
+  request or response body to disk or to a log. See `AGENTS.md` § 7.
 - Vibe Bar runs without the macOS app sandbox so it can read other
   browsers' cookies and probe local language servers. This is a
   conscious trade-off — the project's privacy / least-access
