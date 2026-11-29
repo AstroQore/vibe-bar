@@ -214,14 +214,9 @@ public struct HTTPGenerativeModelClient: GenerativeModelClient {
         if text.isEmpty, message["refusal"]?.stringValue != nil || finish == "content_filter" {
             throw ModelCallError.refused
         }
-        let usage = json["usage"]
         return GenerationResult(
             text: text,
-            usage: ModelWireJSON.usage(
-                input: usage?["prompt_tokens"],
-                output: usage?["completion_tokens"],
-                total: usage?["total_tokens"]
-            ),
+            usage: usage(.openAIChat, in: json),
             model: json["model"]?.stringValue,
             truncated: finish == "length"
         )
@@ -236,19 +231,9 @@ public struct HTTPGenerativeModelClient: GenerativeModelClient {
             .filter { $0["type"]?.stringValue == "text" }
             .compactMap { $0["text"]?.stringValue }
             .joined()
-        let usage = json["usage"]
-        var tokens = ModelWireJSON.usage(input: usage?["input_tokens"], output: usage?["output_tokens"])
-        if var counted = tokens {
-            // `input_tokens` excludes cache reads and writes; the budget
-            // counts everything the request consumed.
-            let cached = (usage?["cache_read_input_tokens"]?.intValue ?? 0)
-                + (usage?["cache_creation_input_tokens"]?.intValue ?? 0)
-            if cached > 0 { counted.inputTokens = (counted.inputTokens ?? 0) + cached }
-            tokens = counted
-        }
         return GenerationResult(
             text: text,
-            usage: tokens,
+            usage: usage(.anthropicMessages, in: json),
             model: json["model"]?.stringValue,
             truncated: stop == "max_tokens"
         )
@@ -268,17 +253,42 @@ public struct HTTPGenerativeModelClient: GenerativeModelClient {
         if text.isEmpty, let finish, Self.geminiBlockReasons.contains(finish) {
             throw ModelCallError.refused
         }
-        let usage = json["usageMetadata"]
         return GenerationResult(
             text: text,
-            usage: ModelWireJSON.usage(
-                input: usage?["promptTokenCount"],
-                output: usage?["candidatesTokenCount"],
-                total: usage?["totalTokenCount"]
-            ),
+            usage: usage(.geminiGenerateContent, in: json),
             model: json["modelVersion"]?.stringValue,
             truncated: finish == "MAX_TOKENS"
         )
+    }
+
+    /// The token counts a 2xx body reports, read on their own so the
+    /// gateway can charge them for every response — including one whose
+    /// text is then refused or unusable.
+    public static func usage(wireProtocol: ModelWireProtocol, body: Data) -> ModelTokenUsage? {
+        guard let json = try? ModelWireJSON.decode(body) else { return nil }
+        return usage(wireProtocol, in: json)
+    }
+
+    static func usage(_ wireProtocol: ModelWireProtocol, in json: JSONValue) -> ModelTokenUsage? {
+        switch wireProtocol {
+        case .openAIChat:
+            let usage = json["usage"]
+            return ModelWireJSON.usage(input: usage?["prompt_tokens"], output: usage?["completion_tokens"], total: usage?["total_tokens"])
+        case .anthropicMessages:
+            let usage = json["usage"]
+            guard var counted = ModelWireJSON.usage(input: usage?["input_tokens"], output: usage?["output_tokens"]) else {
+                return nil
+            }
+            // `input_tokens` excludes cache reads and writes; the budget
+            // counts everything the request consumed.
+            let cached = (usage?["cache_read_input_tokens"]?.intValue ?? 0)
+                + (usage?["cache_creation_input_tokens"]?.intValue ?? 0)
+            if cached > 0 { counted.inputTokens = (counted.inputTokens ?? 0) + cached }
+            return counted
+        case .geminiGenerateContent:
+            let usage = json["usageMetadata"]
+            return ModelWireJSON.usage(input: usage?["promptTokenCount"], output: usage?["candidatesTokenCount"], total: usage?["totalTokenCount"])
+        }
     }
 
     static let geminiBlockReasons: Set<String> = [

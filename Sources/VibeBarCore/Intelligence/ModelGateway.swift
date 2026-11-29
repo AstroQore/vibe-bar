@@ -30,8 +30,13 @@ public struct ModelGatewayEnvironment: Equatable, Sendable {
 ///    `.unavailable(.invalidConfiguration)`;
 /// 7. no key stored (loopback endpoints excepted) → `.unavailable(.missingAPIKey)`,
 ///    or `.credentialUnavailable` when the vault could not be read;
-/// 8. per HTTP request: a concurrency slot, then the day's request and token
-///    budgets → `.unavailable(.budgetExhausted)`.
+/// 8. per HTTP request: a concurrency slot; then, with the slot held, steps
+///    1–5 again against the current settings (and the route must still
+///    point at the same endpoint, URL and model) — so a call that waited in
+///    the queue while the user turned something off is not sent — then the
+///    day's request and token budgets → `.unavailable(.budgetExhausted)`.
+///    Each response's tokens are charged the moment it returns, before the
+///    next queued request is checked.
 ///
 /// It records counts, the last error's category and nothing else
 /// (`ModelUsageState`), and logs one sanitized line per call — purpose,
@@ -89,7 +94,7 @@ public actor ModelGateway {
             return finish(.unavailable(.notConfigured), use: .generation, purpose: purpose, kind: nil, started: started)
         }
         let client: HTTPGenerativeModelClient
-        switch makeGenerativeClient(endpoint, settings: env.settings, isTest: false) {
+        switch makeGenerativeClient(endpoint, settings: env.settings, origin: .call(.generation, purpose.dataClass), target: .generative(endpoint)) {
         case let .success(made): client = made
         case let .failure(reason):
             return finish(.unavailable(reason), use: .generation, purpose: purpose, kind: endpoint.wireProtocol.rawValue, started: started)
@@ -97,7 +102,6 @@ public actor ModelGateway {
         let result: ModelResult<GenerationResult>
         do {
             let value = try await client.generate(request)
-            charge(tokens: value.usage?.total)
             result = .success(value)
         } catch {
             result = failure(from: error, use: ModelUse.generation.rawValue)
@@ -121,7 +125,7 @@ public actor ModelGateway {
             return finish(failure(from: error, use: ModelUse.decision.rawValue), use: .decision, purpose: purpose, kind: provider.kind.rawValue, started: started)
         }
         let adapter: DecisionModelAdapter
-        switch makeDecisionAdapter(provider, settings: env.settings, isTest: false) {
+        switch makeDecisionAdapter(provider, settings: env.settings, origin: .call(.decision, purpose.dataClass)) {
         case let .success(made): adapter = made
         case let .failure(reason):
             return finish(.unavailable(reason), use: .decision, purpose: purpose, kind: provider.kind.rawValue, started: started)
@@ -129,7 +133,6 @@ public actor ModelGateway {
         let result: ModelResult<DecisionResponse>
         do {
             let value = try await adapter.decide(request)
-            charge(tokens: value.usage?.total)
             result = .success(value)
         } catch {
             result = failure(from: error, use: ModelUse.decision.rawValue)
@@ -184,14 +187,13 @@ public actor ModelGateway {
             return ModelConnectionTestResult(outcome: .unavailable(.notConfigured), elapsed: 0)
         }
         let client: HTTPGenerativeModelClient
-        switch makeGenerativeClient(endpoint, settings: env.settings, isTest: true) {
+        switch makeGenerativeClient(endpoint, settings: env.settings, origin: .test, target: .generative(endpoint)) {
         case let .success(made): client = made
         case let .failure(reason): return ModelConnectionTestResult(outcome: .unavailable(reason), elapsed: 0)
         }
         let outcome: ModelConnectionTestResult.Outcome
         do {
-            let value = try await client.generate(system: nil, user: Self.connectionTestPrompt, maxOutputTokens: 32)
-            charge(tokens: value.usage?.total)
+            _ = try await client.generate(system: nil, user: Self.connectionTestPrompt, maxOutputTokens: 32)
             outcome = .succeeded
         } catch {
             outcome = testOutcome(from: error)
@@ -215,14 +217,13 @@ public actor ModelGateway {
             return ModelConnectionTestResult(outcome: .unavailable(.notConfigured), elapsed: 0)
         }
         let adapter: DecisionModelAdapter
-        switch makeDecisionAdapter(provider, settings: env.settings, isTest: true) {
+        switch makeDecisionAdapter(provider, settings: env.settings, origin: .test) {
         case let .success(made): adapter = made
         case let .failure(reason): return ModelConnectionTestResult(outcome: .unavailable(reason), elapsed: 0)
         }
         let outcome: ModelConnectionTestResult.Outcome
         do {
             let value = try await adapter.decide(Self.connectionTestDecision)
-            charge(tokens: value.usage?.total)
             outcome = value.answers.isEmpty ? .failed(.invalidResponse) : .succeeded
         } catch {
             outcome = testOutcome(from: error)
@@ -262,7 +263,8 @@ public actor ModelGateway {
     private func makeGenerativeClient(
         _ endpoint: GenerativeEndpointConfig,
         settings: ModelEndpointSettings,
-        isTest: Bool
+        origin: ModelRequestTicket.Origin,
+        target: ModelRequestTicket.Target
     ) -> Made<HTTPGenerativeModelClient> {
         guard (try? ModelEndpointURLPolicy.validatedBaseURL(endpoint.baseURL)) != nil,
               !endpoint.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -278,7 +280,13 @@ public actor ModelGateway {
                 baseURL: endpoint.baseURL,
                 modelID: endpoint.modelID,
                 apiKey: key,
-                transport: MeteredTransport(gateway: self, base: transport, isTest: isTest),
+                transport: MeteredTransport(gateway: self, base: transport, ticket: ModelRequestTicket(
+                    origin: origin,
+                    target: target,
+                    usage: { [wire = endpoint.wireProtocol] body in
+                        HTTPGenerativeModelClient.usage(wireProtocol: wire, body: body)?.total
+                    }
+                )),
                 timeout: TimeInterval(settings.budget.clamped.requestTimeoutSeconds)
             ))
         } catch {
@@ -289,13 +297,13 @@ public actor ModelGateway {
     private func makeDecisionAdapter(
         _ provider: DecisionProviderConfig,
         settings: ModelEndpointSettings,
-        isTest: Bool
+        origin: ModelRequestTicket.Origin
     ) -> Made<DecisionModelAdapter> {
         if provider.kind == .generativeFallback {
             guard let endpoint = settings.generativeEndpoint(id: provider.fallbackEndpointID) else {
                 return .failure(.notConfigured)
             }
-            switch makeGenerativeClient(endpoint, settings: settings, isTest: isTest) {
+            switch makeGenerativeClient(endpoint, settings: settings, origin: origin, target: .decision(provider, fallback: endpoint)) {
             case let .success(client): return .success(GenerativeFallbackDecisionAdapter(client: client))
             case let .failure(reason): return .failure(reason)
             }
@@ -314,7 +322,11 @@ public actor ModelGateway {
                 baseURL: provider.baseURL,
                 modelID: provider.modelID,
                 apiKey: key,
-                transport: MeteredTransport(gateway: self, base: transport, isTest: isTest),
+                transport: MeteredTransport(gateway: self, base: transport, ticket: ModelRequestTicket(
+                    origin: origin,
+                    target: .decision(provider, fallback: nil),
+                    usage: { [kind = provider.kind] body in Self.decisionUsage(kind: kind, body: body) }
+                )),
                 timeout: TimeInterval(settings.budget.clamped.requestTimeoutSeconds)
             )
         } catch {
@@ -330,19 +342,38 @@ public actor ModelGateway {
 
     // MARK: - Budget and concurrency
 
-    /// Thrown by `MeteredTransport` when a request may not be sent. Never
-    /// escapes the gateway.
-    struct BudgetRefusal: Error {
-        let kind: ModelBudgetKind
+    static func decisionUsage(kind: DecisionProviderKind, body: Data) -> Int? {
+        guard let json = try? ModelWireJSON.decode(body) else { return nil }
+        switch kind {
+        case .typeSafe: return TypeSafeDecisionAdapter.usage(in: json)?.total
+        case .openAIDecisions: return OpenAIDecisionsAdapter.usage(in: json)?.total
+        case .geminiDecisions: return GeminiDecisionsAdapter.usage(in: json)?.total
+        case .generativeFallback: return nil
+        }
     }
 
-    /// Takes a concurrency slot, then charges one request against the day's
-    /// budget. A test is counted but never refused.
-    fileprivate func beginRequest(isTest: Bool) async throws {
+    /// Takes a concurrency slot, then — with the slot held, immediately
+    /// before the request goes out — runs the whole decision again against
+    /// the settings as they are *now*: demo, privacy, master switch, data
+    /// class, the route still pointing at the same endpoint with the same
+    /// URL and model, then the day's budgets (which already include every
+    /// earlier response's tokens). A call can wait in the queue for a long
+    /// time; anything the user switched off meanwhile must stop it here.
+    /// A test is re-checked for demo, privacy and its endpoint, counted, and
+    /// never refused by the budget.
+    fileprivate func beginRequest(_ ticket: ModelRequestTicket) async throws {
         await acquireSlot()
+        if Task.isCancelled {
+            releaseSlot()
+            throw ModelCallError.cancelled
+        }
+        if let reason = recheck(ticket) {
+            releaseSlot()
+            throw ModelGatewayRefusal(reason: reason)
+        }
         let budget = environment().settings.budget.clamped
         var state = currentUsage()
-        if !isTest {
+        if case .call = ticket.origin {
             let refusal: ModelBudgetKind?
             if state.requests >= budget.dailyRequestLimit {
                 refusal = .requests
@@ -355,16 +386,67 @@ public actor ModelGateway {
                 state.refusedByBudget += 1
                 store(state)
                 releaseSlot()
-                throw BudgetRefusal(kind: refusal)
+                throw ModelGatewayRefusal(reason: .budgetExhausted(refusal))
             }
         }
         state.requests += 1
         store(state)
     }
 
-    fileprivate func endRequest() {
+    /// Charges the response's tokens before the slot is handed on, so the
+    /// next queued request is checked against them.
+    fileprivate func endRequest(tokens: Int?) {
+        charge(tokens: tokens)
         releaseSlot()
     }
+
+    /// The first reason `ticket`'s request may no longer be sent, or `nil`.
+    private func recheck(_ ticket: ModelRequestTicket) -> ModelUnavailableReason? {
+        let env = environment()
+        if isDemoMode() { return .demoMode }
+        if env.privacyModeEnabled { return .privacyMode }
+        let settings = env.settings
+        if case let .call(use, dataClass) = ticket.origin {
+            if let reason = gateReason(env: env, use: use, dataClass: dataClass) { return reason }
+            switch (use, ticket.target) {
+            case let (.generation, .generative(endpoint)):
+                if settings.routing.generationEndpointID != endpoint.id { return .notConfigured }
+            case let (.decision, .decision(provider, _)):
+                if settings.routing.decisionProviderID != provider.id { return .notConfigured }
+            default:
+                return .notConfigured
+            }
+        }
+        switch ticket.target {
+        case let .generative(endpoint):
+            guard let current = settings.generativeEndpoint(id: endpoint.id), Self.sameWire(current, endpoint) else {
+                return .notConfigured
+            }
+        case let .decision(provider, fallback):
+            guard let current = settings.decisionProvider(id: provider.id), Self.sameWire(current, provider) else {
+                return .notConfigured
+            }
+            if let fallback {
+                guard let currentFallback = settings.generativeEndpoint(id: fallback.id),
+                      Self.sameWire(currentFallback, fallback)
+                else { return .notConfigured }
+            }
+        }
+        return nil
+    }
+
+    /// The fields that decide where a request goes and what answers it. A
+    /// rename or a key-presence flip does not invalidate a queued call.
+    private static func sameWire(_ a: GenerativeEndpointConfig, _ b: GenerativeEndpointConfig) -> Bool {
+        a.wireProtocol == b.wireProtocol && a.baseURL == b.baseURL && a.modelID == b.modelID
+    }
+
+    private static func sameWire(_ a: DecisionProviderConfig, _ b: DecisionProviderConfig) -> Bool {
+        a.kind == b.kind && a.baseURL == b.baseURL && a.modelID == b.modelID && a.fallbackEndpointID == b.fallbackEndpointID
+    }
+
+    /// Requests waiting for a slot. For tests that need a call to be queued.
+    func queuedRequestCount() -> Int { waiters.count }
 
     private func acquireSlot() async {
         let limit = environment().settings.budget.clamped.maxConcurrentRequests
@@ -416,8 +498,8 @@ public actor ModelGateway {
     // MARK: - Outcomes
 
     private func failure<T>(from error: Error, use: String) -> ModelResult<T> {
-        if let refusal = error as? BudgetRefusal {
-            return .unavailable(.budgetExhausted(refusal.kind))
+        if let refusal = error as? ModelGatewayRefusal {
+            return .unavailable(refusal.reason)
         }
         let mapped: ModelCallError
         if let modelError = error as? ModelCallError {
@@ -486,22 +568,51 @@ public actor ModelGateway {
     }
 }
 
+/// Thrown when the gateway will not send a request; the gateway turns it
+/// into `.unavailable(reason)`, so it never reaches a caller.
+struct ModelGatewayRefusal: Error, Equatable {
+    let reason: ModelUnavailableReason
+}
+
+/// What a metered request belongs to: the call that started it (use and
+/// data class, or a connection test), the configuration it was built from,
+/// and how to read the token count from its response.
+struct ModelRequestTicket: Sendable {
+    enum Origin: Sendable {
+        case call(ModelUse, ModelDataClass)
+        case test
+    }
+
+    enum Target: Sendable {
+        case generative(GenerativeEndpointConfig)
+        /// `fallback` is the generative endpoint a `.generativeFallback`
+        /// provider borrows, `nil` for a vendor decision API.
+        case decision(DecisionProviderConfig, fallback: GenerativeEndpointConfig?)
+    }
+
+    let origin: Origin
+    let target: Target
+    let usage: @Sendable (Data) -> Int?
+}
+
 /// Wraps the real transport so every HTTP request — including each of the
-/// generative fallback's per-question requests — takes a concurrency slot
-/// and is charged against the day's budget before it is sent.
+/// generative fallback's per-question requests — takes a concurrency slot,
+/// passes the gateway's full check again, and is charged against the day's
+/// budget before it is sent; its tokens are charged as soon as it returns.
 struct MeteredTransport: ModelHTTPTransport {
     let gateway: ModelGateway
     let base: ModelHTTPTransport
-    let isTest: Bool
+    let ticket: ModelRequestTicket
 
     func send(_ request: ModelHTTPRequest, timeout: TimeInterval, maxResponseBytes: Int) async throws -> ModelHTTPResponse {
-        try await gateway.beginRequest(isTest: isTest)
+        try await gateway.beginRequest(ticket)
         do {
             let response = try await base.send(request, timeout: timeout, maxResponseBytes: maxResponseBytes)
-            await gateway.endRequest()
+            let tokens = (200..<300).contains(response.status) ? ticket.usage(response.body) : nil
+            await gateway.endRequest(tokens: tokens)
             return response
         } catch {
-            await gateway.endRequest()
+            await gateway.endRequest(tokens: nil)
             throw error
         }
     }

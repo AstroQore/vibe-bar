@@ -1160,7 +1160,13 @@ capture against § 8 before committing it — a screenshot is source content.
     Privacy mode (`CostDataSettings.privacyModeEnabled`) and demo mode stop
     every request, connection tests included (demo mode simulates a test's
     success). A day's request and token budgets and a concurrency limit are
-    enforced per HTTP request.
+    enforced per HTTP request: a request that waited for a slot runs the
+    whole check again (demo, privacy, master switch, data class, route
+    still on the same endpoint, budget) before it is sent, and each
+    response's tokens are charged the moment it returns, so the generative
+    fallback's per-question requests stop as soon as the budget is spent
+    (answers already received are kept; `DecisionResponse.skippedReason`
+    says why the rest are missing).
   - *What is sent, and where.* Only the `system` / `user` text of a
     `GenerationRequest`, or a `DecisionRequest`'s `state` and questions, plus
     the model id and the protocol's fixed fields — to the base URL the user

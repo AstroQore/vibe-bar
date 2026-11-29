@@ -226,12 +226,25 @@ public struct DecisionResponse: Equatable, Sendable {
     /// `false` when the probabilities are not documented as calibrated — the
     /// generative fallback always, and any vendor that does not claim it.
     public var calibrated: Bool
+    /// Set when some questions were answered and the rest were not sent
+    /// because the gateway refused their requests (budget spent, privacy
+    /// mode on, route changed). Those questions are absent from `answers`.
+    /// Only the generative fallback, which sends one request per question,
+    /// can produce a partial answer; `nil` everywhere else.
+    public var skippedReason: ModelUnavailableReason?
 
-    public init(answers: [String: DecisionAnswer], model: String? = nil, usage: ModelTokenUsage? = nil, calibrated: Bool) {
+    public init(
+        answers: [String: DecisionAnswer],
+        model: String? = nil,
+        usage: ModelTokenUsage? = nil,
+        calibrated: Bool,
+        skippedReason: ModelUnavailableReason? = nil
+    ) {
         self.answers = answers
         self.model = model
         self.usage = usage
         self.calibrated = calibrated
+        self.skippedReason = skippedReason
     }
 }
 

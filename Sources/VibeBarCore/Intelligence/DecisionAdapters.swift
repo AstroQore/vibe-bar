@@ -115,13 +115,17 @@ public struct TypeSafeDecisionAdapter: DecisionModelAdapter {
             guard let answer = answers[question.id] else { continue }
             result[question.id] = try parseKeyedAnswer(answer, question: question, noulKey: "noul")
         }
-        let usage = json["usage"]
         return DecisionResponse(
             answers: result,
             model: json["model"]?.stringValue,
-            usage: ModelWireJSON.usage(input: usage?["input_tokens"], output: usage?["output_tokens"]),
+            usage: usage(in: json),
             calibrated: DecisionProviderKind.typeSafe.isCalibrated
         )
+    }
+
+    /// `usage.input_tokens` / `usage.output_tokens`.
+    public static func usage(in json: JSONValue) -> ModelTokenUsage? {
+        ModelWireJSON.usage(input: json["usage"]?["input_tokens"], output: json["usage"]?["output_tokens"])
     }
 
     /// TypeSafe and Gemini share an answer shape: probabilities as objects
@@ -274,17 +278,18 @@ public struct OpenAIDecisionsAdapter: DecisionModelAdapter {
             }
             result[name] = try parseAnswer(answer, question: question)
         }
-        let usage = json["usage"]
         return DecisionResponse(
             answers: result,
             model: json["model"]?.stringValue,
-            usage: ModelWireJSON.usage(
-                input: usage?["input_tokens"],
-                output: usage?["output_tokens"],
-                total: usage?["total_tokens"]
-            ),
+            usage: usage(in: json),
             calibrated: DecisionProviderKind.openAIDecisions.isCalibrated
         )
+    }
+
+    /// `usage.input_tokens` / `output_tokens` / `total_tokens`.
+    public static func usage(in json: JSONValue) -> ModelTokenUsage? {
+        let usage = json["usage"]
+        return ModelWireJSON.usage(input: usage?["input_tokens"], output: usage?["output_tokens"], total: usage?["total_tokens"])
     }
 
     static func parseAnswer(_ answer: JSONValue, question: DecisionQuestion) throws -> DecisionAnswer {
@@ -406,17 +411,18 @@ public struct GeminiDecisionsAdapter: DecisionModelAdapter {
             guard let answer = answers[question.id] else { continue }
             result[question.id] = try TypeSafeDecisionAdapter.parseKeyedAnswer(answer, question: question, noulKey: "noul")
         }
-        let usage = json["usage"]
         return DecisionResponse(
             answers: result,
             model: json["model"]?.stringValue,
-            usage: ModelWireJSON.usage(
-                input: usage?["total_input_tokens"],
-                output: usage?["total_output_tokens"],
-                total: usage?["total_tokens"]
-            ),
+            usage: usage(in: json),
             calibrated: DecisionProviderKind.geminiDecisions.isCalibrated
         )
+    }
+
+    /// `usage.total_input_tokens` / `total_output_tokens` / `total_tokens`.
+    public static func usage(in json: JSONValue) -> ModelTokenUsage? {
+        let usage = json["usage"]
+        return ModelWireJSON.usage(input: usage?["total_input_tokens"], output: usage?["total_output_tokens"], total: usage?["total_tokens"])
     }
 }
 
@@ -430,6 +436,15 @@ public struct GeminiDecisionsAdapter: DecisionModelAdapter {
 /// shape leaves that question unanswered rather than inventing an answer.
 /// Every response is `calibrated == false`: these are the model's own
 /// guesses at probabilities, not measured ones.
+///
+/// Each per-question request passes the gateway's checks on its own, after
+/// the requests before it were charged. When one is refused — the day's
+/// budget ran out, privacy mode came on, the route changed — the questions
+/// already answered are kept, the refused ones are absent, and
+/// `DecisionResponse.skippedReason` says why. If no question was answered at
+/// all, the refusal stands for the whole call and the gateway returns
+/// `.unavailable(reason)`. Any other failure fails the whole call; the tokens
+/// of the requests that did come back are charged either way.
 public struct GenerativeFallbackDecisionAdapter: DecisionModelAdapter {
     public let kind: DecisionProviderKind = .generativeFallback
     private let client: GenerativeModelClient
@@ -446,27 +461,34 @@ public struct GenerativeFallbackDecisionAdapter: DecisionModelAdapter {
             if case let .string(text) = request.state { return text }
             return ModelWireJSON.text(request.state)
         }()
-        let outcomes = try await withThrowingTaskGroup(of: (String, DecisionAnswer?, ModelTokenUsage?).self) { group in
+        typealias Outcome = (id: String, answer: DecisionAnswer?, usage: ModelTokenUsage?, refusal: ModelUnavailableReason?)
+        let outcomes = try await withThrowingTaskGroup(of: Outcome.self) { group in
             for question in request.questions {
                 group.addTask {
                     let prompt = Self.prompt(state: stateText, question: question)
-                    let result = try await client.generate(GenerationRequest(
-                        system: Self.systemPrompt,
-                        user: prompt,
-                        maxOutputTokens: maxOutputTokens
-                    ))
-                    return (question.id, Self.parseAnswer(result.text, question: question), result.usage)
+                    do {
+                        let result = try await client.generate(GenerationRequest(
+                            system: Self.systemPrompt,
+                            user: prompt,
+                            maxOutputTokens: maxOutputTokens
+                        ))
+                        return (question.id, Self.parseAnswer(result.text, question: question), result.usage, nil)
+                    } catch let refusal as ModelGatewayRefusal {
+                        return (question.id, nil, nil, refusal.reason)
+                    }
                 }
             }
-            var collected: [(String, DecisionAnswer?, ModelTokenUsage?)] = []
+            var collected: [Outcome] = []
             for try await outcome in group { collected.append(outcome) }
             return collected
         }
         var answers: [String: DecisionAnswer] = [:]
+        var skipped: ModelUnavailableReason?
         var input = 0, output = 0, total = 0
         var sawUsage = false
-        for (id, answer, usage) in outcomes {
+        for (id, answer, usage, refusal) in outcomes {
             if let answer { answers[id] = answer }
+            if let refusal, skipped == nil { skipped = refusal }
             if let usage {
                 sawUsage = true
                 input += usage.inputTokens ?? 0
@@ -474,11 +496,15 @@ public struct GenerativeFallbackDecisionAdapter: DecisionModelAdapter {
                 total += usage.total
             }
         }
+        if let skipped, answers.isEmpty {
+            throw ModelGatewayRefusal(reason: skipped)
+        }
         return DecisionResponse(
             answers: answers,
             model: nil,
             usage: sawUsage ? ModelTokenUsage(inputTokens: input, outputTokens: output, reportedTotal: total) : nil,
-            calibrated: false
+            calibrated: false,
+            skippedReason: skipped
         )
     }
 
