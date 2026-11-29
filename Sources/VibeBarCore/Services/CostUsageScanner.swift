@@ -1658,17 +1658,29 @@ public enum CostUsageScanner {
                 if events.count != cached.count {
                     cache.store(events, for: file.path, mtime: mtime, size: size)
                 }
-            } else if let parsed = parseMistralVibeMeta(file: file, cutoff: cutoff) {
-                events = parsed
-                cache.store(parsed, for: file.path, mtime: mtime, size: size)
             } else {
-                // A `meta.json` caught mid-write, locked or gone: the same
-                // rule as every other scanner — never cache an empty result
-                // against the live fingerprint, never tell the ledger the
-                // session is empty.
-                allSessionsRead = false
-                events = shouldReparse ? [] : retainedEvents(cache.lastKnownEvents(for: file.path) ?? [], cutoff: cutoff)
-                emitBatch = false
+                switch parseMistralVibeMeta(file: file, cutoff: cutoff) {
+                case .session(let parsed):
+                    events = parsed
+                    cache.store(parsed, for: file.path, mtime: mtime, size: size)
+                case .unreadable:
+                    // A `meta.json` caught mid-write, locked or gone: the
+                    // same rule as every other scanner — never cache an
+                    // empty result against the live fingerprint, never tell
+                    // the ledger the session is empty.
+                    allSessionsRead = false
+                    events = shouldReparse ? [] : retainedEvents(cache.lastKnownEvents(for: file.path) ?? [], cutoff: cutoff)
+                    emitBatch = false
+                case .unusable:
+                    // Read, but nothing this parser can count: a session
+                    // that has not saved its totals yet, one with no date,
+                    // or one that began before the retention cutoff. That
+                    // is not "the session is now empty", so the ledger is
+                    // not told anything and its rows stay; the pass is still
+                    // complete, since there is nothing more to read.
+                    events = shouldReparse ? [] : retainedEvents(cache.lastKnownEvents(for: file.path) ?? [], cutoff: cutoff)
+                    emitBatch = false
+                }
             }
             // A session covers its start day (where its event is dated)
             // through its last save — the days the old end-dated rule could
@@ -1749,29 +1761,40 @@ public enum CostUsageScanner {
 
     static let mistralVibeMaxMetaBytes = 16 * 1_048_576
 
-    /// The session's one event, `[]` when it has nothing to count, or `nil`
-    /// when `meta.json` could not be read as JSON — empty, oversized,
-    /// unreadable, or caught half-written.
-    static func parseMistralVibeMeta(file: URL, cutoff: Date?) -> [CostUsageScanCache.ParsedEvent]? {
+    /// What one `meta.json` says.
+    enum MistralVibeMeta {
+        /// The session's one event — `[]` for a session whose saved totals
+        /// are genuinely zero, which empties its rows like any source read
+        /// empty.
+        case session([CostUsageScanCache.ParsedEvent])
+        /// Not readable as JSON: empty, oversized, locked, half-written.
+        case unreadable
+        /// Read, but nothing to count and nothing said about the session's
+        /// rows: no `session_id` / `stats` yet, no date, or a session that
+        /// began before the retention cutoff.
+        case unusable
+    }
+
+    static func parseMistralVibeMeta(file: URL, cutoff: Date?) -> MistralVibeMeta {
         guard let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.intValue,
               size > 0, size <= mistralVibeMaxMetaBytes,
               let data = try? Data(contentsOf: file),
               let meta = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        else { return nil }
+        else { return .unreadable }
         guard let sessionID = (meta["session_id"] as? String).flatMap({ $0.isEmpty ? nil : $0 }),
               let stats = meta["stats"] as? [String: Any]
-        else { return [] }
-        let prompt = max(0, anyInt(stats["session_prompt_tokens"]))
-        let cached = min(prompt, max(0, anyInt(stats["session_cached_tokens"])))
-        let completion = max(0, anyInt(stats["session_completion_tokens"]))
-        guard prompt > 0 || completion > 0 else { return [] }
+        else { return .unusable }
         // `start_time` first: it is the one date that does not move as the
         // session grows (see `scanMistralVibe`).
         guard let date = [meta["start_time"], meta["end_time"]]
             .compactMap({ ($0 as? String).flatMap(SessionParsing.date) })
             .first
-        else { return [] }
-        if let cutoff, date < cutoff { return [] }
+        else { return .unusable }
+        if let cutoff, date < cutoff { return .unusable }
+        let prompt = max(0, anyInt(stats["session_prompt_tokens"]))
+        let cached = min(prompt, max(0, anyInt(stats["session_cached_tokens"])))
+        let completion = max(0, anyInt(stats["session_completion_tokens"]))
+        guard prompt > 0 || completion > 0 else { return .session([]) }
 
         let config = meta["config"] as? [String: Any]
         let alias = (config?["active_model"] as? String) ?? ""
@@ -1787,7 +1810,7 @@ public enum CostUsageScanner {
         }
         let resolved = (entry?["name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let environment = meta["environment"] as? [String: Any]
-        return [CostUsageScanCache.ParsedEvent(
+        return .session([CostUsageScanCache.ParsedEvent(
             date: date,
             model: resolved ?? (alias.isEmpty ? "mistral-vibe-unknown" : alias),
             input: prompt - cached,
@@ -1797,7 +1820,7 @@ public enum CostUsageScanner {
             messageId: sessionID,
             harness: .mistralVibe,
             projectPath: (environment?["working_directory"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-        )]
+        )])
     }
 
     static let museSubagentDirectoryName = "subagent"

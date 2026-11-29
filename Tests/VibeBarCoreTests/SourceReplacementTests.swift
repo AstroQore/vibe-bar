@@ -482,6 +482,63 @@ final class SourceReplacementTests: XCTestCase {
         XCTAssertEqual(days.map(\.totalTokens), [5_500], "one day, the final totals, never 1_100 + 5_500")
     }
 
+    // MARK: - Sources that change after their day was folded
+
+    /// A Mistral Vibe session dated at its start keeps growing after that
+    /// day was folded into rollups. Its folded share is recorded, so each
+    /// re-read moves the day's rollup to the session's new total — never
+    /// freezing it, never adding the total twice.
+    func testGrowingVibeSessionUpdatesItsFoldedDay() async throws {
+        let (ledger, directory) = try UsageLedgerFixtures.makeLedger("VibeFolded")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let start = now.addingTimeInterval(-40 * 86_400)
+        func session(_ input: Int, size: Int64) -> UsageEventFileBatch {
+            UsageEventFileBatch(
+                tool: .mistralVibe, filePath: "/v/session_1/meta.json",
+                mtime: Date(timeIntervalSince1970: 1_700_000_000), size: size,
+                events: [UsageLedgerFixtures.priced(event(start, input: input, model: "devstral"), costUSD: 0.01)],
+                sourceKey: "vibe-session-1"
+            )
+        }
+        try await ledger.ingest(session(1_000, size: 1))
+        try await ledger.ingest(batch(.mistralVibe, path: "/v/session_2/meta.json", size: 1,
+                                      sourceKey: "vibe-session-2", [event(start, input: 7, model: "devstral")]))
+        try await ledger.rollupAndPrune(now: now, detailDays: 30, retentionDays: 365)
+        XCTAssertEqual(try ledgerRows(directory, "SELECT requests, fresh_input FROM usage_daily_rollups WHERE tool = 'mistralVibe'"),
+                       [["2", "1007"]])
+
+        try await ledger.ingest(session(5_000, size: 2))
+        XCTAssertEqual(try ledgerRows(directory, "SELECT requests, fresh_input FROM usage_daily_rollups WHERE tool = 'mistralVibe'"),
+                       [["2", "5007"]])
+        // The same read again changes nothing.
+        try await ledger.ingest(session(5_000, size: 3))
+        XCTAssertEqual(try ledgerRows(directory, "SELECT requests, fresh_input FROM usage_daily_rollups WHERE tool = 'mistralVibe'"),
+                       [["2", "5007"]])
+    }
+
+    /// Two Devin sessions with an identical response in the same second:
+    /// deleting the first from the database must not hand its stored row to
+    /// the second, nor drop the second's row as "missing".
+    func testDevinRowsAreKeyedBySessionNotPosition() async throws {
+        let (ledger, directory) = try UsageLedgerFixtures.makeLedger("DevinKeys")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let at = now.addingTimeInterval(-3_600)
+        let path = "/Users/example/.local/share/devin/cli/sessions.db"
+        let a = CostUsageScanner.devinSourceKey(sessionID: "a")
+        let b = CostUsageScanner.devinSourceKey(sessionID: "b")
+        try await ledger.ingest(batch(.devin, path: path, size: 1, [
+            event(at, input: 100, messageId: "req-1", sourceKey: a),
+            event(at, input: 100, messageId: "req-1", sourceKey: b)
+        ]))
+        try await ledger.ingest(batch(.devin, path: path, size: 2, [
+            event(at, input: 100, messageId: "req-1", sourceKey: b)
+        ]))
+        XCTAssertEqual(
+            try ledgerRows(directory, "SELECT source_key FROM usage_events WHERE tool = 'devin' ORDER BY source_key"),
+            [a, b].sorted().map { [$0] }
+        )
+    }
+
     // MARK: - Helpers
 
     private func ledgerRows(_ directory: URL, _ sql: String) throws -> [[String]] {

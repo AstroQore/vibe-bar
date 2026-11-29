@@ -344,6 +344,21 @@ public actor UsageEventLedger: CostUsageEventSink {
                 unpriced INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY(tool, source_key, day, harness, model)
             );
+            CREATE TABLE IF NOT EXISTS usage_source_rollups (
+                tool TEXT NOT NULL,
+                source_key TEXT NOT NULL,
+                day TEXT NOT NULL,
+                harness TEXT NOT NULL DEFAULT '',
+                model TEXT NOT NULL,
+                requests INTEGER NOT NULL DEFAULT 0,
+                fresh_input INTEGER NOT NULL DEFAULT 0,
+                output INTEGER NOT NULL DEFAULT 0,
+                cache_read INTEGER NOT NULL DEFAULT 0,
+                cache_creation INTEGER NOT NULL DEFAULT 0,
+                cost_micros INTEGER NOT NULL DEFAULT 0,
+                unpriced INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(tool, source_key, day, harness, model)
+            );
             CREATE TABLE IF NOT EXISTS usage_rollup_rebuild_days (
                 tool TEXT NOT NULL,
                 source_key TEXT NOT NULL,
@@ -1001,6 +1016,9 @@ public actor UsageEventLedger: CostUsageEventSink {
         var coveredSources: Set<String> = replacesSourceRows ? [batchSource] : []
         var writtenKeys: Set<String> = []
         var staged: [StagedRollupKey: StagedRollup] = [:]
+        // A source of a tool whose sources still change after their day was
+        // folded (`foldedSourceTools`) re-applies its folded share instead.
+        let tracksFoldedShare = !stagesRollups && Self.foldedSourceTools.contains(batch.tool)
         try execute("BEGIN IMMEDIATE")
         do {
             let statement = try prepare(Self.insertEventSQL)
@@ -1029,7 +1047,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                 // into `usage_daily_rollups`; re-inserting them would double
                 // count every historical day on the next full re-scan.
                 if let floor, day <= floor {
-                    if stagesRollups, let sourceKey {
+                    if stagesRollups || tracksFoldedShare, let sourceKey {
                         let key = StagedRollupKey(
                             source: sourceKey, day: day,
                             harness: harness?.rawValue ?? "", model: event.model
@@ -1096,6 +1114,9 @@ public actor UsageEventLedger: CostUsageEventSink {
                     aboveFloor: floor,
                     retainedSince: batch.retainedSince
                 )
+                if tracksFoldedShare {
+                    try applyFoldedShares(staged, tool: batch.tool, sources: coveredSources)
+                }
                 if stagesRollups {
                     try replaceStagedRollups(
                         staged,
@@ -1298,10 +1319,14 @@ public actor UsageEventLedger: CostUsageEventSink {
                 rawValue: sourceKey
             )
         }
-        if tool == .grok, let eventID = event.messageId, let sourceKey {
+        if tool == .grok || tool == .devin, let eventID = event.messageId, let sourceKey {
             // A Grok turn has an id of its own (`_meta.eventId`), unique per
             // turn and parsed once per model, so its row keeps its key — and
-            // its id — however the lines around it change.
+            // its id — however the lines around it change. A Devin response
+            // is identified by its session (the source) and request id; a
+            // key from its position in the database's batch moved whenever
+            // another session was deleted, and could then land on that
+            // session's stored row.
             let seed = [tool.rawValue, sourceKey, eventID, event.model]
                 .map { "\($0.utf8.count):\($0)" }
                 .joined(separator: "|")
@@ -1432,6 +1457,22 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// re-ingest each source, and every row the parse still produces
     /// adopts its `source_key` in place. Nothing is deleted.
     static let sourceKeyBackfillKey = "source_key_backfill_v1"
+    /// Mistral Vibe's folded days learn which session put what in them
+    /// (`usage_source_rollups`), so a session that keeps growing after its
+    /// start day was folded updates that day instead of freezing it. The
+    /// shares can only be learned from the logs: one more rebuild of the
+    /// tool's rollups, which records them as it goes.
+    static let mistralVibeFoldedShareKey = "mistral_vibe_folded_share_v1"
+    /// Devin rows are keyed by session and request, not by their position in
+    /// the database's batch. Rows that predate `source_key` are dropped with
+    /// Devin's fingerprints, and the next scan re-derives every row under its
+    /// new key (source replacement removes the old-key ones).
+    static let devinSessionKeyReingestKey = "devin_session_key_v1"
+    /// Gemini CLI drops telemetry requests its chat files already record
+    /// (`CostUsageScanner.scanGemini`). Dropping the fingerprints makes the
+    /// next scan re-send the telemetry log, whose replaced batch removes the
+    /// duplicates.
+    static let geminiDualSourceKey = "gemini_dual_source_v1"
 
     /// The rows each one-time re-ingest drops: one tool's rows that predate
     /// `source_key`, which no source can replace.
@@ -1456,6 +1497,12 @@ public actor UsageEventLedger: CostUsageEventSink {
         ReingestMigration(key: sourceKeyBackfillKey + ":devin", tool: .devin,
                           dropsUnsourcedRows: false, rebuildsRollups: false),
         ReingestMigration(key: sourceKeyBackfillKey + ":gemini", tool: .gemini,
+                          dropsUnsourcedRows: false, rebuildsRollups: false),
+        ReingestMigration(key: mistralVibeFoldedShareKey, tool: .mistralVibe,
+                          dropsUnsourcedRows: false, rebuildsRollups: true),
+        ReingestMigration(key: devinSessionKeyReingestKey, tool: .devin,
+                          dropsUnsourcedRows: true, rebuildsRollups: false),
+        ReingestMigration(key: geminiDualSourceKey, tool: .gemini,
                           dropsUnsourcedRows: false, rebuildsRollups: false)
     ]
     private var didCheckReingestMigrations = false
@@ -1495,6 +1542,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                 if migration.rebuildsRollups {
                     try run("DELETE FROM usage_rollup_rebuild WHERE tool = ?", [.text(migration.tool.rawValue)])
                     try run("DELETE FROM usage_rollup_rebuild_days WHERE tool = ?", [.text(migration.tool.rawValue)])
+                    try run("DELETE FROM usage_source_rollups WHERE tool = ?", [.text(migration.tool.rawValue)])
                     // Only a ledger that already folded days of this tool
                     // has rollups to rebuild.
                     try run(
@@ -1552,6 +1600,20 @@ public actor UsageEventLedger: CostUsageEventSink {
         var cacheCreation: Int64 = 0
         var costMicros: Int64 = 0
         var unpriced: Int64 = 0
+
+        func minus(_ other: StagedRollup) -> StagedRollup {
+            StagedRollup(
+                requests: requests - other.requests, freshInput: freshInput - other.freshInput,
+                output: output - other.output, cacheRead: cacheRead - other.cacheRead,
+                cacheCreation: cacheCreation - other.cacheCreation,
+                costMicros: costMicros - other.costMicros, unpriced: unpriced - other.unpriced
+            )
+        }
+
+        var isZero: Bool {
+            requests == 0 && freshInput == 0 && output == 0 && cacheRead == 0
+                && cacheCreation == 0 && costMicros == 0 && unpriced == 0
+        }
 
         mutating func add(
             freshInput: Int64, output: Int64, cacheRead: Int64,
@@ -1649,6 +1711,161 @@ public actor UsageEventLedger: CostUsageEventSink {
         }
     }
 
+    /// Tools whose one source can still change after the day it is dated
+    /// on was folded into rollups. A Mistral Vibe session is one event
+    /// dated at its start that keeps growing for as long as the session
+    /// runs; Grok, Codex and the rest log each request once and never
+    /// revise it. For these tools the ledger keeps each source's share of a
+    /// folded day (`usage_source_rollups`), so a re-read source moves the
+    /// day's rollup by the difference.
+    static let foldedSourceTools: Set<ToolType> = [.mistralVibe]
+
+    /// Each source's share of the detail rows being folded, recorded beside
+    /// the rollup they are folded into. Same predicate as `rollupSQL`.
+    private static let sourceShareFoldSQL = """
+        INSERT INTO usage_source_rollups(
+               tool, source_key, day, harness, model, requests, fresh_input, output,
+               cache_read, cache_creation, cost_micros, unpriced
+           )
+           SELECT tool, source_key, day, COALESCE(harness, \(defaultHarnessCaseSQL())), model, COUNT(*),
+                  COALESCE(SUM(fresh_input), 0), COALESCE(SUM(output), 0),
+                  COALESCE(SUM(cache_read), 0), COALESCE(SUM(cache_creation), 0),
+                  COALESCE(SUM(cost_micros), 0),
+                  SUM(CASE WHEN cost_micros IS NULL THEN 1 ELSE 0 END)
+             FROM usage_events
+            WHERE day < ? AND source_key IS NOT NULL
+              AND tool IN (\(foldedSourceTools.map { "'\($0.rawValue)'" }.sorted().joined(separator: ", ")))
+              AND tool NOT IN \(rebuildingToolsSQL)
+            GROUP BY tool, source_key, day, COALESCE(harness, \(defaultHarnessCaseSQL())), model
+           ON CONFLICT(tool, source_key, day, harness, model) DO UPDATE SET
+               requests = usage_source_rollups.requests + excluded.requests,
+               fresh_input = usage_source_rollups.fresh_input + excluded.fresh_input,
+               output = usage_source_rollups.output + excluded.output,
+               cache_read = usage_source_rollups.cache_read + excluded.cache_read,
+               cache_creation = usage_source_rollups.cache_creation + excluded.cache_creation,
+               cost_micros = usage_source_rollups.cost_micros + excluded.cost_micros,
+               unpriced = usage_source_rollups.unpriced + excluded.unpriced
+        """
+
+    /// Move the folded days of `sources` from the shares they last recorded
+    /// to what this batch says they are now, and record the new shares. A
+    /// share that is gone takes its old amount out of the rollup; a rollup
+    /// row left with nothing in it is deleted. Inside `ingest`'s
+    /// transaction, so a source's rollup change and its fingerprint commit
+    /// together, and a repeat of the same batch changes nothing.
+    private func applyFoldedShares(
+        _ staged: [StagedRollupKey: StagedRollup],
+        tool: ToolType,
+        sources: Set<String>
+    ) throws {
+        var previous: [StagedRollupKey: StagedRollup] = [:]
+        let select = try prepare(
+            """
+            SELECT day, harness, model, requests, fresh_input, output, cache_read,
+                   cache_creation, cost_micros, unpriced
+              FROM usage_source_rollups WHERE tool = ? AND source_key = ?
+            """
+        )
+        do {
+            defer { sqlite3_finalize(select) }
+            for source in sources.sorted() {
+                sqlite3_reset(select)
+                sqlite3_clear_bindings(select)
+                bindAll([.text(tool.rawValue), .text(source)], to: select)
+                while true {
+                    let step = sqlite3_step(select)
+                    if step == SQLITE_DONE { break }
+                    guard step == SQLITE_ROW else { throw UsageLedgerError.statement }
+                    let key = StagedRollupKey(
+                        source: source, day: columnText(select, 0) ?? "",
+                        harness: columnText(select, 1) ?? "", model: columnText(select, 2) ?? ""
+                    )
+                    previous[key] = StagedRollup(
+                        requests: sqlite3_column_int64(select, 3),
+                        freshInput: sqlite3_column_int64(select, 4),
+                        output: sqlite3_column_int64(select, 5),
+                        cacheRead: sqlite3_column_int64(select, 6),
+                        cacheCreation: sqlite3_column_int64(select, 7),
+                        costMicros: sqlite3_column_int64(select, 8),
+                        unpriced: sqlite3_column_int64(select, 9)
+                    )
+                }
+            }
+        }
+        let current = staged.filter { sources.contains($0.key.source) }
+        guard !previous.isEmpty || !current.isEmpty else { return }
+        let adjust = try prepare(
+            """
+            INSERT INTO usage_daily_rollups(
+                   day, tool, harness, model, requests, fresh_input, output,
+                   cache_read, cache_creation, cost_micros, unpriced
+               ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(day, tool, harness, model) DO UPDATE SET
+                   requests = usage_daily_rollups.requests + excluded.requests,
+                   fresh_input = usage_daily_rollups.fresh_input + excluded.fresh_input,
+                   output = usage_daily_rollups.output + excluded.output,
+                   cache_read = usage_daily_rollups.cache_read + excluded.cache_read,
+                   cache_creation = usage_daily_rollups.cache_creation + excluded.cache_creation,
+                   cost_micros = usage_daily_rollups.cost_micros + excluded.cost_micros,
+                   unpriced = usage_daily_rollups.unpriced + excluded.unpriced
+            """
+        )
+        do {
+            defer { sqlite3_finalize(adjust) }
+            for key in Set(previous.keys).union(current.keys) {
+                let delta = (current[key] ?? StagedRollup()).minus(previous[key] ?? StagedRollup())
+                guard !delta.isZero else { continue }
+                sqlite3_reset(adjust)
+                sqlite3_clear_bindings(adjust)
+                bindAll([
+                    .text(key.day), .text(tool.rawValue), .text(key.harness), .text(key.model),
+                    .integer(delta.requests), .integer(delta.freshInput), .integer(delta.output),
+                    .integer(delta.cacheRead), .integer(delta.cacheCreation),
+                    .integer(delta.costMicros), .integer(delta.unpriced)
+                ], to: adjust)
+                guard sqlite3_step(adjust) == SQLITE_DONE else { throw UsageLedgerError.statement }
+            }
+        }
+        try run(
+            """
+            DELETE FROM usage_daily_rollups
+             WHERE tool = ? AND requests <= 0 AND fresh_input <= 0 AND output <= 0
+               AND cache_read <= 0 AND cache_creation <= 0 AND cost_micros <= 0
+            """,
+            [.text(tool.rawValue)]
+        )
+        let delete = try prepare("DELETE FROM usage_source_rollups WHERE tool = ? AND source_key = ?")
+        do {
+            defer { sqlite3_finalize(delete) }
+            for source in sources.sorted() {
+                sqlite3_reset(delete)
+                sqlite3_clear_bindings(delete)
+                bindAll([.text(tool.rawValue), .text(source)], to: delete)
+                guard sqlite3_step(delete) == SQLITE_DONE else { throw UsageLedgerError.statement }
+            }
+        }
+        let insert = try prepare(
+            """
+            INSERT INTO usage_source_rollups(
+                   tool, source_key, day, harness, model, requests, fresh_input, output,
+                   cache_read, cache_creation, cost_micros, unpriced
+               ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """
+        )
+        defer { sqlite3_finalize(insert) }
+        for (key, value) in current {
+            sqlite3_reset(insert)
+            sqlite3_clear_bindings(insert)
+            bindAll([
+                .text(tool.rawValue), .text(key.source), .text(key.day), .text(key.harness),
+                .text(key.model), .integer(value.requests), .integer(value.freshInput),
+                .integer(value.output), .integer(value.cacheRead), .integer(value.cacheCreation),
+                .integer(value.costMicros), .integer(value.unpriced)
+            ], to: insert)
+            guard sqlite3_step(insert) == SQLITE_DONE else { throw UsageLedgerError.statement }
+        }
+    }
+
     /// Finish a pending rollup rebuild for `tool` after a complete pass.
     ///
     /// During the rebuild every source of the tool is re-ingested once (its
@@ -1708,6 +1925,23 @@ public actor UsageEventLedger: CostUsageEventSink {
                            unpriced = excluded.unpriced
                     """,
                     [toolBinding, .text(day)]
+                )
+            }
+            if Self.foldedSourceTools.contains(tool) {
+                // The rebuilt days now hold exactly what the sources staged:
+                // that is each source's folded share from here on.
+                try run("DELETE FROM usage_source_rollups WHERE tool = ?", [toolBinding])
+                try run(
+                    """
+                    INSERT INTO usage_source_rollups(
+                           tool, source_key, day, harness, model, requests, fresh_input, output,
+                           cache_read, cache_creation, cost_micros, unpriced
+                       )
+                       SELECT tool, source_key, day, harness, model, requests, fresh_input, output,
+                              cache_read, cache_creation, cost_micros, unpriced
+                         FROM usage_rollup_rebuild WHERE tool = ?
+                    """,
+                    [toolBinding]
                 )
             }
             try run("DELETE FROM usage_rollup_rebuild WHERE tool = ?", [toolBinding])
@@ -1819,6 +2053,7 @@ public actor UsageEventLedger: CostUsageEventSink {
             // and its floor until the rebuild finishes; see
             // `finishRollupRebuildIfPending`.
             try run(Self.rollupSQL, [.text(rollupCutoffDay)])
+            try run(Self.sourceShareFoldSQL, [.text(rollupCutoffDay)])
             try run(
                 "DELETE FROM usage_events WHERE day < ? AND tool NOT IN \(Self.rebuildingToolsSQL)",
                 [.text(rollupCutoffDay)]
@@ -1892,6 +2127,7 @@ public actor UsageEventLedger: CostUsageEventSink {
             try execute("DELETE FROM ingested_files")
             try execute("DELETE FROM usage_rollup_rebuild")
             try execute("DELETE FROM usage_rollup_rebuild_days")
+            try execute("DELETE FROM usage_source_rollups")
             try run("DELETE FROM ledger_meta WHERE key <> ?", [.text(Self.schemaVersionKey)])
             try execute("COMMIT")
             contentRevisionValue &+= 1
