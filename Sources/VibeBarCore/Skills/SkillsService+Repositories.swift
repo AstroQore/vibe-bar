@@ -1,22 +1,5 @@
 import Foundation
 
-/// What an update check found for one installed, repository-backed skill.
-public struct SkillUpdateState: Sendable, Hashable, Identifiable {
-    public let id: SkillID
-    public let name: String
-    public let localHash: String?
-    public let remoteHash: String?
-    public let updateAvailable: Bool
-
-    public init(id: SkillID, name: String, localHash: String?, remoteHash: String?, updateAvailable: Bool) {
-        self.id = id
-        self.name = name
-        self.localHash = localHash
-        self.remoteHash = remoteHash
-        self.updateAvailable = updateAvailable
-    }
-}
-
 /// One repository a discovery pass could not read.
 ///
 /// Discovery is a browser, not a transaction, so a repository that 404s or
@@ -162,9 +145,15 @@ extension SkillsService {
                 group.addTask {
                     do {
                         progress?(.downloading(slug: ref.slug))
-                        let (root, branch) = try await fetcher.downloadRepo(ref, into: directory)
+                        let download = try await fetcher.downloadRevision(ref, into: directory)
                         progress?(.scanning(slug: ref.slug))
-                        return .found(try fetcher.scanSkills(inRepoRoot: root, ref: ref, resolvedBranch: branch))
+                        return .found(
+                            try fetcher.scanSkills(
+                                inRepoRoot: download.root,
+                                ref: ref,
+                                resolvedBranch: download.resolvedBranch
+                            ).map { $0.withCommit(download.commit) }
+                        )
                     } catch {
                         SafeLog.warn(
                             "Skills discovery skipped \(ref.slug): \(SafeLog.sanitize(error.localizedDescription))"
@@ -299,6 +288,7 @@ extension SkillsService {
         try copyIntoSSOT(from: discovered.sourceRoot, directoryName: discovered.directory)
 
         let installed = ssotDirectory(for: discovered.directory)
+        let installedHash = try SkillDirectoryHasher.hash(directory: installed)
         var skill = Skill(
             id: discovered.id,
             name: discovered.name,
@@ -306,8 +296,18 @@ extension SkillsService {
             directory: discovered.directory,
             repoBranch: discovered.branch,
             installedAt: Date(),
-            contentHash: try SkillDirectoryHasher.hash(directory: installed)
+            contentHash: installedHash
         )
+        // The baseline every later update check compares against: what the
+        // repository held, as it landed in the shared library.
+        if discovered.id.isRepositoryBacked {
+            skill.upstream = SkillUpstreamRecord(
+                repoPath: discovered.repoRelativePath,
+                commit: discovered.commit,
+                contentHash: installedHash,
+                recordedAt: Date()
+            )
+        }
         for app in apps where app.supportsProjection {
             skill.apps[app] = try engine.materialize(
                 skillDirectoryName: skill.directory,
@@ -374,153 +374,6 @@ extension SkillsService {
             }
         }
         return installed
-    }
-
-    // MARK: - Updates
-
-    /// Downloads every repository that has installed skills (once per
-    /// owner/repo/branch, however many skills came from it) and compares
-    /// directory hashes.
-    ///
-    /// A local hash missing from the registry — an adopted skill, or one
-    /// written by an older build — is computed here and written back, so the
-    /// next check has it.
-    public func checkForUpdates() async -> [SkillUpdateState] {
-        let installed = await store.all().filter { $0.id.isRepositoryBacked && !$0.isLinked }
-        guard !installed.isEmpty else { return [] }
-
-        var groups: [String: (ref: SkillRepoRef, skills: [Skill])] = [:]
-        for skill in installed {
-            guard
-                case let .repo(owner, repo, _) = skill.id,
-                let ref = SkillRepoRef(owner: owner, repo: repo, branch: skill.repoBranch)
-            else { continue }
-            groups[ref.descriptor, default: (ref, [])].skills.append(skill)
-        }
-        guard !groups.isEmpty else { return [] }
-
-        let staging = Self.temporaryDirectory(prefix: "updates")
-        defer { try? FileManager.default.removeItem(at: staging) }
-        try? FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
-
-        let fetcher = self.fetcher
-        let remoteHashes: [SkillID: String] = await withTaskGroup(
-            of: [SkillID: String].self
-        ) { group in
-            for (index, entry) in groups.values.enumerated() {
-                let directory = staging.appendingPathComponent("repo-\(index)", isDirectory: true)
-                let ref = entry.ref
-                let wanted = entry.skills.map(\.directory)
-                group.addTask {
-                    do {
-                        let (root, branch) = try await fetcher.downloadRepo(ref, into: directory)
-                        let discovered = try fetcher.scanSkills(
-                            inRepoRoot: root,
-                            ref: ref,
-                            resolvedBranch: branch
-                        )
-                        var hashes: [SkillID: String] = [:]
-                        for name in wanted {
-                            guard
-                                let match = Self.match(directory: name, in: discovered),
-                                let hash = try? SkillDirectoryHasher.hash(directory: match.sourceRoot)
-                            else { continue }
-                            hashes[.repo(owner: ref.owner, repo: ref.repo, directory: name)] = hash
-                        }
-                        return hashes
-                    } catch {
-                        SafeLog.warn(
-                            "Skills update check skipped \(ref.slug): \(SafeLog.sanitize(error.localizedDescription))"
-                        )
-                        return [:]
-                    }
-                }
-            }
-            var merged: [SkillID: String] = [:]
-            for await batch in group { merged.merge(batch) { current, _ in current } }
-            return merged
-        }
-
-        var states: [SkillUpdateState] = []
-        for skill in installed {
-            var localHash = skill.contentHash
-            if localHash == nil {
-                localHash = try? SkillDirectoryHasher.hash(directory: ssotDirectory(for: skill.directory))
-                if let localHash {
-                    var backfilled = skill
-                    backfilled.contentHash = localHash
-                    try? await store.upsert(backfilled)
-                }
-            }
-            let remoteHash = remoteHashes[skill.id]
-            states.append(
-                SkillUpdateState(
-                    id: skill.id,
-                    name: skill.name,
-                    localHash: localHash,
-                    remoteHash: remoteHash,
-                    updateAvailable: remoteHash != nil && localHash != nil && remoteHash != localHash
-                )
-            )
-        }
-        return states.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-    }
-
-    /// Re-downloads a repository-backed skill and replaces its SSOT directory.
-    ///
-    /// A backup is taken first — same contract as uninstall — because the
-    /// replacement is destructive to anything the user edited in place. Apps
-    /// that had the skill enabled are re-materialized with the method they were
-    /// already using, so an app holding a managed *copy* sees the new content
-    /// rather than silently keeping the old one.
-    @discardableResult
-    public func update(_ id: SkillID) async throws -> Skill {
-        guard let existing = await store.skill(with: id) else { throw SkillError.notInstalled(id) }
-        // Replacing a linked skill's shared entry would write into the
-        // folder it links to.
-        guard !existing.isLinked else { throw SkillError.linkedSkillUnsupported(existing.directory) }
-        guard
-            case let .repo(owner, repo, _) = id,
-            let ref = SkillRepoRef(owner: owner, repo: repo, branch: existing.repoBranch)
-        else { throw SkillError.notRepositoryBacked(id) }
-
-        let staging = Self.temporaryDirectory(prefix: "update")
-        defer { try? FileManager.default.removeItem(at: staging) }
-        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
-
-        let (root, branch) = try await fetcher.downloadRepo(ref, into: staging)
-        let discovered = try fetcher.scanSkills(inRepoRoot: root, ref: ref, resolvedBranch: branch)
-        guard let match = Self.match(directory: existing.directory, in: discovered) else {
-            throw SkillError.updateSourceMissing(existing.directory)
-        }
-        guard SkillTreeScanner.isSkillDirectory(match.sourceRoot) else {
-            throw SkillError.missingSkillMD(existing.directory)
-        }
-
-        try backups.createBackup(of: existing.directory, skill: existing)
-
-        let destination = ssotDirectory(for: existing.directory)
-        guard SkillAppCatalog.isWriteAllowed(destination, homeDirectory: homeDirectory) else {
-            throw SkillError.writeOutsideAllowedRoots(destination.path)
-        }
-        try SkillFileSystem.replaceDirectory(at: destination, withCopyOf: match.sourceRoot)
-
-        var skill = existing
-        skill.name = match.name
-        skill.description = match.description
-        skill.repoBranch = branch
-        skill.contentHash = try SkillDirectoryHasher.hash(directory: destination)
-        skill.updatedAt = Date()
-        for (app, materialization) in existing.apps where app.supportsProjection {
-            skill.apps[app] = try engine.materialize(
-                skillDirectoryName: skill.directory,
-                into: app,
-                method: materialization.method,
-                recorded: materialization
-            )
-        }
-        try await store.upsert(skill)
-        return skill
     }
 
     // MARK: - Internals

@@ -48,7 +48,22 @@ final class SkillsManagerModel: ObservableObject {
     /// flip; written back only from the toolbar toggle, never per reload.
     @Published private(set) var showsBuiltIn: Bool
     @Published var searchText = ""
-    @Published private(set) var updateStates: [SkillID: SkillUpdateState] = [:]
+    @Published private(set) var updateStates: [SkillID: SkillUpdateState] = [:] {
+        didSet { recountUpdates() }
+    }
+    /// Upstream changes with nothing local to lose, and with local changes —
+    /// counted once per new set of results, never on a render.
+    @Published private(set) var updatesAvailableCount = 0
+    @Published private(set) var safeUpdateCount = 0
+    /// When the last update check finished (persisted by the service, so it
+    /// survives a relaunch). `nil` means never.
+    @Published private(set) var lastUpdateCheckAt: Date?
+    /// Mirrors `AppSettings.skillsPeriodicUpdateCheck`; written back only
+    /// from the toolbar toggle.
+    @Published private(set) var periodicUpdateCheck: Bool
+    /// The skill whose update is waiting on "Update Anyway" because its
+    /// shared copy has local changes, or an unknown baseline.
+    @Published var pendingUpdateConfirmation: Skill?
     @Published private(set) var busy: Set<String> = []
     /// Rows whose shared copy was edited outside Vibe Bar. Kept alongside
     /// `skills` and recomputed only when that list changes, so the header
@@ -105,6 +120,7 @@ final class SkillsManagerModel: ObservableObject {
         self.service = service
         self.searchClient = searchClient
         self.showsBuiltIn = settingsStore.settings.skillsShowBuiltIn
+        self.periodicUpdateCheck = settingsStore.settings.skillsPeriodicUpdateCheck
     }
 
     // MARK: - Derived
@@ -182,8 +198,17 @@ final class SkillsManagerModel: ObservableObject {
         updateStates[skill.id]
     }
 
-    var updatesAvailableCount: Int {
-        updateStates.values.count { $0.updateAvailable }
+    private func recountUpdates() {
+        let available = updateStates.values.count { $0.status.hasUpstreamChange }
+        let safe = updateStates.values.count { $0.status.updatesWithoutConfirmation }
+        if available != updatesAvailableCount { updatesAvailableCount = available }
+        if safe != safeUpdateCount { safeUpdateCount = safe }
+    }
+
+    func setPeriodicUpdateCheck(_ isOn: Bool) {
+        guard isOn != periodicUpdateCheck else { return }
+        periodicUpdateCheck = isOn
+        settingsStore.settings.skillsPeriodicUpdateCheck = isOn
     }
 
     func isBusy(_ key: String) -> Bool { busy.contains(key) }
@@ -433,14 +458,58 @@ final class SkillsManagerModel: ObservableObject {
         }
     }
 
+    /// The one place Skills goes online for updates on the user's behalf:
+    /// the toolbar button. Opening the page never does.
     func checkForUpdates() {
         perform(BusyKey.updates) { [self] in
             let states = await service.checkForUpdates()
-            updateStates = Dictionary(states.map { ($0.id, $0) }, uniquingKeysWith: { current, _ in current })
-            let available = states.count { $0.updateAvailable }
-            toast = available == 0
-                ? L10n.Workbench.Skills.Toast.allUpToDate
-                : L10n.Workbench.Skills.Toast.updatesAvailable(count: available)
+            await syncUpdateCheck(force: true)
+            let available = states.count { $0.status.hasUpstreamChange }
+            let unknown = states.count {
+                if case .unavailable = $0.status { return true }
+                return false
+            }
+            let rateLimited = states.contains {
+                if case .unavailable(.rateLimited) = $0.status { return true }
+                return false
+            }
+            if rateLimited {
+                toast = SkillUpdateStrings.rateLimited
+            } else if available > 0 {
+                toast = L10n.Workbench.Skills.Toast.updatesAvailable(count: available)
+            } else if unknown > 0 {
+                // Unknown is not "up to date", and saying so would be the
+                // one lie this feature exists not to tell.
+                toast = SkillUpdateStrings.checkIncomplete(count: unknown)
+            } else {
+                toast = L10n.Workbench.Skills.Toast.allUpToDate
+            }
+        }
+    }
+
+    /// Pulls the service's last check — including one the periodic checker
+    /// ran while the page was closed — when its revision moved. One actor
+    /// hop per reload; the results are only re-published when they changed.
+    private func syncUpdateCheck(force: Bool = false) async {
+        let revision = await service.lastUpdateCheckRevision()
+        guard force || revision != seenUpdateCheckRevision else { return }
+        let snapshot = await service.lastUpdateCheck()
+        seenUpdateCheckRevision = snapshot.revision
+        let states = Dictionary(snapshot.states.map { ($0.id, $0) }, uniquingKeysWith: { current, _ in current })
+        if states != updateStates { updateStates = states }
+        if snapshot.checkedAt != lastUpdateCheckAt { lastUpdateCheckAt = snapshot.checkedAt }
+    }
+
+    /// Updates every skill whose upstream moved and whose copy has no local
+    /// edits. Edited ones are left for the per-row confirmation.
+    func updateAllSafe() {
+        perform(BusyKey.updates) { [self] in
+            let result = await service.updateAllWithoutLocalChanges()
+            toast = SkillUpdateStrings.bulkUpdated(
+                updated: result.updated.count,
+                skipped: result.skippedForLocalChanges.count,
+                failed: result.failed.count
+            )
         }
     }
 
@@ -456,11 +525,33 @@ final class SkillsManagerModel: ObservableObject {
         }
     }
 
+    /// Updates without confirmation only when the last check proved nothing
+    /// local can be lost; otherwise asks first. The service re-checks either
+    /// way and refuses to replace local changes it finds, so a stale
+    /// verdict here can cost a click, never an edit.
     func updateSkill(_ skill: Skill) {
+        if let status = updateStates[skill.id]?.status, status.offersUpdate, !status.updatesWithoutConfirmation {
+            pendingUpdateConfirmation = skill
+            return
+        }
         let id = skill.id
         perform(BusyKey.skill(id)) { [self] in
-            let updated = try await service.update(id)
-            updateStates[id] = nil
+            do {
+                let updated = try await service.update(id)
+                toast = L10n.Workbench.Skills.Toast.updated(skill: updated.name)
+            } catch SkillError.localChangesWouldBeOverwritten {
+                toast = SkillUpdateStrings.updateNeedsConfirmation(skill: skill.name)
+                pendingUpdateConfirmation = skill
+            }
+        }
+    }
+
+    /// "Update Anyway": the service backs the local copy up, then replaces it.
+    func updateSkillOverwritingLocalChanges(_ skill: Skill) {
+        pendingUpdateConfirmation = nil
+        let id = skill.id
+        perform(BusyKey.skill(id)) { [self] in
+            let updated = try await service.update(id, overwritingLocalChanges: true)
             toast = L10n.Workbench.Skills.Toast.updated(skill: updated.name)
         }
     }
@@ -860,8 +951,10 @@ final class SkillsManagerModel: ObservableObject {
     }
 
     private var didPresentDemoCopies = false
+    private var seenUpdateCheckRevision = -1
 
     private func reloadSkills() async {
+        await syncUpdateCheck()
         let latest = await service.inventory()
         let counts = Dictionary(uniqueKeysWithValues: SkillAppTarget.managedHarnesses.map { ($0, latest.counts(for: $0)) })
         if counts != inventoryCounts { inventoryCounts = counts }

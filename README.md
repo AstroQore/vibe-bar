@@ -194,7 +194,10 @@ show a pause badge, while a skill still visible through another compatibility
 root shows a link badge instead of a false “off”. Right-click a harness dot to
 choose native enable/disable or projection removal. Install from a ZIP, adopt
 skills a CLI already has, discover more from a repository, and back up before
-anything is replaced.
+anything is replaced. **Check Updates** asks GitHub whether the repositories
+your skills came from have moved; an update always waits for your click, and a
+skill you edited locally is never overwritten without an explicit "Update
+Anyway" that backs your copy up first.
 
 The Workbench **Library** also shows shared skills added by other tools,
 including links to repository folders, with their source and agent availability.
@@ -564,7 +567,11 @@ audit metadata only. Derived state stays under:
   Keychain Vault; `eink_state.json` holds a hash of what was last drawn and
   the panel's last reported status.
 - The other things Vibe Bar sends out are narrow and each is yours to start:
-  a Skills search sends your query to `skills.sh`; enrolling a remote machine
+  a Skills search sends your query to `skills.sh`; Check Updates (or the
+  opt-in, off-by-default daily check) asks `api.github.com` and `github.com`
+  which commit each installed skill's repository is at and downloads only the
+  archives that moved, sending the repository name and branch and nothing
+  else; enrolling a remote machine
   posts its name and public keys; remote sync posts acknowledgement cursors to
   the Relay, which cannot read the payloads it carries. Provider refreshes
   send your own credentials to the providers you configured, and nothing else.

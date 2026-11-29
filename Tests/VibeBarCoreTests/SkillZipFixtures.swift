@@ -129,6 +129,8 @@ struct RawZipBuilder {
     var entries: [Entry] = []
     /// Lets a test claim more entries than it wrote.
     var entryCountOverride: UInt16?
+    /// The archive's global comment — where `git archive` puts the commit.
+    var comment = Data()
 
     func build() -> Data {
         var body = Data()
@@ -167,7 +169,8 @@ struct RawZipBuilder {
         archive += Self.u16(0) + Self.u16(0)
         archive += Self.u16(count) + Self.u16(count)
         archive += Self.u32(UInt32(central.count)) + Self.u32(centralOffset)
-        archive += Self.u16(0)
+        archive += Self.u16(UInt16(comment.count))
+        archive += comment
         return archive
     }
 
