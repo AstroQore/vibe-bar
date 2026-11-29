@@ -1,0 +1,290 @@
+import XCTest
+import SQLite3
+@testable import VibeBarCore
+
+/// The second batch of usage-accounting corrections: Codex usage records and
+/// thread tiers, Claude one-hour cache writes and cross-session copies,
+/// whole-request long-context pricing, Gemini's two sources, and request
+/// status.
+final class UsageAccountingCorrectionsTests: XCTestCase {
+    private let now = Date(timeIntervalSince1970: 1_790_784_000)
+    private var home: URL!
+
+    override func setUpWithError() throws {
+        home = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VibeBarAccounting-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        PricingResolver.testOverride = PricingHardcoded.fallback
+    }
+
+    override func tearDownWithError() throws {
+        PricingResolver.testOverride = nil
+        try? FileManager.default.removeItem(at: home)
+    }
+
+    private var stamp: String { ISO8601DateFormatter().string(from: now.addingTimeInterval(-600)) }
+
+    private func write(_ lines: [String], to relative: String) throws -> URL {
+        let url = home.appendingPathComponent(relative)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try (lines.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
+        return url
+    }
+
+    private func scan(_ tool: ToolType, sink: (any CostUsageEventSink)? = nil) async throws -> CostSnapshot {
+        let scanned = await CostUsageScanner.scan(tool: tool, homeDirectory: home.path, now: now, eventSink: sink)
+        return try XCTUnwrap(scanned)
+    }
+
+    // MARK: - Codex usage records (7)
+
+    /// A rollout with `token_usage_record`s is counted from them, one per
+    /// response: a response whose record has no `token_count` after it (the
+    /// turn ended, a compaction) still counts, and a repeated `response_id`
+    /// counts once.
+    func testCodexCountsEveryUsageRecordOnce() async throws {
+        func record(_ id: String, input: Int, cached: Int, output: Int) -> String {
+            #"{"timestamp":"\#(stamp)","type":"token_usage_record","payload":{"thread_id":"t","turn_id":"u","response_id":"\#(id)","usage":{"input_tokens":\#(input),"cached_input_tokens":\#(cached),"cache_write_input_tokens":0,"output_tokens":\#(output),"reasoning_output_tokens":0,"total_tokens":\#(input + output)}}}"#
+        }
+        func tokenCount(total: Int, last: Int) -> String {
+            #"{"timestamp":"\#(stamp)","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":\#(total),"cached_input_tokens":0,"output_tokens":0},"last_token_usage":{"input_tokens":\#(last),"cached_input_tokens":0,"output_tokens":0}}}}"#
+        }
+        _ = try write([
+            #"{"timestamp":"\#(stamp)","type":"turn_context","payload":{"model":"gpt-5"}}"#,
+            record("resp-1", input: 1_000, cached: 400, output: 10),
+            tokenCount(total: 1_000, last: 1_000),
+            record("resp-2", input: 2_000, cached: 0, output: 20),
+            record("resp-2", input: 2_000, cached: 0, output: 20)
+        ], to: ".codex/sessions/2026/09/30/rollout-2026-09-30T10-00-00-a.jsonl")
+        let sink = CollectingSink()
+        let snapshot = try await scan(.codex, sink: sink)
+        XCTAssertEqual(snapshot.allTimeTokens, 1_010 + 2_020)
+        let events = await sink.events.map(\.event)
+        XCTAssertEqual(events.count, 2)
+        XCTAssertEqual(events.first?.input, 600)
+        XCTAssertEqual(events.first?.cache, 400)
+    }
+
+    /// Without any tier in the rollout a request is undetermined: stored
+    /// with no tier and priced at the standard rate, whatever today's
+    /// config says.
+    func testCodexRequestWithoutATierIsUndeterminedAndStandardPriced() async throws {
+        try FileManager.default.createDirectory(at: home.appendingPathComponent(".codex"), withIntermediateDirectories: true)
+        try #"service_tier = "ultrafast""#.write(
+            to: home.appendingPathComponent(".codex/config.toml"), atomically: true, encoding: .utf8
+        )
+        _ = try write([
+            #"{"timestamp":"\#(stamp)","type":"turn_context","payload":{"model":"gpt-5"}}"#,
+            #"{"timestamp":"\#(stamp)","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000000,"cached_input_tokens":0,"output_tokens":0}}}}"#
+        ], to: ".codex/sessions/2026/09/30/rollout-2026-09-30T10-00-00-b.jsonl")
+        let sink = CollectingSink()
+        let snapshot = try await scan(.codex, sink: sink)
+        let standard = try XCTUnwrap(CostUsagePricing.codexCostUSD(
+            model: "gpt-5", inputTokens: 1_000_000, cachedInputTokens: 0, outputTokens: 0, serviceTier: "default"
+        ))
+        XCTAssertEqual(snapshot.allTimeCostUSD, standard, accuracy: 1e-9)
+        let events = await sink.events
+        XCTAssertEqual(events.map(\.event.serviceTier), [nil])
+    }
+
+    // MARK: - Claude one-hour cache writes (5)
+
+    func testClaudeOneHourCacheWritesCostTwiceTheInputRate() throws {
+        let entry = try XCTUnwrap(PricingHardcoded.fallback.providers.claude.models["claude-sonnet-4-5"])
+        let fiveMinute = CostUsagePricing.claudeCostUSD(
+            pricing: entry, inputTokens: 0, cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 100_000, outputTokens: 0, isFast: false
+        )
+        let split = CostUsagePricing.claudeCostUSD(
+            pricing: entry, inputTokens: 0, cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 100_000, outputTokens: 0, isFast: false,
+            cacheCreation1hInputTokens: 60_000
+        )
+        XCTAssertEqual(fiveMinute, entry.cacheCreation * 100_000, accuracy: 1e-9)
+        XCTAssertEqual(split, entry.cacheCreation * 40_000 + entry.input * 2 * 60_000, accuracy: 1e-9)
+    }
+
+    func testClaudeScanReadsTheOneHourWriteSplit() async throws {
+        let usage = #""usage":{"input_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":1000,"output_tokens":5,"cache_creation":{"ephemeral_5m_input_tokens":400,"ephemeral_1h_input_tokens":600}}"#
+        _ = try write([
+            #"{"type":"assistant","timestamp":"\#(stamp)","sessionId":"s","requestId":"req_1","message":{"id":"msg_1","model":"claude-sonnet-4-5",\#(usage)}}"#
+        ], to: ".claude/projects/p/s.jsonl")
+        let sink = CollectingSink()
+        _ = try await scan(.claude, sink: sink)
+        let collected = await sink.events
+        let event = try XCTUnwrap(collected.first)
+        XCTAssertEqual(event.event.cacheCreation1h, 600)
+        let entry = try XCTUnwrap(PricingHardcoded.fallback.providers.claude.models["claude-sonnet-4-5"])
+        let expected = 10 * entry.input + 400 * entry.cacheCreation + 600 * entry.input * 2 + 5 * entry.output
+        XCTAssertEqual(Double(event.costMicros ?? 0) / 1_000_000, expected, accuracy: 1e-6)
+    }
+
+    // MARK: - Claude copies across sessions (6)
+
+    /// A resumed session repeats the response it carried over: the cost
+    /// snapshot counts the response once.
+    func testClaudeResponseCopiedIntoAnotherSessionCountsOnce() async throws {
+        func line(_ session: String) -> String {
+            #"{"type":"assistant","timestamp":"\#(stamp)","sessionId":"\#(session)","requestId":"req_1","message":{"id":"msg_1","model":"claude-sonnet-4-5","usage":{"input_tokens":100,"output_tokens":10}}}"#
+        }
+        _ = try write([line("first")], to: ".claude/projects/p/first.jsonl")
+        _ = try write([line("resumed")], to: ".claude/projects/p/resumed.jsonl")
+        let snapshot = try await scan(.claude)
+        XCTAssertEqual(snapshot.allTimeTokens, 110)
+    }
+
+    /// Ledgers that stored each copy under its own session key are re-keyed
+    /// in place, once: the copies collapse to one row, no row is re-derived.
+    func testClaudeRowsAreRekeyedByMessageOnce() async throws {
+        let (ledger, directory) = try UsageLedgerFixtures.makeLedger("ClaudeRekey")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        for session in ["a", "b"] {
+            try await ledger.ingest(UsageLedgerFixtures.batch(
+                tool: .claude, path: "/Users/example/.claude/projects/p/\(session).jsonl", size: 1,
+                events: [UsageLedgerFixtures.priced(UsageLedgerFixtures.event(
+                    date: now, model: "claude-sonnet-4-5", input: 100, output: 0,
+                    sessionId: session, messageId: "msg_1", requestId: "req_1",
+                    isSidechain: false, pathRole: .parent, sourceKey: "src-\(session)"
+                ))]
+            ))
+        }
+        // Rewind to the old shape: one row per session, keys that differ.
+        try execute(directory, """
+            UPDATE usage_events SET dedupe_key = 'old-' || session_id;
+            INSERT INTO usage_events(tool, ts, day, model, fresh_input, session_id, message_id, request_id,
+                                     source_key, dedupe_key, is_sidechain, path_role)
+                SELECT tool, ts, day, model, fresh_input, 'b', message_id, request_id, 'src-b', 'old-b2', 0, 'parent'
+                  FROM usage_events LIMIT 1;
+            DELETE FROM ledger_meta WHERE key = '\(UsageEventLedger.claudeMessageKeyMigrationKey)';
+            """)
+        XCTAssertEqual(try ledgerRows(directory, "SELECT COUNT(*) FROM usage_events"), [["2"]])
+        let url = directory.appendingPathComponent("usage_events.sqlite3")
+        let upgraded = try UsageEventLedger(url: url)
+        try await upgraded.runReingestMigrationsIfNeeded()
+        XCTAssertEqual(try ledgerRows(directory, "SELECT session_id FROM usage_events"), [["a"]])
+        XCTAssertEqual(try ledgerRows(directory, "SELECT COUNT(*) FROM ingested_files WHERE tool = 'claude'"), [["0"]])
+        // Once.
+        try execute(directory, "UPDATE usage_events SET dedupe_key = 'old-again'")
+        let third = try UsageEventLedger(url: url)
+        try await third.runReingestMigrationsIfNeeded()
+        XCTAssertEqual(try ledgerRows(directory, "SELECT dedupe_key FROM usage_events"), [["old-again"]])
+    }
+
+    // MARK: - Gemini's two sources (10)
+
+    /// A request in both a chat file and the telemetry log counts once,
+    /// from the chat file; telemetry for a session no chat file holds still
+    /// counts.
+    func testGeminiTelemetryDuplicateOfAChatRequestIsDropped() async throws {
+        _ = try write([
+            #"{"sessionId":"shared-session","projectHash":"h"}"#,
+            #"{"id":"m1","type":"gemini","timestamp":"\#(stamp)","model":"gemini-2.5-flash","tokens":{"input":1000,"output":100,"cached":0,"thoughts":0,"tool":0,"total":1100}}"#
+        ], to: ".gemini/tmp/h/chats/session-1.jsonl")
+        func telemetry(_ session: String, input: Int) -> String {
+            #"{"timestamp":"\#(stamp)","body":"gemini_cli.api_response","attributes":{"event.name":"gemini_cli.api_response","session.id":"\#(session)","model":"gemini-2.5-flash","input_token_count":\#(input),"output_token_count":100,"cached_content_token_count":0,"prompt_id":"p"}}"#
+        }
+        _ = try write([telemetry("shared-session", input: 1_000), telemetry("telemetry-only", input: 500)],
+                      to: ".gemini/telemetry.log")
+        let snapshot = try await scan(.gemini)
+        XCTAssertEqual(snapshot.allTimeTokens, 1_100 + 600)
+    }
+
+    // MARK: - Request status (C)
+
+    /// A Grok turn that ended in an error is a failed request: no tokens, no
+    /// cost, out of every total, counted on its own and listed under a
+    /// failed-only filter.
+    func testGrokErroredTurnIsAFailedRequest() async throws {
+        let ms = Int64(now.addingTimeInterval(-600).timeIntervalSince1970 * 1000)
+        _ = try write([
+            #"{"method":"session/update","params":{"_meta":{"agentTimestampMs":\#(ms),"eventId":"ok"},"sessionId":"s","update":{"sessionUpdate":"turn_completed","stop_reason":"end_turn","usage":{"inputTokens":1000,"cachedReadTokens":0,"cacheCreationTokens":0,"outputTokens":10,"modelUsage":{"grok-build":{"inputTokens":1000,"cachedReadTokens":0,"cacheCreationTokens":0,"outputTokens":10}}}}}}"#,
+            #"{"method":"session/update","params":{"_meta":{"agentTimestampMs":\#(ms + 1000),"eventId":"bad"},"sessionId":"s","update":{"sessionUpdate":"turn_completed","stop_reason":"error","agent_result":"x"}}}"#
+        ], to: ".grok/sessions/c/s/updates.jsonl")
+        let (ledger, directory) = try UsageLedgerFixtures.makeLedger("GrokFailed")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let snapshot = try await scan(.grok, sink: ledger)
+        XCTAssertEqual(snapshot.allTimeTokens, 1_010)
+
+        let filter = UsageLedgerFixtures.wideFilter(around: now)
+        let summary = try await ledger.summary(filter)
+        XCTAssertEqual(summary.requests, 1)
+        XCTAssertEqual(summary.failedRequests, 1)
+        XCTAssertEqual(summary.realTotalTokens, 1_010)
+        XCTAssertEqual(summary.unpricedRequests, 0)
+
+        var failedOnly = filter
+        failedOnly.statuses = [.failed]
+        let page = try await ledger.requestPage(failedOnly, pageSize: 10)
+        XCTAssertEqual(page.rows.map(\.status), [.failed])
+        XCTAssertEqual(page.rows.first?.totalTokens, 0)
+        let models = try await ledger.modelStats(filter)
+        XCTAssertEqual(models.map(\.requests), [1])
+    }
+
+    /// Claude Code's refused-request message is a failed request.
+    func testClaudeApiErrorMessageIsAFailedRequest() async throws {
+        _ = try write([
+            #"{"type":"assistant","timestamp":"\#(stamp)","sessionId":"s","isApiErrorMessage":true,"message":{"id":"msg_err","model":"<synthetic>","usage":{"input_tokens":0,"output_tokens":0}}}"#
+        ], to: ".claude/projects/p/s.jsonl")
+        let (ledger, directory) = try UsageLedgerFixtures.makeLedger("ClaudeFailed")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let snapshot = try await scan(.claude, sink: ledger)
+        XCTAssertEqual(snapshot.allTimeTokens, 0)
+        let summary = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: now))
+        XCTAssertEqual(summary.requests, 0)
+        XCTAssertEqual(summary.failedRequests, 1)
+        XCTAssertEqual(summary.unpricedRequests, 0)
+    }
+
+    // MARK: - History correction v5
+
+    func testHistoryCorrectionFiveQueuesCodexClaudeAndAntigravity() async throws {
+        let url = home.appendingPathComponent("cost_history.json")
+        try #"{"schemaVersion":2,"calculationVersion":\#(CostUsagePricing.calculationVersion),"historyCorrectionVersion":4,"entries":[]}"#
+            .write(to: url, atomically: true, encoding: .utf8)
+        let store = CostHistoryStore(fileURL: url)
+        _ = await store.history(for: .codex)
+        await store.flushPendingWrites()
+        let raw = try String(contentsOf: url, encoding: .utf8)
+        for tool in ["codex", "claude", "antigravity"] {
+            XCTAssertTrue(raw.contains(#""\#(tool)""#), "\(tool) pending: \(raw)")
+        }
+        XCTAssertTrue(raw.contains(#""historyCorrectionVersion":5"#), raw)
+    }
+
+    // MARK: - Helpers
+
+    private func ledgerRows(_ directory: URL, _ sql: String) throws -> [[String]] {
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(directory.appendingPathComponent("usage_events.sqlite3").path, &db), SQLITE_OK)
+        let handle = try XCTUnwrap(db)
+        defer { sqlite3_close(handle) }
+        var statement: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(handle, sql, -1, &statement, nil), SQLITE_OK, sql)
+        let query = try XCTUnwrap(statement)
+        defer { sqlite3_finalize(query) }
+        var rows: [[String]] = []
+        while sqlite3_step(query) == SQLITE_ROW {
+            rows.append((0..<sqlite3_column_count(query)).map { column in
+                sqlite3_column_text(query, column).map { String(cString: $0) } ?? "NULL"
+            })
+        }
+        return rows
+    }
+
+    private func execute(_ directory: URL, _ sql: String) throws {
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(directory.appendingPathComponent("usage_events.sqlite3").path, &db), SQLITE_OK)
+        let handle = try XCTUnwrap(db)
+        defer { sqlite3_close(handle) }
+        XCTAssertEqual(sqlite3_exec(handle, sql, nil, nil, nil), SQLITE_OK, String(cString: sqlite3_errmsg(handle)))
+    }
+}
+
+private actor CollectingSink: CostUsageEventSink {
+    private(set) var events: [PricedUsageEvent] = []
+
+    func consume(_ batch: UsageEventFileBatch) async {
+        events.append(contentsOf: batch.events)
+    }
+}

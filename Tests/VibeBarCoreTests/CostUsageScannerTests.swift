@@ -488,7 +488,9 @@ final class CostUsageScannerTests: XCTestCase {
         XCTAssertFalse(CostUsageScanner.codexFastServiceTier(homeDirectory: home.path))
     }
 
-    func testCodexScanAppliesConfiguredFastTierMultiplier() async throws {
+    /// The tier a request is priced at is the one its thread ran on
+    /// (`thread_settings_applied`), never today's `config.toml`.
+    func testCodexScanPricesTheThreadTierNotTheConfiguredOne() async throws {
         PricingResolver.testOverride = PricingHardcoded.fallback
         defer { PricingResolver.testOverride = nil }
         let fileManager = FileManager.default
@@ -501,11 +503,12 @@ final class CostUsageScannerTests: XCTestCase {
             let codex = home.appendingPathComponent(".codex", isDirectory: true)
             let sessions = codex.appendingPathComponent("sessions", isDirectory: true)
             try fileManager.createDirectory(at: sessions, withIntermediateDirectories: true)
-            if fast {
-                try #"service_tier = "fast""#
-                    .write(to: codex.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
-            }
-            try codexTokenCountLine(timestamp: now, model: "gpt-5.5", input: 1_000_000, cached: 0, output: 100_000)
+            // Today's config says fast either way; only the thread's own
+            // settings decide.
+            try #"service_tier = "fast""#
+                .write(to: codex.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
+            let settings = #"{"timestamp":"2025-11-05T10:00:00.000Z","type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"t","thread_settings":{"model":"gpt-5.5","service_tier":"\#(fast ? "fast" : "default")"}}}"#
+            try (settings + "\n" + codexTokenCountLine(timestamp: now, model: "gpt-5.5", input: 1_000_000, cached: 0, output: 100_000))
                 .write(to: sessions.appendingPathComponent("session.jsonl"), atomically: true, encoding: .utf8)
             let snapshot = await CostUsageScanner.scan(tool: .codex, homeDirectory: home.path, now: now)
             return try XCTUnwrap(snapshot?.modelBreakdowns.first?.costUSD)

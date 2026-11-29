@@ -66,6 +66,14 @@ public struct CostUsageScanCache: Codable, Sendable {
         /// the usage ledger marks such rows so a pricing revision never
         /// overwrites them. `nil` for every harness that reports no cost.
         public let reportedCostUSD: Double?
+        /// The one-hour part of `cacheCreation` (Claude's
+        /// `usage.cache_creation.ephemeral_1h_input_tokens`), billed at a
+        /// higher rate than a five-minute write. `nil` when the log has no
+        /// split — every write is then a five-minute one.
+        public let cacheCreation1h: Int?
+        /// Whether the request succeeded, when the harness says so; `nil` =
+        /// unknown. A failed request carries no tokens.
+        public let requestStatus: UsageRequestStatus?
 
         private enum CodingKeys: String, CodingKey {
             case date, model, modelFallback, input, output, cache, cacheCreation
@@ -73,6 +81,8 @@ public struct CostUsageScanCache: Codable, Sendable {
             case serviceTier, harness, projectPath
             case timing = "rt"
             case reportedCostUSD = "rc"
+            case cacheCreation1h = "c1h"
+            case requestStatus = "st"
         }
 
         public init(
@@ -95,9 +105,13 @@ public struct CostUsageScanCache: Codable, Sendable {
             requestStartedAt: Date? = nil,
             firstBlockAt: Date? = nil,
             completedAt: Date? = nil,
-            reportedCostUSD: Double? = nil
+            reportedCostUSD: Double? = nil,
+            cacheCreation1h: Int? = nil,
+            requestStatus: UsageRequestStatus? = nil
         ) {
             self.date = date
+            self.cacheCreation1h = cacheCreation1h.map { max(0, $0) }
+            self.requestStatus = requestStatus
             self.reportedCostUSD = reportedCostUSD.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
             self.model = model
             self.modelFallback = modelFallback
@@ -161,7 +175,9 @@ public struct CostUsageScanCache: Codable, Sendable {
                 requestStartedAt: requestStartedAt,
                 firstBlockAt: firstBlockAt,
                 completedAt: completedAt,
-                reportedCostUSD: reportedCostUSD
+                reportedCostUSD: reportedCostUSD,
+                cacheCreation1h: cacheCreation1h,
+                requestStatus: requestStatus
             )
         }
     }

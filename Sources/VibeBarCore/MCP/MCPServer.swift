@@ -786,7 +786,8 @@ extension MCPArguments {
             range: DateInterval(start: start, end: end),
             tools: try optionalEnumList("tools", ToolType.self),
             harnesses: try optionalEnumList("harnesses", Harness.self),
-            models: try optionalStringList("models")
+            models: try optionalStringList("models"),
+            statuses: try optionalEnumList("statuses", UsageRequestStatusFilter.self)
         )
     }
 }
@@ -796,7 +797,8 @@ extension UsageQueryFilter {
         MCPUsageFiltersDTO(
             tools: tools?.map(\.rawValue),
             harnesses: harnesses?.map(\.rawValue),
-            models: models
+            models: models,
+            statuses: statuses?.map(\.rawValue)
         )
     }
 }

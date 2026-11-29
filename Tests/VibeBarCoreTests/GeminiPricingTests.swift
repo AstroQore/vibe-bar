@@ -37,15 +37,16 @@ final class GeminiPricingTests: XCTestCase {
     }
 
     func testTieredProAboveThreshold() throws {
-        // gemini-2.5-pro: input $1.25/M ≤200K, $2.50/M >200K.
-        // 300K input → 200K * 1.25 + 100K * 2.50 = 0.25 + 0.25 = 0.50
+        // gemini-2.5-pro: input $1.25/M ≤200K, $2.50/M >200K, and Google bills
+        // a prompt over 200K whole at the higher rate:
+        // 300K input → 300K * 2.50 = 0.75
         let cost = try XCTUnwrap(CostUsagePricing.geminiCostUSD(
             model: "gemini-2.5-pro",
             inputTokens: 300_000,
             cacheReadInputTokens: 0,
             outputTokens: 0
         ))
-        XCTAssertEqual(cost, 0.50, accuracy: 1e-6)
+        XCTAssertEqual(cost, 0.75, accuracy: 1e-6)
     }
 
     func testCacheReadIsCheaperThanFreshInput() throws {

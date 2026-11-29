@@ -301,7 +301,9 @@ public actor UsageEventLedger: CostUsageEventSink {
                 dedupe_key TEXT NOT NULL UNIQUE,
                 duration_ms INTEGER,
                 first_token_ms INTEGER,
-                cost_source TEXT
+                cost_source TEXT,
+                cache_creation_1h INTEGER,
+                status TEXT
             );
             CREATE INDEX IF NOT EXISTS usage_events_tool_ts_idx ON usage_events(tool, ts);
             CREATE INDEX IF NOT EXISTS usage_events_ts_id_idx ON usage_events(ts DESC, id DESC);
@@ -378,6 +380,17 @@ public actor UsageEventLedger: CostUsageEventSink {
         if !hasCostSource,
            sqlite3_exec(database, "ALTER TABLE usage_events ADD COLUMN cost_source TEXT", nil, nil, nil) != SQLITE_OK {
             throw UsageLedgerError.open
+        }
+        // Same for the one-hour cache-write split and the request status:
+        // nullable, detail-only, filled as sources are re-read.
+        for (column, type) in [("cache_creation_1h", "INTEGER"), ("status", "TEXT")] {
+            guard let has = hasColumn(database, table: "usage_events", column: column) else {
+                throw UsageLedgerError.open
+            }
+            if !has,
+               sqlite3_exec(database, "ALTER TABLE usage_events ADD COLUMN \(column) \(type)", nil, nil, nil) != SQLITE_OK {
+                throw UsageLedgerError.open
+            }
         }
         // Harness first: the Cursor migration below writes `usage_daily_rollups`
         // through its primary key, and that key only gains `harness` here.
@@ -1047,7 +1060,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                 // into `usage_daily_rollups`; re-inserting them would double
                 // count every historical day on the next full re-scan.
                 if let floor, day <= floor {
-                    if stagesRollups || tracksFoldedShare, let sourceKey {
+                    if stagesRollups || tracksFoldedShare, let sourceKey, event.requestStatus != .failed {
                         let key = StagedRollupKey(
                             source: sourceKey, day: day,
                             harness: harness?.rawValue ?? "", model: event.model
@@ -1095,7 +1108,9 @@ public actor UsageEventLedger: CostUsageEventSink {
                     .text(key),
                     event.durationMs.map(Binding.integer) ?? .null,
                     event.firstTokenMs.map(Binding.integer) ?? .null,
-                    event.reportedCostUSD == nil ? .null : .text(Self.reportedCostSource)
+                    event.reportedCostUSD == nil ? .null : .text(Self.reportedCostSource),
+                    event.cacheCreation1h.map { Binding.integer(Int64($0)) } ?? .null,
+                    event.requestStatus.map { Binding.text($0.rawValue) } ?? .null
                 ]
                 sqlite3_reset(statement)
                 sqlite3_clear_bindings(statement)
@@ -1191,8 +1206,8 @@ public actor UsageEventLedger: CostUsageEventSink {
                tool, ts, day, model, harness, project, fresh_input, output, cache_read, cache_creation,
                cost_micros, session_id, message_id, request_id, service_tier,
                is_sidechain, path_role, source_key, dedupe_key, duration_ms, first_token_ms,
-               cost_source
-           ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               cost_source, cache_creation_1h, status
+           ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(dedupe_key) DO UPDATE SET
                tool = excluded.tool,
                ts = excluded.ts,
@@ -1214,7 +1229,9 @@ public actor UsageEventLedger: CostUsageEventSink {
                source_key = excluded.source_key,
                duration_ms = excluded.duration_ms,
                first_token_ms = excluded.first_token_ms,
-               cost_source = excluded.cost_source
+               cost_source = excluded.cost_source,
+               cache_creation_1h = excluded.cache_creation_1h,
+               status = excluded.status
            WHERE
                (
                    excluded.tool = 'cursor'
@@ -1246,7 +1263,16 @@ public actor UsageEventLedger: CostUsageEventSink {
                        OR excluded.cache_creation IS NOT usage_events.cache_creation
                        OR excluded.cost_micros IS NOT usage_events.cost_micros
                        OR excluded.cost_source IS NOT usage_events.cost_source
+                       OR excluded.cache_creation_1h IS NOT usage_events.cache_creation_1h
+                       OR excluded.status IS NOT usage_events.status
                    )
+               )
+            OR (
+                   (
+                       excluded.cache_creation_1h IS NOT usage_events.cache_creation_1h
+                       OR excluded.status IS NOT usage_events.status
+                   )
+                   AND COALESCE(excluded.source_key, '') = COALESCE(usage_events.source_key, '')
                )
             OR (
                    excluded.project IS NOT usage_events.project
@@ -1298,18 +1324,9 @@ public actor UsageEventLedger: CostUsageEventSink {
         cacheCreation: Int64
     ) -> String {
         if tool == .claude,
-           let sessionId = event.sessionId,
            let messageId = event.messageId,
            let requestId = event.requestId {
-            // `Binding.text` uses SQLite's NUL-terminated form. Keeping the
-            // scanner's in-memory `\0` separator here would therefore persist
-            // only `m:<sessionId>` and collapse an entire Claude session into
-            // one request. Hash the length-delimited tuple into a printable,
-            // fixed-width key instead.
-            let tuple = [sessionId, messageId, requestId]
-                .map { "\($0.utf8.count):\($0)" }
-                .joined(separator: "|")
-            return PrivacyPreservingHash.fileComponent(prefix: "cm-v3", rawValue: tuple)
+            return Self.claudeDedupeKey(messageId: messageId, requestId: requestId)
         }
         if tool == .cursor,
            let sourceKey = event.sourceKey,
@@ -1337,6 +1354,19 @@ public actor UsageEventLedger: CostUsageEventSink {
             String(freshInput), String(output), String(cacheRead), String(cacheCreation)
         ].joined(separator: "|")
         return "f:" + PrivacyPreservingHash.fileComponent(prefix: "ue-v1", rawValue: seed)
+    }
+
+    /// One API response, wherever a transcript copied it: Claude mints the
+    /// message and request ids, so a session resumed, forked or compacted
+    /// into another file repeats them for the same billed response. Keyed
+    /// without the session, the copies meet on one row, and
+    /// `insertEventSQL`'s preference order picks the one that stays — the
+    /// same choice whatever order the files are read in.
+    static func claudeDedupeKey(messageId: String, requestId: String) -> String {
+        let tuple = [messageId, requestId]
+            .map { "\($0.utf8.count):\($0)" }
+            .joined(separator: "|")
+        return PrivacyPreservingHash.fileComponent(prefix: "cm-v4", rawValue: tuple)
     }
 
     private func storedFingerprint(
@@ -1473,6 +1503,19 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// next scan re-send the telemetry log, whose replaced batch removes the
     /// duplicates.
     static let geminiDualSourceKey = "gemini_dual_source_v1"
+    /// Codex counted from `token_usage_record` and priced at the tier the
+    /// thread ran on (`CostUsageScanner.codexParserVersion` 2). The parse
+    /// changes but the rollouts do not, so their fingerprints are dropped
+    /// for the ledger to take the re-read; source replacement swaps the rows.
+    static let codexUsageRecordKey = "codex_usage_record_v1"
+    /// Grok turns that ended in an error become failed requests
+    /// (`grokParserVersion` 2); same reason to drop the fingerprints.
+    static let requestStatusKey = "request_status_v1"
+    /// Every stored cost is recomputed once with this release's pricing
+    /// rules — long-context tiers billed per whole request, one-hour Claude
+    /// cache writes, AntiGravity at its Gemini / Claude list prices — by
+    /// forgetting the pricing revision the ledger was last priced at.
+    static let pricingRulesKey = "pricing_rules_v2"
 
     /// The rows each one-time re-ingest drops: one tool's rows that predate
     /// `source_key`, which no source can replace.
@@ -1503,6 +1546,10 @@ public actor UsageEventLedger: CostUsageEventSink {
         ReingestMigration(key: devinSessionKeyReingestKey, tool: .devin,
                           dropsUnsourcedRows: true, rebuildsRollups: false),
         ReingestMigration(key: geminiDualSourceKey, tool: .gemini,
+                          dropsUnsourcedRows: false, rebuildsRollups: false),
+        ReingestMigration(key: codexUsageRecordKey, tool: .codex,
+                          dropsUnsourcedRows: false, rebuildsRollups: false),
+        ReingestMigration(key: requestStatusKey + ":grok", tool: .grok,
                           dropsUnsourcedRows: false, rebuildsRollups: false)
     ]
     private var didCheckReingestMigrations = false
@@ -1526,6 +1573,21 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// launch. It runs on the actor, before the first ingest.
     func runReingestMigrationsIfNeeded() throws {
         guard !didCheckReingestMigrations, let database else { return }
+        try rekeyClaudeRowsByMessageIfNeeded()
+        if Self.storedMetaValue(database, Self.pricingRulesKey) == nil {
+            try execute("BEGIN IMMEDIATE")
+            do {
+                try run("DELETE FROM ledger_meta WHERE key = ?", [.text(Self.pricingRevisionKey)])
+                try run(
+                    "INSERT INTO ledger_meta(key, value) VALUES(?, '1') ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    [.text(Self.pricingRulesKey)]
+                )
+                try execute("COMMIT")
+            } catch {
+                try? execute("ROLLBACK")
+                throw error
+            }
+        }
         for migration in Self.reingestMigrations
         where Self.storedMetaValue(database, migration.key) == nil {
             try execute("BEGIN IMMEDIATE")
@@ -1573,6 +1635,91 @@ public actor UsageEventLedger: CostUsageEventSink {
             }
         }
         didCheckReingestMigrations = true
+    }
+
+    /// Claude rows were keyed by (session, message, request), so a response
+    /// a resumed, forked or compacted session copied into its own file was
+    /// stored — and billed — once per session. Re-key every row by
+    /// (message, request) in place: where copies now share a key, the
+    /// preferred one stays (`insertEventSQL`'s order: not a sidechain, the
+    /// parent transcript, the smaller source key, then the older row) and
+    /// the others go. Nothing is re-derived, so no row whose transcript is
+    /// gone is lost. Claude's fingerprints are dropped too, so the next scan
+    /// re-reads every transcript for the one-hour cache-write split and the
+    /// refused requests (`CostUsageScanner.claudeParserVersion` 1). One
+    /// transaction with its marker; it runs once.
+    static let claudeMessageKeyMigrationKey = "claude_message_key_v1"
+
+    private func rekeyClaudeRowsByMessageIfNeeded() throws {
+        guard let database, Self.storedMetaValue(database, Self.claudeMessageKeyMigrationKey) == nil else { return }
+        struct Row {
+            let id: Int64
+            let sidechain: Bool
+            let parent: Bool
+            let source: String
+        }
+        try execute("BEGIN IMMEDIATE")
+        do {
+            var groups: [String: [Row]] = [:]
+            let select = try prepare(
+                """
+                SELECT id, message_id, request_id, COALESCE(is_sidechain, 0),
+                       COALESCE(path_role, 'parent'), COALESCE(source_key, '')
+                  FROM usage_events
+                 WHERE tool = 'claude' AND message_id IS NOT NULL AND request_id IS NOT NULL
+                """
+            )
+            do {
+                defer { sqlite3_finalize(select) }
+                while true {
+                    let step = sqlite3_step(select)
+                    if step == SQLITE_DONE { break }
+                    guard step == SQLITE_ROW else { throw UsageLedgerError.statement }
+                    guard let message = columnText(select, 1), let request = columnText(select, 2) else { continue }
+                    groups[Self.claudeDedupeKey(messageId: message, requestId: request), default: []].append(Row(
+                        id: sqlite3_column_int64(select, 0),
+                        sidechain: sqlite3_column_int64(select, 3) != 0,
+                        parent: columnText(select, 4) == "parent",
+                        source: columnText(select, 5) ?? ""
+                    ))
+                }
+            }
+            let delete = try prepare("DELETE FROM usage_events WHERE id = ?")
+            defer { sqlite3_finalize(delete) }
+            let update = try prepare("UPDATE usage_events SET dedupe_key = ? WHERE id = ?")
+            defer { sqlite3_finalize(update) }
+            var removed = 0
+            for (key, rows) in groups {
+                let ordered = rows.sorted {
+                    ($0.sidechain ? 1 : 0, $0.parent ? 0 : 1, $0.source, $0.id)
+                        < ($1.sidechain ? 1 : 0, $1.parent ? 0 : 1, $1.source, $1.id)
+                }
+                for loser in ordered.dropFirst() {
+                    sqlite3_reset(delete)
+                    sqlite3_clear_bindings(delete)
+                    bind(.integer(loser.id), at: 1, to: delete)
+                    guard sqlite3_step(delete) == SQLITE_DONE else { throw UsageLedgerError.statement }
+                    removed += 1
+                }
+                sqlite3_reset(update)
+                sqlite3_clear_bindings(update)
+                bindAll([.text(key), .integer(ordered[0].id)], to: update)
+                guard sqlite3_step(update) == SQLITE_DONE else { throw UsageLedgerError.statement }
+            }
+            try run("DELETE FROM ingested_files WHERE tool = ?", [.text(ToolType.claude.rawValue)])
+            try run(
+                """
+                INSERT INTO ledger_meta(key, value) VALUES(?, '1')
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                [.text(Self.claudeMessageKeyMigrationKey)]
+            )
+            try execute("COMMIT")
+            if removed > 0 { contentRevisionValue &+= 1 }
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
     }
 
     // MARK: - Rollup rebuild
@@ -1733,7 +1880,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                   COALESCE(SUM(cost_micros), 0),
                   SUM(CASE WHEN cost_micros IS NULL THEN 1 ELSE 0 END)
              FROM usage_events
-            WHERE day < ? AND source_key IS NOT NULL
+            WHERE day < ? AND source_key IS NOT NULL AND \(succeededOrUnknownSQL)
               AND tool IN (\(foldedSourceTools.map { "'\($0.rawValue)'" }.sorted().joined(separator: ", ")))
               AND tool NOT IN \(rebuildingToolsSQL)
             GROUP BY tool, source_key, day, COALESCE(harness, \(defaultHarnessCaseSQL())), model
@@ -2089,6 +2236,11 @@ public actor UsageEventLedger: CostUsageEventSink {
         }
     }
 
+    /// A row that is not a failed request. Failed requests carry no tokens
+    /// and no bill; they live in the detail rows only and are left out of
+    /// every total, rollup and request count except their own.
+    static let succeededOrUnknownSQL = "(status IS NULL OR status <> 'failed')"
+
     /// The tools with a pending rollup rebuild, as a subquery.
     private static let rebuildingToolsSQL = """
         (SELECT substr(key, \(rollupRebuildPendingPrefix.count + 1)) FROM ledger_meta
@@ -2105,7 +2257,8 @@ public actor UsageEventLedger: CostUsageEventSink {
                   COALESCE(SUM(cache_read), 0), COALESCE(SUM(cache_creation), 0),
                   COALESCE(SUM(cost_micros), 0),
                   SUM(CASE WHEN cost_micros IS NULL THEN 1 ELSE 0 END)
-             FROM usage_events WHERE day < ? AND tool NOT IN \(rebuildingToolsSQL)
+             FROM usage_events
+            WHERE day < ? AND tool NOT IN \(rebuildingToolsSQL) AND \(succeededOrUnknownSQL)
             GROUP BY day, tool, COALESCE(harness, \(defaultHarnessCaseSQL())), model
            ON CONFLICT(day, tool, harness, model) DO UPDATE SET
                requests = usage_daily_rollups.requests + excluded.requests,
@@ -2172,6 +2325,9 @@ public actor UsageEventLedger: CostUsageEventSink {
     public func repriceForPricingRevision(
         _ revision: String
     ) async throws -> [PricingRevisionCostChange]? {
+        // A migration may forget the last revision so every row is priced
+        // again under new rules; it has to run before the revision is read.
+        try runReingestMigrationsIfNeeded()
         let stored = try scalarText(
             "SELECT value FROM ledger_meta WHERE key = ?",
             [.text(Self.pricingRevisionKey)]
@@ -2201,6 +2357,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                     // A cost the harness reported (Grok's `costUsdTicks`) is
                     // the bill itself; no price table revises it.
                     if row.costSource == Self.reportedCostSource { continue }
+                    if row.status == UsageRequestStatus.failed.rawValue { continue }
                     let micros = costMicros(for: row)
                     record(row, from: row.costMicros, to: micros)
                     let costBinding: Binding = if let micros {
@@ -2301,6 +2458,10 @@ public actor UsageEventLedger: CostUsageEventSink {
         let sourceKey: String?
         /// `cost_source`; `reported` rows are never repriced.
         var costSource: String? = nil
+        /// The one-hour part of `cacheCreation`, when the row has the split.
+        var cacheCreation1h: Int64? = nil
+        /// `status`; a failed request is never repriced.
+        var status: String? = nil
         /// Stored cost before repricing; `nil` when unpriced. Rollup rows
         /// are only read when fully unpriced, so theirs is always `nil`.
         let costMicros: Int64?
@@ -2312,7 +2473,8 @@ public actor UsageEventLedger: CostUsageEventSink {
         let statement = try prepare(
             """
             SELECT id, day, tool, model, fresh_input, output,
-                   cache_read, cache_creation, service_tier, source_key, cost_micros, cost_source
+                   cache_read, cache_creation, service_tier, source_key, cost_micros, cost_source,
+                   cache_creation_1h, status
               FROM usage_events WHERE id > ? ORDER BY id LIMIT ?
             """
         )
@@ -2338,6 +2500,9 @@ public actor UsageEventLedger: CostUsageEventSink {
                 serviceTier: columnText(statement, 8),
                 sourceKey: columnText(statement, 9),
                 costSource: columnText(statement, 11),
+                cacheCreation1h: sqlite3_column_type(statement, 12) == SQLITE_NULL
+                    ? nil : sqlite3_column_int64(statement, 12),
+                status: columnText(statement, 13),
                 costMicros: sqlite3_column_type(statement, 10) == SQLITE_NULL
                     ? nil : sqlite3_column_int64(statement, 10)
             ))
@@ -2408,7 +2573,8 @@ public actor UsageEventLedger: CostUsageEventSink {
                 cacheReadInputTokens: cacheRead,
                 cacheCreationInputTokens: cacheCreation,
                 outputTokens: output,
-                isFast: isFast
+                isFast: isFast,
+                cacheCreation1hInputTokens: Int(clamping: row.cacheCreation1h ?? 0)
             )
         case .gemini:
             CostUsagePricing.geminiCostUSD(
@@ -2550,6 +2716,17 @@ public actor UsageEventLedger: CostUsageEventSink {
             }
         }
 
+        // Failed requests in range, whatever statuses the filter keeps:
+        // always reported beside the totals, never inside them.
+        var failedFilter = filter
+        failedFilter.statuses = [.failed]
+        let failed = detailPredicate(failedFilter)
+        let failedStatement = try prepare("SELECT COUNT(*) FROM usage_events WHERE \(failed.sql)")
+        defer { sqlite3_finalize(failedStatement) }
+        bindAll(failed.bindings, to: failedStatement)
+        let failedRequests = sqlite3_step(failedStatement) == SQLITE_ROW
+            ? Int(sqlite3_column_int64(failedStatement, 0)) : 0
+
         return UsageSummaryMetrics(
             requests: requests,
             unpricedRequests: unpriced,
@@ -2557,7 +2734,8 @@ public actor UsageEventLedger: CostUsageEventSink {
             freshInput: freshInput,
             output: output,
             cacheRead: cacheRead,
-            cacheCreation: cacheCreation
+            cacheCreation: cacheCreation,
+            failedRequests: failedRequests
         )
     }
 
@@ -2887,7 +3065,7 @@ public actor UsageEventLedger: CostUsageEventSink {
             """
             SELECT id, tool, ts, model, fresh_input, output, cache_read, cache_creation,
                    cost_micros, service_tier, session_id, source_key, harness,
-                   duration_ms, first_token_ms
+                   duration_ms, first_token_ms, status
               FROM usage_events WHERE \(detail.sql)\(keyset)
              ORDER BY ts DESC, id DESC LIMIT ?
             """
@@ -2944,7 +3122,8 @@ public actor UsageEventLedger: CostUsageEventSink {
                     durationMs: sqlite3_column_type(statement, 13) == SQLITE_NULL
                         ? nil : sqlite3_column_int64(statement, 13),
                     firstTokenMs: sqlite3_column_type(statement, 14) == SQLITE_NULL
-                        ? nil : sqlite3_column_int64(statement, 14)
+                        ? nil : sqlite3_column_int64(statement, 14),
+                    status: columnText(statement, 15).flatMap(UsageRequestStatus.init(rawValue:))
                 )
             )
         }
@@ -3158,7 +3337,7 @@ public actor UsageEventLedger: CostUsageEventSink {
         let clause = " WHERE " + clauses.joined(separator: " AND ")
         let statement = try prepare(
             """
-            SELECT model FROM usage_events\(clause)
+            SELECT model FROM usage_events\(clause) AND \(Self.succeededOrUnknownSQL)
             UNION
             SELECT model FROM usage_daily_rollups\(clause)
             ORDER BY 1
@@ -3233,7 +3412,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                    COALESCE(SUM(fresh_input + output + cache_read + cache_creation), 0),
                    COALESCE(SUM(cost_micros), 0),
                    COALESCE(SUM(CASE WHEN cost_micros IS NULL THEN 1 ELSE 0 END), 0)
-              FROM usage_events WHERE \(clauses.joined(separator: " AND "))
+              FROM usage_events WHERE \(clauses.joined(separator: " AND ")) AND \(Self.succeededOrUnknownSQL)
             """
         )
         defer { sqlite3_finalize(statement) }
@@ -3407,6 +3586,15 @@ public actor UsageEventLedger: CostUsageEventSink {
             .integer(Int64(filter.range.start.timeIntervalSince1970.rounded(.down))),
             .integer(Int64(filter.range.end.timeIntervalSince1970.rounded(.up)))
         ]
+        // Without a status filter a failed request is in no total; with one,
+        // exactly the asked statuses are (`nil` status = unknown).
+        if let statuses = filter.statuses {
+            if statuses.isEmpty { return Predicate(sql: "0", bindings: []) }
+            clauses.append("COALESCE(status, '') IN (\(placeholders(statuses.count)))")
+            bindings.append(contentsOf: statuses.map { .text($0.storedValue) })
+        } else {
+            clauses.append(Self.succeededOrUnknownSQL)
+        }
         if let tools = filter.tools {
             clauses.append("tool IN (\(placeholders(tools.count)))")
             bindings.append(contentsOf: tools.map { .text($0.rawValue) })
@@ -3427,6 +3615,10 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// does not see that day's rollup — which is correct, because a partial
     /// day cannot be reconstructed from a daily total.
     private func rollupPredicate(_ filter: UsageQueryFilter) -> Predicate? {
+        // A rollup holds no failed requests and cannot tell succeeded from
+        // unknown ones, so it answers only for a filter that takes both.
+        if let statuses = filter.statuses,
+           !(statuses.contains(.succeeded) && statuses.contains(.unknown)) { return nil }
         if filter.tools?.isEmpty == true
             || filter.harnesses?.isEmpty == true
             || filter.models?.isEmpty == true { return nil }
@@ -3823,7 +4015,7 @@ extension UsageEventLedger {
                    COALESCE(SUM(cost_micros), 0),
                    COALESCE(SUM(CASE WHEN cost_micros IS NULL THEN 1 ELSE 0 END), 0),
                    COALESCE(MAX(\(promptSQL)), 0), COUNT(DISTINCT ts / \(activity)), MAX(project)
-              FROM usage_events WHERE session_id IS NOT NULL
+              FROM usage_events WHERE session_id IS NOT NULL AND \(Self.succeededOrUnknownSQL)
              GROUP BY 1, 2, 3
             """,
             []
@@ -3883,7 +4075,8 @@ extension UsageEventLedger {
         try forEachDashboardRow(
             """
             SELECT session_id, tool, harness, model, COUNT(*)
-              FROM usage_events WHERE session_id IS NOT NULL AND TRIM(model) <> ''
+              FROM usage_events
+             WHERE session_id IS NOT NULL AND TRIM(model) <> '' AND \(Self.succeededOrUnknownSQL)
              GROUP BY 1, 2, 3, 4
             """,
             []
