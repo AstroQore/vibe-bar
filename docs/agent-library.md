@@ -2,7 +2,7 @@
 
 The Workbench's Library occupies the existing Skills navigation position.
 Its sidebar rows manage Skills, MCP servers, AGENTS.md, and agents & commands
-(subagents, slash commands and a read-only hooks list).
+(subagents, slash commands and hooks).
 
 The design was informed by [Magpie's Library](https://github.com/yetone/magpie/tree/4f01baa65f23bf610df4ee849f0b3848d459174b/internal/library):
 show the resource source, agent assignments, and the ownership of each change.
@@ -79,6 +79,13 @@ Conflicts, unsupported conversion, and changed targets produce actionable
 messages. Configuration is separate from network health: opening Library
 does not start a command or perform an MCP handshake.
 
+Below the Library's own servers, *Loaded by the agent* lists the MCP servers
+that agents' plugins bring (Claude Code, Codex and Antigravity plugins) with
+the agent, the plugin and the transport. These rows have no circles and no
+editor: the agent loads them itself, and Vibe Bar never reads their URLs,
+headers, environment or tokens. The Skills page shows plugin skills the
+same way, under its built-in rows.
+
 ## AGENTS.md
 
 The shared source is `~/.agents/AGENTS.md`. A missing source opens an empty
@@ -91,7 +98,19 @@ Codex override precedence is shown when an active AGENTS.override.md exists.
 Unsupported global instruction targets are reported explicitly. Linking uses
 Core's conflict and revision checks. Existing user links are reused without
 being claimed; Remove Link is available for projections owned by Vibe Bar and
-restores their backed-up prior state.
+restores their backed-up prior state. Grok Build (`~/.grok/AGENTS.md`) and
+Mistral Vibe (`~/.vibe/AGENTS.md`) link like the others; Grok also reads
+`~/.claude/CLAUDE.md` while its `compat.claude.agents` switch is on, which
+the Claude Code card notes, because linking both files makes Grok read the
+shared text twice.
+
+*Managed blocks* keep one marked section inside an instruction file, between
+`<!-- vibebar:begin <id> -->` and `<!-- vibebar:end <id> -->`; the rest of
+the file stays the user's. New block asks for an id, the content and the
+files to write it into, listing for each file every agent that reads it —
+a file linked to the shared source writes into that source and stays a
+link. A block someone else wrote or edited is shown as theirs and is not
+changed; files with broken markers are flagged and not written.
 
 ## Agents & commands
 
@@ -111,8 +130,21 @@ records one as a Library definition without moving or rewriting it, after
 which it can be shared like any other. Codex's retired custom prompts are
 listed but cannot be adopted.
 
-Hooks are listed read-only, per agent file, with event, matcher, handler
-type and a redacted command summary. Vibe Bar never runs, edits or shares a
+Hooks are kept the same way, with stricter rules because an agent runs them
+on its own. A hook has a name, an event — a portable one (turn end, before
+or after a tool, prompt, session start) mapped to each agent's own name, or
+one agent's own event — an optional matcher for own events, the command and
+a timeout. Claude Code, Codex and Cursor can receive hooks. Saving writes no
+agent file. Clicking a circle (or Share…) opens a confirmation listing, per
+agent, the file, event, matcher, timeout and the full command exactly as it
+will be written; nothing is written until the user confirms that sheet, and
+every share or removal asks again. A Codex hook then shows *waiting for your
+approval in Codex*: Codex runs new or changed hooks only after the user
+reviews them there, and Vibe Bar never approves them. An entry the user
+edited becomes theirs and is left alone.
+
+Hooks already in each agent's file are listed below, per file, with event,
+matcher, handler type and a redacted command summary. Vibe Bar never runs a
 hook.
 
 Every mutation is an explicit user action through AgentLibraryService. The

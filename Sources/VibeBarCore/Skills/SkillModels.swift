@@ -643,6 +643,9 @@ public enum SkillError: Error, Equatable, Sendable {
     /// content it was installed from (or whose baseline is unknown). Only an
     /// explicit "update anyway" may proceed, and it backs the copy up first.
     case localChangesWouldBeOverwritten(String)
+    /// A skill the harness ships in its own folder is listed read-only: it
+    /// is never copied into the shared library or over a shared copy.
+    case builtInReadOnly(String)
 }
 
 extension SkillError: LocalizedError {
@@ -650,6 +653,8 @@ extension SkillError: LocalizedError {
         switch self {
         case let .invalidDirectoryName(name):
             return "\"\(name)\" is not a valid skill directory name."
+        case let .builtInReadOnly(name):
+            return "\"\(name)\" ships with its agent and is listed read-only."
         case let .missingSkillMD(name):
             return "Skill \"\(name)\" has no SKILL.md."
         case let .directoryConflict(name):

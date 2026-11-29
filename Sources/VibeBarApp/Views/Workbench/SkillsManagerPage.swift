@@ -12,6 +12,8 @@ import VibeBarCore
 struct SkillsManagerPage: View {
     let density: Theme.Density
     @ObservedObject var model: SkillsManagerModel
+    /// Read-only plugin skills come from the Library, never the Skills engine.
+    var library: AgentLibraryManagerModel?
 
     @State private var showsZipImporter = false
     @State private var toastDismissal: Task<Void, Never>?
@@ -25,6 +27,7 @@ struct SkillsManagerPage: View {
         VStack(alignment: .leading, spacing: density.interSectionSpacing) {
             toolbar
             skillList
+            if let library { LibraryProvidedSkillsSection(density: density, library: library) }
         }
         .padding(.horizontal, density.popoverPaddingH)
         .padding(.vertical, density.popoverPaddingV)
@@ -559,8 +562,7 @@ struct SkillsManagerPage: View {
                         SkillBuiltInRow(
                             density: density,
                             copy: copy,
-                            isBusy: model.isBusy(SkillsManagerModel.BusyKey.copy(copy)),
-                            onCopyToShared: { model.copyToShared(copy) }
+                            isBusy: model.isBusy(SkillsManagerModel.BusyKey.copy(copy))
                         )
                     }
                 }
