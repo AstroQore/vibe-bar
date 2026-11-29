@@ -428,12 +428,42 @@ Vibe Bar persists derived data under the user's **real** home directory:
 ├── quota_alert_state.json      (what quota alerts were already sent, see below)
 ├── session_structure.sqlite3   (derived turn/step outline + stats, see below)
 ├── session_activity.sqlite3    (derived tool / skill counts for the Usage page, see below)
+├── memory/           (memory engine cache, see below)
+│   ├── device_id     (random per-Mac id for the § 12 generator rule)
+│   └── <vault id>/   (index.sqlite3, usage.sqlite3, state.json)
 ├── model_usage.json            (model layer's daily counts and last error category, § 7)
 └── mcp.sock          (socket, 0600, only while the app runs — see § 5.1)
 ```
 
 If you are debugging odd behavior, that directory is the place to look.
 Deleting it resets the app to first-run state.
+
+`memory/<vault id>/` is the memory engine's cache for the bound Obsidian
+vault (`docs/memory-engine.md` § 5; code in `Sources/VibeBarCore/Memory/`).
+`index.sqlite3` holds one row per note (its parsed front matter as JSON),
+chunks split on headings then paragraphs to ~1 200 characters, an FTS5
+trigram table over chunk text, headings and titles, the wikilink graph, and
+an (empty unless an embedder is configured) embeddings table; a schema
+version other than the current one is deleted and rebuilt, never migrated.
+A rebuild swaps through an `index-swap-*` placeholder in the same directory
+(never the system temp folder), cleared when the engine opens.
+`usage.sqlite3` counts retrievals per note and device and is never written
+into a note. `state.json` records the last full scan, the last brief day and
+writes that were started but not finished. The whole directory is derived:
+deleting it costs a re-index of the vault and nothing else. The vault id
+becomes a folder name only after `MemoryVaultRegistry.isSafeVaultID` accepts
+it as one safe path component. Indexing is incremental by size and mtime,
+commits in batches (so an interrupted first index resumes), runs off the main
+actor inside the `MemoryEngine` actor, awaits between batches so reads
+interleave, and waits while Low Power Mode or serious / critical thermal
+pressure lasts. FSEvents on the vault (`MemoryVaultWatcher`, dot-folders
+ignored, 1.5 s debounce) triggers a reconcile; the stream retains the
+callback's context and `stop()` runs on the callback queue, so nothing fires
+after it returns. A rebuild asked for during a pass is run by that pass.
+`MemoryController` opens, keeps and drops the engine as
+`MemoryEngineLifecycle` decides (evaluation tickets, engine generations, a
+paused binding keeping its engine and watcher); note bodies are never
+logged — only counts and timings.
 
 **A state file that is there but unreadable is unknown, never empty.**
 The small JSON files nothing can rebuild — `cost_history.json`,
@@ -755,7 +785,7 @@ the attribution table; the default output of every other bucket is unchanged.
 **Tools.** `quota.get`, `quota.refresh`, `usage.summary`, `usage.trend`,
 `usage.requests`, `cost.snapshot`, `cost.history`, `sessions.search`,
 `sessions.list`, `sessions.transcript`, `status.get`, `pricing.effective`,
-`skills.install`, plus the
+`skills.install`, the eight `memory.*` tools (below), plus the
 `vibebar://naming-spec` and `vibebar://tools` resources. The naming-spec
 resource is **generated** from `ProviderHierarchyCatalog`, `ToolType` and
 `HarnessCatalog` — never transcribe § 7.1 into it by hand, because a stale
@@ -763,6 +793,26 @@ spec teaches a model a label that no longer exists. `MCPResourceCatalogTests`
 enforces that every harness, company and provider key appears, and that
 `vibebar://tools` routes every tool in the catalog — a new tool that nobody
 can find is a new tool nobody will call.
+
+**The memory tools are their own surface.** `memory.context`,
+`memory.search`, `memory.read`, `memory.review` (read) and `memory.save`,
+`memory.verify`, `memory.supersede`, `memory.forget` (write) live in
+`Sources/VibeBarCore/Memory/MemoryMCPSurface.swift`, not in
+`MCPToolCatalog`: `MCPServer.memory` is set by `MCPController` when the app
+has a `MemoryController`, `tools/list` appends them, and `tools/call`
+routes every `memory.*` name there. They answer compact text by default and
+`format: "json"` on request (pretty JSON plus `structuredContent`). With no
+usable vault every call is a tool error naming why (unbound, not
+initialised, needs migration, paused). The write tools are always listed and
+refuse while `AppSettings.memory.allowWriteTools` is off (default off), the
+same pattern as `skills.install`. `initialize` appends the spec's § 8
+guidance to `instructions` only while a vault is ready. A note's `author` is
+the `initialize` `clientInfo.name` — but the socket transport gives
+`MCPServer` no connection identity, so the name is used only while exactly
+one distinct client name has connected since launch, otherwise `unknown`
+(`MemoryMCPClientNames`). Descriptions stay under 500 characters
+(`MemoryMCPSurfaceTests`). These tools are not yet listed in the
+`vibebar://tools` routing guide.
 
 **The session tools are the local session manager.** `sessions.search` finds
 another agent's working session by what was said in it, `sessions.list` by
@@ -891,7 +941,9 @@ returns without creating or opening one; no Claude rows → one read-only
 the same diff-only `UPDATE`. No transcript read, no cursor change, no refresh.
 Failures return 0 silently.
 
-**Privacy.** Everything is read-only except two tools. `quota.refresh`
+**Privacy.** Everything is read-only except two tools and the memory write
+tools (gated as described above; they write only into the bound vault, § 7).
+`quota.refresh`
 is gated on `AppSettings.mcpServer.allowRefreshTools` and throttled to
 one forced refresh per 20 s. `skills.install` is gated on
 `AppSettings.mcpServer.allowSkillInstall` and is the only tool that
@@ -1186,11 +1238,14 @@ capture against § 8 before committing it — a screenshot is source content.
   provenance and never writes it, and pre-uninstall snapshots stay under
   `~/.vibebar/skill_backups/`. The harness built-in folders listed in
   `SkillAppCatalog.builtInRelativePaths` (Codex `~/.codex/skills/.system`,
-  Grok `~/.grok/bundled/skills`, Cursor `~/.cursor/skills-cursor`) are read
-  by `SkillCopyScanner` to show every copy of a skill and are never written:
+  Grok `~/.grok/bundled/skills`, Cursor `~/.cursor/skills-cursor`,
+  Antigravity's two `builtin/skills` folders) are read by `SkillCopyScanner`
+  to show every copy of a skill and are never written:
   `SkillAppCatalog.isWriteAllowed` refuses them even where one sits inside
-  an allowlisted root, and a copy found there only ever flows *into* the
-  SSOT (`SkillsService.replaceSharedCopy` / `copyToShared`, backup first).
+  an allowlisted root. They take no part in sharing either: a built-in copy
+  is never a source for `SkillsService.replaceSharedCopy` / `copyToShared`
+  (`SkillError.builtInReadOnly`); only other harness-folder copies flow into
+  the SSOT, backup first.
   The copies sheet's version list and file/line diff
   (`SkillVersionScanner`, `SkillContentDiff`) are read-only and read only
   inside `SkillReadScope` — the SSOT, the app skills folders, the built-in
@@ -1227,6 +1282,48 @@ capture against § 8 before committing it — a screenshot is source content.
   discovery, SSOT copy, and materialization the Workbench uses. An agent
   can therefore reach no path a user could not, and the gate on it is a
   settings toggle, not a second implementation.
+- **The memory engine is a narrow, documented exception to that write
+  scope.** It writes into exactly one directory outside `~/.vibebar/`: the
+  Obsidian vault the user bound on the Workbench Memory page, chosen only from
+  Obsidian's own registry (`~/Library/Application Support/obsidian/obsidian.json`,
+  read-only; under demo mode the registry and any bindable vault must lie
+  inside the demo home). Every vault write goes through `MemoryVaultFiles`,
+  and `MemoryWriteTarget` is the complete list of what may be written
+  (`docs/memory-engine.md` § 11): a new note `notes/<yyyy>/<file>.md` or
+  `<domain>/notes/<yyyy>/<file>.md`, created with `renamex_np(RENAME_EXCL)` so
+  it can never replace a file; front-matter keys of an existing note a tool
+  call named (never in a cold folder or `_system/`), rewritten by changing
+  only the named keys of the copy read just before the write; the marked
+  block of a hub under `hubs/`, `<domain>/hubs/` or `user/preferences.md`,
+  only where the markers already exist; `_system/BRIEF.md` and
+  `<domain>/_BRIEF.md`; `_system/memory.json` (initialise, and the
+  `generator` key at bind or on a confirmed takeover); and
+  `_system/views/*.base` on initialise of an empty vault. Before any write
+  every path component is checked: vault-relative, no `.`/`..`, no
+  component starting with `.` (so `.obsidian/`, `.git/`, `.trash/` are never
+  touched), no symbolic link anywhere on the way down or as the target, and
+  the resolved parent inside the resolved vault root. Writes go to a
+  `.vibebar-<uuid>.tmp` dot-file beside the target and are renamed into
+  place. The engine never deletes or moves a note (forgetting sets `status:
+  archived`), refuses text that looks like a credential before anything is
+  stored (`MemorySecretScanner`), and is the single writer on this Mac
+  (`MemoryEngine.serializedWrite`). Agents reach the write path only through
+  the MCP write tools, off by default (`AppSettings.memory.allowWriteTools`);
+  the brief and hub blocks are written only on the Mac named `generator` in
+  `memory.json` and only while `AppSettings.memory.dailyBrief` is on.
+  `MemoryWriteTests` covers each refusal. Segregated domains (the folders
+  `memory.json` lists under `restricted`) are searched like any note with
+  their domain in the trust tag, but the engine never writes a link,
+  `entities` entry, merge or supersede across a domain boundary, a hub's
+  block lists only its own domain, and `_system/BRIEF.md` carries no domain
+  content. Links a caller writes (`[[…]]` or `[…](path.md)` in `text`,
+  `why` or `evidence`) follow the same boundary: `memory.save`,
+  `memory.supersede` and `memory.verify` refuse, naming the link, when one
+  points into a domain the note is not in (`MemoryWriteSafetyTests`). A
+  replacement is created as `candidate`, the old note marked `superseded`,
+  then the replacement promoted, so a failed step never leaves two active
+  notes; the answer is then `incomplete` and says what is on disk.
+
 
   **Upstream update checks** (`SkillsService+Updates.swift`) are read-only
   and reuse the same seam. *Network:* only on the user's **Check Updates**
@@ -1263,13 +1360,22 @@ capture against § 8 before committing it — a screenshot is source content.
 - **The resource Library manages selected MCP entries and global instruction
   files through `AgentLibraryService`.** Its MCP write targets are
   `~/.codex/config.toml`, `~/.claude.json`, `~/.cursor/mcp.json`,
-  `~/.gemini/settings.json`, `~/.grok/config.toml`, and Antigravity's
+  `~/.gemini/settings.json`, `~/.grok/config.toml`, Antigravity's
   `~/.gemini/config/mcp_config.json` (shared by the app and the `agy` CLI;
   the legacy `~/.gemini/antigravity/mcp_config.json` is neither read nor
-  written). Instruction targets are `~/.agents/AGENTS.md`,
-  `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md`, and `~/.gemini/GEMINI.md`,
+  written), Mistral Vibe's `~/.vibe/config.toml` (`[[mcp_servers]]` array
+  tables, edited element by element) and Muse Code's
+  `~/.config/muse/settings.json` (`mcpServers`). Instruction targets are
+  `~/.agents/AGENTS.md`, `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md`,
+  `~/.grok/AGENTS.md`, `~/.vibe/AGENTS.md` and `~/.gemini/GEMINI.md`,
   which Gemini CLI and Antigravity both read — one file, one row, one
-  receipt; Codex's override is inspected to explain precedence. Every write
+  receipt; Codex's override is inspected to explain precedence. Grok Build
+  also reads `~/.claude/CLAUDE.md` while its `compat.claude.agents` is on
+  (the default); the page says so and never changes that switch. Every
+  write of Vibe's `config.toml` takes Vibe's own `flock` on
+  `~/.vibe/locks/config/<32 hex of SHA-256(resolved path)>.lock`
+  (`VibeConfigLock`), creating that lock file the way Vibe does when the
+  `locks/config` folder exists and doing nothing when it does not. Every write
   of `~/.claude.json` (edit, share, withdraw, backup restore) takes Claude
   Code's own config lock — the `~/.claude.json.lock` directory, see
   `ClaudeConfigLock` — and does its final re-read, revision check and rename
@@ -1317,15 +1423,70 @@ capture against § 8 before committing it — a screenshot is source content.
   which fields a copy will not carry. Cursor's and Gemini CLI's user-level
   subagent folders, Gemini CLI's commands and Antigravity are not written:
   they could not be confirmed against the installed agents. Codex's retired
-  `~/.codex/prompts/` is listed read-only. **Hooks are inventory only**:
-  `hookInventory()` reads `~/.claude/settings.json`, `~/.codex/hooks.json`
-  and `~/.cursor/hooks.json` through `AgentLibraryFiles.readOnly` (not in any
-  allowlist, so no write, backup or restore can reach them), runs nothing,
-  and redacts command text with `AgentLibraryService.redactHookText` before
-  it reaches a view. Adding a hook write path is a separate, reviewed change.
-  In the Workbench these share one sidebar row, *Agents & commands*
-  (`LibraryResourcesPage`); its strings wait in `LibraryResourceCopy` until
-  the catalogue ships their keys.
+  `~/.codex/prompts/` is listed read-only. In the Workbench these share one
+  sidebar row, *Agents & commands* (`LibraryResourcesPage`); its strings wait
+  in `LibraryResourceCopy` (English and Simplified Chinese) until the
+  catalogue ships their keys.
+
+  **Hooks** run shell commands an agent starts on its own, so their write
+  path is the narrowest in the Library. The only files are
+  `~/.claude/settings.json`, `~/.codex/hooks.json` and `~/.cursor/hooks.json`
+  (`AgentHookFormat.writable`), each allowlisted as its own only
+  destination — a link standing in for one is refused, never followed — and
+  written only through `AgentLibraryService.applyHookPlan`. Definitions
+  (name, a portable event `turn-end` / `before-tool` / `after-tool` /
+  `prompt` / `session-start` or one agent's own event, an optional matcher
+  for own events only, command, timeout) live in
+  `~/.vibebar/agent_library/hooks.json`; receipts (agent, name, native event,
+  SHA-256 of the entry as written) in `hook_projections.json`. Saving a
+  definition writes no agent file. A share or a withdrawal is first planned
+  (`planHookShare` / `planHookWithdrawal`) and the UI shows, for every
+  agent, the full raw command, event, matcher, timeout and file path; only
+  the user's click on that sheet applies it, and `applyHookPlan` re-plans
+  from the files as they are and refuses the whole plan
+  (`confirmationMismatch`) on any difference. There is no standing
+  permission and no MCP tool that writes a hook. Only the entry the Library
+  wrote is added, replaced in place or removed; the user's entries and every
+  other key stay, and an entry no longer equal to its receipt is the user's
+  and is never touched — withdrawing it only drops the receipt (`release`),
+  so the definition can then be deleted. A portable event maps to each agent's own name or is
+  refused — never approximated (table in `docs/agent-library-core.md`).
+  Codex runs a hook only after the user trusts it in Codex (its
+  `[hooks.state."<file>:<event>:<group>:<handler>"]` tables in
+  `config.toml`); the Library never writes that table, shows *waiting for
+  your approval in Codex* until a record exists, and says Codex re-checks
+  it. Every `~/.claude/settings.json` write takes Claude Code's settings lock
+  (`<path>.lock`, proper-lockfile, the same `ClaudeConfigLock`). A whole-file
+  backup restore withdraws every hook receipt for that agent. The command
+  text is never logged; inventories show it through `redactHookText`, and
+  the confirmation sheet is the one place it appears raw.
+
+  **Managed blocks** let a feature keep one marked section inside an
+  instruction file the rest of which stays the user's:
+  `upsertManagedBlock` / `removeManagedBlock(file:id:…)` on the same
+  instruction targets, between `<!-- vibebar:begin <id> -->` and
+  `<!-- vibebar:end <id> -->` lines. Content lines that look like a marker
+  are escaped; broken, repeated or nested markers refuse the write
+  (`corruptMarkers`). Receipts (`managed_blocks.json`) hold the file, id and
+  body fingerprint; a block the user edited or wrote is theirs. A file that
+  links to the shared source is written through — the page lists every
+  agent that reads it — and the link is never replaced. No caller uses this
+  yet beyond the manual block editor on the Instructions page.
+
+  **What agents load on their own** — bundled skill folders and the skills
+  and MCP servers their plugins bring (Claude Code
+  `~/.claude/plugins/installed_plugins.json`, Codex
+  `~/.codex/plugins/cache/…/.codex-plugin/plugin.json`, Antigravity
+  `~/.gemini/config/plugins/<dir>/` and its `builtin/` folders) — is a
+  separate read-only inventory, `agentProvidedInventory()`. Its rows carry
+  only names, descriptions, transport kinds, origin and paths; no header,
+  env, URL or token value is kept; nothing is started. They never appear in
+  a share circle, and no write path accepts them: none of those files is in
+  any allowlist. Antigravity's two `builtin/skills` folders are also listed
+  as built-ins by the Skills page (`SkillAppCatalog.builtInRelativePaths`).
+  Built-in rows of every harness are reveal-only: `SkillsService` refuses a
+  built-in as the source of a copy into, or over, the shared library
+  (`SkillError.builtInReadOnly`).
 
   Shared skills discovered on disk are a separate, read-only inventory.
   Valid external links expose their logical path, resolved source, metadata,
@@ -1784,7 +1945,7 @@ display names). The mapping from a harness onto the quota axis —
 | Claude Cowork | Anthropic  | `…/Application Support/Claude/local-agent-mode-sessions/**/.claude/projects` |
 | Gemini CLI    | Google AI  | `~/.gemini/tmp/*/chats/session-*.jsonl`, telemetry log |
 | AntiGravity   | Google AI  | `~/.gemini/antigravity{,-cli,-ide}/conversations`    |
-| Grok Build    | SpaceXAI   | `~/.grok/sessions/**/updates.jsonl`                  |
+| Grok Build    | SpaceXAI   | `~/.grok/sessions/**/updates.jsonl` — usage from each `turn_completed`'s `usage.modelUsage`, cost from its `costUsdTicks` |
 | Cursor        | SpaceXAI   | `~/.cursor/chats/**/store.db` for sessions; dashboard events for cost |
 | Grok Bot      | SpaceXAI   | `~/Library/Application Support/Grok Bot/sand-client-persistence` — sessions only; quota rides in on Cursor's `grok_bot_weekly` bucket |
 | Muse Code     | Meta AI    | `~/.local/share/muse/sessions/YYYY/MM/DD/<id>/session.jsonl`, plus `<id>/subagent/*` for reminder children |
@@ -1822,13 +1983,13 @@ Sessions page; "Delete" is § 5's read-only rule.
 | Claude Cowork | ✅ `message.model`                 | ✅ local JSONL            | ✅ `ClaudeCoworkSessionAdapter` | ❌ Claude.app's container |
 | Gemini CLI    | ⚠️ newer vintages only             | ✅ telemetry + chat JSONL | ✅ `GeminiSessionAdapter`    | ✅ |
 | AntiGravity   | ✅ `gen_metadata` turn             | ✅ conversation databases | ✅ `AntigravitySessionAdapter` | ❌ live WAL handles |
-| Grok Build    | ✅ `current_model_id`              | ✅ local session state    | ✅ `GrokSessionAdapter`      | ✅ |
+| Grok Build    | ✅ `current_model_id`              | ✅ per turn and model, Grok's own cost | ✅ `GrokSessionAdapter`      | ✅ |
 | Cursor        | ⚠️ when a turn recorded one        | ☁️ dashboard events only  | ✅ `CursorSessionAdapter`    | ❌ store stays open |
 | Grok Bot      | ❌ never recorded locally          | ❌ cloud-only             | ✅ `GrokBotSessionAdapter`, read-only | ❌ the app's own cloud cache |
 | Muse Code     | ✅ `model_completed.model`         | ✅ local logs, API rates  | ✅ `MuseSessionAdapter`, read-only | ❌ the CLI indexes and locks it |
 | Muse          | ❌ never recorded locally          | ❌ no tokens in the cache | ✅ `MuseAgentSessionAdapter`, read-only | ❌ the app's own cache |
 | Devin         | ✅ `metadata.generation_model`     | ✅ per response, by model | ✅ `DevinSessionAdapter`, read-only | ❌ rows in another app's live database |
-| Mistral Vibe  | ⚠️ the session's last model only   | ✅ per session, API rates | ✅ `MistralVibeSessionAdapter`, read-only | ❌ |
+| Mistral Vibe  | ⚠️ the session's last model only   | ⚠️ per session (no per-turn usage in the log), dated at its start, API rates | ✅ `MistralVibeSessionAdapter`, read-only | ❌ |
 
 Where a ⚠️ appears the log genuinely does not carry the value — an aborted
 Cursor conversation records no `modelName` at all, and old Gemini CLI
@@ -2617,6 +2778,104 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
   correction pending. Days already folded into ledger rollups
   or older than the window keep their old values: nothing is left to
   recompute them from.
+- **The ledger replaces rows per source.** Every local harness except
+  Claude is in `UsageEventLedger.sourceReplacedTools`: each row carries
+  its source's stable identity in `source_key` (Codex: the rollout's
+  canonical path; Grok Build: the session id; Mistral Vibe: the session
+  directory's name; Devin: each session of the one database; AntiGravity,
+  Muse Code and Gemini CLI: the file — the telemetry log and each chat
+  file are separate sources), and after a source's batch is written,
+  `deleteSourceRowsMissing` deletes that source's rows the batch no
+  longer produced. It is scoped to the batch's tool and sources, to rows
+  above the detail floor, and never reaches a row older than the
+  scanner's retention cutoff (`UsageEventFileBatch.retainedSince`); it
+  runs in the ingest transaction and looks rows up through the partial
+  index `usage_events_source_idx (tool, source_key) WHERE source_key IS
+  NOT NULL`, built off the main thread in `optimizeStorage`. Unchanged
+  rows keep their ids. So a parser correction replaces the rows it got
+  wrong instead of adding to them — a new scanner must give its batches a
+  source identity that survives the harness's own renames, and a scanner
+  that cannot read a source must emit nothing for it (an empty batch says
+  "this source is now empty"). Claude keeps its (session, message,
+  request) key; Cursor keeps its per-event `cursor-event-v1` identity,
+  because its batch is a window of an account ledger, not a whole source.
+- **Grok Build usage is `turn_completed.usage`, never `_meta.totalTokens`.**
+  `_meta.totalTokens` is the context size at a model call: it falls back
+  whenever the session compacts, and differencing it (the old rule)
+  counted context re-sends as usage, missed the cache split, and read
+  the `turn_completed` line — `_meta` without `totalTokens` — as a zero.
+  Each `turn_completed` is the turn's own total: one event per model in
+  `modelUsage`; `inputTokens` holds the cache reads and writes, so fresh
+  input is what is left; `outputTokens` already holds the reasoning. A
+  repeated `(eventId, model)` counts once, and a fork counts only lines
+  from its `summary.json` `created_at` on. The cost is Grok's own
+  `costUsdTicks` (1e-10 USD), stored with `cost_source = 'reported'` and
+  never repriced; only a turn without it is priced from the table. A
+  turn that errored has no `usage` and costs nothing. Logs from before
+  Grok CLI wrote usage on `turn_completed` count nothing.
+- **AntiGravity's `.db` fields are a split, not addends.** Field 3 is the
+  whole output with the thinking in it — fields 9 and 10 are its
+  reasoning and visible parts — and field 5 is the request's own cache
+  read (it falls back to 0), not a running pool. Output is field 3 alone
+  (9 + 10 only when 3 is missing); cache read is field 5 as it stands
+  (`antigravityDBParserVersion` 4).
+- **Mistral Vibe has no per-turn usage.** `meta.json` holds running
+  session totals and `messages.jsonl` neither usage nor timestamps, so a
+  session is one event, replaced as a set, dated at its `start_time` —
+  the one date that does not move as the session grows. Dated at its
+  last save, a session that crossed midnight moved days and the cost
+  history's max-merge kept both.
+- **Corrections of this release, and their markers.** Scan cache:
+  `grokParserVersion` and `mistralVibeParserVersion` (both in the
+  per-tool `parserVersion` slot) and `antigravityDBParserVersion` 4
+  re-read only their tool, stamped after a complete pass with nothing
+  unreadable. Ledger, each in its own transaction on the actor before
+  the first ingest: `grok_turn_usage_v1`, `mistral_vibe_session_v1` and
+  `antigravity_fields_v1` drop the tool's rows without `source_key` and
+  its fingerprints; `source_key_backfill_v1:{muse,devin,gemini}` drop
+  only fingerprints, so their rows adopt a source in place. Grok and
+  Mistral Vibe also set `rollup_rebuild_pending:<tool>` when they have
+  rollups: until a complete pass (`CostUsageEventSink.scanPassFinished`
+  with every batch ingested) the tool's detail is not folded, events on
+  folded days are staged per source in `usage_rollup_rebuild`, and then
+  each day the logs still cover replaces its rollups; days no log covers
+  keep theirs. "Covers" is the folded days a source spans, first event to
+  last write, so a covered day the corrected parse left empty (a Mistral
+  Vibe session's old end day) loses its old total. A rebuild replaces
+  only rows of the tool's own harness (`grokBuild` / `mistralVibe`, and
+  the pre-dimension `''`): Cursor and Grok Bot rows that sit under
+  `tool = 'grok'` with their own harness are never touched. Known limit:
+  Cursor history folded under `grok` by v1.3.0-dev.30 (2026-08-17, before
+  the harness dimension existed) carries Grok Build's harness, so a Grok
+  day is left exactly as it was when it falls in the window that build
+  could fold (up to `UsageEventLedger.cursorUnderGrokLastFoldedDay`,
+  2026-08-01) or when its Grok Build rows hold a model Grok Build never
+  reports (not `grok…`). Every later Grok day is Grok Build's alone and is
+  rebuilt. An AntiGravity `.pb` conversation the language server could
+  not be asked about, like a locked `.db`, makes the pass incomplete. A
+  Devin scan cache from before session sources (`devinParserVersion` 1,
+  in `parserVersion`) is re-parsed once. A source that is gone keeps its rows in every harness — a
+  deleted log file sends no batch, and a session deleted from Devin's
+  `sessions.db` is simply not in the database's batch; only a source
+  that is read and comes back changed or empty is replaced. Grok sessions
+  are read oldest-created first, so a turn shared by a fork or a restored
+  session always stays with the session that had it first. `cost_history.json` `historyCorrectionVersion` 4 replaces
+  every covered day of Grok's and Mistral Vibe's retained history on
+  their first complete scan (`pendingFullHistoryReplacements`; their
+  coverage is untracked in age) and AntiGravity's recent days
+  (`pendingRecentDayReplacements`), by the same rule as Codex's v3:
+  reported days replace, covered days found empty are removed, days no
+  surviving source covers stay. Completeness has one source of truth,
+  `CostSnapshot.scanCoverage` (filled through
+  `CostUsageScanner.ScanCoverageRecorder`): `CostHistoryStore` reads it,
+  and `CostUsageScanner.scan` hands the same `isComplete` to the ledger's
+  `scanPassFinished`. A Grok session without usage covers no day, so a
+  day only pre-usage logs remember keeps its stored total. Discovery
+  counts too (`CostUsageScanner.DiscoveryOutcome`): a directory that
+  exists but cannot be listed makes the pass incomplete, leaves the
+  parser version unstamped and the cache unpruned; a root that does not
+  exist (harness not installed) and an entry that vanished mid-walk do
+  not.
 - **Avoid `TimelineView(.periodic(...))` in deep view trees** that may
   be eagerly instantiated. Scope live timers to the visible surface.
 - **New persistent state** goes through `VibeBarLocalStore` and lives

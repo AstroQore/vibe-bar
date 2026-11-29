@@ -31,14 +31,15 @@ final class AgentLibraryTests: XCTestCase {
 
     func testInventoryHasNoWritesAndNoInventedInstructionTargets() async throws {
         let inventory = await service.mcpInventory()
-        XCTAssertEqual(inventory.files.count, 6)
+        XCTAssertEqual(inventory.files.count, 8)
         XCTAssertTrue(inventory.files.allSatisfy { $0.status == .missing && $0.revision == "missing" })
         XCTAssertTrue(inventory.definitions.isEmpty)
         let instructions = await service.instructionInventory()
-        XCTAssertEqual(instructions.count, 7)
+        XCTAssertEqual(instructions.count, 9)
         XCTAssertEqual(instructions.first { $0.target == .cursor }?.status, .unsupported)
         XCTAssertEqual(instructions.first { $0.target == .antigravity }?.status, .unsupported)
-        XCTAssertEqual(instructions.first { $0.target == .grok }?.status, .unsupported)
+        XCTAssertEqual(instructions.first { $0.target == .muse }?.status, .unsupported)
+        XCTAssertEqual(instructions.first { $0.target == .grok }?.status, .missing)
         XCTAssertFalse(FileManager.default.fileExists(atPath: home.appendingPathComponent(".vibebar").path))
     }
 
@@ -857,7 +858,8 @@ final class AgentLibraryTests: XCTestCase {
         states = AgentLibraryShareState.instructionStates(await service.instructionInventory())
         XCTAssertEqual(states[.claude], .off, "a file that already holds the canonical text can be linked over")
         XCTAssertNil(states[.cursor])
-        XCTAssertNil(states[.grok])
+        XCTAssertNil(states[.muse])
+        XCTAssertEqual(states[.grok], .off)
         try FileManager.default.removeItem(at: home.appendingPathComponent(".claude/CLAUDE.md"))
         try link(".claude/CLAUDE.md", to: "../.gemini/GEMINI.md")
         states = AgentLibraryShareState.instructionStates(await service.instructionInventory())
@@ -873,7 +875,7 @@ final class AgentLibraryTests: XCTestCase {
     func testInstructionShareStatesWithoutCanonicalAreUnavailable() async throws {
         let states = AgentLibraryShareState.instructionStates(await service.instructionInventory())
         XCTAssertEqual(states[.codex], .unavailable(code: AgentLibraryError.missingCanonical.code))
-        XCTAssertEqual(Set(states.keys), [.codex, .claude, .gemini])
+        XCTAssertEqual(Set(states.keys), [.codex, .claude, .gemini, .grok, .mistralVibe])
     }
 
     func testMCPGroupStatesReflectEqualDifferentOwnedAndUnsupportedTargets() async throws {
@@ -1048,7 +1050,8 @@ extension AgentLibraryTests {
         XCTAssertFalse(files.allowed.contains(".gemini/antigravity/mcp_config.json"))
         XCTAssertFalse(files.allowed.contains(".gemini/config/GEMINI.md"))
         XCTAssertEqual(files.allowed.count, 2 + AgentLibraryTarget.allCases.count
-            + AgentLibraryTarget.allCases.compactMap(\.instructionRelativePath).count)
+            + AgentLibraryTarget.allCases.compactMap(\.instructionRelativePath).count + AgentHookFormat.writable.count)
+        XCTAssertEqual(files.allowed.count, 18)
         XCTAssertThrowsError(try files.url(".gemini/antigravity/mcp_config.json"))
         // The legacy file is neither read nor followed.
         try write(".gemini/antigravity/mcp_config.json", #"{"mcpServers":{"legacy":{"command":"synthetic"}}}"#)
@@ -1063,7 +1066,7 @@ extension AgentLibraryTests {
         XCTAssertEqual(AgentLibraryTarget.gemini.instructionReaders, [.gemini, .antigravity])
         XCTAssertEqual(AgentLibraryTarget.claude.instructionReaders, [.claude])
         let states = AgentLibraryShareState.instructionStates(await service.instructionInventory())
-        XCTAssertEqual(Set(states.keys), [.codex, .claude, .gemini])
+        XCTAssertEqual(Set(states.keys), [.codex, .claude, .gemini, .grok, .mistralVibe])
     }
 }
 

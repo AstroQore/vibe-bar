@@ -1,7 +1,7 @@
 import Foundation
 
 public enum AgentLibraryTarget: String, Codable, CaseIterable, Identifiable, Sendable {
-    case codex, claude, cursor, gemini, grok, antigravity
+    case codex, claude, cursor, gemini, grok, antigravity, mistralVibe, muse
     public var id: String { rawValue }
     public var mcpRelativePath: String {
         switch self {
@@ -12,6 +12,10 @@ public enum AgentLibraryTarget: String, Codable, CaseIterable, Identifiable, Sen
         case .grok: ".grok/config.toml"
         // Shared by the Antigravity app and the agy CLI.
         case .antigravity: ".gemini/config/mcp_config.json"
+        // `[[mcp_servers]]` array tables; Vibe rewrites the file under a flock.
+        case .mistralVibe: ".vibe/config.toml"
+        // `mcpServers` in Muse Code's user settings (`muse mcp add --user`).
+        case .muse: ".config/muse/settings.json"
         }
     }
     public var instructionRelativePath: String? {
@@ -19,8 +23,13 @@ public enum AgentLibraryTarget: String, Codable, CaseIterable, Identifiable, Sen
         case .codex: ".codex/AGENTS.md"
         case .claude: ".claude/CLAUDE.md"
         case .gemini: ".gemini/GEMINI.md"
+        // Grok Build's bundled user guide: `~/.grok/AGENTS.md` holds global rules.
+        case .grok: ".grok/AGENTS.md"
+        // Vibe reads `$VIBE_HOME/AGENTS.md` as user-level instructions.
+        case .mistralVibe: ".vibe/AGENTS.md"
         // Antigravity reads Gemini CLI's `.gemini/GEMINI.md`; see `instructionHost`.
-        case .cursor, .grok, .antigravity: nil
+        // Muse Code has no user rules file of its own that could be confirmed.
+        case .cursor, .antigravity, .muse: nil
         }
     }
     /// The agent whose global instruction file this agent reads instead of
@@ -30,7 +39,18 @@ public enum AgentLibraryTarget: String, Codable, CaseIterable, Identifiable, Sen
     public var instructionReaders: [AgentLibraryTarget] {
         [self] + Self.allCases.filter { $0.instructionHost == self }
     }
-    var isTOML: Bool { self == .codex || self == .grok }
+    /// Agents that also read this agent's instruction file through a
+    /// compatibility switch of their own (on by default): Grok Build's
+    /// `compat.claude.agents` reads `~/.claude/CLAUDE.md`. Linking both files
+    /// to one shared source makes such an agent read it twice; the Library
+    /// says so and never changes the switch.
+    public var instructionCompatReaders: [AgentLibraryTarget] { self == .claude ? [.grok] : [] }
+    var isTOML: Bool { self == .codex || self == .grok || self == .mistralVibe }
+    /// Vibe keeps servers as `[[mcp_servers]]` array tables named by a
+    /// `name` key, not `[mcp_servers.<name>]` tables.
+    var tomlArrayTables: Bool { self == .mistralVibe }
+    /// A verified `enabled` flag with Codex's meaning.
+    var supportsEnabled: Bool { self == .codex || self == .grok }
     var headerKey: String { self == .codex ? "http_headers" : "headers" }
 }
 
@@ -194,6 +214,7 @@ public struct AgentInstructionDocument: Sendable {
 public struct AgentLibraryProblem: Sendable {
     public let target: AgentLibraryTarget?
     public let code: String
+    public init(target: AgentLibraryTarget?, code: String) { self.target = target; self.code = code }
 }
 public struct AgentLibraryBackup: Codable, Sendable, Identifiable {
     public let id: String
@@ -218,6 +239,12 @@ public enum AgentLibraryError: String, Error, LocalizedError, Sendable {
     case missingCanonical, unsupportedTOML, ambiguousDefinition, invalidReceipt
     /// Claude Code held its configuration lock past the wait; nothing was written.
     case targetBusy
+    /// A hook or managed block is still written into an agent; withdraw it first.
+    case stillShared
+    /// The confirmed plan no longer matches what would be written.
+    case confirmationMismatch
+    /// Block markers are broken, duplicated or nested; nothing is written.
+    case corruptMarkers
     public var code: String { rawValue }
     public var errorDescription: String? { code }
 }

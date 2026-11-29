@@ -1,0 +1,320 @@
+import AppKit
+import Combine
+import Foundation
+import VibeBarCore
+
+/// Owns the memory engine for the bound vault and publishes what the
+/// Workbench draws (`docs/memory-engine.md`).
+///
+/// Everything that touches the disk — the Obsidian registry, the binding
+/// check, the index, a search — runs off the main actor; the main actor only
+/// receives finished values, each published once per change. The engine is
+/// built when a binding becomes usable and torn down when it does not.
+@MainActor
+final class MemoryController: ObservableObject {
+    @Published private(set) var state: MemoryBindingState = .unbound
+    @Published private(set) var candidates: [MemoryVaultCandidate] = []
+    @Published private(set) var overview: MemoryOverview?
+    @Published private(set) var isIndexing = false
+    @Published private(set) var searchResults: [MemorySearchItem]?
+    @Published private(set) var preview: MemoryReadResult?
+    @Published var message: String?
+
+    private let settingsStore: SettingsStore
+    private var engine: MemoryEngine?
+    /// Which engine and which asynchronous results are current
+    /// (`MemoryEngineLifecycle`, unit tested in Core).
+    private var lifecycle = MemoryEngineLifecycle()
+    private var watcher: MemoryVaultWatcher?
+    private var maintenanceTimer: Timer?
+    private var cancellables: Set<AnyCancellable> = []
+    private var evaluation: Task<Void, Never>?
+    private var searchTask: Task<Void, Never>?
+    /// Settings as last applied, read by the MCP closure without a hop.
+    private var settings: MemorySettings
+
+    init(settingsStore: SettingsStore) {
+        self.settingsStore = settingsStore
+        settings = settingsStore.settings.memory
+        settingsStore.$settings
+            .map(\.memory)
+            .removeDuplicates()
+            .sink { [weak self] memory in
+                Task { @MainActor in self?.apply(memory) }
+            }
+            .store(in: &cancellables)
+    }
+
+    // MARK: Settings
+
+    private func apply(_ memory: MemorySettings) {
+        let bindingChanged = memory.binding != settings.binding
+        settings = memory
+        // Unbinding needs no disk: drop the engine now, so no tool call is
+        // answered from it while the evaluation below runs.
+        if bindingChanged, memory.binding == nil {
+            adopt(state: .unbound, candidates: candidates)
+        }
+        // Off until bound (§ 1): with no binding nothing is read at launch;
+        // the Memory page asks for the registry when it appears.
+        if bindingChanged || (engine == nil && memory.binding != nil) { evaluate() }
+    }
+
+    /// Re-reads the registry and the vault marker in the background, then
+    /// builds, keeps or drops the engine to match. Only the latest
+    /// evaluation, for the binding still in force, is adopted.
+    func evaluate() {
+        evaluation?.cancel()
+        let binding = settings.binding
+        let ticket = lifecycle.beginEvaluation(of: binding)
+        evaluation = Task.detached(priority: .utility) { [weak self] in
+            let registry = MemoryVaultRegistry.load(from: MemoryVaultRegistry.registryURL())
+            let allowedRoot = DemoMode.isEnabled ? RealHomeDirectory.path : nil
+            let visible = allowedRoot.map { root in registry.filter { MemoryBindingEvaluator.isInside($0.path, root: root) } } ?? registry
+            let state = MemoryBindingEvaluator.evaluate(binding: binding, registry: registry, allowedRoot: allowedRoot)
+            guard !Task.isCancelled else { return }
+            await self?.adoptEvaluation(ticket: ticket, state: state, candidates: visible)
+        }
+    }
+
+    private func adoptEvaluation(ticket: UInt64, state: MemoryBindingState, candidates: [MemoryVaultCandidate]) {
+        guard lifecycle.accepts(evaluation: ticket, currentBinding: settings.binding) else { return }
+        adopt(state: state, candidates: candidates)
+    }
+
+    private func adopt(state evaluated: MemoryBindingState, candidates: [MemoryVaultCandidate]) {
+        self.candidates = candidates
+        let adoption = lifecycle.adopt(evaluated, current: state)
+        if state != adoption.state { state = adoption.state }
+        switch adoption.action {
+        case .none:
+            break
+        case .stop:
+            tearDown()
+            overview = nil
+        case let .start(candidate, generation):
+            tearDown()
+            overview = nil
+            openEngine(for: candidate, generation: generation)
+        case .reconcile:
+            reindex()
+        }
+        syncIndexing()
+    }
+
+    // MARK: Engine
+
+    private func openEngine(for candidate: MemoryVaultCandidate, generation: UInt64) {
+        Task.detached(priority: .utility) { [weak self] in
+            guard let sidecar = VibeBarLocalStore.memoryVaultDirectory(vaultID: candidate.id) else {
+                await self?.engineFailed(generation: generation, message: nil)
+                return
+            }
+            let deviceID = VibeBarLocalStore.memoryDeviceID()
+            let engine: MemoryEngine
+            do {
+                engine = try MemoryEngine(configuration: MemoryEngineConfiguration(
+                    vaultID: candidate.id,
+                    vaultRoot: URL(fileURLWithPath: candidate.path, isDirectory: true),
+                    sidecarDirectory: sidecar,
+                    deviceID: deviceID
+                ))
+            } catch {
+                await self?.engineFailed(generation: generation, message: error.localizedDescription)
+                return
+            }
+            // § 12: the generator is set at bind when no Mac holds it yet.
+            if await engine.currentVaultConfig().generator == nil {
+                try? await engine.claimGenerator()
+            }
+            await self?.engineReady(engine, generation: generation, root: candidate.path)
+        }
+    }
+
+    private func engineFailed(generation: UInt64, message: String?) {
+        // Forget the vault, so the next evaluation tries again.
+        lifecycle.openFailed(generation: generation)
+        if let message, generation == lifecycle.generation { show(message) }
+    }
+
+    private func engineReady(_ engine: MemoryEngine, generation: UInt64, root: String) {
+        // A start, stop or rebind since this open began makes it stale.
+        guard lifecycle.opened(generation: generation) else { return }
+        // Never two watchers: whatever was left is stopped first.
+        watcher?.stop()
+        self.engine = engine
+        let watcher = MemoryVaultWatcher(root: URL(fileURLWithPath: root, isDirectory: true)) { [weak self] in
+            Task { @MainActor in self?.reindex() }
+        }
+        watcher.start()
+        self.watcher = watcher
+        reindex(thenMaintain: true)
+        maintenanceTimer?.invalidate()
+        maintenanceTimer = Timer.scheduledTimer(withTimeInterval: 3_600, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.maintain() }
+        }
+    }
+
+    /// Stops the watcher and timers and drops the engine. The lifecycle has
+    /// already moved to a new generation, so anything still in flight for
+    /// the old engine is ignored when it lands.
+    private func tearDown() {
+        watcher?.stop()
+        watcher = nil
+        maintenanceTimer?.invalidate()
+        maintenanceTimer = nil
+        engine = nil
+        searchTask?.cancel()
+        searchResults = nil
+        preview = nil
+    }
+
+    private func syncIndexing() {
+        if isIndexing != lifecycle.isIndexing { isIndexing = lifecycle.isIndexing }
+    }
+
+    func reindex(thenMaintain: Bool = false, rebuild: Bool = false) {
+        guard let engine, let generation = lifecycle.beginIndexing() else { return }
+        syncIndexing()
+        Task.detached(priority: .utility) { [weak self] in
+            let report = rebuild ? await engine.rebuildIndex() : await engine.reconcile()
+            let config = await engine.currentVaultConfig()
+            let overview = await engine.overview()
+            await self?.finishIndexing(overview, report: report, config: config, generation: generation, thenMaintain: thenMaintain)
+        }
+    }
+
+    private func maintain() {
+        guard let engine, lifecycle.isCurrent(lifecycle.generation) else { return }
+        let generation = lifecycle.generation
+        let briefEnabled = settings.dailyBrief
+        Task.detached(priority: .utility) { [weak self] in
+            _ = await engine.runMaintenance(briefEnabled: briefEnabled)
+            let overview = await engine.overview()
+            await self?.publish(overview, generation: generation)
+        }
+    }
+
+    private func show(_ text: String) { message = text }
+
+    /// Only the current engine's overview is shown.
+    private func publish(_ overview: MemoryOverview, generation: UInt64) {
+        guard lifecycle.isCurrent(generation) else { return }
+        if self.overview != overview { self.overview = overview }
+    }
+
+    private func finishIndexing(
+        _ overview: MemoryOverview,
+        report: MemoryIndexReport,
+        config: MemoryVaultConfig,
+        generation: UInt64,
+        thenMaintain: Bool
+    ) {
+        // A pass of an older engine changes nothing, not even the spinner.
+        guard lifecycle.finishIndexing(generation: generation) else { return }
+        syncIndexing()
+        // A pass that paused takes the tools offline until one succeeds; the
+        // engine and watcher stay up so that next pass can happen.
+        let next = MemoryEngineGate.state(after: report, current: state, engineConfig: config)
+        if next != state { state = next }
+        publish(overview, generation: generation)
+        if thenMaintain, state.isReady { maintain() }
+    }
+
+    private func publishSearch(_ items: [MemorySearchItem], generation: UInt64) {
+        guard lifecycle.isCurrent(generation) else { return }
+        searchResults = items
+    }
+
+    private func publishPreview(_ result: MemoryReadResult?, generation: UInt64) {
+        guard lifecycle.isCurrent(generation) else { return }
+        preview = result
+    }
+
+    // MARK: Actions
+
+    func bind(_ candidate: MemoryVaultCandidate) {
+        settingsStore.settings.memory.binding = MemoryVaultBindingSettings(vaultID: candidate.id, path: candidate.path)
+    }
+
+    func unbind() {
+        settingsStore.settings.memory.binding = nil
+    }
+
+    func initialise() {
+        guard case let .initialisable(candidate) = state else { return }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                _ = try MemoryVaultInitializer.initialise(
+                    vaultRoot: URL(fileURLWithPath: candidate.path, isDirectory: true),
+                    deviceID: VibeBarLocalStore.memoryDeviceID()
+                )
+                await self?.evaluate()
+            } catch {
+                await self?.show(error.localizedDescription)
+            }
+        }
+    }
+
+    func takeOverGenerator() {
+        guard let engine else { return }
+        let generation = lifecycle.generation
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                try await engine.claimGenerator()
+                let overview = await engine.overview()
+                await self?.publish(overview, generation: generation)
+            } catch {
+                await self?.show(error.localizedDescription)
+            }
+        }
+    }
+
+    /// Debounced by the caller's typing; one search in flight at a time.
+    func search(_ query: String) {
+        searchTask?.cancel()
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let engine, !trimmed.isEmpty else {
+            searchResults = nil
+            return
+        }
+        let generation = lifecycle.generation
+        searchTask = Task.detached(priority: .userInitiated) { [weak self] in
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled else { return }
+            // The Workbench browses everything, superseded notes included (flagged).
+            let result = await engine.search(MemorySearchRequest(
+                query: trimmed, includeCold: true, limit: 30, maxChars: 40_000, includeSuperseded: true
+            ))
+            guard !Task.isCancelled else { return }
+            await self?.publishSearch(result.items, generation: generation)
+        }
+    }
+
+    func loadPreview(id: String) {
+        guard let engine else { return }
+        let generation = lifecycle.generation
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let result = await engine.read(handle: id, section: nil, maxChars: 20_000)
+            await self?.publishPreview(result, generation: generation)
+        }
+    }
+
+    func openInObsidian(_ link: String) {
+        guard let url = URL(string: link), url.scheme == "obsidian" else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    // MARK: MCP
+
+    /// The memory tools' view of the controller. Reads only the published
+    /// engine and the applied settings.
+    nonisolated func mcpAvailability() async -> MemoryMCPAvailability {
+        await MainActor.run {
+            MemoryEngineGate.availability(
+                engine: engine, state: state,
+                policy: MemoryMCPPolicy(allowWriteTools: settings.allowWriteTools)
+            )
+        }
+    }
+}

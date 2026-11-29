@@ -326,7 +326,12 @@ public final class CostUsageService: ObservableObject {
                     await eraseLocalCostData()
                     return
                 }
-                let merged = await CostHistoryStore.shared.mergeAndAugment(scanned, retentionDays: retentionDays)
+                // A pending history correction replaces stored days, so it
+                // waits for a scan whose `scanCoverage` says it saw every
+                // source.
+                let merged = await CostHistoryStore.shared.mergeAndAugment(
+                    scanned, retentionDays: retentionDays
+                )
                 results[tool] = merged
                 // Persist the post-merge snapshot so a future launch can show
                 // these numbers without waiting for a fresh scan.
