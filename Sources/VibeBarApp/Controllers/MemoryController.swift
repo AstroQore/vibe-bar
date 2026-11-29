@@ -61,7 +61,7 @@ final class MemoryController: ObservableObject {
         evaluation = Task.detached(priority: .utility) { [weak self] in
             let registry = MemoryVaultRegistry.load(from: MemoryVaultRegistry.registryURL())
             let allowedRoot = DemoMode.isEnabled ? RealHomeDirectory.path : nil
-            let visible = allowedRoot.map { root in registry.filter { $0.path.hasPrefix(root + "/") } } ?? registry
+            let visible = allowedRoot.map { root in registry.filter { MemoryBindingEvaluator.isInside($0.path, root: root) } } ?? registry
             let state = MemoryBindingEvaluator.evaluate(binding: binding, registry: registry, allowedRoot: allowedRoot)
             guard !Task.isCancelled else { return }
             await self?.adopt(state: state, candidates: visible)
@@ -137,9 +137,10 @@ final class MemoryController: ObservableObject {
         guard let engine else { return }
         isIndexing = true
         Task.detached(priority: .utility) { [weak self] in
-            if rebuild { await engine.rebuildIndex() } else { await engine.reconcile() }
+            let report = rebuild ? await engine.rebuildIndex() : await engine.reconcile()
+            let config = await engine.currentVaultConfig()
             let overview = await engine.overview()
-            await self?.finishIndexing(overview, thenMaintain: thenMaintain)
+            await self?.finishIndexing(overview, report: report, config: config, engine: engine, thenMaintain: thenMaintain)
         }
     }
 
@@ -159,10 +160,21 @@ final class MemoryController: ObservableObject {
         if self.overview != overview { self.overview = overview }
     }
 
-    private func finishIndexing(_ overview: MemoryOverview, thenMaintain: Bool) {
+    private func finishIndexing(
+        _ overview: MemoryOverview,
+        report: MemoryIndexReport,
+        config: MemoryVaultConfig,
+        engine finished: MemoryEngine,
+        thenMaintain: Bool
+    ) {
         isIndexing = false
+        // A pass that paused takes the tools offline until one succeeds; the
+        // engine and watcher stay up so that next pass can happen.
+        guard finished === engine else { return }
+        let next = MemoryEngineGate.state(after: report, current: state, engineConfig: config)
+        if next != state { state = next }
         publish(overview)
-        if thenMaintain { maintain() }
+        if thenMaintain, state.isReady { maintain() }
     }
 
     private func publishSearch(_ items: [MemorySearchItem]) { searchResults = items }
@@ -242,19 +254,10 @@ final class MemoryController: ObservableObject {
     /// engine and the applied settings.
     nonisolated func mcpAvailability() async -> MemoryMCPAvailability {
         await MainActor.run {
-            if let engine { return .ready(engine, MemoryMCPPolicy(allowWriteTools: settings.allowWriteTools)) }
-            switch state {
-            case .unbound:
-                return .unavailable("No Obsidian vault is bound. The user can bind one in Vibe Bar → Workbench → Memory.")
-            case .initialisable:
-                return .unavailable("The bound vault is not initialised yet. The user can initialise it in Vibe Bar → Workbench → Memory.")
-            case let .needsMigration(_, reason):
-                return .unavailable("The bound vault needs migrating to format 2 (\(reason)).")
-            case let .missing(_, _, reason):
-                return .unavailable("The bound vault is unavailable (\(reason.rawValue)); memory is paused.")
-            case .ready:
-                return .unavailable("The memory index is still opening. Try again in a moment.")
-            }
+            MemoryEngineGate.availability(
+                engine: engine, state: state,
+                policy: MemoryMCPPolicy(allowWriteTools: settings.allowWriteTools)
+            )
         }
     }
 }

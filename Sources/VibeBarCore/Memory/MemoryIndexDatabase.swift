@@ -169,15 +169,33 @@ final class MemoryIndexDatabase {
 
     // MARK: Writes
 
-    func fileStates() -> [String: (mtimeNs: Int64, size: Int64)] {
-        guard let statement = db.prepare("SELECT path, mtime_ns, file_size FROM notes") else { return [:] }
+    func fileStates() -> [String: (mtimeNs: Int64, size: Int64, folderClass: MemoryFolderClass?)] {
+        guard let statement = db.prepare("SELECT path, mtime_ns, file_size, folder_class FROM notes") else { return [:] }
         defer { sqlite3_finalize(statement) }
-        var result: [String: (Int64, Int64)] = [:]
+        var result: [String: (Int64, Int64, MemoryFolderClass?)] = [:]
         while sqlite3_step(statement) == SQLITE_ROW {
             guard let path = db.columnText(statement, 0) else { continue }
-            result[path] = (sqlite3_column_int64(statement, 1), sqlite3_column_int64(statement, 2))
+            let folderClass = db.columnText(statement, 3).flatMap(MemoryFolderClass.init(rawValue:))
+            result[path] = (sqlite3_column_int64(statement, 1), sqlite3_column_int64(statement, 2), folderClass)
         }
         return result
+    }
+
+    /// Re-classifies an unchanged note after `memory.json`'s `restricted` or
+    /// `cold` lists moved: the class is derived from the path and the config,
+    /// not the file, so the stored record is patched without re-reading it.
+    /// The domain follows, being derived from the class and the path.
+    func updateFolderClass(path: String, to folderClass: MemoryFolderClass) {
+        guard var record = record(path: path) else { return }
+        record.folderClass = folderClass
+        guard let recordJSON = try? encoder.encode(record),
+              let statement = db.prepare("UPDATE notes SET folder_class = ?, record = ? WHERE path = ?")
+        else { return }
+        db.bindText(statement, 1, folderClass.rawValue)
+        db.bindText(statement, 2, String(decoding: recordJSON, as: UTF8.self))
+        db.bindText(statement, 3, path)
+        sqlite3_step(statement)
+        sqlite3_finalize(statement)
     }
 
     func upsert(_ note: MemoryParsedNote, mtimeNs: Int64, fileSize: Int64) {

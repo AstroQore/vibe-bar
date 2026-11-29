@@ -273,4 +273,103 @@ final class MemoryEngineTests: XCTestCase {
             XCTAssertTrue(relevant[index].trust.hasPrefix("[company"))
         }
     }
+
+    func testEditingRestrictedOrColdReclassifiesUnchangedNotes() async throws {
+        let vault = try V()
+        try vault.write("team/notes/2026/roadmap-0001.md", V.note(
+            id: V.ulid(40), title: "Team roadmap", extra: ["pinned: true"], body: "Pelican launch plan for the team.\n"
+        ))
+        try vault.write("notes/2026/2026-11-05-old-0002.md", V.note(
+            id: V.ulid(41), title: "Old wombat design", body: "The wombat importer once used polling.\n"
+        ))
+        let engine = try vault.engine()
+        await engine.reconcile()
+        let before = await engine.briefText()
+        XCTAssertTrue(before.contains("Pelican launch plan"), "not yet restricted: in the brief")
+
+        try vault.write("_system/memory.json", """
+            {"format": 2, "restricted": ["company", "team"], "cold": ["archive", "notes"], \
+            "timezone": "Asia/Shanghai", "generator": "\(vault.deviceID)"}
+            """)
+        let report = await engine.reconcile()
+        XCTAssertEqual(report.parsed, 0, "reclassifying does not re-read note bodies")
+
+        let brief = await engine.briefText()
+        XCTAssertFalse(brief.contains("Pelican launch plan"), "a newly restricted folder stays out of BRIEF.md")
+        let domainBrief = await engine.briefText(domain: "team")
+        XCTAssertTrue(domainBrief.contains("Pelican launch plan"))
+        let pelican = await engine.search(MemorySearchRequest(query: "Pelican launch"))
+        let hit = try XCTUnwrap(pelican.items.first { $0.id == V.ulid(40) })
+        XCTAssertTrue(hit.trust.hasPrefix("[team · "), hit.trust)
+        let only = await engine.search(MemorySearchRequest(query: "Pelican launch", scope: "team"))
+        XCTAssertEqual(only.items.map(\.id), [V.ulid(40)])
+
+        let warm = await engine.search(MemorySearchRequest(query: "wombat importer"))
+        XCTAssertTrue(warm.items.isEmpty, "a newly cold folder needs includeCold")
+        let cold = await engine.search(MemorySearchRequest(query: "wombat importer", includeCold: true))
+        XCTAssertEqual(cold.items.first?.id, V.ulid(41))
+
+        // And back: the reverse edit restores the old classes.
+        try vault.write("_system/memory.json", """
+            {"format": 2, "restricted": ["company"], "cold": ["archive"], \
+            "timezone": "Asia/Shanghai", "generator": "\(vault.deviceID)"}
+            """)
+        await engine.reconcile()
+        let restored = await engine.briefText()
+        XCTAssertTrue(restored.contains("Pelican launch plan"))
+        let warmAgain = await engine.search(MemorySearchRequest(query: "wombat importer"))
+        XCTAssertEqual(warmAgain.items.first?.id, V.ulid(41))
+    }
+
+    func testPausedReconcileTakesTheToolsOfflineUntilTheVaultIsValidAgain() async throws {
+        let vault = try populated()
+        let engine = try vault.engine()
+        let candidate = MemoryVaultCandidate(id: vault.vaultID, path: vault.root.path, lastOpened: nil, isOpen: true)
+        let policy = MemoryMCPPolicy(allowWriteTools: false)
+        var state = MemoryBindingEvaluator.classify(candidate)
+        XCTAssertTrue(state.isReady)
+
+        func pass() async -> MemoryIndexReport {
+            let report = await engine.reconcile()
+            state = MemoryEngineGate.state(after: report, current: state, engineConfig: await engine.currentVaultConfig())
+            return report
+        }
+        func toolsReady() -> Bool {
+            if case .ready = MemoryEngineGate.availability(engine: engine, state: state, policy: policy) { return true }
+            return false
+        }
+
+        _ = await pass()
+        XCTAssertTrue(state.isReady)
+        XCTAssertTrue(toolsReady())
+        let original = vault.read("_system/memory.json")
+
+        for broken in [nil, "not json {", "{\"format\": 3}"] as [String?] {
+            if let broken {
+                try vault.write("_system/memory.json", broken)
+            } else {
+                try FileManager.default.removeItem(at: vault.url("_system/memory.json"))
+            }
+            let report = await pass()
+            XCTAssertTrue(report.paused)
+            XCTAssertFalse(state.isReady, "paused on \(broken ?? "a deleted memory.json")")
+            XCTAssertFalse(toolsReady())
+            guard case let .unavailable(why) = MemoryEngineGate.availability(engine: engine, state: state, policy: policy) else {
+                return XCTFail("tools must be unavailable while paused")
+            }
+            XCTAssertTrue(why.contains("paused"), why)
+            // A coalesced call says nothing about the vault and changes nothing.
+            XCTAssertEqual(
+                MemoryEngineGate.state(after: MemoryIndexReport(deferred: true), current: state, engineConfig: MemoryVaultConfig()),
+                state
+            )
+            try vault.write("_system/memory.json", original)
+            _ = await pass()
+            XCTAssertTrue(state.isReady, "a successful pass restores the binding")
+            XCTAssertTrue(toolsReady())
+        }
+        XCTAssertFalse(MemoryEngineGate.state(
+            after: MemoryIndexReport(paused: true), current: .unbound, engineConfig: MemoryVaultConfig()
+        ).isReady)
+    }
 }

@@ -63,6 +63,45 @@ final class MemoryBindingTests: XCTestCase {
         )
     }
 
+    func testDemoHomeContainmentResolvesLinksAndDotDot() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibebar-memory-demo-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let demoHome = base.appendingPathComponent("demo-home", isDirectory: true)
+        let outside = base.appendingPathComponent("outside-vault", isDirectory: true)
+        let inside = demoHome.appendingPathComponent("Vault", isDirectory: true)
+        for folder in [outside, inside] {
+            try FileManager.default.createDirectory(at: folder.appendingPathComponent("_system"), withIntermediateDirectories: true)
+            try Data("{\"format\": 2}".utf8).write(to: folder.appendingPathComponent("_system/memory.json"))
+        }
+        let link = demoHome.appendingPathComponent("linked-vault")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: outside)
+
+        func state(_ path: String) -> MemoryBindingState {
+            let id = "0123456789abcdef"
+            return MemoryBindingEvaluator.evaluate(
+                binding: MemoryVaultBindingSettings(vaultID: id, path: path),
+                registry: MemoryVaultRegistry.parse(registry([(id, path)])),
+                allowedRoot: demoHome.path
+            )
+        }
+        XCTAssertTrue(state(inside.path).isReady, "a real folder inside the demo home binds")
+        for escape in [link.path, demoHome.path + "/../outside-vault", demoHome.path + "/Vault/../../outside-vault"] {
+            guard case .missing(_, _, .outsideDemoHome) = state(escape) else {
+                return XCTFail("\(escape) escapes the demo home")
+            }
+        }
+        // A link that stays inside is fine, and the root may itself be a link.
+        let innerLink = demoHome.appendingPathComponent("inner-link")
+        try FileManager.default.createSymbolicLink(at: innerLink, withDestinationURL: inside)
+        XCTAssertTrue(MemoryBindingEvaluator.isInside(innerLink.path, root: demoHome.path))
+        let rootLink = base.appendingPathComponent("home-link")
+        try FileManager.default.createSymbolicLink(at: rootLink, withDestinationURL: demoHome)
+        XCTAssertTrue(MemoryBindingEvaluator.isInside(inside.path, root: rootLink.path))
+        XCTAssertFalse(MemoryBindingEvaluator.isInside(outside.path, root: rootLink.path))
+        XCTAssertFalse(MemoryBindingEvaluator.isInside(demoHome.path + "-sibling", root: demoHome.path))
+    }
+
     func testInitialiseOnlyOnEmptyVault() throws {
         let vault = try MemoryTestVault(initialise: false)
         try vault.write(".obsidian/app.json", "{}")

@@ -73,6 +73,16 @@ public enum MemoryBindingState: Equatable, Sendable {
         if case .ready = self { return true }
         return false
     }
+
+    /// The registry entry behind a state that has one.
+    public var candidate: MemoryVaultCandidate? {
+        switch self {
+        case let .ready(candidate, _), let .initialisable(candidate), let .needsMigration(candidate, _):
+            return candidate
+        case .unbound, .missing:
+            return nil
+        }
+    }
 }
 
 public enum MemoryBindingEvaluator {
@@ -88,7 +98,7 @@ public enum MemoryBindingEvaluator {
         guard let candidate = registry.first(where: { $0.id == binding.vaultID }) else {
             return .missing(vaultID: binding.vaultID, path: binding.path, reason: .notInRegistry)
         }
-        if let allowedRoot, !(candidate.path == allowedRoot || candidate.path.hasPrefix(allowedRoot + "/")) {
+        if let allowedRoot, !isInside(candidate.path, root: allowedRoot) {
             return .missing(vaultID: binding.vaultID, path: binding.path, reason: .outsideDemoHome)
         }
         guard candidate.path == binding.path else {
@@ -99,6 +109,37 @@ public enum MemoryBindingEvaluator {
             return .missing(vaultID: binding.vaultID, path: binding.path, reason: .pathMissing)
         }
         return classify(candidate, fileManager: fileManager)
+    }
+
+    /// `path` is `root` or lies under it once both are canonical: symbolic
+    /// links resolved and `.`/`..` removed. A plain prefix test would let
+    /// `<root>/linked-vault -> /elsewhere` or `<root>/../elsewhere` through.
+    public static func isInside(_ path: String, root: String) -> Bool {
+        let resolvedRoot = canonicalPath(root)
+        let resolvedPath = canonicalPath(path)
+        if resolvedPath == resolvedRoot { return true }
+        return resolvedPath.hasPrefix(resolvedRoot == "/" ? "/" : resolvedRoot + "/")
+    }
+
+    /// `realpath(3)` of `path`; for a path that does not exist (yet), the
+    /// canonical form of its deepest existing ancestor with the remaining
+    /// components applied, so `..` after a link still climbs the link's
+    /// target, not its name.
+    static func canonicalPath(_ path: String) -> String {
+        if let resolved = realpath(path, nil) {
+            defer { free(resolved) }
+            return String(cString: resolved)
+        }
+        let ns = path as NSString
+        let parent = ns.deletingLastPathComponent
+        let last = ns.lastPathComponent
+        guard !parent.isEmpty, parent != path else { return path }
+        let base = canonicalPath(parent)
+        switch last {
+        case "", ".": return base
+        case "..": return (base as NSString).deletingLastPathComponent
+        default: return base == "/" ? "/" + last : base + "/" + last
+        }
     }
 
     public static func classify(_ candidate: MemoryVaultCandidate, fileManager: FileManager = .default) -> MemoryBindingState {
@@ -129,6 +170,55 @@ public enum MemoryBindingEvaluator {
             return true
         }
         return false
+    }
+}
+
+/// What a running engine's last reconcile says about the binding, and what
+/// the memory tools may do because of it.
+///
+/// A pass that pauses (`_system/memory.json` deleted, unreadable or no longer
+/// format 2) turns a `.ready` binding into the state the vault is actually in,
+/// so the tools stop answering from the cached index; the engine and its
+/// watcher stay up, and the next pass that succeeds makes it `.ready` again.
+public enum MemoryEngineGate {
+    public static func state(
+        after report: MemoryIndexReport,
+        current: MemoryBindingState,
+        engineConfig: MemoryVaultConfig,
+        fileManager: FileManager = .default
+    ) -> MemoryBindingState {
+        guard !report.deferred, let candidate = current.candidate else { return current }
+        if report.paused {
+            let actual = MemoryBindingEvaluator.classify(candidate, fileManager: fileManager)
+            // Fixed again between the pass and this check: stay paused until
+            // a pass has actually reloaded the config.
+            if actual.isReady {
+                return .needsMigration(candidate, reason: "_system/memory.json could not be read")
+            }
+            return actual
+        }
+        if report.cancelled { return current }
+        return .ready(candidate, engineConfig)
+    }
+
+    public static func availability(
+        engine: MemoryEngine?,
+        state: MemoryBindingState,
+        policy: MemoryMCPPolicy
+    ) -> MemoryMCPAvailability {
+        if let engine, state.isReady { return .ready(engine, policy) }
+        switch state {
+        case .unbound:
+            return .unavailable("No Obsidian vault is bound. The user can bind one in Vibe Bar → Workbench → Memory.")
+        case .initialisable:
+            return .unavailable("The bound vault is not initialised yet. The user can initialise it in Vibe Bar → Workbench → Memory.")
+        case let .needsMigration(_, reason):
+            return .unavailable("The bound vault needs migrating to format 2 (\(reason)); memory is paused.")
+        case let .missing(_, _, reason):
+            return .unavailable("The bound vault is unavailable (\(reason.rawValue)); memory is paused.")
+        case .ready:
+            return .unavailable("The memory index is still opening. Try again in a moment.")
+        }
     }
 }
 

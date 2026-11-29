@@ -95,6 +95,18 @@ public struct MemoryIndexReport: Sendable, Equatable {
     public var removed = 0
     public var cancelled = false
     public var paused = false
+    /// Another pass was already running; this call only asked it to go
+    /// again, so the report says nothing about the vault.
+    public var deferred = false
+
+    public init(scanned: Int = 0, parsed: Int = 0, removed: Int = 0, cancelled: Bool = false, paused: Bool = false, deferred: Bool = false) {
+        self.scanned = scanned
+        self.parsed = parsed
+        self.removed = removed
+        self.cancelled = cancelled
+        self.paused = paused
+        self.deferred = deferred
+    }
 }
 
 /// `state.json` (§ 5).
@@ -218,7 +230,7 @@ public actor MemoryEngine {
     public func reconcile() async -> MemoryIndexReport {
         if reconcileRunning {
             reconcileRequested = true
-            return MemoryIndexReport()
+            return MemoryIndexReport(deferred: true)
         }
         reconcileRunning = true
         defer { reconcileRunning = false }
@@ -247,6 +259,21 @@ public actor MemoryEngine {
             for path in removed { index.delete(path: path) }
             index.commit()
             report.removed = removed.count
+        }
+        // A file whose bytes did not move can still change class when the
+        // user edits `restricted` or `cold` in memory.json; the class (and
+        // the domain derived from it) comes from the path and the config, so
+        // patch the stored record rather than re-reading the note.
+        let reclassified = entries.filter { entry in
+            guard let state = known[entry.path],
+                  state.mtimeNs == entry.mtimeNs, state.size == entry.size
+            else { return false }
+            return state.folderClass != entry.folderClass
+        }
+        if !reclassified.isEmpty {
+            index.begin()
+            for entry in reclassified { index.updateFolderClass(path: entry.path, to: entry.folderClass) }
+            index.commit()
         }
         // Cold folders are indexed lazily: after everything else.
         let changed = entries.filter { entry in
