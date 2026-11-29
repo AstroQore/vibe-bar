@@ -228,10 +228,31 @@ public final class SettingsStore: ObservableObject {
     /// there is something to show, take them as the starting position so a
     /// later write carries only what the user actually changes, and leave the
     /// file alone.
+    ///
+    /// A file that is there but is not a JSON object at all is neither: it is
+    /// damage, and the write below still replaces it so the app has settings
+    /// to run on. Its bytes are copied aside as `settings.json.bad-<time>`
+    /// first, so a hand-recoverable file is never the thing that write loses.
+    /// This adds a copy, not a write: the shared-file contract
+    /// (`docs/contracts/settings-write-v1.md`) is unchanged.
     private func adoptStartingPosition(writingOver existing: SettingsDocument.Object?) {
         Self.setLastMine(encoding: existing == nil ? nil : settings)
         if existing == nil {
+            Self.keepUnreadableCopy()
             persist()
+        }
+    }
+
+    /// Copy an unparsable `settings.json` aside before it is replaced.
+    private nonisolated static func keepUnreadableCopy() {
+        writeQueue.sync {
+            SharedFileLock.withLock(named: "settings", in: fileURL.deletingLastPathComponent()) {
+                guard FileManager.default.fileExists(atPath: fileURL.path),
+                      SettingsDocument.read(from: fileURL) == nil
+                else { return }
+                LastGoodStateFile(url: fileURL, maxBytes: SettingsDocument.maximumBytes)
+                    .quarantine(now: Date())
+            }
         }
     }
 

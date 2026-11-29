@@ -62,6 +62,12 @@ public actor SubscriptionHistoryStore {
     private struct VersionHeader: Decodable { let schemaVersion: Int }
 
     private let fileURL: URL
+    /// Last-good protection: completed cycles and reset-credit receipts are
+    /// inferred once, from observations that are gone afterwards.
+    private var stateFile: LastGoodStateFile
+    /// The file is there but neither it nor its `.bak` decodes. Observations
+    /// still update memory; nothing is written over the file this launch.
+    private var isFileUnreadable = false
     private var cachedStorage: Storage?
     /// Positions in `cachedStorage.samples`, keyed by account + bucket.
     ///
@@ -115,6 +121,7 @@ public actor SubscriptionHistoryStore {
 
     public init(fileURL: URL = SubscriptionHistoryStore.defaultFileURL()) {
         self.fileURL = fileURL
+        self.stateFile = LastGoodStateFile(url: fileURL, maxBytes: Self.maxFileBytes)
     }
 
     public static func defaultFileURL() -> URL {
@@ -849,7 +856,8 @@ public actor SubscriptionHistoryStore {
         pendingFlushTask?.cancel()
         pendingFlushTask = nil
         lastSavedAt = nil
-        try? FileManager.default.removeItem(at: fileURL)
+        isFileUnreadable = false
+        stateFile.removeAll()
     }
 
     public func flushPendingWrites() async {
@@ -1039,27 +1047,31 @@ public actor SubscriptionHistoryStore {
 
     private func load() -> Storage {
         if let cachedStorage { return cachedStorage }
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
-           let size = (attrs[.size] as? NSNumber)?.intValue,
-           size > Self.maxFileBytes {
-            let empty = Storage()
-            cachedStorage = empty
-            cachedIndex = [:]
-            return empty
+        switch stateFile.read(Self.decodeStorage) {
+        case .missing:
+            break
+        case .unreadable:
+            // Unknown, not empty: starting empty here would save one fresh
+            // cycle over every completed one on the next flush.
+            isFileUnreadable = true
+        case .loaded(let storage), .recovered(let storage):
+            cachedStorage = storage
+            cachedIndex = nil
+            return storage
         }
-        guard let data = try? Data(contentsOf: fileURL),
-              let header = try? JSONDecoder().decode(VersionHeader.self, from: data),
-              header.schemaVersion == Self.storageSchemaVersion,
-              let storage = try? JSONDecoder().decode(Storage.self, from: data)
-        else {
-            let empty = Storage()
-            cachedStorage = empty
-            cachedIndex = [:]
-            return empty
-        }
-        cachedStorage = storage
-        cachedIndex = nil
-        return storage
+        let empty = Storage()
+        cachedStorage = empty
+        cachedIndex = [:]
+        return empty
+    }
+
+    /// A file of another schema version decodes as a fresh store, as it
+    /// always has — that is a deliberate discard, not damage. Only bytes
+    /// that are not this file at all throw, and so count as unreadable.
+    private static func decodeStorage(_ data: Data) throws -> Storage {
+        let header = try JSONDecoder().decode(VersionHeader.self, from: data)
+        guard header.schemaVersion == storageSchemaVersion else { return Storage() }
+        return try JSONDecoder().decode(Storage.self, from: data)
     }
 
     /// The cached storage together with the sample positions of each
@@ -1105,12 +1117,13 @@ public actor SubscriptionHistoryStore {
     }
 
     private func persist(_ storage: Storage) {
+        guard !isFileUnreadable else { return }
         guard let data = try? JSONEncoder().encode(storage) else { return }
-        try? data.write(to: fileURL, options: .atomic)
-        try? FileManager.default.setAttributes(
-            [.posixPermissions: NSNumber(value: Int16(0o600))],
-            ofItemAtPath: fileURL.path
-        )
+        do {
+            try stateFile.write(data) { (try? Self.decodeStorage($0)) != nil }
+        } catch {
+            SafeLog.warn("Saving subscription history failed: \(SafeLog.sanitize(error.localizedDescription))")
+        }
     }
 
     private func scheduleFlush(after delay: TimeInterval) {
