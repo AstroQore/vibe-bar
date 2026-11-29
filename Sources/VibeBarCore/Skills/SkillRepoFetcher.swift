@@ -98,6 +98,9 @@ public struct DiscoveredSkill: Sendable, Hashable, Identifiable {
     /// Where the extracted copy lives right now. Valid only while the
     /// downloading service keeps its staging directory alive.
     public let sourceRoot: URL
+    /// The commit the archive was cut from, when it said; recorded at
+    /// install as the update-check baseline.
+    public let commit: String?
 
     public init(
         id: SkillID,
@@ -107,7 +110,8 @@ public struct DiscoveredSkill: Sendable, Hashable, Identifiable {
         repoRelativePath: String,
         branch: String,
         readmeURL: URL?,
-        sourceRoot: URL
+        sourceRoot: URL,
+        commit: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -117,9 +121,25 @@ public struct DiscoveredSkill: Sendable, Hashable, Identifiable {
         self.branch = branch
         self.readmeURL = readmeURL
         self.sourceRoot = sourceRoot
+        self.commit = commit
     }
 
     public var repositorySlug: String? { id.repositorySlug }
+
+    /// The same skill, tagged with the commit its archive was cut from.
+    public func withCommit(_ commit: String?) -> DiscoveredSkill {
+        DiscoveredSkill(
+            id: id,
+            name: name,
+            description: description,
+            directory: directory,
+            repoRelativePath: repoRelativePath,
+            branch: branch,
+            readmeURL: readmeURL,
+            sourceRoot: sourceRoot,
+            commit: commit
+        )
+    }
 }
 
 public enum SkillRepoError: Error, Equatable, Sendable {
@@ -157,6 +177,28 @@ public protocol SkillRepoFetching: Sendable {
         ref: SkillRepoRef,
         resolvedBranch: String
     ) throws -> [DiscoveredSkill]
+
+    /// `downloadRepo` plus the commit the archive was cut from, when the
+    /// archive says. The default answers `commit: nil`, which every caller
+    /// reads as "compare content".
+    func downloadRevision(_ ref: SkillRepoRef, into tempDir: URL) async throws -> SkillRepoDownload
+
+    /// The commit `ref`'s branch points at now, for an update check that can
+    /// skip the archive when nothing moved. `nil` means this fetcher cannot
+    /// say — the check then compares content — and is the default, so a
+    /// fetcher that only downloads keeps working unchanged.
+    func latestCommit(_ ref: SkillRepoRef, ifNoneMatch etag: String?) async throws -> SkillUpstreamHead?
+}
+
+extension SkillRepoFetching {
+    public func downloadRevision(_ ref: SkillRepoRef, into tempDir: URL) async throws -> SkillRepoDownload {
+        let (root, branch) = try await downloadRepo(ref, into: tempDir)
+        return SkillRepoDownload(root: root, resolvedBranch: branch, commit: nil)
+    }
+
+    public func latestCommit(_ ref: SkillRepoRef, ifNoneMatch etag: String?) async throws -> SkillUpstreamHead? {
+        nil
+    }
 }
 
 /// Downloads GitHub repository zipballs and finds the skills inside them.
@@ -188,22 +230,33 @@ public struct SkillRepoFetcher: SkillRepoFetching {
     public static let maxWallTime: TimeInterval = 120
     public static let allowedHosts: Set<String> = ["github.com", "codeload.github.com"]
     public static let fallbackBranches = ["main", "master"]
+    /// The one host an update check asks which commit a branch is at. Not
+    /// in `allowedHosts`: nothing is ever installed or downloaded from it,
+    /// and a source string naming it is still refused.
+    public static let commitsAPIHost = "api.github.com"
+    public static let commitLookupTimeout: TimeInterval = 15
+    /// The `application/vnd.github.sha` answer is the bare commit id; this
+    /// is a stop for something that went wrong, not a budget.
+    public static let maxCommitResponseBytes = 4 * 1024
 
     private let downloader: BoundedDownloader
     private let maxArchiveBytes: Int64
     private let timeout: TimeInterval
     private let maxWallTime: TimeInterval
+    private let apiConfiguration: BoundedDownloader.ConfigurationProvider
 
     public init(
         downloader: BoundedDownloader = BoundedDownloader(),
         maxArchiveBytes: Int64 = SkillRepoFetcher.maxArchiveBytes,
         timeout: TimeInterval = SkillRepoFetcher.defaultTimeout,
-        maxWallTime: TimeInterval = SkillRepoFetcher.maxWallTime
+        maxWallTime: TimeInterval = SkillRepoFetcher.maxWallTime,
+        apiConfiguration: @escaping BoundedDownloader.ConfigurationProvider = { .ephemeral }
     ) {
         self.downloader = downloader
         self.maxArchiveBytes = maxArchiveBytes
         self.timeout = timeout
         self.maxWallTime = maxWallTime
+        self.apiConfiguration = apiConfiguration
     }
 
     public static func archiveURL(owner: String, repo: String, branch: String) -> URL? {
@@ -214,6 +267,11 @@ public struct SkillRepoFetcher: SkillRepoFetching {
         _ ref: SkillRepoRef,
         into tempDir: URL
     ) async throws -> (root: URL, resolvedBranch: String) {
+        let download = try await downloadRevision(ref, into: tempDir)
+        return (download.root, download.resolvedBranch)
+    }
+
+    public func downloadRevision(_ ref: SkillRepoRef, into tempDir: URL) async throws -> SkillRepoDownload {
         let candidates = Self.branchCandidates(for: ref)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         let deadline = Date().addingTimeInterval(maxWallTime)
@@ -258,7 +316,11 @@ public struct SkillRepoFetcher: SkillRepoFetching {
             try SkillArchiveExtractor.extract(zipFileURL: zipURL, into: extraction)
             let root = try Self.repositoryRoot(in: extraction)
             SafeLog.net("Skills: fetched \(ref.slug)@\(branch)")
-            return (root, branch)
+            return SkillRepoDownload(
+                root: root,
+                resolvedBranch: branch,
+                commit: SkillArchiveExtractor.commitID(ofArchiveAt: zipURL)
+            )
         }
         if let lastError, !(lastError is BoundedDownloader.DownloadError) { throw lastError }
         throw SkillRepoError.branchNotFound(slug: ref.slug, tried: candidates)
@@ -297,6 +359,107 @@ public struct SkillRepoFetcher: SkillRepoFetching {
         return results.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
+    /// One unauthenticated `GET /repos/{owner}/{repo}/commits/{ref}` with
+    /// the `sha` media type: the answer is the bare commit id. The previous
+    /// answer's ETag goes along, and GitHub's 304 for an unchanged branch
+    /// does not count against the 60-an-hour unauthenticated limit.
+    ///
+    /// Only the repository path and the branch name are sent — no token, no
+    /// cookie, nothing about this Mac. A redirect is followed only while it
+    /// stays on `commitsAPIHost` (a renamed repository answers 301 there).
+    public func latestCommit(_ ref: SkillRepoRef, ifNoneMatch etag: String?) async throws -> SkillUpstreamHead? {
+        guard let url = Self.commitsURL(for: ref) else {
+            throw SkillRepoError.invalidRepositoryReference(ref.descriptor)
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = Self.commitLookupTimeout
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.httpShouldHandleCookies = false
+        request.setValue("application/vnd.github.sha", forHTTPHeaderField: "Accept")
+        request.setValue("VibeBar/skills", forHTTPHeaderField: "User-Agent")
+        request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+        if let etag, !etag.isEmpty { request.setValue(etag, forHTTPHeaderField: "If-None-Match") }
+
+        let configuration = apiConfiguration()
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.urlCache = nil
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.timeoutIntervalForRequest = Self.commitLookupTimeout
+        configuration.timeoutIntervalForResource = Self.commitLookupTimeout * 2
+        let session = URLSession(
+            configuration: configuration,
+            delegate: SameHostRedirectDelegate(host: Self.commitsAPIHost),
+            delegateQueue: nil
+        )
+        defer { session.invalidateAndCancel() }
+        let (data, response) = try await HTTPResponseLimit.boundedData(
+            from: session,
+            for: request,
+            maxBytes: Self.maxCommitResponseBytes
+        )
+        guard let http = response as? HTTPURLResponse else { throw SkillUpstreamError.malformedResponse }
+        return try Self.interpretCommitResponse(
+            status: http.statusCode,
+            headers: http.allHeaderFields,
+            body: data,
+            now: Date()
+        )
+    }
+
+    static func commitsURL(for ref: SkillRepoRef) -> URL? {
+        // Owner, repository, and branch are validated to URL-path-safe
+        // characters by `SkillRepoRef`; `HEAD` is the default branch.
+        URL(string: "https://\(commitsAPIHost)/repos/\(ref.owner)/\(ref.repo)/commits/\(ref.branch ?? "HEAD")")
+    }
+
+    /// Pure, so every answer GitHub can give is testable without a network.
+    static func interpretCommitResponse(
+        status: Int,
+        headers: [AnyHashable: Any],
+        body: Data,
+        now: Date
+    ) throws -> SkillUpstreamHead {
+        func header(_ name: String) -> String? {
+            for (key, value) in headers {
+                if let key = key as? String, key.caseInsensitiveCompare(name) == .orderedSame {
+                    return value as? String
+                }
+            }
+            return nil
+        }
+        switch status {
+        case 200:
+            guard
+                let text = String(data: body, encoding: .utf8),
+                let sha = SkillUpstreamCommit.normalized(text)
+            else { throw SkillUpstreamError.malformedResponse }
+            return .commit(sha: sha, etag: header("ETag"))
+        case 304:
+            return .notModified
+        case 403, 429:
+            // 403 is also "forbidden"; it is a rate limit only when GitHub
+            // says so in the headers.
+            let remaining = header("x-ratelimit-remaining").flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+            let retryAfter = header("retry-after").flatMap { TimeInterval($0.trimmingCharacters(in: .whitespaces)) }
+            if status == 429 || remaining == 0 || retryAfter != nil {
+                var until: Date?
+                if let retryAfter { until = now.addingTimeInterval(retryAfter) }
+                if until == nil, let reset = header("x-ratelimit-reset").flatMap({ TimeInterval($0) }) {
+                    until = Date(timeIntervalSince1970: reset)
+                }
+                throw SkillUpstreamError.rateLimited(retryAfter: until)
+            }
+            throw SkillUpstreamError.repositoryUnreachable(status: status)
+        case 401, 404, 409, 410, 422, 451:
+            // 409 is an empty repository, 422 a branch that no longer exists.
+            throw SkillUpstreamError.repositoryUnreachable(status: status)
+        default:
+            throw SkillUpstreamError.httpStatus(status)
+        }
+    }
+
     // MARK: - Internals
 
     static func branchCandidates(for ref: SkillRepoRef) -> [String] {
@@ -326,6 +489,33 @@ public struct SkillRepoFetcher: SkillRepoFetching {
             throw SkillRepoError.malformedArchive("top-level entry is not a directory")
         }
         return root
+    }
+}
+
+/// Follows a redirect only while it stays on one host, over https.
+final class SameHostRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let host: String
+
+    init(host: String) {
+        self.host = host.lowercased()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard
+            let url = request.url,
+            url.scheme?.lowercased() == "https",
+            url.host?.lowercased() == host
+        else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
     }
 }
 
