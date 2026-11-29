@@ -405,7 +405,10 @@ final class MCPController: ObservableObject, MCPDataSource {
         // Folding merges hits, which is one more reason the filled-page check
         // below compares against the ranked count, not the folded one.
         let needsHostFilter = !(filter.isAnsweredEntirelyByTheIndex && filter.from == nil)
-        return try await readingSessions(isEmpty: \.hits.isEmpty) { index in
+        // Read once, for explaining an empty answer: with body indexing off
+        // only titles and project paths were searchable.
+        let bodyIndexed = environment?.settingsStore.settings.sessionBodyIndexingEnabled
+        var outcome = try await readingSessions(isEmpty: \.hits.isEmpty) { index in
             var wanted = needsHostFilter
                 ? min(limit * Self.searchOverFetchFactor, Self.searchOverFetchCap)
                 : limit
@@ -447,6 +450,8 @@ final class MCPController: ObservableObject, MCPDataSource {
                 matchedReviews: matchedReviews
             )
         }
+        outcome.bodyIndexed = bodyIndexed
+        return outcome
     }
 
     /// Over-fetch multiplier and the ceiling on one ranked pass.
