@@ -1,7 +1,7 @@
 import Foundation
 
 public enum AgentLibraryTarget: String, Codable, CaseIterable, Identifiable, Sendable {
-    case codex, claude, cursor, gemini, grok
+    case codex, claude, cursor, gemini, grok, antigravity
     public var id: String { rawValue }
     public var mcpRelativePath: String {
         switch self {
@@ -10,6 +10,8 @@ public enum AgentLibraryTarget: String, Codable, CaseIterable, Identifiable, Sen
         case .cursor: ".cursor/mcp.json"
         case .gemini: ".gemini/settings.json"
         case .grok: ".grok/config.toml"
+        // Shared by the Antigravity app and the agy CLI.
+        case .antigravity: ".gemini/config/mcp_config.json"
         }
     }
     public var instructionRelativePath: String? {
@@ -17,8 +19,16 @@ public enum AgentLibraryTarget: String, Codable, CaseIterable, Identifiable, Sen
         case .codex: ".codex/AGENTS.md"
         case .claude: ".claude/CLAUDE.md"
         case .gemini: ".gemini/GEMINI.md"
-        case .cursor, .grok: nil
+        // Antigravity reads Gemini CLI's `.gemini/GEMINI.md`; see `instructionHost`.
+        case .cursor, .grok, .antigravity: nil
         }
+    }
+    /// The agent whose global instruction file this agent reads instead of
+    /// a file of its own. The file stays that agent's single row and receipt.
+    public var instructionHost: AgentLibraryTarget? { self == .antigravity ? .gemini : nil }
+    /// Every agent that reads this agent's instruction file, itself first.
+    public var instructionReaders: [AgentLibraryTarget] {
+        [self] + Self.allCases.filter { $0.instructionHost == self }
     }
     var isTOML: Bool { self == .codex || self == .grok }
     var headerKey: String { self == .codex ? "http_headers" : "headers" }
@@ -206,6 +216,8 @@ public enum AgentLibraryError: String, Error, LocalizedError, Sendable {
     case unsupportedTransport, unsupportedConversion, staleRevision, sameNameConflict, notFound
     case notOwnedProjection, projectionModified, backupMissing, invalidBackup, ioFailure, oversizedFile
     case missingCanonical, unsupportedTOML, ambiguousDefinition, invalidReceipt
+    /// Claude Code held its configuration lock past the wait; nothing was written.
+    case targetBusy
     public var code: String { rawValue }
     public var errorDescription: String? { code }
 }

@@ -31,6 +31,8 @@ struct AgentLibraryFiles: Sendable {
     static let canonical = ".agents/AGENTS.md"
     static let codexOverride = ".codex/AGENTS.override.md"
     static let maximumBytes = 4 * 1024 * 1024
+    /// Taken only around writes of Claude Code's own `.claude.json`.
+    var claudeLock = ClaudeConfigLock()
 
     init(homeDirectory: URL) throws {
         guard homeDirectory.isFileURL, homeDirectory.path.hasPrefix("/"), homeDirectory.path != "/" else {
@@ -147,13 +149,27 @@ struct AgentLibraryFiles: Sendable {
         return before
     }
     func write(_ relative: String, data: Data, expectedRevision: String, allowInstructionLink: Bool = false) throws -> AgentLibraryBackup {
-        let before = try prepareWrite(relative, data: data, expectedRevision: expectedRevision,
-                                      allowInstructionLink: allowInstructionLink)
-        let destination = try self.relative(before.resolved)
-        let backup = try backupFile(destination)
-        _ = try guarded(relative, revision: expectedRevision)
-        try atomic(data, to: before.resolved)
-        return backup
+        try targetLocked(relative) {
+            let before = try prepareWrite(relative, data: data, expectedRevision: expectedRevision,
+                                          allowInstructionLink: allowInstructionLink)
+            let destination = try self.relative(before.resolved)
+            let backup = try backupFile(destination)
+            _ = try guarded(relative, revision: expectedRevision)
+            try atomic(data, to: before.resolved)
+            return backup
+        }
+    }
+    /// Claude Code saves `.claude.json` by rewriting it whole under its own
+    /// lock, so the final re-read, revision check and rename all happen
+    /// while holding that lock. The lock sits beside the resolved file,
+    /// which `snapshot` has already confined to the catalog. Other targets
+    /// have no lock of their owner's to honour.
+    func targetLocked<T>(_ relative: String, _ body: () throws -> T) throws -> T {
+        guard relative == AgentLibraryTarget.claude.mcpRelativePath else { return try body() }
+        let resolved = try snapshot(relative).resolved
+        _ = try self.relative(resolved)
+        try ancestors(resolved.deletingLastPathComponent(), create: false)
+        return try claudeLock.withLock(file: resolved, body)
     }
     func backupFile(_ relative: String) throws -> AgentLibraryBackup {
         let target = try url(relative)
@@ -207,6 +223,9 @@ struct AgentLibraryFiles: Sendable {
         return before
     }
     func restore(_ record: AgentLibraryBackupRecord, expectedRevision: String) throws -> AgentLibraryBackup {
+        try targetLocked(record.relativePath) { try restoreUnlocked(record, expectedRevision: expectedRevision) }
+    }
+    private func restoreUnlocked(_ record: AgentLibraryBackupRecord, expectedRevision: String) throws -> AgentLibraryBackup {
         let before = try prepareRestore(record, expectedRevision: expectedRevision)
         let safetyCopy = try backupFile(record.relativePath)
         _ = try guarded(record.relativePath, revision: expectedRevision)
