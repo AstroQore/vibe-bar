@@ -1286,7 +1286,9 @@ capture against § 8 before committing it — a screenshot is source content.
   block of a hub under `hubs/`, `<domain>/hubs/` or `user/preferences.md`,
   only where the markers already exist; `_system/BRIEF.md` and
   `<domain>/_BRIEF.md`; `_system/memory.json` (initialise, and the
-  `generator` key at bind or on a confirmed takeover); and
+  `generator` keys when a maintenance pass finds the vault unclaimed or
+  settles two automatic claims a sync delay let through, or on a confirmed
+  takeover — written only if the file is unchanged since it was read); and
   `_system/views/*.base` on initialise of an empty vault. Before any write
   every path component is checked: vault-relative, no `.`/`..`, no
   component starting with `.` (so `.obsidian/`, `.git/`, `.trash/` are never

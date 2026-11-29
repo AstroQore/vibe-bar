@@ -118,6 +118,10 @@ public struct MemoryEngineState: Codable, Equatable, Sendable {
     /// Writes started and not finished (an interruption leaves them here for
     /// `memory.review`).
     public var pendingWrites: [String] = []
+    /// When this Mac last claimed `generator` automatically and still holds
+    /// that claim (§ 12): an automatic claim another Mac made later, under
+    /// a sync delay, yields to it.
+    public var generatorClaimedAt: String?
 
     public init() {}
 }
@@ -204,6 +208,11 @@ public actor MemoryEngine {
     public func currentState() -> MemoryEngineState { state }
     public func currentVaultConfig() -> MemoryVaultConfig { vaultConfig }
     public var isGenerator: Bool { vaultConfig.generator == configuration.deviceID }
+
+    /// Tests only: runs between deciding on `_system/memory.json` and
+    /// re-checking it before the write, to stage a concurrent change.
+    var configWriteHook: (@Sendable () -> Void)?
+    func setConfigWriteHook(_ hook: (@Sendable () -> Void)?) { configWriteHook = hook }
 
     /// Re-reads `_system/memory.json`. `false` when it is gone or no longer
     /// format 2 — the engine then pauses rather than guessing.

@@ -15,13 +15,19 @@ public struct MemoryVaultConfig: Sendable, Equatable {
     public var briefMaxChars: Int
     /// The device id that generates `BRIEF.md` and hub blocks (§ 12).
     public var generator: String?
+    /// When `generator` was claimed (ISO 8601, UTC) and how: `auto` (an
+    /// unclaimed vault, at bind) or `takeover` (the user asked on this Mac).
+    /// § 12 settles two automatic claims a sync delay let through.
+    public var generatorClaimedAt: String?
+    public var generatorClaim: String?
     /// The file as read, for keys this type does not model.
     private var rawJSON: Data
 
     public static func == (lhs: MemoryVaultConfig, rhs: MemoryVaultConfig) -> Bool {
         lhs.format == rhs.format && lhs.restricted == rhs.restricted && lhs.cold == rhs.cold
             && lhs.timezone == rhs.timezone && lhs.briefMaxChars == rhs.briefMaxChars
-            && lhs.generator == rhs.generator
+            && lhs.generator == rhs.generator && lhs.generatorClaimedAt == rhs.generatorClaimedAt
+            && lhs.generatorClaim == rhs.generatorClaim
     }
 
     public init(
@@ -30,7 +36,9 @@ public struct MemoryVaultConfig: Sendable, Equatable {
         cold: [String] = ["archive"],
         timezone: String? = nil,
         briefMaxChars: Int = defaultBriefMaxChars,
-        generator: String? = nil
+        generator: String? = nil,
+        generatorClaimedAt: String? = nil,
+        generatorClaim: String? = nil
     ) {
         self.format = format
         self.restricted = restricted
@@ -38,6 +46,8 @@ public struct MemoryVaultConfig: Sendable, Equatable {
         self.timezone = timezone
         self.briefMaxChars = briefMaxChars
         self.generator = generator
+        self.generatorClaimedAt = generatorClaimedAt
+        self.generatorClaim = generatorClaim
         self.rawJSON = Data("{}".utf8)
     }
 
@@ -66,7 +76,9 @@ public struct MemoryVaultConfig: Sendable, Equatable {
         } else {
             briefMaxChars = Self.defaultBriefMaxChars
         }
-        generator = object["generator"] as? String
+        generator = (object["generator"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        generatorClaimedAt = object["generatorClaimedAt"] as? String
+        generatorClaim = object["generatorClaim"] as? String
     }
 
     /// Folder names only: one safe path component each, no dot-folders.
@@ -87,6 +99,8 @@ public struct MemoryVaultConfig: Sendable, Equatable {
         brief["maxChars"] = briefMaxChars
         object["brief"] = brief
         if let generator { object["generator"] = generator } else { object.removeValue(forKey: "generator") }
+        if let generatorClaimedAt { object["generatorClaimedAt"] = generatorClaimedAt } else { object.removeValue(forKey: "generatorClaimedAt") }
+        if let generatorClaim { object["generatorClaim"] = generatorClaim } else { object.removeValue(forKey: "generatorClaim") }
         let data = (try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])) ?? Data()
         return data + Data("\n".utf8)
     }

@@ -201,11 +201,38 @@ public enum MemoryEngineGate {
         return .ready(candidate, engineConfig)
     }
 
+    /// As below, for a state that matches the binding in force.
     public static func availability(
         engine: MemoryEngine?,
         state: MemoryBindingState,
         policy: MemoryMCPPolicy
     ) -> MemoryMCPAvailability {
+        let binding = state.candidate.map { MemoryVaultBindingSettings(vaultID: $0.id, path: $0.path) }
+        return availability(engine: engine, state: state, binding: binding, policy: policy)
+    }
+
+    /// What the memory tools may do. `binding` is the binding in the
+    /// settings now: until an evaluation of exactly that binding has been
+    /// adopted, the tools say the vault is still opening — never "not
+    /// bound" while one is configured, and never an answer from the engine
+    /// of a vault the user has since rebound away from.
+    public static func availability(
+        engine: MemoryEngine?,
+        state: MemoryBindingState,
+        binding: MemoryVaultBindingSettings?,
+        policy: MemoryMCPPolicy
+    ) -> MemoryMCPAvailability {
+        let opening = MemoryMCPAvailability.opening("The bound vault is still opening. Try again in a moment.")
+        if let binding {
+            switch state {
+            case .unbound:
+                return opening
+            case let .missing(vaultID, _, _) where vaultID != binding.vaultID:
+                return opening
+            default:
+                if let candidate = state.candidate, candidate.id != binding.vaultID { return opening }
+            }
+        }
         if let engine, state.isReady { return .ready(engine, policy) }
         switch state {
         case .unbound:
@@ -217,7 +244,7 @@ public enum MemoryEngineGate {
         case let .missing(_, _, reason):
             return .unavailable("The bound vault is unavailable (\(reason.rawValue)); memory is paused.")
         case .ready:
-            return .unavailable("The memory index is still opening. Try again in a moment.")
+            return opening
         }
     }
 }
@@ -372,6 +399,7 @@ public enum MemoryVaultInitializer {
         vaultRoot: URL,
         deviceID: String,
         timeZone: TimeZone = .current,
+        now: Date = Date(),
         fileManager: FileManager = .default
     ) throws -> MemoryVaultConfig {
         guard !MemoryBindingEvaluator.containsMarkdown(root: vaultRoot, fileManager: fileManager) else {
@@ -380,7 +408,10 @@ public enum MemoryVaultInitializer {
         guard !fileManager.fileExists(atPath: vaultRoot.appendingPathComponent(MemoryVaultPaths.configPath).path) else {
             throw MemoryVaultWriteError("This vault already has _system/memory.json.")
         }
-        var config = MemoryVaultConfig(timezone: timeZone.identifier, generator: deviceID)
+        var config = MemoryVaultConfig(
+            timezone: timeZone.identifier, generator: deviceID,
+            generatorClaimedAt: MemoryGeneratorRule.stamp(now), generatorClaim: MemoryGeneratorRule.auto
+        )
         let files = MemoryVaultFiles(root: vaultRoot)
         try files.write(config.encoded(), to: MemoryVaultPaths.configPath, target: .config, config: config, exclusive: true)
         // Folders listed in § 3 plus the restricted and cold ones it names.
@@ -459,4 +490,23 @@ public enum MemoryVaultViews {
 
             """)
     ]
+}
+
+/// Latest-wins bookkeeping for one kind of asynchronous read (the
+/// Workbench preview): each request gets a ticket, and only the newest
+/// ticket may publish, whatever order the reads finish in.
+public struct MemoryLatestRequest: Equatable, Sendable {
+    private var latest: UInt64 = 0
+
+    public init() {}
+
+    public mutating func begin() -> UInt64 {
+        latest &+= 1
+        return latest
+    }
+
+    /// No ticket handed out so far may publish any more.
+    public mutating func invalidate() { latest &+= 1 }
+
+    public func accepts(_ ticket: UInt64) -> Bool { ticket == latest }
 }

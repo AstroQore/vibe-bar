@@ -3,6 +3,10 @@ import Foundation
 /// What the memory tools may do right now.
 public enum MemoryMCPAvailability: Sendable {
     case ready(MemoryEngine, MemoryMCPPolicy)
+    /// A vault is bound in the settings and its engine is not ready yet
+    /// (launch, rebind): tools refuse with the string, but `initialize`
+    /// still carries the memory instructions.
+    case opening(String)
     /// No usable vault; the string is shown to the agent as is.
     case unavailable(String)
 }
@@ -44,8 +48,10 @@ public final class MemoryMCPSurface: @unchecked Sendable {
         """
 
     public func instructions() async -> String? {
-        if case .ready = await availability() { return Self.instructions }
-        return nil
+        switch await availability() {
+        case .ready, .opening: return Self.instructions
+        case .unavailable: return nil
+        }
     }
 
     // MARK: Tools
@@ -233,7 +239,7 @@ public final class MemoryMCPSurface: @unchecked Sendable {
         let engine: MemoryEngine
         let policy: MemoryMCPPolicy
         switch await availability() {
-        case let .unavailable(reason):
+        case let .unavailable(reason), let .opening(reason):
             return Self.error("Shared memory is unavailable: \(reason)")
         case let .ready(readyEngine, readyPolicy):
             engine = readyEngine
