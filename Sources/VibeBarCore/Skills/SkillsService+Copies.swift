@@ -322,6 +322,9 @@ extension SkillsService {
     /// and refuses anything else: the shared library itself, a path outside
     /// the roots, a symlink, or a folder without SKILL.md.
     func validatedCopySource(_ copy: SkillCopy) throws -> URL {
+        // What an agent loads from its own bundled folder takes no part in
+        // sharing: it is shown, never copied into or over the shared library.
+        guard !copy.location.isBuiltIn else { throw SkillError.builtInReadOnly(copy.directoryName) }
         guard SkillPathValidator.isValid(copy.directoryName) else {
             throw SkillError.invalidDirectoryName(copy.directoryName)
         }

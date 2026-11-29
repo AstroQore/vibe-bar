@@ -302,7 +302,7 @@ struct WorkbenchRootView: View {
         case .resets:
             ResetsPage(density: density)
         case .skillsManager:
-            SkillsManagerPage(density: density, model: workbench.skills)
+            SkillsManagerPage(density: density, model: workbench.skills, library: workbench.library)
         case .libraryMCP:
             LibraryMCPPage(density: density, model: workbench.library)
         case .libraryInstructions:

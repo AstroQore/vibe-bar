@@ -17,11 +17,18 @@ struct AgentLibraryTOML {
     let lines: [String]
     let tables: [Table]
     let entries: [String: [String: AgentLibraryValue]]
+    /// Array-table mode (Vibe): every `[[mcp_servers]]` element is a table
+    /// group keyed `#<index>`, named by its own `name` assignment, with its
+    /// `[mcp_servers.<key>]` sub-tables attached to the element above them.
+    let arrayTables: Bool
+    /// Array-table mode: server name → element key.
+    let elementKeys: [String: String]
 
-    init(_ data: Data?) throws {
+    init(_ data: Data?, arrayTables: Bool = false) throws {
         guard let text = String(data: data ?? Data(), encoding: .utf8) else { throw AgentLibraryError.invalidDocument }
         let lines = text.components(separatedBy: "\n")
         var headers: [(Int, [String])] = []
+        var elementCount = 0
         var multiline: String?
         for (index, line) in lines.enumerated() {
             if let active = multiline {
@@ -36,8 +43,23 @@ struct AgentLibraryTOML {
                 guard content.hasSuffix("]") else { throw AgentLibraryError.unsupportedTOML }
                 let isArray = content.hasPrefix("[[")
                 let body = String(content.dropFirst(isArray ? 2 : 1).dropLast(isArray ? 2 : 1))
-                let path = try Self.keys(body)
-                if isArray && path.first == "mcp_servers" { throw AgentLibraryError.unsupportedTOML }
+                var path = try Self.keys(body)
+                if path.first == "mcp_servers" {
+                    if arrayTables {
+                        // Elements are `[[mcp_servers]]`; their sub-tables `[mcp_servers.<key>]`.
+                        if isArray {
+                            guard path.count == 1 else { throw AgentLibraryError.unsupportedTOML }
+                            elementCount += 1
+                            path = ["mcp_servers", "#" + String(elementCount - 1)]
+                        } else {
+                            guard path.count >= 2, elementCount > 0,
+                                  headers.last.map({ $0.1.first == "mcp_servers" }) == true else {
+                                throw AgentLibraryError.unsupportedTOML
+                            }
+                            path = ["mcp_servers", "#" + String(elementCount - 1)] + path.dropFirst()
+                        }
+                    } else if isArray { throw AgentLibraryError.unsupportedTOML }
+                }
                 headers.append((index, path))
             } else if headers.isEmpty, content.hasPrefix("mcp_servers"), content.contains("=") {
                 throw AgentLibraryError.unsupportedTOML
@@ -49,7 +71,7 @@ struct AgentLibraryTOML {
         for (position, header) in headers.enumerated() {
             let end = position + 1 < headers.count ? headers[position + 1].0 : lines.count
             guard header.1.first == "mcp_servers" else { continue }
-            if header.1.count == 1 {
+            if header.1.count == 1 && !arrayTables {
                 if lines[(header.0 + 1)..<end].contains(where: { !Self.withoutComment($0).trimmingCharacters(in: .whitespaces).isEmpty }) {
                     throw AgentLibraryError.unsupportedTOML
                 }
@@ -73,16 +95,37 @@ struct AgentLibraryTOML {
             }
             entries[name] = fields
         }
+        var elementKeys: [String: String] = [:]
+        if arrayTables {
+            // Re-key elements by their `name`; a nameless or repeated name is ambiguous.
+            var named: [String: [String: AgentLibraryValue]] = [:]
+            for (key, var fields) in entries {
+                guard case .string(let name)? = fields.removeValue(forKey: "name"), !name.isEmpty,
+                      named[name] == nil else { throw AgentLibraryError.ambiguousDefinition }
+                named[name] = fields; elementKeys[name] = key
+            }
+            entries = named
+        }
         self.lines = lines; self.tables = tables; self.entries = entries
+        self.arrayTables = arrayTables; self.elementKeys = elementKeys
     }
 
-    func replacing(_ name: String, fields: [String: AgentLibraryValue]?) throws -> Data {
-        let selected = tables.filter { $0.path[1] == name }
+    func replacing(_ name: String, fields input: [String: AgentLibraryValue]?) throws -> Data {
+        var fields = input
+        // An array element keeps its `name`; it is the element's identity.
+        if arrayTables, fields != nil { fields?["name"] = .string(name) }
+        let key = arrayTables ? elementKeys[name] : name
+        let selected = key.map { key in tables.filter { $0.path[1] == key } } ?? []
         if selected.isEmpty {
-            guard let fields else { throw AgentLibraryError.notFound }
+            guard var fields else { throw AgentLibraryError.notFound }
             var result = lines.joined(separator: "\n")
             if !result.isEmpty && !result.hasSuffix("\n") { result += "\n" }
-            result += "\n[mcp_servers." + Self.quote(name) + "]\n"
+            if arrayTables {
+                result += "\n[[mcp_servers]]\nname = " + Self.quote(name) + "\n"
+                fields.removeValue(forKey: "name")
+            } else {
+                result += "\n[mcp_servers." + Self.quote(name) + "]\n"
+            }
             for key in fields.keys.sorted() {
                 result += Self.quote(key) + " = " + (try Self.encode(fields[key]!)) + "\n"
             }
