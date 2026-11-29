@@ -31,6 +31,8 @@ struct AgentLibraryFiles: Sendable {
     static let canonical = ".agents/AGENTS.md"
     static let codexOverride = ".codex/AGENTS.override.md"
     static let maximumBytes = 4 * 1024 * 1024
+    /// Subagent and command files: small by nature, read by the hundred.
+    static let maximumResourceBytes = 512 * 1024
     /// Taken only around writes of Claude Code's own `.claude.json`.
     var claudeLock = ClaudeConfigLock()
 
@@ -65,20 +67,29 @@ struct AgentLibraryFiles: Sendable {
     var instructionPaths: Set<String> {
         Set([Self.canonical, Self.codexOverride] + AgentLibraryTarget.allCases.compactMap(\.instructionRelativePath))
     }
+    /// The fixed catalog, or one file directly inside a verified subagent or
+    /// command folder whose name passes `AgentResourceFormatter.validName`
+    /// with that folder's extension. Directories are never catalog entries.
+    func isAllowed(_ relative: String) -> Bool {
+        allowed.contains(relative) || AgentResourceFormatter.parse(relativePath: relative) != nil
+    }
     func url(_ relative: String) throws -> URL {
-        guard allowed.contains(relative) else { throw AgentLibraryError.unsafePath }
+        guard isAllowed(relative) else { throw AgentLibraryError.unsafePath }
         return home.appendingPathComponent(relative)
     }
     func relative(_ url: URL) throws -> String {
         let url = normalized(url)
         guard url.path.hasPrefix(home.path + "/") else { throw AgentLibraryError.unsafePath }
         let relative = String(url.path.dropFirst(home.path.count + 1))
-        guard allowed.contains(relative) else { throw AgentLibraryError.unsafePath }
+        guard isAllowed(relative) else { throw AgentLibraryError.unsafePath }
         return relative
     }
     func snapshot(_ relative: String) throws -> AgentLibraryFileSnapshot {
         let logical = try url(relative)
-        let allowedDestinations = instructionPaths.contains(relative) ? instructionPaths
+        // A resource file is never followed through a link, not even to
+        // another resource file.
+        let resource = !allowed.contains(relative)
+        let allowedDestinations = resource ? [relative] : instructionPaths.contains(relative) ? instructionPaths
             : Set(AgentLibraryTarget.allCases.map(\.mcpRelativePath))
         var current = logical
         var visited: Set<String> = []
@@ -95,6 +106,7 @@ struct AgentLibraryFiles: Sendable {
                 return .init(logical: logical, resolved: current, data: nil, revision: revision, isSymlink: !links.isEmpty)
             }
             if (info.st_mode & S_IFMT) == S_IFLNK {
+                if resource { throw AgentLibraryError.unsafePath }
                 guard let destination = try? FileManager.default.destinationOfSymbolicLink(atPath: current.path) else {
                     throw AgentLibraryError.ioFailure
                 }
@@ -104,8 +116,9 @@ struct AgentLibraryFiles: Sendable {
                 continue
             }
             guard (info.st_mode & S_IFMT) == S_IFREG else { throw AgentLibraryError.unsafePath }
-            guard info.st_size <= Self.maximumBytes else { throw AgentLibraryError.oversizedFile }
-            guard let data = try? Data(contentsOf: current), data.count <= Self.maximumBytes else {
+            let limit = resource ? Self.maximumResourceBytes : Self.maximumBytes
+            guard info.st_size <= limit else { throw AgentLibraryError.oversizedFile }
+            guard let data = try? Data(contentsOf: current), data.count <= limit else {
                 throw AgentLibraryError.ioFailure
             }
             var identity = Data(links.joined(separator: "\n").utf8)
@@ -199,7 +212,7 @@ struct AgentLibraryFiles: Sendable {
         guard UUID(uuidString: id) != nil else { throw AgentLibraryError.invalidBackup }
         guard let data = try readStorage("backups/" + id + ".json") else { throw AgentLibraryError.backupMissing }
         guard let record = try? JSONDecoder().decode(AgentLibraryBackupRecord.self, from: data),
-              record.id == id, allowed.contains(record.relativePath), ["file", "missing", "symlink"].contains(record.kind)
+              record.id == id, isAllowed(record.relativePath), ["file", "missing", "symlink"].contains(record.kind)
         else { throw AgentLibraryError.invalidBackup }
         if let link = record.link {
             let original = try url(record.relativePath)
@@ -245,6 +258,61 @@ struct AgentLibraryFiles: Sendable {
         default: throw AgentLibraryError.invalidBackup
         }
         return safetyCopy
+    }
+    /// Deletes one resource file after a private backup, only while it is
+    /// still the revision the caller inspected. Links are never deleted here.
+    func remove(_ relative: String, expectedRevision: String) throws -> AgentLibraryBackup {
+        guard !allowed.contains(relative) else { throw AgentLibraryError.unsafePath }
+        let before = try guarded(relative, revision: expectedRevision)
+        guard before.data != nil, !before.isSymlink else { throw AgentLibraryError.notFound }
+        let backup = try backupFile(relative)
+        _ = try guarded(relative, revision: expectedRevision)
+        try ancestors(before.logical.deletingLastPathComponent(), create: false)
+        guard unlink(before.logical.path) == 0 else { throw AgentLibraryError.ioFailure }
+        return backup
+    }
+    /// The plain files directly inside a resource folder (no recursion), or
+    /// nil when the folder does not exist. A folder reached through a link,
+    /// or any linked ancestor, is refused like every other managed path.
+    func listDirectory(_ directory: String, limit: Int = 5_000) throws -> [String]? {
+        let isResourceFolder = AgentResourceKind.allCases.contains { kind in
+            AgentLibraryTarget.allCases.contains {
+                kind.location($0)?.directory == directory || kind.readOnlyLocation($0)?.directory == directory
+            }
+        }
+        guard isResourceFolder else { throw AgentLibraryError.unsafePath }
+        let url = home.appendingPathComponent(directory)
+        try ancestors(url, create: false)
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else {
+            if errno == ENOENT { return nil }; throw AgentLibraryError.ioFailure
+        }
+        guard (info.st_mode & S_IFMT) == S_IFDIR else { throw AgentLibraryError.unsafePath }
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: url.path) else { throw AgentLibraryError.ioFailure }
+        return Array(names.filter { !$0.hasPrefix(".") }.sorted().prefix(limit))
+    }
+    /// Inspection only, for files the Library never writes (hook settings,
+    /// Codex's retired prompts): no allowlist entry, so no write, backup or
+    /// restore can reach them. A link is followed only to a regular file
+    /// inside the home.
+    func readOnly(_ relative: String, limit: Int = maximumBytes) throws -> (path: String, data: Data?) {
+        guard !relative.contains(".."), !relative.hasPrefix("/") else { throw AgentLibraryError.unsafePath }
+        let logical = home.appendingPathComponent(relative)
+        try ancestors(logical.deletingLastPathComponent(), create: false)
+        var info = stat()
+        guard lstat(logical.path, &info) == 0 else {
+            if errno == ENOENT { return (logical.path, nil) }; throw AgentLibraryError.ioFailure
+        }
+        var target = logical
+        if (info.st_mode & S_IFMT) == S_IFLNK {
+            guard let real = Self.realPath(logical.path) else { throw AgentLibraryError.unsafePath }
+            target = normalized(URL(fileURLWithPath: real))
+            guard target.path.hasPrefix(home.path + "/"), stat(target.path, &info) == 0 else { throw AgentLibraryError.unsafePath }
+        }
+        guard (info.st_mode & S_IFMT) == S_IFREG else { throw AgentLibraryError.unsafePath }
+        guard info.st_size <= limit else { throw AgentLibraryError.oversizedFile }
+        guard let data = try? Data(contentsOf: target), data.count <= limit else { throw AgentLibraryError.ioFailure }
+        return (logical.path, data)
     }
     func storageURL(_ relative: String) -> URL {
         VibeBarLocalStore.baseDirectory(homeDirectory: home.path)

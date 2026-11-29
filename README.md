@@ -200,7 +200,9 @@ The Workbench **Library** also shows shared skills added by other tools,
 including links to repository folders, with their source and agent availability.
 Its **MCP servers** tab edits native definitions and shares them with selected
 agents; **AGENTS.md** shows and edits shared instruction sources and their
-links. Changes use revision checks, ownership checks, and local backups.
+links. **Agents & commands** keeps subagents and slash commands once and writes
+them into each selected agent's own folder, and lists each agent's hooks
+read-only. Changes use revision checks, ownership checks, and local backups.
 See [Agent Library](docs/agent-library.md) for the supported operations.
 
 ![Skills: one row per skill, a toggle per harness, and the install, import and discover actions](docs/screenshots/workbench-skills-light.png)
@@ -551,7 +553,9 @@ audit metadata only. Derived state stays under:
   roots, and the narrow native skill fields in Codex/Claude/Gemini/Grok/Muse
   Code/Mistral Vibe user config. Every config patch is backed up under `~/.vibebar/skill_backups/`.
 - The Library writes only the selected MCP entries in its supported native
-  config files, and selected global instruction files or owned links. It
+  config files, selected global instruction files or owned links, and
+  subagent or slash-command files in the agents' own folders that it created or
+  you adopted (never a file you changed; hooks are only listed). It
   preserves unrelated fields and stores private, owner-only backups under
   `~/.vibebar/agent_library/`. Inventory is read-only and does not start MCP
   servers; linked skill source trees remain under their existing owner.
