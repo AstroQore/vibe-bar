@@ -173,6 +173,15 @@ public enum QuotaCapacityEstimator {
         return resetAt.addingTimeInterval(-TimeInterval(seconds))
     }
 
+    /// Where the ledger query for a window estimate stops: at the quota
+    /// reading the used share came from, never past it. Usage the ledger
+    /// ingested after that reading is not part of the share it is divided
+    /// by — a retained older reading would otherwise grow with every newer
+    /// request. Never before `countingFrom`.
+    public static func usageQueryEnd(bucket: QuotaBucket, readingAt: Date, countingFrom: Date) -> Date {
+        max(countingFrom, min(bucket.resetAt ?? readingAt, readingAt))
+    }
+
     /// Either the query to run, or the answer that makes running it pointless.
     public enum Preflight: Sendable, Equatable {
         case query(QuotaCapacityAttribution, windowStart: Date)
