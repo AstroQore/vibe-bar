@@ -578,6 +578,7 @@ audit metadata only. Derived state stays under:
 ├── remote_usage.sqlite3
 ├── cost_history.json
 ├── eink_state.json
+├── model_usage.json
 ├── quota_alert_state.json
 └── mcp.sock            (only while the app runs, mode 0600)
 ```
@@ -605,6 +606,17 @@ audit metadata only. Derived state stays under:
   your Dot. API key and drawn onto the device there. The key lives in the
   Keychain Vault; `eink_state.json` holds a hash of what was last drawn and
   the panel's last reported status.
+- Models (Settings › Models) is off by default and sends nothing until you
+  switch it on, add an endpoint, choose it for a use and allow a kind of data
+  (metadata only, memory notes, session excerpts — each off until you turn it
+  on). Then a request carries only the text a feature put in it, goes only to
+  the base URL you entered (`https`, or plain `http` to this Mac's loopback),
+  never follows a redirect, sends no cookie, and carries that endpoint's key
+  from the Keychain Vault. Privacy Mode and demo mode stop every request. No
+  request or response body is written to disk or to the log;
+  `model_usage.json` holds only today's request and token counts and the last
+  error's category. No feature in this release sends anything through it yet
+  beyond **Test Connection**, which sends one fixed sentence.
 - The other things Vibe Bar sends out are narrow and each is yours to start:
   a Skills search sends your query to `skills.sh`; Check Updates (or the
   opt-in, off-by-default daily check) asks `api.github.com` and `github.com`

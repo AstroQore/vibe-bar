@@ -74,19 +74,26 @@ ignored. The full reasoning and grep recipes live in `AGENTS.md`.
    one-line entitlement edit. The flip side: unsandboxed *is not* a
    license for casual filesystem access — read only the credential /
    cookie / config files you actually need, never write outside
-   `~/.vibebar/`, never log raw secrets. There are exactly three
+   `~/.vibebar/`, never log raw secrets. There are exactly four
    documented exceptions: whole-session deletion through
    `SessionDeleter`, performed only at the user's explicit request and
    on the containment / symlink / re-parsed-session-id terms
    `AGENTS.md` § 5 sets out; the Skills manager, which may write to
    `~/.agents/skills/` and the seven managed app skills directories
    and nowhere else, only through `SkillSyncEngine` / `SkillsService`;
-   and the E-ink displays feature, the one path that writes *off* this
-   Mac — `EInkSyncService` through `DotDeviceClient` and nothing else
-   reaches a panel, the API key stays in the vault behind
+   the E-ink displays feature, one of the two paths that write *off*
+   this Mac — `EInkSyncService` through `DotDeviceClient` and nothing
+   else reaches a panel, the API key stays in the vault behind
    `EInkCredentialStore`, and the only new file is
-   `~/.vibebar/eink_state.json`. See `AGENTS.md` § 7 for the full
-   terms of all three. Separately, an OAuth refresh may write the
+   `~/.vibebar/eink_state.json`; and the optional model layer, the
+   other path off this Mac — `ModelGateway` through
+   `URLSessionModelTransport` and nothing else sends to a model
+   endpoint, only to the base URL the user configured (`https`, or
+   `http` to loopback only), off by default and gated per data class,
+   keys in the vault behind `ModelEndpointCredentialStore`, no request
+   or response body on disk or in a log, and the only new file is
+   `~/.vibebar/model_usage.json`. See `AGENTS.md` § 7 for the full
+   terms of all four. Separately, an OAuth refresh may write the
    renewed tokens back to the CLI's own credential file
    (`~/.codex/auth.json`, `~/.grok/auth.json`) — only through
    `CodexCredentialReader.saveOAuth` / `GrokCredentialsStore.writeRefreshed`
