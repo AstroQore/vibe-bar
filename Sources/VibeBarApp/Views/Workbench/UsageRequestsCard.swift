@@ -4,6 +4,11 @@ import VibeBarCore
 /// The request log the previous page's Requests tab held: every ledger row in
 /// the query, newest first, paged with the ledger's keyset cursor. The only
 /// per-request view on the page — the cards above aggregate the same rows.
+///
+/// The search field narrows the log by model, harness, project and session
+/// title (`UsageRequestSearchPlan`); its text lives in the field's own state
+/// and reaches the model debounced, so typing re-renders the field and not
+/// the rows. Export writes what the filters and the search select.
 struct UsageRequestsCard: View {
     let density: Theme.Density
     let model: UsageStatsViewModel
@@ -15,15 +20,47 @@ struct UsageRequestsCard: View {
     var body: some View {
         CardShell(density: density, spacing: 8) {
             UsageCardHeader(density: density, title: L10n.Usage.Breakdown.requests) {
-                if model.requestTotal > 0 {
-                    Text(L10n.Usage.requestCount(count: AppLocale.number(model.requestTotal)))
-                        .font(.system(size: 11, weight: .semibold, design: .rounded).monospacedDigit())
-                        .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    if model.requestTotal > 0 {
+                        Text(model.isSearchingRequests
+                            ? UsagePageStrings.requestMatches(count: AppLocale.number(model.requestTotal))
+                            : L10n.Usage.requestCount(count: AppLocale.number(model.requestTotal)))
+                            .font(.system(size: 11, weight: .semibold, design: .rounded).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    UsageRequestSearchField(model: model)
+                    Button {
+                        model.exportRequestsCSV()
+                    } label: {
+                        Label(model.isExportingRequests ? UsagePageStrings.exportRunning : UsagePageStrings.exportButton,
+                              systemImage: "square.and.arrow.up")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .buttonStyle(WorkbenchPillButtonStyle())
+                    .disabled(model.isExportingRequests || !model.isLedgerAvailable)
+                    .help(UsagePageStrings.exportHelp)
                 }
+            }
+            if let notice = model.requestNotice {
+                Text(notice)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
             }
             if model.requestRows.isEmpty {
                 if model.isLoadingRequests {
-                    ProgressView().controlSize(.small).frame(maxWidth: .infinity, minHeight: 60)
+                    VStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        if model.isSearchingRequests {
+                            Text(UsagePageStrings.requestSearching)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 60)
+                } else if model.isSearchingRequests {
+                    UsageEmptyMessage(density: density, text: UsagePageStrings.requestNoMatches, systemImage: "magnifyingglass")
+                    if model.hasMoreRequests { moreButton }
                 } else {
                     UsageEmptyMessage(density: density, text: L10n.Usage.Table.emptyRequests, systemImage: "list.bullet.rectangle")
                 }
@@ -31,34 +68,50 @@ struct UsageRequestsCard: View {
                 header
                 LazyVStack(spacing: 0) {
                     ForEach(model.requestRows) { row in
-                        UsageRequestRowView(row: row, time: Self.timeFormatter.string(from: row.date))
+                        UsageRequestRowView(
+                            row: row,
+                            time: Self.timeFormatter.string(from: row.date),
+                            sessionTitle: row.sessionId.flatMap { model.requestSessions[$0]?.title }
+                        )
+                        .equatable()
                     }
                 }
                 HStack {
-                    Text(L10n.Workbench.Usage.Recent.showing(
-                        shown: AppLocale.number(model.requestRows.count),
-                        total: AppLocale.number(max(model.requestTotal, model.requestRows.count))
-                    ))
+                    Text(model.isSearchingRequests
+                        ? UsagePageStrings.requestMatches(count: AppLocale.number(model.requestRows.count))
+                        : L10n.Workbench.Usage.Recent.showing(
+                            shown: AppLocale.number(model.requestRows.count),
+                            total: AppLocale.number(max(model.requestTotal, model.requestRows.count))
+                        ))
                     .font(.system(size: 10.5))
                     .foregroundStyle(.tertiary)
                     Spacer()
-                    if model.hasMoreRequests {
-                        Button {
-                            model.loadMoreRequests()
-                        } label: {
-                            Text(model.isLoadingRequests
-                                ? L10n.Usage.Table.loadingMore
-                                : L10n.Usage.Table.loadMore(remaining: max(0, model.requestTotal - model.requestRows.count)))
-                                .font(.system(size: 11, weight: .semibold))
-                        }
-                        .buttonStyle(WorkbenchPillButtonStyle())
-                        .disabled(model.isLoadingRequests)
-                    }
+                    if model.hasMoreRequests { moreButton }
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .onAppear { model.loadRequestsIfNeeded() }
+    }
+
+    private var moreButton: some View {
+        Button {
+            model.loadMoreRequests()
+        } label: {
+            Text(moreTitle)
+                .font(.system(size: 11, weight: .semibold))
+        }
+        .buttonStyle(WorkbenchPillButtonStyle())
+        .disabled(model.isLoadingRequests)
+    }
+
+    private var moreTitle: String {
+        if model.isSearchingRequests {
+            return model.isLoadingRequests ? UsagePageStrings.requestSearching : UsagePageStrings.requestSearchFurther
+        }
+        return model.isLoadingRequests
+            ? L10n.Usage.Table.loadingMore
+            : L10n.Usage.Table.loadMore(remaining: max(0, model.requestTotal - model.requestRows.count))
     }
 
     private var header: some View {
@@ -69,8 +122,11 @@ struct UsageRequestsCard: View {
             Text(L10n.Usage.Tokens.input).frame(width: 62, alignment: .trailing)
             Text(L10n.Usage.Tokens.output).frame(width: 58, alignment: .trailing)
             Text(L10n.Usage.Mix.Flow.cache).frame(width: 74, alignment: .trailing)
-            UsageHelpLabel(title: L10n.Usage.Table.Column.speed, help: L10n.Usage.Table.speedHelp)
-                .frame(width: Self.speedWidth, alignment: .trailing)
+            UsageHelpLabel(
+                title: L10n.Usage.Table.Column.speed,
+                help: UsagePageStrings.speedColumnHelp(base: L10n.Usage.Table.speedHelp)
+            )
+            .frame(width: Self.speedWidth, alignment: .trailing)
             UsageHelpLabel(title: L10n.Usage.Table.Column.firstToken, help: L10n.Usage.Table.firstTokenHelp)
                 .frame(width: Self.firstTokenWidth, alignment: .trailing)
             Text(L10n.Cost.title).frame(width: 64, alignment: .trailing)
@@ -82,9 +138,60 @@ struct UsageRequestsCard: View {
     }
 }
 
+/// The search box. Its text is this view's state; the model hears about it
+/// through `setRequestSearch`, which debounces.
+private struct UsageRequestSearchField: View {
+    let model: UsageStatsViewModel
+    @State private var text = ""
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.tertiary)
+            TextField(UsagePageStrings.requestSearchPlaceholder, text: $text)
+                .textFieldStyle(.plain)
+                .font(.system(size: 11.5))
+                .frame(width: 190)
+            if !text.isEmpty {
+                Button {
+                    text = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L10n.Common.clear)
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(minHeight: 24)
+        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.primary.opacity(0.05)))
+        .help(UsagePageStrings.requestSearchHelp)
+        .onAppear { text = model.appliedRequestSearch }
+        .onChange(of: text) { _, value in model.setRequestSearch(value) }
+    }
+}
+
 private struct UsageRequestRowView: View, Equatable {
     let row: UsageRequestRow
     let time: String
+    let sessionTitle: String?
+
+    private var speedText: String {
+        guard let speed = row.outputTokensPerSecond else { return UsageDashboardFormat.speed(nil) }
+        return (row.speedKind?.prefix ?? "") + UsageDashboardFormat.speed(speed)
+    }
+
+    private var speedHelp: String? {
+        switch row.speedKind {
+        case .measured: UsagePageStrings.speedMeasured
+        case .estimated: UsagePageStrings.speedEstimated
+        case .lowerBound: UsagePageStrings.speedLowerBound
+        case nil: nil
+        }
+    }
 
     var body: some View {
         HStack(spacing: 10) {
@@ -100,13 +207,14 @@ private struct UsageRequestRowView: View, Equatable {
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .help(row.model)
+                .help(sessionTitle.map { row.model + "\n" + UsagePageStrings.requestSession(title: $0) } ?? row.model)
             Text(UsageDashboardFormat.tokens(row.freshInput)).frame(width: 62, alignment: .trailing)
             Text(UsageDashboardFormat.tokens(row.output)).frame(width: 58, alignment: .trailing)
             Text(UsageDashboardFormat.tokens(row.cacheRead + row.cacheCreation)).frame(width: 74, alignment: .trailing)
-            Text(UsageDashboardFormat.speed(row.outputTokensPerSecond))
-                .foregroundStyle(row.outputTokensPerSecond == nil ? Color.secondary : Color.primary)
+            Text(speedText)
+                .foregroundStyle(row.speedKind == .measured ? Color.primary : Color.secondary)
                 .frame(width: UsageRequestsCard.speedWidth, alignment: .trailing)
+                .help(speedHelp ?? "")
             Text(UsageDashboardFormat.firstToken(milliseconds: row.firstTokenMs))
                 .foregroundStyle(row.firstTokenMs == nil ? Color.secondary : Color.primary)
                 .frame(width: UsageRequestsCard.firstTokenWidth, alignment: .trailing)

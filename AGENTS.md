@@ -536,6 +536,11 @@ Exporting a session as Markdown (the conversation's More menu) is not an
 exception to any of this: `SessionMarkdownExporter` writes exactly one file,
 the one the user picked in `NSSavePanel` — an explicit user save, never a
 path the app chooses, and never into an agent's directory on its own.
+The Usage page's "Export CSV…" (`UsageStatsViewModel.exportRequestsCSV`)
+follows the same terms: one file, the one the save panel returned, holding
+the request rows the page's filters and search select
+(`UsageRequestCSV`, Core), with e-mail addresses in titles and paths masked
+through `EmailMasker` and the home directory written as `~`.
 
 **Four providers are listed and readable but never deletable**, because
 another app owns the store and removing from underneath it corrupts

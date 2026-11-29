@@ -19,15 +19,19 @@ public enum UsageDashboardCalendar {
 
 // MARK: - Query
 
-/// The five ranges the Usage page offers. Every multi-day preset is aligned
-/// to local calendar days, matching `CostSnapshot.last7Days*` everywhere else
-/// in Vibe Bar; `all` starts at the first retained fact.
+/// The ranges the Usage page offers. Every multi-day preset is aligned to
+/// local calendar days, matching `CostSnapshot.last7Days*` everywhere else in
+/// Vibe Bar; `last24Hours` is the current local hour and the 23 before it;
+/// `all` starts at the first retained fact; `custom` covers the whole local
+/// days a `UsageCustomRange` names.
 public enum UsageDashboardRange: String, CaseIterable, Sendable, Hashable, Codable {
     case today
+    case last24Hours
     case week
     case month
     case quarter
     case all
+    case custom
 
     public var calendarDays: Int? {
         switch self {
@@ -35,22 +39,86 @@ public enum UsageDashboardRange: String, CaseIterable, Sendable, Hashable, Codab
         case .week: 7
         case .month: 30
         case .quarter: 90
-        case .all: nil
+        case .last24Hours, .all, .custom: nil
         }
     }
 
+    /// The presets a range switch can warm ahead of time: everything with a
+    /// window that follows the clock alone.
+    public static var presets: [UsageDashboardRange] { allCases.filter { $0 != .custom } }
+
     /// The window this preset covers at `now`. `earliest` is only read by
-    /// `all`; without one the window collapses to today.
-    public func interval(now: Date, earliest: Date?, calendar: Calendar = UsageDashboardCalendar.local) -> DateInterval {
+    /// `all`; without one the window collapses to today. `custom` reads
+    /// `custom` and falls back to today without one.
+    public func interval(
+        now: Date,
+        earliest: Date?,
+        custom: UsageCustomRange? = nil,
+        calendar: Calendar = UsageDashboardCalendar.local
+    ) -> DateInterval {
         let today = calendar.startOfDay(for: now)
         let start: Date
-        if let days = calendarDays {
-            start = calendar.date(byAdding: .day, value: -(days - 1), to: today) ?? today
-        } else {
+        switch self {
+        case .last24Hours:
+            // Aligned to the hour so the window's start moves once an hour,
+            // not every second: the request log and the caches key on it.
+            let hour = calendar.dateInterval(of: .hour, for: now)?.start ?? now
+            start = calendar.date(byAdding: .hour, value: -23, to: hour) ?? hour.addingTimeInterval(-23 * 3_600)
+        case .custom:
+            if let custom { return custom.interval(now: now, calendar: calendar) }
+            start = today
+        case .all:
             start = min(earliest.map { calendar.startOfDay(for: $0) } ?? today, today)
+        case .today, .week, .month, .quarter:
+            let days = calendarDays ?? 1
+            start = calendar.date(byAdding: .day, value: -(days - 1), to: today) ?? today
         }
         return DateInterval(start: start, end: max(now, start.addingTimeInterval(60)))
     }
+}
+
+/// A user-picked span of whole local days, both ends inclusive.
+public struct UsageCustomRange: Hashable, Sendable, Codable {
+    public var start: Date
+    public var end: Date
+
+    public init(start: Date, end: Date) {
+        self.start = min(start, end)
+        self.end = max(start, end)
+    }
+
+    /// The last `days` local days ending today.
+    public static func lastDays(_ days: Int, now: Date, calendar: Calendar = UsageDashboardCalendar.local) -> UsageCustomRange {
+        let today = calendar.startOfDay(for: now)
+        let start = calendar.date(byAdding: .day, value: -(max(1, days) - 1), to: today) ?? today
+        return UsageCustomRange(start: start, end: today)
+    }
+
+    /// From the first day's local midnight to the end of the last day, or to
+    /// `now` when the last day has not ended yet. A span wholly in the future
+    /// collapses to today rather than to an empty window.
+    public func interval(now: Date, calendar: Calendar = UsageDashboardCalendar.local) -> DateInterval {
+        let today = calendar.startOfDay(for: now)
+        let first = min(calendar.startOfDay(for: start), today)
+        let lastDay = min(calendar.startOfDay(for: end), today)
+        let afterLast = calendar.date(byAdding: .day, value: 1, to: lastDay) ?? lastDay.addingTimeInterval(86_400)
+        let end = min(afterLast, max(now, first.addingTimeInterval(60)))
+        return DateInterval(start: first, end: max(end, first.addingTimeInterval(60)))
+    }
+
+    /// Whole local days covered, at least one.
+    public func dayCount(calendar: Calendar = UsageDashboardCalendar.local) -> Int {
+        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: start), to: calendar.startOfDay(for: end)).day ?? 0
+        return max(1, days + 1)
+    }
+}
+
+/// The three amounts the trend, the rankings and the year heatmap can be
+/// read in.
+public enum UsageMetric: String, CaseIterable, Sendable, Hashable, Codable {
+    case cost
+    case tokens
+    case requests
 }
 
 /// Everything that narrows the page. `harnesses == nil` is every harness and
@@ -80,6 +148,10 @@ public struct UsageDashboardQuery: Hashable, Sendable {
         harnesses?.contains(harness) ?? true
     }
 
+    /// Today and the last 24 hours are drawn per hour, from request-level
+    /// slots; every other range per local day or week.
+    public var usesHourlyTrend: Bool { range == .today || range == .last24Hours }
+
     /// The ledger filter this query reads with. The project dimension is
     /// applied separately because `UsageQueryFilter` predates it.
     public var ledgerFilter: UsageQueryFilter {
@@ -108,10 +180,17 @@ public struct UsageRequestLogKey: Hashable, Sendable {
     public var model: String?
     public var project: String?
     public var ledgerRevision: UInt64?
+    /// A custom range's last local day. Its end is the user's choice, not the
+    /// clock's, so moving it changes rows; a custom range that runs through
+    /// today still only moves this at midnight.
+    public var customLastDay: Date?
 
-    public init(_ snapshot: UsageDashboardSnapshot) {
+    public init(_ snapshot: UsageDashboardSnapshot, calendar: Calendar = UsageDashboardCalendar.local) {
         range = snapshot.query.range
         intervalStart = snapshot.query.interval.start
+        customLastDay = snapshot.query.range == .custom
+            ? calendar.startOfDay(for: snapshot.query.interval.end.addingTimeInterval(-1))
+            : nil
         harnesses = snapshot.query.harnesses
         model = snapshot.query.model
         project = snapshot.query.project
@@ -183,8 +262,14 @@ public struct UsageDashboardSnapshot: Sendable, Equatable {
     public var generatedAt: Date
     public var hero: Hero
     public var trend: Trend
+    /// By tokens — the same value as `projectRankings.tokens`.
     public var projects: Ranking
+    /// By tokens — the same value as `modelRankings.tokens`.
     public var models: Ranking
+    /// The project ranking re-ordered by each metric.
+    public var projectRankings: RankingSet = RankingSet()
+    /// The model ranking re-ordered by each metric.
+    public var modelRankings: RankingSet = RankingSet()
     public var heatmap: Heatmap
     /// Sessions active in the range, most recent first, capped at
     /// `UsageDashboardBuilder.recentSessionLimit`.
@@ -338,12 +423,14 @@ public struct UsageDashboardSnapshot: Sendable, Equatable {
         public var harness: Harness
         public var tokens: Int64
         public var costMicros: Int64
+        public var requests: Int
         public var id: Harness { harness }
 
-        public init(harness: Harness, tokens: Int64, costMicros: Int64) {
+        public init(harness: Harness, tokens: Int64, costMicros: Int64, requests: Int = 0) {
             self.harness = harness
             self.tokens = tokens
             self.costMicros = costMicros
+            self.requests = requests
         }
     }
 
@@ -390,12 +477,54 @@ public struct UsageDashboardSnapshot: Sendable, Equatable {
         public var remainderCount: Int = 0
         public var remainderTokens: Int64 = 0
         public var totalTokens: Int64 = 0
+        public var remainderCostMicros: Int64 = 0
+        public var remainderRequests: Int = 0
+        public var totalCostMicros: Int64 = 0
+        public var totalRequests: Int = 0
+        /// What `rows` are ordered by and `share` is a share of.
+        public var metric: UsageMetric = .tokens
 
-        public init(rows: [RankingRow] = [], remainderCount: Int = 0, remainderTokens: Int64 = 0, totalTokens: Int64 = 0) {
+        public init(
+            rows: [RankingRow] = [],
+            remainderCount: Int = 0,
+            remainderTokens: Int64 = 0,
+            totalTokens: Int64 = 0,
+            remainderCostMicros: Int64 = 0,
+            remainderRequests: Int = 0,
+            totalCostMicros: Int64 = 0,
+            totalRequests: Int = 0,
+            metric: UsageMetric = .tokens
+        ) {
             self.rows = rows
             self.remainderCount = remainderCount
             self.remainderTokens = remainderTokens
             self.totalTokens = totalTokens
+            self.remainderCostMicros = remainderCostMicros
+            self.remainderRequests = remainderRequests
+            self.totalCostMicros = totalCostMicros
+            self.totalRequests = totalRequests
+            self.metric = metric
+        }
+    }
+
+    /// One ranking per metric, computed together from the same totals.
+    public struct RankingSet: Sendable, Equatable {
+        public var tokens = Ranking(metric: .tokens)
+        public var cost = Ranking(metric: .cost)
+        public var requests = Ranking(metric: .requests)
+
+        public init(tokens: Ranking = Ranking(metric: .tokens), cost: Ranking = Ranking(metric: .cost), requests: Ranking = Ranking(metric: .requests)) {
+            self.tokens = tokens
+            self.cost = cost
+            self.requests = requests
+        }
+
+        public subscript(metric: UsageMetric) -> Ranking {
+            switch metric {
+            case .tokens: tokens
+            case .cost: cost
+            case .requests: requests
+            }
         }
     }
 
@@ -408,7 +537,7 @@ public struct UsageDashboardSnapshot: Sendable, Equatable {
         public var costMicros: Int64?
         public var requests: Int
         public var sessions: Int
-        /// `tokens / ranking total`.
+        /// The row's share of the ranking's metric total.
         public var share: Double
 
         public init(id: String, title: String, tokens: Int64, costMicros: Int64?, requests: Int, sessions: Int, share: Double) {

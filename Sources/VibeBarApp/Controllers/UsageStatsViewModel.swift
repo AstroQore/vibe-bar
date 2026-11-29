@@ -1,6 +1,8 @@
+import AppKit
 import Combine
 import Foundation
 import Observation
+import UniformTypeIdentifiers
 import VibeBarCore
 
 /// Filter state and the current snapshot behind the Workbench Usage page.
@@ -24,6 +26,9 @@ final class UsageStatsViewModel {
     private(set) var selectedHarnesses: Set<Harness>?
     private(set) var selectedModel: String?
     private(set) var selectedProject: String?
+    /// The days `.custom` covers; kept when another range is picked so
+    /// switching back restores them.
+    private(set) var customRange = UsageCustomRange.lastDays(7, now: Date())
 
     // MARK: Results
 
@@ -45,7 +50,7 @@ final class UsageStatsViewModel {
     private(set) var requestRows: [UsageRequestRow] = []
     private(set) var requestTotal = 0
     private(set) var isLoadingRequests = false
-    var hasMoreRequests: Bool { requestCursor != nil }
+    var hasMoreRequests: Bool { isSearchingRequests ? searchHasMore : requestCursor != nil }
     @ObservationIgnored private var requestCursor: UsageRequestCursor?
     /// What the loaded pages were read for (`UsageRequestLogKey`).
     @ObservationIgnored private var requestKey: UsageRequestLogKey?
@@ -55,6 +60,35 @@ final class UsageStatsViewModel {
     @ObservationIgnored private var pendingUserRefresh = false
     @ObservationIgnored private var requestTask: Task<Void, Never>?
     @ObservationIgnored private static let requestPageSize = 40
+    /// A search reads at most this many ledger rows per page it hands back,
+    /// so a needle that matches nothing returns promptly.
+    @ObservationIgnored private static let searchScanBudget = 20_000
+    /// The search the loaded pages answer; empty is no search.
+    private(set) var appliedRequestSearch = ""
+    /// What the field holds; observed by nothing, so typing re-renders only
+    /// the field itself.
+    @ObservationIgnored private var pendingRequestSearch = ""
+    @ObservationIgnored private var loadedRequestSearch: String?
+    @ObservationIgnored private var searchDebounce: Task<Void, Never>?
+    @ObservationIgnored private var requestMerger: UsageRequestMerger?
+    private var searchHasMore = false
+    /// Title and folder by session id, for the rows on screen.
+    private(set) var requestSessions: [String: UsageRequestSessionInfo] = [:]
+    private(set) var isExportingRequests = false
+    /// The last export's outcome, shown under the log until the next one.
+    private(set) var requestNotice: String?
+
+    var isSearchingRequests: Bool { !appliedRequestSearch.isEmpty }
+
+    // MARK: On-demand sections
+
+    private(set) var trendBreakdown: UsageTrendBreakdown?
+    private(set) var isLoadingTrendBreakdown = false
+    @ObservationIgnored private var breakdownRequest: (dimension: UsageTrendDimension, metric: UsageMetric)?
+    @ObservationIgnored private var breakdownTask: Task<Void, Never>?
+    private(set) var yearHeatmap: UsageYearHeatmap?
+    @ObservationIgnored private var wantsYearHeatmap = false
+    @ObservationIgnored private var yearTask: Task<Void, Never>?
 
     var harnessOptions: [Harness] { snapshot.options.harnesses.map(\.harness) }
 
@@ -193,6 +227,14 @@ final class UsageStatsViewModel {
         reload()
     }
 
+    /// Pick the days `.custom` covers and switch to it.
+    func setCustomRange(_ custom: UsageCustomRange) {
+        guard custom != customRange || range != .custom else { return }
+        customRange = custom
+        range = .custom
+        reload()
+    }
+
     func toggleHarness(_ harness: Harness) {
         setSelectedHarnesses(HarnessSelection.toggle([harness], in: selectedHarnesses, options: harnessOptions))
     }
@@ -241,26 +283,50 @@ final class UsageStatsViewModel {
     /// The card appeared: read the first page for the query on screen.
     func loadRequestsIfNeeded() {
         wantsRequests = true
-        guard requestKey != UsageRequestLogKey(snapshot) else { return }
+        guard requestKey != UsageRequestLogKey(snapshot) || loadedRequestSearch != appliedRequestSearch else { return }
         loadRequests(reset: true)
     }
 
     func loadMoreRequests() {
-        guard requestCursor != nil, !isLoadingRequests else { return }
+        guard hasMoreRequests, !isLoadingRequests else { return }
         loadRequests(reset: false)
+    }
+
+    /// The search field changed. Applied after a short pause so a word
+    /// typed is one read, not one per keystroke.
+    func setRequestSearch(_ text: String) {
+        pendingRequestSearch = text
+        searchDebounce?.cancel()
+        searchDebounce = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard let self, !Task.isCancelled else { return }
+            let normalized = self.pendingRequestSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard normalized != self.appliedRequestSearch else { return }
+            self.appliedRequestSearch = normalized
+            if self.wantsRequests { self.loadRequests(reset: true) }
+        }
     }
 
     private func loadRequests(reset: Bool) {
         guard let ledger else { return }
         let query = snapshot.query
         if let harnesses = query.harnesses, harnesses.isEmpty { return }
+        if reset {
+            requestKey = UsageRequestLogKey(snapshot)
+            loadedRequestSearch = appliedRequestSearch
+            requestMerger = nil
+        }
+        if !appliedRequestSearch.isEmpty {
+            loadSearchPage(reset: reset, ledger: ledger, query: query)
+            return
+        }
         let cursor = reset ? nil : requestCursor
         requestTask?.cancel()
         isLoadingRequests = true
-        if reset { requestKey = UsageRequestLogKey(snapshot) }
         let key = requestKey
         let aggregator = self.aggregator
         requestTask = Task { [weak self] in
+            let sessions = await aggregator.requestSessionInfo(query)
             let projects = await aggregator.ledgerProjects(for: query)
             let page = try? await ledger.requestPage(
                 query.ledgerFilter,
@@ -269,8 +335,9 @@ final class UsageStatsViewModel {
                 pageSize: Self.requestPageSize,
                 includeTotal: reset
             )
-            guard let self, !Task.isCancelled, self.requestKey == key else { return }
+            guard let self, !Task.isCancelled, self.requestKey == key, self.loadedRequestSearch?.isEmpty == true else { return }
             self.isLoadingRequests = false
+            if self.requestSessions != sessions { self.requestSessions = sessions }
             guard let page else { return }
             if reset {
                 self.requestRows = page.rows
@@ -279,6 +346,202 @@ final class UsageStatsViewModel {
                 self.requestRows.append(contentsOf: page.rows)
             }
             self.requestCursor = page.nextCursor
+        }
+    }
+
+    /// One page of a search: the merged reader continues where the last
+    /// page stopped, within the scan budget.
+    private func loadSearchPage(reset: Bool, ledger: UsageEventLedger, query: UsageDashboardQuery) {
+        requestTask?.cancel()
+        isLoadingRequests = true
+        let key = requestKey
+        let search = appliedRequestSearch
+        let options = snapshot.options
+        let aggregator = self.aggregator
+        let existing = reset ? nil : requestMerger
+        requestTask = Task { [weak self] in
+            let sessions = await aggregator.requestSessionInfo(query)
+            let merger: UsageRequestMerger
+            if let existing {
+                merger = existing
+            } else {
+                let plan = UsageRequestSearchPlan(text: search, models: options.models, projects: options.projects, sessions: sessions)
+                merger = await Self.requestReader(ledger: ledger, aggregator: aggregator, query: query, plan: plan)
+            }
+            let rows = (try? await merger.next(count: Self.requestPageSize, scanBudget: Self.searchScanBudget)) ?? []
+            let more = await merger.hasMore
+            guard let self, !Task.isCancelled, self.requestKey == key, self.loadedRequestSearch == search else { return }
+            self.isLoadingRequests = false
+            self.requestMerger = merger
+            if self.requestSessions != sessions { self.requestSessions = sessions }
+            if reset {
+                self.requestRows = rows
+            } else {
+                self.requestRows.append(contentsOf: rows)
+            }
+            self.requestTotal = self.requestRows.count
+            self.requestCursor = nil
+            self.searchHasMore = more
+        }
+    }
+
+    /// The request log as one newest-first reader: every row of the query,
+    /// or with a search the rows it matches plus — when the text names a
+    /// project — that project's rows, read as their own stream because a
+    /// request row carries no project of its own.
+    nonisolated private static func requestReader(
+        ledger: UsageEventLedger,
+        aggregator: UsageDashboardAggregator,
+        query: UsageDashboardQuery,
+        plan: UsageRequestSearchPlan?
+    ) async -> UsageRequestMerger {
+        let filter = query.ledgerFilter
+        let base = await aggregator.ledgerProjects(for: query)
+        var streams: [UsageRequestMerger.Stream] = []
+        var projects: [[String]?] = []
+        if let plan {
+            let selected = query.project.map(UsageDashboardAggregator.projectKey)
+            if let selected, plan.projects.contains(selected) {
+                // The project the page is narrowed to matches: every row does.
+                streams = [UsageRequestMerger.Stream()]
+                projects = [base]
+            } else {
+                streams.append(UsageRequestMerger.Stream { plan.matches($0) })
+                projects.append(base)
+                if selected == nil, !plan.projects.isEmpty {
+                    streams.append(UsageRequestMerger.Stream())
+                    projects.append(await aggregator.ledgerProjects(forKeys: plan.projects, query: query))
+                }
+            }
+        } else {
+            streams = [UsageRequestMerger.Stream()]
+            projects = [base]
+        }
+        let byStream = projects
+        return UsageRequestMerger(streams: streams, pageSize: 500) { index, cursor in
+            try await ledger.requestPage(filter, projects: byStream[index], after: cursor, pageSize: 500, includeTotal: false)
+        }
+    }
+
+    // MARK: Export
+
+    /// Save every request the filters and the search select as CSV, to the
+    /// file the user picks — an explicit user save (`AGENTS.md` § 5).
+    func exportRequestsCSV() {
+        guard ledger != nil, !isExportingRequests else { return }
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        panel.allowedContentTypes = [.commaSeparatedText]
+        panel.nameFieldStringValue = UsageRequestCSV.suggestedFileName(now: Date())
+        let finish: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            guard response == .OK, let url = panel.url, let self else { return }
+            self.runExport(to: url)
+        }
+        if let window = NSApp.keyWindow {
+            panel.beginSheetModal(for: window, completionHandler: finish)
+        } else {
+            finish(panel.runModal())
+        }
+    }
+
+    private func runExport(to url: URL) {
+        guard let ledger else { return }
+        let query = snapshot.query
+        if let harnesses = query.harnesses, harnesses.isEmpty { return }
+        let search = appliedRequestSearch
+        let options = snapshot.options
+        let aggregator = self.aggregator
+        let home = RealHomeDirectory.path
+        isExportingRequests = true
+        requestNotice = nil
+        Task { [weak self] in
+            let notice: String
+            do {
+                let sessions = await aggregator.requestSessionInfo(query)
+                let plan = search.isEmpty
+                    ? nil
+                    : UsageRequestSearchPlan(text: search, models: options.models, projects: options.projects, sessions: sessions)
+                let reader = await Self.requestReader(ledger: ledger, aggregator: aggregator, query: query, plan: plan)
+                let rows = try await reader.next(count: UsageRequestCSV.rowLimit + 1)
+                let truncated = rows.count > UsageRequestCSV.rowLimit
+                let kept = Array(rows.prefix(UsageRequestCSV.rowLimit))
+                let project = query.project
+                let text = await Task.detached(priority: .userInitiated) {
+                    UsageRequestCSV.document(
+                        kept.map { row in
+                            let info = row.sessionId.flatMap { sessions[$0] }
+                            return UsageRequestExportRow(row: row, sessionTitle: info?.title, projectPath: project ?? info?.projectPath)
+                        },
+                        homeDirectory: home
+                    )
+                }.value
+                try await Task.detached(priority: .userInitiated) {
+                    try Data(text.utf8).write(to: url, options: .atomic)
+                }.value
+                let count = AppLocale.number(kept.count)
+                notice = truncated
+                    ? UsagePageStrings.exportTruncated(count: count, file: url.lastPathComponent)
+                    : UsagePageStrings.exportSaved(count: count, file: url.lastPathComponent)
+            } catch {
+                notice = UsagePageStrings.exportFailed(reason: error.localizedDescription)
+            }
+            guard let self else { return }
+            self.isExportingRequests = false
+            self.requestNotice = notice
+        }
+    }
+
+    // MARK: Trend split and year view
+
+    /// The trend card switched its split. Model and project splits are read
+    /// on demand; any other choice drops the read.
+    func requestTrendBreakdown(dimension: UsageTrendDimension?, metric: UsageMetric?) {
+        guard let dimension, dimension != .harness, let metric else {
+            breakdownRequest = nil
+            breakdownTask?.cancel()
+            isLoadingTrendBreakdown = false
+            return
+        }
+        if let current = breakdownRequest, current.dimension == dimension, current.metric == metric,
+           trendBreakdown?.dimension == dimension, trendBreakdown?.metric == metric {
+            return
+        }
+        breakdownRequest = (dimension, metric)
+        loadTrendBreakdown()
+    }
+
+    private func loadTrendBreakdown() {
+        guard let request = breakdownRequest else { return }
+        breakdownTask?.cancel()
+        isLoadingTrendBreakdown = true
+        let snapshot = self.snapshot
+        let aggregator = self.aggregator
+        breakdownTask = Task { [weak self] in
+            let breakdown = await aggregator.trendBreakdown(
+                snapshot.query, trend: snapshot.trend, dimension: request.dimension, metric: request.metric
+            )
+            guard let self, !Task.isCancelled else { return }
+            self.isLoadingTrendBreakdown = false
+            if self.trendBreakdown != breakdown { self.trendBreakdown = breakdown }
+        }
+    }
+
+    /// The heatmap card switched to its year view.
+    func loadYearHeatmapIfNeeded() {
+        wantsYearHeatmap = true
+        guard yearHeatmap == nil else { return }
+        loadYearHeatmap()
+    }
+
+    private func loadYearHeatmap() {
+        yearTask?.cancel()
+        let query = snapshot.query
+        let aggregator = self.aggregator
+        yearTask = Task { [weak self] in
+            let year = await aggregator.yearHeatmap(query)
+            guard let self, !Task.isCancelled else { return }
+            if self.yearHeatmap != year { self.yearHeatmap = year }
         }
     }
 
@@ -294,10 +557,11 @@ final class UsageStatsViewModel {
         let harnesses = selectedHarnesses.map { Array($0) }
         let model = selectedModel
         let project = selectedProject
+        let custom = customRange
         let started = ContinuousClock.now
         reloadTask = Task { [weak self] in
             let now = Date()
-            let interval = await aggregator.interval(for: range, harnesses: nil, now: now)
+            let interval = await aggregator.interval(for: range, harnesses: nil, custom: custom, now: now)
             let query = UsageDashboardQuery(
                 range: range, interval: interval, harnesses: harnesses, model: model, project: project
             )
@@ -331,8 +595,22 @@ final class UsageStatsViewModel {
         var comparable = next
         comparable.generatedAt = snapshot.generatedAt
         if comparable != snapshot || !hasAppliedSnapshot {
+            let previous = snapshot
             snapshot = next
             hasAppliedSnapshot = true
+            // The on-demand sections follow what they were read from — not
+            // every re-read: a rolling window's end moves each pass while
+            // the bars and the days stay the same.
+            let narrowingMoved = previous.query.harnesses != next.query.harnesses
+                || previous.query.model != next.query.model
+                || previous.query.project != next.query.project
+            if breakdownRequest != nil, narrowingMoved || previous.trend != next.trend {
+                loadTrendBreakdown()
+            }
+            if wantsYearHeatmap, narrowingMoved || previous.ledgerRevision != next.ledgerRevision
+                || !UsageDashboardCalendar.local.isDate(previous.generatedAt, inSameDayAs: next.generatedAt) {
+                loadYearHeatmap()
+            }
         }
         lastUpdatedAt = next.generatedAt
         // The request log follows the filters, the window's start and the
@@ -341,7 +619,8 @@ final class UsageStatsViewModel {
         let userRefresh = pendingUserRefresh
         pendingUserRefresh = false
         if wantsRequests,
-           UsageRequestLogKey.needsReload(loaded: requestKey, next: UsageRequestLogKey(snapshot), userRefresh: userRefresh) {
+           UsageRequestLogKey.needsReload(loaded: requestKey, next: UsageRequestLogKey(snapshot), userRefresh: userRefresh)
+            || loadedRequestSearch != appliedRequestSearch {
             loadRequests(reset: true)
         }
     }
@@ -356,7 +635,7 @@ final class UsageStatsViewModel {
         let current = range
         let now = Date()
         var queries: [UsageDashboardQuery] = []
-        for other in UsageDashboardRange.allCases where other != current {
+        for other in UsageDashboardRange.presets where other != current {
             let interval = await aggregator.interval(for: other, harnesses: nil, now: now)
             queries.append(UsageDashboardQuery(range: other, interval: interval, model: model, project: project))
         }

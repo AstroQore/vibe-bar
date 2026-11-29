@@ -56,17 +56,30 @@ struct UsageStatsPage: View {
         .equatable()
         UsageHeroCards(density: density, hero: snapshot.hero)
             .equatable()
-        UsageTrendChartView(density: density, trend: snapshot.trend)
-            .equatable()
+        UsageQuotaSection(density: density)
+        UsageTrendChartView(
+            density: density,
+            trend: snapshot.trend,
+            breakdown: model.trendBreakdown,
+            isLoadingBreakdown: model.isLoadingTrendBreakdown,
+            onSplitChange: { [model] dimension, metric in model.requestTrendBreakdown(dimension: dimension, metric: metric) }
+        )
+        .equatable()
         UsageMixRow(density: density, tokens: snapshot.hero.tokens, mix: snapshot.mix)
             .equatable()
         pair {
-            UsageRankingCard(density: density, kind: .projects, ranking: snapshot.projects).equatable()
+            UsageRankingCard(density: density, kind: .projects, rankings: snapshot.projectRankings).equatable()
         } trailing: {
-            UsageRankingCard(density: density, kind: .models, ranking: snapshot.models).equatable()
+            UsageRankingCard(density: density, kind: .models, rankings: snapshot.modelRankings).equatable()
         }
         pair {
-            UsageHeatmapCard(density: density, heatmap: snapshot.heatmap).equatable()
+            UsageHeatmapCard(
+                density: density,
+                heatmap: snapshot.heatmap,
+                year: model.yearHeatmap,
+                onYearRequest: { [model] in model.loadYearHeatmapIfNeeded() }
+            )
+            .equatable()
         } trailing: {
             UsageSessionShapeCard(density: density, shape: snapshot.shape).equatable()
         }
