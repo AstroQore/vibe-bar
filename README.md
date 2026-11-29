@@ -738,10 +738,19 @@ coding-agent community:
   with per-request speed and first-token timing, and the provider / model
   breakdowns — is the reference the Workbench's Usage page measures
   itself against.
-- [Magpie](https://github.com/yetone/magpie) informed the Workbench's
-  session reader and the Library's resource model (source, agent
-  assignment, and ownership of each change); see
-  [docs/agent-library.md](docs/agent-library.md).
+- [Magpie](https://github.com/yetone/magpie) is the reference for much of
+  the Workbench beyond quota. Its session reader and session conversion
+  between agents, the Library's resource model (source, agent assignment,
+  and ownership of each change, including hooks, managed instruction
+  blocks and the read-only inventory of what an agent ships itself), the
+  habit of honouring an agent's own config lock and keeping a last good
+  copy of every state file, the text-first shape of the MCP session tools,
+  the idea of serving shared memory to agents over MCP, and the layout of
+  its usage pages all informed the corresponding parts of Vibe Bar; see
+  [docs/agent-library.md](docs/agent-library.md) and
+  [docs/memory-engine.md](docs/memory-engine.md). Vibe Bar reimplements
+  these natively and differs where it must: memory lives in an Obsidian
+  vault the user binds, and nothing is routed through a relay.
 - [CodexBar compatibility notes](docs/CODEXBAR-COMPATIBILITY.md) record the
   provider migration boundary, the read-only bridge, and what its CLI does.
 - [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) and its ecosystem
