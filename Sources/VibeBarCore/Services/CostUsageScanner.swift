@@ -8,9 +8,11 @@ import AgentSessionKit
 ///
 /// Codex: `~/.codex/sessions/**/*.jsonl` (or `.jsonl.zst` once Codex has
 /// compressed a week-idle rollout) + `~/.codex/archived_sessions/`.
-///   We track running `total_token_usage` snapshots and treat consecutive
-///   snapshots in the SAME file as a delta sequence so the same session's
-///   cumulative tokens aren't double-counted into multiple days.
+///   Each `token_count` is read as one request: its `last_token_usage` when
+///   present, otherwise the growth of the `total_token_usage` counter over
+///   the previous snapshot in the SAME file. The counter belongs to the
+///   thread, not the file, so it is never taken as a delta on its own when
+///   the request's own usage is there (see `CodexUsageTracker`).
 ///
 /// Claude: `~/.claude/projects/**/*.jsonl` (also `~/.config/claude/projects`).
 ///   Each assistant message has `message.usage`; we sum per-message and bucket
@@ -81,6 +83,15 @@ public enum CostUsageScanner {
             homeDirectory: homeDirectory, tool: .codex, retentionDays: retentionDays
         )
         let cutoff = retentionCutoff(now: now, retentionDays: retentionDays)
+        // A cache cooked by an older rollout parser is replayed by nothing:
+        // every file is re-read once. The old entries stay in place until
+        // each file is re-stored, so the tier lookup below still sees them.
+        let shouldReparseRollouts = cache.codexParserVersion != codexParserVersion
+        // Whether every rollout was read this pass. It decides both the
+        // parser-version stamp and `CostScanCoverage.isComplete`, so the
+        // cost history's one-time correction waits on the same evidence.
+        var allRolloutsRead = true
+        var coverage = CodexScanCoverageRecorder(now: now)
 
         for file in files {
             if Task.isCancelled {
@@ -88,7 +99,9 @@ public enum CostUsageScanner {
                     cache, homeDirectory: homeDirectory, tool: .codex,
                     retentionDays: retentionDays, persist: false
                 )
-                return aggregator.snapshot(jsonlFilesFound: files.count)
+                var partial = aggregator.snapshot(jsonlFilesFound: files.count)
+                partial.scanCoverage = coverage.coverage(isComplete: false)
+                return partial
             }
             let (mtime, size) = fileFingerprint(file)
             // The cache identity is the rollout, not its current file name:
@@ -96,7 +109,8 @@ public enum CostUsageScanner {
             // that keyed on the raw path would lose the tiers it had assigned
             // to that rollout's requests and reprice them at today's config.
             let cacheKey = CodexRolloutFile.canonicalPath(file.path)
-            if let cached = cache.reusable(for: cacheKey, mtime: mtime, size: size) {
+            if !shouldReparseRollouts,
+               let cached = cache.reusable(for: cacheKey, mtime: mtime, size: size) {
                 let priced: [PricedUsageEvent] = autoreleasepool {
                     let retained = retainedEvents(cached, cutoff: cutoff)
                     if retained.count != cached.count {
@@ -117,6 +131,7 @@ public enum CostUsageScanner {
                     }
                     return priced
                 }
+                coverage.record(file: file, lastWrite: mtime, eventDates: cached.lazy.map(\.date))
                 await emit(eventSink, tool: .codex, file: file, mtime: mtime, size: size, events: priced)
                 continue
             }
@@ -128,35 +143,34 @@ public enum CostUsageScanner {
                 // previously assigned costing tier for matching requests;
                 // changing today's config must not rewrite that history.
                 var oldTiers: [CodexCostingKey: [String?]] = [:]
+                // Fallback for a request whose token split this parser
+                // reads differently from the one that cached it (the
+                // resumed-thread first request): same instant, same model.
+                var oldTiersByRequest: [CodexRequestKey: String] = [:]
                 for event in cache.entries[CostUsageScanCache.entryKey(for: cacheKey)]?.events ?? [] {
                     oldTiers[CodexCostingKey(date: event.date, model: event.model,
                                             input: event.input, output: event.output, cache: event.cache), default: []]
                         .append(event.serviceTier)
+                    if let tier = event.serviceTier {
+                        let requestKey = CodexRequestKey(date: event.date, model: event.model)
+                        if oldTiersByRequest[requestKey] == nil { oldTiersByRequest[requestKey] = tier }
+                    }
                 }
                 var oldTierOffsets: [CodexCostingKey: Int] = [:]
-                // Delta from one snapshot to the next is what was used in that interval.
-                var previous: CodexEvent.Totals? = nil
+                // Each event already carries the tokens of the one request it
+                // reports (`CodexUsageTracker`); duplicates are empty.
                 var parsed: [CostUsageScanCache.ParsedEvent] = []
                 var priced: [PricedUsageEvent] = []
                 parsed.reserveCapacity(raw.count)
                 for event in raw {
-                    let delta: CodexEvent.Totals
-                    if let previous {
-                        delta = CodexEvent.Totals(
-                            input: max(0, event.totals.input - previous.input),
-                            cached: max(0, event.totals.cached - previous.cached),
-                            output: max(0, event.totals.output - previous.output)
-                        )
-                    } else {
-                        delta = event.totals
-                    }
-                    previous = event.totals
+                    let delta = event.delta
                     if delta.isEmpty { continue }
                     let key = CodexCostingKey(date: event.date, model: event.model,
                                              input: max(0, delta.input - delta.cached),
                                              output: delta.output, cache: delta.cached)
                     let offset = oldTierOffsets[key, default: 0]
                     let oldTier = oldTiers[key].flatMap { offset < $0.count ? $0[offset] : nil }
+                        ?? oldTiersByRequest[CodexRequestKey(date: event.date, model: event.model)]
                     oldTierOffsets[key] = offset + 1
                     let serviceTier = event.serviceTier ?? oldTier ?? configuredTier ?? "default"
                     let optionalCost = pricing.codexEntry(for: event.model, serviceTier: serviceTier).flatMap {
@@ -199,18 +213,194 @@ public enum CostUsageScanner {
                 // always guarded this; codex now does too.
                 if didRead {
                     cache.store(parsed, for: cacheKey, mtime: mtime, size: size)
+                    coverage.record(file: file, lastWrite: mtime, eventDates: raw.lazy.map(\.date))
                 }
                 return (priced, didRead)
             }
             if outcome.didRead {
                 await emit(eventSink, tool: .codex, file: file, mtime: mtime, size: size, events: outcome.priced)
+            } else {
+                // Its old entry is still cached; stamping the version now
+                // would let the next pass replay it as current.
+                allRolloutsRead = false
             }
         }
         cache.prune(known: Set(files.map { CodexRolloutFile.canonicalPath($0.path) }))
+        if !shouldReparseRollouts || allRolloutsRead {
+            cache.codexParserVersion = codexParserVersion
+        }
         CostUsageScanCacheStore.shared.checkin(
             cache, homeDirectory: homeDirectory, tool: .codex, retentionDays: retentionDays
         )
-        return aggregator.snapshot(jsonlFilesFound: files.count)
+        var snapshot = aggregator.snapshot(jsonlFilesFound: files.count)
+        snapshot.scanCoverage = coverage.coverage(isComplete: allRolloutsRead)
+        return snapshot
+    }
+
+    /// Collects `CostScanCoverage.coveredDays` for one Codex pass.
+    ///
+    /// A rollout covers every local day from its start to its last write.
+    /// The start is the timestamp Codex puts in the file name
+    /// (`rollout-YYYY-MM-DDTHH-MM-SS-<id>`, local time), else the earliest
+    /// request the file reports, else its last write. Limits: a file whose
+    /// name carries no timestamp and that reports no request covers only
+    /// its last-write day; and a long-idle rollout re-written later (Codex's
+    /// `.zst` compression) also covers the days up to that write. Only days
+    /// within `trackedDays` of today are kept, so a months-long rollout
+    /// costs a bounded number of inserts.
+    struct CodexScanCoverageRecorder {
+        static let trackedDays = 40
+        private let calendar: Calendar
+        private let earliestTracked: Date
+        private let startOfToday: Date
+        private var days: Set<Date> = []
+
+        init(now: Date) {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.locale = Locale(identifier: "en_US_POSIX")
+            self.calendar = calendar
+            self.startOfToday = calendar.startOfDay(for: now)
+            self.earliestTracked = calendar.date(
+                byAdding: .day, value: -Self.trackedDays, to: startOfToday
+            ) ?? startOfToday
+        }
+
+        mutating func record<Dates: Sequence>(file: URL, lastWrite: Date, eventDates: Dates) where Dates.Element == Date {
+            let named = Self.rolloutStart(fileName: file.lastPathComponent, calendar: calendar)
+            let start = named ?? eventDates.min() ?? lastWrite
+            let end = max(start, lastWrite)
+            var day = max(calendar.startOfDay(for: start), earliestTracked)
+            let last = min(calendar.startOfDay(for: end), startOfToday)
+            while day <= last {
+                days.insert(day)
+                guard let next = calendar.date(byAdding: .day, value: 1, to: day) else { break }
+                day = next
+            }
+        }
+
+        func coverage(isComplete: Bool) -> CostScanCoverage {
+            CostScanCoverage(isComplete: isComplete, coveredDays: days)
+        }
+
+        static func rolloutStart(fileName: String, calendar: Calendar) -> Date? {
+            // rollout-2025-11-05T00-00-00-<id>.jsonl[.zst]
+            let prefix = "rollout-"
+            guard fileName.hasPrefix(prefix) else { return nil }
+            let stamp = fileName.dropFirst(prefix.count).prefix(19)
+            guard stamp.count == 19 else { return nil }
+            let parts = stamp.split(whereSeparator: { $0 == "-" || $0 == "T" }).compactMap { Int($0) }
+            guard parts.count == 6 else { return nil }
+            var components = DateComponents()
+            (components.year, components.month, components.day) = (parts[0], parts[1], parts[2])
+            (components.hour, components.minute, components.second) = (parts[3], parts[4], parts[5])
+            return calendar.date(from: components)
+        }
+    }
+
+    /// Version of the Codex rollout projection used to cook cached events.
+    /// Separate from `CostUsageScanCache.currentSchemaVersion` for the same
+    /// reason as `antigravityDBParserVersion`: advancing it re-reads only
+    /// Codex rollouts, leaving every other provider's warm cache alone.
+    ///
+    /// v1 reads each request from `token_count.info.last_token_usage`
+    /// instead of differencing `total_token_usage` (see
+    /// `CodexUsageTracker`). The total is a *thread* counter: a resumed
+    /// thread continued in a new rollout file, a fork, or a reused guardian
+    /// reviewer starts its file with it already carrying every earlier
+    /// request, and the old first-snapshot-is-the-delta rule counted that
+    /// whole history again. Re-sent snapshots are dropped by signature, and
+    /// a thread-spawned subagent's copied parent history
+    /// (`subagent_history_start_ordinal`) is never counted.
+    /// Internal (not private) so tests assert against the constant.
+    static let codexParserVersion = 1
+
+    typealias CodexTotals = CodexEvent.Totals
+
+    /// Turns one rollout's `token_count` snapshots into per-request usage.
+    ///
+    /// - `last_token_usage` is the request's own usage and is preferred
+    ///   whenever it is present. Differencing cumulative snapshots is not
+    ///   reliable: the thread counter may arrive with history from an
+    ///   earlier file, and snapshots from independently advancing
+    ///   rate-limit lanes interleave.
+    /// - A re-sent snapshot is not a request: one whose total equals the
+    ///   previous total, or whose (total, last) signature repeats the
+    ///   previous snapshot or the previous one from the same
+    ///   `rate_limits.limit_id`, adds nothing.
+    /// - Without a `last`, the counter's componentwise growth over the
+    ///   previous total is used, and a counter that went backwards was
+    ///   reset, so its new total is what has been used since. The first
+    ///   snapshot of a file then has nothing to grow from and counts its
+    ///   whole total: right for a fresh thread, an over-count for one
+    ///   resumed from an earlier file — the one case only a cross-file
+    ///   baseline could settle. Every rollout seen so far carries `last`.
+    /// - Every counted request moves the baseline the fallback grows from:
+    ///   to its total, or — for a snapshot that has only a `last` — by that
+    ///   `last`, so a later total-only snapshot does not count it again.
+    /// - A snapshot copied from the parent thread is only a baseline.
+    struct CodexUsageTracker {
+        private struct Signature: Equatable {
+            let total: CodexTotals
+            let last: CodexTotals?
+        }
+
+        private var previousTotal: CodexTotals?
+        private var previousSignature: Signature?
+        private var signatureBySource: [String: Signature] = [:]
+
+        static let zero = CodexTotals(input: 0, cached: 0, output: 0)
+
+        /// A copied parent snapshot: remembered as the baseline, never counted.
+        mutating func inherit(total: CodexTotals?, last: CodexTotals?, source: String?) {
+            guard let total else { return }
+            remember(Signature(total: total, last: last), source: source)
+        }
+
+        mutating func delta(total: CodexTotals?, last: CodexTotals?, source: String?) -> CodexTotals {
+            guard let total else {
+                // Only per-request usage: counted as is, and the counter
+                // baseline moves past it, so a later total-only snapshot's
+                // growth does not include this request a second time.
+                guard let last else { return Self.zero }
+                let base = previousTotal ?? Self.zero
+                previousTotal = CodexTotals(
+                    input: base.input + last.input,
+                    cached: base.cached + last.cached,
+                    output: base.output + last.output
+                )
+                return last
+            }
+            let signature = Signature(total: total, last: last)
+            let previous = previousTotal
+            let isDuplicate = total == previous
+                || signature == previousSignature
+                || (source.flatMap { signatureBySource[$0] } == signature)
+            remember(signature, source: source)
+            if isDuplicate { return Self.zero }
+            if let last {
+                // An all-zero `last` on a counter that did advance reports
+                // its usage elsewhere (a remote compaction writes it to a
+                // `token_usage_record`, which this scan does not read):
+                // keep the counter's growth rather than drop it. Without a
+                // baseline in this file there is no growth to keep.
+                if !last.isEmpty || previous == nil { return last }
+            }
+            guard let previous else { return total }
+            if total.input < previous.input || total.output < previous.output {
+                return total
+            }
+            return CodexTotals(
+                input: max(0, total.input - previous.input),
+                cached: max(0, total.cached - previous.cached),
+                output: max(0, total.output - previous.output)
+            )
+        }
+
+        private mutating func remember(_ signature: Signature, source: String?) {
+            previousTotal = signature.total
+            previousSignature = signature
+            if let source { signatureBySource[source] = signature }
+        }
     }
 
     private struct CodexCostingKey: Hashable {
@@ -221,7 +411,12 @@ public enum CostUsageScanner {
         let cache: Int
     }
 
-    private struct CodexEvent {
+    private struct CodexRequestKey: Hashable {
+        let date: Date
+        let model: String
+    }
+
+    struct CodexEvent {
         struct Totals: Equatable {
             let input: Int
             let cached: Int
@@ -230,7 +425,9 @@ public enum CostUsageScanner {
         }
         let date: Date
         let model: String
-        let totals: Totals
+        /// The tokens of the one request this snapshot reports; empty for a
+        /// re-sent snapshot (see `CodexUsageTracker`).
+        let delta: Totals
         let serviceTier: String?
         /// See `CodexRequestTimingTracker`: the request this `token_count`
         /// reports, which finished at its last model item or usage record —
@@ -250,7 +447,14 @@ public enum CostUsageScanner {
         var projectPath: String?
         var currentModel = "gpt-5"
         var currentTier: String?
-        var runningTotals = CodexEvent.Totals(input: 0, cached: 0, output: 0)
+        var usage = CodexUsageTracker()
+        var sawMeta = false
+        /// `session_meta.subagent_history_start_ordinal` of a thread-spawned
+        /// subagent: lines below it are the parent's history, copied. Guardian
+        /// rollouts carry the field with another meaning (every line sits
+        /// below it and none is shared), so they are never cut — the same
+        /// rule `CodexSessionStructureParser` applies.
+        var inheritedBelowOrdinal: Int?
         var timing = CodexRequestTimingTracker()
         let didRead = forEachJSONLLine(in: file) { lineData in
             // Every line allocates a `JSONSerialization` object graph of
@@ -265,16 +469,19 @@ public enum CostUsageScanner {
                 let probe = CodexRequestTimingTracker.classify(lineData)
                 if let date = probe.date { timing.observe(probe.kind, at: date) }
                 guard lineData.contains(asciiSequence: "token_count") ||
+                        lineData.contains(asciiSequence: "session_meta") ||
                         lineData.contains(asciiSequence: "model") ||
                         lineData.contains(asciiSequence: "service_tier") ||
                         lineData.contains(asciiSequence: "originator") else { return }
                 guard let obj = (try? JSONSerialization.jsonObject(with: lineData)) as? [String: Any] else { return }
 
-                if originator == nil,
+                if !sawMeta,
                    obj["type"] as? String == "session_meta",
                    let payload = obj["payload"] as? [String: Any] {
+                    sawMeta = true
                     originator = normalizedNonEmpty(payload["originator"] as? String)
                     projectPath = UsageProjectIdentity.normalizedPath(payload["cwd"] as? String)
+                    inheritedBelowOrdinal = codexInheritedHistoryCut(meta: payload)
                 }
                 if let payload = obj["payload"] as? [String: Any] {
                     if obj["type"] as? String == "turn_context" {
@@ -293,43 +500,73 @@ public enum CostUsageScanner {
                       payload["type"] as? String == "token_count",
                       let info = payload["info"] as? [String: Any]
                 else { return }
-                let totals: CodexEvent.Totals
-                if let total = info["total_token_usage"] as? [String: Any] {
-                    totals = CodexEvent.Totals(
+                let lastUsage = (info["last_token_usage"] as? [String: Any]).map { last in
+                    CodexEvent.Totals(
+                        input: max(0, anyInt(last["input_tokens"])),
+                        cached: max(0, anyInt(last["cached_input_tokens"] ?? last["cache_read_input_tokens"])),
+                        output: max(0, anyInt(last["output_tokens"]))
+                    )
+                }
+                let total = (info["total_token_usage"] as? [String: Any]).map { total in
+                    CodexEvent.Totals(
                         input: anyInt(total["input_tokens"]),
                         cached: anyInt(total["cached_input_tokens"] ?? total["cache_read_input_tokens"]),
                         output: anyInt(total["output_tokens"])
                     )
-                    runningTotals = totals
-                } else if let last = info["last_token_usage"] as? [String: Any] {
-                    runningTotals = CodexEvent.Totals(
-                        input: runningTotals.input + max(0, anyInt(last["input_tokens"])),
-                        cached: runningTotals.cached + max(0, anyInt(last["cached_input_tokens"] ?? last["cache_read_input_tokens"])),
-                        output: runningTotals.output + max(0, anyInt(last["output_tokens"]))
-                    )
-                    totals = runningTotals
-                } else {
+                }
+                guard total != nil || lastUsage != nil else { return }
+                let source = ((payload["rate_limits"] as? [String: Any])?["limit_id"] as? String)
+                    .flatMap(normalizedNonEmpty)
+                if let cut = inheritedBelowOrdinal,
+                   let ordinal = codexOrdinal(obj["ordinal"]), ordinal < cut {
+                    usage.inherit(total: total, last: lastUsage, source: source)
+                    // The parent's request is over; whatever it opened must
+                    // not become the start of this rollout's first request.
+                    _ = timing.close()
                     return
                 }
+                let delta = usage.delta(total: total, last: lastUsage, source: source)
+                // A re-sent `token_count` (a rate-limit refresh, a duplicate
+                // at turn end) closes nothing: the request still in flight
+                // keeps its start for the `token_count` that does record it.
+                guard !delta.isEmpty else { return }
                 let timestamp = (obj["timestamp"] as? String).flatMap(parseISO) ?? fileMTime(file) ?? Date()
                 let tier = CostUsagePricing.normalizedCodexServiceTier(
                     info["service_tier"] as? String ?? payload["service_tier"] as? String ?? obj["service_tier"] as? String
                 ) ?? currentTier
-                var event = CodexEvent(date: timestamp, model: currentModel, totals: totals, serviceTier: tier)
-                // A repeated `token_count` (same totals — a rate-limit refresh,
-                // a duplicate at turn end) closes nothing: the scan drops it as
-                // an empty delta, and the request still in flight keeps its
-                // start for the `token_count` that does record it.
-                if totals != events.last?.totals {
-                    let closed = timing.close()
-                    event.requestStartedAt = closed.start
-                    event.firstBlockAt = closed.firstBlock
-                    event.completedAt = closed.completed
-                }
+                var event = CodexEvent(date: timestamp, model: currentModel, delta: delta, serviceTier: tier)
+                let closed = timing.close()
+                event.requestStartedAt = closed.start
+                event.firstBlockAt = closed.firstBlock
+                event.completedAt = closed.completed
                 events.append(event)
             }
         }
         return didRead ? (events, originator, projectPath, true) : ([], originator, projectPath, false)
+    }
+
+    /// The ordinal below which a rollout's lines are its parent's history,
+    /// or `nil` when nothing in it is inherited. Mirrors
+    /// `CodexSessionStructureParser`: guardian reviewers are never cut.
+    static func codexInheritedHistoryCut(meta: [String: Any]) -> Int? {
+        let subagent = (meta["source"] as? [String: Any])?["subagent"] as? [String: Any]
+        let isGuardian = (subagent?["other"] as? String)?.lowercased() == "guardian"
+            || (meta["thread_source"] as? String)?.lowercased() == "guardian_review"
+        guard !isGuardian else { return nil }
+        return codexOrdinal(meta["subagent_history_start_ordinal"])
+    }
+
+    private static func codexOrdinal(_ value: Any?) -> Int? {
+        switch value {
+        case let number as NSNumber:
+            // `JSONSerialization` hands booleans over as NSNumber too.
+            guard CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+            return number.intValue
+        case let string as String:
+            return Int(string)
+        default:
+            return nil
+        }
     }
 
     // MARK: - Claude
