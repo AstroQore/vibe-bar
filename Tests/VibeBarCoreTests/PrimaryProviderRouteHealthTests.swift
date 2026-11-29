@@ -150,4 +150,15 @@ final class PrimaryProviderRouteHealthTests: XCTestCase {
             .grokBrowserCookies: PrimaryProviderRouteHealth(route: .grokBrowserCookies, status: .ok, detail: "", checkedAt: minute),
         ]))
     }
+
+    func testAntigravityLanguageServerProbeMatchesOneAndTwoXProcessLines() {
+        let v1 = "/Applications/Antigravity.app/Contents/Resources/app/extensions/antigravity/bin/language_server_macos_arm --csrf_token synthetic"
+        let v2 = "/Applications/Antigravity.app/Contents/Resources/bin/language_server --app_data_dir antigravity --random_port"
+        XCTAssertTrue(PrimaryProviderRouteHealthChecker.antigravityLanguageServerRunning(psOutput: "/sbin/launchd\n" + v1 + "\n"))
+        XCTAssertTrue(PrimaryProviderRouteHealthChecker.antigravityLanguageServerRunning(psOutput: "/sbin/launchd\n" + v2 + "\n"))
+        // Another vendor's language server beside an unrelated Antigravity line is not a match.
+        XCTAssertFalse(PrimaryProviderRouteHealthChecker.antigravityLanguageServerRunning(
+            psOutput: "/usr/local/bin/language_server --stdio\n/Applications/Antigravity.app/Contents/MacOS/Antigravity\n"))
+        XCTAssertFalse(PrimaryProviderRouteHealthChecker.antigravityLanguageServerRunning(psOutput: ""))
+    }
 }

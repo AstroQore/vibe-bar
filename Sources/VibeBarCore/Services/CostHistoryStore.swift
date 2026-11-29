@@ -91,6 +91,13 @@ public actor CostHistoryStore {
     }
 
     private let fileURL: URL
+    /// Last-good protection: this file is the only copy of days whose
+    /// session logs have rotated away, so it cannot be rebuilt by a re-scan.
+    private var stateFile: LastGoodStateFile
+    /// The file is there but neither it nor its `.bak` decodes. Merges still
+    /// update the in-memory copy so this launch shows what it scanned, but
+    /// nothing is written over the file until it reads again.
+    private var isFileUnreadable = false
     private let dateFormatter: DateFormatter
     private let legacyUTCDateFormatter: DateFormatter
     private let calendar: Calendar
@@ -128,6 +135,7 @@ public actor CostHistoryStore {
         timeZone: TimeZone = .current
     ) {
         self.fileURL = fileURL
+        self.stateFile = LastGoodStateFile(url: fileURL, maxBytes: Self.maxFileBytes)
         var cal = Calendar(identifier: .gregorian)
         cal.locale = Locale(identifier: "en_US_POSIX")
         cal.timeZone = timeZone
@@ -486,7 +494,8 @@ public actor CostHistoryStore {
         pendingFlushTask?.cancel()
         pendingFlushTask = nil
         lastSavedAt = nil
-        try? FileManager.default.removeItem(at: fileURL)
+        isFileUnreadable = false
+        stateFile.removeAll()
     }
 
     /// Block until any pending throttled writes have flushed. Useful from
@@ -505,22 +514,24 @@ public actor CostHistoryStore {
 
     private func load() -> Storage {
         if let cached = cachedStorage { return cached }
-        // Defensive size check: an empty or pathological file should not OOM
-        // the JSONDecoder. The legitimate file is well under 1 MB even at
-        // 3-year retention.
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
-           let size = (attrs[.size] as? NSNumber)?.intValue,
-           size > Self.maxFileBytes {
+        // `maxFileBytes` is the defensive size check: an oversized file is
+        // treated as corrupt rather than handed to the JSONDecoder. The
+        // legitimate file is well under 1 MB even at 3-year retention.
+        var storage: Storage
+        switch stateFile.read({ try JSONDecoder().decode(Storage.self, from: $0) }) {
+        case .missing:
             let empty = Storage(entries: [])
             cachedStorage = empty
             return empty
-        }
-        guard let data = try? Data(contentsOf: fileURL),
-              var storage = try? JSONDecoder().decode(Storage.self, from: data)
-        else {
+        case .unreadable:
+            // Unknown, not empty: an empty start here would be saved over
+            // every rotated-away day on the next flush.
+            isFileUnreadable = true
             let empty = Storage(entries: [])
             cachedStorage = empty
             return empty
+        case .loaded(let decoded), .recovered(let decoded):
+            storage = decoded
         }
         if storage.schemaVersion >= Self.storageSchemaVersion,
            storage.calculationVersion != CostUsagePricing.calculationVersion {
@@ -576,12 +587,13 @@ public actor CostHistoryStore {
     }
 
     private func persist(_ storage: Storage) {
+        guard !isFileUnreadable else { return }
         guard let data = try? JSONEncoder().encode(storage) else { return }
-        try? data.write(to: fileURL, options: .atomic)
-        try? FileManager.default.setAttributes(
-            [.posixPermissions: NSNumber(value: Int16(0o600))],
-            ofItemAtPath: fileURL.path
-        )
+        do {
+            try stateFile.write(data) { (try? JSONDecoder().decode(Storage.self, from: $0)) != nil }
+        } catch {
+            SafeLog.warn("Saving cost history failed: \(SafeLog.sanitize(error.localizedDescription))")
+        }
     }
 
     private func scheduleFlush(after delay: TimeInterval) {

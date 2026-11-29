@@ -66,7 +66,9 @@ which of these you are, in this order:
 | **Claude Code** | The `claude` CLI is on `PATH`; `~/.claude/` exists; your system prompt calls you Claude Code. |
 | **Codex CLI** | `~/.codex/config.toml` exists; the `codex` CLI is on `PATH`. |
 | **Cursor** | You are running inside the Cursor editor; `~/.cursor/` exists. |
-| **Something else** | None of the above. Use the generic stdio entry in §2.4. |
+| **Gemini CLI** | The `gemini` CLI is on `PATH`; `~/.gemini/settings.json` exists. |
+| **AntiGravity** | You are the Antigravity app or the `agy` CLI; `~/.gemini/config/` exists. |
+| **Something else** | None of the above. Use the generic stdio entry in §2.6. |
 
 If you genuinely cannot tell, ask the user rather than writing three configs.
 
@@ -112,7 +114,42 @@ object, add the `vibebar` key to it rather than replacing the file:
 }
 ```
 
-### 2.4 Any other stdio MCP client
+### 2.4 Gemini CLI
+
+Merge into `~/.gemini/settings.json`. That file also holds Gemini CLI's
+other settings: add the `vibebar` key to its `mcpServers` object (create
+the object if needed) and keep everything else:
+
+```json
+{
+  "mcpServers": {
+    "vibebar": {
+      "command": "/Applications/Vibe Bar.app/Contents/MacOS/VibeBar",
+      "args": ["--mcp-stdio"]
+    }
+  }
+}
+```
+
+### 2.5 AntiGravity
+
+The Antigravity app and the `agy` CLI share one file,
+`~/.gemini/config/mcp_config.json` — not Gemini CLI's `settings.json`, and
+not the older `~/.gemini/antigravity/mcp_config.json`. Merge the `vibebar`
+key into its `mcpServers` object:
+
+```json
+{
+  "mcpServers": {
+    "vibebar": {
+      "command": "/Applications/Vibe Bar.app/Contents/MacOS/VibeBar",
+      "args": ["--mcp-stdio"]
+    }
+  }
+}
+```
+
+### 2.6 Any other stdio MCP client
 
 Register a stdio server whose command is `VIBEBAR_BIN` with the single
 argument `--mcp-stdio`. As a JSON fragment for the client's own server map:

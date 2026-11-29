@@ -99,7 +99,7 @@ final class AgentLibraryManagerModel: ObservableObject {
                                 logicalPath: row.path, resolvedPath: row.resolvedPath,
                                 affectedTargets: self.instructions.filter {
                                     row.resolvedPath != nil && $0.resolvedPath == row.resolvedPath
-                                }.compactMap(\.target))
+                                }.compactMap(\.target).flatMap(\.instructionReaders))
         }
     }
 
@@ -284,6 +284,8 @@ final class AgentLibraryManagerModel: ObservableObject {
         case .unsupportedTOML: L10n.Workbench.Library.Error.unsupportedTOML
         case .ambiguousDefinition: L10n.Workbench.Library.Error.ambiguousDefinition
         case .invalidReceipt: L10n.Workbench.Library.Error.invalidReceipt
+        // No catalogue key yet: the generic failure line carries the code.
+        case .targetBusy: L10n.Workbench.Library.failed(code: code)
         }
     }
 }
@@ -296,6 +298,7 @@ extension AgentLibraryTarget {
         case .cursor: "Cursor"
         case .gemini: "Gemini CLI"
         case .grok: "Grok Build"
+        case .antigravity: SkillAppTarget.antigravity.displayName
         }
     }
 }
