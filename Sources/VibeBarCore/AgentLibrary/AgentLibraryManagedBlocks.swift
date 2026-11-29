@@ -318,8 +318,19 @@ extension AgentLibraryService {
                                    allowInstructionLink: true)
         receipts.removeValue(forKey: key)
         try saveBlockReceipts(receipts)
-        let backup = try files.write(relative, data: Data(updated.text.utf8), expectedRevision: expectedRevision,
+        let backup: AgentLibraryBackup
+        do {
+            backup = try files.write(relative, data: Data(updated.text.utf8), expectedRevision: expectedRevision,
                                      allowInstructionLink: true)
+        } catch {
+            // The block is still in the file exactly as the Library wrote it;
+            // without its receipt it could never be updated or removed again.
+            if var restored = try? blockReceipts() {
+                restored[key] = receipt
+                try? saveBlockReceipts(restored)
+            }
+            throw error
+        }
         return .init(changed: file.target.map { [$0] } ?? [], backups: [backup])
     }
 

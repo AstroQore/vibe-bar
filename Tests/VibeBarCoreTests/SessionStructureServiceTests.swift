@@ -92,6 +92,23 @@ final class SessionStructureServiceTests: XCTestCase {
         XCTAssertNil(miss)
     }
 
+    /// v10 changed how a Codex rollout's first `token_count` is counted. A
+    /// row parsed by v9 for a rollout that has not changed since must not be
+    /// served as up to date, or its old first-turn figure would stay.
+    func testRowsFromBeforeTheFirstSnapshotFixAreParsedAgain() async throws {
+        XCTAssertGreaterThanOrEqual(SessionStructure.parserVersion, 10)
+        let session = try rollout(id: threadID(3), turns: 1)
+        let structure = try XCTUnwrap(CodexSessionStructureParser.parse(fileURL: URL(fileURLWithPath: session.sourcePath)))
+        let fingerprint = try XCTUnwrap(SessionFileFingerprint.of(path: session.sourcePath))
+        let v9 = SessionStructureStore(url: storeURL, parserVersion: 9)
+        await v9.upsert(SessionStructureRecord(structure: structure, fingerprint: fingerprint, parserVersion: 9))
+
+        let service = SessionStructureService(store: SessionStructureStore(url: storeURL))
+        let report = await service.refresh(summaries: [session])
+        XCTAssertEqual(report.upToDate, 0, "a v9 row is a miss")
+        XCTAssertEqual(report.parsed, 1)
+    }
+
     func testStoreRebuildsATableFromAnOlderSchema() async throws {
         // The v1 layout had no sidechains column.
         var handle: OpaquePointer?

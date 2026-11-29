@@ -485,10 +485,21 @@ extension AgentLibraryService {
                 let data = try document.encoded(format)
                 _ = try files.prepareWrite(format.relativePath, data: data, expectedRevision: item.revision)
                 if item.action != .add {
-                    // Withdrawn before the write: a failed write leaves the entry to the user.
+                    // Withdrawn before the write, so a receipt never outlives
+                    // an entry a finished write replaced or removed.
                     receipts.removeValue(forKey: key); try saveHookReceipts(receipts)
                 }
-                let backup = try files.write(format.relativePath, data: data, expectedRevision: item.revision)
+                let backup: AgentLibraryBackup
+                do {
+                    backup = try files.write(format.relativePath, data: data, expectedRevision: item.revision)
+                } catch {
+                    // Nothing was written, so the entry is still the Library's
+                    // exactly as before. Dropping the receipt here made it the
+                    // user's: a retry then planned `.add` (or `.reuse`) beside
+                    // it and the command ran twice.
+                    if let old { try? restoreHookReceipt(old, key: key) }
+                    throw error
+                }
                 result.changed.append(item.target); result.backups.append(backup)
                 if item.action != .remove && item.action != .reuseRemovingOwn {
                     receipts = try hookReceipts()
@@ -646,6 +657,13 @@ extension AgentLibraryService {
         }
         return receipts
     }
+    /// Puts back a receipt withdrawn for a write that then failed.
+    func restoreHookReceipt(_ receipt: AgentHookReceipt, key: String) throws {
+        var receipts = try hookReceipts()
+        receipts[key] = receipt
+        try saveHookReceipts(receipts)
+    }
+
     func saveHookReceipts(_ receipts: [String: AgentHookReceipt]) throws {
         let current = try files.readStorage(Self.hookReceiptPath).map(AgentLibraryFiles.digest) ?? "missing"
         guard current == hookReceiptRevision else { throw AgentLibraryError.staleRevision }

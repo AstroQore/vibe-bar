@@ -300,6 +300,43 @@ final class AgentLibraryBatch2Tests: XCTestCase {
         XCTAssertEqual(result.problems.first?.code, AgentLibraryError.targetBusy.code)
         XCTAssertEqual(try text(".claude/settings.json"), before)
         rmdir(lockPath)
+        // The failed write kept the entry the Library's: the retry updates it
+        // in place rather than adding a second command beside it.
+        let retry = try await service.planHookShare(id: "hook:notify", targets: [.claude])
+        XCTAssertEqual(retry.items.first?.action, .update)
+        _ = try await service.applyHookPlan(retry)
+        XCTAssertEqual(try eventList(".claude/settings.json", "Stop").count, 1)
+    }
+
+    /// A reuse that fails to write keeps the Library's old entry the
+    /// Library's, so the retry still removes it rather than leaving it beside
+    /// the user's identical entry to run twice.
+    func testAFailedReuseKeepsTheReceiptSoTheRetryStillRemovesTheOldEntry() async throws {
+        let lockPath = home.resolvingSymlinksInPath().appendingPathComponent(".claude/settings.json.lock").path
+        service = try AgentLibraryService(homeDirectory: home, claudeLock: ClaudeConfigLock(timeout: 0.3, poll: 0.02))
+        try write(".claude/settings.json", "{}")
+        try await addHook(Self.notify)
+        _ = try await service.applyHookPlan(service.planHookShare(id: "hook:notify", targets: [.claude]))
+        var settings = try json(".claude/settings.json")
+        var hooks = settings["hooks"]?.object ?? [:]
+        let entry = #"{"hooks":[{"command":"say done && echo 'synthetic-value'","timeout":30,"type":"command"}]}"#
+        hooks["PreToolUse"] = .array([try JSONDecoder().decode(AgentLibraryValue.self, from: Data(entry.utf8))])
+        settings["hooks"] = .object(hooks)
+        try write(".claude/settings.json", String(decoding: try JSONEncoder().encode(settings), as: UTF8.self))
+        var moved = Self.notify; moved.event = .portable(.beforeTool)
+        _ = try await service.saveHook(moved, expectedStoreRevision: storeRevision(), isNew: false)
+
+        try FileManager.default.createDirectory(atPath: lockPath, withIntermediateDirectories: false)
+        let failed = try await service.applyHookPlan(service.planHookShare(id: "hook:notify", targets: [.claude]))
+        XCTAssertEqual(failed.problems.first?.code, AgentLibraryError.targetBusy.code)
+        XCTAssertEqual(try eventList(".claude/settings.json", "Stop").count, 1, "nothing was written")
+        rmdir(lockPath)
+
+        let retry = try await service.planHookShare(id: "hook:notify", targets: [.claude])
+        XCTAssertEqual(retry.items.first?.action, .reuseRemovingOwn, "still the Library's entry to remove")
+        _ = try await service.applyHookPlan(retry)
+        XCTAssertEqual(try eventList(".claude/settings.json", "Stop").count, 0)
+        XCTAssertEqual(try eventList(".claude/settings.json", "PreToolUse").count, 1, "runs once")
     }
 
     func testHookFilesAreAllowlistedOnlyAsThemselvesAndALinkIsRefused() async throws {
