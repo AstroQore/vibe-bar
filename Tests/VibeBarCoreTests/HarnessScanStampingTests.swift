@@ -146,8 +146,7 @@ final class HarnessScanStampingTests: XCTestCase {
         try fileManager.createDirectory(at: session, withIntermediateDirectories: true)
         let millis = Int(now.timeIntervalSince1970 * 1000)
         try """
-        {"params":{"_meta":{"totalTokens":1000,"agentTimestampMs":\(millis)}}}
-        {"params":{"_meta":{"totalTokens":3000,"agentTimestampMs":\(millis + 1000)}}}
+        {"params":{"_meta":{"eventId":"turn-1","agentTimestampMs":\(millis)},"sessionId":"session-1","update":{"sessionUpdate":"turn_completed","usage":{"inputTokens":2500,"cachedReadTokens":0,"cacheCreationTokens":0,"outputTokens":500,"modelUsage":{"grok-build":{"inputTokens":2500,"cachedReadTokens":0,"cacheCreationTokens":0,"outputTokens":500}}}}}}
         """.write(
             to: session.appendingPathComponent("updates.jsonl"),
             atomically: true,
