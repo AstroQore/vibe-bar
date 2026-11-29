@@ -502,6 +502,7 @@ Vibe Bar 没有遥测管线，也没有托管的明文分析后端。本地与�
 ├── cost_history.json
 ├── eink_state.json
 ├── memory/             （每个已绑定 Vault 的索引、命中计数与状态）
+├── model_usage.json
 ├── quota_alert_state.json
 └── mcp.sock            （仅在应用运行时存在，权限 0600）
 ```
@@ -529,6 +530,13 @@ Vibe Bar 没有遥测管线，也没有托管的明文分析后端。本地与�
   之后才会。面板没有本地接口，所以每一张渲染好的幻灯片都会带着你的 Dot. API Key
   发到 `dot.mindreset.tech`，由那边画到设备上。Key 存在 Keychain Vault 里；
   `eink_state.json` 只保存上次画了什么的摘要和面板上次报告的状态。
+- 模型调用（设置 › 模型）默认关闭：只有在你打开开关、添加端点、为用途选择端点并
+  允许某类数据（仅元数据、记忆笔记、会话摘录，每类默认都关闭）之后才会发送内容。
+  此时请求只携带功能放进去的文字，只发到你填写的 Base URL（`https`，或仅限本机回环
+  地址的 `http`），不跟随重定向、不带 Cookie，并附带 Keychain Vault 中该端点的密钥。
+  隐私模式和演示模式下一律不发送。请求与响应正文不落盘、不进日志；
+  `model_usage.json` 只记录当日请求数、token 数和最近一次错误的类别。本版本还没有
+  任何功能通过它发送数据，唯一的例外是**测试连接**，它只发送一句固定文字。
 - Vibe Bar 其余的外发都很窄，而且每一项都由你自己发起：Skills 搜索会把你的查询
   发给 `skills.sh`；检查更新（或默认关闭的每日检查）会向 `api.github.com` 和
   `github.com` 询问已安装技能来源仓库所在的 commit，只下载有变化的仓库归档，

@@ -35,6 +35,15 @@ final class AppEnvironment: ObservableObject {
     /// agent installing a skill while the page is open could drop a record.
     /// Free to hold: the registry file is read lazily on first access.
     let skillsService = SkillsService()
+    /// The optional model-calling layer. It reads the user's model settings
+    /// through `modelGatewayEnvironment`, which a settings sink in `init` keeps current, so a
+    /// call never touches the main actor; everything is off until the user
+    /// turns it on (`ModelEndpointSettings`).
+    let modelGatewayEnvironment = ModelGatewayEnvironmentBox()
+    private(set) lazy var modelGateway: ModelGateway = {
+        let box = modelGatewayEnvironment
+        return ModelGateway(environment: { box.value })
+    }()
     /// Quota alerts as macOS notifications. Evaluated after each successful
     /// refresh (the `$lastSuccessByAccount` sink); asks for permission only
     /// when the user turns alerts on in Settings.
@@ -472,6 +481,17 @@ final class AppEnvironment: ObservableObject {
             .sink { [weak eink] configuration in
                 eink?.apply(settings: configuration.sync, layouts: configuration.layouts)
             }
+            .store(in: &cancellables)
+
+        // The model layer's copy of its settings and the privacy switch. A
+        // cheap struct compare, so it runs on every settings change rather
+        // than behind a debounce: turning privacy mode on must stop the
+        // very next call.
+        let modelBox = modelGatewayEnvironment
+        settings.$settings
+            .map { ModelGatewayEnvironment(settings: $0.modelEndpoints, privacyModeEnabled: $0.costData.privacyModeEnabled) }
+            .removeDuplicates()
+            .sink { modelBox.value = $0 }
             .store(in: &cancellables)
 
         // Demo mode stops here. Everything below either leaves the demo home

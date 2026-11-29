@@ -22,6 +22,7 @@ enum SettingsSectionID: String {
     case permissions
     case remote
     case mcp
+    case models
     case quotaAlerts
 
     var id: String { rawValue }
@@ -48,6 +49,7 @@ enum SettingsSectionID: String {
         case .privacy: L10n.Settings.Section.privacy
         case .remote: L10n.Settings.Section.remoteProbes
         case .mcp: L10n.Settings.Mcp.title
+        case .models: ModelEndpointStrings.sectionTitle
         case .quotaAlerts: QuotaAlertStrings.sectionTitle
         }
     }
@@ -74,6 +76,7 @@ enum SettingsSectionID: String {
         case .privacy: "hand.raised.fill"
         case .remote: "antenna.radiowaves.left.and.right"
         case .mcp: "point.3.connected.trianglepath.dotted"
+        case .models: "cpu"
         case .quotaAlerts: "bell.badge"
         }
     }
@@ -855,6 +858,11 @@ struct SettingsView: View {
                     if selectedSection == .mcp, let mcp = environment.mcp {
                     MCPSettingsSection(density: density, controller: mcp)
                         .id(SettingsSectionID.mcp.id)
+                    }
+
+                    if selectedSection == .models {
+                    ModelEndpointsSettingsSection(density: density, gateway: environment.modelGateway)
+                        .id(SettingsSectionID.models.id)
                     }
 
                     if selectedSection == .quotaAlerts {

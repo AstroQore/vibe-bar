@@ -256,6 +256,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
     /// drops the stored bodies on the next pass and leaves title / project /
     /// id search working.
     public var sessionBodyIndexingEnabled: Bool
+    /// The optional model-calling layer (`ModelGateway`). Its own top-level
+    /// key; off, empty and permitting nothing by default. Never holds a key.
+    public var modelEndpoints: ModelEndpointSettings = .default
 
     /// How many named arrangements one page may keep. Generous relative to the
     /// handful a menu stays usable with.
@@ -589,6 +592,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case skillsPeriodicUpdateCheck
         case mcpServer
         case memory
+        case modelEndpoints
         case quotaAlerts
     }
 
@@ -847,6 +851,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
             (try? c.decodeIfPresent(MCPServerSettings.self, forKey: .mcpServer))
             ?? Self.default.mcpServer
         self.memory = (try? c.decodeIfPresent(MemorySettings.self, forKey: .memory)) ?? .default
+        self.modelEndpoints =
+            (try? c.decodeIfPresent(ModelEndpointSettings.self, forKey: .modelEndpoints))
+            ?? .default
         // Absent (every file written before alerts existed) is "off".
         self.quotaAlerts =
             (try? c.decodeIfPresent(QuotaAlertSettings.self, forKey: .quotaAlerts))
@@ -921,6 +928,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         try c.encode(skillsPeriodicUpdateCheck, forKey: .skillsPeriodicUpdateCheck)
         try c.encode(mcpServer, forKey: .mcpServer)
         try c.encode(memory, forKey: .memory)
+        try c.encode(modelEndpoints.sanitized, forKey: .modelEndpoints)
         try c.encode(quotaAlerts, forKey: .quotaAlerts)
     }
 
