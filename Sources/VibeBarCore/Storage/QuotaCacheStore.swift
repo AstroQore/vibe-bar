@@ -89,6 +89,22 @@ public enum QuotaCacheStore {
         try VibeBarLocalStore.deleteFile(at: legacyURL(for: accountId))
     }
 
+    /// Remove `quota-v1-<sha256>.json.sb-XXXXXXXX-YYYYYY` files: the
+    /// temporaries of an `.atomic` save that was killed before its rename.
+    /// Only that exact shape, only directly in the quota directory, and only
+    /// once it is old enough that no write can still be using it.
+    @discardableResult
+    public static func sweepAtomicWriteLeftovers(
+        in directory: URL = VibeBarLocalStore.quotaDirectory,
+        now: Date = Date()
+    ) -> Int {
+        AtomicWriteLeftovers.sweep(in: directory, targets: isCacheFileName, now: now)
+    }
+
+    static func isCacheFileName(_ name: String) -> Bool {
+        name.range(of: #"^quota-v1-[0-9a-f]{64}\.json$"#, options: .regularExpression) != nil
+    }
+
     private static func url(for accountId: String) -> URL {
         VibeBarLocalStore.quotaDirectory
             .appendingPathComponent(cacheFileComponent(for: accountId))
