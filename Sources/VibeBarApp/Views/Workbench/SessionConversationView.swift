@@ -509,8 +509,12 @@ private struct SessionConversationHeader: View {
                     Divider()
                     Text(L10n.Workbench.Sessions.antigravityNotice)
                 }
+                if let target = SessionConversionTarget.target(for: summary.provider) {
+                    Button(SessionPageStrings.convertMenu(target)) { manager.requestConvert(summary) }
+                        .disabled(!SessionManagerModel.isConvertible(summary) || manager.isConverting)
+                }
                 Divider()
-                Button(L10n.Workbench.Sessions.deleteEllipsis, role: .destructive) {
+                Button(SessionPageStrings.trashMenu, role: .destructive) {
                     manager.requestDelete([summary])
                 }
                 .disabled(!SessionManagerModel.isDeletable(summary))

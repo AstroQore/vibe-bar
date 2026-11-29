@@ -74,27 +74,40 @@ ignored. The full reasoning and grep recipes live in `AGENTS.md`.
    one-line entitlement edit. The flip side: unsandboxed *is not* a
    license for casual filesystem access — read only the credential /
    cookie / config files you actually need, never write outside
-   `~/.vibebar/`, never log raw secrets. There are exactly four
-   documented exceptions: whole-session deletion through
-   `SessionDeleter`, performed only at the user's explicit request and
-   on the containment / symlink / re-parsed-session-id terms
-   `AGENTS.md` § 5 sets out; the Skills manager, which may write to
+   `~/.vibebar/`, never log raw secrets. There are exactly six
+   documented exceptions: whole-session removal — to the Trash through
+   `SessionTrasher`, or for good through `SessionDeleter` only when the
+   Trash is unavailable and the user then chooses it — performed only at
+   the user's explicit request and on the containment / symlink /
+   re-parsed-session-id terms `AGENTS.md` § 5 sets out; session
+   conversion, which only creates a new Claude Code or Codex session
+   file through `SessionConverter`, strictly below that harness's
+   existing session root, with a new id, never through a symlink, and
+   never replacing an existing file (`RENAME_EXCL`); the Skills manager, which may write to
    `~/.agents/skills/` and the seven managed app skills directories
    and nowhere else, only through `SkillSyncEngine` / `SkillsService`;
    the E-ink displays feature, one of the two paths that write *off*
    this Mac — `EInkSyncService` through `DotDeviceClient` and nothing
    else reaches a panel, the API key stays in the vault behind
    `EInkCredentialStore`, and the only new file is
-   `~/.vibebar/eink_state.json`; and the optional model layer, the
+   `~/.vibebar/eink_state.json`; the optional model layer, the
    other path off this Mac — `ModelGateway` through
    `URLSessionModelTransport` and nothing else sends to a model
    endpoint, only to the base URL the user configured (`https`, or
    `http` to loopback only), off by default and gated per data class,
    keys in the vault behind `ModelEndpointCredentialStore`, no request
    or response body on disk or in a log, and the only new file is
-   `~/.vibebar/model_usage.json`. See `AGENTS.md` § 7 for the full
-   terms of all four. Separately, an OAuth refresh may write the
-   renewed tokens back to the CLI's own credential file
+   `~/.vibebar/model_usage.json`; and the memory engine, which writes
+   into the one Obsidian vault the user bound and nowhere else, only
+   through `MemoryVaultFiles` (new notes under `notes/` or
+   `<domain>/notes/`, named front-matter keys of a note a tool call
+   named, a hub's marked block, `_system/BRIEF.md` and `<domain>/_BRIEF.md`,
+   `_system/memory.json`, and `_system/views/*.base` on initialise),
+   inside the resolved vault root, never through a symlink or into a
+   dot-folder, never deleting or moving a note; its cache lives in
+   `~/.vibebar/memory/`. See `AGENTS.md` § 7 for the full terms of
+   all six. Separately, an OAuth refresh may write the renewed tokens
+   back to the CLI's own credential file
    (`~/.codex/auth.json`, `~/.grok/auth.json`) — only through
    `CodexCredentialReader.saveOAuth` / `GrokCredentialsStore.writeRefreshed`
    (`AGENTS.md` § 7).
