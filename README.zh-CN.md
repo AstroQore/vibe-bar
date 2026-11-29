@@ -151,6 +151,14 @@ Project、Model 五张分布环形图；表格仍保持完整窗口，并增加�
 控制，面对上万行的 transcript 依然流畅；**Open** 把会话交还给它自己的 CLI
 （`claude --resume`、`codex resume`、`grok --resume`、`agy --conversation`）。
 
+harness 在项目之外开启的会话——Codex 放在「Folder for chats outside projects」里的
+对话、Claude Desktop 的 scratch workspace、AntiGravity 的「Outside of Project」
+对话——归入「项目外」分组，依据的是各 harness 自己的设置，而不是按文件夹名猜测。
+点开全文搜索的命中项，会话会停在命中的那条消息上，做出标记并高亮搜索词；查找栏
+可以在本会话的其它匹配之间跳转。会话「更多」菜单里的 **导出 Markdown…** 会把它
+（完整对话含工具调用，或仅消息；可选包含思考摘要）保存到你选定的文件，
+**复制为 Markdown** 则把同样的文本放进剪贴板。
+
 ![Sessions：左侧是会话列表，右侧是一条带工具调用的 transcript](docs/screenshots/workbench-sessions-light.png)
 
 <details>
@@ -469,6 +477,7 @@ Vibe Bar 没有遥测管线，也没有托管的明文分析后端。本地与�
 
 - CLI 的凭据与会话文件都是只读输入。唯一的例外是从 Workbench 的 Sessions 页
   整条删除会话——只在你明确要求时发生，并且从不编辑会话文件的内容。
+  把会话导出为 Markdown 时，只写入你在保存面板里选定的那一个文件。
 - Skills 管理器只写 `~/.agents/skills/`、六个受管 harness 的 skills 根目录，以及
   Codex/Claude/Gemini/Grok/Muse Code/Mistral Vibe 用户配置里明确的 Skill 启停字段；每次配置 patch 都先备份到
   `~/.vibebar/skill_backups/`。

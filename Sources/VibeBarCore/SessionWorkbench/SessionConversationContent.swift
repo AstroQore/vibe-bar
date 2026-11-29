@@ -150,6 +150,8 @@ public struct SessionTurnHeader: Sendable, Hashable {
     /// Set only when the session ran on more than one model.
     public var model: String?
     public var verdicts: [SessionStructure.GuardianVerdict]
+    /// The turn a search hit opened the conversation on.
+    public var isSearchHit: Bool = false
 }
 
 public struct SessionTurnPrompt: Sendable, Hashable {
@@ -162,6 +164,8 @@ public struct SessionTurnPrompt: Sendable, Hashable {
     public var isLong: Bool = false
     /// `document` as drawn; nil while the turn loads.
     public var text: SessionRenderedText?
+    /// The search term to tint in `text`, on the search hit's turn only.
+    public var highlight: String? = nil
 }
 
 /// The collapsible "what the agent did" row.
@@ -187,6 +191,8 @@ public struct SessionTurnAnswer: Sendable, Hashable {
     public var document: SessionMarkdownDocument
     /// `document` as drawn.
     public var text: SessionRenderedText?
+    /// The search term to tint in `text`, on the search hit's turn only.
+    public var highlight: String? = nil
 }
 
 /// A turn in the window whose full detail has not arrived.
@@ -274,6 +280,8 @@ public struct SessionConversationLayoutInput: Sendable {
     public var isLoadingLater: Bool
     public var pendingState: SessionTurnPending.State
     public var unavailableTurns: Set<Int>
+    /// The turn a search hit landed on and the term to tint in it.
+    public var searchHit: (turn: Int, query: String)?
 
     public init(
         window: SessionTurnWindow,
@@ -287,7 +295,8 @@ public struct SessionConversationLayoutInput: Sendable {
         isLoadingEarlier: Bool = false,
         isLoadingLater: Bool = false,
         pendingState: SessionTurnPending.State = .loading,
-        unavailableTurns: Set<Int> = []
+        unavailableTurns: Set<Int> = [],
+        searchHit: (turn: Int, query: String)? = nil
     ) {
         self.window = window
         self.outline = outline
@@ -301,6 +310,7 @@ public struct SessionConversationLayoutInput: Sendable {
         self.isLoadingLater = isLoadingLater
         self.pendingState = pendingState
         self.unavailableTurns = unavailableTurns
+        self.searchHit = searchHit
     }
 }
 
@@ -318,6 +328,7 @@ public enum SessionConversationLayout {
             let outline = input.outline[index]
             let presentation = input.presentations[index]
             let verdicts = outline.turnID.flatMap { input.verdictsByTurnID[$0] } ?? []
+            let highlight = input.searchHit.flatMap { $0.turn == index ? $0.query : nil }
             out.append(.header(SessionTurnHeader(
                 turn: index,
                 ordinal: index + 1,
@@ -328,7 +339,8 @@ public enum SessionConversationLayout {
                 injectedCount: outline.injected.values.reduce(0, +),
                 additionalHumanMessages: outline.additionalHumanMessages,
                 model: input.showsModelPerTurn ? outline.model : nil,
-                verdicts: verdicts
+                verdicts: verdicts,
+                isSearchHit: highlight != nil
             )))
             if outline.origin != .none || presentation?.prompt != nil {
                 out.append(.prompt(SessionTurnPrompt(
@@ -337,7 +349,8 @@ public enum SessionConversationLayout {
                     document: presentation?.prompt,
                     preview: outline.promptPreview,
                     isLong: presentation?.isPromptLong ?? false,
-                    text: presentation?.promptText
+                    text: presentation?.promptText,
+                    highlight: highlight
                 )))
             }
             guard let presentation else {
@@ -367,7 +380,7 @@ public enum SessionConversationLayout {
                 }
             }
             if let answer = presentation.answer {
-                out.append(.answer(SessionTurnAnswer(turn: index, document: answer, text: presentation.answerText)))
+                out.append(.answer(SessionTurnAnswer(turn: index, document: answer, text: presentation.answerText, highlight: highlight)))
             }
         }
         if window.hasLater {

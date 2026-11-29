@@ -519,6 +519,11 @@ summary cannot delete a different session. Vibe Bar never edits the
 Other removal operations are limited to the explicitly documented resource
 manager allowlists in § 7.
 
+Exporting a session as Markdown (the conversation's More menu) is not an
+exception to any of this: `SessionMarkdownExporter` writes exactly one file,
+the one the user picked in `NSSavePanel` — an explicit user save, never a
+path the app chooses, and never into an agent's directory on its own.
+
 **Four providers are listed and readable but never deletable**, because
 another app owns the store and removing from underneath it corrupts
 rather than cleans:
@@ -1277,6 +1282,43 @@ capture against § 8 before committing it — a screenshot is source content.
     attached, SwiftUI walks every responder on each update
     (`AccessibilityNode.updateFocus`), and the window walks them again for
     drag regions.
+  - Where a session sits project-wise is decided in one pure function,
+    `SessionProjectScope.placement` (Core), and carried on the row
+    (`SessionManagerModel.Row.project`) — the list grouping, the row chip,
+    the masthead chip and the label search all read it, nothing derives it in
+    a `body`. The harness's own facts come first: Codex Desktop's
+    `projectless-thread-ids` and the roots it recorded per thread
+    (`~/.codex/.codex-global-state.sqlite`, `settings` scope `global`; the
+    legacy `.codex-global-state.json` only when the database is absent), its
+    "Folder for chats outside projects" setting (`[desktop]
+    projectlessWorkspaceRoot` in `~/.codex/config.toml`, absent at the
+    default `~/Documents/Codex`), and an AntiGravity IDE conversation with no
+    workspace. Then the app-owned scratch folders, anchored at the real home:
+    Codex's `<root>/<YYYY-MM-DD>/<slug>`, Claude Desktop's
+    `Library/Application Support/Claude/scratch-workspaces/<a>/<b>/<scratch>`
+    (the app's own test), `~/.gemini/antigravity{-cli,,-ide}/scratch`. A
+    look-alike path elsewhere stays a project. The settings are read off the
+    main actor into `SessionProjectlessSignalsCache`, re-read only when a
+    watched file's size or date moved, and a change rebuilds the rows.
+    *Outside projects* and *No folder recorded* are different buckets.
+  - A full-text hit is located, not re-searched: the turn view looks for the
+    term in the prompts and answers it already holds
+    (`SessionConversationModel.focusSearch`), reveals that turn once, and
+    passes the term to that turn's rows only; `SessionTextView` tints it with
+    layout-manager temporary attributes, so the cached attributed string is
+    never rebuilt. The raw view marks the hit message, seeds its find bar
+    with the term (whose counter and previous / next then walk the session)
+    without a second scroll, and caches each highlighted body per (session,
+    message, term, fold) in `TranscriptHighlightCache`. Both match by
+    `SessionSearchHighlight` — the index's rule, bounded to 200 ranges in the
+    first 256 K UTF-16 units — and clearing the search clears the marks.
+  - Markdown export renders in Core (`SessionMarkdownExport`, pure) off the
+    main actor with a Cancel button: the turn view's own turns when it holds
+    them in full detail, otherwise the raw transcript as loaded (or read under
+    the same 32 MiB head bound, with a note saying the export is partial).
+    It contains only what the page shows — cleaned prompts, one-line step
+    summaries, answers, thinking summaries only on request — and writes the
+    home directory as `~`.
   Measured on a release build with a run-loop probe: opening a 66-turn,
   25 MB synthetic rollout shaped like the 23 MB / 1 247-record one the
   page was first profiled on (its last turns answer with tables) runs no

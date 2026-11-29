@@ -172,6 +172,17 @@ controls that stay fast on transcripts with tens of thousands of lines;
 **Open** hands the session back to its own CLI (`claude --resume`,
 `codex resume`, `grok --resume`, `agy --conversation`).
 
+A session its harness started outside any project — a Codex chat in its
+"Folder for chats outside projects", a Claude Desktop scratch workspace, an
+AntiGravity "Outside of Project" conversation — is grouped as *Outside
+projects*, read from each harness's own settings rather than guessed from a
+folder name. Picking a full-text hit opens the conversation on the message
+that matched, marked and with the term highlighted, and the find bar walks
+the session's other matches. **Export Markdown…** in a session's More menu
+saves it (whole conversation with tool calls, or messages only; thinking
+summaries optional) to a file you choose, and **Copy as Markdown** puts the
+same text on the clipboard.
+
 ![Sessions: the session list on the left, an open transcript with tool calls on the right](docs/screenshots/workbench-sessions-light.png)
 
 <details>
@@ -550,6 +561,8 @@ audit metadata only. Derived state stays under:
 - CLI credential and session files are read-only inputs. The one exception
   is whole-session deletion from the Workbench's Sessions page, performed
   only at your explicit request and never editing a session file's contents.
+  Exporting a session as Markdown writes only the file you pick in the save
+  panel.
 - The Skills manager writes to `~/.agents/skills/`, six managed harness skill
   roots, and the narrow native skill fields in Codex/Claude/Gemini/Grok/Muse
   Code/Mistral Vibe user config. Every config patch is backed up under `~/.vibebar/skill_backups/`.
