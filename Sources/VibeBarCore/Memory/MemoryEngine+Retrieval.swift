@@ -12,6 +12,9 @@ public struct MemorySearchRequest: Sendable, Equatable {
     public var maxChars: Int
     /// The task the query serves, for the judge stage.
     public var task: String?
+    /// Superseded notes are left out unless a caller asks for them (they
+    /// rank low and carry the "superseded" flag when included).
+    public var includeSuperseded: Bool
 
     public static let defaultLimit = 10
     public static let defaultMaxChars = 4_000
@@ -24,8 +27,10 @@ public struct MemorySearchRequest: Sendable, Equatable {
         includeCold: Bool = false,
         limit: Int = defaultLimit,
         maxChars: Int = defaultMaxChars,
-        task: String? = nil
+        task: String? = nil,
+        includeSuperseded: Bool = false
     ) {
+        self.includeSuperseded = includeSuperseded
         self.query = query
         self.scope = scope
         self.kind = kind
@@ -88,8 +93,9 @@ extension MemoryEngine {
             return fetched
         }
         let projectSlug = request.project.map(MemoryVaultPaths.kebab)
+        let statuses = Self.searchableStatuses(includeSuperseded: request.includeSuperseded)
         func passes(_ record: MemoryNoteRecord) -> Bool {
-            guard classes.contains(record.folderClass), record.statusValue != .archived else { return false }
+            guard classes.contains(record.folderClass), statuses.contains(record.statusValue) else { return false }
             guard scopeFilter.admits(record) else { return false }
             if let kind = request.kind, record.kind != kind.rawValue { return false }
             if let projectSlug {
@@ -101,15 +107,6 @@ extension MemoryEngine {
             return true
         }
 
-        // 1. Lexical.
-        var hits: [MemoryChunkHit] = []
-        if !MemoryIndexDatabase.ftsTerms(request.query).isEmpty {
-            hits = index.lexical(query: request.query, classes: classes, limit: wanted)
-        }
-        if hits.isEmpty {
-            hits = titleAndTagMatches(request.query, classes: classes, limit: wanted)
-        }
-
         struct Candidate {
             var record: MemoryNoteRecord
             var chunk: MemoryChunk
@@ -118,10 +115,13 @@ extension MemoryEngine {
         }
         var candidates: [Candidate] = []
         var perNote: [String: Int] = [:]
-        for hit in hits {
-            guard let record = record(hit.path), passes(record) else { continue }
+        // Eligibility is decided before the candidate cap: a page of hits
+        // that are all archived, out of scope or over the per-note cap must
+        // not hide an eligible hit ranked after it.
+        func take(_ hit: MemoryChunkHit) {
+            guard candidates.count < wanted, let record = record(hit.path), passes(record) else { return }
             let used = perNote[hit.path, default: 0]
-            guard used < MemoryRetrievalOptions.chunksPerNote else { continue }
+            guard used < MemoryRetrievalOptions.chunksPerNote else { return }
             perNote[hit.path] = used + 1
             let position = Double(candidates.count)
             candidates.append(Candidate(
@@ -130,6 +130,18 @@ extension MemoryEngine {
                 score: 1 / (MemoryRetrievalOptions.rrfK + position),
                 flags: []
             ))
+        }
+
+        // 1. Lexical.
+        if !MemoryIndexDatabase.ftsTerms(request.query).isEmpty {
+            pagedLexical(
+                query: request.query, classes: classes, statuses: statuses, kind: request.kind?.rawValue,
+                pageSize: wanted, enough: { candidates.count >= wanted }, visit: take
+            )
+        }
+        if candidates.isEmpty {
+            titleAndTagMatches(request.query, classes: classes, limit: wanted) { record in passes(record) }
+                .forEach(take)
         }
 
         // 2. Semantic: cosine fused by reciprocal rank, when an embedder is
@@ -214,31 +226,76 @@ extension MemoryEngine {
 
     /// Queries under three characters (or whose terms all are): titles,
     /// tags and file names containing the query (§ 6 stage 1 fallback).
-    func titleAndTagMatches(_ query: String, classes: Set<MemoryFolderClass>, limit: Int) -> [MemoryChunkHit] {
+    /// `admit` is applied before the limit, like the lexical stage's filters.
+    func titleAndTagMatches(
+        _ query: String,
+        classes: Set<MemoryFolderClass>,
+        limit: Int,
+        admit: (MemoryNoteRecord) -> Bool = { _ in true }
+    ) -> [MemoryChunkHit] {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !needle.isEmpty else { return [] }
-        var hits: [MemoryChunkHit] = []
-        for record in records() where classes.contains(record.folderClass) {
+        // Rank every match first (no early stop, or an exact tag late in path
+        // order loses to a loose title match), then read chunks for the kept.
+        var matches: [(record: MemoryNoteRecord, rank: Double)] = []
+        for record in records() where classes.contains(record.folderClass) && admit(record) {
             let exactTag = record.tags.contains { $0.lowercased() == needle }
             let inTitle = record.title.lowercased().contains(needle) || record.basename.lowercased().contains(needle)
             let inTag = record.tags.contains { $0.lowercased().contains(needle) }
             guard exactTag || inTitle || inTag else { continue }
-            let chunk = index.chunks(path: record.path).first ?? MemoryChunk(ordinal: 0, heading: "", text: record.title)
-            let rank = exactTag ? 0.0 : (record.title.lowercased() == needle ? 0.5 : 1.0)
-            hits.append(MemoryChunkHit(path: record.path, ordinal: chunk.ordinal, heading: chunk.heading, text: chunk.text, rank: rank))
-            if hits.count >= limit * 4 { break }
+            matches.append((record, exactTag ? 0.0 : (record.title.lowercased() == needle ? 0.5 : 1.0)))
         }
-        return hits.sorted { ($0.rank, $0.path) < ($1.rank, $1.path) }.prefix(limit).map { $0 }
+        return matches.sorted { ($0.rank, $0.record.path) < ($1.rank, $1.record.path) }.prefix(limit).map { match in
+            let record = match.record
+            let chunk = index.chunks(path: record.path).first ?? MemoryChunk(ordinal: 0, heading: "", text: record.title)
+            return MemoryChunkHit(path: record.path, ordinal: chunk.ordinal, heading: chunk.heading, text: chunk.text, rank: match.rank)
+        }
     }
 
-    /// A hub's state block when it has one, otherwise its first chunk.
-    func hubChunk(_ hub: MemoryNoteRecord) -> MemoryChunk {
-        let chunks = index.chunks(path: hub.path)
-        if let block = chunks.first(where: { $0.text.contains(MemoryMarkdown.managedBlockBegin) }) {
-            let inner = MemoryMarkdown.managedBlock(in: block.text) ?? block.text
-            return MemoryChunk(ordinal: block.ordinal, heading: "state", text: inner)
+    /// The statuses a retrieval call may return. Archived never; superseded
+    /// only when the caller asks for it.
+    static func searchableStatuses(includeSuperseded: Bool) -> Set<MemoryNoteStatus> {
+        includeSuperseded ? [.active, .candidate, .superseded] : [.active, .candidate]
+    }
+
+    /// Lexical hits in rank order, a page at a time, until `enough()` says
+    /// the caller has what it needs or the ranking runs out. Status and kind
+    /// filter in SQL; the caller's `visit` applies everything else, so no
+    /// filter acts after a cap. At most `maxPages` pages are read.
+    func pagedLexical(
+        query: String,
+        classes: Set<MemoryFolderClass>,
+        statuses: Set<MemoryNoteStatus>,
+        kind: String? = nil,
+        pageSize: Int,
+        maxPages: Int = 50,
+        enough: () -> Bool,
+        visit: (MemoryChunkHit) -> Void
+    ) {
+        let size = max(pageSize, 16)
+        for page in 0..<maxPages {
+            let hits = index.lexical(
+                query: query, classes: classes, statuses: statuses, kind: kind, limit: size, offset: page * size
+            )
+            for hit in hits {
+                visit(hit)
+                if enough() { return }
+            }
+            if hits.count < size { return }
         }
-        return chunks.first ?? MemoryChunk(ordinal: 0, heading: "", text: hub.title)
+    }
+
+    /// A hub's state block when it has one, otherwise its first chunk. The
+    /// block is taken from the whole body, not from the index's chunks: a
+    /// block with a heading or longer than one chunk spans several of them.
+    func hubChunk(_ hub: MemoryNoteRecord) -> MemoryChunk {
+        if let text = try? files.read(hub.path),
+           let inner = MemoryMarkdown.managedBlock(in: MemoryNoteDocument(text: text).body) {
+            let ordinal = index.chunks(path: hub.path)
+                .first { $0.text.contains(MemoryMarkdown.managedBlockBegin) }?.ordinal ?? 0
+            return MemoryChunk(ordinal: ordinal, heading: "state", text: inner)
+        }
+        return index.chunks(path: hub.path).first ?? MemoryChunk(ordinal: 0, heading: "", text: hub.title)
     }
 
     /// Whole items only, in rank order, until `maxChars`: an item that does
@@ -275,11 +332,15 @@ extension MemoryEngine {
 
     /// The hub of the project `cwd` belongs to: the deepest path component
     /// that names a hub, so a worktree inside a repo still finds the repo.
-    /// A hub in a segregated domain counts; a cold one does not.
-    public func projectHub(forWorkingDirectory cwd: String) -> MemoryNoteRecord? {
+    /// A hub in a segregated domain counts; a cold one does not, and neither
+    /// does an archived or superseded one — unless `includeRetired`, which
+    /// only domain attribution on save uses: a project whose hub was retired
+    /// still belongs to its domain.
+    public func projectHub(forWorkingDirectory cwd: String, includeRetired: Bool = false) -> MemoryNoteRecord? {
         for slug in MemoryVaultPaths.candidateSlugs(forWorkingDirectory: cwd) {
             if let hub = index.records(basenameKey: slug).first(where: {
                 $0.isHub && ($0.folderClass == .normal || $0.folderClass == .segregated)
+                    && (includeRetired || ($0.statusValue != .archived && $0.statusValue != .superseded))
             }) {
                 return hub
             }
@@ -350,10 +411,20 @@ extension MemoryEngine {
         // Notes most relevant to the task. The project's domain is preferred;
         // any other domain's note enters only when it ranks near the top.
         if let task, !task.trimmingCharacters(in: .whitespaces).isEmpty {
-            var ranked = await rankedCandidates(MemorySearchRequest(query: task, limit: 12, maxChars: maxChars, task: task))
-            let domains = Dictionary(all.map { ($0.path, $0.domain) }, uniquingKeysWith: { first, _ in first })
+            var ranked = await rankedCandidates(MemorySearchRequest(
+                query: task, limit: 12, maxChars: maxChars, task: task, includeSuperseded: false
+            ))
+            // Each item's domain comes from its own record, so a note missing
+            // from any precomputed set can never pass as "no domain".
+            var domains: [String: String?] = [:]
+            for item in ranked where domains[item.path] == nil {
+                guard let record = index.record(path: item.path) else { continue }
+                domains[item.path] = .some(record.domain)
+            }
             ranked = ranked.enumerated().compactMap { position, item -> MemorySearchItem? in
-                guard let domain = domains[item.path] ?? nil else { return item }
+                // Not in the index any more: nothing to attribute, drop it.
+                guard let known = domains[item.path] else { return nil }
+                guard let domain = known else { return item }
                 if domain == projectDomain { return item }
                 return position < MemoryRetrievalOptions.contextDomainTopRanks ? item : nil
             }

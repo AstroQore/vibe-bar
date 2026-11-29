@@ -102,6 +102,32 @@ public enum MemoryMarkdown {
         return result
     }
 
+    private static let markdownLinkPattern = try! NSRegularExpression(pattern: #"!?\[[^\]\n]*\]\(\s*<?([^)\s>]+)>?[^)]*\)"#)
+
+    /// Targets of Markdown links Obsidian resolves inside the vault
+    /// (`[text](notes/x.md)`), outside code, percent-decoded and without
+    /// `#heading`. External URLs (`scheme:`) and same-note anchors are left out.
+    public static func markdownLinkTargets(in text: String) -> [String] {
+        var result: [String] = []
+        var inFence = false
+        for line in lines(text) {
+            if isFence(line) { inFence.toggle(); continue }
+            guard !inFence, line.contains("](") else { continue }
+            let scanned = stripInlineCode(line)
+            let range = NSRange(scanned.startIndex..., in: scanned)
+            for match in markdownLinkPattern.matches(in: scanned, range: range) {
+                guard let inner = Range(match.range(at: 1), in: scanned) else { continue }
+                var target = String(scanned[inner])
+                if let hash = target.firstIndex(of: "#") { target = String(target[..<hash]) }
+                target = target.removingPercentEncoding ?? target
+                guard !target.isEmpty, target.range(of: #"^[A-Za-z][A-Za-z0-9+.-]*:"#, options: .regularExpression) == nil
+                else { continue }
+                result.append(target)
+            }
+        }
+        return result
+    }
+
     /// One link body, also used for front-matter values like `"[[vibe-bar]]"`.
     public static func parseLink(_ raw: String, embed: Bool = false) -> MemoryWikilink? {
         var body = raw
@@ -171,26 +197,88 @@ public enum MemoryMarkdown {
 
     // MARK: Managed block
 
-    /// The text between the hub markers, when both are present in order.
+    /// Where the real managed block sits: the first begin marker outside
+    /// fenced code and inline code spans, and the first end marker after it
+    /// under the same rule. A marker inside a code example is the user's
+    /// text, never the block. Positions are line numbers in
+    /// `body.components(separatedBy: "\n")` plus character offsets in that
+    /// line, so the caller can rebuild the body byte for byte.
+    private struct BlockLocation {
+        let beginLine: Int
+        /// Character offset just past the begin marker.
+        let beginEnd: Int
+        let endLine: Int
+        /// Character offset of the end marker's first character.
+        let endStart: Int
+    }
+
+    /// Character offset of `marker` in `line` at or after `from`, ignoring
+    /// any occurrence inside an inline code span.
+    private static func markerOffset(_ marker: String, in line: String, from: Int = 0) -> Int? {
+        // `stripInlineCode` keeps one character per character, so offsets
+        // in the stripped line are offsets in the original.
+        let scanned = stripInlineCode(line)
+        guard from <= scanned.count else { return nil }
+        let start = scanned.index(scanned.startIndex, offsetBy: from)
+        guard let found = scanned.range(of: marker, range: start..<scanned.endIndex) else { return nil }
+        return scanned.distance(from: scanned.startIndex, to: found.lowerBound)
+    }
+
+    private static func locateManagedBlock(_ rawLines: [String]) -> BlockLocation? {
+        var inFence = false
+        var begin: (line: Int, end: Int)?
+        for (index, line) in rawLines.enumerated() {
+            if isFence(line) { inFence.toggle(); continue }
+            guard !inFence else { continue }
+            if let open = begin {
+                if let end = markerOffset(managedBlockEnd, in: line) {
+                    return BlockLocation(beginLine: open.line, beginEnd: open.end, endLine: index, endStart: end)
+                }
+            } else if let start = markerOffset(managedBlockBegin, in: line) {
+                let after = start + managedBlockBegin.count
+                if let end = markerOffset(managedBlockEnd, in: line, from: after) {
+                    return BlockLocation(beginLine: index, beginEnd: after, endLine: index, endStart: end)
+                }
+                begin = (index, after)
+            }
+        }
+        return nil
+    }
+
+    /// The text between the hub markers, when both are present in order
+    /// outside code.
     public static func managedBlock(in body: String) -> String? {
-        guard let begin = body.range(of: managedBlockBegin),
-              let end = body.range(of: managedBlockEnd, range: begin.upperBound..<body.endIndex)
-        else { return nil }
-        return String(body[begin.upperBound..<end.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = body.components(separatedBy: "\n")
+        guard let location = locateManagedBlock(raw) else { return nil }
+        return interior(raw, location).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func interior(_ raw: [String], _ location: BlockLocation) -> String {
+        let first = raw[location.beginLine]
+        if location.beginLine == location.endLine {
+            return String(first.dropFirst(location.beginEnd).prefix(location.endStart - location.beginEnd))
+        }
+        var parts = [String(first.dropFirst(location.beginEnd))]
+        parts += raw[(location.beginLine + 1)..<location.endLine]
+        parts.append(String(raw[location.endLine].prefix(location.endStart)))
+        return parts.joined(separator: "\n")
     }
 
     /// `body` with only the managed block's interior replaced; `nil` when the
-    /// body has no well-formed block (the engine never inserts one into a
-    /// region the user owns).
+    /// body has no well-formed block outside code (the engine never inserts
+    /// one into a region the user owns, and never rewrites a code example).
     public static func replacingManagedBlock(in body: String, with content: String) -> String? {
-        guard let begin = body.range(of: managedBlockBegin),
-              let end = body.range(of: managedBlockEnd, range: begin.upperBound..<body.endIndex)
-        else { return nil }
+        let raw = body.components(separatedBy: "\n")
+        guard let location = locateManagedBlock(raw) else { return nil }
         let newline = body.contains("\r\n") ? "\r\n" : "\n"
         let normalized = content.replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\n", with: newline)
         let interior = newline + normalized + (normalized.isEmpty ? "" : newline)
-        return String(body[..<begin.upperBound]) + interior + String(body[end.lowerBound...])
+        let before = raw[..<location.beginLine].map { $0 + "\n" }.joined()
+            + String(raw[location.beginLine].prefix(location.beginEnd))
+        let after = String(raw[location.endLine].dropFirst(location.endStart))
+            + raw[(location.endLine + 1)...].map { "\n" + $0 }.joined()
+        return before + interior + after
     }
 
     /// Unchecked task items (`- [ ] …`) outside the managed block and code.
@@ -199,10 +287,16 @@ public enum MemoryMarkdown {
         var inFence = false
         var inBlock = false
         for line in lines(body) {
-            if line.contains(managedBlockBegin) { inBlock = true; continue }
-            if line.contains(managedBlockEnd) { inBlock = false; continue }
+            // Fences first: a marker inside a code example is not the block.
             if isFence(line) { inFence.toggle(); continue }
-            guard !inFence, !inBlock else { continue }
+            guard !inFence else { continue }
+            if let start = markerOffset(managedBlockBegin, in: line) {
+                // A one-line block opens and closes on the same line.
+                inBlock = markerOffset(managedBlockEnd, in: line, from: start + managedBlockBegin.count) == nil
+                continue
+            }
+            if markerOffset(managedBlockEnd, in: line) != nil { inBlock = false; continue }
+            guard !inBlock else { continue }
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("- [ ] ") || trimmed.hasPrefix("* [ ] ") {
                 result.append(String(trimmed.dropFirst(6)).trimmingCharacters(in: .whitespaces))

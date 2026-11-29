@@ -140,6 +140,9 @@ public actor MemoryEngine {
     private(set) var state: MemoryEngineState
     private var reconcileRunning = false
     private var reconcileRequested = false
+    /// A rebuild asked for while a pass was running: the running loop swaps
+    /// the index between passes instead of under its own feet.
+    private var rebuildRequested = false
     var writeTail: Task<Void, Never>?
 
     public enum OpenError: Error, LocalizedError {
@@ -237,6 +240,10 @@ public actor MemoryEngine {
         var report = MemoryIndexReport()
         repeat {
             reconcileRequested = false
+            if rebuildRequested {
+                rebuildRequested = false
+                replaceIndexFile()
+            }
             report = await reconcileOnce()
         } while reconcileRequested && !report.cancelled && !report.paused
         return report
@@ -362,6 +369,18 @@ public actor MemoryEngine {
     /// principle 2: the index is a cache).
     @discardableResult
     public func rebuildIndex() async -> MemoryIndexReport {
+        // Never swap the database under a running pass: ask it to rebuild
+        // before its next round, like a coalesced reconcile.
+        if reconcileRunning {
+            rebuildRequested = true
+            reconcileRequested = true
+            return MemoryIndexReport(deferred: true)
+        }
+        replaceIndexFile()
+        return await reconcile()
+    }
+
+    private func replaceIndexFile() {
         let url = configuration.sidecarDirectory.appendingPathComponent("index.sqlite3")
         // Swap in a throwaway handle first so the old file can be removed.
         let scratch = FileManager.default.temporaryDirectory
@@ -370,7 +389,6 @@ public actor MemoryEngine {
         for suffix in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: url.path + suffix) }
         if let fresh = MemoryIndexDatabase(url: url) { index = fresh }
         for suffix in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: scratch.path + suffix) }
-        return await reconcile()
     }
 
     public func noteCount() -> Int { index.noteCount() }

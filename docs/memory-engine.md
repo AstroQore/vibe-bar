@@ -120,6 +120,10 @@ A hub is the entry point for one entity. It has two parts:
 Anything outside the markers belongs to the user and is never rewritten.
 ```
 
+Only markers outside fenced code and inline code spans count: a hub that
+shows the markers in a code example keeps that example as it is, and the
+block is the first pair after it.
+
 The marked block is the only generated prose in the vault. Each sentence in it
 carries the id of the note that supports it; a sentence the verifier cannot
 tie to a note is dropped before the block is written.
@@ -155,6 +159,15 @@ the one before it.
    relevance to the query and task in one batched call; candidates under the
    threshold are dropped.
 
+The call's filters — status, `scope`, `kind`, `project`, folder class —
+decide which hits are eligible before any candidate cap is applied, so a run
+of archived or out-of-scope hits never hides an eligible one ranked after
+them (status and `kind` filter in SQL; the rest page through the lexical
+ranking, at most 50 pages of hits per call). `archived` notes are never returned; `superseded` ones are left out of
+`memory.search` and `memory.context` (the replacement is what is current;
+`memory.read` still opens the old note by id, and the Workbench lists it
+flagged).
+
 Ranking then applies: `pinned` up, `status: candidate` down, `volatile` notes
 whose `verified` is older than 30 days down and flagged. Results are trimmed
 to the caller's character budget, never mid-chunk.
@@ -188,6 +201,21 @@ domains. The one rule is that the engine does not cross-reference them.
 - `_system/BRIEF.md` never carries domain content — every agent reads it. Each
   domain gets its own `<domain>/_BRIEF.md`, built the same way from that domain
   only.
+- **Links a caller writes.** The same boundary holds for links in the text
+  an agent sends: content inside a domain is not linked from outside it, and
+  one domain does not link another. A note may link notes outside every
+  domain and notes of its own domain. `memory.save`, `memory.supersede` and
+  `memory.verify` look at every `[[link]]`, `![[embed]]` and Markdown link to
+  a vault path in `text`, `why` and `evidence` (code is not a link); a link
+  points into a domain when its path starts with that domain's folder
+  (`[[company/hubs/acme]]`), or, without a folder, when its basename matches
+  only notes of that domain. Such a call is refused with the link named and
+  nothing written — the text is never rewritten. A link that matches no note
+  is kept.
+- `memory.context` resolves `cwd` to an active project hub only: an
+  archived or superseded hub is not the project's entry point. (Domain
+  attribution on save still counts a retired hub, so a domain project's new
+  notes stay in the domain.)
 - Cross-domain links the user writes in Obsidian are indexed and shown as they
   are; the engine neither removes nor reports them.
 
@@ -204,7 +232,7 @@ off by default.
 | `memory.read` | `{id, section?, maxChars?}` → one note or one of its sections. |
 | `memory.save` | `{text, title?, kind?, project?, evidence?, source?, why?, scope?, cwd?}` → runs the write pipeline (§ 9). Answers with what it did: created, merged into an existing note's evidence, recorded as superseding, or held as a candidate, and why. |
 | `memory.verify` | `{id, evidence?}` → the caller re-checked this against reality; sets `verified` to today and `source: verified`. |
-| `memory.supersede` | `{id, text, evidence?, why}` → writes the replacement and links both notes. The old note stays, marked `superseded`. |
+| `memory.supersede` | `{id, text, evidence?, why}` → writes the replacement and links both notes. The old note stays, marked `superseded`. A note already superseded is refused with the id of its replacement. |
 | `memory.forget` | `{id, why}` → `status: archived`. |
 | `memory.review` | `{limit?, scope?}` → the queue a maintainer works through: candidates, conflicts, stale volatile notes, oversized notes. |
 
@@ -235,7 +263,14 @@ session.
    `user-stated` or `verified` only by supplying `evidence`.
 6. **Write.** One new file, written to a temporary name and renamed. The
    engine is the single writer on this Mac (one actor), so tool calls from
-   several agents queue rather than race.
+   several agents queue rather than race. A replacement (an update, or
+   `memory.supersede`) is written in an order that never leaves two active
+   notes for one fact: everything checkable is checked first, the new note
+   is created as `candidate` with `supersedes`, the old note is marked
+   `superseded`, then the new one gets its intended status. If a step fails
+   the answer is `incomplete` and says what is on disk: the new note stays a
+   candidate (listed in `memory.review`) whose `supersedes` names the old
+   one, so the pair can be finished later. Nothing is deleted to undo it.
 
 ## 10. Lifecycle
 
@@ -245,6 +280,10 @@ session.
 - A `runbook` retrieved often is proposed as a skill in the review queue.
 - A fact repeated across several project scopes is proposed for `global`.
 - The engine never deletes or moves a note. Archiving is a status.
+- The daily pass (`BRIEF.md`, hub blocks, domain briefs) counts as done for
+  the day only when every write landed; a failed write is retried on the next
+  pass. Each step compares with what is on disk first, so a retry rewrites
+  only what is out of date.
 
 ## 11. Obsidian
 
@@ -280,7 +319,10 @@ is the fallback: a daily, budgeted digest (preferences, each active project's
 state in one line, open workstreams) that an agent's rules can point at. It is
 generated, carries no segregated-domain content (each domain has its own
 `<domain>/_BRIEF.md`), and is the one place the user's global rules need to
-mention.
+mention. A pinned note enters it whole (its body verbatim, its H1 replaced by
+the entry's title, its headings nested under it); one longer than the budget
+left is cut at a paragraph boundary and points to the note, and one whose
+first paragraph does not fit is left out and counted.
 
 ## 14. Models
 

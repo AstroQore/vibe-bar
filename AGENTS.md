@@ -454,8 +454,13 @@ commits in batches (so an interrupted first index resumes), runs off the main
 actor inside the `MemoryEngine` actor, awaits between batches so reads
 interleave, and waits while Low Power Mode or serious / critical thermal
 pressure lasts. FSEvents on the vault (`MemoryVaultWatcher`, dot-folders
-ignored, 1.5 s debounce) triggers a reconcile; note bodies are never logged —
-only counts and timings.
+ignored, 1.5 s debounce) triggers a reconcile; the stream retains the
+callback's context and `stop()` runs on the callback queue, so nothing fires
+after it returns. A rebuild asked for during a pass is run by that pass.
+`MemoryController` opens, keeps and drops the engine as
+`MemoryEngineLifecycle` decides (evaluation tickets, engine generations, a
+paused binding keeping its engine and watcher); note bodies are never
+logged — only counts and timings.
 
 **A state file that is there but unreadable is unknown, never empty.**
 The small JSON files nothing can rebuild — `cost_history.json`,
@@ -1295,7 +1300,13 @@ capture against § 8 before committing it — a screenshot is source content.
   their domain in the trust tag, but the engine never writes a link,
   `entities` entry, merge or supersede across a domain boundary, a hub's
   block lists only its own domain, and `_system/BRIEF.md` carries no domain
-  content.
+  content. Links a caller writes (`[[…]]` or `[…](path.md)` in `text`,
+  `why` or `evidence`) follow the same boundary: `memory.save`,
+  `memory.supersede` and `memory.verify` refuse, naming the link, when one
+  points into a domain the note is not in (`MemoryWriteSafetyTests`). A
+  replacement is created as `candidate`, the old note marked `superseded`,
+  then the replacement promoted, so a failed step never leaves two active
+  notes; the answer is then `incomplete` and says what is on disk.
 
 
   **Upstream update checks** (`SkillsService+Updates.swift`) are read-only

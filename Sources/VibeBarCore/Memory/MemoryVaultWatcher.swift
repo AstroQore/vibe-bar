@@ -6,55 +6,85 @@ import Foundation
 /// dropped or coalesced event costs nothing but latency. Changes inside
 /// dot-folders (`.obsidian/` writes its workspace on every click) are
 /// ignored before they can schedule anything.
+///
+/// Lifetime and threading: the FSEvents callback never sees the watcher.
+/// It gets a `Relay`, retained by the stream itself (`retain` / `release`
+/// in the context), so it lives as long as the stream can call it. All of
+/// the relay's mutable state — the pending debounce and the stopped flag —
+/// is touched only on its serial queue, and `stop()` runs there
+/// synchronously: once it returns, no callback is running, none will run,
+/// and no debounced `onChange` will fire.
 public final class MemoryVaultWatcher: @unchecked Sendable {
-    private let root: String
-    private let debounce: TimeInterval
-    private let onChange: @Sendable () -> Void
-    private let queue = DispatchQueue(label: "com.astroqore.VibeBar.memory-watch", qos: .utility)
+    private let relay: Relay
+    /// Read and written only on `relay.queue`.
     private var stream: FSEventStreamRef?
-    private var pending: DispatchWorkItem?
 
     public init(root: URL, debounce: TimeInterval = 1.5, onChange: @escaping @Sendable () -> Void) {
         // FSEvents reports resolved paths (`/private/var/…`), so compare
         // against the resolved root.
-        self.root = root.resolvingSymlinksInPath().standardizedFileURL.path
-        self.debounce = debounce
-        self.onChange = onChange
+        relay = Relay(
+            root: root.resolvingSymlinksInPath().standardizedFileURL.path,
+            debounce: debounce,
+            onChange: onChange
+        )
     }
 
     deinit { stop() }
 
     public func start() {
+        relay.onQueue { startOnQueue() }
+    }
+
+    public func stop() {
+        relay.onQueue { stopOnQueue() }
+    }
+
+    func isRelevant(_ path: String) -> Bool { relay.isRelevant(path) }
+
+    private func startOnQueue() {
         guard stream == nil else { return }
+        relay.stopped = false
         var context = FSEventStreamContext(
             version: 0,
-            info: Unmanaged.passUnretained(self).toOpaque(),
-            retain: nil, release: nil, copyDescription: nil
+            info: Unmanaged.passUnretained(relay).toOpaque(),
+            retain: { info in
+                guard let info else { return nil }
+                _ = Unmanaged<Relay>.fromOpaque(info).retain()
+                return info
+            },
+            release: { info in
+                guard let info else { return }
+                Unmanaged<Relay>.fromOpaque(info).release()
+            },
+            copyDescription: nil
         )
         let callback: FSEventStreamCallback = { _, info, count, paths, _, _ in
             guard let info else { return }
-            let watcher = Unmanaged<MemoryVaultWatcher>.fromOpaque(info).takeUnretainedValue()
+            // The stream holds a reference for as long as it can call us.
+            let relay = Unmanaged<Relay>.fromOpaque(info).takeUnretainedValue()
             let array = unsafeBitCast(paths, to: NSArray.self)
-            var relevant = false
             for index in 0..<count {
                 guard let path = array[index] as? String else { continue }
-                if watcher.isRelevant(path) { relevant = true; break }
+                if relay.isRelevant(path) {
+                    relay.schedule()
+                    break
+                }
             }
-            if relevant { watcher.schedule() }
         }
         guard let created = FSEventStreamCreate(
-            nil, callback, &context, [root] as CFArray,
+            nil, callback, &context, [relay.root] as CFArray,
             FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.5,
             FSEventStreamCreateFlags(kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagNoDefer)
         ) else { return }
-        FSEventStreamSetDispatchQueue(created, queue)
+        FSEventStreamSetDispatchQueue(created, relay.queue)
         FSEventStreamStart(created)
         stream = created
     }
 
-    public func stop() {
-        pending?.cancel()
-        pending = nil
+    private func stopOnQueue() {
+        relay.stopped = true
+        relay.pending?.cancel()
+        relay.pending = nil
         guard let stream else { return }
         FSEventStreamStop(stream)
         FSEventStreamInvalidate(stream)
@@ -62,17 +92,54 @@ public final class MemoryVaultWatcher: @unchecked Sendable {
         self.stream = nil
     }
 
-    func isRelevant(_ path: String) -> Bool {
-        guard path.hasPrefix(root) else { return true }
-        let relative = String(path.dropFirst(root.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        if relative.isEmpty { return true }
-        return !MemoryVaultPaths.hasDotComponent(relative)
-    }
+    /// What the stream calls into. Everything mutable is confined to `queue`.
+    final class Relay: @unchecked Sendable {
+        let root: String
+        let debounce: TimeInterval
+        let onChange: @Sendable () -> Void
+        let queue = DispatchQueue(label: "com.astroqore.VibeBar.memory-watch", qos: .utility)
+        private let queueKey = DispatchSpecificKey<Void>()
+        /// Queue-confined.
+        var pending: DispatchWorkItem?
+        /// Queue-confined. Set by `stop()`; a debounced change already
+        /// queued checks it before calling out.
+        var stopped = false
 
-    private func schedule() {
-        pending?.cancel()
-        let work = DispatchWorkItem { [onChange] in onChange() }
-        pending = work
-        queue.asyncAfter(deadline: .now() + debounce, execute: work)
+        init(root: String, debounce: TimeInterval, onChange: @escaping @Sendable () -> Void) {
+            self.root = root
+            self.debounce = debounce
+            self.onChange = onChange
+            queue.setSpecific(key: queueKey, value: ())
+        }
+
+        /// Runs `work` on the queue and waits for it; inline when already
+        /// there (a `deinit` reached from the queue must not deadlock).
+        func onQueue(_ work: () -> Void) {
+            if DispatchQueue.getSpecific(key: queueKey) != nil {
+                work()
+            } else {
+                queue.sync(execute: work)
+            }
+        }
+
+        func isRelevant(_ path: String) -> Bool {
+            guard path.hasPrefix(root) else { return true }
+            let relative = String(path.dropFirst(root.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if relative.isEmpty { return true }
+            return !MemoryVaultPaths.hasDotComponent(relative)
+        }
+
+        /// Called on `queue` (the stream's dispatch queue).
+        func schedule() {
+            guard !stopped else { return }
+            pending?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, !self.stopped else { return }
+                self.pending = nil
+                self.onChange()
+            }
+            pending = work
+            queue.asyncAfter(deadline: .now() + debounce, execute: work)
+        }
     }
 }

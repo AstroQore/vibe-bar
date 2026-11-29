@@ -82,6 +82,9 @@ public struct MemoryWriteResult: Sendable, Encodable, Equatable {
         case candidate
         case notKept = "not-kept"
         case refused
+        /// A multi-step write stopped part-way; the message says what is on
+        /// disk and how to finish it.
+        case incomplete
         case verified
         case archived
     }

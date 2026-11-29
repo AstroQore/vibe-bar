@@ -93,6 +93,9 @@ extension MemoryEngine {
         let domains = vaultConfig.restricted
         let scopeArgument = request.scope?.trimmingCharacters(in: .whitespaces)
         let cwdHub = request.cwd.flatMap { projectHub(forWorkingDirectory: $0) }
+        // Attribution also counts a retired hub: archiving a domain project's
+        // hub does not move that project's new notes out of the domain.
+        let cwdDomainHub = cwdHub ?? request.cwd.flatMap { projectHub(forWorkingDirectory: $0, includeRetired: true) }
         var domain: String?
         var frontMatterScope: MemoryScope?
         if let scopeArgument, !scopeArgument.isEmpty {
@@ -111,8 +114,13 @@ extension MemoryEngine {
             switch verdict {
             case let .domain(name) where domains.contains(name): domain = name
             case .outside: domain = nil
-            default: domain = cwdHub?.domain
+            default: domain = cwdDomainHub?.domain
             }
+        }
+        // Links the caller wrote follow the same boundary as the engine's
+        // own (§ 7): refuse, naming the link, rather than rewrite the text.
+        if let crossing = crossDomainLink(in: [text, request.title ?? "", request.why ?? ""] + request.evidence, destination: domain) {
+            return refusal(crossing)
         }
         if let project = request.project, MemoryVaultPaths.kebab(project) != "note" {
             classification.scope = .project(MemoryVaultPaths.kebab(project))
@@ -215,19 +223,22 @@ extension MemoryEngine {
             why: request.why,
             domain: domain
         )
+        if let updated {
+            switch writeReplacement(draft, superseding: updated) {
+            case let .stopped(result): return result
+            case let .written(created):
+                return MemoryWriteResult(
+                    action: .superseded, id: created.handle, title: created.title, path: created.path,
+                    link: link(created.path), related: [updated.handle],
+                    message: "Recorded as an update: the new note supersedes \(updated.handle), which stays in the vault marked superseded.\(trustNote)"
+                )
+            }
+        }
         let created: MemoryNoteRecord
         do {
             created = try createNote(draft)
         } catch {
             return refusal(error.localizedDescription)
-        }
-        if let updated {
-            try? markSuperseded(updated, by: created.handle)
-            return MemoryWriteResult(
-                action: .superseded, id: created.handle, title: created.title, path: created.path,
-                link: link(created.path), related: [updated.handle],
-                message: "Recorded as an update: the new note supersedes \(updated.handle), which stays in the vault marked superseded.\(trustNote)"
-            )
         }
         if !contradicted.isEmpty {
             return MemoryWriteResult(
@@ -252,20 +263,28 @@ extension MemoryEngine {
     func neighbourRecords(for text: String, scope: String, domain: String?) -> [MemoryNoteRecord] {
         let terms = Array(Set(MemoryIndexDatabase.ftsTerms(text))).sorted { $0.count > $1.count }.prefix(16)
         let classes: Set<MemoryFolderClass> = domain == nil ? [.normal] : [.segregated]
-        var hits = terms.isEmpty ? [] : index.lexical(query: terms.joined(separator: " "), classes: classes, limit: 40)
-        if hits.isEmpty { hits = titleAndTagMatches(text, classes: classes, limit: 20) }
+        func eligible(_ record: MemoryNoteRecord) -> Bool {
+            record.scope == scope && record.domain == domain
+                && record.statusValue != .archived && record.statusValue != .superseded
+                && !record.isHub
+        }
         var result: [MemoryNoteRecord] = []
         var seen = Set<String>()
-        for hit in hits where !seen.contains(hit.path) {
+        func visit(_ hit: MemoryChunkHit) {
+            guard result.count < Self.neighbourLimit, !seen.contains(hit.path) else { return }
             seen.insert(hit.path)
-            guard let record = index.record(path: hit.path),
-                  record.scope == scope,
-                  record.domain == domain,
-                  record.statusValue != .archived, record.statusValue != .superseded,
-                  !record.isHub
-            else { continue }
+            guard let record = index.record(path: hit.path), eligible(record) else { return }
             result.append(record)
-            if result.count == Self.neighbourLimit { break }
+        }
+        // The scope and domain filters act before the cap, as in search.
+        if !terms.isEmpty {
+            pagedLexical(
+                query: terms.joined(separator: " "), classes: classes, statuses: [.active, .candidate],
+                pageSize: 40, maxPages: 10, enough: { result.count >= Self.neighbourLimit }, visit: visit
+            )
+        }
+        if result.isEmpty {
+            titleAndTagMatches(text, classes: classes, limit: 20, admit: eligible).forEach(visit)
         }
         return result
     }
@@ -318,6 +337,50 @@ extension MemoryEngine {
         var why: String?
         /// The segregated domain the note is written into, or `nil`.
         var domain: String?
+    }
+
+    /// The first link in `texts` that would cross a domain boundary from a
+    /// note in `destination` (`nil`: outside every domain), as the refusal
+    /// to return; `nil` when every link may stay (§ 7).
+    ///
+    /// Content inside a segregated domain is not linked from outside it,
+    /// and one domain does not link another. A domain note may link notes
+    /// outside every domain and notes of its own domain. A link resolves by
+    /// an explicit folder (`[[company/hubs/acme]]`, `[x](company/x.md)`) or,
+    /// without one, by basename; a basename that matches no note, or matches
+    /// at least one note the destination may link, is kept.
+    func crossDomainLink(in texts: [String], destination: String?, scopeHint: Bool = true) -> String? {
+        let domains = vaultConfig.restricted
+        func admissible(_ target: String?) -> Bool { target == nil || target == destination }
+        for text in texts where text.contains("[[") || text.contains("](") {
+            let targets = MemoryMarkdown.wikilinks(in: text).map { ($0.target, "[[\($0.target)]]") }
+                + MemoryMarkdown.markdownLinkTargets(in: text).map { ($0, "(\($0))") }
+            for (target, shown) in targets {
+                var path = target.trimmingCharacters(in: .whitespaces)
+                // Relative forms climb out of the linking note's folder; what
+                // is left names a vault folder (or just a basename).
+                while true {
+                    if path.hasPrefix("/") { path.removeFirst(1) } else if path.hasPrefix("./") { path.removeFirst(2) }
+                    else if path.hasPrefix("../") { path.removeFirst(3) } else { break }
+                }
+                let into: String?
+                if let slash = path.firstIndex(of: "/") {
+                    let folder = path[..<slash].lowercased()
+                    into = domains.first { $0.lowercased() == folder }
+                } else {
+                    let matches = index.records(basenameKey: MemoryMarkdown.linkKey(path))
+                    guard !matches.isEmpty, !matches.contains(where: { admissible($0.domain) }) else { continue }
+                    into = matches.compactMap(\.domain).first
+                }
+                guard let into, !admissible(into) else { continue }
+                let side = destination.map { "this note belongs to the domain '\($0)', and one domain does not link into another" }
+                    ?? "this note would be written outside it, and notes outside a domain do not link into it"
+                let hint = destination == nil && scopeHint ? ", or pass scope \"\(into)\" if the note belongs there" : ""
+                return "Refused: the link \(shown) points into the segregated domain '\(into)'; \(side) "
+                    + "(docs/memory-engine.md § 7). Nothing was stored. Remove the link\(hint)."
+            }
+        }
+        return nil
     }
 
     /// `[[slug]]` for a scoped note — unless that hub lives in another
@@ -411,6 +474,63 @@ extension MemoryEngine {
         SafeLog.info("Memory: updated \(updates.map(\.0).joined(separator: ", ")) on one note")
     }
 
+    /// Writes `draft` as the replacement of `old` without ever leaving two
+    /// active notes for one fact. Everything that can be checked first is
+    /// (the old note is readable and writable as a front-matter target); the
+    /// new note is then created as `candidate`, the old one marked
+    /// superseded, and only then is the new one promoted to its intended
+    /// status. A step that fails stops there and says exactly what is on
+    /// disk; the new note's `supersedes` already names the old one, so the
+    /// pair can be finished later. Nothing is deleted or moved (§ 10).
+    enum ReplacementOutcome {
+        case written(MemoryNoteRecord)
+        /// Refused before anything was written, or stopped part-way.
+        case stopped(MemoryWriteResult)
+    }
+
+    func writeReplacement(_ draft: NoteDraft, superseding old: MemoryNoteRecord) -> ReplacementOutcome {
+        do {
+            _ = try files.read(old.path)
+            _ = try files.resolveForWrite(old.path, target: .frontMatter, config: vaultConfig)
+        } catch {
+            return .stopped(refusal("\(old.handle) cannot be marked superseded (\(error.localizedDescription)); nothing was written."))
+        }
+        var staged = draft
+        staged.status = .candidate
+        let created: MemoryNoteRecord
+        do {
+            created = try createNote(staged)
+        } catch {
+            return .stopped(refusal(error.localizedDescription))
+        }
+        do {
+            try markSuperseded(old, by: created.handle)
+        } catch {
+            return .stopped(MemoryWriteResult(
+                action: .incomplete, id: created.handle, title: created.title, path: created.path,
+                link: link(created.path), related: [old.handle],
+                message: "Wrote the replacement \(created.handle) but could not mark \(old.handle) superseded "
+                    + "(\(error.localizedDescription)). \(old.handle) is unchanged and still current; the replacement is held "
+                    + "as a candidate with supersedes: [\(old.handle)], so the two are not both active. It is in memory.review; "
+                    + "call memory.supersede on \(old.handle) again, or finish the pair in Obsidian."
+            ))
+        }
+        guard draft.status != .candidate else { return .written(index.record(path: created.path) ?? created) }
+        do {
+            let current = index.record(path: created.path) ?? created
+            try updateFrontMatter(current, [("status", .string(draft.status.rawValue))])
+        } catch {
+            return .stopped(MemoryWriteResult(
+                action: .incomplete, id: created.handle, title: created.title, path: created.path,
+                link: link(created.path), related: [old.handle],
+                message: "Marked \(old.handle) superseded by \(created.handle), but could not set the replacement to "
+                    + "\(draft.status.rawValue) (\(error.localizedDescription)); it stays a candidate in memory.review. "
+                    + "Set its status in Obsidian or save it again."
+            ))
+        }
+        return .written(index.record(path: created.path) ?? created)
+    }
+
     func markSuperseded(_ old: MemoryNoteRecord, by newHandle: String) throws {
         try updateFrontMatter(old, [
             ("status", .string(MemoryNoteStatus.superseded.rawValue)),
@@ -446,6 +566,9 @@ extension MemoryEngine {
         switch writableRecord(handle) {
         case let .failure(error): return refusal(error.message)
         case let .success(found): record = found
+        }
+        if let crossing = crossDomainLink(in: evidence, destination: record.domain, scopeHint: false) {
+            return refusal(crossing)
         }
         var updates: [(String, MemoryYAMLValue)] = [
             ("verified", .string(clock.day())),
@@ -513,12 +636,17 @@ extension MemoryEngine {
             why: why,
             domain: old.domain
         )
+        if old.statusValue == .superseded {
+            let by = old.supersededBy.isEmpty ? "" : " by \(old.supersededBy.joined(separator: ", ")); supersede that note instead"
+            return refusal("\(old.handle) is already superseded\(by). Nothing was written.")
+        }
+        if let crossing = crossDomainLink(in: [statement, why] + evidence, destination: old.domain, scopeHint: false) {
+            return refusal(crossing)
+        }
         let created: MemoryNoteRecord
-        do {
-            created = try createNote(draft)
-            try markSuperseded(old, by: created.handle)
-        } catch {
-            return refusal(error.localizedDescription)
+        switch writeReplacement(draft, superseding: old) {
+        case let .stopped(result): return result
+        case let .written(record): created = record
         }
         return MemoryWriteResult(
             action: .superseded, id: created.handle, title: created.title, path: created.path,

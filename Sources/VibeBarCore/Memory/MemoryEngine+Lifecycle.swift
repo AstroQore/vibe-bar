@@ -9,6 +9,8 @@ public struct MemoryMaintenanceReport: Sendable, Equatable {
     public var domainBriefs: [String] = []
     /// Why the brief / hubs were skipped, when they were.
     public var skipped: String?
+    /// Vault paths whose generated write failed; the next pass retries them.
+    public var failed: [String] = []
 }
 
 /// A compact view of the vault for the Workbench, computed off the main
@@ -161,11 +163,20 @@ extension MemoryEngine {
                 try files.write(Data(brief.utf8), to: MemoryVaultPaths.briefPath, target: .brief, config: vaultConfig, exclusive: false)
                 report.briefWritten = true
             } catch {
+                report.failed.append(MemoryVaultPaths.briefPath)
                 SafeLog.warn("Memory: brief not written: \(SafeLog.sanitize(error.localizedDescription))")
             }
         }
-        report.hubsUpdated = updateHubBlocks()
-        report.domainBriefs = writeDomainBriefs()
+        let hubs = updateHubBlocks()
+        report.hubsUpdated = hubs.updated
+        report.failed += hubs.failed
+        let domainBriefs = writeDomainBriefs()
+        report.domainBriefs = domainBriefs.written
+        report.failed += domainBriefs.failed
+        // The day counts as done only when every write landed; otherwise the
+        // next pass retries. Each step compares before writing, so a retry
+        // rewrites only what is still out of date.
+        guard report.failed.isEmpty else { return report }
         updateState {
             $0.lastBrief = now
             $0.lastBriefDay = today
@@ -206,9 +217,28 @@ extension MemoryEngine {
         if !pinned.isEmpty {
             append("\n## Pinned\n")
             for record in pinned {
-                let excerpt = index.chunks(path: record.path).first?.text ?? record.title
                 let trust = MemoryFormatting.trust(for: record, clock: clock).tag
-                append("\n### \(record.title) \(trust)\n\n\(excerpt)\n")
+                let heading = "\n### \(record.title) \(trust)\n\n"
+                let paragraphs = pinnedParagraphs(record)
+                let whole = heading + paragraphs.joined(separator: "\n\n") + "\n"
+                if out.count + whole.count + 80 <= maxChars {
+                    out += whole
+                    continue
+                }
+                // Over the budget: whole paragraphs while they fit, then a
+                // pointer to the note. Never a cut inside a paragraph.
+                let pointer = "\n\n_Continues in [[\(record.basename)]] (\(record.handle))._\n"
+                var kept: [String] = []
+                for paragraph in paragraphs {
+                    let candidate = heading + (kept + [paragraph]).joined(separator: "\n\n") + pointer
+                    guard out.count + candidate.count + 80 <= maxChars else { break }
+                    kept.append(paragraph)
+                }
+                if kept.isEmpty {
+                    omitted += 1
+                } else {
+                    out += heading + kept.joined(separator: "\n\n") + pointer
+                }
             }
         }
 
@@ -232,6 +262,45 @@ extension MemoryEngine {
         return out
     }
 
+    /// A pinned note's whole body for the brief, verbatim, as paragraphs:
+    /// without its leading H1 (the brief gives the title), and with headings
+    /// moved two levels down so they nest under the note's `###` entry.
+    /// Fenced code stays one paragraph and untouched.
+    func pinnedParagraphs(_ record: MemoryNoteRecord) -> [String] {
+        guard let text = try? files.read(record.path) else { return [record.title] }
+        var lines = MemoryNoteDocument(text: text).body.components(separatedBy: "\n")
+        while let first = lines.first, first.trimmingCharacters(in: .whitespaces).isEmpty { lines.removeFirst() }
+        if let first = lines.first, first.hasPrefix("# ") { lines.removeFirst() }
+        var paragraphs: [String] = []
+        var current: [String] = []
+        var inFence = false
+        func flush() {
+            let paragraph = current.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !paragraph.isEmpty { paragraphs.append(paragraph) }
+            current = []
+        }
+        for raw in lines {
+            let line = raw.hasSuffix("\r") ? String(raw.dropLast()) : raw
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+                inFence.toggle()
+                current.append(line)
+                continue
+            }
+            if inFence { current.append(line); continue }
+            if trimmed.isEmpty { flush(); continue }
+            let hashes = line.prefix { $0 == "#" }.count
+            if hashes > 0, hashes <= 6, line.dropFirst(hashes).first == " " {
+                flush()
+                paragraphs.append(String(repeating: "#", count: min(6, hashes + 2)) + line.dropFirst(hashes))
+                continue
+            }
+            current.append(line)
+        }
+        flush()
+        return paragraphs.isEmpty ? [record.title] : paragraphs
+    }
+
     /// Hubs of projects: a hub whose own scope is a project, or whose
     /// basename some note uses as its `project:` scope.
     func projectHubs(in records: [MemoryNoteRecord]) -> [MemoryNoteRecord] {
@@ -248,8 +317,9 @@ extension MemoryEngine {
     /// notes that link the hub, workstreams first. A hub lists only notes of
     /// its own domain: outside every domain, or inside the same one (§ 7). Only hubs that already carry the
     /// markers are rewritten — the engine never inserts into the user's text.
-    func updateHubBlocks() -> [String] {
+    func updateHubBlocks() -> (updated: [String], failed: [String]) {
         var updated: [String] = []
+        var failed: [String] = []
         let all = records()
         for hub in all where hub.isHub && (hub.folderClass == .normal || hub.folderClass == .segregated) && hub.statusValue == .active {
             let key = hub.basename.lowercased()
@@ -270,7 +340,10 @@ extension MemoryEngine {
             let lines = linked.map { "- \($0.title) · \($0.kind ?? "note") · id \($0.handle)" }
             let content = "_Notes linked to this hub, listed by Vibe Bar on \(clock.day())._\n\n"
                 + (lines.isEmpty ? "_None yet._" : lines.joined(separator: "\n"))
-            guard let text = try? files.read(hub.path) else { continue }
+            guard let text = try? files.read(hub.path) else {
+                failed.append(hub.path)
+                continue
+            }
             let document = MemoryNoteDocument(text: text)
             // Compare without the date line so an unchanged list is not rewritten daily.
             if let currentBlock = MemoryMarkdown.managedBlock(in: document.body),
@@ -287,15 +360,17 @@ extension MemoryEngine {
                 reindex(path: hub.path)
                 updated.append(hub.handle)
             } catch {
+                failed.append(hub.path)
                 SafeLog.warn("Memory: hub block not written: \(SafeLog.sanitize(error.localizedDescription))")
             }
         }
-        return updated
+        return (updated, failed)
     }
 
     /// `<domain>/_BRIEF.md` for each segregated domain that has active notes.
-    func writeDomainBriefs() -> [String] {
+    func writeDomainBriefs() -> (written: [String], failed: [String]) {
         var written: [String] = []
+        var failed: [String] = []
         let present = Set(records().compactMap(\.domain))
         for domain in vaultConfig.restricted where present.contains(domain) {
             let path = domain + "/" + MemoryVaultPaths.domainBriefName
@@ -305,10 +380,11 @@ extension MemoryEngine {
                 try files.write(Data(text.utf8), to: path, target: .domainBrief, config: vaultConfig, exclusive: false)
                 written.append(path)
             } catch {
+                failed.append(path)
                 SafeLog.warn("Memory: domain brief not written: \(SafeLog.sanitize(error.localizedDescription))")
             }
         }
-        return written
+        return (written, failed)
     }
 
     // MARK: Generator

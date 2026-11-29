@@ -222,6 +222,141 @@ public enum MemoryEngineGate {
     }
 }
 
+/// The bookkeeping behind the app's one engine: which vault it is opening or
+/// holding, which asynchronous results are still current, and whether an
+/// index pass is in flight. Pure state, so the races it settles are unit
+/// tested here; `MemoryController` holds one and does the I/O it asks for.
+///
+/// - Every binding evaluation gets a ticket; only the latest ticket, for the
+///   binding it was taken for, may be adopted.
+/// - Every engine start, and every stop, moves `generation`; an open, an
+///   index pass or a published result from an older generation is dropped.
+/// - A paused binding (the marker broke under a running engine) keeps the
+///   engine and its watcher, so the pass that sees the marker restored can
+///   bring the tools back (`MemoryEngineGate`).
+public struct MemoryEngineLifecycle: Equatable, Sendable {
+    public private(set) var generation: UInt64 = 0
+    /// The vault the engine is opening or holding.
+    public private(set) var vaultID: String?
+    /// The engine for `vaultID` finished opening and is installed.
+    public private(set) var hasEngine = false
+    public private(set) var indexingPasses = 0
+    private var evaluationTicket: UInt64 = 0
+    private var evaluatedBinding: MemoryVaultBindingSettings?
+
+    public init() {}
+
+    public var isIndexing: Bool { indexingPasses > 0 }
+
+    // MARK: Evaluations
+
+    /// Starts an evaluation of `binding`; earlier tickets stop counting.
+    public mutating func beginEvaluation(of binding: MemoryVaultBindingSettings?) -> UInt64 {
+        evaluationTicket &+= 1
+        evaluatedBinding = binding
+        return evaluationTicket
+    }
+
+    /// Whether an evaluation's result may be adopted: it is the latest one
+    /// and the binding has not changed since it was taken.
+    public func accepts(evaluation ticket: UInt64, currentBinding: MemoryVaultBindingSettings?) -> Bool {
+        ticket == evaluationTicket && currentBinding == evaluatedBinding
+    }
+
+    // MARK: Adopting a binding state
+
+    public enum Action: Equatable, Sendable {
+        /// Nothing to do with the engine.
+        case none
+        /// The engine was dropped; stop its watcher and timers.
+        case stop
+        /// Open an engine for this vault; pass `generation` back on completion.
+        case start(MemoryVaultCandidate, generation: UInt64)
+        /// The engine stays; run a pass so the gate decides the state.
+        case reconcile
+    }
+
+    public struct Adoption: Equatable, Sendable {
+        public let state: MemoryBindingState
+        public let action: Action
+    }
+
+    /// What an evaluated binding state means for the engine, given the
+    /// state the app shows now.
+    public mutating func adopt(_ evaluated: MemoryBindingState, current: MemoryBindingState) -> Adoption {
+        switch evaluated {
+        case let .ready(candidate, _):
+            guard vaultID == candidate.id else {
+                let generation = start(vaultID: candidate.id)
+                return Adoption(state: evaluated, action: .start(candidate, generation: generation))
+            }
+            // The running engine is paused: only a pass that reloads the
+            // config may make it ready again (`MemoryEngineGate`).
+            if hasEngine, !current.isReady { return Adoption(state: current, action: .reconcile) }
+            return Adoption(state: evaluated, action: .none)
+        case let .initialisable(candidate), let .needsMigration(candidate, _):
+            // Same vault, marker broken: paused, the engine and watcher stay.
+            if vaultID == candidate.id { return Adoption(state: evaluated, action: .none) }
+            return Adoption(state: evaluated, action: stop() ? .stop : .none)
+        case .unbound, .missing:
+            return Adoption(state: evaluated, action: stop() ? .stop : .none)
+        }
+    }
+
+    // MARK: Engine
+
+    /// Drops the engine (if any) and claims a new generation for `vaultID`.
+    public mutating func start(vaultID: String) -> UInt64 {
+        _ = stop()
+        self.vaultID = vaultID
+        return generation
+    }
+
+    /// Drops the engine. `true` when there was one to drop or one opening.
+    @discardableResult
+    public mutating func stop() -> Bool {
+        let had = vaultID != nil || hasEngine
+        generation &+= 1
+        vaultID = nil
+        hasEngine = false
+        indexingPasses = 0
+        return had
+    }
+
+    /// An open finished. `true` when it is still wanted and may be installed.
+    public mutating func opened(generation: UInt64) -> Bool {
+        guard generation == self.generation, vaultID != nil, !hasEngine else { return false }
+        hasEngine = true
+        return true
+    }
+
+    /// An open failed. The vault is forgotten so a later evaluation retries.
+    public mutating func openFailed(generation: UInt64) {
+        guard generation == self.generation, !hasEngine else { return }
+        vaultID = nil
+    }
+
+    public func isCurrent(_ generation: UInt64) -> Bool { generation == self.generation && hasEngine }
+
+    // MARK: Index passes
+
+    /// A pass starts on the installed engine; `nil` when there is none.
+    public mutating func beginIndexing() -> UInt64? {
+        guard hasEngine else { return nil }
+        indexingPasses += 1
+        return generation
+    }
+
+    /// A pass ended. `true` when it belongs to the current engine (its report
+    /// may then be acted on). A pass of an older engine changes nothing; a
+    /// coalesced pass ends its own count while the pass it joined goes on.
+    public mutating func finishIndexing(generation: UInt64) -> Bool {
+        guard isCurrent(generation) else { return false }
+        indexingPasses = max(0, indexingPasses - 1)
+        return true
+    }
+}
+
 /// Initialise (§ 2): only for an empty vault. Writes the marker, the § 3
 /// folders and the `_system/views/` files, all through `MemoryVaultFiles`.
 public enum MemoryVaultInitializer {

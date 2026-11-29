@@ -359,24 +359,45 @@ final class MemoryIndexDatabase {
 
     /// FTS5 trigram over chunk text, headings and titles. Each whitespace
     /// term of three or more characters is a quoted substring, OR-ed.
-    /// `classes` limits the folder classes a hit may come from.
-    func lexical(query: String, classes: Set<MemoryFolderClass>, limit: Int) -> [MemoryChunkHit] {
+    /// `classes` limits the folder classes a hit may come from; `statuses`
+    /// and `kind`, when given, are applied in SQL too, so they act before
+    /// `limit` rather than after it. `offset` pages through the ranking.
+    func lexical(
+        query: String,
+        classes: Set<MemoryFolderClass>,
+        statuses: Set<MemoryNoteStatus>? = nil,
+        kind: String? = nil,
+        limit: Int,
+        offset: Int = 0
+    ) -> [MemoryChunkHit] {
         let terms = Self.ftsTerms(query)
-        guard !terms.isEmpty, !classes.isEmpty else { return [] }
+        guard !terms.isEmpty, !classes.isEmpty, statuses?.isEmpty != true else { return [] }
         let match = terms.map { "\"" + $0.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
             .joined(separator: " OR ")
         let classList = classes.map { "'\($0.rawValue)'" }.joined(separator: ",")
+        // Enum raw values only, never caller text, so they are safe inline.
+        let statusClause = statuses.map { set in
+            " AND n.status IN (" + set.map { "'\($0.rawValue)'" }.sorted().joined(separator: ",") + ")"
+        } ?? ""
+        let kindClause = kind == nil ? "" : " AND n.kind = ?"
         let sql = """
             SELECT c.path, c.ordinal, c.heading, c.text, bm25(chunk_fts, 4.0, 2.0, 1.0) AS score
             FROM chunk_fts JOIN chunks c ON c.rowid = chunk_fts.rowid
             JOIN notes n ON n.path = c.path
-            WHERE chunk_fts MATCH ? AND n.folder_class IN (\(classList))
-            ORDER BY score LIMIT ?
+            WHERE chunk_fts MATCH ? AND n.folder_class IN (\(classList))\(statusClause)\(kindClause)
+            ORDER BY score, c.path, c.ordinal LIMIT ? OFFSET ?
             """
         guard let statement = db.prepare(sql) else { return [] }
         defer { sqlite3_finalize(statement) }
-        db.bindText(statement, 1, match)
-        sqlite3_bind_int(statement, 2, Int32(limit))
+        var position: Int32 = 1
+        db.bindText(statement, position, match)
+        position += 1
+        if let kind {
+            db.bindText(statement, position, kind)
+            position += 1
+        }
+        sqlite3_bind_int(statement, position, Int32(limit))
+        sqlite3_bind_int(statement, position + 1, Int32(max(0, offset)))
         var hits: [MemoryChunkHit] = []
         while sqlite3_step(statement) == SQLITE_ROW {
             hits.append(MemoryChunkHit(
