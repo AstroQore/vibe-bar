@@ -71,6 +71,15 @@ public enum SkillAppCatalog {
     ///   `~/.grok/bundled/skills/` and never written into `~/.grok/skills/`.
     /// - Cursor syncs its own skills into `~/.cursor/skills-cursor` and lists
     ///   them in `.cursor-managed-skills-manifest.json` there.
+    /// - Antigravity unpacks its bundled skills into
+    ///   `~/.gemini/antigravity/builtin/skills` (the app) and
+    ///   `~/.gemini/antigravity-cli/builtin/skills` (the `agy` CLI), each
+    ///   beside a `.manifest` and `.checksum` it rewrites on update.
+    ///
+    /// Muse Code's `~/.local/share/muse/skills/bundled` holds several variant
+    /// folders per bundle (`~v1`, `~unavailable`…) whose active one could not
+    /// be confirmed, so it is not listed. Skills that agents' plugins bring are
+    /// a separate read-only inventory (`AgentLibraryService.agentProvidedInventory`).
     ///
     /// These folders belong to the harness's updater. Vibe Bar reads them to
     /// show every copy of a skill and never writes into them — see
@@ -81,7 +90,8 @@ public enum SkillAppCatalog {
         case .codex: return [".codex/skills/.system"]
         case .grok: return [".grok/bundled/skills"]
         case .cursor: return [".cursor/skills-cursor"]
-        case .claude, .gemini, .hermes, .opencode, .antigravity, .muse, .mistralVibe: return []
+        case .antigravity: return [".gemini/antigravity/builtin/skills", ".gemini/antigravity-cli/builtin/skills"]
+        case .claude, .gemini, .hermes, .opencode, .muse, .mistralVibe: return []
         }
     }
 

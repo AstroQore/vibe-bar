@@ -1112,13 +1112,22 @@ capture against § 8 before committing it — a screenshot is source content.
 - **The resource Library manages selected MCP entries and global instruction
   files through `AgentLibraryService`.** Its MCP write targets are
   `~/.codex/config.toml`, `~/.claude.json`, `~/.cursor/mcp.json`,
-  `~/.gemini/settings.json`, `~/.grok/config.toml`, and Antigravity's
+  `~/.gemini/settings.json`, `~/.grok/config.toml`, Antigravity's
   `~/.gemini/config/mcp_config.json` (shared by the app and the `agy` CLI;
   the legacy `~/.gemini/antigravity/mcp_config.json` is neither read nor
-  written). Instruction targets are `~/.agents/AGENTS.md`,
-  `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md`, and `~/.gemini/GEMINI.md`,
+  written), Mistral Vibe's `~/.vibe/config.toml` (`[[mcp_servers]]` array
+  tables, edited element by element) and Muse Code's
+  `~/.config/muse/settings.json` (`mcpServers`). Instruction targets are
+  `~/.agents/AGENTS.md`, `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md`,
+  `~/.grok/AGENTS.md`, `~/.vibe/AGENTS.md` and `~/.gemini/GEMINI.md`,
   which Gemini CLI and Antigravity both read — one file, one row, one
-  receipt; Codex's override is inspected to explain precedence. Every write
+  receipt; Codex's override is inspected to explain precedence. Grok Build
+  also reads `~/.claude/CLAUDE.md` while its `compat.claude.agents` is on
+  (the default); the page says so and never changes that switch. Every
+  write of Vibe's `config.toml` takes Vibe's own `flock` on
+  `~/.vibe/locks/config/<32 hex of SHA-256(resolved path)>.lock`
+  (`VibeConfigLock`), creating that lock file the way Vibe does when the
+  `locks/config` folder exists and doing nothing when it does not. Every write
   of `~/.claude.json` (edit, share, withdraw, backup restore) takes Claude
   Code's own config lock — the `~/.claude.json.lock` directory, see
   `ClaudeConfigLock` — and does its final re-read, revision check and rename
@@ -1166,15 +1175,66 @@ capture against § 8 before committing it — a screenshot is source content.
   which fields a copy will not carry. Cursor's and Gemini CLI's user-level
   subagent folders, Gemini CLI's commands and Antigravity are not written:
   they could not be confirmed against the installed agents. Codex's retired
-  `~/.codex/prompts/` is listed read-only. **Hooks are inventory only**:
-  `hookInventory()` reads `~/.claude/settings.json`, `~/.codex/hooks.json`
-  and `~/.cursor/hooks.json` through `AgentLibraryFiles.readOnly` (not in any
-  allowlist, so no write, backup or restore can reach them), runs nothing,
-  and redacts command text with `AgentLibraryService.redactHookText` before
-  it reaches a view. Adding a hook write path is a separate, reviewed change.
-  In the Workbench these share one sidebar row, *Agents & commands*
-  (`LibraryResourcesPage`); its strings wait in `LibraryResourceCopy` until
-  the catalogue ships their keys.
+  `~/.codex/prompts/` is listed read-only. In the Workbench these share one
+  sidebar row, *Agents & commands* (`LibraryResourcesPage`); its strings wait
+  in `LibraryResourceCopy` (English and Simplified Chinese) until the
+  catalogue ships their keys.
+
+  **Hooks** run shell commands an agent starts on its own, so their write
+  path is the narrowest in the Library. The only files are
+  `~/.claude/settings.json`, `~/.codex/hooks.json` and `~/.cursor/hooks.json`
+  (`AgentHookFormat.writable`), each allowlisted as its own only
+  destination — a link standing in for one is refused, never followed — and
+  written only through `AgentLibraryService.applyHookPlan`. Definitions
+  (name, a portable event `turn-end` / `before-tool` / `after-tool` /
+  `prompt` / `session-start` or one agent's own event, an optional matcher
+  for own events only, command, timeout) live in
+  `~/.vibebar/agent_library/hooks.json`; receipts (agent, name, native event,
+  SHA-256 of the entry as written) in `hook_projections.json`. Saving a
+  definition writes no agent file. A share or a withdrawal is first planned
+  (`planHookShare` / `planHookWithdrawal`) and the UI shows, for every
+  agent, the full raw command, event, matcher, timeout and file path; only
+  the user's click on that sheet applies it, and `applyHookPlan` re-plans
+  from the files as they are and refuses the whole plan
+  (`confirmationMismatch`) on any difference. There is no standing
+  permission and no MCP tool that writes a hook. Only the entry the Library
+  wrote is added, replaced in place or removed; the user's entries and every
+  other key stay, and an entry no longer equal to its receipt is the user's
+  and is never touched. A portable event maps to each agent's own name or is
+  refused — never approximated (table in `docs/agent-library-core.md`).
+  Codex runs a hook only after the user trusts it in Codex (its
+  `[hooks.state."<file>:<event>:<group>:<handler>"]` tables in
+  `config.toml`); the Library never writes that table, shows *waiting for
+  your approval in Codex* until a record exists, and says Codex re-checks
+  it. Every `~/.claude/settings.json` write takes Claude Code's settings lock
+  (`<path>.lock`, proper-lockfile, the same `ClaudeConfigLock`). A whole-file
+  backup restore withdraws every hook receipt for that agent. The command
+  text is never logged; inventories show it through `redactHookText`, and
+  the confirmation sheet is the one place it appears raw.
+
+  **Managed blocks** let a feature keep one marked section inside an
+  instruction file the rest of which stays the user's:
+  `upsertManagedBlock` / `removeManagedBlock(file:id:…)` on the same
+  instruction targets, between `<!-- vibebar:begin <id> -->` and
+  `<!-- vibebar:end <id> -->` lines. Content lines that look like a marker
+  are escaped; broken, repeated or nested markers refuse the write
+  (`corruptMarkers`). Receipts (`managed_blocks.json`) hold the file, id and
+  body fingerprint; a block the user edited or wrote is theirs. A file that
+  links to the shared source is written through — the page lists every
+  agent that reads it — and the link is never replaced. No caller uses this
+  yet beyond the manual block editor on the Instructions page.
+
+  **What agents load on their own** — bundled skill folders and the skills
+  and MCP servers their plugins bring (Claude Code
+  `~/.claude/plugins/installed_plugins.json`, Codex
+  `~/.codex/plugins/cache/…/.codex-plugin/plugin.json`, Antigravity
+  `~/.gemini/config/plugins/<dir>/` and its `builtin/` folders) — is a
+  separate read-only inventory, `agentProvidedInventory()`. Its rows carry
+  only names, descriptions, transport kinds, origin and paths; no header,
+  env, URL or token value is kept; nothing is started. They never appear in
+  a share circle, and no write path accepts them: none of those files is in
+  any allowlist. Antigravity's two `builtin/skills` folders are also listed
+  as built-ins by the Skills page (`SkillAppCatalog.builtInRelativePaths`).
 
   Shared skills discovered on disk are a separate, read-only inventory.
   Valid external links expose their logical path, resolved source, metadata,

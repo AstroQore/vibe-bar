@@ -7,6 +7,8 @@ public actor AgentLibraryService {
     var mcpReceiptRevision: String?
     var instructionReceiptRevision: String?
     var resourceReceiptRevision: String?
+    var hookReceiptRevision: String?
+    var blockReceiptRevision: String?
     let beforeMCPReceiptWrite: (@Sendable (URL) throws -> Void)?
     public init(homeDirectory: URL) throws {
         files = try AgentLibraryFiles(homeDirectory: homeDirectory)
@@ -187,16 +189,24 @@ public actor AgentLibraryService {
             var receipts = try resourceReceipts()
             let key = AgentResourceReceipt.key(resource.kind, resource.target, resource.name)
             if receipts.removeValue(forKey: key) != nil { try saveResourceReceipts(receipts) }
+        } else if let format = AgentHookFormat.writable.first(where: { $0.relativePath == record.relativePath }) {
+            // Every hook entry in a restored file goes back to whoever wrote it.
+            try revokeHookReceipts(target: format.target)
         } else if let target = AgentLibraryTarget.allCases.first(where: { $0.instructionRelativePath == record.relativePath }) {
             // This entry point replaces a projection leaf, unlike an
             // instruction edit through a link that only updates its source.
             var receipts = try instructionReceipts()
             if receipts.removeValue(forKey: target.rawValue) != nil { try saveInstructionReceipts(receipts) }
         }
+        if files.instructionPaths.contains(record.relativePath) {
+            // A restored instruction file's blocks are no longer as the Library wrote them.
+            try revokeBlockReceipts(relative: record.relativePath)
+        }
         let backup = try files.restore(record, expectedRevision: expectedRevision)
         let target = AgentLibraryTarget.allCases.first {
             $0.mcpRelativePath == record.relativePath || $0.instructionRelativePath == record.relativePath
         } ?? AgentResourceFormatter.parse(relativePath: record.relativePath)?.target
+            ?? AgentHookFormat.writable.first { $0.relativePath == record.relativePath }?.target
         return .init(changed: target.map { [$0] } ?? [], backups: [backup])
     }
 
@@ -219,7 +229,7 @@ public actor AgentLibraryService {
         let snapshot = try expectedRevision.map { try files.guarded(target.mcpRelativePath, revision: $0) }
             ?? files.snapshot(target.mcpRelativePath)
         if target.isTOML {
-            let toml = try AgentLibraryTOML(snapshot.data)
+            let toml = try AgentLibraryTOML(snapshot.data, arrayTables: target.tomlArrayTables)
             return .init(snapshot: snapshot, entries: toml.entries, json: nil, toml: toml)
         }
         let root: [String: AgentLibraryValue]
@@ -240,7 +250,8 @@ public actor AgentLibraryService {
         return .init(snapshot: snapshot, entries: entries, json: root, toml: nil)
     }
 
-    static let commonKeys: Set<String> = ["type", "command", "args", "env", "url", "httpUrl", "serverUrl", "headers", "http_headers"]
+    static let commonKeys: Set<String> = ["type", "transport", "command", "args", "env", "url", "httpUrl", "serverUrl",
+                                          "headers", "http_headers"]
     static func nativeKeys(_ target: AgentLibraryTarget) -> Set<String> {
         let base: Set<String> = ["command", "args", "env"]
         switch target {
@@ -249,7 +260,16 @@ public actor AgentLibraryService {
         // No `type`: Antigravity's `url` (or legacy `serverUrl`) is always Streamable HTTP.
         case .antigravity: return base.union(["url", "serverUrl", "headers"])
         case .claude, .cursor, .grok: return base.union(["type", "url", "headers"])
+        // `transport` is required by Vibe and names Muse's transport.
+        case .mistralVibe, .muse: return base.union(["transport", "url", "headers"])
         }
+    }
+    /// A Vibe `command` string is split with shell rules; elsewhere it is a
+    /// single executable. Only a command that splits into itself means the
+    /// same in both places.
+    static func isPlainCommand(_ command: String?) -> Bool {
+        guard let command else { return true }
+        return command.range(of: #"^[A-Za-z0-9_@%+=:,./~-]+$"#, options: .regularExpression) != nil
     }
     static func decode(name: String, fields: [String: AgentLibraryValue], target: AgentLibraryTarget) -> AgentMCPDefinition {
         let explicit = fields["type"]?.string
@@ -258,6 +278,18 @@ public actor AgentLibraryService {
         if target == .antigravity {
             let remote = fields["url"]?.string ?? fields["serverUrl"]?.string
             transport = remote == nil ? .stdio : .http; url = remote
+        } else if target == .mistralVibe || target == .muse {
+            // An explicit transport: Vibe requires one; Muse's defaults to stdio.
+            let named = fields["transport"]?.string ?? (target == .muse ? "stdio" : nil)
+            let remote = fields["url"]?.string
+            switch named {
+            case "stdio": transport = remote == nil ? .stdio : .unknown
+            case "streamable-http" where target == .mistralVibe, "http" where target == .mistralVibe,
+                 "streamable_http" where target == .muse:
+                transport = remote == nil ? .unknown : .http
+            default: transport = .unknown
+            }
+            url = remote
         } else if target == .gemini, let http = fields["httpUrl"]?.string { transport = .http; url = http }
         else if let remote = fields["url"]?.string {
             transport = (target == .gemini || explicit == "sse") ? .sse : (explicit == nil || explicit == "http" ? .http : .unknown)
@@ -272,6 +304,7 @@ public actor AgentLibraryService {
         }
         if fields["args"] != nil && fields["args"]?.strings == nil { definition.transport = .unknown }
         if target != .antigravity && fields["type"] != nil && fields["type"]?.string == nil { definition.transport = .unknown }
+        if fields["transport"] != nil && fields["transport"]?.string == nil { definition.transport = .unknown }
         if fields["env"] != nil && fields["env"]?.stringMap == nil { definition.transport = .unknown }
         if fields[target.headerKey] != nil && fields[target.headerKey]?.stringMap == nil { definition.transport = .unknown }
         if fields["httpUrl"] != nil && fields["url"] != nil { definition.transport = .unknown }
@@ -289,9 +322,18 @@ public actor AgentLibraryService {
             guard definition.name.range(of: #"^[A-Za-z_][A-Za-z0-9_-]*$"#, options: .regularExpression) != nil,
                   !definition.name.contains("__"), !definition.name.hasSuffix("_") else { return .invalidDefinition }
         }
+        // Vibe rewrites any other name (`normalize_mcp_server_name`), so only
+        // a name that is already its own normal form is written there.
+        if target == .mistralVibe {
+            guard definition.name.count <= 256,
+                  definition.name.range(of: #"^[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?$"#,
+                                        options: .regularExpression) != nil else { return .invalidDefinition }
+        }
         if definition.transport == .unknown { return .unsupportedTransport }
-        // Codex has no SSE; Antigravity accepts only Streamable HTTP remotes.
-        if definition.transport == .sse && (target == .codex || target == .antigravity) { return .unsupportedTransport }
+        // Codex has no SSE; Antigravity, Vibe and Muse accept only Streamable HTTP remotes.
+        if definition.transport == .sse && [.codex, .antigravity, .mistralVibe, .muse].contains(target) {
+            return .unsupportedTransport
+        }
         if definition.transport == .stdio {
             if definition.command?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
                 || definition.url != nil || !definition.headers.isEmpty { return .invalidDefinition }
@@ -319,13 +361,21 @@ public actor AgentLibraryService {
         var extras = definition.rawFields.filter { !sourceKeys.contains($0.key) }
         if let source = definition.sourceTarget, source != target {
             if case .bool(true)? = extras["enabled"] {
-                if !target.isTOML { extras.removeValue(forKey: "enabled") }
-            } else if extras["enabled"] != nil && !target.isTOML {
+                if !target.supportsEnabled { extras.removeValue(forKey: "enabled") }
+            } else if extras["enabled"] != nil && !target.supportsEnabled {
                 throw AgentLibraryError.unsupportedConversion
             }
             let portable: Set<String> = source.isTOML && target.isTOML
                 ? ["enabled", "startup_timeout_sec", "tool_timeout_sec"] : ["enabled"]
             if extras.keys.contains(where: { !portable.contains($0) }) { throw AgentLibraryError.unsupportedConversion }
+            // A Vibe command is shell-split; any other agent's is one executable.
+            if (source == .mistralVibe || target == .mistralVibe) && !isPlainCommand(definition.command) {
+                throw AgentLibraryError.unsupportedConversion
+            }
+        }
+        if target == .mistralVibe, extras["auth"] != nil, !definition.headers.isEmpty {
+            // Vibe refuses top-level headers beside an `[auth]` block.
+            throw AgentLibraryError.unsupportedConversion
         }
         var fields = (existing ?? [:]).filter { !nativeKeys(target).contains($0.key) }
         fields.merge(extras) { _, new in new }
@@ -339,6 +389,15 @@ public actor AgentLibraryService {
         }
         if target == .claude || ((target == .cursor || target == .grok) && definition.transport == .sse) {
             fields["type"] = .string(definition.transport.rawValue)
+        }
+        let kept = existing?["transport"]
+        if target == .mistralVibe {
+            // Vibe's `http` and `streamable-http` are the same client; keep the user's spelling.
+            fields["transport"] = definition.transport == .stdio ? .string("stdio")
+                : kept == .string("http") ? .string("http") : .string("streamable-http")
+        } else if target == .muse {
+            if definition.transport != .stdio { fields["transport"] = .string("streamable_http") }
+            else if existing == nil || kept != nil { fields["transport"] = .string("stdio") }
         }
         return fields
     }

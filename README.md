@@ -215,8 +215,12 @@ including links to repository folders, with their source and agent availability.
 Its **MCP servers** tab edits native definitions and shares them with selected
 agents; **AGENTS.md** shows and edits shared instruction sources and their
 links. **Agents & commands** keeps subagents and slash commands once and writes
-them into each selected agent's own folder, and lists each agent's hooks
-read-only. Changes use revision checks, ownership checks, and local backups.
+them into each selected agent's own folder; hooks are shared the same way but
+only after a confirmation that shows the exact command for every agent.
+Instruction files can carry a marked block Vibe Bar manages while the rest
+stays yours, and skills and MCP servers that agents load from their own
+plugins are listed read-only. Changes use revision checks, ownership checks,
+and local backups.
 See [Agent Library](docs/agent-library.md) for the supported operations.
 
 ![Skills: one row per skill, a toggle per harness, and the install, import and discover actions](docs/screenshots/workbench-skills-light.png)
@@ -571,7 +575,9 @@ audit metadata only. Derived state stays under:
 - The Library writes only the selected MCP entries in its supported native
   config files, selected global instruction files or owned links, and
   subagent or slash-command files in the agents' own folders that it created or
-  you adopted (never a file you changed; hooks are only listed). It
+  you adopted (never a file you changed), hook entries it wrote after you
+  confirmed the exact command, and its own marked blocks in instruction
+  files. It
   preserves unrelated fields and stores private, owner-only backups under
   `~/.vibebar/agent_library/`. Inventory is read-only and does not start MCP
   servers; linked skill source trees remain under their existing owner.

@@ -35,6 +35,8 @@ struct AgentLibraryFiles: Sendable {
     static let maximumResourceBytes = 512 * 1024
     /// Taken only around writes of Claude Code's own `.claude.json`.
     var claudeLock = ClaudeConfigLock()
+    /// Taken only around writes of Vibe's own `config.toml`.
+    var vibeLock = VibeConfigLock()
 
     init(homeDirectory: URL) throws {
         guard homeDirectory.isFileURL, homeDirectory.path.hasPrefix("/"), homeDirectory.path != "/" else {
@@ -62,8 +64,12 @@ struct AgentLibraryFiles: Sendable {
     }
     var allowed: Set<String> {
         Set([Self.canonical, Self.codexOverride] + AgentLibraryTarget.allCases.map(\.mcpRelativePath)
-            + AgentLibraryTarget.allCases.compactMap(\.instructionRelativePath))
+            + AgentLibraryTarget.allCases.compactMap(\.instructionRelativePath)
+            + AgentHookFormat.writable.map(\.relativePath))
     }
+    /// The hook files written entry by entry; each is its own only allowed
+    /// destination, so a link standing in for one is never followed.
+    var hookPaths: Set<String> { Set(AgentHookFormat.writable.map(\.relativePath)) }
     var instructionPaths: Set<String> {
         Set([Self.canonical, Self.codexOverride] + AgentLibraryTarget.allCases.compactMap(\.instructionRelativePath))
     }
@@ -89,7 +95,8 @@ struct AgentLibraryFiles: Sendable {
         // A resource file is never followed through a link, not even to
         // another resource file.
         let resource = !allowed.contains(relative)
-        let allowedDestinations = resource ? [relative] : instructionPaths.contains(relative) ? instructionPaths
+        let allowedDestinations = resource || hookPaths.contains(relative) ? [relative]
+            : instructionPaths.contains(relative) ? instructionPaths
             : Set(AgentLibraryTarget.allCases.map(\.mcpRelativePath))
         var current = logical
         var visited: Set<String> = []
@@ -106,7 +113,7 @@ struct AgentLibraryFiles: Sendable {
                 return .init(logical: logical, resolved: current, data: nil, revision: revision, isSymlink: !links.isEmpty)
             }
             if (info.st_mode & S_IFMT) == S_IFLNK {
-                if resource { throw AgentLibraryError.unsafePath }
+                if resource || hookPaths.contains(relative) { throw AgentLibraryError.unsafePath }
                 guard let destination = try? FileManager.default.destinationOfSymbolicLink(atPath: current.path) else {
                     throw AgentLibraryError.ioFailure
                 }
@@ -177,8 +184,22 @@ struct AgentLibraryFiles: Sendable {
     /// while holding that lock. The lock sits beside the resolved file,
     /// which `snapshot` has already confined to the catalog. Other targets
     /// have no lock of their owner's to honour.
+    ///
+    /// Claude Code 2.1.332 saves `.claude/settings.json` under the same
+    /// proper-lockfile convention but with `realpath: false`, so that lock
+    /// is `<logical path>.lock` (the hook file is never a link here, so the
+    /// logical and resolved paths agree). Vibe rewrites `config.toml` whole
+    /// under an exclusive `flock` on a file of its own (`VibeConfigLock`).
     func targetLocked<T>(_ relative: String, _ body: () throws -> T) throws -> T {
-        guard relative == AgentLibraryTarget.claude.mcpRelativePath else { return try body() }
+        if relative == AgentLibraryTarget.mistralVibe.mcpRelativePath {
+            let resolved = try snapshot(relative).resolved
+            _ = try self.relative(resolved)
+            try ancestors(resolved.deletingLastPathComponent(), create: false)
+            return try vibeLock.withLock(file: resolved, files: self, body)
+        }
+        guard relative == AgentLibraryTarget.claude.mcpRelativePath || relative == AgentHookFormat.claude.relativePath else {
+            return try body()
+        }
         let resolved = try snapshot(relative).resolved
         _ = try self.relative(resolved)
         try ancestors(resolved.deletingLastPathComponent(), create: false)

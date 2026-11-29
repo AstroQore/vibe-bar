@@ -3,7 +3,7 @@ import Foundation
 import VibeBarCore
 
 enum LibraryResourceKind: String, CaseIterable, Identifiable {
-    case mcp, instructions, resources, hooks
+    case mcp, instructions, resources, hooks, hookLibrary, blocks, provided
     var id: String { rawValue }
 }
 
@@ -60,6 +60,32 @@ final class AgentLibraryManagerModel: ObservableObject {
     @Published private(set) var hookEntries: [String: [AgentHookEntry]] = [:]
     @Published var resourceEditor: LibraryResourceDraft?
     @Published var pendingResourceDelete: AgentResourceGroup?
+    /// The Library's own hooks and where each is written.
+    @Published var hookLibrary: AgentHookLibraryInventory?
+    @Published var hookEditor: LibraryHookDraft?
+    /// The share or withdrawal waiting for the user's explicit confirmation.
+    @Published var hookPlan: AgentHookPlan?
+    @Published var pendingHookDelete: AgentHookGroup?
+    /// Managed blocks in instruction files, grouped by block id once per read.
+    @Published var blockFiles: [AgentManagedBlockFile] = [] {
+        didSet {
+            var groups: [String: [AgentManagedBlockFile]] = [:]
+            for file in blockFiles { for block in file.blocks { groups[block.blockID, default: []].append(file) } }
+            blockGroups = groups.keys.sorted().map { ($0, groups[$0]!) }
+        }
+    }
+    @Published private(set) var blockGroups: [(id: String, files: [AgentManagedBlockFile])] = []
+    @Published var blockEditor: LibraryBlockDraft?
+    /// What agents load on their own (bundled folders, plugins); read only.
+    @Published var provided: AgentProvidedInventory? {
+        didSet {
+            // Built-in skills are already the Skills page's built-in rows.
+            providedSkills = (provided?.skills ?? []).filter { $0.origin != .builtIn }
+            providedServers = provided?.mcpServers ?? []
+        }
+    }
+    @Published private(set) var providedSkills: [AgentProvidedItem] = []
+    @Published private(set) var providedServers: [AgentProvidedItem] = []
     private let serviceResult: Result<AgentLibraryService, Error>
     var service: AgentLibraryService { get throws { try serviceResult.get() } }
 
@@ -74,6 +100,9 @@ final class AgentLibraryManagerModel: ObservableObject {
             case .instructions: instructions = try await service.instructionInventory()
             case .resources: resources = try await service.resourceInventory()
             case .hooks: hooks = try await service.hookInventory()
+            case .hookLibrary: hookLibrary = try await service.hookLibraryInventory()
+            case .blocks: blockFiles = try await service.managedBlockInventory()
+            case .provided: provided = try await service.agentProvidedInventory()
             }
         } catch { message = Self.message(for: error) }
     }
@@ -309,8 +338,10 @@ final class AgentLibraryManagerModel: ObservableObject {
         case .unsupportedTOML: L10n.Workbench.Library.Error.unsupportedTOML
         case .ambiguousDefinition: L10n.Workbench.Library.Error.ambiguousDefinition
         case .invalidReceipt: L10n.Workbench.Library.Error.invalidReceipt
-        // No catalogue key yet: the generic failure line carries the code.
-        case .targetBusy: L10n.Workbench.Library.failed(code: code)
+        case .targetBusy: LibraryResourceCopy.errorTargetBusy
+        case .stillShared: LibraryResourceCopy.errorStillShared
+        case .confirmationMismatch: LibraryResourceCopy.errorConfirmationMismatch
+        case .corruptMarkers: LibraryResourceCopy.errorCorruptMarkers
         }
     }
 }
@@ -324,6 +355,8 @@ extension AgentLibraryTarget {
         case .gemini: "Gemini CLI"
         case .grok: "Grok Build"
         case .antigravity: SkillAppTarget.antigravity.displayName
+        case .mistralVibe: SkillAppTarget.mistralVibe.displayName
+        case .muse: SkillAppTarget.muse.displayName
         }
     }
 }

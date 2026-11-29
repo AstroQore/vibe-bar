@@ -24,8 +24,10 @@ when to read a real home and expose a mutation to the user.
 | Claude Code | `.claude.json`, `mcpServers` | `.claude/CLAUDE.md` |
 | Cursor | `.cursor/mcp.json`, `mcpServers` | No verified file; unsupported |
 | Gemini CLI | `.gemini/settings.json`, `mcpServers` | `.gemini/GEMINI.md` |
-| Grok Build | `.grok/config.toml`, `mcp_servers` tables | Uses Claude compatibility; no separate file |
+| Grok Build | `.grok/config.toml`, `mcp_servers` tables | `.grok/AGENTS.md` (also reads `.claude/CLAUDE.md` while `compat.claude.agents` is on) |
 | Antigravity | `.gemini/config/mcp_config.json`, `mcpServers` | Reads Gemini CLI's `.gemini/GEMINI.md`; no separate file |
+| Mistral Vibe | `.vibe/config.toml`, `[[mcp_servers]]` array tables | `.vibe/AGENTS.md` |
+| Muse Code | `.config/muse/settings.json`, `mcpServers` | No own user rules file could be confirmed; unsupported |
 
 Antigravity's MCP file is shared by the desktop app and the `agy` CLI. The
 legacy `.gemini/antigravity/mcp_config.json` is outside the allowlist: it is
@@ -138,6 +140,39 @@ with different values are ambiguous and read-only), a write always emits
 `unsupportedTransport` — reported up front in `unsupportedTargets` — rather
 than written as HTTP. Grok's confirmed server-name rules apply to new definitions and
 sharing; invalid existing rows remain readable and deletable.
+
+Mistral Vibe 3.1.4 (`vibe/core/config/models.py`) keeps a list of servers:
+each `[[mcp_servers]]` element has `name`, a required `transport`
+(`stdio`, `http` or `streamable-http` — both HTTP spellings use the same
+Streamable HTTP client, so a write keeps the user's spelling and new ones
+say `streamable-http`; there is no SSE), `command` (a string Vibe splits with
+shell rules), `args`, `env`, `url`, legacy top-level `headers` or an
+`[mcp_servers.auth]` block, and Vibe-only fields (`startup_timeout_sec`,
+`tool_timeout_sec`, `disabled`, `prompt`…). The TOML editor's array-table
+mode keys elements by their `name`, attaches `[mcp_servers.<key>]` sub-tables
+to the element above them, edits only the named element's lines, appends a
+new element at the end and removes an element with its sub-tables. A plain
+`[mcp_servers.<name>]` table, `[mcp_servers]`, a nested array or a nameless
+or repeated name makes the file read-only (`unsupportedTOML` /
+`ambiguousDefinition`). Only a command made of shell-safe characters moves
+between Vibe and another agent (`unsupportedConversion` otherwise), a name
+must already be Vibe's normal form (`normalize_mcp_server_name`), and
+`headers` beside an `auth` block is refused. Vibe rewrites `config.toml`
+whole under an exclusive `flock` on
+`.vibe/locks/config/<first 32 hex of SHA-256(resolved path)>.lock`;
+`VibeConfigLock` takes the same lock (5 s, then `targetBusy`) when that
+folder exists, creating the lock file as Vibe does, and takes none when it
+does not.
+
+Muse Code 1.4.25 (`muse mcp add --user` writes `mcpServers` in
+`~/.config/muse/settings.json`; the binary's `McpServerSettings` has
+`enabled`, `mode`, `transport` = `stdio` | `streamable_http`, `command`,
+`args`, `env`, `framing`, `url`, `headers`). A missing `transport` reads as
+stdio; a write sets it explicitly for new entries; SSE is refused. Muse-only
+fields stay with Muse. Muse keeps a `.settings.json.lock` beside the file,
+but its locking protocol could not be confirmed, so no lock is taken: a
+Muse write is the usual re-read, revision check and atomic rename, and a
+save Muse makes in the same instant can still be lost (it is backed up).
 
 Equal-semantics fields `enabled`, `startup_timeout_sec` and
 `tool_timeout_sec` can move between Codex and Grok. Explicit
@@ -262,26 +297,157 @@ at 4,000 bytes, and a save that would make `resources.json` larger than the
 4 MiB `readStorage` accepts is refused as `oversizedFile` before anything is
 written, so the store can always be read, edited and deleted from.
 
-## Hooks (read-only)
+## Hooks
 
-`hookInventory()` reads `.claude/settings.json` (`hooks.<Event>` groups with
-a `matcher` and nested `hooks`), `.codex/hooks.json` (the same shape) and
-`.cursor/hooks.json` (handlers listed flat per event) through
-`AgentLibraryFiles.readOnly`, which is outside every allowlist: no write,
-backup or restore reaches these files and nothing listed is run. Each entry
-carries event, matcher, handler type, timeout and a summary passed through
-`redactHookText` (`VisibleSecretRedactor`, `*KEY|TOKEN|SECRET|PASSWORD*=`
-assignments, `--token`-style flags, `SafeLog.sanitize`, 200 characters).
-Hooks declared in Codex's `config.toml`, Grok's `~/.grok/hooks/` and
-`config.toml`, plugins and managed settings are not listed.
+```swift
+let found = await library.hookInventory()            // every entry, redacted
+let hooks = await library.hookLibraryInventory()     // the Library's own
+let plan = try await library.planHookShare(id: "hook:notify", targets: [.claude, .codex])
+let result = try await library.applyHookPlan(plan)   // only after the user confirmed `plan`
+```
 
-Hooks are not written because sharing one installs a shell command another
-agent will run on its own: event names do not map one-to-one (Cursor's
-`beforeShellExecution` against `PreToolUse` with a matcher), Codex runs only
-hooks the user has trusted, and Claude Code rewrites `settings.json` itself
-with no lock convention found in its binary (`.claude.json` has one;
-`settings.json` does not), so a per-entry write would need its own
-reviewed design.
+`hookInventory()` lists every entry in `.claude/settings.json`
+(`hooks.<Event>` groups with a `matcher` and nested `hooks`),
+`.codex/hooks.json` (the same shape) and `.cursor/hooks.json` (handlers flat
+per event, a numeric `version`), read through `AgentLibraryFiles.readOnly`.
+Each entry carries event, matcher, handler type, timeout and a summary
+passed through `redactHookText` (`VisibleSecretRedactor`,
+`*KEY|TOKEN|SECRET|PASSWORD*=` assignments, `--token`-style flags,
+`SafeLog.sanitize`, 200 characters). Hooks declared in Codex's
+`config.toml`, Grok's `~/.grok/hooks/` and `config.toml`, plugins and
+managed settings are not listed.
+
+**Definitions** (`hooks.json` in the Library store) hold a name
+(`validName`), an event, an optional matcher, the command (at most 16 KiB,
+no control characters other than tab and newline) and an optional timeout
+(1–86 400 s). A portable event takes no matcher, since each agent names its
+tools differently; an agent's own event (`claude:PermissionRequest`) is
+shared with that agent only, must be one it runs, and keeps its matcher
+verbatim.
+
+| Portable | Claude Code | Codex | Cursor |
+| --- | --- | --- | --- |
+| `turn-end` | `Stop` | `Stop` | `stop` |
+| `before-tool` | `PreToolUse` | `PreToolUse` | `preToolUse` |
+| `after-tool` | `PostToolUse` | `PostToolUse` | `postToolUse` |
+| `prompt` | `UserPromptSubmit` | `UserPromptSubmit` | `beforeSubmitPrompt` |
+| `session-start` | `SessionStart` | `SessionStart` | `sessionStart` |
+
+Claude Code and Codex get `{"hooks": [{"type": "command", "command", "timeout"?}],
+"matcher"?}` appended to the event's list; Cursor gets
+`{"command", "timeout"?, "matcher"?}` (seconds — cursor-agent multiplies by
+1000), and a new Cursor file starts as `{"version": 1, "hooks": {…}}`. A
+Cursor file without a numeric `version` is already rejected by Cursor and is
+not repaired (`invalidDocument`). JSON files are re-encoded the way the
+other JSON targets are (sorted keys, pretty-printed, integers exact). Grok
+Build (`[[hooks.<Event>]]` tables in `config.toml`), Gemini CLI (not
+installed) and Antigravity (`hooks.json` named hooks) could not be checked
+against an installed copy and receive none.
+
+**Confirmation.** Saving a definition writes no agent file. A share or
+withdrawal is planned first; an `AgentHookPlanItem` carries the agent, the
+absolute path, the action (`add`, `update`, `remove`, `unchanged`,
+`reuse`), the native event, matcher, raw command, timeout, the file
+revision, `alsoRunBy` (cursor-agent also runs Claude Code's user hooks,
+skipping one whose event and command it already has) and
+`needsCodexReview`. `applyHookPlan` plans again from the current files and
+store and refuses the whole plan with `confirmationMismatch` unless the
+digest is identical, so what is written is exactly what was shown. There is
+no remembered approval.
+
+**Ownership.** `hook_projections.json` records agent, name, native event and
+the SHA-256 of the entry object as written. An entry is found by that
+fingerprint, never by position. A user entry equal to the definition is
+reused without being claimed; an entry no longer equal to its receipt is the
+user's (`projectionModified`) and is neither updated nor removed. Updates
+replace the owned entry in place (moving it when the event changed);
+removal deletes only it, dropping an event list left empty. Every write
+withdraws the old receipt first, backs up the file and publishes the new
+receipt only afterwards; a whole-file `restoreBackup` withdraws every hook
+receipt for that agent. A definition is deleted only once no agent holds a
+Library copy (`stillShared`).
+
+**Codex trust.** Codex 0.172.0 runs a `hooks.json` hook only after the user
+trusts it: trust lives in `config.toml` as
+`[hooks.state."<hooks.json path>:<snake_event>:<group>:<handler>"]` with a
+`trusted_hash`, and at start Codex asks "Hooks need review" for new or
+changed hooks. The Library never writes that table. It reads only its table
+headers: an owned entry with no record at its position is `awaitingReview`
+("written, waiting for your approval in Codex"), one with a record is
+`reviewRecorded` — Codex still compares the hash, which Vibe Bar cannot
+check. Removing an entry from the middle of a list shifts the positions of
+later ones, so Codex asks for those again (it fails closed).
+
+**Claude Code's settings lock.** Claude Code 2.1.332 saves user settings
+through `updateSettingsForSource` under proper-lockfile on
+`<settings.json path>.lock` (`realpath: false`, stale after 10 s), waiting up
+to 500 ms and then writing without the lock ("no lock on … writing without
+it"). `ClaudeConfigLock` takes the same lock around every
+`.claude/settings.json` write and restore, so the re-read, revision check and
+rename cannot interleave with a save that honours it; the residual risk is a
+Claude Code save that gives up waiting while the Library holds the lock for
+longer than 500 ms, which the short critical section is designed to avoid.
+
+## Managed blocks
+
+```swift
+try await library.upsertManagedBlock(file: .agent(.claude), id: "memory", content: text, expectedRevision: rev)
+try await library.removeManagedBlock(file: .agent(.claude), id: "memory", expectedRevision: rev)
+```
+
+A block is the lines between `<!-- vibebar:begin <id> -->` and
+`<!-- vibebar:end <id> -->`, each alone on its line, with an id matching
+`^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$`, in any instruction target
+(`AgentInstructionFile.canonical` or an agent's own file). A content line
+that looks like a marker — `<!--`, optional spaces and backslashes, then
+`vibebar:` in any case — gets one more backslash before `vibebar:` and loses
+it on read, so content can never open, close or fake a block. A file with
+any broken marker (a near-miss spelling, upper-case id, duplicate, unmatched
+or nested pair) has no blocks: every write is refused with `corruptMarkers`
+and the inventory flags it.
+
+Insert appends after one blank line and ends the file with a newline;
+update replaces only the lines between the markers; remove drops both
+markers and the blank line insert added, restoring the original bytes
+(including a missing final newline, recorded in the receipt). The file's
+line ending (CRLF or LF) is kept and content is normalised to it. A missing
+file is created; removing the only block leaves an empty file.
+`managed_blocks.json` records the resolved file, the id and the SHA-256 of
+the escaped body. A block without a receipt is someone else's
+(`sameNameConflict`); one whose body changed is the user's
+(`projectionModified`). An agent file that links to the shared source is
+written through — the block lands in the shared file, `affectedTargets`
+names every agent reading it (link readers, `instructionReaders`,
+compatibility readers) — and the link is never replaced. A whole-file
+instruction restore withdraws that file's block receipts. These calls never
+touch `.claude.json`, so Claude's config lock is not involved.
+
+## What agents load on their own
+
+`agentProvidedInventory()` lists skills and MCP servers an agent loads
+itself, never written, shared, edited or adopted. `AgentProvidedItem` has no
+revision or operation token; its fields are kind, agent, name, description
+(skills), origin (`builtIn` or `plugin(<install name>)`), transport
+(servers), path and the plugin's on/off state when the agent records one.
+Server entries are reduced to the keys that decide the transport before
+anything else happens; URLs, commands, headers, env and tokens are not
+kept.
+
+| Agent | Install record | Plugin layout |
+| --- | --- | --- |
+| Claude Code | `.claude/plugins/installed_plugins.json` v2, user-scope `installPath` inside `.claude/plugins/`; `enabledPlugins` in `.claude/settings.json` | `.claude-plugin/plugin.json` (`skills`), `skills/<name>/SKILL.md`, `.mcp.json` or manifest `mcpServers` |
+| Codex | `[plugins."<name>@<marketplace>"]` in `.codex/config.toml` (`enabled`) | newest of `.codex/plugins/cache/<marketplace>/<name>/<version>/`, `.codex-plugin/plugin.json` `skills` / `mcpServers` paths |
+| Antigravity | folders under `.gemini/config/plugins/`, `.gemini/antigravity/builtin/plugins/`, `.gemini/antigravity-cli/builtin/plugins/` | `plugin.json`, `skills/<name>/SKILL.md`, `mcp_config.json` (`mcpServers`) |
+
+Antigravity's bundled skills (`.gemini/antigravity/builtin/skills`,
+`.gemini/antigravity-cli/builtin/skills`) are listed with origin `builtIn`
+and are also the Skills page's built-in rows. Paths an agent recorded
+outside its own plugin folder, links and `..` are ignored; reads go through
+`readOnly` / `readOnlyDirectory`, which refuse linked ancestors. None of
+these files is in any allowlist. Not listed: Muse Code's bundled skills
+(several variant folders per bundle whose active one could not be
+confirmed), Cursor extensions (no skill or MCP declaration found in the
+installed extensions), Grok and Vibe plugins (not checked).
 
 ## Sources and boundaries
 
@@ -310,6 +476,16 @@ Native contracts checked on 2026-09-30:
   and `.claude/commands`, workspace-only subagents, `~/.cursor/hooks.json`).
 - [Codex global instructions](https://learn.chatgpt.com/docs/agent-configuration/agents-md):
   non-empty override precedence.
+- Hooks, blocks, agent-provided content and the Vibe / Muse / Grok targets,
+  checked locally on 2026-11-30 against Claude Code 2.1.332 (binary: hook
+  events, the settings lock, plugin records), Codex CLI 0.172.0 (binary:
+  hook events and trust table; plugin cache layout), cursor-agent 2026.09.18
+  (bundle: hook steps, Claude event mapping, `version` validation, Claude
+  user hooks with command de-duplication), Mistral Vibe 3.1.4 (installed
+  Python package: MCP models, config lock, `$VIBE_HOME/AGENTS.md`), Muse
+  Code 1.4.25 (`muse mcp --help`, binary settings fields), Grok Build 1.0.92
+  (bundled user guide: `~/.grok/AGENTS.md`, `compat.claude.agents`) and
+  Antigravity's bundled plugin skill.
 
 No network handshake was performed. `AgentLibraryError` provides stable
 internal codes; the UI supplies localized copy. This Core patch changes no

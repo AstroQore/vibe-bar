@@ -1,9 +1,10 @@
 import Foundation
 
-/// Hooks make an agent run shell commands on its own events, so the Library
-/// only lists them: no write, share, backup or restore reaches these files,
-/// and nothing listed is ever executed. Command text is redacted before it
-/// leaves this file.
+/// Hooks make an agent run shell commands on its own events. This inventory
+/// lists every entry already in the agents' hook files, whoever wrote it,
+/// without executing anything; command text is redacted before it leaves
+/// this file. The Library's own hooks are written entry by entry, only
+/// after an explicit confirmation, in `AgentLibraryHookWrites.swift`.
 public struct AgentHookSource: Sendable, Identifiable {
     public let target: AgentLibraryTarget
     public let path: String
