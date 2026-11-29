@@ -44,6 +44,7 @@ extension AgentLibraryTarget {
         case .cursor: .cursor
         case .gemini: .gemini
         case .grok: .grok
+        case .antigravity: .antigravity
         }
     }
 }
