@@ -19,6 +19,11 @@ public actor QuotaCacheWriter {
     private let throttleInterval: TimeInterval
     private let write: @Sendable (AccountQuota) throws -> Void
     private let remove: @Sendable (String) throws -> Void
+    private let sweepLeftovers: @Sendable () -> Void
+    /// The leftover sweep runs once per process, before the first write —
+    /// one directory listing, here on the writer's executor rather than at
+    /// launch on the main actor.
+    private var hasSweptLeftovers = false
 
     private var lastWrittenAt: [String: Date] = [:]
     private var pending: [String: AccountQuota] = [:]
@@ -27,11 +32,13 @@ public actor QuotaCacheWriter {
     public init(
         throttleInterval: TimeInterval = 15,
         write: @escaping @Sendable (AccountQuota) throws -> Void = { try QuotaCacheStore.save($0) },
-        remove: @escaping @Sendable (String) throws -> Void = { try QuotaCacheStore.delete(accountId: $0) }
+        remove: @escaping @Sendable (String) throws -> Void = { try QuotaCacheStore.delete(accountId: $0) },
+        sweepLeftovers: @escaping @Sendable () -> Void = { QuotaCacheStore.sweepAtomicWriteLeftovers() }
     ) {
         self.throttleInterval = throttleInterval
         self.write = write
         self.remove = remove
+        self.sweepLeftovers = sweepLeftovers
     }
 
     public func save(_ quota: AccountQuota, now: Date = Date()) {
@@ -71,6 +78,10 @@ public actor QuotaCacheWriter {
     // MARK: - Private
 
     private func persist(_ quota: AccountQuota, now: Date) {
+        if !hasSweptLeftovers {
+            hasSweptLeftovers = true
+            sweepLeftovers()
+        }
         do {
             try write(quota)
         } catch {

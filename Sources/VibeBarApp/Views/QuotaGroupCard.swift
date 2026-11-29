@@ -247,6 +247,10 @@ struct QuotaGroupCard: View {
             } else {
                 ForEach(module.rows) { row in
                     self.row(for: row)
+                        // The last reading of an account that needs signing
+                        // in again is context, not its state; the header's
+                        // warning says what is wrong.
+                        .opacity(needsAccountAction(row.accountId) ? 0.5 : 1)
                 }
                 groupHistoryChart
             }
@@ -332,9 +336,13 @@ struct QuotaGroupCard: View {
                 }
             }
             if let warning = providerFreshnessWarning {
-                Label(scopedWarning(warning.label), systemImage: "clock.badge.exclamationmark")
+                Label(
+                    scopedWarning(warning.label),
+                    systemImage: warning.requiresAction
+                        ? "exclamationmark.triangle.fill" : "clock.badge.exclamationmark"
+                )
                     .font(.system(size: max(9, density.subtitleFontSize - 1), weight: .medium))
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(warning.requiresAction ? .red : .orange)
                     .fixedSize(horizontal: false, vertical: true)
                     .help(warning.help)
             }
@@ -414,8 +422,17 @@ struct QuotaGroupCard: View {
             lastAttemptAt: quotaService.lastAttemptedByAccount[accountId],
             errorMessage: quotaService.lastErrorByAccount[accountId]?.userFacingMessage,
             staleAfter: TimeInterval(max(300, settingsStore.settings.refreshIntervalSeconds * 2)),
+            errorRequiresAction: quotaService.lastErrorByAccount[accountId]?.isCredentialState ?? false,
             now: now
         )
+    }
+
+    /// Whether a row's account is in an account-class failure. One dictionary
+    /// lookup per row; `QuotaService` keeps these errors out for its grace
+    /// period after a success, so one that is present is current.
+    private func needsAccountAction(_ accountId: String?) -> Bool {
+        guard let accountId else { return false }
+        return quotaService.lastErrorByAccount[accountId]?.isCredentialState ?? false
     }
 
     /// The account exists before the provider is connected — the

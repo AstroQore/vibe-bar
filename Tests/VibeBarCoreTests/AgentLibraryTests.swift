@@ -31,12 +31,13 @@ final class AgentLibraryTests: XCTestCase {
 
     func testInventoryHasNoWritesAndNoInventedInstructionTargets() async throws {
         let inventory = await service.mcpInventory()
-        XCTAssertEqual(inventory.files.count, 5)
+        XCTAssertEqual(inventory.files.count, 6)
         XCTAssertTrue(inventory.files.allSatisfy { $0.status == .missing && $0.revision == "missing" })
         XCTAssertTrue(inventory.definitions.isEmpty)
         let instructions = await service.instructionInventory()
-        XCTAssertEqual(instructions.count, 6)
+        XCTAssertEqual(instructions.count, 7)
         XCTAssertEqual(instructions.first { $0.target == .cursor }?.status, .unsupported)
+        XCTAssertEqual(instructions.first { $0.target == .antigravity }?.status, .unsupported)
         XCTAssertEqual(instructions.first { $0.target == .grok }?.status, .unsupported)
         XCTAssertFalse(FileManager.default.fileExists(atPath: home.appendingPathComponent(".vibebar").path))
     }
@@ -903,3 +904,298 @@ final class AgentLibraryTests: XCTestCase {
         XCTAssertEqual(tool.states[.cursor], .shared(managed: false))
     }
 }
+
+// MARK: - Antigravity
+
+extension AgentLibraryTests {
+    static let antigravityPath = ".gemini/config/mcp_config.json"
+    func json(_ path: String) throws -> [String: AgentLibraryValue] {
+        try JSONDecoder().decode([String: AgentLibraryValue].self, from: Data(text(path).utf8))
+    }
+    func server(_ path: String, _ name: String) throws -> [String: AgentLibraryValue] {
+        try XCTUnwrap(json(path)["mcpServers"]?.object?[name]?.object)
+    }
+
+    func testAntigravityParsesStdioURLAndLegacyServerURL() async throws {
+        try write(Self.antigravityPath, #"{"mcpServers":{"local":{"command":"synthetic-tool","args":["a"],"env":{"K":"synthetic-env"}},"remote":{"url":"https://example.invalid/mcp","headers":{"Authorization":"synthetic-header"}},"legacy":{"serverUrl":"https://example.invalid/legacy"}}}"#)
+        let inventory = await service.mcpInventory()
+        let rows = Dictionary(uniqueKeysWithValues: inventory.definitions.filter { $0.target == .antigravity }.map { ($0.name, $0) })
+        XCTAssertEqual(rows["local"]?.transport, .stdio)
+        XCTAssertEqual(rows["remote"]?.transport, .http)
+        XCTAssertEqual(rows["legacy"]?.transport, .http)
+        XCTAssertTrue(rows.values.allSatisfy { $0.status == .ready })
+        let rev = try await revision(.antigravity)
+        let remote = try await service.readMCPDefinition(target: .antigravity, name: "remote", expectedRevision: rev).definition
+        XCTAssertEqual(remote.url, "https://example.invalid/mcp")
+        XCTAssertEqual(remote.headers, ["Authorization": "synthetic-header"])
+        let legacy = try await service.readMCPDefinition(target: .antigravity, name: "legacy", expectedRevision: rev).definition
+        XCTAssertEqual(legacy.url, "https://example.invalid/legacy")
+        let local = try await service.readMCPDefinition(target: .antigravity, name: "local", expectedRevision: rev).definition
+        XCTAssertEqual(local.args, ["a"]); XCTAssertEqual(local.environment, ["K": "synthetic-env"])
+    }
+
+    func testAntigravityEditWritesURLOnlyAndPreservesUnknownContent() async throws {
+        try write(Self.antigravityPath, #"{"userTop":{"keep":1},"mcpServers":{"legacy":{"serverUrl":"https://example.invalid/legacy","headers":{"X":"synthetic-a"},"disabledTools":["t"]},"other":{"command":"untouched"}}}"#)
+        let rev = try await revision(.antigravity)
+        var edit = try await service.readMCPDefinition(target: .antigravity, name: "legacy", expectedRevision: rev).definition
+        edit.headers["Y"] = "synthetic-b"
+        let result = try await service.saveMCPDefinition(target: .antigravity, definition: edit, expectedRevision: rev, replaceExisting: true)
+        XCTAssertEqual(result.changed, [.antigravity])
+        let written = try server(Self.antigravityPath, "legacy")
+        XCTAssertEqual(written["url"], .string("https://example.invalid/legacy"))
+        XCTAssertNil(written["serverUrl"]); XCTAssertNil(written["type"]); XCTAssertNil(written["httpUrl"])
+        XCTAssertEqual(written["headers"]?.stringMap, ["X": "synthetic-a", "Y": "synthetic-b"])
+        XCTAssertEqual(written["disabledTools"], .array([.string("t")]))
+        XCTAssertEqual(try json(Self.antigravityPath)["userTop"]?.object?["keep"], .integer(1))
+        XCTAssertEqual(try server(Self.antigravityPath, "other")["command"], .string("untouched"))
+        // Differing url and serverUrl are ambiguous: readable, not editable.
+        try write(Self.antigravityPath, #"{"mcpServers":{"both":{"url":"https://example.invalid/a","serverUrl":"https://example.invalid/b"}}}"#)
+        let both = await service.mcpInventory().definitions.first { $0.name == "both" }
+        XCTAssertEqual(both?.transport, .unknown)
+    }
+
+    func testRemoteAndStdioShareIntoAndOutOfAntigravityWithNativeFields() async throws {
+        try write(".codex/config.toml", #"""
+        [mcp_servers.remote]
+        url = "https://example.invalid/mcp"
+        http_headers = { Authorization = "synthetic-header-secret" }
+        """#)
+        let result = try await service.shareMCPDefinition(source: .codex, name: "remote", sourceRevision: revision(.codex),
+                                                         targets: [.antigravity: "missing"])
+        XCTAssertEqual(result.changed, [.antigravity]); XCTAssertTrue(result.problems.isEmpty)
+        // Missing `.gemini/config` is created like every other target's folder.
+        let attributes = try FileManager.default.attributesOfItem(atPath: home.appendingPathComponent(".gemini/config").path)
+        XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o700)
+        let written = try server(Self.antigravityPath, "remote")
+        XCTAssertEqual(Set(written.keys), ["url", "headers"])
+        XCTAssertEqual(written["headers"]?.stringMap, ["Authorization": "synthetic-header-secret"])
+        XCTAssertTrue(try text(Self.antigravityPath).contains("https://example.invalid/mcp"))
+        let rows = await service.mcpInventory().definitions.filter { $0.name == "remote" }
+        XCTAssertEqual(Set(rows.first { $0.target == .codex }?.matchingTargets ?? []), [.antigravity])
+        XCTAssertEqual(rows.first { $0.target == .antigravity }?.projectionOwned, true)
+
+        let out = try await service.shareMCPDefinition(source: .antigravity, name: "remote", sourceRevision: revision(.antigravity),
+                                                      targets: [.gemini: "missing", .claude: "missing"])
+        XCTAssertTrue(out.problems.isEmpty)
+        XCTAssertEqual(try server(".gemini/settings.json", "remote")["httpUrl"], .string("https://example.invalid/mcp"))
+        XCTAssertEqual(try server(".claude.json", "remote")["type"], .string("http"))
+
+        try write(".cursor/mcp.json", #"{"mcpServers":{"tool":{"command":"synthetic-tool","args":["x"]}}}"#)
+        let stdio = try await service.shareMCPDefinition(source: .cursor, name: "tool", sourceRevision: revision(.cursor),
+                                                        targets: [.antigravity: revision(.antigravity)])
+        XCTAssertTrue(stdio.problems.isEmpty)
+        XCTAssertEqual(try server(Self.antigravityPath, "tool"), ["command": .string("synthetic-tool"), "args": .array([.string("x")])])
+    }
+
+    func testSSEIsNeverWrittenIntoAntigravity() async throws {
+        try write(".claude.json", #"{"mcpServers":{"sse":{"type":"sse","url":"https://example.invalid/sse"}}}"#)
+        try write(".gemini/settings.json", #"{"mcpServers":{"gsse":{"url":"https://example.invalid/gemini-sse"}}}"#)
+        let inventory = await service.mcpInventory()
+        for name in ["sse", "gsse"] {
+            let row = try XCTUnwrap(inventory.definitions.first { $0.name == name })
+            XCTAssertEqual(row.transport, .sse)
+            XCTAssertEqual(row.unsupportedTargets[.antigravity], AgentLibraryError.unsupportedTransport.code)
+        }
+        let group = try XCTUnwrap(AgentMCPGroup.groups(inventory).first { $0.name == "sse" })
+        XCTAssertEqual(group.states[.antigravity], .unavailable(code: AgentLibraryError.unsupportedTransport.code))
+        let shared = try await service.shareMCPDefinition(source: .claude, name: "sse", sourceRevision: revision(.claude),
+                                                         targets: [.antigravity: "missing"])
+        XCTAssertTrue(shared.changed.isEmpty)
+        XCTAssertEqual(shared.problems.first?.code, AgentLibraryError.unsupportedTransport.code)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home.appendingPathComponent(Self.antigravityPath).path))
+        await expect(.unsupportedTransport) {
+            _ = try await self.service.saveMCPDefinition(target: .antigravity,
+                definition: .init(name: "direct", transport: .sse, url: "https://example.invalid/sse"), expectedRevision: "missing")
+        }
+    }
+
+    func testAntigravityReceiptOwnershipNeverOverwritesUserEdits() async throws {
+        try write(".claude.json", #"{"mcpServers":{"tool":{"command":"v1","args":[]}}}"#)
+        _ = try await service.shareMCPDefinition(source: .claude, name: "tool", sourceRevision: revision(.claude),
+                                                 targets: [.antigravity: "missing"])
+        // The owned, unchanged copy follows a source edit.
+        try write(".claude.json", #"{"mcpServers":{"tool":{"command":"v2","args":[]}}}"#)
+        let update = try await service.shareMCPDefinition(source: .claude, name: "tool", sourceRevision: revision(.claude),
+                                                         targets: [.antigravity: revision(.antigravity)])
+        XCTAssertEqual(update.changed, [.antigravity])
+        XCTAssertEqual(try server(Self.antigravityPath, "tool")["command"], .string("v2"))
+        // A user's edit withdraws that permission.
+        try write(Self.antigravityPath, #"{"mcpServers":{"tool":{"command":"user-edit","args":[]}}}"#)
+        try write(".claude.json", #"{"mcpServers":{"tool":{"command":"v3","args":[]}}}"#)
+        let refused = try await service.shareMCPDefinition(source: .claude, name: "tool", sourceRevision: revision(.claude),
+                                                          targets: [.antigravity: revision(.antigravity)])
+        XCTAssertEqual(refused.problems.first?.code, AgentLibraryError.sameNameConflict.code)
+        XCTAssertEqual(try server(Self.antigravityPath, "tool")["command"], .string("user-edit"))
+        let owned = await service.mcpInventory().definitions.first { $0.target == .antigravity }?.projectionOwned
+        XCTAssertEqual(owned, false)
+    }
+
+    func testAntigravityBackupRestoreReturnsOriginalBytes() async throws {
+        let original = #"{"marker":1,"mcpServers":{"one":{"serverUrl":"https://example.invalid/old"}}}"#
+        try write(Self.antigravityPath, original)
+        let saved = try await service.saveMCPDefinition(target: .antigravity,
+            definition: .init(name: "one", transport: .http, url: "https://example.invalid/new"),
+            expectedRevision: revision(.antigravity), replaceExisting: true)
+        let backup = try XCTUnwrap(saved.backups.first)
+        let restored = try await service.restoreBackup(id: backup.id, expectedRevision: revision(.antigravity))
+        XCTAssertEqual(restored.changed, [.antigravity])
+        XCTAssertEqual(try text(Self.antigravityPath), original)
+    }
+
+    func testAntigravityPathAllowlistAndSharedGeminiInstructions() async throws {
+        let files = try AgentLibraryFiles(homeDirectory: home)
+        XCTAssertTrue(files.allowed.contains(".gemini/config/mcp_config.json"))
+        XCTAssertFalse(files.allowed.contains(".gemini/antigravity/mcp_config.json"))
+        XCTAssertFalse(files.allowed.contains(".gemini/config/GEMINI.md"))
+        XCTAssertEqual(files.allowed.count, 2 + AgentLibraryTarget.allCases.count
+            + AgentLibraryTarget.allCases.compactMap(\.instructionRelativePath).count)
+        XCTAssertThrowsError(try files.url(".gemini/antigravity/mcp_config.json"))
+        // The legacy file is neither read nor followed.
+        try write(".gemini/antigravity/mcp_config.json", #"{"mcpServers":{"legacy":{"command":"synthetic"}}}"#)
+        let legacy = await service.mcpInventory().definitions
+        XCTAssertTrue(legacy.isEmpty)
+        try link(Self.antigravityPath, to: "../antigravity/mcp_config.json")
+        let linked = await service.mcpInventory().files.first { $0.target == .antigravity }?.status
+        XCTAssertEqual(linked, .unsafe)
+        // One instruction file, read by both agents; no second row or receipt.
+        XCTAssertNil(AgentLibraryTarget.antigravity.instructionRelativePath)
+        XCTAssertEqual(AgentLibraryTarget.antigravity.instructionHost, .gemini)
+        XCTAssertEqual(AgentLibraryTarget.gemini.instructionReaders, [.gemini, .antigravity])
+        XCTAssertEqual(AgentLibraryTarget.claude.instructionReaders, [.claude])
+        let states = AgentLibraryShareState.instructionStates(await service.instructionInventory())
+        XCTAssertEqual(Set(states.keys), [.codex, .claude, .gemini])
+    }
+}
+
+// MARK: - Claude Code configuration lock
+
+final class LockProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String] = []
+    func add(_ value: String) { lock.lock(); values.append(value); lock.unlock() }
+    var all: [String] { lock.lock(); defer { lock.unlock() }; return values }
+}
+
+extension AgentLibraryTests {
+    var claudeLockURL: URL { home.resolvingSymlinksInPath().appendingPathComponent(".claude.json.lock") }
+    func exists(_ url: URL) -> Bool {
+        var info = stat(); return lstat(url.path, &info) == 0
+    }
+    func age(_ url: URL, seconds: TimeInterval) {
+        var times = [timeval(tv_sec: Int(Date().timeIntervalSince1970 - seconds), tv_usec: 0),
+                     timeval(tv_sec: Int(Date().timeIntervalSince1970 - seconds), tv_usec: 0)]
+        _ = utimes(url.path, &times)
+    }
+    func lockedService(timeout: TimeInterval = 0.3, _ whileHeld: (@Sendable (URL) throws -> Void)? = nil) throws -> AgentLibraryService {
+        var lock = ClaudeConfigLock(timeout: timeout, poll: 0.02)
+        lock.whileHeld = whileHeld
+        return try AgentLibraryService(homeDirectory: home, claudeLock: lock)
+    }
+
+    func testClaudeLockAcquiresAndReleasesItsDirectory() throws {
+        let file = home.resolvingSymlinksInPath().appendingPathComponent(".claude.json")
+        let held = try ClaudeConfigLock().withLock(file: file) { exists(claudeLockURL) }
+        XCTAssertTrue(held)
+        XCTAssertFalse(exists(claudeLockURL))
+    }
+
+    func testClaudeLockWaitsForTheHolderThenSucceeds() throws {
+        try FileManager.default.createDirectory(at: claudeLockURL, withIntermediateDirectories: false)
+        let path = claudeLockURL.path
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) { rmdir(path) }
+        let started = Date()
+        let value = try ClaudeConfigLock(timeout: 3, poll: 0.02)
+            .withLock(file: home.resolvingSymlinksInPath().appendingPathComponent(".claude.json")) { 42 }
+        XCTAssertEqual(value, 42)
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(started), 0.15)
+        XCTAssertFalse(exists(claudeLockURL))
+    }
+
+    func testClaudeLockTimeoutRefusesTheWriteAndLeavesTheHoldersLock() async throws {
+        let original = #"{"keep":true,"mcpServers":{"one":{"command":"before"}}}"#
+        try write(".claude.json", original)
+        try FileManager.default.createDirectory(at: claudeLockURL, withIntermediateDirectories: false)
+        service = try lockedService()
+        let rev = try await revision(.claude)
+        await expect(.targetBusy) {
+            _ = try await self.service.saveMCPDefinition(target: .claude, definition: .init(name: "one", command: "after"),
+                                                         expectedRevision: rev, replaceExisting: true)
+        }
+        XCTAssertEqual(try text(".claude.json"), original)
+        XCTAssertTrue(exists(claudeLockURL), "another holder's lock is never removed")
+        try write(".cursor/mcp.json", #"{"mcpServers":{"two":{"command":"x"}}}"#)
+        let shared = try await service.shareMCPDefinition(source: .cursor, name: "two", sourceRevision: revision(.cursor),
+                                                         targets: [.claude: rev])
+        XCTAssertEqual(shared.problems.first?.code, AgentLibraryError.targetBusy.code)
+        XCTAssertEqual(try text(".claude.json"), original)
+    }
+
+    func testClaudeLockTakesOverAStaleLock() async throws {
+        try write(".claude.json", #"{"mcpServers":{}}"#)
+        try FileManager.default.createDirectory(at: claudeLockURL, withIntermediateDirectories: false)
+        age(claudeLockURL, seconds: 20)
+        service = try lockedService(timeout: 0.2)
+        _ = try await service.saveMCPDefinition(target: .claude, definition: .init(name: "one", command: "cmd"),
+                                                expectedRevision: revision(.claude))
+        XCTAssertEqual(try server(".claude.json", "one")["command"], .string("cmd"))
+        XCTAssertFalse(exists(claudeLockURL))
+    }
+
+    func testClaudeLockPassesThroughWhenTheFolderIsMissingAndRefusesALinkedLock() throws {
+        let missing = home.appendingPathComponent("not-yet/.claude.json")
+        XCTAssertEqual(try ClaudeConfigLock(timeout: 0.1).withLock(file: missing) { 1 }, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home.appendingPathComponent("not-yet").path))
+        // A link standing where the lock goes is never followed or removed.
+        let outside = home.appendingPathComponent("outside-dir")
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: false)
+        try FileManager.default.createSymbolicLink(atPath: claudeLockURL.path, withDestinationPath: outside.path)
+        XCTAssertThrowsError(try ClaudeConfigLock(timeout: 0.1, poll: 0.02)
+            .withLock(file: home.resolvingSymlinksInPath().appendingPathComponent(".claude.json")) { 1 }) {
+            XCTAssertEqual($0 as? AgentLibraryError, .targetBusy)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outside.path))
+        XCTAssertNotNil(try? FileManager.default.destinationOfSymbolicLink(atPath: claudeLockURL.path))
+    }
+
+    func testClaudeLockIsTouchedWhileHeld() throws {
+        let lock = ClaudeConfigLock(touchInterval: 0.05)
+        let url = claudeLockURL
+        try lock.withLock(file: home.resolvingSymlinksInPath().appendingPathComponent(".claude.json")) {
+            age(url, seconds: 100)
+            Thread.sleep(forTimeInterval: 0.3)
+            let modified = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date)
+            XCTAssertLessThan(Date().timeIntervalSince(modified), 5)
+        }
+    }
+
+    func testClaudeWritesAndRestoresHoldTheLockAndOtherTargetsDoNot() async throws {
+        let probe = LockProbe()
+        let configPath = home.resolvingSymlinksInPath().appendingPathComponent(".claude.json").path
+        service = try lockedService { lock in
+            var info = stat()
+            probe.add(lstat(lock.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFDIR ? "held" : "absent")
+            probe.add((try? String(contentsOfFile: configPath, encoding: .utf8)) ?? "missing")
+        }
+        try write(".claude.json", #"{"mcpServers":{"one":{"command":"before"}}}"#)
+        let saved = try await service.saveMCPDefinition(target: .claude, definition: .init(name: "one", command: "after"),
+                                                        expectedRevision: revision(.claude), replaceExisting: true)
+        // Held, and the file was replaced only after taking it.
+        XCTAssertEqual(probe.all, ["held", #"{"mcpServers":{"one":{"command":"before"}}}"#])
+        XCTAssertFalse(exists(claudeLockURL))
+        _ = try await service.restoreBackup(id: XCTUnwrap(saved.backups.first).id, expectedRevision: revision(.claude))
+        XCTAssertEqual(probe.all.count, 4)
+        XCTAssertFalse(exists(claudeLockURL))
+        let rev = try await revision(.claude)
+        _ = try await service.deleteMCPDefinition(target: .claude, name: "one", expectedRevision: rev)
+        XCTAssertEqual(probe.all.count, 6)
+
+        _ = try await service.saveMCPDefinition(target: .cursor, definition: .init(name: "c", command: "x"), expectedRevision: "missing")
+        _ = try await service.saveMCPDefinition(target: .antigravity, definition: .init(name: "a", command: "x"), expectedRevision: "missing")
+        _ = try await service.saveMCPDefinition(target: .gemini, definition: .init(name: "g", command: "x"), expectedRevision: "missing")
+        XCTAssertEqual(probe.all.count, 6, "only .claude.json writes take Claude Code's lock")
+        for path in [".cursor/mcp.json.lock", ".gemini/config/mcp_config.json.lock", ".gemini/settings.json.lock"] {
+            XCTAssertFalse(exists(home.appendingPathComponent(path)))
+        }
+    }
+}
+
