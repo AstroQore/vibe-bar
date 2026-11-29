@@ -482,7 +482,7 @@ struct SessionRow: View, Equatable {
     /// The chip that says what kind of thread a row is: always on a folded
     /// child, and on a top-level row only when its parent is not listed.
     private var kindChip: SessionStructureKind? {
-        guard let kind = row.kind ?? (ClaudeSubagentFiles.isSubagentSummary(summary) ? .subagent : nil),
+        guard let kind = row.kind ?? SessionThreadTree.fallbackKind(for: summary),
               kind != .interactive
         else { return nil }
         return isThread || row.isOrphanThread || SessionThreadTree.filteredKinds.contains(kind) ? kind : nil
