@@ -98,7 +98,7 @@ final class LogCollector: @unchecked Sendable {
 }
 
 /// A mutable clock for budget-rollover tests.
-final class TestClock: @unchecked Sendable {
+final class ModelTestClock: @unchecked Sendable {
     private let lock = NSLock()
     private var current: Date
 

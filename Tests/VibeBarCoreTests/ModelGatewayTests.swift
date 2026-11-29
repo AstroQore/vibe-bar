@@ -60,7 +60,7 @@ final class ModelGatewayTests: XCTestCase {
         transport: ModelHTTPTransport = FakeModelTransport(json: ModelFixtures.openAIChatOK),
         keys: FakeModelKeyStore = FakeModelKeyStore([.generative(id: "gen-1"): syntheticModelKey, .decision(id: "dec-1"): syntheticModelKey]),
         demo: Bool = false,
-        clock: TestClock = TestClock(Date(timeIntervalSince1970: 1_800_000_000)),
+        clock: ModelTestClock = ModelTestClock(Date(timeIntervalSince1970: 1_800_000_000)),
         logs: LogCollector = LogCollector(),
         store: ModelUsageStateStore? = nil
     ) -> ModelGateway {
@@ -227,7 +227,7 @@ final class ModelGatewayTests: XCTestCase {
     // MARK: - Budget
 
     func testRequestBudgetRefusesForTheRestOfTheDayThenResets() async throws {
-        let clock = TestClock(Date(timeIntervalSince1970: 1_800_000_000)) // 2027-01-15 08:00 UTC
+        let clock = ModelTestClock(Date(timeIntervalSince1970: 1_800_000_000)) // 2027-01-15 08:00 UTC
         let transport = FakeModelTransport(json: ModelFixtures.openAIChatOK)
         let budget = ModelBudgetSettings(dailyRequestLimit: 2, dailyTokenLimit: 1_000_000)
         let gate = gateway(Holder(ModelGatewayEnvironment(settings: settings(budget: budget), privacyModeEnabled: false)), transport: transport, clock: clock)
