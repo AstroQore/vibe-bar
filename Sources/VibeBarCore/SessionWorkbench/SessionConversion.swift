@@ -434,18 +434,32 @@ enum CodexConversionReader {
     }
 
     /// Codex prepends context to the thread as user messages — the
-    /// environment block, AGENTS.md, permissions. They are the harness
+    /// environment block, AGENTS.md, a loaded skill. They are the harness
     /// talking, and the target harness writes its own.
+    ///
+    /// Only the wrappers Codex is known to write count; anything else that
+    /// merely looks like XML (`<task>…</task>`) is the user's own words.
     static func isInjectedContext(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("# AGENTS.md instructions") { return true }
-        guard trimmed.hasPrefix("<"),
-              let close = trimmed.firstIndex(of: ">")
-        else { return false }
-        let tag = trimmed[trimmed.index(after: trimmed.startIndex)..<close]
-        guard !tag.isEmpty, tag.allSatisfy({ $0.isLetter || $0 == "_" || $0 == "-" || $0 == " " }) else { return false }
-        return trimmed.hasSuffix("</\(tag)>")
+        return codexContextTags.contains { tag in
+            trimmed.hasPrefix("<\(tag)>") && trimmed.hasSuffix("</\(tag)>")
+        }
     }
+
+    /// Wrapper tags Codex writes into the user role on its own: read off the
+    /// key structure of local rollouts (tag names only), plus
+    /// `user_instructions`, the older name of the AGENTS.md block. A reply
+    /// the user typed (`send_user_message_question_reply`) is not here.
+    static let codexContextTags = [
+        "environment_context",
+        "user_instructions",
+        "turn_aborted",
+        "skill",
+        "guardian_tool_descriptions",
+        "recommended_plugins",
+        "external_codex_apps_open_page"
+    ]
 
     static func shellKind(name: String, arguments: String) -> ConversationItem.Kind? {
         guard ["exec_command", "shell", "shell_command", "container.exec"].contains(name),

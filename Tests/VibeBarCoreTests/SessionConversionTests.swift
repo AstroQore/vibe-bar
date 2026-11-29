@@ -261,7 +261,7 @@ final class SessionConversionTests: XCTestCase {
         try makeRoots(claude: true, codex: false)
         let source = try writeClaudeSource()
         XCTAssertThrowsError(try converter.convert(source)) { error in
-            XCTAssertEqual(error as? SessionConversionError, .targetDirectoryMissing("sessions"))
+            XCTAssertEqual(error as? SessionConversionError, .targetDirectoryMissing(".codex/sessions"))
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: home.appendingPathComponent(".codex/sessions").path))
     }
@@ -288,7 +288,8 @@ final class SessionConversionTests: XCTestCase {
         try FileManager.default.createDirectory(at: existing.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data("original\n".utf8).write(to: existing)
         XCTAssertThrowsError(try SessionConversionFileWriter.writeNew(
-            Data("new\n".utf8), root: root, components: ["folder"], fileName: "taken.jsonl"
+            Data("new\n".utf8), home: home, rootComponents: [".claude", "projects"],
+            components: ["folder"], fileName: "taken.jsonl"
         )) { error in
             XCTAssertEqual(error as? SessionConversionError, .targetExists)
         }
@@ -299,12 +300,11 @@ final class SessionConversionTests: XCTestCase {
 
     func testPathComponentsCannotClimbOutOfTheRoot() throws {
         try makeRoots()
-        let root = home.appendingPathComponent(".claude/projects")
         XCTAssertThrowsError(try SessionConversionFileWriter.writeNew(
-            Data(), root: root, components: [".."], fileName: "x.jsonl"
+            Data(), home: home, rootComponents: [".claude", "projects"], components: [".."], fileName: "x.jsonl"
         )) { XCTAssertEqual($0 as? SessionConversionError, .targetPathRejected) }
         XCTAssertThrowsError(try SessionConversionFileWriter.writeNew(
-            Data(), root: root, components: ["a"], fileName: "../x.jsonl"
+            Data(), home: home, rootComponents: [".claude", "projects"], components: ["a"], fileName: "../x.jsonl"
         )) { XCTAssertEqual($0 as? SessionConversionError, .targetPathRejected) }
     }
 
@@ -377,5 +377,45 @@ extension SessionConversionTests {
         XCTAssertEqual(transcript.items[0].result, once)
         transcript.attachResult(callID: "missing", output: "x", isError: false)
         XCTAssertEqual(transcript.omitted, 1, "a result without its call is dropped and counted")
+    }
+}
+
+extension SessionConversionTests {
+    /// A user message that merely looks like XML is the user's own words.
+    func testXMLShapedUserTextIsKept() {
+        XCTAssertFalse(CodexConversionReader.isInjectedContext("<task>Fix the failing tests</task>"))
+        XCTAssertFalse(CodexConversionReader.isInjectedContext("<send_user_message_question_reply>yes</send_user_message_question_reply>"))
+        XCTAssertTrue(CodexConversionReader.isInjectedContext("<turn_aborted>\ninterrupted\n</turn_aborted>"))
+        let transcript = CodexConversionReader.read([
+            Data(#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<task>Fix the failing tests</task>"}]}}"#.utf8)
+        ])
+        XCTAssertEqual(transcript.items.map(\.kind), [.user(text: "<task>Fix the failing tests</task>", images: [])])
+        XCTAssertEqual(transcript.omitted, 0)
+    }
+
+    /// A target root that is itself a symlink — or a link anywhere between
+    /// home and it — is refused before it is resolved.
+    func testASymlinkedTargetRootIsRefused() throws {
+        let outside = home.appendingPathComponent("outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: outside.appendingPathComponent("projects"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: home.appendingPathComponent(".claude"), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: home.appendingPathComponent(".claude/projects"),
+                                                   withDestinationURL: outside.appendingPathComponent("projects"))
+        try FileManager.default.createDirectory(at: home.appendingPathComponent(".codex/sessions"), withIntermediateDirectories: true)
+        let source = try writeCodexSource()
+        XCTAssertThrowsError(try converter.convert(source)) {
+            XCTAssertEqual($0 as? SessionConversionError, .targetPathRejected)
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: outside.appendingPathComponent("projects").path), [])
+    }
+
+    func testASymlinkedHarnessFolderIsRefused() throws {
+        let outside = home.appendingPathComponent("outside-codex", isDirectory: true)
+        try FileManager.default.createDirectory(at: outside.appendingPathComponent("sessions"), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: home.appendingPathComponent(".codex"), withDestinationURL: outside)
+        XCTAssertThrowsError(try SessionConversionFileWriter.writeNew(
+            Data("x\n".utf8), home: home, rootComponents: [".codex", "sessions"], components: ["2026"], fileName: "r.jsonl"
+        )) { XCTAssertEqual($0 as? SessionConversionError, .targetPathRejected) }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: outside.appendingPathComponent("sessions").path), [])
     }
 }

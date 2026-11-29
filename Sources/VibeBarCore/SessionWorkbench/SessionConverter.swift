@@ -148,9 +148,12 @@ public struct SessionConverter: Sendable {
             fileName = sessionID + ".jsonl"
         }
 
-        let rootURL = URL(fileURLWithPath: homeDirectory).appendingPathComponent(root)
         let written = try SessionConversionFileWriter.writeNew(
-            data, root: rootURL, components: components, fileName: fileName
+            data,
+            home: URL(fileURLWithPath: homeDirectory),
+            rootComponents: root.split(separator: "/").map(String.init),
+            components: components,
+            fileName: fileName
         )
         guard let readBack = try? targetAdapter.extractMetadata(fileURL: written),
               readBack.sessionID == sessionID
@@ -215,15 +218,31 @@ public struct SessionConverter: Sendable {
 
 /// Creates one new file under an agent's root and nothing else.
 enum SessionConversionFileWriter {
-    static func writeNew(_ data: Data, root: URL, components: [String], fileName: String) throws -> URL {
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory), isDirectory.boolValue else {
-            throw SessionConversionError.targetDirectoryMissing(root.lastPathComponent)
+    /// `rootComponents` lead from `home` to the harness's session root
+    /// (`.claude`, `projects`). Each of them — the root included — must
+    /// already exist as a real directory: one that is a symlink is refused
+    /// before anything is resolved, so a linked root can never move the
+    /// write outside the harness's own tree. Only `home` itself is resolved.
+    static func writeNew(
+        _ data: Data, home: URL, rootComponents: [String], components: [String], fileName: String
+    ) throws -> URL {
+        guard !rootComponents.isEmpty,
+              (rootComponents + components + [fileName]).allSatisfy(isPlainComponent)
+        else { throw SessionConversionError.targetPathRejected }
+        var rootPath = home.resolvingSymlinksInPath().standardizedFileURL.path
+        for component in rootComponents {
+            rootPath += "/" + component
+            var info = stat()
+            guard lstat(rootPath, &info) == 0 else {
+                throw SessionConversionError.targetDirectoryMissing(rootComponents.joined(separator: "/"))
+            }
+            switch info.st_mode & S_IFMT {
+            case S_IFDIR: continue
+            case S_IFLNK: throw SessionConversionError.targetPathRejected
+            default: throw SessionConversionError.targetDirectoryMissing(rootComponents.joined(separator: "/"))
+            }
         }
-        let canonicalRoot = root.resolvingSymlinksInPath().standardizedFileURL.path
-        guard ([fileName] + components).allSatisfy(isPlainComponent) else {
-            throw SessionConversionError.targetPathRejected
-        }
+        let canonicalRoot = rootPath
 
         // Walk from the canonical root, creating what is missing and
         // refusing anything on the way that is not a real directory.

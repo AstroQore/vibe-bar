@@ -111,3 +111,41 @@ public struct SessionTrasher: Sendable {
         return false
     }
 }
+
+extension SessionDeletionCascade {
+    /// What to offer for permanent deletion after a Trash pass that the
+    /// volume refused for some files: those files, and the sessions they held
+    /// back — but never a Codex session that still has an Auto Review left
+    /// on disk for any *other* reason (a symlink, a changed id, a permission
+    /// error). Deleting that session for good would orphan the review, the
+    /// state the cascade exists to prevent. `nil` when nothing qualifies.
+    public static func permanentFollowUp(
+        after plan: Plan,
+        outcomes: [SessionDeleteOutcome],
+        trashUnavailable: Set<String>
+    ) -> Plan? {
+        let removed = Set(outcomes.filter(\.success).map(\.summary.id))
+        let reviews = plan.reviews.filter { trashUnavailable.contains($0.id) && !removed.contains($0.id) }
+        let retrying = Set(reviews.map(\.id))
+        var waiting: Set<String> = []
+        var stuck: Set<String> = []
+        for review in plan.reviews where !removed.contains(review.id) {
+            guard let parent = SessionVisibleRows.reviewParentID(of: review) else { continue }
+            if retrying.contains(review.id) { waiting.insert(parent) } else { stuck.insert(parent) }
+        }
+        let selected = plan.selected.filter { summary in
+            guard !removed.contains(summary.id) else { return false }
+            let isParent = summary.provider == .codex && SessionVisibleRows.reviewParentID(of: summary) == nil
+            if isParent, stuck.contains(summary.sessionID) { return false }
+            return trashUnavailable.contains(summary.id) || (isParent && waiting.contains(summary.sessionID))
+        }
+        // A review retried without its session would be fine on its own, but
+        // one whose session is staying for another reason stays with it.
+        let keptReviews = reviews.filter { review in
+            guard let parent = SessionVisibleRows.reviewParentID(of: review) else { return true }
+            return !stuck.contains(parent)
+        }
+        guard !selected.isEmpty || !keptReviews.isEmpty else { return nil }
+        return Plan(selected: selected, reviews: keptReviews)
+    }
+}

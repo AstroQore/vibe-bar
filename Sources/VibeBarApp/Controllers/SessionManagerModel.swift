@@ -1700,17 +1700,11 @@ final class SessionManagerModel: ObservableObject {
             guard let self else { return }
             await self.finish(outcomes, trashed: true)
             if !unavailable.isEmpty {
-                // Only what the missing Trash held back — those files, and
-                // the sessions kept with an Auto Review that could not go —
-                // for the user to delete for good or keep.
-                let failed = Set(outcomes.filter { !$0.success }.map(\.summary.id))
-                let reviews = plan.reviews.filter { unavailable.contains($0.id) }
-                let parents = Set(reviews.compactMap(SessionVisibleRows.reviewParentID(of:)))
-                let selected = plan.selected.filter {
-                    failed.contains($0.id)
-                        && (unavailable.contains($0.id) || ($0.provider == .codex && parents.contains($0.sessionID)))
-                }
-                self.pendingPermanentDeletion = SessionDeletionCascade.Plan(selected: selected, reviews: reviews)
+                // Only what the missing Trash held back, and never a session
+                // whose other Auto Reviews are staying (Core decides).
+                self.pendingPermanentDeletion = SessionDeletionCascade.permanentFollowUp(
+                    after: plan, outcomes: outcomes, trashUnavailable: unavailable
+                )
             }
         }
     }

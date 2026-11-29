@@ -130,3 +130,48 @@ final class SessionTrasherTests: XCTestCase {
         XCTAssertFalse(SessionTrasher.isTrashUnavailable(NSError(domain: NSCocoaErrorDomain, code: NSFileNoSuchFileError)))
     }
 }
+
+extension SessionTrasherTests {
+    /// After the Trash refused some files, a Codex session goes to the
+    /// permanent-delete offer only if every Auto Review it still has on disk
+    /// is one of those files. A sibling review kept for another reason keeps
+    /// the session (and its retried review) out, so nothing is orphaned.
+    func testPermanentFollowUpNeverOrphansAReview() {
+        let prefix = CodexSessionAdapter.autoReviewVariantPrefix
+        func row(_ id: String, _ variant: String? = nil) -> SessionSummary {
+            SessionSummary(provider: .codex, sessionID: id, providerVariant: variant,
+                           sourcePath: "/Users/example/.codex/sessions/\(id).jsonl")
+        }
+        let blocked = row("p-blocked"), clear = row("p-clear"), lone = row("lone"), fine = row("fine")
+        let noTrash = row("r-no-trash", prefix + "p-blocked")
+        let linked = row("r-symlink", prefix + "p-blocked")
+        let clearReview = row("r-clear", prefix + "p-clear")
+        let plan = SessionDeletionCascade.Plan(
+            selected: [blocked, clear, lone, fine],
+            reviews: [noTrash, linked, clearReview]
+        )
+        let outcomes: [SessionDeleteOutcome] = [
+            .failed(noTrash, .removalFailed("r-no-trash.jsonl")),
+            .failed(linked, .symlinkedTarget),
+            .failed(clearReview, .removalFailed("r-clear.jsonl")),
+            .failed(blocked, .symlinkedTarget),
+            .failed(clear, .removalFailed("r-clear.jsonl")),
+            .failed(lone, .removalFailed("lone.jsonl")),
+            .succeeded(fine)
+        ]
+        let followUp = SessionDeletionCascade.permanentFollowUp(
+            after: plan, outcomes: outcomes, trashUnavailable: [noTrash.id, clearReview.id, lone.id]
+        )
+        XCTAssertEqual(followUp?.selected.map(\.sessionID), ["p-clear", "lone"])
+        XCTAssertEqual(followUp?.reviews.map(\.sessionID), ["r-clear"],
+                       "the review whose sibling stays is held back with its session")
+
+        let onlyStuck = SessionDeletionCascade.permanentFollowUp(
+            after: SessionDeletionCascade.Plan(selected: [blocked], reviews: [noTrash, linked]),
+            outcomes: Array(outcomes.prefix(2)) + [.failed(blocked, .symlinkedTarget)],
+            trashUnavailable: [noTrash.id]
+        )
+        XCTAssertNil(onlyStuck, "nothing to offer when every candidate would orphan a review")
+    }
+}
+
