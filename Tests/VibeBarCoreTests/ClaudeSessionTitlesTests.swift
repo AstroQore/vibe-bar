@@ -132,6 +132,71 @@ final class ClaudeSessionTitlesTests: XCTestCase {
         XCTAssertEqual(ClaudeTitleSync.run(databaseURL: databaseURL, titles: [firstID: "x"]), 0)
     }
 
+    // MARK: - Launch sync
+
+    /// An install that already has an index and is only read through MCP
+    /// never runs a refresh, so the launch pass is what retitles its rows.
+    func testLaunchSyncRetitlesAnExistingIndex() async throws {
+        try makeIndex(rows: [
+            (1, "claude", firstID, "first prompt text", "/Users/example/a"),
+            (2, "codex", secondID, "codex row", "/Users/example/b"),
+        ])
+        try writeMetadata("local_a", cli: firstID, last: nil, title: "Desktop name")
+        let lookup = ClaudeDesktopTitleLookup(root: root, minimumInterval: 0)
+
+        let written = await ClaudeTitleSync.runAtLaunch(
+            databaseURL: databaseURL, lookup: lookup, gate: SessionIndexMaintenanceGate()
+        )
+        XCTAssertEqual(written, 1)
+        XCTAssertEqual(try titlesInIndex(), [1: "Desktop name", 2: "codex row"])
+    }
+
+    /// No index: nothing is created, nothing is opened, the desktop metadata
+    /// is not even scanned.
+    func testLaunchSyncWithoutAnIndexCreatesNothing() async throws {
+        try writeMetadata("local_a", cli: firstID, last: nil, title: "Desktop name")
+        let written = await ClaudeTitleSync.runAtLaunch(
+            databaseURL: databaseURL,
+            lookup: ClaudeDesktopTitleLookup(root: root, minimumInterval: 0),
+            gate: SessionIndexMaintenanceGate()
+        )
+        XCTAssertEqual(written, 0)
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            .filter { $0.hasPrefix("session_index") }
+        XCTAssertEqual(leftovers, [], "the launch pass must not create the index (or its WAL/SHM)")
+    }
+
+    /// An index with no Claude rows answers from one read-only probe.
+    func testLaunchSyncSkipsAnIndexWithoutClaudeRows() async throws {
+        try makeIndex(rows: [(1, "codex", firstID, "codex row", "/Users/example/a")])
+        XCTAssertFalse(ClaudeTitleSync.hasClaudeRows(databaseURL: databaseURL))
+        let written = await ClaudeTitleSync.runAtLaunch(
+            databaseURL: databaseURL,
+            lookup: ClaudeDesktopTitleLookup(root: root, minimumInterval: 0),
+            gate: SessionIndexMaintenanceGate()
+        )
+        XCTAssertEqual(written, 0)
+        XCTAssertEqual(try titlesInIndex(), [1: "codex row"])
+    }
+
+    /// It waits its turn behind whoever holds the index, like every other
+    /// host-side write.
+    func testLaunchSyncWaitsForTheMaintenanceGate() async throws {
+        try makeIndex(rows: [(1, "claude", firstID, "old", "/Users/example/a")])
+        try writeMetadata("local_a", cli: firstID, last: nil, title: "New")
+        let gate = SessionIndexMaintenanceGate()
+        try await gate.acquire()
+        let lookup = ClaudeDesktopTitleLookup(root: root, minimumInterval: 0)
+        let databaseURL = self.databaseURL
+        let pending = Task { await ClaudeTitleSync.runAtLaunch(databaseURL: databaseURL, lookup: lookup, gate: gate) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(try titlesInIndex(), [1: "old"], "nothing is written while the gate is held")
+        await gate.release()
+        let written = await pending.value
+        XCTAssertEqual(written, 1)
+        XCTAssertEqual(try titlesInIndex(), [1: "New"])
+    }
+
     // MARK: - Fixtures
 
     private func writeMetadata(_ name: String, cli: String, last: String?, title: String?,

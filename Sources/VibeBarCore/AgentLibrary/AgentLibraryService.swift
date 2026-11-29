@@ -6,6 +6,7 @@ public actor AgentLibraryService {
     let files: AgentLibraryFiles
     var mcpReceiptRevision: String?
     var instructionReceiptRevision: String?
+    var resourceReceiptRevision: String?
     let beforeMCPReceiptWrite: (@Sendable (URL) throws -> Void)?
     public init(homeDirectory: URL) throws {
         files = try AgentLibraryFiles(homeDirectory: homeDirectory)
@@ -181,6 +182,11 @@ public actor AgentLibraryService {
             // Restoring a whole native config withdraws all incoming
             // permissions for this target, even if some values coincide.
             try revokeMCPReceipts(target: target)
+        } else if let resource = AgentResourceFormatter.parse(relativePath: record.relativePath) {
+            // Restoring a resource file hands it back to whoever wrote it.
+            var receipts = try resourceReceipts()
+            let key = AgentResourceReceipt.key(resource.kind, resource.target, resource.name)
+            if receipts.removeValue(forKey: key) != nil { try saveResourceReceipts(receipts) }
         } else if let target = AgentLibraryTarget.allCases.first(where: { $0.instructionRelativePath == record.relativePath }) {
             // This entry point replaces a projection leaf, unlike an
             // instruction edit through a link that only updates its source.
@@ -190,7 +196,7 @@ public actor AgentLibraryService {
         let backup = try files.restore(record, expectedRevision: expectedRevision)
         let target = AgentLibraryTarget.allCases.first {
             $0.mcpRelativePath == record.relativePath || $0.instructionRelativePath == record.relativePath
-        }
+        } ?? AgentResourceFormatter.parse(relativePath: record.relativePath)?.target
         return .init(changed: target.map { [$0] } ?? [], backups: [backup])
     }
 

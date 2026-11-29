@@ -3,7 +3,7 @@ import Foundation
 import VibeBarCore
 
 enum LibraryResourceKind: String, CaseIterable, Identifiable {
-    case mcp, instructions
+    case mcp, instructions, resources, hooks
     var id: String { rawValue }
 }
 
@@ -43,8 +43,25 @@ final class AgentLibraryManagerModel: ObservableObject {
     @Published var message: String?
     @Published var editor: LibraryEditorDraft?
     @Published var pendingDelete: AgentMCPDefinitionSummary?
+    /// Subagents and slash commands, read off the main thread.
+    @Published var resources: AgentResourceInventory? {
+        didSet {
+            let inventory = resources ?? .empty
+            resourceGroups = Dictionary(grouping: inventory.groups, by: \.definition.kind)
+            unmanagedResources = Dictionary(grouping: inventory.unmanaged, by: \.kind)
+        }
+    }
+    /// Per kind, derived once per inventory change, never in a view body.
+    @Published private(set) var resourceGroups: [AgentResourceKind: [AgentResourceGroup]] = [:]
+    @Published private(set) var unmanagedResources: [AgentResourceKind: [AgentResourceFile]] = [:]
+    @Published var hooks: AgentHookInventory? {
+        didSet { hookEntries = Dictionary(grouping: hooks?.entries ?? [], by: \.path) }
+    }
+    @Published private(set) var hookEntries: [String: [AgentHookEntry]] = [:]
+    @Published var resourceEditor: LibraryResourceDraft?
+    @Published var pendingResourceDelete: AgentResourceGroup?
     private let serviceResult: Result<AgentLibraryService, Error>
-    private var service: AgentLibraryService { get throws { try serviceResult.get() } }
+    var service: AgentLibraryService { get throws { try serviceResult.get() } }
 
     init(homeDirectory: URL) {
         serviceResult = Result { try AgentLibraryService(homeDirectory: homeDirectory) }
@@ -55,6 +72,8 @@ final class AgentLibraryManagerModel: ObservableObject {
             switch kind {
             case .mcp: mcp = try await service.mcpInventory()
             case .instructions: instructions = try await service.instructionInventory()
+            case .resources: resources = try await service.resourceInventory()
+            case .hooks: hooks = try await service.hookInventory()
             }
         } catch { message = Self.message(for: error) }
     }
@@ -199,7 +218,13 @@ final class AgentLibraryManagerModel: ObservableObject {
     }
 
 
-    private func report(_ result: AgentLibraryMutationResult) {
+    /// A click that changes nothing, explained without marking a circle.
+    func explain(code: String) {
+        failedToggle = nil
+        message = Self.message(code: code)
+    }
+
+    func report(_ result: AgentLibraryMutationResult) {
         var parts: [String] = []
         if !result.changed.isEmpty || !result.backups.isEmpty {
             let targets = result.changed.map(\.libraryDisplayName).joined(separator: ", ")
@@ -216,7 +241,7 @@ final class AgentLibraryManagerModel: ObservableObject {
         message = parts.isEmpty ? L10n.Workbench.Library.saveResult : parts.joined(separator: "\n")
     }
 
-    private func perform(_ operation: @escaping @MainActor () async throws -> Void) {
+    func perform(_ operation: @escaping @MainActor () async throws -> Void) {
         guard !isBusy else { return }
         isBusy = true
         message = nil
@@ -230,7 +255,7 @@ final class AgentLibraryManagerModel: ObservableObject {
 
     /// A share toggle: the same single-flight guard, plus which circle is
     /// working and, on failure, which one to mark.
-    private func perform(key: String, _ operation: @escaping @MainActor () async throws -> AgentLibraryMutationResult) {
+    func perform(key: String, _ operation: @escaping @MainActor () async throws -> AgentLibraryMutationResult) {
         guard !isBusy else { return }
         isBusy = true
         activeToggle = key

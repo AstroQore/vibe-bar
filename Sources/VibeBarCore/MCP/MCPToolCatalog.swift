@@ -299,28 +299,38 @@ public enum MCPToolCatalog {
         )
     )
 
+    /// The three session tools' descriptions are deliberately short: every
+    /// agent session pays for them in context. Each says what it answers, the
+    /// common call and how it hands off to the other two. The edge cases live
+    /// where they are needed instead — in the parameter descriptions, in a
+    /// response's `notice` / `hint` when they actually occur, and in the
+    /// `vibebar://tools` resource and the bundled skill.
+    /// `MCPJSONRPCTests` caps their length so they stay that way.
+    public static let sessionDescriptionCharacterLimit = 500
+
+    private static var formatProperty: MCPJSON {
+        string(
+            "'text' returns compact plain text instead of JSON — far fewer tokens. Default 'json'.",
+            enumValues: MCPResponseFormat.allCases.map(\.rawValue)
+        )
+    }
+
     public static let sessionsSearch = MCPTool(
         name: "sessions.search",
         title: "Full-text search local agent sessions",
         description: """
-            Find a local agent session — yours or another agent's — by what was said in it. Searches \
-            titles, project paths and message bodies across every CLI session Vibe Bar has indexed, and \
-            answers 'which session was the socket-server work in'. Each hit carries 'snippet' (the \
-            matching excerpt, <b> markers around the hit) and 'matchedSeq' (the message index) — pass \
-            that seq to sessions.transcript as 'around' to read the match in context. Also carries \
-            'sessionId' to resume with that CLI and 'projectDir' for where the work happened. Body \
-            search needs Vibe Bar's session body indexing enabled; with it off, titles and projects still \
-            match. The index is as fresh as the last sweep, so a session being written right now is \
-            searchable up to that point. Rows are labelled with the harness (the usage axis), not the \
-            quota SubProvider. Codex Auto Review passes are never rows of their own: a match inside one \
-            is reported on the session it reviewed, with 'matchedReview' ({id, sessionId, matchedSeq}) \
-            naming the review — read that match with sessions.transcript on matchedReview.id around \
-            matchedReview.matchedSeq.
+            Find a local agent session (yours or another agent's) by what was said in it: titles, \
+            project paths and message text, substring match, CJK works. Each hit carries 'id' and \
+            'matchedSeq'. To read the match: sessions.transcript with that 'id' and 'find' set to \
+            the same words, or 'around' set to matchedSeq. Use sessions.list to browse by project or \
+            time instead. Rows are labelled by harness (usage axis). format 'text' is the cheapest \
+            listing.
             """,
         inputSchema: object(
             properties: sessionFilterProperties.merging([
-                "query": string("Text to look for. Substring matching, so partial words and CJK both work."),
-                "limit": integer("Maximum hits, 1–50. Default 20.", minimum: 1, maximum: 50)
+                "query": string("Text to look for. Substring, case-insensitive; partial words and CJK work."),
+                "limit": integer("Maximum hits, 1–50. Default 20.", minimum: 1, maximum: 50),
+                "format": formatProperty
             ]) { _, new in new },
             required: ["query"]
         )
@@ -330,20 +340,19 @@ public enum MCPToolCatalog {
         name: "sessions.list",
         title: "List local agent sessions",
         description: """
-            Recent local agent sessions, newest first, with title, project directory, model, message \
-            count and identity. Answers 'what has been worked on in this repo lately' and 'which session \
-            is that other agent in'. Use sessions.search when you know what the session was about, and \
-            sessions.transcript to read one. 'totalCount' is exact unless a 'to' or 'models' filter is \
-            in play — those are applied after the index query, so trust 'hasMore' instead. Rows are \
-            labelled with the harness (the usage axis). Codex Auto Review passes are not listed; a \
-            session's transcript names them.
+            Recent local agent sessions, newest first: title, project, model, message count and \
+            'id'. Answers 'what was worked on in this repo lately' and 'which session is that other \
+            agent in'. Narrow with projectDir, harnesses, from/to, models; page with offset while \
+            hasMore. Use sessions.search when you know what was said, then sessions.transcript to \
+            read one. format 'text' is the cheapest listing.
             """,
         inputSchema: object(properties: sessionFilterProperties.merging([
             "since": string(
                 "Deprecated alias for 'from', kept so existing callers keep working. Prefer 'from'."
             ),
             "offset": integer("Rows to skip, for paging. Default 0.", minimum: 0),
-            "limit": integer("Rows to return, 1–100. Default 50.", minimum: 1, maximum: 100)
+            "limit": integer("Rows to return, 1–100. Default 50.", minimum: 1, maximum: 100),
+            "format": formatProperty
         ]) { _, new in new })
     )
 
@@ -351,35 +360,16 @@ public enum MCPToolCatalog {
         name: "sessions.transcript",
         title: "Read a window of one session's transcript",
         description: """
-            Read messages out of one local agent session, in bounded windows. This is how to inspect \
-            another agent's working session — prefer it over opening 'sourcePath' yourself, which on a \
-            busy Mac can be a multi-hundred-megabyte JSONL log.
-
-            Name the session with 'id' (the composite id every sessions.* row carries) or with \
-            'sessionId' plus 'provider'. There is no path argument: reads resolve through Vibe Bar's \
-            index, so only sessions it already discovered can be opened.
-
-            Two window shapes. 'around: <seq>' with 'radius' (default 20) reads a match in context — \
-            pass a search hit's 'matchedSeq' straight in, which always works because anything \
-            sessions.search can find lies inside the indexed head of the log. 'from' plus 'limit' pages \
-            forward; feed the previous response's 'nextFrom' back as 'from'. 'roles' thins a window \
-            (for example just the user's prompts); it does not search past it. Omitting a filter list \
-            means everything; sending an empty one means nothing.
-
-            The response is capped by message count and by a byte budget, and a single long message is \
-            clipped rather than being allowed to fill the answer. When anything is cut, 'truncated' is \
-            true, 'truncationReasons' says which cap bit, and 'notice' is a sentence you can relay. \
-            'totalMessageCount' is absent whenever the read stopped before the end of the log, which a \
-            bounded read usually does — a prefix's count is not the log's count. Use 'hasMore' and \
-            'nextFrom' to keep going.
-
-            A Codex session's Auto Review passes are separate logs. 'autoReviewCount' says how many it \
-            has and 'autoReviews' names the oldest of them; read one by passing its 'id' here.
+            Read one local agent session in bounded windows — never open its 'sourcePath', which \
+            can be a multi-hundred-MB log. Name it with 'id' from sessions.search / sessions.list. \
+            Jump to text with 'find' (window centred on the first match), read a search hit with \
+            'around: matchedSeq', or page with 'from' + 'limit', feeding back 'nextFrom'. format \
+            'text' gives numbered compact lines and is the cheapest way to read. When anything is \
+            cut or not found, 'notice' says what and how to go on.
             """,
         inputSchema: object(properties: [
             "id": string(
-                "Composite session id from a sessions.search / sessions.list row "
-                    + "('<provider>:<sessionId>:<path>'). Use this when you have it."
+                "Session id from a sessions.search / sessions.list row. Use this when you have it."
             ),
             "sessionId": string("The session's own id. Needs 'provider' alongside it."),
             "provider": string(
@@ -387,19 +377,26 @@ public enum MCPToolCatalog {
                 enumValues: sessionProviderValues
             ),
             "around": integer(
-                "Centre the window on this message index — a search hit's 'matchedSeq'. Wins over "
-                    + "'from'. The message you name is always in the result: when a cap bites, the "
-                    + "window shrinks towards it rather than dropping it. Only a 'roles' filter it "
-                    + "does not match can exclude it.",
+                "Centre the window on this message index (a search hit's matchedSeq). Wins over "
+                    + "'find' and 'from'; the named message is always kept unless 'roles' excludes it.",
                 minimum: 0
             ),
             "radius": integer(
-                "Messages either side of 'around'. Default \(TranscriptWindowRequest.defaultRadius).",
+                "Messages either side of 'around' or a 'find' match. Default \(TranscriptWindowRequest.defaultRadius).",
                 minimum: 0,
                 maximum: TranscriptWindowRequest.maximumMessages
             ),
+            "find": string(
+                "Centre the window on the first message containing this text (same matching as "
+                    + "sessions.search). Searches the indexed head of the log; wins over 'from'."
+            ),
+            "findAfter": integer(
+                "With 'find': only match after this message index — pass the last matchedSeq for "
+                    + "the next match.",
+                minimum: 0
+            ),
             "from": integer(
-                "First message index to return, when 'around' is absent. Default 0.",
+                "First message index to return, when neither 'around' nor 'find' is given. Default 0.",
                 minimum: 0
             ),
             "limit": integer(
@@ -410,7 +407,13 @@ public enum MCPToolCatalog {
             ),
             "roles": stringEnumList(
                 SessionRole.allCases.map(\.rawValue),
-                description: "Message roles to keep. Omit for all of them."
+                description: "Message roles to keep; thins the window, does not search past it. "
+                    + "Omit for all; an empty list keeps none."
+            ),
+            "format": formatProperty,
+            "full": boolean(
+                "Do not shorten: keep tool calls and output whole and lift the per-message clip. "
+                    + "The response byte budget still applies. Default false."
             )
         ])
     )
