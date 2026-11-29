@@ -326,7 +326,8 @@ final class FakeMCPDataSource: MCPDataSource, @unchecked Sendable {
         return MCPSessionSearchOutcome(
             hits: searchHits,
             notice: searchNotice,
-            matchedReviews: searchMatchedReviews
+            matchedReviews: searchMatchedReviews,
+            bodyIndexed: searchBodyIndexed
         )
     }
 
@@ -340,6 +341,8 @@ final class FakeMCPDataSource: MCPDataSource, @unchecked Sendable {
         )
     ]
     var searchNotice: String?
+    /// What the host says about body indexing; `nil` is "cannot tell".
+    var searchBodyIndexed: Bool?
     /// Hits that matched inside an Auto Review, keyed by the hit's row id.
     var searchMatchedReviews: [String: SessionSummary] = [:]
 
@@ -369,6 +372,9 @@ final class FakeMCPDataSource: MCPDataSource, @unchecked Sendable {
         )
     }
 
+    /// Replaces `transcriptMessages` for a test that needs other content.
+    var transcriptMessagesOverride: [SessionMessage]?
+
     func sessionTranscript(
         locator: SessionLocator,
         window: TranscriptWindowRequest
@@ -380,7 +386,7 @@ final class FakeMCPDataSource: MCPDataSource, @unchecked Sendable {
             summary: Self.sessionSummary,
             window: SessionIndexingBounds.window(
                 for: window,
-                in: Self.transcriptMessages,
+                in: transcriptMessagesOverride ?? Self.transcriptMessages,
                 reachedEndOfFile: transcriptReachedEndOfFile,
                 bytesRead: 4_096,
                 fileBytes: 4_096

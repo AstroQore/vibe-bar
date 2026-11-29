@@ -73,6 +73,21 @@ public actor SkillsService {
     let copyScanner: SkillCopyScanner
     let sharedDiscoveryScanner: SharedSkillDiscoveryScanner
 
+    // Update checks — see `SkillsService+Updates.swift`. Memory only: an
+    // ETag and the commit it answered for, a rate-limit backoff, and the
+    // last check's results. None of it is ever read as "no update".
+    struct UpstreamHeadCacheEntry: Sendable {
+        let sha: String
+        let etag: String
+    }
+    var upstreamHeadCache: [String: UpstreamHeadCacheEntry] = [:]
+    var upstreamBackoffUntil: Date?
+    var lastUpdateStates: [SkillUpdateState] = []
+    var updateCheckRevision = 0
+    var updateCheckInFlight: Task<[SkillUpdateState], Never>?
+    /// The clock update checks read. Tests move it; nothing else should.
+    var now: @Sendable () -> Date = { Date() }
+
     public init(
         homeDirectory: String = RealHomeDirectory.path,
         fetcher: SkillRepoFetching = SkillRepoFetcher()
@@ -254,6 +269,16 @@ public actor SkillsService {
         }
         cache[key] = DirectoryVerification(metadataStamp: stamp, contentHash: hash)
         return hash
+    }
+
+    /// The shared copy's content hash through the reload path's stamp cache:
+    /// a tree that has not changed since the last two-second poll is not
+    /// re-read. `nil` when the directory is missing, a link, or unreadable.
+    func currentSharedHash(for directoryName: String) -> String? {
+        guard SkillPathValidator.isValid(directoryName) else { return nil }
+        let ssot = ssotDirectory(for: directoryName)
+        guard SkillFileSystem.kind(of: ssot) == .directory else { return nil }
+        return verifiedHash(at: ssot, key: ssot.standardizedFileURL.path, cache: &ssotVerificationCache)
     }
 
     /// Records the shared copy's current contents as the known state, clearing
@@ -590,6 +615,13 @@ public actor SkillsService {
                 // cover and the original install time.
                 var merged = skill
                 merged.installedAt = existing.installedAt
+                // The scan knows nothing about upstream baselines; the row it
+                // replaces may. Kept only while the provenance is the same
+                // repository — a baseline from another source compares
+                // against the wrong tree.
+                if merged.upstream == nil, existing.id == merged.id {
+                    merged.upstream = existing.upstream
+                }
                 merged.apps = existing.apps
                 for (app, materialization) in skill.apps { merged.apps[app] = materialization }
                 skill = merged

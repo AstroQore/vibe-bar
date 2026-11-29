@@ -519,6 +519,11 @@ summary cannot delete a different session. Vibe Bar never edits the
 Other removal operations are limited to the explicitly documented resource
 manager allowlists in § 7.
 
+Exporting a session as Markdown (the conversation's More menu) is not an
+exception to any of this: `SessionMarkdownExporter` writes exactly one file,
+the one the user picked in `NSSavePanel` — an explicit user save, never a
+path the app chooses, and never into an agent's directory on its own.
+
 **Four providers are listed and readable but never deletable**, because
 another app owns the store and removing from underneath it corrupts
 rather than cleans:
@@ -660,6 +665,45 @@ findable is inside the window. Responses are capped by message count, by a
 UTF-8 budget, and per message; every cap that bit is named in
 `truncationReasons`.
 
+**`find` jumps to a match.** `sessions.transcript` also takes `find` (and
+`findAfter`): the window is centred on the first message containing that
+text, exactly as if its index had been passed as `around` — every cap, cursor
+and reason is the one `around` would produce, because
+`SessionIndexingBounds.window` resolves the find and then slices the same way.
+Precedence is `around` > `find` > `from`. Matching is `sessions.search`'s
+(`TranscriptWindowRequest.firstFindMatch`: case-insensitive substring of the
+trimmed query, CJK included), over the messages `roles` keeps. The search is
+bounded by `TranscriptWindowRequest.findScanByteLimit`, which *is*
+`SessionIndexExcerptPolicy.headParseByteLimit` (8 MiB): the read grows from
+1 MiB towards that limit only until the text turns up, never towards the
+32 MiB ceiling just to look. A match answers `findMatched: true` and
+`matchedSeq`; a miss is an empty window with no cursor, `findMatched: false`
+and a `notice` that says whether the whole log or only its indexed head was
+searched. Both fields are absent when `find` was not used.
+
+**`format: "text"` is a rendering, not a second implementation.** All three
+session tools take it. `MCPSessionText` renders the very DTO the JSON mode
+encodes, so both formats cover the same seqs and rows, and the text result
+carries no `structuredContent` (that would spend the tokens it saves). A
+transcript is `#<seq> <role> · <time>` blocks, tool calls on one `→ name(…)`
+line, tool output cut to a short head, `<thinking>` blocks left out, a
+`[…]` marker with the full size wherever anything was dropped, and a closing
+`-- messages a–b of N · more: from=k` (or `· end`; `≥N` when the read stopped
+short). `full: true` turns the shortening off and also lifts the per-message
+clip in either format — the response byte budget still bounds it. Search and
+list rows print a `provider:sessionId` id, which `SessionLocator.parse`
+accepts.
+
+**Descriptions stay short; edge cases live where they occur.** Every agent
+session pays for the three session tools' descriptions, so each is capped at
+`MCPToolCatalog.sessionDescriptionCharacterLimit` (500 characters,
+`MCPSessionToolsTests`): what it answers, the usual call, the hand-off to the
+other two. The rest lives in parameter descriptions, in a response's
+`notice`, in the list DTO's `hint` (a review hit, an empty search with body
+indexing off or a fresh session, a withheld `totalCount` — present only when
+it applies), and in `vibebar://tools` plus the bundled skill. Add new guidance
+there, not to the description.
+
 Reads resolve **through the index**: the tool takes `id` or
 `sessionId` + `provider`, never a path, so an agent can only open files Vibe
 Bar already discovered under a provider's own roots. The parse runs on a held
@@ -683,6 +727,18 @@ the store whether it has ever held a row. It must not infer it from a zero-row
 result: an offset past the end, a filter that matches nothing and an unknown id
 are all ordinary empty answers, and treating them as "unbuilt" turned each one
 into a filesystem-wide sweep.
+
+Claude rows carry the desktop app's title (`ClaudeSessionTitles.swift`), and
+the sync that writes it normally runs after each index refresh. An install
+that already has an index and is only read through MCP never refreshes, so
+`AppEnvironment.startSessionIndexMaintenance` also runs
+`ClaudeTitleSync.runAtLaunch` once, in a detached utility task in the same
+post-launch idle slot as the compactor (60 s in, before it), behind
+`SessionIndexMaintenanceGate`. It is a title rewrite only: no index file → it
+returns without creating or opening one; no Claude rows → one read-only
+`LIMIT 1` probe and no metadata scan; otherwise one desktop-metadata scan and
+the same diff-only `UPDATE`. No transcript read, no cursor change, no refresh.
+Failures return 0 silently.
 
 **Privacy.** Everything is read-only except two tools. `quota.refresh`
 is gated on `AppSettings.mcpServer.allowRefreshTools` and throttled to
@@ -1020,6 +1076,39 @@ capture against § 8 before committing it — a screenshot is source content.
   discovery, SSOT copy, and materialization the Workbench uses. An agent
   can therefore reach no path a user could not, and the gate on it is a
   settings toggle, not a second implementation.
+
+  **Upstream update checks** (`SkillsService+Updates.swift`) are read-only
+  and reuse the same seam. *Network:* only on the user's **Check Updates**
+  click, or — when the off-by-default `AppSettings.skillsPeriodicUpdateCheck`
+  is on — at most once per 24 h plus up to 2 h of jitter, while the Mac is
+  input-idle (`SkillPeriodicUpdateChecker`, driven by the app-wide
+  `SkillUpdateCheckDriver`). Opening the Skills page never goes online. Per
+  repository and branch it makes one unauthenticated
+  `GET api.github.com/repos/{owner}/{repo}/commits/{branch}` with the
+  `sha` media type and the previous ETag (a 304 costs no rate limit), and
+  downloads the existing `SkillRepoFetcher` archive — same host allowlist,
+  size cap, `SkillArchiveExtractor` path checks — only when the commit moved
+  or was never recorded; one archive however many skills came from it. No
+  token, cookie, path, user name or skill content is sent. A 403/429 rate
+  limit stops every further request for the pass and backs off in memory
+  until GitHub's reset (at most an hour); it never loops. A failure is
+  `unavailable(…)` — unknown — and is never stored or shown as "no update".
+  *Records:* each repository-backed row carries an optional `upstream`
+  (`SkillUpstreamRecord`: repo path, commit from the archive's zip comment,
+  hash of the upstream tree as installed) written at install and update;
+  `skills.json` (schema 3) also keeps `updateCheckedAt`. This baseline is not
+  `contentHash`, which moves on Accept Local Changes or a copy merge. Rows
+  from before schema 3 are back-filled by a check only when provable (copy
+  equals upstream, or the recorded `contentHash` equals upstream); otherwise
+  they show `baselineUnknown` — neither an update nor an edit. *Updating*
+  goes through `SkillsService.update(_:overwritingLocalChanges:)` only: it
+  refuses (`localChangesWouldBeOverwritten`) a copy that differs from both
+  upstream and its upstream baseline, or whose baseline is unknown, unless
+  the user picks **Update Anyway**; every update backs up through
+  `SkillBackupManager` first and re-materializes copy projections (links
+  follow on their own). **Update All** takes only `updateAvailable` rows.
+  Linked and source-less skills never take part. There is no automatic
+  update and no MCP tool that checks or updates.
 - **The resource Library manages selected MCP entries and global instruction
   files through `AgentLibraryService`.** Its MCP write targets are
   `~/.codex/config.toml`, `~/.claude.json`, `~/.cursor/mcp.json`,
@@ -1244,6 +1333,43 @@ capture against § 8 before committing it — a screenshot is source content.
     attached, SwiftUI walks every responder on each update
     (`AccessibilityNode.updateFocus`), and the window walks them again for
     drag regions.
+  - Where a session sits project-wise is decided in one pure function,
+    `SessionProjectScope.placement` (Core), and carried on the row
+    (`SessionManagerModel.Row.project`) — the list grouping, the row chip,
+    the masthead chip and the label search all read it, nothing derives it in
+    a `body`. The harness's own facts come first: Codex Desktop's
+    `projectless-thread-ids` and the roots it recorded per thread
+    (`~/.codex/.codex-global-state.sqlite`, `settings` scope `global`; the
+    legacy `.codex-global-state.json` only when the database is absent), its
+    "Folder for chats outside projects" setting (`[desktop]
+    projectlessWorkspaceRoot` in `~/.codex/config.toml`, absent at the
+    default `~/Documents/Codex`), and an AntiGravity IDE conversation with no
+    workspace. Then the app-owned scratch folders, anchored at the real home:
+    Codex's `<root>/<YYYY-MM-DD>/<slug>`, Claude Desktop's
+    `Library/Application Support/Claude/scratch-workspaces/<a>/<b>/<scratch>`
+    (the app's own test), `~/.gemini/antigravity{-cli,,-ide}/scratch`. A
+    look-alike path elsewhere stays a project. The settings are read off the
+    main actor into `SessionProjectlessSignalsCache`, re-read only when a
+    watched file's size or date moved, and a change rebuilds the rows.
+    *Outside projects* and *No folder recorded* are different buckets.
+  - A full-text hit is located, not re-searched: the turn view looks for the
+    term in the prompts and answers it already holds
+    (`SessionConversationModel.focusSearch`), reveals that turn once, and
+    passes the term to that turn's rows only; `SessionTextView` tints it with
+    layout-manager temporary attributes, so the cached attributed string is
+    never rebuilt. The raw view marks the hit message, seeds its find bar
+    with the term (whose counter and previous / next then walk the session)
+    without a second scroll, and caches each highlighted body per (session,
+    message, term, fold) in `TranscriptHighlightCache`. Both match by
+    `SessionSearchHighlight` — the index's rule, bounded to 200 ranges in the
+    first 256 K UTF-16 units — and clearing the search clears the marks.
+  - Markdown export renders in Core (`SessionMarkdownExport`, pure) off the
+    main actor with a Cancel button: the turn view's own turns when it holds
+    them in full detail, otherwise the raw transcript as loaded (or read under
+    the same 32 MiB head bound, with a note saying the export is partial).
+    It contains only what the page shows — cleaned prompts, one-line step
+    summaries, answers, thinking summaries only on request — and writes the
+    home directory as `~`.
   Measured on a release build with a run-loop probe: opening a 66-turn,
   25 MB synthetic rollout shaped like the 23 MB / 1 247-record one the
   page was first profiled on (its last turns answer with tables) runs no

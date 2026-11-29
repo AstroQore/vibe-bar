@@ -215,7 +215,17 @@ final class SkillsDriftTests: XCTestCase {
         XCTAssertEqual(modified.first?.isLocallyModified, true)
 
         fetcher.repos["acme/one"]?.skills["skills/alpha"]?["ref.md"] = "v2"
-        _ = try await service.update(installed.id)
+        // A plain update refuses to replace the local tweak; only the
+        // explicit "Update Anyway" does, after backing it up.
+        do {
+            _ = try await service.update(installed.id)
+            XCTFail("Expected the local tweak to block a plain update")
+        } catch {
+            XCTAssertEqual(error as? SkillError, .localChangesWouldBeOverwritten("alpha"))
+        }
+        XCTAssertEqual(home.contents(of: home.ssot.appendingPathComponent("alpha/ref.md")), "local tweak")
+        _ = try await service.update(installed.id, overwritingLocalChanges: true)
+        XCTAssertEqual(service.listBackups().count, 1)
 
         let rows = await service.installedSkills()
         let alpha = try XCTUnwrap(rows.first)

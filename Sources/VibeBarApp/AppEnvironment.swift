@@ -33,6 +33,9 @@ final class AppEnvironment: ObservableObject {
     /// agent installing a skill while the page is open could drop a record.
     /// Free to hold: the registry file is read lazily on first access.
     let skillsService = SkillsService()
+    /// The opt-in daily skill update check. Built outside demo mode only;
+    /// idle — no timer, no request — while its setting is off (the default).
+    private var skillUpdateCheckDriver: SkillUpdateCheckDriver?
 
     @Published private(set) var hasClaudeWebCookies: Bool
     @Published private(set) var hasOpenAIWebCookies: Bool
@@ -444,6 +447,7 @@ final class AppEnvironment: ObservableObject {
         serviceStatus.start()
         remoteProbeService.start()
         eink.start()
+        skillUpdateCheckDriver = SkillUpdateCheckDriver(service: skillsService, settings: settings)
         installEInkWakeObserver()
 
         // Kick off the cost scan loop: once at launch, then on its own slow
@@ -984,6 +988,16 @@ final class AppEnvironment: ObservableObject {
             }
             do { try await SuspendingClock().sleep(for: .seconds(60)) }
             catch { return }
+            // Bring an existing index's Claude titles in line with the
+            // desktop app once per launch. The after-refresh sync never runs
+            // for an install only ever read through MCP; this is a title
+            // rewrite only — no refresh, no re-parse — and a no-op without
+            // an index. Off the main actor, at utility priority, in the same
+            // idle slot as the compactor and before it.
+            _ = await Task.detached(priority: .utility) {
+                await ClaudeTitleSync.runAtLaunch()
+            }.value
+            guard !Task.isCancelled else { return }
             _ = await SessionIndexCompactor.standard.compactIfDue()
         }
     }
