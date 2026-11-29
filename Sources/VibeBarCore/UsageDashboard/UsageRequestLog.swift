@@ -352,3 +352,53 @@ public enum UsageRequestCSV {
         return "vibe-bar-requests-\(formatter.string(from: now)).csv"
     }
 }
+
+// MARK: - Cancellable export write
+
+/// A cancellation a synchronous write can poll from any thread: set from a
+/// task's cancellation handler, read between the write's steps.
+public final class UsageExportCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    public init() {}
+
+    public var isCancelled: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return cancelled
+    }
+
+    public func cancel() {
+        lock.lock(); cancelled = true; lock.unlock()
+    }
+}
+
+extension UsageRequestCSV {
+    /// Writes `text` to the file the user chose, and only if the export is
+    /// still wanted once it is fully written.
+    ///
+    /// The document goes to a hidden temporary file beside `url` first (same
+    /// directory, so the final step is a rename on one volume); then
+    /// `isCancelled` is asked, and only an export still wanted is moved over
+    /// `url` in one step. A cancelled export removes its temporary file and
+    /// throws `CancellationError`, leaving `url` as it was. Once the move has
+    /// happened the file is in place: a cancellation after that is too late,
+    /// and the caller reports the export as saved.
+    public static func write(_ text: String, to url: URL, isCancelled: () -> Bool) throws {
+        let fileManager = FileManager.default
+        let temporary = url.deletingLastPathComponent()
+            .appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).partial")
+        do {
+            try Data(text.utf8).write(to: temporary, options: .withoutOverwriting)
+            if isCancelled() { throw CancellationError() }
+            if fileManager.fileExists(atPath: url.path) {
+                _ = try fileManager.replaceItemAt(url, withItemAt: temporary)
+            } else {
+                try fileManager.moveItem(at: temporary, to: url)
+            }
+        } catch {
+            try? fileManager.removeItem(at: temporary)
+            throw error
+        }
+    }
+}

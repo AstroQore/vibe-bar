@@ -99,10 +99,64 @@ public struct UsageTrendBreakdown: Sendable, Equatable {
     /// breakdown without one is never current.
     public var validity: Validity?
 
-    /// Whether this split may be drawn over the bars `current` describes.
+    /// Whether this split was read from exactly what `current` describes:
+    /// nothing to re-read.
     public func isCurrent(for current: Validity, dimension: UsageTrendDimension, metric: UsageMetric) -> Bool {
         self.dimension == dimension && self.metric == metric
             && starts == current.starts && validity == current
+    }
+
+    /// Whether this split may be drawn over `trend`'s bars: the same split
+    /// of the same bars under the same harness / model / project narrowing,
+    /// and every stacked bar adding up to its unsplit bar for `metric`.
+    ///
+    /// The ledger revision is deliberately not required: while a re-read
+    /// after new rows is in flight, the previous split stays on screen as
+    /// long as it still sums to the bars (rows outside the range moved the
+    /// revision and nothing drawn). Once a bar's total moved, it does not
+    /// add up and the unsplit bars stand in until the new split lands.
+    public func isDrawable(
+        over trend: UsageDashboardSnapshot.Trend,
+        current: Validity,
+        dimension: UsageTrendDimension,
+        metric: UsageMetric
+    ) -> Bool {
+        guard self.dimension == dimension, self.metric == metric,
+              starts == current.starts, starts == trend.points.map(\.start),
+              let validity,
+              validity.harnesses == current.harnesses,
+              validity.model == current.model,
+              validity.project == current.project
+        else { return false }
+        for (index, point) in trend.points.enumerated() {
+            var stacked: Int64 = 0
+            for series in self.series where series.values.indices.contains(index) {
+                stacked += Self.amount(series.values[index], metric)
+            }
+            let bar: Int64
+            switch metric {
+            case .tokens: bar = point.totalTokens
+            case .cost: bar = point.costMicros
+            case .requests: bar = Int64(point.requests)
+            }
+            if stacked != bar { return false }
+        }
+        return true
+    }
+
+    /// Whether a page holding a split must read it again for `next`: the
+    /// bars, the narrowing or the ledger revision moved (the year view's
+    /// rule), or the trend's own amounts did.
+    public static func needsReload(previous: UsageDashboardSnapshot, next: UsageDashboardSnapshot) -> Bool {
+        Validity(previous) != Validity(next) || previous.trend != next.trend
+    }
+
+    private static func amount(_ value: Value, _ metric: UsageMetric) -> Int64 {
+        switch metric {
+        case .tokens: value.tokens
+        case .cost: value.costMicros
+        case .requests: Int64(value.requests)
+        }
     }
 
     public init(dimension: UsageTrendDimension, metric: UsageMetric, starts: [Date], series: [Series]) {

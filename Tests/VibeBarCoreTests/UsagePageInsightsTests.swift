@@ -524,6 +524,73 @@ final class UsagePageInsightsTests: XCTestCase {
         XCTAssertEqual(fromSnapshot.starts, snapshot.trend.points.map(\.start))
     }
 
+    func testTrendSplitIsReReadOnANewRevisionAndDrawnOnlyWhileItAddsUp() {
+        let starts = [date("2026-05-06T00:00:00Z"), date("2026-05-07T00:00:00Z")]
+        let trend = UsageDashboardSnapshot.Trend(bucket: .day, points: [
+            .init(start: starts[0], promptTokens: 60, outputTokens: 40, requests: 2, costMicros: 10),
+            .init(start: starts[1], promptTokens: 30, outputTokens: 20, requests: 1, costMicros: 5),
+        ])
+        var snapshot = UsageDashboardSnapshot.empty(query: UsageDashboardQuery(
+            range: .week, interval: DateInterval(start: starts[0], duration: 7 * 86_400)
+        ))
+        snapshot.trend = trend
+        snapshot.ledgerRevision = 4
+        let breakdown: UsageTrendBreakdown = {
+            var built = UsageTrendBreakdownBuilder.build(trend: trend, dimension: .model, metric: .tokens, keyed: [
+                ("a", "A", [.init(tokens: 70), .init(tokens: 50)]),
+            ])
+            built.validity = UsageTrendBreakdown.Validity(snapshot)
+            return built
+        }()
+        XCTAssertTrue(breakdown.isDrawable(over: trend, current: .init(snapshot), dimension: .model, metric: .tokens))
+
+        // Rows land outside the range: a new revision, the same bars.
+        var outside = snapshot
+        outside.ledgerRevision = 5
+        XCTAssertTrue(UsageTrendBreakdown.needsReload(previous: snapshot, next: outside), "a new revision re-reads, as the year view does")
+        XCTAssertFalse(breakdown.isCurrent(for: .init(outside), dimension: .model, metric: .tokens), "not current: a same-split request reads again")
+        XCTAssertTrue(breakdown.isDrawable(over: outside.trend, current: .init(outside), dimension: .model, metric: .tokens),
+                      "still adds up, so it stays on screen during the re-read")
+
+        // Rows land inside the range: the bar grew, the old stacks fall short.
+        var inside = outside
+        inside.trend.points[1].outputTokens += 25
+        XCTAssertFalse(breakdown.isDrawable(over: inside.trend, current: .init(inside), dimension: .model, metric: .tokens))
+
+        // Same revision, other narrowing: never drawn even if the sums agree.
+        var narrowed = snapshot
+        narrowed.query.model = "other"
+        XCTAssertFalse(breakdown.isDrawable(over: narrowed.trend, current: .init(narrowed), dimension: .model, metric: .tokens))
+        XCTAssertFalse(UsageTrendBreakdown.needsReload(previous: snapshot, next: snapshot))
+    }
+
+    func testExportWriteLeavesNoFileWhenCancelledAfterTheDocumentIsBuilt() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("usage-export-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("requests.csv")
+
+        XCTAssertThrowsError(try UsageRequestCSV.write("a,b\n", to: url, isCancelled: { true })) { error in
+            XCTAssertTrue(error is CancellationError)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path), "a cancelled export writes nothing")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [], "and leaves no temporary file")
+
+        try UsageRequestCSV.write("a,b\n", to: url, isCancelled: { false })
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "a,b\n")
+        // An existing file is replaced only by a completed, wanted export.
+        XCTAssertThrowsError(try UsageRequestCSV.write("new\n", to: url, isCancelled: { true }))
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "a,b\n")
+        try UsageRequestCSV.write("new\n", to: url, isCancelled: { false })
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "new\n")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), ["requests.csv"])
+
+        let flag = UsageExportCancellation()
+        XCTAssertFalse(flag.isCancelled)
+        flag.cancel()
+        XCTAssertTrue(flag.isCancelled)
+    }
+
     func testCancellingAnExportStopsTheReaderBeforeTheEnd() async throws {
         let rows = (0..<200).map { index in
             row(Int64(index), at: String(format: "2026-05-07T%02d:%02d:00Z", 10 + index / 60, index % 60), model: "skip")

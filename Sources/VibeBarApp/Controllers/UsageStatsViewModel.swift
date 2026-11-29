@@ -80,6 +80,7 @@ final class UsageStatsViewModel {
     private(set) var requestSessions: [String: UsageRequestSessionInfo] = [:]
     private(set) var isExportingRequests = false
     @ObservationIgnored private var exportTask: Task<Void, Never>?
+    @ObservationIgnored private var exportGeneration = 0
     /// The last export's outcome, shown under the log until the next one.
     private(set) var requestNotice: String?
 
@@ -483,6 +484,8 @@ final class UsageStatsViewModel {
         isExportingRequests = true
         requestNotice = nil
         exportTask?.cancel()
+        exportGeneration += 1
+        let generation = exportGeneration
         exportTask = Task { [weak self] in
             let notice: String
             do {
@@ -508,21 +511,35 @@ final class UsageStatsViewModel {
                         homeDirectory: home
                     )
                 }.value
-                // A cancelled export writes nothing.
+                // A cancelled export writes nothing: the document is written
+                // beside the chosen file and moved into place only if the
+                // export is still wanted once it is complete. The write runs
+                // off the main actor, so the cancellation reaches it through
+                // a flag set by this task's handler.
                 try Task.checkCancellation()
-                try await Task.detached(priority: .userInitiated) {
-                    try Data(text.utf8).write(to: url, options: .atomic)
-                }.value
+                let cancellation = UsageExportCancellation()
+                try await withTaskCancellationHandler {
+                    try await Task.detached(priority: .userInitiated) {
+                        try UsageRequestCSV.write(text, to: url, isCancelled: { cancellation.isCancelled })
+                    }.value
+                } onCancel: {
+                    cancellation.cancel()
+                }
                 let count = AppLocale.number(kept.count)
                 notice = truncated
                     ? UsagePageStrings.exportTruncated(count: count, file: url.lastPathComponent)
                     : UsagePageStrings.exportSaved(count: count, file: url.lastPathComponent)
             } catch is CancellationError {
-                return
+                notice = UsagePageStrings.exportCancelled
             } catch {
-                notice = UsagePageStrings.exportFailed(reason: error.localizedDescription)
+                // A failure after a cancel (the read interrupted) is the cancel.
+                notice = Task.isCancelled ? UsagePageStrings.exportCancelled
+                    : UsagePageStrings.exportFailed(reason: error.localizedDescription)
             }
-            guard let self, !Task.isCancelled else { return }
+            // The task reports what happened to the file, cancelled or not: a
+            // cancel that came after the file was moved into place says
+            // "saved". A newer export owns the card's state.
+            guard let self, self.exportGeneration == generation else { return }
             self.isExportingRequests = false
             self.requestNotice = notice
             self.exportTask = nil
@@ -530,13 +547,10 @@ final class UsageStatsViewModel {
     }
 
     /// Abandon the export in progress: the read stops at its next page and
-    /// no file is written.
+    /// no file is written. The export's own task reports the outcome once
+    /// it stops — "cancelled", or "saved" if the file was already in place.
     func cancelExport() {
-        guard let task = exportTask else { return }
-        task.cancel()
-        exportTask = nil
-        isExportingRequests = false
-        requestNotice = UsagePageStrings.exportCancelled
+        exportTask?.cancel()
     }
 
     // MARK: Trend split and year view
@@ -550,9 +564,16 @@ final class UsageStatsViewModel {
             isLoadingTrendBreakdown = false
             return
         }
-        if let current = breakdownRequest, current.dimension == dimension, current.metric == metric,
-           trendBreakdown?.dimension == dimension, trendBreakdown?.metric == metric {
-            return
+        // The same split again needs no read only while what is held is
+        // current (or its read is already on the way) — not merely because
+        // the dimension and metric match: a split read before new ledger
+        // rows is not current and must be read again.
+        if let requested = breakdownRequest, requested.dimension == dimension, requested.metric == metric {
+            if isLoadingTrendBreakdown { return }
+            if let held = trendBreakdown, let validity = trendBreakdownValidity,
+               held.isCurrent(for: validity, dimension: dimension, metric: metric) {
+                return
+            }
         }
         breakdownRequest = (dimension, metric)
         loadTrendBreakdown()
@@ -656,7 +677,8 @@ final class UsageStatsViewModel {
             let narrowingMoved = previous.query.harnesses != next.query.harnesses
                 || previous.query.model != next.query.model
                 || previous.query.project != next.query.project
-            if breakdownRequest != nil, narrowingMoved || previous.trend != next.trend {
+            // Like the year view, a new ledger revision re-reads the split.
+            if breakdownRequest != nil, UsageTrendBreakdown.needsReload(previous: previous, next: next) {
                 loadTrendBreakdown()
             }
             if wantsYearHeatmap, narrowingMoved || previous.ledgerRevision != next.ledgerRevision

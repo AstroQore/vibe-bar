@@ -129,11 +129,12 @@ struct UsageTrendPlan: Equatable {
         current: UsageTrendBreakdown.Validity? = nil
     ) {
         let points = trend.points
-        // A split read for other bars, filters or ledger rows is not drawn;
-        // the unsplit bars stand in until the current one arrives.
+        // A split is drawn only while its stacks add up to these bars under
+        // the same filters; otherwise the unsplit bars stand in until the
+        // re-read lands (`UsageTrendBreakdown.isDrawable`).
         if let amount = metric.usageMetric, let dimension = split.dimension,
            let breakdown, let current,
-           breakdown.isCurrent(for: current, dimension: dimension, metric: amount) {
+           breakdown.isDrawable(over: trend, current: current, dimension: dimension, metric: amount) {
             self = Self.split(trend: trend, metric: metric, breakdown: breakdown, amount: amount)
             return
         }
