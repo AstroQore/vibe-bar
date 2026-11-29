@@ -156,6 +156,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
     /// may ask for a quota refresh.
     public var mcpServer: MCPServerSettings
 
+    /// The memory engine: bound vault and its switches (`docs/memory-engine.md`).
+    public var memory: MemorySettings = .default
     /// Quota alerts — system notifications for thresholds, unused windows,
     /// expiring reset credits and low balances. Off by default. What was
     /// already announced is kept in `~/.vibebar/quota_alert_state.json`, not
@@ -589,6 +591,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case skillsShowBuiltIn
         case skillsPeriodicUpdateCheck
         case mcpServer
+        case memory
         case modelEndpoints
         case quotaAlerts
     }
@@ -847,6 +850,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.mcpServer =
             (try? c.decodeIfPresent(MCPServerSettings.self, forKey: .mcpServer))
             ?? Self.default.mcpServer
+        self.memory = (try? c.decodeIfPresent(MemorySettings.self, forKey: .memory)) ?? .default
         self.modelEndpoints =
             (try? c.decodeIfPresent(ModelEndpointSettings.self, forKey: .modelEndpoints))
             ?? .default
@@ -923,6 +927,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         try c.encode(skillsShowBuiltIn, forKey: .skillsShowBuiltIn)
         try c.encode(skillsPeriodicUpdateCheck, forKey: .skillsPeriodicUpdateCheck)
         try c.encode(mcpServer, forKey: .mcpServer)
+        try c.encode(memory, forKey: .memory)
         try c.encode(modelEndpoints.sanitized, forKey: .modelEndpoints)
         try c.encode(quotaAlerts, forKey: .quotaAlerts)
     }

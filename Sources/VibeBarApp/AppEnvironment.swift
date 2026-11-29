@@ -23,6 +23,8 @@ final class AppEnvironment: ObservableObject {
     /// Local MCP server. Built here so its lifetime matches the app's; the
     /// socket itself exists only while `AppSettings.mcpServer.enabled` is on.
     private(set) var mcp: MCPController!
+    /// The memory engine for the bound Obsidian vault (`docs/memory-engine.md`).
+    private(set) var memory: MemoryController!
     /// Pushes rendered slides to the user's e-ink panels. Built in `start()`
     /// for the same reason `mcp` is: its data source is this environment, so
     /// it cannot exist before the services it reads from do.
@@ -456,6 +458,7 @@ final class AppEnvironment: ObservableObject {
         // environment. Demo mode keeps the server: its socket lives inside
         // the demo home and answers from the demo store, and the Settings
         // pane that documents it is one of the screenshots.
+        memory = MemoryController(settingsStore: settings)
         let mcp = MCPController(environment: self)
         self.mcp = mcp
         mcp.start(settingsStore: settings)

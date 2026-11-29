@@ -427,12 +427,42 @@ Vibe Bar persists derived data under the user's **real** home directory:
 ├── quota_alert_state.json      (what quota alerts were already sent, see below)
 ├── session_structure.sqlite3   (derived turn/step outline + stats, see below)
 ├── session_activity.sqlite3    (derived tool / skill counts for the Usage page, see below)
+├── memory/           (memory engine cache, see below)
+│   ├── device_id     (random per-Mac id for the § 12 generator rule)
+│   └── <vault id>/   (index.sqlite3, usage.sqlite3, state.json)
 ├── model_usage.json            (model layer's daily counts and last error category, § 7)
 └── mcp.sock          (socket, 0600, only while the app runs — see § 5.1)
 ```
 
 If you are debugging odd behavior, that directory is the place to look.
 Deleting it resets the app to first-run state.
+
+`memory/<vault id>/` is the memory engine's cache for the bound Obsidian
+vault (`docs/memory-engine.md` § 5; code in `Sources/VibeBarCore/Memory/`).
+`index.sqlite3` holds one row per note (its parsed front matter as JSON),
+chunks split on headings then paragraphs to ~1 200 characters, an FTS5
+trigram table over chunk text, headings and titles, the wikilink graph, and
+an (empty unless an embedder is configured) embeddings table; a schema
+version other than the current one is deleted and rebuilt, never migrated.
+A rebuild swaps through an `index-swap-*` placeholder in the same directory
+(never the system temp folder), cleared when the engine opens.
+`usage.sqlite3` counts retrievals per note and device and is never written
+into a note. `state.json` records the last full scan, the last brief day and
+writes that were started but not finished. The whole directory is derived:
+deleting it costs a re-index of the vault and nothing else. The vault id
+becomes a folder name only after `MemoryVaultRegistry.isSafeVaultID` accepts
+it as one safe path component. Indexing is incremental by size and mtime,
+commits in batches (so an interrupted first index resumes), runs off the main
+actor inside the `MemoryEngine` actor, awaits between batches so reads
+interleave, and waits while Low Power Mode or serious / critical thermal
+pressure lasts. FSEvents on the vault (`MemoryVaultWatcher`, dot-folders
+ignored, 1.5 s debounce) triggers a reconcile; the stream retains the
+callback's context and `stop()` runs on the callback queue, so nothing fires
+after it returns. A rebuild asked for during a pass is run by that pass.
+`MemoryController` opens, keeps and drops the engine as
+`MemoryEngineLifecycle` decides (evaluation tickets, engine generations, a
+paused binding keeping its engine and watcher); note bodies are never
+logged — only counts and timings.
 
 **A state file that is there but unreadable is unknown, never empty.**
 The small JSON files nothing can rebuild — `cost_history.json`,
@@ -744,7 +774,7 @@ the attribution table; the default output of every other bucket is unchanged.
 **Tools.** `quota.get`, `quota.refresh`, `usage.summary`, `usage.trend`,
 `usage.requests`, `cost.snapshot`, `cost.history`, `sessions.search`,
 `sessions.list`, `sessions.transcript`, `status.get`, `pricing.effective`,
-`skills.install`, plus the
+`skills.install`, the eight `memory.*` tools (below), plus the
 `vibebar://naming-spec` and `vibebar://tools` resources. The naming-spec
 resource is **generated** from `ProviderHierarchyCatalog`, `ToolType` and
 `HarnessCatalog` — never transcribe § 7.1 into it by hand, because a stale
@@ -752,6 +782,26 @@ spec teaches a model a label that no longer exists. `MCPResourceCatalogTests`
 enforces that every harness, company and provider key appears, and that
 `vibebar://tools` routes every tool in the catalog — a new tool that nobody
 can find is a new tool nobody will call.
+
+**The memory tools are their own surface.** `memory.context`,
+`memory.search`, `memory.read`, `memory.review` (read) and `memory.save`,
+`memory.verify`, `memory.supersede`, `memory.forget` (write) live in
+`Sources/VibeBarCore/Memory/MemoryMCPSurface.swift`, not in
+`MCPToolCatalog`: `MCPServer.memory` is set by `MCPController` when the app
+has a `MemoryController`, `tools/list` appends them, and `tools/call`
+routes every `memory.*` name there. They answer compact text by default and
+`format: "json"` on request (pretty JSON plus `structuredContent`). With no
+usable vault every call is a tool error naming why (unbound, not
+initialised, needs migration, paused). The write tools are always listed and
+refuse while `AppSettings.memory.allowWriteTools` is off (default off), the
+same pattern as `skills.install`. `initialize` appends the spec's § 8
+guidance to `instructions` only while a vault is ready. A note's `author` is
+the `initialize` `clientInfo.name` — but the socket transport gives
+`MCPServer` no connection identity, so the name is used only while exactly
+one distinct client name has connected since launch, otherwise `unknown`
+(`MemoryMCPClientNames`). Descriptions stay under 500 characters
+(`MemoryMCPSurfaceTests`). These tools are not yet listed in the
+`vibebar://tools` routing guide.
 
 **The session tools are the local session manager.** `sessions.search` finds
 another agent's working session by what was said in it, `sessions.list` by
@@ -880,7 +930,9 @@ returns without creating or opening one; no Claude rows → one read-only
 the same diff-only `UPDATE`. No transcript read, no cursor change, no refresh.
 Failures return 0 silently.
 
-**Privacy.** Everything is read-only except two tools. `quota.refresh`
+**Privacy.** Everything is read-only except two tools and the memory write
+tools (gated as described above; they write only into the bound vault, § 7).
+`quota.refresh`
 is gated on `AppSettings.mcpServer.allowRefreshTools` and throttled to
 one forced refresh per 20 s. `skills.install` is gated on
 `AppSettings.mcpServer.allowSkillInstall` and is the only tool that
@@ -1219,6 +1271,48 @@ capture against § 8 before committing it — a screenshot is source content.
   discovery, SSOT copy, and materialization the Workbench uses. An agent
   can therefore reach no path a user could not, and the gate on it is a
   settings toggle, not a second implementation.
+- **The memory engine is a narrow, documented exception to that write
+  scope.** It writes into exactly one directory outside `~/.vibebar/`: the
+  Obsidian vault the user bound on the Workbench Memory page, chosen only from
+  Obsidian's own registry (`~/Library/Application Support/obsidian/obsidian.json`,
+  read-only; under demo mode the registry and any bindable vault must lie
+  inside the demo home). Every vault write goes through `MemoryVaultFiles`,
+  and `MemoryWriteTarget` is the complete list of what may be written
+  (`docs/memory-engine.md` § 11): a new note `notes/<yyyy>/<file>.md` or
+  `<domain>/notes/<yyyy>/<file>.md`, created with `renamex_np(RENAME_EXCL)` so
+  it can never replace a file; front-matter keys of an existing note a tool
+  call named (never in a cold folder or `_system/`), rewritten by changing
+  only the named keys of the copy read just before the write; the marked
+  block of a hub under `hubs/`, `<domain>/hubs/` or `user/preferences.md`,
+  only where the markers already exist; `_system/BRIEF.md` and
+  `<domain>/_BRIEF.md`; `_system/memory.json` (initialise, and the
+  `generator` key at bind or on a confirmed takeover); and
+  `_system/views/*.base` on initialise of an empty vault. Before any write
+  every path component is checked: vault-relative, no `.`/`..`, no
+  component starting with `.` (so `.obsidian/`, `.git/`, `.trash/` are never
+  touched), no symbolic link anywhere on the way down or as the target, and
+  the resolved parent inside the resolved vault root. Writes go to a
+  `.vibebar-<uuid>.tmp` dot-file beside the target and are renamed into
+  place. The engine never deletes or moves a note (forgetting sets `status:
+  archived`), refuses text that looks like a credential before anything is
+  stored (`MemorySecretScanner`), and is the single writer on this Mac
+  (`MemoryEngine.serializedWrite`). Agents reach the write path only through
+  the MCP write tools, off by default (`AppSettings.memory.allowWriteTools`);
+  the brief and hub blocks are written only on the Mac named `generator` in
+  `memory.json` and only while `AppSettings.memory.dailyBrief` is on.
+  `MemoryWriteTests` covers each refusal. Segregated domains (the folders
+  `memory.json` lists under `restricted`) are searched like any note with
+  their domain in the trust tag, but the engine never writes a link,
+  `entities` entry, merge or supersede across a domain boundary, a hub's
+  block lists only its own domain, and `_system/BRIEF.md` carries no domain
+  content. Links a caller writes (`[[…]]` or `[…](path.md)` in `text`,
+  `why` or `evidence`) follow the same boundary: `memory.save`,
+  `memory.supersede` and `memory.verify` refuse, naming the link, when one
+  points into a domain the note is not in (`MemoryWriteSafetyTests`). A
+  replacement is created as `candidate`, the old note marked `superseded`,
+  then the replacement promoted, so a failed step never leaves two active
+  notes; the answer is then `incomplete` and says what is on disk.
+
 
   **Upstream update checks** (`SkillsService+Updates.swift`) are read-only
   and reuse the same seam. *Network:* only on the user's **Check Updates**
