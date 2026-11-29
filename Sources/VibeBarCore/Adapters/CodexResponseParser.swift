@@ -6,7 +6,7 @@ import Foundation
 ///   - 604800 sec   → "weekly"     / "Weekly"  / "wk"
 ///   - other        → window expressed in days (>=86400) or hours.
 public enum CodexResponseParser {
-    public static func parse(data: Data) throws -> [QuotaBucket] {
+    public static func parse(data: Data, now: Date = Date()) throws -> [QuotaBucket] {
         let json: Any
         do {
             json = try JSONSerialization.jsonObject(with: data, options: [])
@@ -22,10 +22,10 @@ public enum CodexResponseParser {
 
         var buckets: [QuotaBucket] = []
         if let primary = rateLimit["primary_window"] as? [String: Any] {
-            buckets.append(makeBucket(from: primary, fallbackId: "primary"))
+            buckets.append(makeBucket(from: primary, fallbackId: "primary", now: now))
         }
         if let secondary = rateLimit["secondary_window"] as? [String: Any] {
-            buckets.append(makeBucket(from: secondary, fallbackId: "secondary"))
+            buckets.append(makeBucket(from: secondary, fallbackId: "secondary", now: now))
         }
         if let additionalLimits = root["additional_rate_limits"] as? [[String: Any]] {
             for entry in additionalLimits {
@@ -41,6 +41,7 @@ public enum CodexResponseParser {
                     buckets.append(makeBucket(
                         from: primary,
                         fallbackId: "\(idPrefix)_primary",
+                        now: now,
                         idPrefix: idPrefix,
                         shortPrefix: shortPrefix,
                         groupTitle: groupTitle
@@ -50,6 +51,7 @@ public enum CodexResponseParser {
                     buckets.append(makeBucket(
                         from: secondary,
                         fallbackId: "\(idPrefix)_secondary",
+                        now: now,
                         idPrefix: idPrefix,
                         shortPrefix: shortPrefix,
                         groupTitle: groupTitle
@@ -95,6 +97,7 @@ public enum CodexResponseParser {
     private static func makeBucket(
         from dict: [String: Any],
         fallbackId: String,
+        now: Date,
         idPrefix: String? = nil,
         shortPrefix: String? = nil,
         groupTitle: String? = nil
@@ -136,6 +139,17 @@ public enum CodexResponseParser {
         let title = baseTitle
         let shortLabel = shortPrefix.map { "\($0) \(baseShortLabel)" } ?? baseShortLabel
         let resetDate: Date? = resetEpoch.map { Date(timeIntervalSince1970: $0) }
+        // Only the account's own headline windows start on first use; a
+        // model-scoped limit (Spark) is never judged — see `QuotaWindowStart`.
+        let notStarted = idPrefix == nil
+            && QuotaWindowStart.firstUseBucketIDs.contains(id)
+            && QuotaWindowStart.codexWindowIsNotStarted(
+                usedPercent: usedPercent,
+                windowSeconds: windowSeconds,
+                resetAfterSeconds: Self.numberValue(dict["reset_after_seconds"]),
+                resetAt: resetDate,
+                now: now
+            )
         return QuotaBucket(
             id: id,
             title: title,
@@ -143,7 +157,8 @@ public enum CodexResponseParser {
             usedPercent: usedPercent,
             resetAt: resetDate,
             rawWindowSeconds: windowSeconds,
-            groupTitle: groupTitle
+            groupTitle: groupTitle,
+            notStarted: notStarted
         )
     }
 

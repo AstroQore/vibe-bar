@@ -121,7 +121,8 @@ public enum ClaudeResponseParser {
                 usedPercent: utilization,
                 resetAt: resetDate,
                 rawWindowSeconds: spec.windowSeconds,
-                groupTitle: spec.groupTitle
+                groupTitle: spec.groupTitle,
+                notStarted: Self.isUnstartedHeadline(id: spec.id, utilization: utilization, resetAt: resetDate)
             ))
         }
 
@@ -223,7 +224,8 @@ public enum ClaudeResponseParser {
                     usedPercent: percent,
                     resetAt: resetDate,
                     rawWindowSeconds: windowSeconds,
-                    groupTitle: nil
+                    groupTitle: nil,
+                    notStarted: isUnstartedHeadline(id: id, utilization: percent, resetAt: resetDate)
                 )
             } else {
                 continue
@@ -231,6 +233,14 @@ public enum ClaudeResponseParser {
             existingIDs.insert(bucket.id)
             out.append(bucket)
         }
+    }
+
+    /// The 5-hour and weekly windows start at the account's first request;
+    /// until then the entry carries no reset and nothing used. Per-model and
+    /// per-surface limits are not judged (`QuotaWindowStart`).
+    private static func isUnstartedHeadline(id: String, utilization: Double, resetAt: Date?) -> Bool {
+        QuotaWindowStart.firstUseBucketIDs.contains(id)
+            && QuotaWindowStart.claudeWindowIsNotStarted(utilization: utilization, resetAt: resetAt)
     }
 
     /// "Fable" → "fable", "Opus 4.8" → "opus_4_8". Keeps derived bucket ids

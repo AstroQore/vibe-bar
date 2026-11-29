@@ -242,6 +242,16 @@ public final class QuotaService: ObservableObject {
                let known = lastSuccessByAccount[account.id]?.resetCredits {
                 quota.resetCredits = known.carriedForward(now: Date())
             }
+            // Claude leaves a window that has not started out of the payload;
+            // keep one this account was seen with, as not started, instead of
+            // letting it vanish from the card (`QuotaWindowStart`).
+            if quota.tool == .claude {
+                quota.buckets = QuotaWindowStart.carryingUnstartedWindows(
+                    current: quota.buckets,
+                    previous: lastSuccessByAccount[account.id]?.buckets,
+                    now: Date()
+                )
+            }
             store(success: quota)
             return quota
         case let .completed(.failure(qe)):

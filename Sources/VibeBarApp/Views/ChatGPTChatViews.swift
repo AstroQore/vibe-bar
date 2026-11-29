@@ -34,7 +34,7 @@ struct LearningQuotaMiniCell: View {
             QuotaBarShape(percent: 0, mode: .remaining, height: 6, indeterminate: true)
             Text(L10n.Quota.Forecast.Confidence.learning)
                 .font(.system(size: compact ? 7 : 9)).foregroundStyle(.secondary)
-            if let reset = ResetCountdownFormatter.string(from: bucket.resetAt, now: now) {
+            if let reset = ResetCountdownFormatter.string(from: bucket.countdownResetAt, now: now) {
                 Text(reset).font(.system(size: compact ? 7 : 9)).foregroundStyle(.tertiary)
             }
         }.padding(.vertical, compact ? 2 : 5)
