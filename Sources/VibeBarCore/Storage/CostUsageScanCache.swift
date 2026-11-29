@@ -219,6 +219,14 @@ public struct CostUsageScanCache: Codable, Sendable {
             if oldValue != parserVersion { dirty = true }
         }
     }
+    /// Gemini CLI only: every session a chat file has ever held. Its
+    /// telemetry for those sessions is never counted, even after the chat
+    /// file is gone (see `CostUsageScanner.scanGemini`). Grows only.
+    public var coveredSessions: [String]? {
+        didSet {
+            if oldValue != coveredSessions { dirty = true }
+        }
+    }
     public var entries: [String: FileEntry]
 
     /// Whether this copy has diverged from what is on disk.
@@ -248,7 +256,8 @@ public struct CostUsageScanCache: Codable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, retentionDays, antigravityDBParserVersion, codexParserVersion, parserVersion, entries
+        case schemaVersion, retentionDays, antigravityDBParserVersion, codexParserVersion, parserVersion
+        case coveredSessions, entries
     }
 
     public init(from decoder: Decoder) throws {
@@ -261,6 +270,7 @@ public struct CostUsageScanCache: Codable, Sendable {
         )
         self.codexParserVersion = try c.decodeIfPresent(Int.self, forKey: .codexParserVersion)
         self.parserVersion = try c.decodeIfPresent(Int.self, forKey: .parserVersion)
+        self.coveredSessions = try c.decodeIfPresent([String].self, forKey: .coveredSessions)
         self.entries = try c.decode([String: FileEntry].self, forKey: .entries)
     }
 

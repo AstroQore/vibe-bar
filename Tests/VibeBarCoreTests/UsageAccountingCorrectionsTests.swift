@@ -366,6 +366,43 @@ final class UsageAccountingCorrectionsTests: XCTestCase {
         XCTAssertEqual(after.realTotalTokens, 100)
     }
 
+    /// A carried-in snapshot equal to a later response must not take that
+    /// response's record: the response is counted once.
+    func testCarriedInSnapshotNeverTakesALaterResponsesRecord() async throws {
+        let tokenCount = #"{"timestamp":"\#(stamp)","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":1000,"cached_input_tokens":200,"output_tokens":100}}}}"#
+        let record = #"{"timestamp":"\#(stamp)","type":"token_usage_record","payload":{"thread_id":"t","turn_id":"a","response_id":"resp-a","usage":{"input_tokens":1000,"cached_input_tokens":200,"cache_write_input_tokens":0,"output_tokens":100,"reasoning_output_tokens":0,"total_tokens":1100}}}"#
+        _ = try write([
+            #"{"timestamp":"\#(stamp)","type":"turn_context","payload":{"model":"gpt-5"}}"#,
+            tokenCount,
+            #"{"timestamp":"\#(stamp)","type":"event_msg","payload":{"type":"task_started","turn_id":"a"}}"#,
+            tokenCount,
+            record
+        ], to: ".codex/sessions/2026/09/30/rollout-2026-09-30T10-00-00-carried.jsonl")
+        let snapshot = try await scan(.codex)
+        XCTAssertEqual(snapshot.allTimeTokens, 1_100)
+    }
+
+    /// A session a chat file covered stays covered after the file is
+    /// deleted: its chat rows stay in the ledger, and the telemetry log does
+    /// not bring the same requests back.
+    func testDeletedChatFileDoesNotBringTelemetryBack() async throws {
+        let telemetry = #"{"timestamp":"\#(stamp)","body":"gemini_cli.api_response","attributes":{"event.name":"gemini_cli.api_response","session.id":"covered","model":"gemini-2.5-flash","input_token_count":1000,"output_token_count":100,"cached_content_token_count":0,"prompt_id":"p"}}"#
+        _ = try write([telemetry], to: ".gemini/telemetry.log")
+        let chat = try write([
+            #"{"sessionId":"covered","projectHash":"h"}"#,
+            #"{"id":"m1","type":"gemini","timestamp":"\#(stamp)","model":"gemini-2.5-flash","tokens":{"input":1000,"output":100,"cached":0,"thoughts":0,"tool":0,"total":1100}}"#
+        ], to: ".gemini/tmp/h/chats/session-1.jsonl")
+        let (ledger, directory) = try UsageLedgerFixtures.makeLedger("GeminiChatDeleted")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        _ = try await scan(.gemini, sink: ledger)
+        try FileManager.default.removeItem(at: chat)
+        let snapshot = try await scan(.gemini, sink: ledger)
+        XCTAssertEqual(snapshot.allTimeTokens, 0, "the scan no longer sees the chat, and the telemetry stays dropped")
+        let summary = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: now))
+        XCTAssertEqual(summary.requests, 1)
+        XCTAssertEqual(summary.realTotalTokens, 1_100)
+    }
+
     // MARK: - Helpers
 
     private func ledgerRows(_ directory: URL, _ sql: String) throws -> [[String]] {

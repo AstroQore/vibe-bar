@@ -665,13 +665,16 @@ public enum CostUsageScanner {
             unmatched[Key(input: record.delta.input, cached: record.delta.cached, output: record.delta.output), default: 0] += 1
         }
         var merged = records.enumerated().map { (index: $0.offset, event: $0.element) }
-        for snapshot in snapshots {
+        // The carried-in snapshots go first, before any pairing: one that
+        // happens to equal a later response would otherwise take that
+        // response's record, and the response's own `token_count` would
+        // then be counted as extra usage.
+        for snapshot in snapshots where !snapshot.beforeFirstTurn {
             let key = Key(input: snapshot.delta.input, cached: snapshot.delta.cached, output: snapshot.delta.output)
             if let left = unmatched[key], left > 0 {
                 unmatched[key] = left - 1
                 continue
             }
-            if snapshot.beforeFirstTurn { continue }
             merged.append((index: merged.count, event: snapshot))
         }
         // In time order; ties keep the order read, so the result is stable.
@@ -954,7 +957,8 @@ public enum CostUsageScanner {
         eventSink: (any CostUsageEventSink)? = nil
     ) async -> CostSnapshot {
         let telemetryCandidates = geminiTelemetryFileCandidates(homeDirectory: homeDirectory)
-        let chatCandidates = geminiChatFileCandidates(homeDirectory: homeDirectory)
+        var discovery = DiscoveryOutcome()
+        let chatCandidates = geminiChatFileCandidates(homeDirectory: homeDirectory, discovery: &discovery)
         let telemetryFiles = telemetryCandidates.filter { FileManager.default.fileExists(atPath: $0.path) }
         let chatFiles = chatCandidates // chat enumerator only returns existing files
         // Chat files first: a request recorded in both a chat file and the
@@ -968,10 +972,17 @@ public enum CostUsageScanner {
             homeDirectory: homeDirectory, tool: .gemini, retentionDays: retentionDays
         )
         let cutoff = retentionCutoff(now: now, retentionDays: retentionDays)
-        var chatSessions: Set<String> = []
+        // Every session a chat file has ever held, kept in the scan cache.
+        // A session a chat file covered stays covered after the file is
+        // gone: its chat rows stay in the ledger (a source that is gone
+        // keeps its rows), so letting the telemetry log count it again
+        // would count it twice. The set only grows.
+        let previouslyCovered = Set(cache.coveredSessions ?? [])
+        var chatSessions = previouslyCovered
         // The same completeness record as the other corrected scanners: the
-        // recent-day correction for Gemini waits on it.
-        var allFilesRead = true
+        // recent-day correction for Gemini waits on it. A chat directory
+        // that exists but cannot be listed hides sessions, so it counts.
+        var allFilesRead = discovery.isComplete
         var coverage = ScanCoverageRecorder(now: now)
 
         for file in allFiles {
@@ -1044,7 +1055,10 @@ public enum CostUsageScanner {
             await emit(eventSink, tool: .gemini, file: file, mtime: mtime, size: batchSize, events: priced,
                        retainedSince: cutoff)
         }
-        cache.prune(known: Set(allFiles.map(\.path)))
+        if discovery.isComplete { cache.prune(known: Set(allFiles.map(\.path))) }
+        if chatSessions != previouslyCovered {
+            cache.coveredSessions = chatSessions.sorted()
+        }
         CostUsageScanCacheStore.shared.checkin(
             cache, homeDirectory: homeDirectory, tool: .gemini, retentionDays: retentionDays
         )
@@ -1207,23 +1221,42 @@ public enum CostUsageScanner {
     /// Gather all `~/.gemini/tmp/<project>/chats/session-*.jsonl`
     /// files. Each chat file is one conversation; an installation
     /// can have hundreds across multiple project hashes.
-    private static func geminiChatFileCandidates(homeDirectory: String) -> [URL] {
+    private static func geminiChatFileCandidates(
+        homeDirectory: String, discovery: inout DiscoveryOutcome
+    ) -> [URL] {
         let tmp = URL(fileURLWithPath: homeDirectory)
             .appendingPathComponent(".gemini/tmp")
-        guard let projects = try? FileManager.default.contentsOfDirectory(atPath: tmp.path) else {
+        guard FileManager.default.fileExists(atPath: tmp.path) else { return [] }
+        let projects: [URL]
+        do {
+            projects = try FileManager.default.contentsOfDirectory(
+                at: tmp, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles]
+            )
+        } catch {
+            discovery.note(error)
             return []
         }
         var out: [URL] = []
         for project in projects {
-            let chats = tmp.appendingPathComponent(project).appendingPathComponent("chats")
-            guard let entries = try? FileManager.default.contentsOfDirectory(
-                at: chats,
-                includingPropertiesForKeys: [
-                    .isRegularFileKey, .isSymbolicLinkKey,
-                    .contentModificationDateKey, .fileSizeKey
-                ],
-                options: [.skipsHiddenFiles]
-            ) else { continue }
+            let values = try? project.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            guard values?.isDirectory == true, values?.isSymbolicLink != true else { continue }
+            let chats = project.appendingPathComponent("chats")
+            // A project with no chats directory is a project without chats.
+            guard FileManager.default.fileExists(atPath: chats.path) else { continue }
+            let entries: [URL]
+            do {
+                entries = try FileManager.default.contentsOfDirectory(
+                    at: chats,
+                    includingPropertiesForKeys: [
+                        .isRegularFileKey, .isSymbolicLinkKey,
+                        .contentModificationDateKey, .fileSizeKey
+                    ],
+                    options: [.skipsHiddenFiles]
+                )
+            } catch {
+                discovery.note(error)
+                continue
+            }
             for url in entries
             where url.pathExtension == "jsonl" && url.lastPathComponent.hasPrefix("session-")
             {

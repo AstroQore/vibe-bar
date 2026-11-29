@@ -120,6 +120,17 @@ final class ScanDiscoveryCompletenessTests: XCTestCase {
         )
     }
 
+    func testUnreadableGeminiChatsDirectoryMakesThePassIncomplete() async throws {
+        let chats = try directory(".gemini/tmp/project-hash/chats")
+        try Data("{}\n".utf8).write(to: chats.appendingPathComponent("session-1.jsonl"))
+        try lock(chats)
+        let blocked = try await scan(.gemini)
+        XCTAssertEqual(blocked.scanCoverage?.isComplete, false)
+        unlock(chats)
+        let readable = try await scan(.gemini)
+        XCTAssertEqual(readable.scanCoverage?.isComplete, true)
+    }
+
     func testUnreadableClaudeProjectDirectoryMakesThePassIncomplete() async throws {
         let project = try directory(".claude/projects/-Users-example-project")
         try Data("{}\n".utf8).write(to: project.appendingPathComponent("s.jsonl"))

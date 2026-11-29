@@ -2878,8 +2878,8 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
   (same input / cached / output) still counts, so rollouts that record
   only some turns lose nothing (`codexMergeUsage`). In a rollout that
   records usage, a `token_count` written before the file's first
-  `task_started` is the state a resumed thread carried in and is not
-  counted. The tier is the thread's own:
+  `task_started` is the state a resumed thread carried in and is dropped
+  before any pairing, so it can never take a later response's record. The tier is the thread's own:
   `thread_settings_applied.thread_settings.service_tier`, then
   `turn_context`, then a per-request field. A request no line names a
   tier for is stored with no tier (undetermined) and priced at the
@@ -2908,7 +2908,11 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
   request whose `session.id` a chat file holds is dropped, and the set of
   covered sessions is folded into the telemetry batch's fingerprint
   (`geminiTelemetryFingerprint`), so a chat file that appears later
-  re-ingests the unchanged log. Gemini reports `scanCoverage` too.
+  re-ingests the unchanged log. The covered set is kept in Gemini's scan
+  cache (`coveredSessions`) and only grows: a chat file that is deleted
+  keeps its ledger rows, so its sessions' telemetry is not counted again.
+  Gemini reports `scanCoverage` too, and its chat discovery feeds
+  `DiscoveryOutcome`.
 - **Request status.** `usage_events.status` is `succeeded` / `failed` /
   NULL (unknown), set only where the log says: Grok's
   `turn_completed` with `stop_reason: "error"` (failed, no usage) and its
