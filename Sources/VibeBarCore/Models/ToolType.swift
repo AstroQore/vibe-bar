@@ -240,16 +240,15 @@ public enum ToolType: String, Codable, CaseIterable, Hashable, Sendable {
     /// - `.antigravity` reads per-conversation files under
     ///   `~/.gemini/antigravity{,-cli,-ide}/conversations/`. A `.db` SQLite
     ///   store is decoded offline: its `gen_metadata.data` protobuf blob
-    ///   exposes per-turn input / output / cumulative cache-read counts and
+    ///   exposes per-request fresh input / output / cache-read counts and
     ///   model id. A `.pb` file is an opaque container, so a cascade without
     ///   usable `.db` turns falls back to the running language server's
     ///   `GetCascadeTrajectoryGeneratorMetadata` RPC, and the result is
     ///   cached so it survives Antigravity being closed.
-    /// - `.grok` reads `~/.grok/sessions/**/updates.jsonl` and takes
-    ///   per-session deltas of the cumulative `params._meta.totalTokens`
-    ///   field. Grok exposes only a session-level total (no per-call
-    ///   input / output split), so the USD figure is a blended
-    ///   approximation against the published `grok-build` rate.
+    /// - `.grok` reads `~/.grok/sessions/**/updates.jsonl`: each
+    ///   `turn_completed` carries the turn's usage per model (input with
+    ///   its cache reads and writes, output with its reasoning) and Grok's
+    ///   own cost in `costUsdTicks`, which is used as the USD figure.
     /// - `.cursor` reads account usage events from Cursor's dashboard API.
     ///   Local Cursor transcripts do not expose stable token/cost counters;
     ///   each dashboard event carries token counts and `totalCents`.
