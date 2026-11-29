@@ -432,6 +432,30 @@ Vibe Bar persists derived data under the user's **real** home directory:
 If you are debugging odd behavior, that directory is the place to look.
 Deleting it resets the app to first-run state.
 
+**A state file that is there but unreadable is unknown, never empty.**
+The small JSON files nothing can rebuild — `cost_history.json`,
+`subscription_history.json`, `chatgpt_chat_learning.json`,
+`antigravity_model_labels.json` — go through `LastGoodStateFile`
+(`Sources/VibeBarCore/Storage/`): before each write the valid generation
+it replaces is kept as `<file>.bak` (a hard link, no byte copy), an
+invalid one is copied aside as `<file>.bad-<UTC yyyyMMddTHHmmssZ>` (the
+newest three are kept), a read of a damaged file returns the `.bak`, and
+when that is unusable too the store keeps working in memory but writes
+nothing over the file. A *missing* file is a legitimate empty start and
+never looks at the `.bak`. Caches a refresh rebuilds (`quotas/`,
+`cost_snapshots/`, `scan_cache/`, pricing, service status) do not use it:
+a damaged cache is simply rebuilt, and a write there costs nothing extra.
+A new store that holds unrebuildable state should read with
+`StateFileRead` and refuse to write on `.unreadable`; the shape to avoid
+is `(try? load()) ?? []` followed by a save. `settings.json` has its own
+two-writer rules and gets no `.bak` — restoring one would roll back the
+other client's keys — but an unparsable one is copied to
+`settings.json.bad-<time>` before the launch-time defaults replace it.
+`QuotaCacheWriter` also sweeps `quotas/` once per launch for
+`quota-v1-<sha256>.json.sb-XXXXXXXX-YYYYYY` — the temporaries of an
+`.atomic` write killed before its rename — older than ten minutes, and
+nothing else (`AtomicWriteLeftovers`).
+
 `session_activity.sqlite3` is the Usage page's second sidecar, written by
 `SessionActivityStore` (`Sources/VibeBarCore/UsageDashboard/`): one row per
 scanned session file holding its tool-call counts by tool name and
