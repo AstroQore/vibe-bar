@@ -13,15 +13,47 @@ struct UsageFiltersBar: View {
     let density: Theme.Density
     let model: UsageStatsViewModel
 
+    @State private var editingCustomRange = false
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 UsagePillPicker(
                     options: UsageDashboardRange.allCases,
                     title: Self.title(for:),
-                    selection: Binding(get: { model.range }, set: { model.setRange($0) }),
+                    selection: Binding(
+                        get: { model.range },
+                        set: { picked in
+                            // Custom opens its day picker first; the range
+                            // switches when the user applies it.
+                            if picked == .custom { editingCustomRange = true } else { model.setRange(picked) }
+                        }
+                    ),
                     accessibilityLabel: L10n.Usage.Filters.rangeMenu
                 )
+                .popover(isPresented: $editingCustomRange, arrowEdge: .bottom) {
+                    UsageCustomRangeEditor(initial: model.customRange) { custom in
+                        editingCustomRange = false
+                        model.setCustomRange(custom)
+                    } cancel: {
+                        editingCustomRange = false
+                    }
+                    .vibeBarNoInitialFocus()
+                }
+                if model.range == .custom {
+                    Button {
+                        editingCustomRange = true
+                    } label: {
+                        Text(L10n.Usage.Filters.rangeSpan(
+                            start: UsageDashboardFormat.day(model.customRange.start),
+                            end: UsageDashboardFormat.day(model.customRange.end)
+                        ))
+                        .font(.system(size: max(10, density.segmentedFontSize - 1), weight: .medium).monospacedDigit())
+                        .frame(minHeight: 22)
+                    }
+                    .buttonStyle(WorkbenchPillButtonStyle())
+                    .help(L10n.Usage.Filters.editCustomRange)
+                }
                 Spacer(minLength: 8)
                 modelPicker
                 projectPicker
@@ -52,10 +84,12 @@ struct UsageFiltersBar: View {
     static func title(for range: UsageDashboardRange) -> String {
         switch range {
         case .today: L10n.Cost.Timeframe.today
+        case .last24Hours: L10n.Usage.Filters.range24h
         case .week: L10n.Cost.Timeframe.week
         case .month: L10n.Cost.Timeframe.month
         case .quarter: L10n.Workbench.Usage.Range.quarter
         case .all: L10n.Cost.ModelRanking.allTime
+        case .custom: L10n.Usage.Filters.rangeCustom
         }
     }
 
@@ -228,5 +262,62 @@ private struct UsageHarnessChip: View {
         }
         .buttonStyle(.vibeBar(cornerRadius: 12))
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+    }
+}
+
+/// The custom range's two day pickers. Dates are held here until Apply, so
+/// scrolling a month does not re-query the page.
+private struct UsageCustomRangeEditor: View {
+    let initial: UsageCustomRange
+    let apply: (UsageCustomRange) -> Void
+    let cancel: () -> Void
+
+    @State private var start: Date
+    @State private var end: Date
+    private let today = UsageDashboardCalendar.local.startOfDay(for: Date())
+
+    init(initial: UsageCustomRange, apply: @escaping (UsageCustomRange) -> Void, cancel: @escaping () -> Void) {
+        self.initial = initial
+        self.apply = apply
+        self.cancel = cancel
+        _start = State(initialValue: initial.start)
+        _end = State(initialValue: initial.end)
+    }
+
+    private var picked: UsageCustomRange { UsageCustomRange(start: start, end: end) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(L10n.Usage.Filters.customRangeTitle)
+                .font(.system(size: 10, weight: .bold))
+                .tracking(0.4)
+                .foregroundStyle(.secondary)
+            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
+                GridRow {
+                    Text(L10n.Usage.Filters.customRangeFrom)
+                    DatePicker(L10n.Usage.Filters.customRangeFrom, selection: $start, in: ...today, displayedComponents: .date)
+                        .labelsHidden()
+                }
+                GridRow {
+                    Text(L10n.Usage.Filters.customRangeTo)
+                    DatePicker(L10n.Usage.Filters.customRangeTo, selection: $end, in: ...today, displayedComponents: .date)
+                        .labelsHidden()
+                }
+            }
+            .font(.system(size: 12))
+            Text(UsagePageStrings.rangeCustomDays(count: picked.dayCount()))
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button(L10n.Common.cancel, action: cancel)
+                    .keyboardShortcut(.cancelAction)
+                Button(UsagePageStrings.rangeApply) { apply(picked) }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .environment(\.locale, AppLocale.current)
+        .padding(14)
+        .frame(width: 260)
     }
 }

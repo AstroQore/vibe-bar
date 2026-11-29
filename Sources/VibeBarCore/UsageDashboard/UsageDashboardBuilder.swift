@@ -92,8 +92,10 @@ public enum UsageDashboardBuilder {
         var snapshot = UsageDashboardSnapshot.empty(query: inputs.query, now: inputs.now)
         snapshot.hero = context.hero(rows: rows, days: ledgerRows)
         snapshot.trend = context.trend(rows: rows, days: ledgerRows)
-        snapshot.projects = context.projectRanking(rows: rows)
-        snapshot.models = context.modelRanking(rows: rows)
+        snapshot.projectRankings = context.projectRankings(rows: rows)
+        snapshot.modelRankings = context.modelRankings(rows: rows)
+        snapshot.projects = snapshot.projectRankings.tokens
+        snapshot.models = snapshot.modelRankings.tokens
         snapshot.heatmap = context.heatmap()
         snapshot.recentSessions = Array(rows.sorted(by: Self.recentFirst).prefix(recentSessionLimit))
         snapshot.topSessions = topSessions(rows)
@@ -106,6 +108,76 @@ public enum UsageDashboardBuilder {
         snapshot.options = context.options()
         snapshot.coverage = context.coverage(rows: rows)
         return snapshot
+    }
+
+    // MARK: - Rankings
+
+    /// One entry's totals for `ranking(_:metric:title:)`.
+    public struct RankingTotal: Sendable, Equatable {
+        public var tokens: Int64
+        public var costMicros: Int64
+        public var requests: Int
+        public var unpriced: Int
+        public var sessions: Int
+
+        public init(tokens: Int64 = 0, costMicros: Int64 = 0, requests: Int = 0, unpriced: Int = 0, sessions: Int = 0) {
+            self.tokens = tokens
+            self.costMicros = costMicros
+            self.requests = requests
+            self.unpriced = unpriced
+            self.sessions = sessions
+        }
+
+        func value(_ metric: UsageMetric) -> Double {
+            switch metric {
+            case .tokens: Double(tokens)
+            case .cost: Double(costMicros)
+            case .requests: Double(requests)
+            }
+        }
+    }
+
+    /// The top `rankingLimit` entries by `metric`, then everything past them
+    /// as one remainder. Ties fall back to tokens, then sessions, then the key,
+    /// so the order is stable across reads. Shares are of the metric's total.
+    public static func ranking(
+        _ totals: [String: RankingTotal],
+        metric: UsageMetric,
+        title: (String) -> String
+    ) -> UsageDashboardSnapshot.Ranking {
+        let sorted = totals.sorted { lhs, rhs in
+            let left = lhs.value.value(metric)
+            let right = rhs.value.value(metric)
+            if left != right { return left > right }
+            if lhs.value.tokens != rhs.value.tokens { return lhs.value.tokens > rhs.value.tokens }
+            if lhs.value.sessions != rhs.value.sessions { return lhs.value.sessions > rhs.value.sessions }
+            return lhs.key < rhs.key
+        }
+        let total = sorted.reduce(0.0) { $0 + $1.value.value(metric) }
+        let shown = sorted.prefix(rankingLimit)
+        let rest = sorted.dropFirst(rankingLimit)
+        return UsageDashboardSnapshot.Ranking(
+            rows: shown.map { entry in
+                UsageDashboardSnapshot.RankingRow(
+                    id: entry.key,
+                    title: title(entry.key),
+                    tokens: entry.value.tokens,
+                    costMicros: entry.value.requests > entry.value.unpriced || entry.value.costMicros > 0
+                        ? entry.value.costMicros : nil,
+                    requests: entry.value.requests,
+                    sessions: entry.value.sessions,
+                    share: total > 0 ? entry.value.value(metric) / total : 0
+                )
+            },
+            remainderCount: rest.count,
+            remainderTokens: rest.reduce(Int64(0)) { $0 + $1.value.tokens },
+            totalTokens: sorted.reduce(Int64(0)) { $0 + $1.value.tokens },
+            remainderCostMicros: rest.reduce(Int64(0)) { $0 + $1.value.costMicros },
+            remainderRequests: rest.reduce(0) { $0 + $1.value.requests },
+            totalCostMicros: sorted.reduce(Int64(0)) { $0 + $1.value.costMicros },
+            totalRequests: sorted.reduce(0) { $0 + $1.value.requests },
+            metric: metric
+        )
     }
 
     // MARK: - Session lists
@@ -403,7 +475,7 @@ private struct Context {
     // MARK: Trend
 
     mutating func trend(rows: [UsageDashboardSnapshot.SessionRow], days: [String: DayTotal]) -> UsageDashboardSnapshot.Trend {
-        if query.range == .today { return hourlyTrend(rows: rows) }
+        if query.usesHourlyTrend { return hourlyTrend(rows: rows) }
         let interval = query.interval
         var starts: [Date] = []
         var cursor = calendar.startOfDay(for: interval.start)
@@ -420,7 +492,7 @@ private struct Context {
         }
         var order: [Date] = []
         var points: [Date: UsageDashboardSnapshot.TrendPoint] = [:]
-        var split: [Date: [Harness: (tokens: Int64, cost: Int64)]] = [:]
+        var split: [Date: [Harness: (tokens: Int64, cost: Int64, requests: Int)]] = [:]
         for start in starts {
             let key = bucket(start)
             if points[key] == nil {
@@ -439,9 +511,10 @@ private struct Context {
             points[key]?.costMicros += total.costMicros
             hoursByBucket[key, default: []].formUnion(total.hours)
             for (harness, value) in total.byHarness {
-                var entry = split[key]?[harness] ?? (0, 0)
+                var entry = split[key]?[harness] ?? (0, 0, 0)
                 entry.tokens += value.tokens
                 entry.cost += value.cost
+                entry.requests += value.requests
                 split[key, default: [:]][harness] = entry
             }
         }
@@ -472,7 +545,7 @@ private struct Context {
             cursor = next
         }
         var points = Dictionary(uniqueKeysWithValues: starts.map { ($0, UsageDashboardSnapshot.TrendPoint(start: $0)) })
-        var split: [Date: [Harness: (tokens: Int64, cost: Int64)]] = [:]
+        var split: [Date: [Harness: (tokens: Int64, cost: Int64, requests: Int)]] = [:]
         for slot in facts.slots {
             let date = Date(timeIntervalSince1970: TimeInterval(slot.start))
             guard let key = calendar.dateInterval(of: .hour, for: date)?.start, points[key] != nil else { continue }
@@ -481,9 +554,10 @@ private struct Context {
             points[key]?.requests += slot.requests
             points[key]?.costMicros += slot.costMicros
             if slot.requests > 0 { points[key]?.activeHours = 1 }
-            var entry = split[key]?[slot.harness] ?? (0, 0)
+            var entry = split[key]?[slot.harness] ?? (0, 0, 0)
             entry.tokens += slot.tokens.total
             entry.cost += slot.costMicros
+            entry.requests += slot.requests
             split[key, default: [:]][slot.harness] = entry
         }
         for (key, values) in split { points[key]?.byHarness = Self.harnessValues(values) }
@@ -498,9 +572,13 @@ private struct Context {
         return UsageDashboardSnapshot.Trend(bucket: .hour, points: starts.compactMap { points[$0] })
     }
 
-    static func harnessValues(_ values: [Harness: (tokens: Int64, cost: Int64)]) -> [UsageDashboardSnapshot.HarnessValue] {
+    static func harnessValues(_ values: [Harness: (tokens: Int64, cost: Int64, requests: Int)]) -> [UsageDashboardSnapshot.HarnessValue] {
         values
-            .map { UsageDashboardSnapshot.HarnessValue(harness: $0.key, tokens: $0.value.tokens, costMicros: $0.value.cost) }
+            .map {
+                UsageDashboardSnapshot.HarnessValue(
+                    harness: $0.key, tokens: $0.value.tokens, costMicros: $0.value.cost, requests: $0.value.requests
+                )
+            }
             .sorted { $0.tokens == $1.tokens ? $0.harness.rawValue < $1.harness.rawValue : $0.tokens > $1.tokens }
     }
 
@@ -522,6 +600,12 @@ private struct Context {
         var requests = 0
         var unpriced = 0
         var sessions = 0
+
+        var rankingTotal: UsageDashboardBuilder.RankingTotal {
+            UsageDashboardBuilder.RankingTotal(
+                tokens: tokens, costMicros: costMicros, requests: requests, unpriced: unpriced, sessions: sessions
+            )
+        }
     }
 
     /// Ledger project totals — the rows `UsageEventLedger.projectStats` sums,
@@ -549,11 +633,11 @@ private struct Context {
         return totals
     }
 
-    func projectRanking(rows: [UsageDashboardSnapshot.SessionRow]) -> UsageDashboardSnapshot.Ranking {
-        ranking(projectTotals(rows: rows), title: Self.basename)
+    func projectRankings(rows: [UsageDashboardSnapshot.SessionRow]) -> UsageDashboardSnapshot.RankingSet {
+        rankings(projectTotals(rows: rows), title: Self.basename)
     }
 
-    func modelRanking(rows: [UsageDashboardSnapshot.SessionRow]) -> UsageDashboardSnapshot.Ranking {
+    func modelRankings(rows: [UsageDashboardSnapshot.SessionRow]) -> UsageDashboardSnapshot.RankingSet {
         var totals: [String: GroupTotal] = [:]
         for row in facts.models {
             var total = totals[row.key] ?? GroupTotal()
@@ -567,34 +651,14 @@ private struct Context {
             guard let model = row.model, totals[model] != nil else { continue }
             totals[model]?.sessions += 1
         }
-        return ranking(totals, title: UsageModelNaming.canonicalDisplayName)
+        return rankings(totals, title: UsageModelNaming.canonicalDisplayName)
     }
 
-    func ranking(_ totals: [String: GroupTotal], title: (String) -> String) -> UsageDashboardSnapshot.Ranking {
-        let sorted = totals.sorted {
-            $0.value.tokens == $1.value.tokens
-                ? ($0.value.sessions == $1.value.sessions ? $0.key < $1.key : $0.value.sessions > $1.value.sessions)
-                : $0.value.tokens > $1.value.tokens
-        }
-        let total = sorted.reduce(Int64(0)) { $0 + $1.value.tokens }
-        let shown = sorted.prefix(UsageDashboardBuilder.rankingLimit)
-        let rest = sorted.dropFirst(UsageDashboardBuilder.rankingLimit)
-        return UsageDashboardSnapshot.Ranking(
-            rows: shown.map { entry in
-                UsageDashboardSnapshot.RankingRow(
-                    id: entry.key,
-                    title: title(entry.key),
-                    tokens: entry.value.tokens,
-                    costMicros: entry.value.requests > entry.value.unpriced || entry.value.costMicros > 0
-                        ? entry.value.costMicros : nil,
-                    requests: entry.value.requests,
-                    sessions: entry.value.sessions,
-                    share: total > 0 ? Double(entry.value.tokens) / Double(total) : 0
-                )
-            },
-            remainderCount: rest.count,
-            remainderTokens: rest.reduce(Int64(0)) { $0 + $1.value.tokens },
-            totalTokens: total
+    func rankings(_ totals: [String: GroupTotal], title: (String) -> String) -> UsageDashboardSnapshot.RankingSet {
+        UsageDashboardSnapshot.RankingSet(
+            tokens: UsageDashboardBuilder.ranking(totals.mapValues(\.rankingTotal), metric: .tokens, title: title),
+            cost: UsageDashboardBuilder.ranking(totals.mapValues(\.rankingTotal), metric: .cost, title: title),
+            requests: UsageDashboardBuilder.ranking(totals.mapValues(\.rankingTotal), metric: .requests, title: title)
         )
     }
 

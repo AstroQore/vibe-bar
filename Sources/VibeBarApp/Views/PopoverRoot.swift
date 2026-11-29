@@ -2298,27 +2298,6 @@ private struct CostHeaderCard: View {
 
 // MARK: - Provider quota card
 
-private struct ExtraGroup: Identifiable {
-    let title: String
-    var buckets: [QuotaBucket]
-    var id: String { title }
-}
-
-private func groupExtraBuckets(_ buckets: [QuotaBucket]) -> [ExtraGroup] {
-    var seen: [String: Int] = [:]
-    var out: [ExtraGroup] = []
-    for bucket in buckets {
-        let title = bucket.groupTitle.map(QuotaGroupLabelLocalizer.display) ?? L10n.Quota.Group.other
-        if let idx = seen[title] {
-            out[idx].buckets.append(bucket)
-        } else {
-            seen[title] = out.count
-            out.append(ExtraGroup(title: title, buckets: [bucket]))
-        }
-    }
-    return out
-}
-
 /// Provider quota card. Renders all top-level buckets, then any grouped
 /// (Additional Features) buckets, then live extras (credits / overage) at the
 /// bottom — Extras is no longer its own tab.
@@ -2581,8 +2560,9 @@ struct ProviderQuotaCard: View {
         accountId: String?,
         now: Date
     ) -> some View {
-        let primary = buckets.filter { $0.groupTitle == nil }
-        let extras = buckets.filter { $0.groupTitle != nil }
+        let split = QuotaBucketGroups.split(buckets, title: QuotaGroupLabelLocalizer.display)
+        let primary = split.primary
+        let extras = split.groups.flatMap(\.buckets)
         return VStack(alignment: .leading, spacing: density.bucketGroupSpacing) {
             if !primary.isEmpty {
                 ForEach(primary) { bucket in
@@ -2597,7 +2577,7 @@ struct ProviderQuotaCard: View {
                 }
             }
             if !compact, !extras.isEmpty {
-                let groups = groupExtraBuckets(extras)
+                let groups = split.groups
                 ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
                     if index > 0 || !primary.isEmpty {
                         Divider()

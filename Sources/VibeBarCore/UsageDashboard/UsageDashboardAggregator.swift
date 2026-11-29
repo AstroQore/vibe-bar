@@ -152,6 +152,15 @@ public actor UsageDashboardAggregator {
     private var projectVariantCache: [FactsKey: [String: [String: Int64]]] = [:]
     private var cacheRevision: UInt64?
     private var sessionList: (since: Date, readAt: Date, rows: [SessionSummary])?
+    private var breakdownCache: [BreakdownKey: UsageTrendBreakdown] = [:]
+    private var yearCache: [FactsKey: UsageYearHeatmap] = [:]
+
+    fileprivate struct BreakdownKey: Hashable {
+        var facts: FactsKey
+        var dimension: UsageTrendDimension
+        var metric: UsageMetric
+        var bucket: UsageDashboardSnapshot.Trend.Bucket
+    }
 
     fileprivate struct FactsKey: Hashable {
         var start: Date
@@ -181,12 +190,17 @@ public actor UsageDashboardAggregator {
 
     /// The interval a preset covers now; `all` starts at the ledger's first
     /// retained fact.
-    public func interval(for range: UsageDashboardRange, harnesses: [Harness]?, now: Date = Date()) async -> DateInterval {
+    public func interval(
+        for range: UsageDashboardRange,
+        harnesses: [Harness]?,
+        custom: UsageCustomRange? = nil,
+        now: Date = Date()
+    ) async -> DateInterval {
         var earliest: Date?
         if range == .all, let ledger {
             earliest = try? await ledger.earliestUsageDate(harnesses: harnesses)
         }
-        return range.interval(now: now, earliest: earliest, calendar: calendar)
+        return range.interval(now: now, earliest: earliest, custom: custom, calendar: calendar)
     }
 
     // MARK: Snapshot
@@ -206,6 +220,8 @@ public actor UsageDashboardAggregator {
                 factsOrder.removeAll()
                 sessionIDCache.removeAll()
                 projectVariantCache.removeAll()
+                breakdownCache.removeAll()
+                yearCache.removeAll()
             }
             let key = FactsKey(query)
             inputs.ledger = await facts(for: query, ledger: ledger)
@@ -358,7 +374,9 @@ public actor UsageDashboardAggregator {
             ?? UsageLedgerDashboardFacts()
         factsCache[key] = facts
         factsOrder.append(key)
-        while factsOrder.count > 12 {
+        // Room for the visible range, the warmed presets, a trend split's
+        // per-key reads and the year view.
+        while factsOrder.count > 24 {
             factsCache.removeValue(forKey: factsOrder.removeFirst())
         }
         return facts
@@ -439,5 +457,155 @@ private extension UsageDashboardAggregator.FactsKey {
             model: query.model,
             project: query.project
         )
+    }
+}
+
+// MARK: - On-demand reads
+
+extension UsageDashboardAggregator {
+    /// Drop every memo when the ledger moved since the last read.
+    private func syncRevision(_ ledger: UsageEventLedger) async {
+        let revision = await ledger.contentRevision()
+        guard cacheRevision != revision else { return }
+        cacheRevision = revision
+        factsCache.removeAll()
+        factsOrder.removeAll()
+        sessionIDCache.removeAll()
+        projectVariantCache.removeAll()
+        breakdownCache.removeAll()
+        yearCache.removeAll()
+    }
+
+    /// The trend's bars split by model or project: the heaviest keys by
+    /// `metric` each read as their own filtered facts, the rest one
+    /// remainder. A harness split needs no read and returns `nil`, as does a
+    /// page without a ledger.
+    public func trendBreakdown(
+        _ query: UsageDashboardQuery,
+        trend: UsageDashboardSnapshot.Trend,
+        dimension: UsageTrendDimension,
+        metric: UsageMetric
+    ) async -> UsageTrendBreakdown? {
+        guard dimension != .harness, let ledger else { return nil }
+        if let harnesses = query.harnesses, harnesses.isEmpty { return nil }
+        await syncRevision(ledger)
+        let cacheKey = BreakdownKey(facts: FactsKey(query), dimension: dimension, metric: metric, bucket: trend.bucket)
+        if let cached = breakdownCache[cacheKey], cached.starts == trend.points.map(\.start) { return cached }
+        let base = await facts(for: query, ledger: ledger)
+        var totals: [String: Double] = [:]
+        switch dimension {
+        case .model:
+            for row in base.models where query.includes(row.harness) {
+                totals[row.key, default: 0] += Self.amount(tokens: row.tokens, cost: row.costMicros, requests: row.requests, metric)
+            }
+        case .project:
+            for row in base.projects where query.includes(row.harness) {
+                totals[Self.projectKey(row.key), default: 0] += Self.amount(tokens: row.tokens, cost: row.costMicros, requests: row.requests, metric)
+            }
+        case .harness:
+            return nil
+        }
+        let keys = totals.filter { $0.value > 0 }
+            .sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
+            .prefix(UsageTrendBreakdownBuilder.seriesLimit)
+            .map(\.key)
+        var keyed: [(key: String, title: String, values: [UsageTrendBreakdown.Value])] = []
+        for key in keys {
+            if Task.isCancelled { return nil }
+            var narrowed = query
+            switch dimension {
+            case .model: narrowed.model = key
+            case .project: narrowed.project = key
+            case .harness: break
+            }
+            let facts = await facts(for: narrowed, ledger: ledger)
+            keyed.append((
+                key,
+                dimension == .model ? UsageModelNaming.canonicalDisplayName(key) : UsageProjectIdentity.displayName(for: key),
+                UsageTrendBreakdownBuilder.values(facts: facts, query: query, trend: trend, calendar: calendar)
+            ))
+        }
+        let breakdown = UsageTrendBreakdownBuilder.build(trend: trend, dimension: dimension, metric: metric, keyed: keyed)
+        breakdownCache[cacheKey] = breakdown
+        return breakdown
+    }
+
+    private static func amount(tokens: Int64, cost: Int64, requests: Int, _ metric: UsageMetric) -> Double {
+        switch metric {
+        case .tokens: Double(tokens)
+        case .cost: Double(cost)
+        case .requests: Double(requests)
+        }
+    }
+
+    /// The year view for the query's harnesses, model and project, whatever
+    /// range the page shows. Days before the first retained usage — and,
+    /// under a project filter, before the request-level floor — stay empty.
+    public func yearHeatmap(_ query: UsageDashboardQuery, now: Date = Date()) async -> UsageYearHeatmap {
+        guard let ledger else { return UsageYearHeatmap() }
+        if let harnesses = query.harnesses, harnesses.isEmpty { return UsageYearHeatmap() }
+        await syncRevision(ledger)
+        let interval = UsageYearHeatmapBuilder.interval(now: now, calendar: calendar)
+        // Keyed by day, not minute: the cells are whole days.
+        let year = UsageDashboardQuery(
+            range: .custom,
+            interval: DateInterval(start: interval.start, end: calendar.startOfDay(for: now).addingTimeInterval(86_400)),
+            model: query.model,
+            project: query.project
+        )
+        var cacheKey = FactsKey(year)
+        cacheKey.harnesses = query.harnesses
+        if let cached = yearCache[cacheKey] { return cached }
+        var readQuery = year
+        readQuery.interval = interval
+        let facts = await facts(for: readQuery, ledger: ledger)
+        var coverage = try? await ledger.earliestUsageDate(harnesses: query.harnesses)
+        if query.project != nil, let floor = facts.detailFloorDay {
+            let formatter = DateFormatter()
+            formatter.calendar = calendar
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = calendar.timeZone
+            formatter.dateFormat = "yyyy-MM-dd"
+            if let day = formatter.date(from: floor),
+               let next = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: day)) {
+                coverage = coverage.map { max($0, next) } ?? next
+            }
+        }
+        let heatmap = UsageYearHeatmapBuilder.build(
+            days: facts.days,
+            includes: { query.includes($0) },
+            now: now,
+            coverageStart: coverage,
+            calendar: calendar
+        )
+        yearCache[cacheKey] = heatmap
+        return heatmap
+    }
+
+    /// Title and folder by session id for the sessions active in the query's
+    /// range — what the request log searches and exports alongside a row.
+    public func requestSessionInfo(_ query: UsageDashboardQuery, now: Date = Date()) async -> [String: UsageRequestSessionInfo] {
+        var out: [String: UsageRequestSessionInfo] = [:]
+        for summary in await sessionsInRange(query.interval, now: now) where query.includes(summary.effectiveHarness) {
+            let title = summary.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+            out[summary.sessionID] = UsageRequestSessionInfo(
+                title: (title?.isEmpty ?? true) ? nil : title,
+                projectPath: UsageProjectIdentity.normalizedPath(summary.projectDir)
+            )
+        }
+        return out
+    }
+
+    /// Every raw ledger spelling of the given folded projects, for a request
+    /// page's project `IN`.
+    public func ledgerProjects(forKeys keys: [String], query: UsageDashboardQuery) async -> [String] {
+        guard !keys.isEmpty else { return [] }
+        guard let ledger else { return keys }
+        let variants = await projectVariants(for: query, ledger: ledger)
+        var raws = Set(keys)
+        for key in keys {
+            raws.formUnion(variants[key]?.keys.map { $0 } ?? [])
+        }
+        return raws.sorted()
     }
 }
