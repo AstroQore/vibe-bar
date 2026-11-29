@@ -1141,6 +1141,41 @@ capture against § 8 before committing it — a screenshot is source content.
   `HarnessToggleCircle`. See
   `docs/agent-library-core.md` for the precise format and path boundaries.
 
+  The Library also keeps **subagents and slash commands**, and that adds
+  write paths of its own — these and no others, only through
+  `AgentLibraryService` (`shareResource`, `saveResource`,
+  `withdrawResource`, `deleteResource`, `restoreBackup`): one file directly
+  inside `~/.claude/agents/` (`.md`), `~/.codex/agents/` (`.toml`),
+  `~/.grok/agents/` (`.md`), `~/.claude/commands/` (`.md`) or
+  `~/.cursor/commands/` (`.md`), named by
+  `AgentResourceFormatter.validName` (lowercase letters, digits, `-`, `_`,
+  at most 64 characters, no dot, slash or hidden file) with that folder's
+  fixed extension. `AgentLibraryFiles.isAllowed` adds exactly that
+  folder-plus-name rule to the fixed MCP/instruction catalog, whose own
+  allowlist is unchanged; a resource file or folder reached through a link
+  is refused, never followed. The canonical definitions live in Vibe Bar's
+  own `~/.vibebar/agent_library/resources.json`, ownership receipts (kind,
+  agent, name, SHA-256 of the bytes written) in
+  `resource_projections.json` beside it. A file is rewritten or removed only
+  while its bytes still equal its receipt, after a private backup; a file of
+  the same name the Library did not write is never touched, and one the user
+  changed is theirs from then on. Adopt records an agent's existing file as a
+  definition and hands that file to the Library without writing it. Only
+  `name`, `description` and the prompt body are converted between agents;
+  every other native key stays with the agent it came from and the page says
+  which fields a copy will not carry. Cursor's and Gemini CLI's user-level
+  subagent folders, Gemini CLI's commands and Antigravity are not written:
+  they could not be confirmed against the installed agents. Codex's retired
+  `~/.codex/prompts/` is listed read-only. **Hooks are inventory only**:
+  `hookInventory()` reads `~/.claude/settings.json`, `~/.codex/hooks.json`
+  and `~/.cursor/hooks.json` through `AgentLibraryFiles.readOnly` (not in any
+  allowlist, so no write, backup or restore can reach them), runs nothing,
+  and redacts command text with `AgentLibraryService.redactHookText` before
+  it reaches a view. Adding a hook write path is a separate, reviewed change.
+  In the Workbench these share one sidebar row, *Agents & commands*
+  (`LibraryResourcesPage`); its strings wait in `LibraryResourceCopy` until
+  the catalogue ships their keys.
+
   Shared skills discovered on disk are a separate, read-only inventory.
   Valid external links expose their logical path, resolved source, metadata,
   and preview; discovery never adopts them and never creates a projection.
