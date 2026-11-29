@@ -5,19 +5,12 @@ import VibeBarCore
 enum SessionRowText {
     /// The session's own title, then what the parse found (its title, its
     /// first prompt), then the index's summary line — and, failing all of
-    /// those, "Untitled session". Never the bare id: the id is one click
-    /// away in the conversation header.
+    /// those, "Untitled session". Never the bare id, nor a placeholder that
+    /// only restates it (`SessionDisplayTitle`): the id is one click away in
+    /// the conversation header.
     static func title(summary: SessionSummary, listing: SessionStructureListing?) -> String {
-        if let title = summary.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty,
-           title != summary.sessionID {
-            return title
-        }
-        if let title = listing?.title { return title }
-        if let text = summary.summary?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty,
-           text != summary.sessionID {
-            return text
-        }
-        return L10n.Workbench.Sessions.List.untitled
+        SessionDisplayTitle.resolve(summary: summary, listingTitle: listing?.title)
+            ?? L10n.Workbench.Sessions.List.untitled
     }
 
     static func kindLabel(_ kind: SessionStructureKind) -> String? {

@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import VibeBarCore
 
@@ -44,7 +45,7 @@ struct SessionConversationRow: View, Equatable {
             )
             .padding(.vertical, 8)
         case let .header(header):
-            SessionTurnHeaderRow(header: header, density: density)
+            SessionTurnHeaderRow(header: header, density: density, accent: accent)
         case let .prompt(prompt):
             SessionPromptRow(prompt: prompt, density: density, accent: accent, copy: actions.copy)
         case let .process(process):
@@ -55,7 +56,7 @@ struct SessionConversationRow: View, Equatable {
                 actions.toggleStep(step.turn, step.row.position)
             } openChild: { actions.openChild($0) }
         case let .answer(answer):
-            SessionAnswerRow(answer: answer, density: density, copy: actions.copy)
+            SessionAnswerRow(answer: answer, density: density, accent: accent, copy: actions.copy)
                 .padding(.top, 10)
         case let .pending(pending):
             SessionPendingRow(pending: pending, density: density, resume: actions.resumeLoading)
@@ -95,12 +96,20 @@ private struct SessionEdgeRow: View {
 private struct SessionTurnHeaderRow: View {
     let header: SessionTurnHeader
     let density: Theme.Density
+    let accent: Color
 
     var body: some View {
         HStack(spacing: 7) {
+            // The turn a search hit opened on: the same accent the raw view
+            // marks its message with, and nothing louder.
+            if header.isSearchHit {
+                Image(systemName: "text.magnifyingglass")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(accent)
+            }
             Text(L10n.Workbench.Sessions.Turn.ordinal(number: AppLocale.number(header.ordinal)))
                 .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(header.isSearchHit ? AnyShapeStyle(accent) : AnyShapeStyle(.secondary))
             if let started = header.startedAt {
                 Text(AppLocale.string(started, template: "MMMdjmm"))
                     .font(.system(size: 10.5).monospacedDigit())
@@ -142,8 +151,8 @@ private struct SessionTurnHeaderRow: View {
                 SessionVerdictBadge(verdict: verdict)
             }
             Rectangle()
-                .fill(Color.primary.opacity(0.08))
-                .frame(height: 0.5)
+                .fill(header.isSearchHit ? accent.opacity(0.45) : Color.primary.opacity(0.08))
+                .frame(height: header.isSearchHit ? 1 : 0.5)
                 .frame(maxWidth: .infinity)
         }
         .lineLimit(1)
@@ -160,6 +169,7 @@ private struct SessionTurnHeaderRow: View {
 
     private var accessibilityHint: String {
         var parts: [String] = []
+        if header.isSearchHit { parts.append(L10n.Workbench.Sessions.View.searchHit) }
         if header.injectedCount > 0 { parts.append(L10n.Workbench.Sessions.Turn.injectedHelp) }
         if !header.verdicts.isEmpty { parts.append(L10n.Workbench.Sessions.Verdict.help) }
         return parts.joined(separator: " ")
@@ -259,7 +269,9 @@ private struct SessionPromptRow: View {
                     text: text,
                     hugsWidth: hugging,
                     maximumLines: folded ? 8 : 0,
-                    copyTitle: L10n.Workbench.Sessions.Turn.copyPrompt
+                    copyTitle: L10n.Workbench.Sessions.Turn.copyPrompt,
+                    highlight: prompt.highlight,
+                    highlightColor: SessionSearchTint.textColor(accent)
                 ) { copy($0, L10n.Workbench.Sessions.Turn.promptCopied) }
                 if prompt.isLong { foldButton(count: text.source.count) }
             }
@@ -579,12 +591,18 @@ private struct SessionStepRowView: View {
 private struct SessionAnswerRow: View {
     let answer: SessionTurnAnswer
     let density: Theme.Density
+    let accent: Color
     let copy: (String, String) -> Void
 
     var body: some View {
         Group {
             if let text = answer.text {
-                SessionRichTextView(text: text, copyTitle: L10n.Workbench.Sessions.Turn.copyAnswer) {
+                SessionRichTextView(
+                    text: text,
+                    copyTitle: L10n.Workbench.Sessions.Turn.copyAnswer,
+                    highlight: answer.highlight,
+                    highlightColor: SessionSearchTint.textColor(accent)
+                ) {
                     copy($0, L10n.Workbench.Sessions.Turn.answerCopied)
                 }
             } else {
@@ -630,5 +648,15 @@ private struct SessionPendingRow: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(Color.primary.opacity(0.03))
         )
+    }
+}
+
+/// The tint a search term gets in the conversation: the session's accent,
+/// at the strength the raw view's find already uses.
+enum SessionSearchTint {
+    static let opacity = 0.28
+
+    static func textColor(_ accent: Color) -> NSColor {
+        NSColor(accent).withAlphaComponent(opacity)
     }
 }
