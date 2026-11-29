@@ -24,7 +24,18 @@ public struct AgentManagedBlockChange: Equatable, Sendable {
     /// The row the write goes through.
     public let file: AgentInstructionFile
     public let upsert: Bool
+    /// The revision of `file` when the editor was opened. The write must use
+    /// it, never a fresh read: a file that changed while the editor was open
+    /// is refused (`staleRevision`) rather than overwritten with the draft.
+    public let expectedRevision: String
 
+    public init(file: AgentInstructionFile, upsert: Bool, expectedRevision: String) {
+        self.file = file; self.upsert = upsert; self.expectedRevision = expectedRevision
+    }
+
+    /// Plans a block save from the files as the editor read them. Files that
+    /// resolve to one destination are written once, through the first row
+    /// that wants the block, with that row's captured revision.
     public static func plan(files: [AgentManagedBlockFile], selected: Set<AgentInstructionFile>,
                             present: Set<AgentInstructionFile>) -> [AgentManagedBlockChange] {
         var order: [String] = []
@@ -36,8 +47,12 @@ public struct AgentManagedBlockChange: Equatable, Sendable {
         }
         return order.compactMap { destination in
             let rows = groups[destination]!
-            if let chosen = rows.first(where: { selected.contains($0.file) }) { return .init(file: chosen.file, upsert: true) }
-            if let held = rows.first(where: { present.contains($0.file) }) { return .init(file: held.file, upsert: false) }
+            if let chosen = rows.first(where: { selected.contains($0.file) }) {
+                return .init(file: chosen.file, upsert: true, expectedRevision: chosen.revision)
+            }
+            if let held = rows.first(where: { present.contains($0.file) }) {
+                return .init(file: held.file, upsert: false, expectedRevision: held.revision)
+            }
             return nil
         }
     }

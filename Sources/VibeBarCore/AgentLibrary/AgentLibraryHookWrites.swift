@@ -181,6 +181,11 @@ public struct AgentHookPlanItem: Sendable, Identifiable, Equatable, Codable {
         /// The entry is gone or the user changed it: only the Library's
         /// receipt is dropped, and the file stays exactly as it is.
         case release
+        /// An update whose new entry the user's file already holds: the
+        /// Library's old entry is removed and its receipt dropped, and the
+        /// user's equal entry is reused without being claimed — so the
+        /// command does not run twice.
+        case reuseRemovingOwn
     }
     public let target: AgentLibraryTarget
     public let path: String
@@ -198,7 +203,7 @@ public struct AgentHookPlanItem: Sendable, Identifiable, Equatable, Codable {
     /// Codex runs it only after the user trusts it in Codex.
     public let needsCodexReview: Bool
     public var id: String { target.rawValue }
-    public var writes: Bool { action == .add || action == .update || action == .remove }
+    public var writes: Bool { action == .add || action == .update || action == .remove || action == .reuseRemovingOwn }
     /// Writes a file or drops a receipt; what a confirmation can carry out.
     public var acts: Bool { writes || action == .release }
 }
@@ -375,7 +380,15 @@ extension AgentLibraryService {
                     guard document.index(event: receipt.event, fingerprint: receipt.fingerprint) != nil else {
                         throw AgentLibraryError.projectionModified
                     }
-                    action = receipt.event == event && receipt.fingerprint == fingerprint ? .unchanged : .update
+                    if receipt.event == event && receipt.fingerprint == fingerprint {
+                        action = .unchanged
+                    } else if document.index(event: event, fingerprint: fingerprint) != nil {
+                        // The user already has exactly the updated entry:
+                        // reuse it, as a first share would, and remove ours.
+                        action = .reuseRemovingOwn
+                    } else {
+                        action = .update
+                    }
                 } else {
                     action = document.index(event: event, fingerprint: fingerprint) != nil ? .reuse : .add
                 }
@@ -459,7 +472,7 @@ extension AgentLibraryService {
                     guard let index = document.index(event: old.event, fingerprint: old.fingerprint) else {
                         throw AgentLibraryError.projectionModified
                     }
-                    let desired = item.action == .remove ? nil : format.entry(definition)
+                    let desired = item.action == .remove || item.action == .reuseRemovingOwn ? nil : format.entry(definition)
                     if let desired, old.event == item.nativeEvent { document.replace(event: old.event, at: index, with: desired) }
                     else {
                         document.remove(event: old.event, at: index)
@@ -477,7 +490,7 @@ extension AgentLibraryService {
                 }
                 let backup = try files.write(format.relativePath, data: data, expectedRevision: item.revision)
                 result.changed.append(item.target); result.backups.append(backup)
-                if item.action != .remove {
+                if item.action != .remove && item.action != .reuseRemovingOwn {
                     receipts = try hookReceipts()
                     receipts[key] = .init(target: item.target, name: definition.name, event: item.nativeEvent,
                                           fingerprint: Self.definitionFingerprint(format.entry(definition)))
@@ -499,7 +512,7 @@ extension AgentLibraryService {
                          definition: AgentHookDefinition, revision: String) -> AgentHookPlanItem {
         .init(target: format.target, path: path, action: action, nativeEvent: event, matcher: definition.matcher,
               command: definition.command, timeout: definition.timeout, revision: revision,
-              alsoRunBy: alsoRunBy(format.target), needsCodexReview: format.target == .codex && action != .reuse)
+              alsoRunBy: alsoRunBy(format.target), needsCodexReview: format.target == .codex && action != .reuse && action != .reuseRemovingOwn)
     }
     /// cursor-agent 2026.09.18 loads `~/.claude/settings.json` hooks too and
     /// skips one whose event and command it already has from its own file.

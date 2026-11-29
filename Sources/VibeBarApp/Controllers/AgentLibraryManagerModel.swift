@@ -342,6 +342,7 @@ final class AgentLibraryManagerModel: ObservableObject {
         case .stillShared: LibraryResourceCopy.errorStillShared
         case .confirmationMismatch: LibraryResourceCopy.errorConfirmationMismatch
         case .corruptMarkers: LibraryResourceCopy.errorCorruptMarkers
+        case .renderedTooLarge: LibraryResourceCopy.errorRenderedTooLarge
         }
     }
 }
