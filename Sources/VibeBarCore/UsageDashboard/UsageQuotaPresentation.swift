@@ -64,6 +64,19 @@ public enum UsageAccountLabel {
 
 /// One quota window as a row of the quota table.
 public struct UsageQuotaTableRow: Sendable, Equatable, Identifiable {
+    /// What the row's amount column can honestly draw.
+    public enum Amount: Sendable, Equatable {
+        /// A measured percent, already per the display mode, in 0…100.
+        case percent(Double)
+        /// A counted allowance with no percent: the count of `side` (the
+        /// display mode's side when the provider reports it, else the side
+        /// it does report). `partial` when the count's history was not
+        /// fully read, `estimated` when the provider says so.
+        case count(Int, side: DisplayMode, partial: Bool, estimated: Bool)
+        /// Neither a percent nor a count is known.
+        case unknown
+    }
+
     public var tool: ToolType
     public var accountId: String
     public var accountLabel: String?
@@ -72,13 +85,22 @@ public struct UsageQuotaTableRow: Sendable, Equatable, Identifiable {
     /// The bucket's contract title ("Weekly", "Sonnet"); the App localizes
     /// window words through `QuotaGroupLabelLocalizer` when it draws it.
     public var bucketTitle: String
+    /// The bucket's group ("Sonnet", "Opus"), nil for a headline window.
     public var groupTitle: String?
-    public var usedPercent: Double
-    /// `usedPercent` or what is left, per the display mode, in 0…100.
-    public var shownPercent: Double
+    public var amount: Amount
+    /// The window has not begun (`QuotaBucket.notStarted`): no countdown.
+    public var notStarted: Bool
+    /// The reset a countdown may be drawn to (`QuotaBucket.countdownResetAt`),
+    /// nil for a window that has not started.
     public var resetAt: Date?
 
     public var id: String { "\(accountId)|\(bucketID)" }
+
+    /// The percent drawn, nil when the row has none.
+    public var shownPercent: Double? {
+        if case .percent(let value) = amount { return value }
+        return nil
+    }
 }
 
 public enum UsageQuotaTable {
@@ -103,11 +125,37 @@ public enum UsageQuotaTable {
         return mode == .used ? used : 100 - used
     }
 
-    /// One row per bucket, accounts in the order given, buckets in the
-    /// provider's order.
-    public static func rows(_ accounts: [Account], mode: DisplayMode, masked: Bool) -> [UsageQuotaTableRow] {
+    /// The amount a bucket can draw: its percent only when the provider
+    /// measured one (`hasPercentage`); `usedPercent` is a placeholder
+    /// otherwise and is never shown.
+    public static func amount(_ bucket: QuotaBucket, tool: ToolType, mode: DisplayMode) -> UsageQuotaTableRow.Amount {
+        if bucket.hasPercentage {
+            return .percent(shownPercent(used: bucket.displayPercent(.used, tool: tool), mode: mode))
+        }
+        guard let quantity = bucket.quantity else { return .unknown }
+        let partial = !quantity.coverageComplete
+        let other: DisplayMode = mode == .used ? .remaining : .used
+        // A partial count's remaining side is not known; only what was
+        // counted is.
+        if !partial, let value = quantity.value(mode) {
+            return .count(value, side: mode, partial: false, estimated: quantity.isEstimated)
+        }
+        if let value = quantity.value(partial ? .used : other) {
+            return .count(value, side: partial ? .used : other, partial: partial, estimated: quantity.isEstimated)
+        }
+        return .unknown
+    }
+
+    /// One row per bucket, accounts in the order given, each account's
+    /// headline windows first and then its groups, as its card draws them.
+    public static func rows(
+        _ accounts: [Account],
+        mode: DisplayMode,
+        masked: Bool,
+        groupTitle: (String) -> String = { $0 }
+    ) -> [UsageQuotaTableRow] {
         accounts.flatMap { account in
-            account.buckets.map { bucket in
+            QuotaBucketGroups.ordered(account.buckets, title: groupTitle).map { bucket in
                 UsageQuotaTableRow(
                     tool: account.tool,
                     accountId: account.accountId,
@@ -115,10 +163,10 @@ public enum UsageQuotaTable {
                     plan: account.plan,
                     bucketID: bucket.id,
                     bucketTitle: bucket.title,
-                    groupTitle: bucket.groupTitle,
-                    usedPercent: bucket.usedPercent,
-                    shownPercent: shownPercent(used: bucket.usedPercent, mode: mode),
-                    resetAt: bucket.resetAt
+                    groupTitle: bucket.groupTitle.map(groupTitle),
+                    amount: amount(bucket, tool: account.tool, mode: mode),
+                    notStarted: bucket.notStarted,
+                    resetAt: bucket.countdownResetAt
                 )
             }
         }

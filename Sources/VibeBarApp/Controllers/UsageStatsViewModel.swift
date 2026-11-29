@@ -72,6 +72,10 @@ final class UsageStatsViewModel {
     @ObservationIgnored private var searchDebounce: Task<Void, Never>?
     @ObservationIgnored private var requestMerger: UsageRequestMerger?
     private var searchHasMore = false
+    /// How far back the search has read (`UsageRequestMerger.searchedBackTo`)
+    /// and how many rows it has tested, for a search paused on its budget.
+    private(set) var searchedBackTo: Date?
+    private(set) var searchedRows = 0
     /// Title and folder by session id, for the rows on screen.
     private(set) var requestSessions: [String: UsageRequestSessionInfo] = [:]
     private(set) var isExportingRequests = false
@@ -312,9 +316,21 @@ final class UsageStatsViewModel {
         let query = snapshot.query
         if let harnesses = query.harnesses, harnesses.isEmpty { return }
         if reset {
+            // A different search answers a different question: the rows and
+            // the count on screen belong to the last one, so they go now and
+            // the card shows the read in progress, not stale matches.
+            let searchChanged = loadedRequestSearch != appliedRequestSearch
             requestKey = UsageRequestLogKey(snapshot)
             loadedRequestSearch = appliedRequestSearch
             requestMerger = nil
+            if searchChanged {
+                requestRows = []
+                requestTotal = 0
+                requestCursor = nil
+                searchHasMore = false
+                searchedBackTo = nil
+                searchedRows = 0
+            }
         }
         if !appliedRequestSearch.isEmpty {
             loadSearchPage(reset: reset, ledger: ledger, query: query)
@@ -370,6 +386,8 @@ final class UsageStatsViewModel {
             }
             let rows = (try? await merger.next(count: Self.requestPageSize, scanBudget: Self.searchScanBudget)) ?? []
             let more = await merger.hasMore
+            let backTo = await merger.searchedBackTo
+            let scanned = await merger.scannedRows
             guard let self, !Task.isCancelled, self.requestKey == key, self.loadedRequestSearch == search else { return }
             self.isLoadingRequests = false
             self.requestMerger = merger
@@ -382,6 +400,8 @@ final class UsageStatsViewModel {
             self.requestTotal = self.requestRows.count
             self.requestCursor = nil
             self.searchHasMore = more
+            self.searchedBackTo = backTo
+            self.searchedRows = scanned
         }
     }
 

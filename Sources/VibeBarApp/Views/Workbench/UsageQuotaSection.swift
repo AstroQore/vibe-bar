@@ -130,11 +130,29 @@ struct UsageQuotaSection: View {
                                 .truncationMode(.middle)
                         }
                     }
-                    ForEach(account.buckets) { bucket in
+                    let split = QuotaBucketGroups.split(account.buckets, title: QuotaGroupLabelLocalizer.display)
+                    ForEach(split.primary) { bucket in
                         ProviderBucketRow(
                             tool: account.tool, accountId: account.accountId, bucket: bucket,
                             mode: mode, density: density, now: now
                         )
+                    }
+                    ForEach(split.groups) { group in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(group.title)
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                                .textCase(.uppercase)
+                                .tracking(0.4)
+                                .lineLimit(1)
+                            ForEach(group.buckets) { bucket in
+                                ProviderBucketRow(
+                                    tool: account.tool, accountId: account.accountId, bucket: bucket,
+                                    mode: mode, density: density, now: now
+                                )
+                            }
+                        }
+                        .padding(.top, 2)
                     }
                 }
                 .padding(10)
@@ -146,7 +164,10 @@ struct UsageQuotaSection: View {
     // MARK: Table
 
     private func table(_ accounts: [UsageQuotaTable.Account], now: Date) -> some View {
-        let rows = UsageQuotaTable.rows(accounts, mode: mode, masked: page.masksAccountNames)
+        let rows = UsageQuotaTable.rows(
+            accounts, mode: mode, masked: page.masksAccountNames,
+            groupTitle: QuotaGroupLabelLocalizer.display
+        )
         return VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Text(L10n.Common.provider).frame(width: 130, alignment: .leading)
@@ -175,23 +196,14 @@ struct UsageQuotaSection: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                        Text(QuotaGroupLabelLocalizer.display(row.bucketTitle))
+                        Text(windowTitle(row))
                             .lineLimit(1)
+                            .truncationMode(.middle)
                             .frame(width: 150, alignment: .leading)
-                        HStack(spacing: 6) {
-                            UsageShareBar(
-                                fraction: row.shownPercent / 100,
-                                tint: Theme.barColor(percent: row.shownPercent, mode: mode),
-                                height: 5
-                            )
-                            .frame(width: 54)
-                            Text(L10n.Common.percent(value: Int(row.shownPercent.rounded())))
-                                .fontWeight(.semibold)
-                                .foregroundStyle(Theme.barColor(percent: row.shownPercent, mode: mode))
-                        }
-                        .frame(width: 110, alignment: .trailing)
-                        Text(row.resetAt.flatMap { ResetCountdownFormatter.string(from: $0, now: now) } ?? "—")
-                            .foregroundStyle(.secondary)
+                            .help(windowTitle(row))
+                        amountCell(row)
+                            .frame(width: 110, alignment: .trailing)
+                        resetCell(row, now: now)
                             .frame(width: 90, alignment: .trailing)
                     }
                     .font(.system(size: 11, design: .rounded).monospacedDigit())
@@ -199,6 +211,58 @@ struct UsageQuotaSection: View {
                     .padding(.vertical, 4)
                 }
             }
+        }
+    }
+
+    /// The window with its group, so Claude's per-model "Weekly" rows read
+    /// "Sonnet · Weekly" rather than four identical "Weekly"s.
+    private func windowTitle(_ row: UsageQuotaTableRow) -> String {
+        let window = QuotaGroupLabelLocalizer.display(row.bucketTitle)
+        guard let group = row.groupTitle, !group.isEmpty, group != window else { return window }
+        return "\(group) · \(window)"
+    }
+
+    @ViewBuilder
+    private func amountCell(_ row: UsageQuotaTableRow) -> some View {
+        switch row.amount {
+        case .percent(let percent):
+            HStack(spacing: 6) {
+                UsageShareBar(
+                    fraction: percent / 100,
+                    tint: Theme.barColor(percent: percent, mode: mode),
+                    height: 5
+                )
+                .frame(width: 54)
+                Text(L10n.Common.percent(value: Int(percent.rounded())))
+                    .fontWeight(.semibold)
+                    .foregroundStyle(Theme.barColor(percent: percent, mode: mode))
+            }
+        case let .count(value, side, partial, estimated):
+            let number = (estimated ? "≈" : "") + AppLocale.number(value)
+            let base = side == .used ? UsagePageStrings.quotaCountUsed(count: number) : UsagePageStrings.quotaCountLeft(count: number)
+            Text(partial ? "\(base) · \(UsagePageStrings.quotaCountPartial)" : base)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .help(UsagePageStrings.quotaCountHelp)
+        case .unknown:
+            Text(UsagePageStrings.quotaUnknown)
+                .foregroundStyle(.tertiary)
+                .help(UsagePageStrings.quotaCountHelp)
+        }
+    }
+
+    @ViewBuilder
+    private func resetCell(_ row: UsageQuotaTableRow, now: Date) -> some View {
+        if row.notStarted {
+            Text(QuotaAlertStrings.notStarted)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .help(QuotaAlertStrings.notStartedHelp)
+        } else {
+            Text(row.resetAt.flatMap { ResetCountdownFormatter.string(from: $0, now: now) } ?? "—")
+                .foregroundStyle(.secondary)
         }
     }
 }

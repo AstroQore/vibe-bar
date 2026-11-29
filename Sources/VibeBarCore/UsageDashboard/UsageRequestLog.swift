@@ -166,6 +166,18 @@ public actor UsageRequestMerger {
         states.contains { !$0.buffer.isEmpty || !$0.exhausted }
     }
 
+    /// How far back the search has read every stream: every row newer than
+    /// this has been read and tested. Nil before every live stream has read
+    /// a page, or once all of them ran out (nothing is left unread).
+    public var searchedBackTo: Date? {
+        var newest: Int64?
+        for state in states where !state.exhausted {
+            guard state.started, let cursor = state.cursor else { return nil }
+            newest = max(newest ?? cursor.ts, cursor.ts)
+        }
+        return newest.map { Date(timeIntervalSince1970: TimeInterval($0)) }
+    }
+
     static func key(_ row: UsageRequestRow) -> UsageRequestCursor {
         UsageRequestCursor(ts: Int64(row.date.timeIntervalSince1970.rounded(.down)), id: row.id)
     }

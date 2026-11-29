@@ -35,7 +35,7 @@ struct UsageRankingCard: View, Equatable {
 
     var body: some View {
         CardShell(density: density, spacing: 12) {
-            UsageCardHeader(density: density, title: title, subtitle: ranking.totalTokens > 0 ? total : nil) {
+            UsageCardHeader(density: density, title: title, subtitle: ranking.metricTotal > 0 ? total : nil) {
                 UsagePillPicker(
                     options: UsageMetric.rankingOrder,
                     title: \.title,

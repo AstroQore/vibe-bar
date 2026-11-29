@@ -39,6 +39,16 @@ enum UsagePageStrings {
     static var requestSearching: String { pick("Searching…", "正在搜索…") }
     /// workbench.usage.requests.searchFurther
     static var requestSearchFurther: String { pick("Search further", "继续搜索") }
+    /// workbench.usage.requests.searchedBackTo
+    static func requestSearchedBackTo(date: String) -> String {
+        pick("No match yet — searched back to \(date). Older requests are not searched yet.",
+             "尚未找到匹配 — 已搜索到 \(date)，更早的请求还没有搜索。")
+    }
+    /// workbench.usage.requests.searchedRows
+    static func requestSearchedRows(count: String) -> String {
+        pick("No match yet in the \(count) requests searched. More remain to search.",
+             "已搜索的 \(count) 条请求中尚未找到匹配，还有更多可继续搜索。")
+    }
     /// workbench.usage.requests.sessionHelp — "Session: {title}"
     static func requestSession(title: String) -> String { pick("Session: \(title)", "会话：\(title)") }
 
@@ -159,4 +169,17 @@ enum UsagePageStrings {
     static var quotaColumnWindow: String { pick("Window", "窗口") }
     /// workbench.usage.quota.column.resets
     static var quotaColumnResets: String { pick("Resets", "重置") }
+    /// workbench.usage.quota.countUsed
+    static func quotaCountUsed(count: String) -> String { pick("\(count) used", "已用 \(count)") }
+    /// workbench.usage.quota.countLeft
+    static func quotaCountLeft(count: String) -> String { pick("\(count) left", "剩余 \(count)") }
+    /// workbench.usage.quota.countPartial
+    static var quotaCountPartial: String { pick("partial", "不完整") }
+    /// workbench.usage.quota.unknown
+    static var quotaUnknown: String { pick("Unknown", "未知") }
+    /// workbench.usage.quota.countHelp
+    static var quotaCountHelp: String {
+        pick("This allowance reports a count, not a percent: its limit is not known, or its history was not fully read.",
+             "此额度只报告次数，没有百分比：上限未知，或历史没有读全。")
+    }
 }

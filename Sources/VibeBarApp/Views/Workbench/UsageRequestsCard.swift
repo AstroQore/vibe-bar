@@ -58,9 +58,13 @@ struct UsageRequestsCard: View {
                         }
                     }
                     .frame(maxWidth: .infinity, minHeight: 60)
+                } else if model.isSearchingRequests, model.hasMoreRequests {
+                    // The scan budget paused the search, it did not finish:
+                    // say how far it got, not that nothing matches.
+                    UsageEmptyMessage(density: density, text: searchPausedText, systemImage: "magnifyingglass")
+                    moreButton
                 } else if model.isSearchingRequests {
                     UsageEmptyMessage(density: density, text: UsagePageStrings.requestNoMatches, systemImage: "magnifyingglass")
-                    if model.hasMoreRequests { moreButton }
                 } else {
                     UsageEmptyMessage(density: density, text: L10n.Usage.Table.emptyRequests, systemImage: "list.bullet.rectangle")
                 }
@@ -92,6 +96,13 @@ struct UsageRequestsCard: View {
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .onAppear { model.loadRequestsIfNeeded() }
+    }
+
+    private var searchPausedText: String {
+        if let date = model.searchedBackTo {
+            return UsagePageStrings.requestSearchedBackTo(date: Self.timeFormatter.string(from: date))
+        }
+        return UsagePageStrings.requestSearchedRows(count: AppLocale.number(model.searchedRows))
     }
 
     private var moreButton: some View {

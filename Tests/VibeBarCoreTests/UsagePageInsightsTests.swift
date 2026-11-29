@@ -346,15 +346,107 @@ final class UsagePageInsightsTests: XCTestCase {
         let bucket = QuotaBucket(id: "five_hour", title: "5 Hours", shortLabel: "5h", usedPercent: 72.4)
         let account = UsageQuotaTable.Account(tool: .claude, accountId: "acct-1", label: "person@example.com", plan: "Max", buckets: [bucket])
         let used = UsageQuotaTable.rows([account], mode: .used, masked: false)
-        XCTAssertEqual(used.first?.shownPercent ?? 0, 72.4, accuracy: 1e-9)
+        XCTAssertEqual(used.first?.shownPercent ?? -1, 72.4, accuracy: 1e-9)
         XCTAssertEqual(used.first?.accountLabel, "person@example.com")
         let remaining = UsageQuotaTable.rows([account], mode: .remaining, masked: true)
-        XCTAssertEqual(remaining.first?.shownPercent ?? 0, 27.6, accuracy: 1e-9)
+        XCTAssertEqual(remaining.first?.shownPercent ?? -1, 27.6, accuracy: 1e-9)
         XCTAssertEqual(remaining.first?.accountLabel, EmailMasker.mask("person@example.com"))
         XCTAssertEqual(UsageAccountLabel.display("work-alias", masked: true), EmailMasker.mask("work-alias"))
         XCTAssertNil(UsageAccountLabel.display("  ", masked: false))
         XCTAssertEqual(UsageQuotaTable.shownPercent(used: 140, mode: .remaining), 0)
         XCTAssertEqual(UsageQuotaTable.shownPercent(used: .nan, mode: .used), 0)
+    }
+
+    func testQuotaTableKeepsAnUnmeasuredBucketACountNotAPercent() {
+        // ChatGPT Chat: a counted allowance with no known limit, and one
+        // whose history was only partly read. `usedPercent` is a placeholder.
+        let counted = QuotaBucket(
+            id: "chat", title: "Messages", shortLabel: "Messages", usedPercent: 0,
+            quantity: QuotaQuantity(used: 12, remaining: 30, limit: nil, isEstimated: true)
+        )
+        let partial = QuotaBucket(
+            id: "chat-partial", title: "Messages", shortLabel: "Messages", usedPercent: 0,
+            quantity: QuotaQuantity(used: 7, remaining: nil, limit: 40, coverageComplete: false)
+        )
+        let bare = QuotaBucket(id: "chat-bare", title: "Messages", shortLabel: "Messages", usedPercent: 0,
+                               quantity: QuotaQuantity())
+        let account = UsageQuotaTable.Account(tool: .chatgptChat, accountId: "a", label: nil, plan: nil,
+                                              buckets: [counted, partial, bare])
+        let remaining = UsageQuotaTable.rows([account], mode: .remaining, masked: false)
+        XCTAssertEqual(remaining.map(\.amount), [
+            .count(30, side: .remaining, partial: false, estimated: true),
+            .count(7, side: .used, partial: true, estimated: false),
+            .unknown,
+        ])
+        XCTAssertTrue(remaining.allSatisfy { $0.shownPercent == nil }, "no unmeasured row draws a percent")
+        let used = UsageQuotaTable.rows([account], mode: .used, masked: false)
+        XCTAssertEqual(used.first?.amount, .count(12, side: .used, partial: false, estimated: true))
+    }
+
+    func testQuotaTableShowsANotStartedWindowWithoutACountdown() {
+        let now = date("2026-05-07T10:00:00Z")
+        // Codex quotes a whole window from the read for a window not begun.
+        let unstarted = QuotaBucket(id: "five_hour", title: "5 Hours", shortLabel: "5h", usedPercent: 0,
+                                    resetAt: now.addingTimeInterval(5 * 3600), notStarted: true)
+        let running = QuotaBucket(id: "weekly", title: "Weekly", shortLabel: "Weekly", usedPercent: 10,
+                                  resetAt: now.addingTimeInterval(86_400))
+        let account = UsageQuotaTable.Account(tool: .codex, accountId: "c", label: nil, plan: nil, buckets: [unstarted, running])
+        let rows = UsageQuotaTable.rows([account], mode: .used, masked: false)
+        XCTAssertEqual(rows.map(\.notStarted), [true, false])
+        XCTAssertNil(rows[0].resetAt, "a not-started window's quoted reset is no deadline")
+        XCTAssertEqual(rows[1].resetAt, now.addingTimeInterval(86_400))
+    }
+
+    func testQuotaGroupsKeepPerModelWindowsApartInCardAndTable() {
+        let buckets = [
+            QuotaBucket(id: "sonnet_weekly", title: "Weekly", shortLabel: "Weekly", usedPercent: 3, groupTitle: "Sonnet"),
+            QuotaBucket(id: "five_hour", title: "5 Hours", shortLabel: "5h", usedPercent: 1),
+            QuotaBucket(id: "opus_weekly", title: "Weekly", shortLabel: "Weekly", usedPercent: 4, groupTitle: "Opus"),
+            QuotaBucket(id: "weekly", title: "Weekly", shortLabel: "Weekly", usedPercent: 2),
+            QuotaBucket(id: "sonnet_daily", title: "Daily", shortLabel: "Daily", usedPercent: 5, groupTitle: "Sonnet"),
+        ]
+        let split = QuotaBucketGroups.split(buckets)
+        XCTAssertEqual(split.primary.map(\.id), ["five_hour", "weekly"])
+        XCTAssertEqual(split.groups.map(\.title), ["Sonnet", "Opus"])
+        XCTAssertEqual(split.groups.map { $0.buckets.map(\.id) }, [["sonnet_weekly", "sonnet_daily"], ["opus_weekly"]])
+        // Titles that map to the same text are one group.
+        XCTAssertEqual(QuotaBucketGroups.split(buckets, title: { _ in "Models" }).groups.count, 1)
+
+        let account = UsageQuotaTable.Account(tool: .claude, accountId: "c", label: nil, plan: nil, buckets: buckets)
+        let rows = UsageQuotaTable.rows([account], mode: .used, masked: false, groupTitle: { $0.uppercased() })
+        XCTAssertEqual(rows.map(\.bucketID), ["five_hour", "weekly", "sonnet_weekly", "sonnet_daily", "opus_weekly"])
+        XCTAssertEqual(rows.map(\.groupTitle), [nil, nil, "SONNET", "SONNET", "OPUS"])
+    }
+
+    func testMergerReportsHowFarAPausedSearchReached() async throws {
+        // One row a minute, 10:59 down to 10:30, none matching.
+        let rows = (0..<30).map { index in
+            row(Int64(index), at: String(format: "2026-05-07T10:%02d:00Z", 59 - index), model: "skip")
+        }
+        let stream = pages(rows, size: 10)
+        let merger = UsageRequestMerger(streams: [UsageRequestMerger.Stream { $0.model == "match" }], pageSize: 10) { _, cursor in
+            stream(cursor)
+        }
+        let before = await merger.searchedBackTo
+        XCTAssertNil(before, "nothing read yet")
+        let found = try await merger.next(count: 5, scanBudget: 10)
+        XCTAssertTrue(found.isEmpty)
+        let paused = await merger.hasMore
+        XCTAssertTrue(paused)
+        let reached = await merger.searchedBackTo
+        XCTAssertEqual(reached, rows[9].date, "every row newer than the tenth has been tested")
+        _ = try await merger.next(count: 5)
+        let finished = await merger.searchedBackTo
+        XCTAssertNil(finished, "a finished search has nothing left unread")
+    }
+
+    func testRankingTotalFollowsItsMetric() {
+        var cost = UsageDashboardSnapshot.Ranking(totalTokens: 0, totalCostMicros: 2_500_000, metric: .cost)
+        XCTAssertEqual(cost.metricTotal, 2_500_000, "a cost ranking with no tokens still has a total")
+        cost.metric = .requests
+        cost.totalRequests = 7
+        XCTAssertEqual(cost.metricTotal, 7)
+        XCTAssertEqual(UsageDashboardSnapshot.Ranking(totalTokens: 9, metric: .tokens).metricTotal, 9)
     }
 
     func testUsagePageSettingsDecodeLossilyAndRoundTrip() throws {

@@ -484,6 +484,16 @@ public struct UsageDashboardSnapshot: Sendable, Equatable {
         /// What `rows` are ordered by and `share` is a share of.
         public var metric: UsageMetric = .tokens
 
+        /// The total of `metric`, the ranking's own measure: tokens, cost in
+        /// micro-dollars, or requests.
+        public var metricTotal: Int64 {
+            switch metric {
+            case .tokens: totalTokens
+            case .cost: totalCostMicros
+            case .requests: Int64(totalRequests)
+            }
+        }
+
         public init(
             rows: [RankingRow] = [],
             remainderCount: Int = 0,
