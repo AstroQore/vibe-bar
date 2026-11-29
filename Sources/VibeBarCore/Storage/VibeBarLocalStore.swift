@@ -128,6 +128,13 @@ public enum VibeBarLocalStore {
         baseDirectory(homeDirectory: homeDirectory).appendingPathComponent("eink_state.json")
     }
 
+    /// What quota alerts were already sent (`QuotaAlertStateStore`). Its own
+    /// file rather than `AppSettings`: it changes on refreshes, and every
+    /// settings write fans out to every subscriber.
+    public static var quotaAlertStateURL: URL {
+        baseDirectory.appendingPathComponent("quota_alert_state.json")
+    }
+
     /// The Muse web app's current `fetchSubscriptionAction` server-action id,
     /// with the deployment it was found in and when. Not a secret — the id is
     /// printed in muse.ai's public JavaScript — but it changes with every

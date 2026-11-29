@@ -241,7 +241,7 @@ struct ResetsPage: View {
                     Text(L10n.Common.percent(value: Int(remaining.rounded())))
                         .font(.system(size: 9.5, weight: .bold, design: .rounded).monospacedDigit())
                         .foregroundStyle(Theme.barColor(percent: remaining, mode: .remaining))
-                    Text(ResetCountdownFormatter.string(from: bucket.resetAt, now: now) ?? "—")
+                    Text(QuotaCountdownText.compact(for: bucket, now: now) ?? "—")
                         .font(.system(size: 8.5, design: .rounded).monospacedDigit())
                         .foregroundStyle(.tertiary)
                 }
@@ -446,7 +446,7 @@ struct ResetsPage: View {
             for account in environment.accountStore.accounts(for: tool) {
                 guard let quota = environment.quotaService.cachedQuota(for: account.id) else { continue }
                 for bucket in quota.buckets {
-                    guard let resetAt = bucket.resetAt,
+                    guard let resetAt = bucket.countdownResetAt,
                           resetAt >= max(monthStart, now), resetAt < monthEnd,
                           (bucket.rawWindowSeconds ?? 86_400) >= 86_400
                     else { continue }
@@ -627,9 +627,7 @@ struct ResetsPage: View {
                     Spacer(minLength: 4)
                     Text(L10n.Workbench.Resets.Risk.remaining(
                         percent: Int(remaining.rounded()),
-                        countdown: ResetCountdownFormatter.string(
-                            from: row.bucket.resetAt, now: now
-                        ) ?? "—"
+                        countdown: QuotaCountdownText.compact(for: row.bucket, now: now) ?? "—"
                     ))
                         .font(.system(size: 9, design: .rounded).monospacedDigit())
                         .foregroundStyle(.secondary)

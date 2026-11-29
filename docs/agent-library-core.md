@@ -197,6 +197,92 @@ directories and `0600` files. Restoration is explicit, revision guarded
 and limited to original catalog paths. Backups may contain sensitive
 configuration and are never normal inventory data.
 
+## Subagents and slash commands
+
+```swift
+let resources = await library.resourceInventory()   // reads, never writes
+let hooks = await library.hookInventory()           // read-only, redacted
+```
+
+One definition is kept per kind and name in Vibe Bar's own
+`.vibebar/agent_library/resources.json` (canonical source; chosen over a new
+`~/.agents/` folder because no agent reads one for these resources — every
+agent reads only its own folder, so the Library materialises copies there).
+Each copy is a single file:
+
+| Kind | Agent | File | Shape |
+| --- | --- | --- | --- |
+| Subagent | Claude Code | `.claude/agents/<name>.md` | YAML frontmatter `name`, `description`, then the prompt |
+| Subagent | Codex | `.codex/agents/<name>.toml` | agent role: `name`, `description`, `developer_instructions` (multiline basic string) |
+| Subagent | Grok Build | `.grok/agents/<name>.md` | YAML frontmatter `name`, `description`, then the prompt |
+| Command | Claude Code | `.claude/commands/<name>.md` | optional frontmatter `description`, then the prompt |
+| Command | Cursor | `.cursor/commands/<name>.md` | the prompt only; Cursor sends the whole file |
+| Command | Codex | `.codex/prompts/<name>.md` | listed read-only: Codex no longer reads custom prompts |
+
+Not supported, because the user-level location could not be confirmed on
+the installed agent: Cursor subagents (cursor-agent 2026.09.18 loads only a
+workspace's `.cursor/agents` and `.claude/agents`), Gemini CLI subagents and
+commands (Gemini CLI is not installed to check against), Grok commands (Grok
+turns skills into slash commands) and Antigravity (no user-level folder).
+
+**Paths.** `AgentLibraryFiles.isAllowed` accepts the fixed MCP/instruction
+catalog unchanged plus one file directly inside a folder above, with that
+folder's extension and a name matching `^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$`
+— so no `/`, `..`, hidden file, upper case or name over 64 characters.
+A resource file that is a link is refused, as is a folder or ancestor that is
+a link; nothing is followed. Files are capped at 512 KiB. Inventory lists
+each folder's direct `.<ext>` files without recursion (Claude Code's
+namespaced sub-folders are not listed).
+
+**Conversion.** Only `name`, `description` and the prompt body move between
+agents. Every other key in an adopted file (`model`, `tools`, `effort`,
+`argument-hint`, Codex `model_reasoning_effort`…) is kept verbatim as a
+native field and written back only into the agent it came from;
+`AgentResourceGroup.omittedFields` lists, per agent, what a copy there will
+not carry, and Cursor commands drop `description`. A command whose prompt
+uses positional words (`$0`, `$1`…) is never moved to another agent: Claude
+Code counts from `$0`, Cursor from `$1`. Every render is parsed back and must
+equal the definition, or nothing is written (`unsupportedConversion`), which
+is how multiline prompts with quote runs, backslashes and control characters
+are kept exact in Codex TOML.
+
+**Ownership.** `resource_projections.json` records kind, agent, name and the
+SHA-256 of the exact bytes the Library wrote (or of the user's file when it
+was adopted). Share creates a missing file, reuses an equal one without
+claiming it, updates a file only while its bytes still equal its receipt and
+otherwise refuses (`sameNameConflict` for a file the Library never owned,
+`projectionModified` for one the user changed). Saving an edit rewrites every
+copy still owned and reports the rest. Withdraw and delete remove only owned
+copies, withdrawing the receipt first and backing up the file under
+`backups/`; `restoreBackup` returns the bytes and withdraws ownership.
+Adopt records an agent's existing file as a definition and receipt without
+writing the agent's folder. Store and receipt writes are revision-checked
+and atomic. A definition's prompt is capped at 256 KiB and its description
+at 4,000 bytes, and a save that would make `resources.json` larger than the
+4 MiB `readStorage` accepts is refused as `oversizedFile` before anything is
+written, so the store can always be read, edited and deleted from.
+
+## Hooks (read-only)
+
+`hookInventory()` reads `.claude/settings.json` (`hooks.<Event>` groups with
+a `matcher` and nested `hooks`), `.codex/hooks.json` (the same shape) and
+`.cursor/hooks.json` (handlers listed flat per event) through
+`AgentLibraryFiles.readOnly`, which is outside every allowlist: no write,
+backup or restore reaches these files and nothing listed is run. Each entry
+carries event, matcher, handler type, timeout and a summary passed through
+`redactHookText` (`VisibleSecretRedactor`, `*KEY|TOKEN|SECRET|PASSWORD*=`
+assignments, `--token`-style flags, `SafeLog.sanitize`, 200 characters).
+Hooks declared in Codex's `config.toml`, Grok's `~/.grok/hooks/` and
+`config.toml`, plugins and managed settings are not listed.
+
+Hooks are not written because sharing one installs a shell command another
+agent will run on its own: event names do not map one-to-one (Cursor's
+`beforeShellExecution` against `PreToolUse` with a matcher), Codex runs only
+hooks the user has trusted, and Claude Code rewrites `settings.json` itself
+with no lock convention found in its binary (`.claude.json` has one;
+`settings.json` does not), so a per-entry write would need its own
+reviewed design.
+
 ## Sources and boundaries
 
 Magpie Library was consulted as a design reference for separate resource
@@ -215,6 +301,13 @@ Native contracts checked on 2026-09-30:
   2026-11-30: one `.gemini/config/mcp_config.json` for both, `url` as
   Streamable HTTP with `serverUrl` still accepted, no SSE, and
   `.gemini/GEMINI.md` as the global rules file.
+- Subagent, command and hook locations, checked locally on 2026-11-30
+  against Claude Code 2.1.332 (binary strings: user `.claude/agents` and
+  `.claude/commands`, agent frontmatter schema), Codex CLI 0.172.0 (agent
+  role files must define `name`, `description` and `developer_instructions`;
+  `hooks.json`), Grok Build's bundled user guide (`~/.grok/agents/*.md`
+  with YAML frontmatter) and cursor-agent 2026.09.18 (user `.cursor/commands`
+  and `.claude/commands`, workspace-only subagents, `~/.cursor/hooks.json`).
 - [Codex global instructions](https://learn.chatgpt.com/docs/agent-configuration/agents-md):
   non-empty override precedence.
 

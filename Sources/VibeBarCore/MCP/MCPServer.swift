@@ -42,15 +42,21 @@ public struct MCPSessionSearchOutcome: Sendable {
     /// The review a hit actually matched in, keyed by the hit's row `id`.
     /// For those hits `matchedSeq` counts that review's messages.
     public var matchedReviews: [String: SessionSummary]
+    /// Whether message text is in the index (Settings → Index message text).
+    /// `nil` when the host cannot tell. Only consulted to explain an empty
+    /// result: with it off, only titles and project paths were searched.
+    public var bodyIndexed: Bool?
 
     public init(
         hits: [SessionSearchHit],
         notice: String? = nil,
-        matchedReviews: [String: SessionSummary] = [:]
+        matchedReviews: [String: SessionSummary] = [:],
+        bodyIndexed: Bool? = nil
     ) {
         self.hits = hits
         self.notice = notice
         self.matchedReviews = matchedReviews
+        self.bodyIndexed = bodyIndexed
     }
 }
 
@@ -248,7 +254,9 @@ public final class MCPServer: @unchecked Sendable {
                 "Vibe Bar reports this Mac's AI subscription quota, token usage, spend and local "
                     + "agent sessions. Read the vibebar://naming-spec resource before comparing "
                     + "providers: quota answers use company / SubProvider names, usage answers use "
-                    + "harness names, and the two must never be mixed in one list."
+                    + "harness names, and the two must never be mixed in one list. To read another "
+                    + "agent's session: sessions.search, then sessions.transcript with 'find'; "
+                    + "format \"text\" is the cheapest way to read either. vibebar://tools has the details."
                     + memoryInstructions
             )
         ])
@@ -288,6 +296,9 @@ public final class MCPServer: @unchecked Sendable {
         }
         let arguments = try MCPArguments(tool: tool, raw: params?["arguments"])
         do {
+            if let text = try await invokeAsText(tool: name, arguments: arguments) {
+                return Self.textResult(text)
+            }
             return try Self.successResult(try await invoke(tool: name, arguments: arguments))
         } catch let failure as MCPToolFailure {
             return Self.errorResult(failure.message)
@@ -318,6 +329,27 @@ public final class MCPServer: @unchecked Sendable {
         default:                  throw MCPRPCError.invalidParams("Unknown tool '\(tool)'.")
         }
     }
+
+    /// The session tools' `format: "text"`: the same call, the same DTO, then
+    /// rendered by `MCPSessionText` instead of encoded. `nil` for every other
+    /// call, which takes the JSON path unchanged.
+    private func invokeAsText(tool: String, arguments: MCPArguments) async throws -> String? {
+        guard Self.sessionTextTools.contains(tool),
+              try arguments.optionalEnum("format", MCPResponseFormat.self) == .text
+        else { return nil }
+        switch tool {
+        case "sessions.search":
+            let query = try arguments.requiredString("query")
+            return MCPSessionText.sessions(try await sessionsSearch(arguments), search: query)
+        case "sessions.list":
+            return MCPSessionText.sessions(try await sessionsList(arguments), search: nil)
+        default:
+            let (dto, seen, full) = try await transcript(arguments)
+            return MCPSessionText.transcript(dto, messagesSeen: seen, full: full)
+        }
+    }
+
+    static let sessionTextTools: Set<String> = ["sessions.search", "sessions.list", "sessions.transcript"]
 
     // MARK: Tool implementations
 
@@ -453,6 +485,25 @@ public final class MCPServer: @unchecked Sendable {
             filter: try sessionFilter(arguments),
             limit: limit
         )
+        var hints: [String] = []
+        if !outcome.matchedReviews.isEmpty {
+            hints.append(
+                "A row with 'matchedReview' matched inside one of that session's Codex Auto Reviews: "
+                    + "read it with sessions.transcript on matchedReview.id, around matchedReview.matchedSeq."
+            )
+        }
+        if outcome.hits.isEmpty {
+            if outcome.bodyIndexed == false {
+                hints.append(
+                    "Message text is not indexed (Vibe Bar → Settings, session body indexing is off), "
+                        + "so only titles and project paths were searched."
+                )
+            }
+            hints.append(
+                "The index is as fresh as Vibe Bar's last sweep: a session written in the last few "
+                    + "minutes may not be searchable yet."
+            )
+        }
         return MCPSessionListDTO(
             generatedAt: now(),
             sessions: outcome.hits.map { hit in
@@ -475,7 +526,8 @@ public final class MCPServer: @unchecked Sendable {
             offset: nil,
             limit: limit,
             hasMore: nil,
-            notice: outcome.notice
+            notice: outcome.notice,
+            hint: hints.isEmpty ? nil : hints.joined(separator: " ")
         )
     }
 
@@ -494,13 +546,34 @@ public final class MCPServer: @unchecked Sendable {
             offset: listing.offset,
             limit: listing.limit,
             hasMore: listing.hasMore,
-            notice: listing.notice
+            notice: listing.notice,
+            hint: listing.totalCount == nil
+                ? "'totalCount' is absent because 'to' and 'models' are applied after the index "
+                    + "query, so the index's count would describe a wider set. Page with 'hasMore'."
+                : nil
         )
     }
 
     private func sessionsTranscript(_ arguments: MCPArguments) async throws -> MCPTranscriptDTO {
+        try await transcript(arguments).dto
+    }
+
+    /// One read for both formats: the text rendering is built from exactly
+    /// this DTO, so the two can never cover different messages.
+    private func transcript(
+        _ arguments: MCPArguments
+    ) async throws -> (dto: MCPTranscriptDTO, messagesSeen: Int, full: Bool) {
         let locator = try Self.locator(arguments)
         let around = try arguments.optionalInt("around", minimum: 0, maximum: 10_000_000)
+        let find = try arguments.optionalString("find")
+        if let find, find.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw MCPRPCError.invalidParams("'find' must not be blank.")
+        }
+        let findAfter = try arguments.optionalInt("findAfter", minimum: 0, maximum: 10_000_000)
+        if findAfter != nil, find == nil {
+            throw MCPRPCError.invalidParams("'findAfter' needs 'find' alongside it.")
+        }
+        let full = try arguments.optionalBool("full") ?? false
         let request = TranscriptWindowRequest(
             around: around,
             radius: try arguments.optionalInt(
@@ -510,10 +583,13 @@ public final class MCPServer: @unchecked Sendable {
             limit: try arguments.optionalInt(
                 "limit", minimum: 1, maximum: TranscriptWindowRequest.maximumMessages
             ) ?? TranscriptWindowRequest.defaultLimit,
-            roles: try arguments.optionalEnumList("roles", SessionRole.self).map { Set($0) }
+            roles: try arguments.optionalEnumList("roles", SessionRole.self).map { Set($0) },
+            find: find,
+            findAfter: findAfter,
+            full: full
         )
         let result = try await dataSource.sessionTranscript(locator: locator, window: request)
-        return MCPTranscriptDTO(generatedAt: now(), result: result)
+        return (MCPTranscriptDTO(generatedAt: now(), result: result), result.window.messagesSeen, full)
     }
 
     /// `id`, or `sessionId` + `provider`. Named separately from the tool so
@@ -670,6 +746,16 @@ public final class MCPServer: @unchecked Sendable {
         ])
     }
 
+    /// `format: "text"`: the rendering is the whole answer. No
+    /// `structuredContent` — a client that wants structure asks for JSON, and
+    /// carrying both would spend the tokens the text form exists to save.
+    static func textResult(_ text: String) -> MCPJSON {
+        .object([
+            "content": .array([.object(["type": .string("text"), "text": .string(text)])]),
+            "isError": .bool(false)
+        ])
+    }
+
     static func errorResult(_ message: String) -> MCPJSON {
         .object([
             "content": .array([.object(["type": .string("text"), "text": .string(message)])]),
@@ -687,6 +773,13 @@ private struct AnyEncodableBox: Encodable {
     func encode(to encoder: Encoder) throws {
         try wrapped.encode(to: encoder)
     }
+}
+
+/// `format` on the session tools. JSON is the default and the contract;
+/// text is a compact rendering of the same answer (`MCPSessionText`).
+enum MCPResponseFormat: String, CaseIterable {
+    case json
+    case text
 }
 
 // MARK: - Argument parsing

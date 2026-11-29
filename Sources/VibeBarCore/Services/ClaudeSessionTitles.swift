@@ -286,6 +286,60 @@ public enum ClaudeTitleSync {
         return written
     }
 
+    /// The once-per-launch pass.
+    ///
+    /// The after-refresh sync only runs when something refreshes the index —
+    /// the Sessions or Usage page, or an MCP backfill of an empty index. An
+    /// install that already has an index and is only ever read through MCP
+    /// never gets there, so its Claude rows kept their pre-sync titles and
+    /// `sessions.search` could not find a session by its desktop name. This
+    /// closes that gap once per launch.
+    ///
+    /// Cheap by construction, and nothing but a title rewrite:
+    /// - no index file → returns at once, and nothing is created or opened;
+    /// - an index with no Claude rows → one read-only `LIMIT 1` probe, and the
+    ///   desktop metadata is never scanned;
+    /// - otherwise one metadata scan and the same diff-only `UPDATE` as the
+    ///   refresh-time sync. No transcript is read, no cursor is touched, no
+    ///   refresh or re-parse is triggered.
+    ///
+    /// Runs behind the maintenance gate like every other host-side write to
+    /// the index, and gives up quietly (returning 0) when cancelled or when
+    /// anything fails.
+    @discardableResult
+    public static func runAtLaunch(
+        databaseURL: URL = VibeBarLocalStore.sessionIndexURL,
+        lookup: ClaudeDesktopTitleLookup = .shared,
+        gate: SessionIndexMaintenanceGate = .shared
+    ) async -> Int {
+        guard FileManager.default.fileExists(atPath: databaseURL.path),
+              hasClaudeRows(databaseURL: databaseURL)
+        else { return 0 }
+        do { try await gate.acquire() } catch { return 0 }
+        let written = Task.isCancelled ? 0 : run(databaseURL: databaseURL, titles: lookup.snapshot().titles)
+        await gate.release()
+        return written
+    }
+
+    /// Read-only probe: does the index hold at least one Claude row?
+    static func hasClaudeRows(databaseURL: URL) -> Bool {
+        var handle: OpaquePointer?
+        guard sqlite3_open_v2(databaseURL.path, &handle, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK,
+              let database = handle
+        else {
+            if handle != nil { sqlite3_close_v2(handle) }
+            return false
+        }
+        defer { sqlite3_close_v2(database) }
+        sqlite3_busy_timeout(database, 1_000)
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(database, "SELECT 1 FROM sessions WHERE provider = 'claude' LIMIT 1",
+                                 -1, &statement, nil) == SQLITE_OK, let statement
+        else { return false }
+        defer { sqlite3_finalize(statement) }
+        return sqlite3_step(statement) == SQLITE_ROW
+    }
+
     private static func text(_ statement: OpaquePointer, _ column: Int32) -> String? {
         guard let raw = sqlite3_column_text(statement, column) else { return nil }
         return String(cString: raw)

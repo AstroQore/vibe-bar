@@ -81,6 +81,16 @@ public struct MCPQuotaBucketDTO: Codable, Equatable, Sendable {
     /// it (Grok's X Subscription pool). Shares sum to `usedPercent`; they
     /// are not allowances and carry no remaining value or forecast.
     public let shares: [MCPQuotaShareDTO]?
+    /// `true` when the window has not started: Claude's and Codex's 5-hour
+    /// and weekly windows begin at the account's first request. Absent
+    /// otherwise. `resetAt` keeps what the provider reported (Codex quotes
+    /// "a whole window from now" for a window not started).
+    public let notStarted: Bool?
+    /// What the whole window is estimated to hold, from this Mac's ledger.
+    /// Only with `includeForecast`, and only for buckets the attribution
+    /// table covers. A lower bound: other machines and the provider's own
+    /// apps draw on the same pool unseen.
+    public let capacityEstimate: MCPQuotaCapacityEstimateDTO?
 
     public init(
         id: String,
@@ -93,7 +103,9 @@ public struct MCPQuotaBucketDTO: Codable, Equatable, Sendable {
         windowSeconds: Int?,
         forecast: MCPQuotaForecastDTO?,
         quantity: MCPQuotaQuantityDTO? = nil,
-        shares: [MCPQuotaShareDTO]? = nil
+        shares: [MCPQuotaShareDTO]? = nil,
+        notStarted: Bool? = nil,
+        capacityEstimate: MCPQuotaCapacityEstimateDTO? = nil
     ) {
         self.id = id
         self.title = title
@@ -106,6 +118,30 @@ public struct MCPQuotaBucketDTO: Codable, Equatable, Sendable {
         self.forecast = forecast
         self.quantity = quantity
         self.shares = shares
+        self.notStarted = notStarted == true ? true : nil
+        self.capacityEstimate = capacityEstimate
+    }
+}
+
+/// `buckets[].capacityEstimate`: `tokens` and `costUSD` (API list prices)
+/// the whole window is estimated to hold, `basis` naming what it counts
+/// (`localLedgerLowerBound`), and, when no figure is given, why
+/// (`unreliableReason`: `lowUsage`, `limitReached`, `windowStartUnknown`,
+/// `notStarted`, `attributionUnknown`, `ledgerCoverage`, `noAttributedUsage`,
+/// `multipleAccounts`, `refilledMidWindow`, `privacyMode`, `ledgerUnavailable`).
+public struct MCPQuotaCapacityEstimateDTO: Codable, Equatable, Sendable {
+    public let tokens: Int64?
+    public let costUSD: Double?
+    public let basis: String
+    public let windowStart: Date?
+    public let unreliableReason: String?
+
+    public init(_ estimate: QuotaCapacityEstimate) {
+        tokens = estimate.tokens
+        costUSD = estimate.costUSD
+        basis = QuotaCapacityEstimate.basis
+        windowStart = estimate.windowStart
+        unreliableReason = estimate.unreliableReason?.rawValue
     }
 }
 
@@ -236,7 +272,7 @@ extension MCPQuotaForecastDTO {
 }
 
 extension MCPQuotaBucketDTO {
-    public init(bucket: QuotaBucket, forecast: QuotaPaceForecast?) {
+    public init(bucket: QuotaBucket, forecast: QuotaPaceForecast?, capacity: QuotaCapacityEstimate? = nil) {
         self.init(
             id: bucket.id,
             title: bucket.title,
@@ -248,7 +284,9 @@ extension MCPQuotaBucketDTO {
             windowSeconds: bucket.rawWindowSeconds,
             forecast: bucket.supportsForecast ? forecast.map(MCPQuotaForecastDTO.init(forecast:)) : nil,
             quantity: bucket.quantity.map(MCPQuotaQuantityDTO.init),
-            shares: bucket.hasPercentage ? bucket.shares?.map(MCPQuotaShareDTO.init) : nil
+            shares: bucket.hasPercentage ? bucket.shares?.map(MCPQuotaShareDTO.init) : nil,
+            notStarted: bucket.notStarted ? true : nil,
+            capacityEstimate: capacity.map(MCPQuotaCapacityEstimateDTO.init)
         )
     }
 }
@@ -263,7 +301,8 @@ extension MCPQuotaAccountDTO {
         lastAttempted: Date?,
         inFlight: Bool,
         error: QuotaError?,
-        forecastsByBucketID: [String: QuotaPaceForecast] = [:]
+        forecastsByBucketID: [String: QuotaPaceForecast] = [:],
+        capacityByBucketID: [String: QuotaCapacityEstimate] = [:]
     ) {
         self.init(
             accountId: quota.accountId,
@@ -273,7 +312,11 @@ extension MCPQuotaAccountDTO {
             plan: quota.plan,
             email: quota.email.map(EmailMasker.mask),
             buckets: quota.buckets.map {
-                MCPQuotaBucketDTO(bucket: $0, forecast: forecastsByBucketID[$0.id])
+                MCPQuotaBucketDTO(
+                    bucket: $0,
+                    forecast: forecastsByBucketID[$0.id],
+                    capacity: capacityByBucketID[$0.id]
+                )
             },
             queriedAt: quota.queriedAt,
             lastUpdated: lastUpdated,
@@ -733,6 +776,11 @@ public struct MCPSessionListDTO: Codable, Equatable, Sendable {
     /// Set when a host-side filter stopped at its scan cap, so the answer is
     /// "the first N matches" rather than "all of them".
     public let notice: String?
+    /// Guidance that only applies to this answer — how to read a hit inside
+    /// an Auto Review, why a search came back empty, why `totalCount` is
+    /// absent. Kept out of the tool description so it costs nothing until it
+    /// is relevant. Absent when there is nothing to add.
+    public let hint: String?
 
     public init(
         generatedAt: Date,
@@ -741,7 +789,8 @@ public struct MCPSessionListDTO: Codable, Equatable, Sendable {
         offset: Int?,
         limit: Int,
         hasMore: Bool? = nil,
-        notice: String? = nil
+        notice: String? = nil,
+        hint: String? = nil
     ) {
         self.generatedAt = generatedAt
         self.sessions = sessions
@@ -750,6 +799,7 @@ public struct MCPSessionListDTO: Codable, Equatable, Sendable {
         self.limit = limit
         self.hasMore = hasMore
         self.notice = notice
+        self.hint = hint
     }
 }
 
@@ -814,6 +864,13 @@ public struct MCPTranscriptDTO: Codable, Equatable, Sendable {
     /// The oldest of those reviews, up to
     /// `SessionTranscriptResult.autoReviewListLimit`.
     public let autoReviews: [MCPSessionReviewRefDTO]?
+    /// Only when the request carried `find`: whether any message matched.
+    /// `false` comes with an empty window and a `notice` saying how much of
+    /// the log was searched.
+    public let findMatched: Bool?
+    /// Only when `find` matched: the message the window is centred on. Pass it
+    /// back as `findAfter` to reach the next match.
+    public let matchedSeq: Int?
 
     public init(generatedAt: Date, result: SessionTranscriptResult) {
         let window = result.window
@@ -839,6 +896,8 @@ public struct MCPTranscriptDTO: Codable, Equatable, Sendable {
         self.autoReviews = result.autoReviews.isEmpty
             ? nil
             : result.autoReviews.map(MCPSessionReviewRefDTO.init(review:))
+        self.findMatched = window.find?.matched
+        self.matchedSeq = window.find?.matchedSeq
     }
 
     /// Deliberately not `ByteCountFormatter`: this string goes into a JSON

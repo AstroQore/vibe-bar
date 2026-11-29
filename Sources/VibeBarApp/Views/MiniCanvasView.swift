@@ -140,7 +140,7 @@ struct MiniCanvasView: View {
         case .custom: return element.text
         case .label: return label
         case .percent: return percent.map { L10n.Common.percent(value: Int($0.rounded())) } ?? "—"
-        case .countdown: return ResetCountdownFormatter.string(from: bucket?.resetAt, now: now) ?? "—"
+        case .countdown: return QuotaCountdownText.compact(for: bucket, now: now) ?? "—"
         case .pace: return bucket.flatMap { UsagePace.compute(bucket: $0, now: now, allowsPostResetGrace: true) }?.stageSummary ?? "—"
         }
     }

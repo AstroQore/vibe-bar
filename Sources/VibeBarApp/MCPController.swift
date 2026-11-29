@@ -164,7 +164,14 @@ final class MCPController: ObservableObject, MCPDataSource {
                     queriedAt: Date(timeIntervalSince1970: 0)
                 )
             var forecasts: [String: QuotaPaceForecast] = [:]
+            var capacity: [String: QuotaCapacityEstimate] = [:]
             if includeForecast {
+                // Read from the environment's cache, computed after the last
+                // refresh; never a ledger query on the request path.
+                for bucket in quota.buckets {
+                    let key = SubscriptionHistoryKey(accountId: quota.accountId, bucketId: bucket.id)
+                    if let estimate = environment.capacityEstimates[key] { capacity[bucket.id] = estimate }
+                }
                 let snapshot = environment.costService.snapshot(for: quota.tool)
                 for bucket in quota.buckets {
                     forecasts[bucket.id] = quotaService.paceForecast(
@@ -183,7 +190,8 @@ final class MCPController: ObservableObject, MCPDataSource {
                 lastAttempted: quotaService.lastAttemptedByAccount[identity.id],
                 inFlight: quotaService.inFlightAccountIds.contains(identity.id),
                 error: quotaService.lastErrorByAccount[identity.id],
-                forecastsByBucketID: forecasts
+                forecastsByBucketID: forecasts,
+                capacityByBucketID: capacity
             )
         }
     }
@@ -408,7 +416,10 @@ final class MCPController: ObservableObject, MCPDataSource {
         // Folding merges hits, which is one more reason the filled-page check
         // below compares against the ranked count, not the folded one.
         let needsHostFilter = !(filter.isAnsweredEntirelyByTheIndex && filter.from == nil)
-        return try await readingSessions(isEmpty: \.hits.isEmpty) { index in
+        // Read once, for explaining an empty answer: with body indexing off
+        // only titles and project paths were searchable.
+        let bodyIndexed = environment?.settingsStore.settings.sessionBodyIndexingEnabled
+        var outcome = try await readingSessions(isEmpty: \.hits.isEmpty) { index in
             var wanted = needsHostFilter
                 ? min(limit * Self.searchOverFetchFactor, Self.searchOverFetchCap)
                 : limit
@@ -450,6 +461,8 @@ final class MCPController: ObservableObject, MCPDataSource {
                 matchedReviews: matchedReviews
             )
         }
+        outcome.bodyIndexed = bodyIndexed
+        return outcome
     }
 
     /// Over-fetch multiplier and the ceiling on one ranked pass.
