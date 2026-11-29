@@ -374,6 +374,37 @@ final class GrokCostScannerTests: XCTestCase {
         XCTAssertEqual(fastInput, 0.2, accuracy: 1e-9)
     }
 
+    /// A fork with no creation metadata whose path sorts first, appearing
+    /// after its source was counted, does not take the shared turn: the
+    /// session created first keeps it, so the source's unchanged file (which
+    /// the ledger never re-ingests) and the fork never both hold it.
+    func testLaterSessionNeverTakesATurnAlreadyCounted() async throws {
+        let home = try makeTempHome()
+        defer { cleanup(home) }
+        let (ledger, directory) = try UsageLedgerFixtures.makeLedger("GrokOwnership")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let turn = turnCompleted(session: "shared", eventId: "shared-turn", at: now.addingTimeInterval(-600), models: [
+            .init(model: "grok-build", input: 1_000, output: 100)
+        ])
+        let original = try writeSession(home, id: "z-original", lines: [turn])
+        try FileManager.default.setAttributes(
+            [.creationDate: now.addingTimeInterval(-700)],
+            ofItemAtPath: original.appendingPathComponent("updates.jsonl").path
+        )
+        _ = await CostUsageScanner.scan(tool: .grok, homeDirectory: home.path, now: now, eventSink: ledger)
+
+        let fork = try writeSession(home, id: "a-restored", lines: [turn])
+        try FileManager.default.setAttributes(
+            [.creationDate: now.addingTimeInterval(-60)],
+            ofItemAtPath: fork.appendingPathComponent("updates.jsonl").path
+        )
+        let snap = try await grokScan(home, sink: ledger)
+        XCTAssertEqual(snap.allTimeTokens, 1_100)
+        let summary = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: now))
+        XCTAssertEqual(summary.requests, 1)
+        XCTAssertEqual(summary.realTotalTokens, 1_100)
+    }
+
     // MARK: - Ledger
 
     /// End to end: a session that grows keeps one row per turn and model,

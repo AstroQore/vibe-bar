@@ -344,6 +344,12 @@ public actor UsageEventLedger: CostUsageEventSink {
                 unpriced INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY(tool, source_key, day, harness, model)
             );
+            CREATE TABLE IF NOT EXISTS usage_rollup_rebuild_days (
+                tool TEXT NOT NULL,
+                source_key TEXT NOT NULL,
+                day TEXT NOT NULL,
+                PRIMARY KEY(tool, source_key, day)
+            );
             """
         guard sqlite3_exec(database, schema, nil, nil, nil) == SQLITE_OK else {
             throw UsageLedgerError.open
@@ -1091,7 +1097,13 @@ public actor UsageEventLedger: CostUsageEventSink {
                     retainedSince: batch.retainedSince
                 )
                 if stagesRollups {
-                    try replaceStagedRollups(staged, tool: batch.tool, sources: coveredSources)
+                    try replaceStagedRollups(
+                        staged,
+                        coveredDays: rebuildCoverage(of: batch, floor: floor),
+                        source: batchSource,
+                        tool: batch.tool,
+                        sources: coveredSources
+                    )
                 }
             }
             try run(
@@ -1482,6 +1494,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                 try run("DELETE FROM ingested_files WHERE tool = ?", [.text(migration.tool.rawValue)])
                 if migration.rebuildsRollups {
                     try run("DELETE FROM usage_rollup_rebuild WHERE tool = ?", [.text(migration.tool.rawValue)])
+                    try run("DELETE FROM usage_rollup_rebuild_days WHERE tool = ?", [.text(migration.tool.rawValue)])
                     // Only a ledger that already folded days of this tool
                     // has rollups to rebuild.
                     try run(
@@ -1553,18 +1566,45 @@ public actor UsageEventLedger: CostUsageEventSink {
         }
     }
 
-    /// Replace the staged rollup rows of `sources` with this batch's: a
-    /// source re-read during the rebuild stands for itself once, not once
-    /// per read. Inside `ingest`'s transaction, so a source's staged rows
-    /// and its ingest fingerprint are committed together — the rebuild
-    /// resumes after an interruption without re-reading what it staged.
+    /// The folded days (at or below `floor`) a rebuilt source covers: from
+    /// its first event to its last write — the same span the scanner's
+    /// `ScanCoverageRecorder` reports. A source with no events covers none.
+    /// A covered day the corrected parse left empty must lose the source's
+    /// old share: a Mistral Vibe session used to be dated at its last save,
+    /// so its old rollup sits on the end day while the corrected event is on
+    /// the start day.
+    private func rebuildCoverage(of batch: UsageEventFileBatch, floor: String?) -> Set<String> {
+        guard let floor,
+              let first = batch.events.lazy.map(\.event.date).min()
+        else { return [] }
+        var days: Set<String> = []
+        var day = calendar.startOfDay(for: first)
+        let last = calendar.startOfDay(for: max(first, batch.mtime))
+        while day <= last {
+            let key = dayString(for: day)
+            if key > floor { break }
+            days.insert(key)
+            guard let next = calendar.date(byAdding: .day, value: 1, to: day) else { break }
+            day = next
+        }
+        return days
+    }
+
+    /// Replace the staged rollup rows and covered days of `sources` with
+    /// this batch's: a source re-read during the rebuild stands for itself
+    /// once, not once per read. Inside `ingest`'s transaction, so a source's
+    /// staged rows and its ingest fingerprint are committed together — the
+    /// rebuild resumes after an interruption without re-reading what it
+    /// staged.
     private func replaceStagedRollups(
         _ staged: [StagedRollupKey: StagedRollup],
+        coveredDays: Set<String>,
+        source: String,
         tool: ToolType,
         sources: Set<String>
     ) throws {
-        let delete = try prepare("DELETE FROM usage_rollup_rebuild WHERE tool = ? AND source_key = ?")
-        do {
+        for table in ["usage_rollup_rebuild", "usage_rollup_rebuild_days"] {
+            let delete = try prepare("DELETE FROM \(table) WHERE tool = ? AND source_key = ?")
             defer { sqlite3_finalize(delete) }
             for source in sources.sorted() {
                 sqlite3_reset(delete)
@@ -1572,6 +1612,18 @@ public actor UsageEventLedger: CostUsageEventSink {
                 bind(.text(tool.rawValue), at: 1, to: delete)
                 bind(.text(source), at: 2, to: delete)
                 guard sqlite3_step(delete) == SQLITE_DONE else { throw UsageLedgerError.statement }
+            }
+        }
+        if !coveredDays.isEmpty {
+            let insert = try prepare(
+                "INSERT OR IGNORE INTO usage_rollup_rebuild_days(tool, source_key, day) VALUES(?, ?, ?)"
+            )
+            defer { sqlite3_finalize(insert) }
+            for day in coveredDays.sorted() {
+                sqlite3_reset(insert)
+                sqlite3_clear_bindings(insert)
+                bindAll([.text(tool.rawValue), .text(source), .text(day)], to: insert)
+                guard sqlite3_step(insert) == SQLITE_DONE else { throw UsageLedgerError.statement }
             }
         }
         guard !staged.isEmpty else { return }
@@ -1600,52 +1652,66 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// Finish a pending rollup rebuild for `tool` after a complete pass.
     ///
     /// During the rebuild every source of the tool is re-ingested once (its
-    /// fingerprint was dropped by the migration that started it), and the
-    /// events that fall on days already folded into rollups are staged per
-    /// source instead of being dropped. Meanwhile `rollupAndPrune` leaves the
-    /// tool's detail rows and floor alone, so the staged days and the detail
-    /// days cannot overlap. When a complete pass has seen every source, each
-    /// day the logs still cover gets the staged totals in place of its old
-    /// rollups. A day no surviving log covers keeps the rollups it had —
-    /// there is nothing to rebuild it from. One transaction: the old rollups,
+    /// fingerprint was dropped by the migration that started it); the events
+    /// that fall on days already folded into rollups are staged per source
+    /// instead of being dropped, and the folded days each source spans are
+    /// recorded. Meanwhile `rollupAndPrune` leaves the tool's detail rows and
+    /// floor alone, so staged days and detail days cannot overlap.
+    ///
+    /// When a complete pass has seen every source, each day a surviving log
+    /// covers or produced events for gets the staged totals in place of the
+    /// rollups **of the tool's own harness** (`Harness.defaultHarness(for:)`,
+    /// plus the pre-dimension `''`): a covered day the corrected parse left
+    /// empty loses its old total. Rows of any other harness under the same
+    /// tool are never touched. A day is left exactly as it was when its old
+    /// rows cannot be told apart from another source's (`ambiguousRebuildDays`)
+    /// or when no surviving log covers it. One transaction: the old rollups,
     /// the staging and the pending marker go together or not at all, and a
     /// repeat finds no marker and does nothing.
     func finishRollupRebuildIfPending(_ tool: ToolType) throws {
         guard try isRollupRebuildPending(tool) else { return }
+        let ownHarnesses = [Harness.defaultHarness(for: tool)?.rawValue ?? "", ""]
         try execute("BEGIN IMMEDIATE")
         do {
             let toolBinding = Binding.text(tool.rawValue)
-            try run(
+            let candidates = try dayColumn(
                 """
-                DELETE FROM usage_daily_rollups
-                 WHERE tool = ?
-                   AND day IN (SELECT DISTINCT day FROM usage_rollup_rebuild WHERE tool = ?)
+                SELECT day FROM usage_rollup_rebuild WHERE tool = ?
+                UNION SELECT day FROM usage_rollup_rebuild_days WHERE tool = ?
                 """,
                 [toolBinding, toolBinding]
             )
-            try run(
-                """
-                INSERT INTO usage_daily_rollups(
-                       day, tool, harness, model, requests, fresh_input, output,
-                       cache_read, cache_creation, cost_micros, unpriced
-                   )
-                   SELECT day, tool, harness, model, SUM(requests), SUM(fresh_input),
-                          SUM(output), SUM(cache_read), SUM(cache_creation),
-                          SUM(cost_micros), SUM(unpriced)
-                     FROM usage_rollup_rebuild WHERE tool = ?
-                    GROUP BY day, tool, harness, model
-                   ON CONFLICT(day, tool, harness, model) DO UPDATE SET
-                       requests = excluded.requests,
-                       fresh_input = excluded.fresh_input,
-                       output = excluded.output,
-                       cache_read = excluded.cache_read,
-                       cache_creation = excluded.cache_creation,
-                       cost_micros = excluded.cost_micros,
-                       unpriced = excluded.unpriced
-                """,
-                [toolBinding]
-            )
+            let ambiguous = try ambiguousRebuildDays(tool, ownHarnesses: ownHarnesses)
+            for day in candidates.subtracting(ambiguous).sorted() {
+                try run(
+                    "DELETE FROM usage_daily_rollups WHERE tool = ? AND day = ? AND harness IN (?, ?)",
+                    [toolBinding, .text(day), .text(ownHarnesses[0]), .text(ownHarnesses[1])]
+                )
+                try run(
+                    """
+                    INSERT INTO usage_daily_rollups(
+                           day, tool, harness, model, requests, fresh_input, output,
+                           cache_read, cache_creation, cost_micros, unpriced
+                       )
+                       SELECT day, tool, harness, model, SUM(requests), SUM(fresh_input),
+                              SUM(output), SUM(cache_read), SUM(cache_creation),
+                              SUM(cost_micros), SUM(unpriced)
+                         FROM usage_rollup_rebuild WHERE tool = ? AND day = ?
+                        GROUP BY day, tool, harness, model
+                       ON CONFLICT(day, tool, harness, model) DO UPDATE SET
+                           requests = excluded.requests,
+                           fresh_input = excluded.fresh_input,
+                           output = excluded.output,
+                           cache_read = excluded.cache_read,
+                           cache_creation = excluded.cache_creation,
+                           cost_micros = excluded.cost_micros,
+                           unpriced = excluded.unpriced
+                    """,
+                    [toolBinding, .text(day)]
+                )
+            }
             try run("DELETE FROM usage_rollup_rebuild WHERE tool = ?", [toolBinding])
+            try run("DELETE FROM usage_rollup_rebuild_days WHERE tool = ?", [toolBinding])
             try run(
                 "DELETE FROM ledger_meta WHERE key = ?",
                 [.text(Self.rollupRebuildPendingPrefix + tool.rawValue)]
@@ -1656,6 +1722,65 @@ public actor UsageEventLedger: CostUsageEventSink {
             try? execute("ROLLBACK")
             throw error
         }
+    }
+
+    /// Days whose old `tool` rollups under its own harness may hold another
+    /// source's usage, and so must not be replaced by a rebuild from the
+    /// tool's logs alone.
+    ///
+    /// Only Grok has such a past. For one day in August 2026 Cursor's
+    /// dashboard events were ledgered under `tool = 'grok'`, and whatever of
+    /// them was folded into rollups then stayed there (`migrateCursorToolRows`);
+    /// folded before the harness dimension existed, those rows were
+    /// backfilled with Grok Build's harness, so neither tool nor harness
+    /// tells them apart. Two signals remain, and either makes a day
+    /// ambiguous: a model Grok Build never reports (anything not `grok…`) in
+    /// the day's own-harness rows; and, on a ledger that has Cursor usage at
+    /// all, a day before its first Cursor-tool day that holds Grok rollups —
+    /// every Cursor row folded under `grok` predates the first one ledgered
+    /// under `cursor`. A day with no old Grok rollups is never ambiguous: a
+    /// rebuild there only adds what the logs show.
+    private func ambiguousRebuildDays(_ tool: ToolType, ownHarnesses: [String]) throws -> Set<String> {
+        guard tool == .grok else { return [] }
+        let toolBinding = Binding.text(tool.rawValue)
+        var days = try dayColumn(
+            """
+            SELECT DISTINCT day FROM usage_daily_rollups
+             WHERE tool = ? AND harness IN (?, ?) AND model NOT LIKE 'grok%'
+            """,
+            [toolBinding, .text(ownHarnesses[0]), .text(ownHarnesses[1])]
+        )
+        let cursor = Binding.text(ToolType.cursor.rawValue)
+        let firstCursorDay = try scalarText(
+            """
+            SELECT MIN(day) FROM (
+                SELECT MIN(day) AS day FROM usage_daily_rollups WHERE tool = ?
+                UNION ALL SELECT MIN(day) FROM usage_events WHERE tool = ?
+            )
+            """,
+            [cursor, cursor]
+        )
+        if let firstCursorDay {
+            days.formUnion(try dayColumn(
+                "SELECT DISTINCT day FROM usage_daily_rollups WHERE tool = ? AND day < ?",
+                [toolBinding, .text(firstCursorDay)]
+            ))
+        }
+        return days
+    }
+
+    private func dayColumn(_ sql: String, _ bindings: [Binding]) throws -> Set<String> {
+        let statement = try prepare(sql)
+        defer { sqlite3_finalize(statement) }
+        bindAll(bindings, to: statement)
+        var days: Set<String> = []
+        while true {
+            let step = sqlite3_step(statement)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW else { throw UsageLedgerError.statement }
+            if let day = columnText(statement, 0) { days.insert(day) }
+        }
+        return days
     }
 
     // MARK: - Rollup / retention
@@ -1770,6 +1895,7 @@ public actor UsageEventLedger: CostUsageEventSink {
             try execute("DELETE FROM usage_daily_rollups")
             try execute("DELETE FROM ingested_files")
             try execute("DELETE FROM usage_rollup_rebuild")
+            try execute("DELETE FROM usage_rollup_rebuild_days")
             try run("DELETE FROM ledger_meta WHERE key <> ?", [.text(Self.schemaVersionKey)])
             try execute("COMMIT")
             contentRevisionValue &+= 1

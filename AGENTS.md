@@ -2637,7 +2637,23 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
   with every batch ingested) the tool's detail is not folded, events on
   folded days are staged per source in `usage_rollup_rebuild`, and then
   each day the logs still cover replaces its rollups; days no log covers
-  keep theirs. `cost_history.json` `historyCorrectionVersion` 4 replaces
+  keep theirs. "Covers" is the folded days a source spans, first event to
+  last write, so a covered day the corrected parse left empty (a Mistral
+  Vibe session's old end day) loses its old total. A rebuild replaces
+  only rows of the tool's own harness (`grokBuild` / `mistralVibe`, and
+  the pre-dimension `''`): Cursor and Grok Bot rows that sit under
+  `tool = 'grok'` with their own harness are never touched. Known limit:
+  Cursor history folded under `grok` before the harness dimension
+  existed carries Grok Build's harness, so a Grok day is left exactly as
+  it was when its Grok Build rows hold a model Grok Build never reports
+  (not `grok…`), or when it precedes the ledger's first Cursor-tool day;
+  Cursor usage of a `grok…` model folded on a later day could still be
+  replaced. A source that is gone keeps its rows in every harness — a
+  deleted log file sends no batch, and a session deleted from Devin's
+  `sessions.db` is simply not in the database's batch; only a source
+  that is read and comes back changed or empty is replaced. Grok sessions
+  are read oldest-created first, so a turn shared by a fork or a restored
+  session always stays with the session that had it first. `cost_history.json` `historyCorrectionVersion` 4 replaces
   every covered day of Grok's and Mistral Vibe's retained history on
   their first complete scan (`pendingFullHistoryReplacements`; their
   coverage is untracked in age) and AntiGravity's recent days

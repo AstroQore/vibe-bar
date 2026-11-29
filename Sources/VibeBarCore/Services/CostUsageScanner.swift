@@ -1212,10 +1212,8 @@ public enum CostUsageScanner {
     ) async -> CostSnapshot {
         let root = URL(fileURLWithPath: homeDirectory)
             .appendingPathComponent(".grok/sessions")
-        // Sorted, so the session that keeps a turn two copies share is the
-        // same on every pass.
         var discovery = DiscoveryOutcome()
-        let files = collectGrokUpdatesFiles(under: root, discovery: &discovery).sorted { $0.path < $1.path }
+        let files = grokOwnershipOrder(collectGrokUpdatesFiles(under: root, discovery: &discovery))
         var aggregator = CostAggregator(tool: .grok, now: now)
         var cache = CostUsageScanCacheStore.shared.checkout(
             homeDirectory: homeDirectory, tool: .grok, retentionDays: retentionDays
@@ -1297,6 +1295,22 @@ public enum CostUsageScanner {
         var snapshot = aggregator.snapshot(jsonlFilesFound: files.count)
         snapshot.scanCoverage = coverage.coverage(isComplete: allSessionsRead)
         return snapshot
+    }
+
+    /// The order sessions are read in, which decides who keeps a turn two
+    /// sessions share: the session whose `updates.jsonl` was created first
+    /// (then the path, for a tie). A fork or a restored session is always
+    /// created after the session it copied, so it never takes a turn that
+    /// was already counted in its source — whatever its path sorts as, and
+    /// whenever it appears. Ownership that moved to a newcomer would leave
+    /// the source's rows in the ledger (its unchanged file is never
+    /// re-ingested) beside the newcomer's: one turn counted twice.
+    static func grokOwnershipOrder(_ files: [URL]) -> [URL] {
+        let keyed = files.map { file -> (Date, String, URL) in
+            let values = try? file.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
+            return (values?.creationDate ?? values?.contentModificationDate ?? .distantFuture, file.path, file)
+        }
+        return keyed.sorted { ($0.0, $0.1) < ($1.0, $1.1) }.map(\.2)
     }
 
     /// The ledger identity of a Grok session: its id, which is its

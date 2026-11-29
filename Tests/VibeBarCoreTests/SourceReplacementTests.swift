@@ -192,7 +192,7 @@ final class SourceReplacementTests: XCTestCase {
         let uncovered = now.addingTimeInterval(-50 * 86_400)
         let path = "/Users/example/.grok/sessions/c/s1/updates.jsonl"
         try await ledger.ingest(batch(.grok, path: path, size: 1, [
-            event(covered, input: 400_000), event(uncovered, input: 300_000)
+            event(covered, input: 400_000, model: "grok-build"), event(uncovered, input: 300_000, model: "grok-build")
         ]))
         try await ledger.ingest(batch(.codex, path: "/c/rollout.jsonl", size: 1, [event(covered, input: 7)]))
         try await ledger.rollupAndPrune(now: now, detailDays: 30, retentionDays: 365)
@@ -209,7 +209,8 @@ final class SourceReplacementTests: XCTestCase {
         // The re-read: the covered day, now right, plus a recent turn.
         let recent = now.addingTimeInterval(-3_600)
         try await upgraded.ingest(batch(.grok, path: path, size: 2, sourceKey: "grok-s1", [
-            event(covered, input: 1_000, messageId: "t1"), event(recent, input: 50, messageId: "t2")
+            event(covered, input: 1_000, model: "grok-build", messageId: "t1"),
+            event(recent, input: 50, model: "grok-build", messageId: "t2")
         ]))
         // Nothing is folded or replaced while the pass is incomplete.
         try await upgraded.rollupAndPrune(now: now.addingTimeInterval(40 * 86_400), detailDays: 30, retentionDays: 365)
@@ -259,6 +260,138 @@ final class SourceReplacementTests: XCTestCase {
         await upgraded.scanPassFinished(tool: .grok, complete: true)
         let pending = try await upgraded.isRollupRebuildPending(.grok)
         XCTAssertTrue(pending)
+    }
+
+    // MARK: - Rebuild scope
+
+    private func dayKey(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .current
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: date)
+    }
+
+    /// A ledger with old rollups and a pending rebuild for `tool`, as the
+    /// upgrade leaves it.
+    private func pendingRebuildLedger(
+        _ label: String, tool: ToolType, floor: Date,
+        rollups: [(day: Date, tool: String, harness: String, model: String, input: Int)]
+    ) async throws -> (UsageEventLedger, URL) {
+        let (ledger, directory) = try UsageLedgerFixtures.makeLedger(label)
+        try await ledger.runReingestMigrationsIfNeeded()
+        var sql = """
+            INSERT INTO ledger_meta(key, value) VALUES('detail_floor_day:\(tool.rawValue)', '\(dayKey(floor))');
+            INSERT INTO ledger_meta(key, value) VALUES('\(UsageEventLedger.rollupRebuildPendingPrefix)\(tool.rawValue)', '1');
+            """
+        for row in rollups {
+            sql += """
+                INSERT INTO usage_daily_rollups(day, tool, harness, model, requests, fresh_input)
+                VALUES('\(dayKey(row.day))', '\(row.tool)', '\(row.harness)', '\(row.model)', 1, \(row.input));
+                """
+        }
+        try execute(directory, sql)
+        return (ledger, directory)
+    }
+
+    /// Cursor and Grok Bot history folded under `tool = 'grok'` is not Grok
+    /// Build's to rebuild: a rebuild replaces only Grok Build's own-harness
+    /// rows, and leaves a whole day alone when its Grok Build rows hold a
+    /// model Grok Build never reports (Cursor rows folded before the harness
+    /// dimension existed) or when it precedes the ledger's first Cursor day.
+    func testGrokRebuildNeverDeletesAnotherSourcesHistory() async throws {
+        let mixed = now.addingTimeInterval(-60 * 86_400)
+        let pure = now.addingTimeInterval(-50 * 86_400)
+        let beforeCursor = now.addingTimeInterval(-90 * 86_400)
+        let firstCursor = now.addingTimeInterval(-80 * 86_400)
+        let (ledger, directory) = try await pendingRebuildLedger(
+            "GrokRebuildScope", tool: .grok, floor: now.addingTimeInterval(-31 * 86_400),
+            rollups: [
+                (mixed, "grok", "grokBuild", "grok-build", 900),
+                (mixed, "grok", "grokBuild", "claude-4-sonnet", 800),   // Cursor, pre-harness
+                (pure, "grok", "grokBuild", "grok-build", 700),
+                (pure, "grok", "cursor", "grok-code-fast-1", 600),       // Cursor, harness-stamped
+                (pure, "grok", "grokBot", "grok-bot", 500),
+                (beforeCursor, "grok", "grokBuild", "grok-build", 400),
+                (firstCursor, "cursor", "cursor", "gpt-5", 300)
+            ]
+        )
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        try await ledger.ingest(batch(.grok, path: "/g/s1/updates.jsonl", size: 1, sourceKey: "grok-s1", [
+            event(mixed, input: 10, model: "grok-build", messageId: "t1"),
+            event(pure, input: 20, model: "grok-build", messageId: "t2"),
+            event(beforeCursor, input: 30, model: "grok-build", messageId: "t3")
+        ]))
+        await ledger.scanPassFinished(tool: .grok, complete: true)
+
+        let rows = try ledgerRows(directory, """
+            SELECT day, harness, model, fresh_input FROM usage_daily_rollups WHERE tool = 'grok' ORDER BY day, harness, model
+            """)
+        XCTAssertEqual(rows, [
+            [dayKey(beforeCursor), "grokBuild", "grok-build", "400"],
+            [dayKey(mixed), "grokBuild", "claude-4-sonnet", "800"],
+            [dayKey(mixed), "grokBuild", "grok-build", "900"],
+            [dayKey(pure), "cursor", "grok-code-fast-1", "600"],
+            [dayKey(pure), "grokBot", "grok-bot", "500"],
+            [dayKey(pure), "grokBuild", "grok-build", "20"]
+        ])
+        let pending = try await ledger.isRollupRebuildPending(.grok)
+        XCTAssertFalse(pending)
+    }
+
+    /// A Mistral Vibe session that crossed midnight was folded on its end
+    /// day; corrected, it is dated at its start. The rebuild knows the days
+    /// the session spans, so the end day — covered, now empty — loses its
+    /// old total instead of keeping it beside the start day's.
+    func testMistralRebuildClearsACoveredDayLeftEmpty() async throws {
+        let start = now.addingTimeInterval(-61 * 86_400)
+        let end = now.addingTimeInterval(-60 * 86_400)
+        let untouched = now.addingTimeInterval(-70 * 86_400)
+        let (ledger, directory) = try await pendingRebuildLedger(
+            "MistralRebuildScope", tool: .mistralVibe, floor: now.addingTimeInterval(-31 * 86_400),
+            rollups: [
+                (end, "mistralVibe", "mistralVibe", "devstral", 5_500),
+                (untouched, "mistralVibe", "mistralVibe", "devstral", 1_100)
+            ]
+        )
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        try await ledger.ingest(UsageEventFileBatch(
+            tool: .mistralVibe, filePath: "/v/session_1/meta.json", mtime: end, size: 1,
+            events: [UsageLedgerFixtures.priced(event(start, input: 5_500, model: "devstral"))],
+            sourceKey: "vibe-session-1"
+        ))
+        await ledger.scanPassFinished(tool: .mistralVibe, complete: true)
+
+        XCTAssertEqual(
+            try ledgerRows(directory, "SELECT day, fresh_input FROM usage_daily_rollups WHERE tool = 'mistralVibe' ORDER BY day"),
+            [[dayKey(untouched), "1100"], [dayKey(start), "5500"]]
+        )
+    }
+
+    /// One database, a session per source: a session deleted from Devin's
+    /// database keeps its rows, exactly as a deleted log file of any other
+    /// harness does — no batch speaks for a source that is gone. Sessions
+    /// still in the database are replaced as usual.
+    func testDevinSessionGoneFromTheDatabaseKeepsItsRowsLikeADeletedFile() async throws {
+        let (ledger, directory) = try UsageLedgerFixtures.makeLedger("DevinGone")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let at = now.addingTimeInterval(-3_600)
+        let path = "/Users/example/.local/share/devin/cli/sessions.db"
+        let a = CostUsageScanner.devinSourceKey(sessionID: "a")
+        let b = CostUsageScanner.devinSourceKey(sessionID: "b")
+        try await ledger.ingest(batch(.devin, path: path, size: 1, [
+            event(at, input: 100, sourceKey: a), event(at, input: 200, sourceKey: b)
+        ]))
+        try await ledger.ingest(batch(.devin, path: path, size: 2, [
+            event(at.addingTimeInterval(5), input: 150, sourceKey: a)
+        ]))
+        XCTAssertEqual(
+            try ledgerRows(directory, "SELECT fresh_input FROM usage_events WHERE tool = 'devin' ORDER BY fresh_input"),
+            [["150"], ["200"]]
+        )
     }
 
     // MARK: - Mistral Vibe end to end
