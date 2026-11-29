@@ -1,4 +1,5 @@
 import Foundation
+import XCTest
 @testable import VibeBarCore
 
 // Test doubles for the model layer. Nothing here reaches the network, the
@@ -149,4 +150,70 @@ enum ModelFixtures {
     {"candidates":[{"content":{"role":"model","parts":[{"text":"thinking","thought":true},{"text":"Hello from Gemini"}]},"finishReason":"STOP"}],
      "usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":4,"totalTokenCount":15},"modelVersion":"test-gemini"}
     """
+}
+
+/// Holds requests open until the test lets them go.
+final class ModelTestLatch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var released = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            let resumeNow: Bool = lock.withLock {
+                if released { return true }
+                waiting.append(continuation)
+                return false
+            }
+            if resumeNow { continuation.resume() }
+        }
+    }
+
+    func release() {
+        let pending: [CheckedContinuation<Void, Never>] = lock.withLock {
+            released = true
+            defer { waiting.removeAll() }
+            return waiting
+        }
+        pending.forEach { $0.resume() }
+    }
+}
+
+/// A gateway environment a test can change while calls are running.
+final class ModelTestEnvBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _env: ModelGatewayEnvironment
+    init(_ env: ModelGatewayEnvironment) { _env = env }
+    var env: ModelGatewayEnvironment {
+        get { lock.withLock { _env } }
+        set { lock.withLock { _env = newValue } }
+    }
+}
+
+final class ModelTestCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+    /// 1, 2, 3, …
+    func next() -> Int { lock.withLock { value += 1; return value } }
+}
+
+func modelChatResponse(content: String, totalTokens: Int = 10) -> ModelHTTPResponse {
+    let escaped = String(data: try! JSONEncoder().encode(content), encoding: .utf8)!
+    return ModelHTTPResponse(status: 200, body: Data("""
+    {"choices":[{"message":{"content":\(escaped)},"finish_reason":"stop"}],
+     "usage":{"prompt_tokens":\(max(0, totalTokens - 1)),"completion_tokens":1,"total_tokens":\(totalTokens)}}
+    """.utf8))
+}
+
+/// Polls `condition` for up to ~2.5 s.
+func modelWaitUntil(
+    _ condition: @escaping () async -> Bool,
+    file: StaticString = #filePath,
+    line: UInt = #line
+) async {
+    for _ in 0..<500 {
+        if await condition() { return }
+        try? await Task.sleep(for: .milliseconds(5))
+    }
+    XCTFail("condition never became true", file: file, line: line)
 }

@@ -221,7 +221,7 @@ final class ModelGatewayTests: XCTestCase {
         XCTAssertEqual(usage.requests, 1, "a failed request still counts")
         XCTAssertEqual(usage.lastError?.category, "rateLimited")
         XCTAssertEqual(usage.lastError?.use, "generation")
-        XCTAssertEqual(store.load()?.lastError?.category, "rateLimited")
+        XCTAssertEqual(store.load().value?.lastError?.category, "rateLimited")
     }
 
     // MARK: - Budget
@@ -351,7 +351,7 @@ final class ModelGatewayTests: XCTestCase {
         direct.save(state)
         direct.save(state)
         XCTAssertEqual(direct.writeCount, 1)
-        XCTAssertEqual(direct.load(), state)
+        XCTAssertEqual(direct.load().value, state)
         let attributes = try FileManager.default.attributesOfItem(atPath: direct.url.path)
         XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
         XCTAssertTrue(direct.url.path.hasPrefix(home.path), "the state file lives under the injected home")
@@ -393,9 +393,15 @@ final class ModelGatewayTests: XCTestCase {
         for secret in secrets {
             XCTAssertFalse(stateText.contains(secret), "state file leaks \(secret)")
         }
-        // Nothing else was written beside the state file.
-        let written = try FileManager.default.contentsOfDirectory(atPath: VibeBarLocalStore.baseDirectory(homeDirectory: home.path).path)
-        XCTAssertEqual(written, ["model_usage.json"])
+        // Nothing else was written beside the state file and its last good
+        // generation, and the backup carries no content either.
+        let base = VibeBarLocalStore.baseDirectory(homeDirectory: home.path)
+        let written = try FileManager.default.contentsOfDirectory(atPath: base.path)
+        XCTAssertTrue(Set(written).isSubset(of: ["model_usage.json", "model_usage.json.bak"]), "\(written)")
+        if written.contains("model_usage.json.bak") {
+            let backup = try String(contentsOf: base.appendingPathComponent("model_usage.json.bak"), encoding: .utf8)
+            for secret in secrets { XCTAssertFalse(backup.contains(secret)) }
+        }
 
         // Encoded settings carry the presence flag, never the key.
         var app = AppSettings.default

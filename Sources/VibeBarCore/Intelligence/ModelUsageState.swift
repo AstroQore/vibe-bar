@@ -68,15 +68,29 @@ public struct ModelUsageState: Codable, Equatable, Sendable {
     }
 }
 
-/// Reads and writes `model_usage.json` through `VibeBarLocalStore` (0600,
-/// atomic), skipping a write whose bytes would not change.
+/// Reads and writes `model_usage.json` through `LastGoodStateFile` (0600,
+/// atomic, the previous good generation kept as `.bak`), skipping a write
+/// whose bytes would not change.
+///
+/// The counters cannot be rebuilt — they are what keeps today's budget — so
+/// this follows the state-file rule in AGENTS.md § 5: a file that is there
+/// but cannot be read (and has no usable `.bak`) is *unknown*, not empty.
+/// `load()` reports it as `.unreadable` and suspends writing; the gateway then
+/// refuses budgeted calls for the rest of that day instead of starting from
+/// zero, and the file is left exactly as it is until `resumeWrites()` (a new
+/// day). When writing does resume, the unreadable file is quarantined as
+/// `.bad-<time>` before it is replaced, never silently overwritten.
 public final class ModelUsageStateStore: @unchecked Sendable {
     public static let fileName = "model_usage.json"
+    /// The file is a few hundred bytes; anything far larger is corrupt.
+    static let maxBytes = 64 * 1024
 
     public let url: URL
     private let base: URL
     private let lock = NSLock()
+    private var file: LastGoodStateFile
     private var lastWritten: ModelUsageState?
+    private var writesSuspended = false
     /// How many times the file was actually written. Tests use it to prove
     /// an unchanged state costs no disk write.
     public private(set) var writeCount = 0
@@ -89,28 +103,53 @@ public final class ModelUsageStateStore: @unchecked Sendable {
     public init(homeDirectory: String) {
         self.base = VibeBarLocalStore.baseDirectory(homeDirectory: homeDirectory)
         self.url = base.appendingPathComponent(Self.fileName)
+        self.file = LastGoodStateFile(url: url, maxBytes: Self.maxBytes)
     }
 
-    public func load() -> ModelUsageState? {
-        guard let data = try? Data(contentsOf: url),
-              let state = try? Self.decoder.decode(ModelUsageState.self, from: data)
-        else { return nil }
+    /// `.missing` is a legitimate fresh start; `.unreadable` suspends writes
+    /// until `resumeWrites()`.
+    public func load() -> StateFileRead<ModelUsageState> {
         lock.lock()
-        lastWritten = state
-        lock.unlock()
-        return state
+        defer { lock.unlock() }
+        let result = file.read { try Self.decoder.decode(ModelUsageState.self, from: $0) }
+        switch result {
+        case let .loaded(state), let .recovered(state):
+            lastWritten = state
+            writesSuspended = false
+        case .missing:
+            writesSuspended = false
+        case .unreadable:
+            writesSuspended = true
+        }
+        return result
     }
 
-    /// Writes `state` unless it equals what was last read or written.
-    /// Best effort: a state file that cannot be written must never fail the
-    /// call it describes.
+    /// `true` while the file on disk is unknown and must not be replaced.
+    public var isWriteSuspended: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return writesSuspended
+    }
+
+    /// Allows writes again after an `.unreadable` load. The next write
+    /// quarantines the unreadable file (`LastGoodStateFile`) and replaces it.
+    public func resumeWrites() {
+        lock.lock()
+        writesSuspended = false
+        lock.unlock()
+    }
+
+    /// Writes `state` unless it equals what was last read or written, or the
+    /// file is unknown. Best effort: a state file that cannot be written must
+    /// never fail the call it describes.
     public func save(_ state: ModelUsageState) {
         lock.lock()
         defer { lock.unlock() }
-        guard state != lastWritten else { return }
+        guard !writesSuspended, state != lastWritten else { return }
         do {
             let data = try Self.encoder.encode(state)
-            try VibeBarLocalStore.writeData(data, to: url, base: base)
+            try VibeBarLocalStore.ensureDirectory(base)
+            try file.write(data) { (try? Self.decoder.decode(ModelUsageState.self, from: $0)) != nil }
             lastWritten = state
             writeCount += 1
         } catch {

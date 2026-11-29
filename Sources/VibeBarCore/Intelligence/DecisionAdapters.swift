@@ -545,12 +545,16 @@ public struct GenerativeFallbackDecisionAdapter: DecisionModelAdapter {
         switch question.kind {
         case let .choice(options):
             guard let raw = object["probabilities"]?.objectValue else { return nil }
-            let known = options.filter { raw[$0.id]?.doubleValue != nil }
-            guard !known.isEmpty else { return nil }
-            let values = DecisionMath.normalized(options.map { raw[$0.id]?.doubleValue ?? 0 })
-            guard values.contains(where: { $0 > 0 }), raw.values.contains(where: { ($0.doubleValue ?? 0) > 0 }) else {
-                return nil
+            // Mass on the question's own options only. Probability the model
+            // put on an option it invented does not count, and a reply with
+            // no positive mass on any real option is no answer — it must not
+            // be normalized into an even split.
+            let known = options.map { option -> Double in
+                guard let value = raw[option.id]?.doubleValue, value.isFinite else { return 0 }
+                return max(0, value)
             }
+            guard known.reduce(0, +) > 0 else { return nil }
+            let values = DecisionMath.normalized(known)
             var probabilities: [String: Double] = [:]
             for (option, value) in zip(options, values) { probabilities[option.id] = value }
             guard let topIndex = values.indices.max(by: { values[$0] < values[$1] }) else { return nil }
@@ -571,8 +575,13 @@ public struct GenerativeFallbackDecisionAdapter: DecisionModelAdapter {
             } else {
                 raw = nil
             }
-            guard let raw, raw.contains(where: { $0 > 0 }) else { return nil }
-            let probabilities = DecisionMath.normalized(raw)
+            // Same rule for levels: no positive mass on a real level is no
+            // answer (a keyed reply naming only levels that do not exist
+            // reads as all zeros here).
+            guard let raw else { return nil }
+            let clean = raw.map { $0.isFinite ? max(0, $0) : 0 }
+            guard clean.reduce(0, +) > 0 else { return nil }
+            let probabilities = DecisionMath.normalized(clean)
             return .score(ScoreAnswer(
                 score: DecisionMath.expectedScore(probabilities),
                 probabilities: probabilities,

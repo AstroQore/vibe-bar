@@ -59,7 +59,12 @@ public actor ModelGateway {
 
     private var usage: ModelUsageState?
     private var inFlight = 0
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
+    /// Set to the local day on which `model_usage.json` was found but could
+    /// not be read. Budgeted calls are refused for the rest of that day —
+    /// the day's counts are unknown, and starting from zero would hand out
+    /// a fresh budget — and nothing is written over the file.
+    private var usageUnreadableDay: String?
 
     public init(
         environment: @escaping EnvironmentProvider,
@@ -269,25 +274,28 @@ public actor ModelGateway {
         guard (try? ModelEndpointURLPolicy.validatedBaseURL(endpoint.baseURL)) != nil,
               !endpoint.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { return .failure(.invalidConfiguration) }
-        let key: String
-        switch apiKey(for: .generative(id: endpoint.id), baseURL: endpoint.baseURL) {
-        case let .success(value): key = value
-        case let .failure(reason): return .failure(reason)
+        // Presence only: a call without a key is refused before it queues.
+        // The key itself is read per request, after the slot is held.
+        if case let .failure(reason) = apiKey(for: .generative(id: endpoint.id), baseURL: endpoint.baseURL) {
+            return .failure(reason)
         }
         do {
             return .success(try HTTPGenerativeModelClient(
                 wireProtocol: endpoint.wireProtocol,
                 baseURL: endpoint.baseURL,
                 modelID: endpoint.modelID,
-                apiKey: key,
+                apiKey: "",
                 transport: MeteredTransport(gateway: self, base: transport, ticket: ModelRequestTicket(
                     origin: origin,
                     target: target,
+                    credential: .generative(id: endpoint.id),
+                    baseURL: endpoint.baseURL,
+                    authHeader: ModelAuthHeader(for: endpoint.wireProtocol),
                     usage: { [wire = endpoint.wireProtocol] body in
                         HTTPGenerativeModelClient.usage(wireProtocol: wire, body: body)?.total
                     }
                 )),
-                timeout: TimeInterval(settings.budget.clamped.requestTimeoutSeconds)
+                timeout: timeout(for: origin, settings: settings)
             ))
         } catch {
             return .failure(.invalidConfiguration)
@@ -311,23 +319,24 @@ public actor ModelGateway {
         guard (try? ModelEndpointURLPolicy.validatedBaseURL(provider.baseURL)) != nil,
               !provider.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { return .failure(.invalidConfiguration) }
-        let key: String
-        switch apiKey(for: .decision(id: provider.id), baseURL: provider.baseURL) {
-        case let .success(value): key = value
-        case let .failure(reason): return .failure(reason)
+        if case let .failure(reason) = apiKey(for: .decision(id: provider.id), baseURL: provider.baseURL) {
+            return .failure(reason)
         }
         let endpoint: DecisionHTTPEndpoint
         do {
             endpoint = try DecisionHTTPEndpoint(
                 baseURL: provider.baseURL,
                 modelID: provider.modelID,
-                apiKey: key,
+                apiKey: "",
                 transport: MeteredTransport(gateway: self, base: transport, ticket: ModelRequestTicket(
                     origin: origin,
                     target: .decision(provider, fallback: nil),
+                    credential: .decision(id: provider.id),
+                    baseURL: provider.baseURL,
+                    authHeader: ModelAuthHeader(for: provider.kind),
                     usage: { [kind = provider.kind] body in Self.decisionUsage(kind: kind, body: body) }
                 )),
-                timeout: TimeInterval(settings.budget.clamped.requestTimeoutSeconds)
+                timeout: timeout(for: origin, settings: settings)
             )
         } catch {
             return .failure(.invalidConfiguration)
@@ -338,6 +347,16 @@ public actor ModelGateway {
         case .geminiDecisions: return .success(GeminiDecisionsAdapter(endpoint: endpoint))
         case .generativeFallback: return .failure(.notConfigured)
         }
+    }
+
+    /// A connection test's fixed ceiling. It does not use the timeout the
+    /// user set for real calls (up to five minutes): a test answers "does
+    /// this endpoint work", and a person is watching a spinner.
+    public static let connectionTestTimeout: TimeInterval = 30
+
+    private func timeout(for origin: ModelRequestTicket.Origin, settings: ModelEndpointSettings) -> TimeInterval {
+        if case .test = origin { return Self.connectionTestTimeout }
+        return TimeInterval(settings.budget.clamped.requestTimeoutSeconds)
     }
 
     // MARK: - Budget and concurrency
@@ -361,8 +380,12 @@ public actor ModelGateway {
     /// time; anything the user switched off meanwhile must stop it here.
     /// A test is re-checked for demo, privacy and its endpoint, counted, and
     /// never refused by the budget.
-    fileprivate func beginRequest(_ ticket: ModelRequestTicket) async throws {
-        await acquireSlot()
+    ///
+    /// Returns the API key for this one request, read from the vault only
+    /// now — so a key deleted or replaced while the call waited is never
+    /// sent. `""` for a keyless loopback endpoint.
+    fileprivate func beginRequest(_ ticket: ModelRequestTicket) async throws -> String {
+        guard await acquireSlot() else { throw ModelCallError.cancelled }
         if Task.isCancelled {
             releaseSlot()
             throw ModelCallError.cancelled
@@ -374,6 +397,10 @@ public actor ModelGateway {
         let budget = environment().settings.budget.clamped
         var state = currentUsage()
         if case .call = ticket.origin {
+            if usageUnreadableDay != nil {
+                releaseSlot()
+                throw ModelGatewayRefusal(reason: .usageStateUnreadable)
+            }
             let refusal: ModelBudgetKind?
             if state.requests >= budget.dailyRequestLimit {
                 refusal = .requests
@@ -389,8 +416,16 @@ public actor ModelGateway {
                 throw ModelGatewayRefusal(reason: .budgetExhausted(refusal))
             }
         }
+        let key: String
+        switch apiKey(for: ticket.credential, baseURL: ticket.baseURL) {
+        case let .success(value): key = value
+        case let .failure(reason):
+            releaseSlot()
+            throw ModelGatewayRefusal(reason: reason)
+        }
         state.requests += 1
         store(state)
+        return key
     }
 
     /// Charges the response's tokens before the slot is handed on, so the
@@ -448,22 +483,51 @@ public actor ModelGateway {
     /// Requests waiting for a slot. For tests that need a call to be queued.
     func queuedRequestCount() -> Int { waiters.count }
 
-    private func acquireSlot() async {
+    /// Requests holding a slot. For tests.
+    func inFlightCount() -> Int { inFlight }
+
+    /// `true` once a slot is held; `false` when the caller was cancelled
+    /// while waiting (no slot is held then). Waiting is cancellable: a
+    /// cancelled task leaves the queue at once instead of sitting in it
+    /// until some other request finishes.
+    private func acquireSlot() async -> Bool {
         let limit = environment().settings.budget.clamped.maxConcurrentRequests
-        if inFlight < limit {
+        if inFlight < limit, waiters.isEmpty {
             inFlight += 1
-            return
+            return true
         }
-        // The slot is handed over by `releaseSlot`, so `inFlight` already
-        // counts this request when the continuation resumes.
-        await withCheckedContinuation { waiters.append($0) }
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                } else {
+                    waiters.append((id, continuation))
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id) }
+        }
     }
 
+    private func cancelWaiter(_ id: UUID) {
+        guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
+        waiters.remove(at: index).continuation.resume(returning: false)
+    }
+
+    /// Gives the slot back, then admits waiters only while the *current*
+    /// limit allows. Lowering the limit with requests in flight therefore
+    /// lets the excess drain instead of being handed straight on.
     private func releaseSlot() {
-        if !waiters.isEmpty {
-            waiters.removeFirst().resume()
-        } else {
-            inFlight = max(0, inFlight - 1)
+        inFlight = max(0, inFlight - 1)
+        admitWaiters()
+    }
+
+    private func admitWaiters() {
+        let limit = environment().settings.budget.clamped.maxConcurrentRequests
+        while inFlight < limit, !waiters.isEmpty {
+            inFlight += 1
+            waiters.removeFirst().continuation.resume(returning: true)
         }
     }
 
@@ -477,7 +541,24 @@ public actor ModelGateway {
     private func currentUsage() -> ModelUsageState {
         let today = ModelUsageState.dayKey(for: now(), timeZone: timeZone)
         if usage == nil {
-            usage = usageStore?.load() ?? ModelUsageState(day: today)
+            switch usageStore?.load() {
+            case let .loaded(state)?, let .recovered(state)?:
+                usage = state
+            case .unreadable?:
+                // Unknown, not empty: count in memory, refuse budgeted calls
+                // today, and leave the file alone (the store has suspended
+                // writes).
+                usage = ModelUsageState(day: today)
+                usageUnreadableDay = today
+                SafeLog.warn("model usage state is unreadable; budgeted model calls are paused for today")
+            case .missing?, nil:
+                usage = ModelUsageState(day: today)
+            }
+        }
+        if let unreadable = usageUnreadableDay, unreadable != today {
+            // A new day's counts start at zero whatever the old file said.
+            usageUnreadableDay = nil
+            usageStore?.resumeWrites()
         }
         let rolled = usage!.rolledOver(to: today)
         if rolled != usage { store(rolled) }
@@ -592,7 +673,39 @@ struct ModelRequestTicket: Sendable {
 
     let origin: Origin
     let target: Target
+    /// Whose key the request carries, read at send time.
+    let credential: ModelCredentialOwner
+    /// For the loopback exception (a local server may have no key).
+    let baseURL: String
+    let authHeader: ModelAuthHeader
     let usage: @Sendable (Data) -> Int?
+}
+
+/// How a protocol carries its key. The metered transport adds the header
+/// after it reads the key, so no request is built with a key in advance.
+struct ModelAuthHeader: Sendable, Equatable {
+    let name: String
+    let prefix: String
+
+    init(name: String, prefix: String = "") {
+        self.name = name
+        self.prefix = prefix
+    }
+
+    init(for wire: ModelWireProtocol) {
+        switch wire {
+        case .openAIChat: self.init(name: "Authorization", prefix: "Bearer ")
+        case .anthropicMessages: self.init(name: "x-api-key")
+        case .geminiGenerateContent: self.init(name: "x-goog-api-key")
+        }
+    }
+
+    init(for kind: DecisionProviderKind) {
+        switch kind {
+        case .typeSafe, .openAIDecisions, .generativeFallback: self.init(name: "Authorization", prefix: "Bearer ")
+        case .geminiDecisions: self.init(name: "x-goog-api-key")
+        }
+    }
 }
 
 /// Wraps the real transport so every HTTP request — including each of the
@@ -605,7 +718,11 @@ struct MeteredTransport: ModelHTTPTransport {
     let ticket: ModelRequestTicket
 
     func send(_ request: ModelHTTPRequest, timeout: TimeInterval, maxResponseBytes: Int) async throws -> ModelHTTPResponse {
-        try await gateway.beginRequest(ticket)
+        let key = try await gateway.beginRequest(ticket)
+        var request = request
+        if !key.isEmpty {
+            request.headers[ticket.authHeader.name] = ticket.authHeader.prefix + key
+        }
         do {
             let response = try await base.send(request, timeout: timeout, maxResponseBytes: maxResponseBytes)
             let tokens = (200..<300).contains(response.status) ? ticket.usage(response.body) : nil

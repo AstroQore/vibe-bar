@@ -287,6 +287,8 @@ enum ModelEndpointStrings {
         case .missingAPIKey: pick("No API key saved", "尚未保存 API 密钥")
         /// settings.models.reason.credentialUnavailable
         case .credentialUnavailable: pick("Keychain unavailable", "钥匙串不可用")
+        /// settings.models.reason.usageStateUnreadable
+        case .usageStateUnreadable: pick("Today's usage record is unreadable; calls resume tomorrow", "今日用量记录无法读取，明天恢复调用")
         /// settings.models.reason.invalidConfiguration
         case .invalidConfiguration: pick("Check the base URL and model ID", "请检查 Base URL 与模型 ID")
         }

@@ -40,6 +40,9 @@ public enum ModelUnavailableReason: Equatable, Sendable {
     case missingAPIKey
     /// The vault could not be read (locked Keychain, kill switch).
     case credentialUnavailable
+    /// `model_usage.json` exists but could not be read, so today's counts
+    /// are unknown; budgeted calls are refused until the next local day.
+    case usageStateUnreadable
     /// The endpoint's configuration is not one this layer will send to
     /// (non-HTTPS remote URL, malformed URL, empty model id).
     case invalidConfiguration
@@ -55,6 +58,7 @@ public enum ModelUnavailableReason: Equatable, Sendable {
         case let .budgetExhausted(kind): "budgetExhausted.\(kind.rawValue)"
         case .missingAPIKey: "missingAPIKey"
         case .credentialUnavailable: "credentialUnavailable"
+        case .usageStateUnreadable: "usageStateUnreadable"
         case .invalidConfiguration: "invalidConfiguration"
         }
     }

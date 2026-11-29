@@ -380,3 +380,31 @@ public struct ModelBudgetSettings: Codable, Equatable, Sendable {
         self = clamped
     }
 }
+
+// MARK: - Connection-test identity
+
+extension ModelEndpointSettings {
+    /// What a connection test of the generative endpoint `id` depends on:
+    /// protocol, base URL and model id. `nil` once the endpoint is gone. A
+    /// test still running when this changes is testing something the user
+    /// no longer has, so Settings cancels it; a rename does not change it.
+    public func connectionTestSignature(generativeID id: String) -> String? {
+        guard let endpoint = generativeEndpoint(id: id) else { return nil }
+        return Self.signature(endpoint)
+    }
+
+    /// As `connectionTestSignature(generativeID:)`, for a decision provider;
+    /// a generative fallback also depends on the endpoint it borrows.
+    public func connectionTestSignature(decisionID id: String) -> String? {
+        guard let provider = decisionProvider(id: id) else { return nil }
+        var parts = [provider.kind.rawValue, provider.baseURL, provider.modelID]
+        if provider.kind == .generativeFallback {
+            parts.append(provider.fallbackEndpointID.flatMap { connectionTestSignature(generativeID: $0) } ?? "-")
+        }
+        return parts.joined(separator: "\u{1F}")
+    }
+
+    private static func signature(_ endpoint: GenerativeEndpointConfig) -> String {
+        [endpoint.wireProtocol.rawValue, endpoint.baseURL, endpoint.modelID].joined(separator: "\u{1F}")
+    }
+}

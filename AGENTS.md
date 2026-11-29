@@ -1472,11 +1472,19 @@ capture against § 8 before committing it — a screenshot is source content.
     `ModelResponseLimit.maxBytes` while it streams, and the `User-Agent` is
     the bare `VibeBar` — no user name, path or host name in any header.
     **Test Connection** sends one fixed sentence and no user data; it is the
-    only request that may be sent while the master switch is off.
+    only request that may be sent while the master switch is off. It has
+    its own fixed timeout (`ModelGateway.connectionTestTimeout`, 30 s), and
+    Settings cancels it on Cancel, on leaving the page, or when the endpoint
+    it tests is removed or re-pointed; a cancelled call leaves the slot
+    queue at once. Lowering the concurrency limit takes effect at the next
+    hand-over: freed slots are not passed on until in-flight requests are
+    under the new limit.
   - *Keys.* Every API key lives in the credential vault behind
     `ModelEndpointCredentialStore` (service
     `com.astroqore.VibeBar.model-endpoints`) and is read from it for each
-    request. `settings.json` holds only `apiKeyPresent`; a key is never
+    HTTP request only after that request holds its slot and has passed the
+    checks, so a key deleted or replaced while a call waited is never sent;
+    the metered transport adds the auth header at that moment. `settings.json` holds only `apiKeyPresent`; a key is never
     copied into `AppSettings`, written under `~/.vibebar/`, logged (not even
     truncated), put in a URL, or carried by an error or MCP output.
   - *Nothing about the content is kept.* Request and response bodies are
@@ -1486,7 +1494,12 @@ capture against § 8 before committing it — a screenshot is source content.
     `~/.vibebar/model_usage.json` (`ModelUsageStateStore`, through
     `VibeBarLocalStore`), holds today's request and token counts, budget
     refusals and the last error's category, and is not rewritten when
-    nothing changed. `ModelCallError` carries categories, never a server
+    nothing changed. It goes through `LastGoodStateFile` (`.bak` of the
+    last good generation): a file that is there but unreadable, with no
+    usable backup, is unknown — budgeted calls are refused for the rest of
+    that day with `.usageStateUnreadable`, nothing is written over it, and
+    on the next day it is quarantined as `.bad-<time>` before it is
+    replaced. `ModelCallError` carries categories, never a server
     body.
   - *Vendors are documented, not guessed.* Each adapter cites the vendor
     page its request and response shapes come from (TypeSafe System One,

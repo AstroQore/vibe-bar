@@ -20,6 +20,10 @@ struct ModelEndpointsSettingsSection: View {
     @EnvironmentObject private var settingsStore: SettingsStore
 
     @State private var tests: [String: TestState] = [:]
+    /// The running test per endpoint id, kept so it can be cancelled.
+    @State private var testTasks: [String: Task<Void, Never>] = [:]
+    /// `connectionTestSignature` of what each running test is testing.
+    @State private var testSignatures: [String: String] = [:]
     @State private var usage: ModelUsageState?
 
     enum TestState: Equatable {
@@ -39,6 +43,12 @@ struct ModelEndpointsSettingsSection: View {
             budgetSection
         }
         .task { usage = await gateway.usageSnapshot() }
+        // Leaving the page cancels every test: a request (up to the fixed
+        // test timeout, plus time queued for a slot) must not outlive it.
+        .onDisappear(perform: cancelAllTests)
+        // A test of an endpoint that was removed or re-pointed is testing
+        // something the user no longer has.
+        .onChange(of: model) { _, settings in cancelStaleTests(settings) }
     }
 
     // MARK: - Overview
@@ -120,7 +130,9 @@ struct ModelEndpointsSettingsSection: View {
             ModelAPIKeyField(owner: .generative(id: endpoint.id), mirroredPresence: endpoint.apiKeyPresent) { present in
                 updateGenerative(endpoint.id) { $0.apiKeyPresent = present }
             }
-            testRow(id: endpoint.id) { await gateway.testGenerativeEndpoint(id: endpoint.id) }
+            testRow(id: endpoint.id, signature: model.connectionTestSignature(generativeID: endpoint.id)) {
+                await gateway.testGenerativeEndpoint(id: endpoint.id)
+            }
         }
     }
 
@@ -187,7 +199,9 @@ struct ModelEndpointsSettingsSection: View {
             Text(provider.kind.isCalibrated ? ModelEndpointStrings.calibrated : ModelEndpointStrings.notCalibrated)
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
-            testRow(id: provider.id) { await gateway.testDecisionProvider(id: provider.id) }
+            testRow(id: provider.id, signature: model.connectionTestSignature(decisionID: provider.id)) {
+                await gateway.testDecisionProvider(id: provider.id)
+            }
         }
     }
 
@@ -300,22 +314,60 @@ struct ModelEndpointsSettingsSection: View {
 
     // MARK: - Test row
 
-    private func testRow(id: String, run: @escaping @Sendable () async -> ModelConnectionTestResult) -> some View {
+    private func testRow(
+        id: String,
+        signature: String?,
+        run: @escaping @Sendable () async -> ModelConnectionTestResult
+    ) -> some View {
         HStack(spacing: 8) {
-            Button {
-                guard tests[id] != .running else { return }
-                tests[id] = .running
-                Task {
-                    let result = await run()
-                    tests[id] = .finished(result)
-                    usage = await gateway.usageSnapshot()
+            if tests[id] == .running {
+                Button { cancelTest(id) } label: {
+                    Label(L10n.Common.cancel, systemImage: "xmark.circle")
                 }
-            } label: {
-                Label(ModelEndpointStrings.testConnection, systemImage: "bolt.horizontal.circle")
+                .buttonStyle(.vibeBar)
+            } else {
+                Button { startTest(id, signature: signature, run: run) } label: {
+                    Label(ModelEndpointStrings.testConnection, systemImage: "bolt.horizontal.circle")
+                }
+                .buttonStyle(.vibeBar)
             }
-            .buttonStyle(.vibeBar)
-            .disabled(tests[id] == .running)
             testStatus(tests[id])
+        }
+    }
+
+    private func startTest(_ id: String, signature: String?, run: @escaping @Sendable () async -> ModelConnectionTestResult) {
+        guard tests[id] != .running, let signature else { return }
+        testTasks[id]?.cancel()
+        tests[id] = .running
+        testSignatures[id] = signature
+        testTasks[id] = Task {
+            let result = await run()
+            // A cancelled test reports nothing: whoever cancelled it has
+            // already reset the row.
+            guard !Task.isCancelled else { return }
+            tests[id] = .finished(result)
+            testTasks[id] = nil
+            testSignatures[id] = nil
+            usage = await gateway.usageSnapshot()
+        }
+    }
+
+    private func cancelTest(_ id: String) {
+        testTasks[id]?.cancel()
+        testTasks[id] = nil
+        testSignatures[id] = nil
+        tests[id] = nil
+    }
+
+    private func cancelAllTests() {
+        for id in Array(testTasks.keys) { cancelTest(id) }
+    }
+
+    private func cancelStaleTests(_ settings: ModelEndpointSettings) {
+        for (id, signature) in testSignatures {
+            let current = settings.connectionTestSignature(generativeID: id)
+                ?? settings.connectionTestSignature(decisionID: id)
+            if current != signature { cancelTest(id) }
         }
     }
 
@@ -459,7 +511,7 @@ struct ModelEndpointsSettingsSection: View {
             settings.decisionProviders[index].fallbackEndpointID = nil
         }
         settingsStore.settings.modelEndpoints = settings
-        tests[id] = nil
+        cancelTest(id)
         Task.detached(priority: .utility) {
             try? ModelEndpointCredentialStore().delete(.generative(id: id))
         }
@@ -470,7 +522,7 @@ struct ModelEndpointsSettingsSection: View {
         settings.decisionProviders.removeAll { $0.id == id }
         if settings.routing.decisionProviderID == id { settings.routing.decisionProviderID = nil }
         settingsStore.settings.modelEndpoints = settings
-        tests[id] = nil
+        cancelTest(id)
         Task.detached(priority: .utility) {
             try? ModelEndpointCredentialStore().delete(.decision(id: id))
         }
