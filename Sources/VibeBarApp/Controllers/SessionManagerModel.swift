@@ -575,6 +575,12 @@ final class SessionManagerModel: ObservableObject {
         }
     }
 
+    /// The user accepted a project suggestion: group headings follow.
+    func projectAssignmentsChanged() {
+        projectScopeGeneration &+= 1
+        refreshRows()
+    }
+
     // MARK: - Index
 
     func refreshIndex() {

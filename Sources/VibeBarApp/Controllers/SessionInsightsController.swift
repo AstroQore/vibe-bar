@@ -1,0 +1,584 @@
+import AppKit
+import Combine
+import CryptoKit
+import Foundation
+import UserNotifications
+import VibeBarCore
+
+/// The session intelligence features' one owner on the app side: session
+/// status and turn-end notifications, work categories, project suggestions
+/// for sessions outside projects, and skill diagnostics.
+///
+/// Every judgement runs in Core actors (`SessionAttentionEvaluator`,
+/// `SessionWorkCategoryEvaluator`, `ProjectAttributionRunner`,
+/// `SkillDiagnosticsRunner`) behind `InsightModelClient`; this class feeds
+/// them inputs it already has, off the main actor, and publishes finished
+/// values once per change. Nothing here runs from a view's `body`.
+///
+/// Each feature is off until its switch in Settings (`ModelInsightSettings`)
+/// is on; with the switch on and the model layer off, every feature still
+/// works from its rules and sends nothing.
+@MainActor
+final class SessionInsightsController: ObservableObject {
+    enum StatusFilter: Hashable {
+        case needsMe
+        case state(SessionAttentionState)
+        case uncertain
+    }
+
+    struct WaitingItem: Identifiable, Equatable {
+        let summary: SessionSummary
+        let verdict: SessionAttentionVerdict
+        var id: String { summary.id }
+    }
+
+    struct SuggestionItem: Identifiable, Equatable {
+        let summary: SessionSummary
+        let suggestion: ProjectAttributionSuggestion
+        var id: String { summary.id }
+    }
+
+    enum SkillScan: Equatable {
+        case idle
+        case running
+        case done(scanned: Int, windowDays: Int)
+    }
+
+    @Published private(set) var settings: ModelInsightSettings
+    @Published private(set) var attention: [String: SessionAttentionVerdict] = [:]
+    @Published private(set) var waiting: [WaitingItem] = []
+    @Published private(set) var statusCounts: [StatusFilter: Int] = [:]
+    @Published var statusFilter: StatusFilter? {
+        didSet { if statusFilter != oldValue { applyStatusFilter() } }
+    }
+    @Published private(set) var categoryReport: SessionWorkCategoryReport?
+    @Published private(set) var categoryCoverage: (judged: Int, total: Int) = (0, 0)
+    @Published private(set) var suggestions: [SuggestionItem] = []
+    @Published private(set) var skillFindings: [SkillFinding] = []
+    @Published private(set) var skillScan: SkillScan = .idle
+    @Published private(set) var todayCounts: [InsightPurpose: Int] = [:]
+
+    let client: InsightModelClient
+    private let store: SessionInsightStore
+    private let settingsStore: SettingsStore
+    private let environmentBox: ModelGatewayEnvironmentBox
+    private let notifier: QuotaAlertNotifier
+    private let sessionIndex: () -> SharedSessionIndex
+    /// Its own structure reader (no sidecar), so status parses never evict
+    /// what the conversation pane keeps.
+    private let structure = SessionStructureService(store: nil, configuration: .init(cacheCapacity: 4))
+    private let attentionEvaluator: SessionAttentionEvaluator
+    private let categoryEvaluator: SessionWorkCategoryEvaluator
+
+    private weak var page: SessionsPageController?
+    private var pageRows: [SessionManagerModel.Row] = []
+    private var pageVisible = false
+    private var trackedFromIndex: [SessionSummary] = []
+    private var trackedFetchedAt: Date?
+    private var cancellables: Set<AnyCancellable> = []
+    private var pageCancellable: AnyCancellable?
+    private var statusLoop: Task<Void, Never>?
+    private var statusPass: Task<Void, Never>?
+    private var categoryPass: Task<Void, Never>?
+    private var suggestionPass: Task<Void, Never>?
+    private var skillPass: Task<Void, Never>?
+    private let evidenceCache = ProjectEvidenceCache()
+
+    static let statusInterval: Duration = .seconds(15)
+    static let indexRefreshInterval: TimeInterval = 120
+    static let categoryRowLimit = 2_000
+    static let suggestionSessionLimit = 20
+    static let skillWindowDays = 30
+
+    init(
+        settingsStore: SettingsStore,
+        gateway: ModelGateway,
+        environmentBox: ModelGatewayEnvironmentBox,
+        notifier: QuotaAlertNotifier,
+        sessionIndex: @escaping () -> SharedSessionIndex,
+        store: SessionInsightStore = SessionInsightStore()
+    ) {
+        self.settingsStore = settingsStore
+        self.environmentBox = environmentBox
+        self.notifier = notifier
+        self.sessionIndex = sessionIndex
+        self.store = store
+        self.settings = settingsStore.settings.modelEndpoints.insights
+        let box = environmentBox
+        let client = InsightModelClient(
+            gateway: gateway,
+            settings: { box.value.settings.insights },
+            store: store
+        )
+        self.client = client
+        let structure = self.structure
+        self.attentionEvaluator = SessionAttentionEvaluator(client: client) { summary, idle in
+            await SessionAttentionSignals.read(summary, secondsSinceWrite: idle, structure: structure)
+        }
+        self.categoryEvaluator = SessionWorkCategoryEvaluator(client: client, store: store)
+
+        settingsStore.$settings
+            .map(\.modelEndpoints.insights)
+            .removeDuplicates()
+            .sink { [weak self] insights in
+                Task { @MainActor in self?.apply(insights) }
+            }
+            .store(in: &cancellables)
+        Task { [weak self] in await self?.loadAssignments() }
+    }
+
+    // MARK: Settings
+
+    private func apply(_ insights: ModelInsightSettings) {
+        let previous = settings
+        settings = insights
+        if !insights.sessionStatusEnabled {
+            attention = [:]
+            waiting = []
+            statusCounts = [:]
+            statusFilter = nil
+        }
+        if !insights.workCategoriesEnabled { categoryReport = nil }
+        if !insights.projectAttributionEnabled { suggestions = [] }
+        if !insights.skillDiagnosticsEnabled {
+            skillPass?.cancel()
+            skillFindings = []
+            skillScan = .idle
+        }
+        if insights.turnEndNotificationsEnabled, !previous.turnEndNotificationsEnabled {
+            notifier.requestAuthorizationIfNeeded()
+        }
+        updateStatusLoop()
+        if insights.workCategoriesEnabled, !previous.workCategoriesEnabled { scheduleCategories() }
+        if insights.projectAttributionEnabled, !previous.projectAttributionEnabled { scheduleSuggestions() }
+    }
+
+    /// Whether the decision model could answer for `purpose` right now.
+    func modelUsable(_ purpose: InsightPurpose) -> Bool {
+        environmentBox.value.allowsDecision(for: purpose)
+    }
+
+    func refreshTodayCounts() {
+        Task { [weak self] in
+            guard let self else { return }
+            let counts = await self.client.todayCounts()
+            if self.todayCounts != counts { self.todayCounts = counts }
+        }
+    }
+
+    // MARK: Sessions page
+
+    /// Called once when the Sessions page's models are built.
+    func attach(page: SessionsPageController) {
+        self.page = page
+        pageCancellable = page.manager.$rows
+            .debounce(for: .milliseconds(500), scheduler: RunLoop.main)
+            .sink { [weak self] rows in
+                guard let self else { return }
+                self.pageRows = rows
+                self.scheduleStatusPass()
+                self.scheduleCategories()
+                self.scheduleSuggestions()
+            }
+    }
+
+    /// The Sessions page's insight bar is on screen: keep statuses fresh.
+    func pageAppeared() {
+        pageVisible = true
+        updateStatusLoop()
+        scheduleStatusPass()
+    }
+
+    func pageDisappeared() {
+        pageVisible = false
+        updateStatusLoop()
+    }
+
+    func select(_ summary: SessionSummary) {
+        page?.manager.select(summary)
+    }
+
+    // MARK: Status
+
+    private var statusWanted: Bool {
+        (settings.sessionStatusEnabled && pageVisible) || settings.turnEndNotificationsEnabled
+    }
+
+    private func updateStatusLoop() {
+        guard statusWanted else {
+            statusLoop?.cancel()
+            statusLoop = nil
+            return
+        }
+        guard statusLoop == nil else { return }
+        statusLoop = Task { [weak self] in
+            while !Task.isCancelled {
+                self?.scheduleStatusPass()
+                try? await Task.sleep(for: Self.statusInterval)
+            }
+        }
+    }
+
+    private func scheduleStatusPass() {
+        guard statusWanted, statusPass == nil else { return }
+        statusPass = Task { [weak self] in
+            await self?.runStatusPass()
+            self?.statusPass = nil
+        }
+    }
+
+    private func runStatusPass() async {
+        let now = Date()
+        var summaries: [SessionSummary] = []
+        var seen = Set<String>()
+        if settings.sessionStatusEnabled, pageVisible {
+            for row in pageRows where seen.insert(row.summary.id).inserted { summaries.append(row.summary) }
+        }
+        if settings.turnEndNotificationsEnabled {
+            for summary in await recentFromIndex(now: now) where seen.insert(summary.id).inserted {
+                summaries.append(summary)
+            }
+        }
+        guard !summaries.isEmpty else { return }
+        let verdicts = await attentionEvaluator.evaluate(summaries, now: now)
+        guard !Task.isCancelled else { return }
+        if settings.sessionStatusEnabled { publishAttention(verdicts, summaries: summaries) }
+        if settings.turnEndNotificationsEnabled { await announceTurnEnds(verdicts, summaries: summaries, now: now) }
+    }
+
+    /// Recent Claude Code and Codex sessions from the shared index, for
+    /// turn-end notifications while the Sessions page is closed. Re-read
+    /// every couple of minutes; a session the index has not seen yet is
+    /// tracked from its next index pass.
+    private func recentFromIndex(now: Date) async -> [SessionSummary] {
+        if let at = trackedFetchedAt, now.timeIntervalSince(at) < Self.indexRefreshInterval { return trackedFromIndex }
+        trackedFetchedAt = now
+        guard let service = sessionIndex().service else { return trackedFromIndex }
+        let since = now.addingTimeInterval(-SessionAttentionRules.endedAfter)
+        let page = try? await SessionVisibleRows.page(service, providers: [.claude, .codex], since: since, limit: 40)
+        trackedFromIndex = page?.summaries ?? trackedFromIndex
+        return trackedFromIndex
+    }
+
+    private func publishAttention(_ verdicts: [String: SessionAttentionVerdict], summaries: [SessionSummary]) {
+        if attention != verdicts { attention = verdicts }
+        var counts: [StatusFilter: Int] = [:]
+        var waitingNow: [WaitingItem] = []
+        for summary in summaries {
+            guard let verdict = verdicts[summary.id] else { continue }
+            if verdict.isUncertain {
+                counts[.uncertain, default: 0] += 1
+                continue
+            }
+            counts[.state(verdict.state), default: 0] += 1
+            if verdict.state.needsUser {
+                counts[.needsMe, default: 0] += 1
+                waitingNow.append(WaitingItem(summary: summary, verdict: verdict))
+            }
+        }
+        waitingNow.sort { ($0.summary.lastActiveAt ?? .distantPast) > ($1.summary.lastActiveAt ?? .distantPast) }
+        if waiting != waitingNow { waiting = waitingNow }
+        if statusCounts != counts { statusCounts = counts }
+        applyStatusFilter()
+    }
+
+    private func applyStatusFilter() {
+        guard let list = page?.list else { return }
+        guard let filter = statusFilter, settings.sessionStatusEnabled else {
+            if list.statusFilterIDs != nil { list.statusFilterIDs = nil }
+            return
+        }
+        let ids = Set(attention.compactMap { id, verdict -> String? in
+            switch filter {
+            case .needsMe: return !verdict.isUncertain && verdict.state.needsUser ? id : nil
+            case let .state(state): return !verdict.isUncertain && verdict.state == state ? id : nil
+            case .uncertain: return verdict.isUncertain ? id : nil
+            }
+        })
+        if list.statusFilterIDs != ids { list.statusFilterIDs = ids }
+    }
+
+    private func announceTurnEnds(_ verdicts: [String: SessionAttentionVerdict], summaries: [SessionSummary], now: Date) async {
+        let viewedID = NSApp.isActive ? page?.displayedID : nil
+        let observations = summaries.compactMap { summary -> (String, SessionSummary, SessionAttentionVerdict)? in
+            verdicts[summary.id].map { (SessionInsightKey.of(summary), summary, $0) }
+        }
+        let inputs = observations.map { ($0.0, $0.2, $0.1.id == viewedID) }
+        let decisions = await store.update { state -> [SessionTurnNotificationGate.Decision] in
+            let result = inputs.map { key, verdict, viewed in
+                state.notifications.observe(key: key, verdict: verdict, isBeingViewed: viewed, now: now)
+            }
+            state.notifications.prune(olderThan: 2 * 86_400, now: now)
+            return result
+        }
+        for (index, decision) in decisions.enumerated() where decision == .notify {
+            let (key, summary, verdict) = observations[index]
+            await notifier.deliverSessionWaiting(key: key, summary: summary, state: verdict.state)
+        }
+    }
+
+    // MARK: Work categories
+
+    private func scheduleCategories() {
+        guard settings.workCategoriesEnabled, let page, !pageRows.isEmpty else { return }
+        categoryPass?.cancel()
+        let summaries = pageRows.prefix(Self.categoryRowLimit).map(\.summary)
+        let structure = page.structure
+        let evaluator = categoryEvaluator
+        categoryPass = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled else { return }
+            let result = await Self.categoryReport(summaries: summaries, structure: structure, evaluator: evaluator)
+            guard !Task.isCancelled, let self, self.settings.workCategoriesEnabled else { return }
+            if self.categoryReport != result.report { self.categoryReport = result.report }
+            if self.categoryCoverage != (result.judged, summaries.count) { self.categoryCoverage = (result.judged, summaries.count) }
+        }
+    }
+
+    /// Stats from the structure sidecar (no parse), fingerprints, rules and
+    /// the model — all off the main actor.
+    private nonisolated static func categoryReport(
+        summaries: [SessionSummary],
+        structure: SessionStructureService,
+        evaluator: SessionWorkCategoryEvaluator
+    ) async -> (report: SessionWorkCategoryReport, judged: Int) {
+        let listings = await structure.listings(for: summaries)
+        let (metadata, stats) = await Task.detached(priority: .utility) { () -> ([SessionWorkMetadata], [String: SessionStats]) in
+            var metadata: [SessionWorkMetadata] = []
+            var stats: [String: SessionStats] = [:]
+            for summary in summaries {
+                guard let listing = listings[summary.sourcePath],
+                      let print = SessionFileFingerprint.of(path: summary.sourcePath)
+                else { continue }
+                let key = SessionInsightKey.of(summary)
+                stats[key] = listing.stats
+                metadata.append(SessionWorkMetadata(
+                    key: key,
+                    fingerprint: "\(print.mtimeNs):\(print.size)",
+                    title: SessionDisplayTitle.resolve(summary: summary, listingTitle: listing.stats.title),
+                    projectDir: summary.projectDir,
+                    stats: listing.stats
+                ))
+            }
+            return (metadata, stats)
+        }.value
+        let verdicts = await evaluator.categorize(metadata, now: Date())
+        let report = SessionWorkCategoryReport.build(metadata.map { item in
+            let stat = stats[item.key]
+            return SessionWorkCategoryReport.Entry(
+                verdict: verdicts[item.key],
+                costUSD: stat?.estimatedCostUSD,
+                tokens: stat?.totalTokens ?? 0,
+                hasUnpricedUsage: stat?.hasUnpricedUsage ?? false
+            )
+        })
+        return (report, metadata.count)
+    }
+
+    // MARK: Project suggestions
+
+    private func scheduleSuggestions() {
+        guard settings.projectAttributionEnabled, let page, !pageRows.isEmpty else { return }
+        suggestionPass?.cancel()
+        let rows = pageRows
+        let structure = self.structure
+        let client = self.client
+        let store = self.store
+        let evidenceCache = self.evidenceCache
+        var previews: [String: String] = [:]
+        for row in rows where row.project == .projectless {
+            if let preview = page.list.listing(for: row.summary)?.firstPromptPreview { previews[row.summary.id] = preview }
+        }
+        suggestionPass = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            let decided = await store.snapshot().attributions
+            let input = Self.SuggestionInput(rows: rows, previews: previews, decided: decided)
+            let (evidence, candidates, byKey) = await Self.suggestionEvidence(input, structure: structure, cache: evidenceCache)
+            guard !Task.isCancelled else { return }
+            let found = await ProjectAttributionRunner.suggest(evidence, candidates: candidates, client: client, homeDirectory: RealHomeDirectory.path)
+            guard !Task.isCancelled, let self, self.settings.projectAttributionEnabled else { return }
+            let items = found.compactMap { suggestion in byKey[suggestion.key].map { SuggestionItem(summary: $0, suggestion: suggestion) } }
+            if self.suggestions != items { self.suggestions = items }
+        }
+    }
+
+    private struct SuggestionInput: Sendable {
+        let rows: [SessionManagerModel.Row]
+        let previews: [String: String]
+        let decided: [String: ProjectAttributionDecision]
+    }
+
+    /// Candidates (folders other listed sessions ran in, most recent first)
+    /// and evidence for the most recent undecided sessions outside projects:
+    /// their titles, first prompts, and the paths their prompts and tool
+    /// calls used. Off the main actor, and cached per log fingerprint.
+    private nonisolated static func suggestionEvidence(
+        _ input: SuggestionInput,
+        structure: SessionStructureService,
+        cache: ProjectEvidenceCache
+    ) async -> ([ProjectAttributionEvidence], [ProjectCandidate], [String: SessionSummary]) {
+        let home = RealHomeDirectory.path
+        let signals = SessionProjectlessSignalsCache.shared.current
+        var candidates: [ProjectCandidate] = []
+        var seenPaths = Set<String>()
+        for row in input.rows {
+            guard case .named = row.project, let dir = row.summary.projectDir,
+                  SessionProjectScope.normalized(dir) != SessionProjectScope.normalized(home)
+            else { continue }
+            let candidate = ProjectCandidate(path: dir)
+            if seenPaths.insert(candidate.path).inserted { candidates.append(candidate) }
+        }
+        let outside = input.rows
+            .filter { $0.project == .projectless && input.decided[SessionInsightKey.of($0.summary)] == nil }
+            .prefix(suggestionSessionLimit)
+        var evidence: [ProjectAttributionEvidence] = []
+        var byKey: [String: SessionSummary] = [:]
+        for row in outside {
+            if Task.isCancelled { break }
+            let summary = row.summary
+            let key = SessionInsightKey.of(summary)
+            byKey[key] = summary
+            let token = SessionFileFingerprint.of(path: summary.sourcePath).map { "\($0.mtimeNs):\($0.size)" } ?? "-"
+            if let cached = await cache.evidence(for: key, token: token) {
+                evidence.append(cached)
+                continue
+            }
+            var texts = [input.previews[summary.id], summary.title].compactMap { $0 }
+            if summary.sizeBytes <= 8 * 1024 * 1024, SessionStructureService.supports(summary.provider),
+               let parsed = await structure.structure(for: summary, detail: .full) {
+                for turn in parsed.turns.prefix(40) {
+                    if let prompt = turn.prompt.text { texts.append(String(prompt.prefix(2_000))) }
+                    for step in turn.steps.prefix(80) { if let args = step.argsSummary { texts.append(args) } }
+                }
+            }
+            let paths = texts.flatMap { ProjectAttributionRules.paths(in: $0, homeDirectory: home) }
+                .filter { !SessionProjectScope.isProjectlessDirectory($0, signals: signals) }
+            let item = ProjectAttributionEvidence(
+                key: key, title: summary.title, mentionedPaths: paths,
+                texts: Array(texts.prefix(3)).map { String($0.prefix(400)) }
+            )
+            await cache.store(item, for: key, token: token)
+            evidence.append(item)
+        }
+        return (evidence, candidates, byKey)
+    }
+
+    func accept(_ item: SuggestionItem) {
+        record(item, ProjectAttributionDecision(choice: .accepted, projectPath: item.suggestion.project.path, decidedAt: Date()))
+    }
+
+    func ignore(_ item: SuggestionItem) {
+        record(item, ProjectAttributionDecision(choice: .ignored, projectPath: nil, decidedAt: Date()))
+    }
+
+    private func record(_ item: SuggestionItem, _ decision: ProjectAttributionDecision) {
+        suggestions.removeAll { $0.id == item.id }
+        let key = item.suggestion.key
+        Task { [weak self] in
+            guard let self else { return }
+            await self.store.update { state in state.attributions[key] = decision }
+            await self.store.flush()
+            await self.loadAssignments()
+        }
+    }
+
+    /// Accepted suggestions become `SessionProjectlessSignals.assignedProjects`,
+    /// so the Sessions page groups those sessions under their project.
+    private func loadAssignments() async {
+        let decided = await store.snapshot().attributions
+        var assigned: [String: String] = [:]
+        for (key, decision) in decided where decision.choice == .accepted {
+            if let path = decision.projectPath { assigned[key] = path }
+        }
+        if SessionProjectlessSignalsCache.shared.setAssignments(assigned) {
+            page?.manager.projectAssignmentsChanged()
+        }
+    }
+
+    // MARK: Skills
+
+    func runSkillDiagnostics(skills: [Skill]) {
+        guard settings.skillDiagnosticsEnabled else { return }
+        skillPass?.cancel()
+        skillScan = .running
+        let subjects = skills.map {
+            SkillDiagnosticSubject(id: $0.id.rawValue, name: $0.name, description: $0.description, installedAt: $0.installedAt)
+        }
+        let client = self.client
+        let indexService = sessionIndex().service
+        let days = Self.skillWindowDays
+        skillPass = Task { [weak self] in
+            var usage: SkillUsageFacts?
+            if let indexService {
+                let since = Date().addingTimeInterval(-Double(days) * 86_400)
+                let page = try? await SessionVisibleRows.page(indexService, since: since, limit: 3_000)
+                let summaries = (page?.summaries ?? []).filter { SessionActivityScanner.supports($0.provider) }
+                if !summaries.isEmpty {
+                    let tallies = await SessionActivityStore().tallies(for: summaries)
+                    usage = SkillUsageFacts.from(Array(tallies.values), windowDays: days)
+                }
+            }
+            guard !Task.isCancelled else { return }
+            let findings = await SkillDiagnosticsRunner.run(skills: subjects, usage: usage, client: client, now: Date())
+            guard !Task.isCancelled, let self, self.settings.skillDiagnosticsEnabled else { return }
+            self.skillFindings = findings.sorted { ($0.skillName.lowercased(), $0.id) < ($1.skillName.lowercased(), $1.id) }
+            self.skillScan = .done(scanned: usage?.sessionsScanned ?? 0, windowDays: days)
+        }
+    }
+
+    // MARK: Lifetime
+
+    func stop() {
+        statusLoop?.cancel()
+        statusLoop = nil
+        statusPass?.cancel()
+        categoryPass?.cancel()
+        suggestionPass?.cancel()
+        skillPass?.cancel()
+        Task { await store.flush() }
+    }
+}
+
+// MARK: - Notifications
+
+extension QuotaAlertNotifier {
+    /// Posts "a session is waiting for you", through the permission quota
+    /// alerts already hold (asked for when the user turns the switch on).
+    /// The body is the session's title, masked like any logged text.
+    func deliverSessionWaiting(key: String, summary: SessionSummary, state: SessionAttentionState) async {
+        guard Self.isAvailable else { return }
+        let center = UNUserNotificationCenter.current()
+        let status = await center.notificationSettings().authorizationStatus
+        guard status == .authorized || status == .provisional else { return }
+        let content = UNMutableNotificationContent()
+        content.title = SessionInsightStrings.notificationTitle(harness: summary.effectiveHarness.displayName, state: state)
+        content.body = InsightText.excerpt(summary.title, limit: 120, homeDirectory: RealHomeDirectory.path) ?? ""
+        let request = UNNotificationRequest(
+            identifier: "session-waiting." + SHA256.hash(data: Data(key.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined(),
+            content: content,
+            trigger: nil
+        )
+        do {
+            try await center.add(request)
+        } catch {
+            SafeLog.warn("Posting a session notification failed: \(SafeLog.sanitize(error.localizedDescription))")
+        }
+    }
+}
+
+/// Project-suggestion evidence per session, kept while the log is unchanged
+/// so a list refresh does not re-read sessions outside projects.
+actor ProjectEvidenceCache {
+    private var entries: [String: (token: String, evidence: ProjectAttributionEvidence)] = [:]
+
+    func evidence(for key: String, token: String) -> ProjectAttributionEvidence? {
+        guard let entry = entries[key], entry.token == token else { return nil }
+        return entry.evidence
+    }
+
+    func store(_ evidence: ProjectAttributionEvidence, for key: String, token: String) {
+        if entries.count > 500 { entries.removeAll() }
+        entries[key] = (token, evidence)
+    }
+}

@@ -25,6 +25,9 @@ final class SessionsPageController {
 
     @ObservationIgnored let manager: SessionManagerModel
     @ObservationIgnored let structure: SessionStructureService
+    /// Session status, work categories and project suggestions
+    /// (`SessionInsightsController`); set when the page is built.
+    @ObservationIgnored var insights: SessionInsightsController?
     let navigation: SessionNavigationModel
     let list: SessionListModel
     let conversation: SessionConversationModel
@@ -417,6 +420,11 @@ final class SessionListModel {
     var showsAutomation = false {
         didSet { if showsAutomation != oldValue { rebuild() } }
     }
+    /// Row ids the session status filter keeps (`SessionInsightsController`);
+    /// `nil` shows every row.
+    var statusFilterIDs: Set<String>? {
+        didSet { if statusFilterIDs != oldValue { rebuild() } }
+    }
     /// While a search is on, headless and automated runs are listed with
     /// everything else. The Threads switches tidy the browsing list; a
     /// search is the user asking for something specific, and a hit that is
@@ -607,6 +615,7 @@ final class SessionListModel {
         let expanded: Set<String>
         let showing: Set<SessionStructureKind>
         let grouped: Bool
+        let allowed: Set<String>?
     }
 
     private struct BuildOutput: Sendable {
@@ -628,7 +637,8 @@ final class SessionListModel {
             loadingChildren: loadingChildren,
             expanded: expanded,
             showing: showing,
-            grouped: isGrouped
+            grouped: isGrouped,
+            allowed: statusFilterIDs
         )
         rebuildTask?.cancel()
         rebuildTask = Task { [weak self] in
@@ -668,6 +678,7 @@ final class SessionListModel {
         var hasThreads = false
         for node in tree.roots {
             guard let row = byID[node.id] else { continue }
+            if let allowed = input.allowed, !allowed.contains(node.id) { continue }
             let listing = input.listings[row.summary.sourcePath]
             let claudeKids = input.claudeChildren[node.id]
             var threadCount = node.descendants.count

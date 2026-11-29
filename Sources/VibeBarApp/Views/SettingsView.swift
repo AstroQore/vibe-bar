@@ -863,6 +863,7 @@ struct SettingsView: View {
                     if selectedSection == .models {
                     ModelEndpointsSettingsSection(density: density, gateway: environment.modelGateway)
                         .id(SettingsSectionID.models.id)
+                    SessionInsightSettingsSection(density: density, insights: environment.sessionInsights)
                     }
 
                     if selectedSection == .quotaAlerts {
