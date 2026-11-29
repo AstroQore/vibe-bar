@@ -18,6 +18,18 @@ struct TranscriptView: View {
     @State private var highlighted: Int?
     @State private var showsOutline = false
     @State private var messagePageStart = 0
+    /// The message a full-text hit opened the transcript on, and the term
+    /// that found it. Kept after the one scroll that lands on it, so the
+    /// message stays marked while the search is on.
+    @State private var hit: SearchHitMark?
+    /// The hit's term was copied into the find field; the find run that
+    /// follows starts its counter at the hit instead of scrolling again.
+    @State private var seededFindAt: Int?
+
+    private struct SearchHitMark: Equatable {
+        let seq: Int
+        let query: String
+    }
 
     private static let pageAnchorID = "transcript-page-anchor"
 
@@ -33,6 +45,13 @@ struct TranscriptView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onChange(of: model.transcriptSubject?.id) { _, _ in resetReadingState() }
+        .onChange(of: SessionSearchHighlight.needle(model.searchText) == nil) { _, cleared in
+            // Clearing the search clears what it marked, and the find term
+            // it filled in.
+            guard cleared, let hit else { return }
+            if query == hit.query { query = "" }
+            self.hit = nil
+        }
     }
 
     // MARK: - Content
@@ -77,14 +96,19 @@ struct TranscriptView: View {
                                 itemCount: document.messages.count,
                                 start: messagePageStart
                             )
+                            let hitSeq = hit?.seq
+                            let hitQuery = hit?.query
+                            let subjectID = summary.id
                             ForEach(document.messages[range]) { entry in
                                 TranscriptMessageCard(
                                     density: density,
                                     message: entry,
                                     accent: summary.provider.accent,
-                                    query: query,
+                                    subjectID: subjectID,
+                                    query: query.isEmpty && hitSeq == entry.seq ? (hitQuery ?? "") : query,
                                     isExpanded: expanded.contains(entry.seq),
                                     isHighlighted: highlighted == entry.seq,
+                                    isSearchHit: hitSeq == entry.seq,
                                     onToggleExpanded: { toggleExpanded(entry.seq) },
                                     onCopy: {
                                         model.copyToClipboard(
@@ -108,15 +132,32 @@ struct TranscriptView: View {
             // Keyed on an identity, not on the document: `TranscriptDocument`
             // is `Equatable`, and `onChange` would compare two
             // hundred-thousand-message values on every body evaluation.
-            .onChange(of: transcriptIdentity) { _, _ in focusOnSearchHit(proxy: proxy) }
+            .onChange(of: transcriptIdentity) { _, _ in
+                // A new or re-read transcript: no highlight built for the
+                // old one may be served for it.
+                TranscriptHighlightCache.shared.removeAll()
+                focusOnSearchHit(proxy: proxy)
+            }
         }
     }
 
     /// A row picked out of a full-text result arrives with the message that
     /// matched; land on it once the transcript is actually on screen.
+    ///
+    /// The message stays marked and its term tinted while the search is on,
+    /// and the term goes into the find field, so the counter and the
+    /// previous / next buttons walk this session's other occurrences. The
+    /// find run that follows starts at the hit and does not scroll again.
     private func focusOnSearchHit(proxy: ScrollViewProxy) {
         guard let seq = model.focusSeq, model.transcript != nil else { return }
         model.clearFocus()
+        if let needle = SessionSearchHighlight.needle(model.searchText) {
+            hit = SearchHitMark(seq: seq, query: needle)
+            if query.isEmpty {
+                seededFindAt = seq
+                query = needle
+            }
+        }
         expanded.insert(seq)
         scroll(to: seq, proxy: proxy)
     }
@@ -330,6 +371,14 @@ struct TranscriptView: View {
         let found = await Self.scan(document: document, needle: needle)
         guard !Task.isCancelled else { return }
         matches = found
+        if let seeded = seededFindAt {
+            seededFindAt = nil
+            if let index = found.firstIndex(of: seeded) {
+                // Already on screen: the hit's own scroll put it there.
+                matchIndex = index
+                return
+            }
+        }
         matchIndex = 0
         guard let first = found.first else { return }
         scroll(to: first, proxy: proxy)
@@ -349,7 +398,7 @@ struct TranscriptView: View {
             var found: [Int] = []
             for message in document.messages {
                 if Task.isCancelled { return found }
-                if message.text.range(of: needle, options: [.caseInsensitive]) != nil {
+                if SessionSearchHighlight.contains(message.text, query: needle) {
                     found.append(message.seq)
                 }
             }
@@ -417,6 +466,8 @@ struct TranscriptView: View {
         highlighted = nil
         showsOutline = false
         messagePageStart = 0
+        hit = nil
+        seededFindAt = nil
     }
 
     private func transcriptPager(document: TranscriptDocument, proxy: ScrollViewProxy) -> some View {
@@ -514,9 +565,13 @@ struct TranscriptMessageCard: View {
     let density: Theme.Density
     let message: SessionMessage
     let accent: Color
+    /// The session the message belongs to: part of the highlight cache key.
+    let subjectID: String
     let query: String
     let isExpanded: Bool
     let isHighlighted: Bool
+    /// The message a full-text hit opened the transcript on.
+    var isSearchHit = false
     let onToggleExpanded: () -> Void
     let onCopy: () -> Void
 
@@ -558,7 +613,7 @@ struct TranscriptMessageCard: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: density.cardCornerRadius, style: .continuous)
-                .stroke(borderColor, lineWidth: isHovering || isHighlighted ? 0.8 : 0.5)
+                .stroke(borderColor, lineWidth: isHovering || isHighlighted || isSearchHit ? 0.8 : 0.5)
         )
         .contentShape(RoundedRectangle(cornerRadius: density.cardCornerRadius, style: .continuous))
         .onHover { isHovering = $0 }
@@ -612,7 +667,11 @@ struct TranscriptMessageCard: View {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let rendered = needle.isEmpty
             ? Text(text)
-            : Text(TranscriptFormatting.highlighted(text, query: needle, accent: accent))
+            : Text(TranscriptHighlightCache.shared.highlighted(
+                text,
+                key: .init(subjectID: subjectID, seq: message.seq, query: needle, isExpanded: isExpanded || !isTruncated),
+                accent: accent
+            ))
         return rendered
             .font(.system(size: density.subtitleFontSize, design: isMonospaced ? .monospaced : .default))
             .foregroundStyle(message.role == .system ? .secondary : .primary)
@@ -646,11 +705,12 @@ struct TranscriptMessageCard: View {
 
     private var surfaceFill: Color {
         if isHighlighted { return accent.opacity(isHovering ? 0.18 : 0.14) }
+        if isSearchHit { return accent.opacity(isHovering ? 0.1 : 0.06) }
         return Color.primary.opacity(isHovering ? 0.07 : 0.032)
     }
 
     private var borderColor: Color {
-        if isHighlighted { return accent.opacity(isHovering ? 0.52 : 0.36) }
+        if isHighlighted || isSearchHit { return accent.opacity(isHovering ? 0.52 : 0.36) }
         return Color.primary.opacity(isHovering ? 0.18 : 0.075)
     }
 
@@ -747,23 +807,46 @@ enum TranscriptFormatting {
     /// tens of thousands of attribute runs to draw one screen.
     static let maxHighlights = 200
 
+    /// Matched by the index's rule (`SessionSearchHighlight`: whole query,
+    /// case-insensitive, no diacritic folding), so the tint agrees with the
+    /// find counter and with what the session search found.
     static func highlighted(_ text: String, query: String, accent: Color) -> AttributedString {
         var attributed = AttributedString(text)
-        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !needle.isEmpty else { return attributed }
-
-        var searchRange = attributed.startIndex..<attributed.endIndex
-        var applied = 0
-        while applied < maxHighlights,
-              let found = attributed[searchRange].range(
-                  of: needle,
-                  options: [.caseInsensitive, .diacriticInsensitive]
-              ) {
-            attributed[found].backgroundColor = accent.opacity(0.28)
-            applied += 1
-            guard found.upperBound < attributed.endIndex else { break }
-            searchRange = found.upperBound..<attributed.endIndex
+        let ranges = SessionSearchHighlight.ranges(in: text, query: query, limit: maxHighlights)
+        for range in ranges {
+            guard let lower = AttributedString.Index(range.lowerBound, within: attributed),
+                  let upper = AttributedString.Index(range.upperBound, within: attributed),
+                  lower < upper
+            else { continue }
+            attributed[lower..<upper].backgroundColor = accent.opacity(SessionSearchTint.opacity)
         }
         return attributed
+    }
+}
+
+/// Highlighted message bodies, built once per (session, message, term,
+/// fold state) and reused across renders: a card's `body` runs on every
+/// hover and scroll, and rebuilding an attributed string per pass for a
+/// long tool result was work repeated for nothing. Small and main-actor:
+/// only cards on screen ask. Each entry is validated against the exact text
+/// it was built from (`SessionHighlightMemo`), because a seq can hold a
+/// different message after the session is re-read, and the whole cache is
+/// dropped when the transcript on screen is replaced.
+@MainActor
+final class TranscriptHighlightCache {
+    static let shared = TranscriptHighlightCache()
+
+    typealias Key = SessionHighlightMemo<AttributedString>.Key
+
+    private let memo = SessionHighlightMemo<AttributedString>(capacity: 64)
+
+    func highlighted(_ text: String, key: Key, accent: Color) -> AttributedString {
+        memo.value(for: key, text: text) {
+            TranscriptFormatting.highlighted($0, query: key.query, accent: accent)
+        }
+    }
+
+    func removeAll() {
+        memo.removeAll()
     }
 }

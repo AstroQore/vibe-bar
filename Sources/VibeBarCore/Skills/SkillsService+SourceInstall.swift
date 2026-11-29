@@ -48,8 +48,12 @@ extension SkillsService {
         defer { try? FileManager.default.removeItem(at: staging) }
         try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
 
-        let (root, branch) = try await fetcher.downloadRepo(ref, into: staging)
-        let discovered = try fetcher.scanSkills(inRepoRoot: root, ref: ref, resolvedBranch: branch)
+        let download = try await fetcher.downloadRevision(ref, into: staging)
+        let discovered = try fetcher.scanSkills(
+            inRepoRoot: download.root,
+            ref: ref,
+            resolvedBranch: download.resolvedBranch
+        ).map { $0.withCommit(download.commit) }
         guard !discovered.isEmpty else {
             throw SkillInstallSourceError.noSkillsFound(ref.slug)
         }
