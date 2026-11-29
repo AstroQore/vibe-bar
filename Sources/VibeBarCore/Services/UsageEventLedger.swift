@@ -174,6 +174,7 @@ public actor UsageEventLedger: CostUsageEventSink {
         guard !didOptimizeStorage, let database else { return }
         didOptimizeStorage = true
         _ = sqlite3_exec(database, Self.harnessIndexSQL, nil, nil, nil)
+        _ = sqlite3_exec(database, Self.codexSourceIndexSQL, nil, nil, nil)
         Self.refreshStatisticsIfStale(database)
         Self.reclaimFreePages(database)
     }
@@ -773,6 +774,14 @@ public actor UsageEventLedger: CostUsageEventSink {
             ON usage_events(harness, ts DESC, id DESC)
         """
 
+    /// `deleteCodexRowsMissing` looks a rollout's rows up after every Codex
+    /// batch. Partial, so only Codex rows pay for it; built here rather than
+    /// in `initialize` for the same launch-time reason as the harness index.
+    private static let codexSourceIndexSQL = """
+        CREATE INDEX IF NOT EXISTS usage_events_codex_source_idx
+            ON usage_events(source_key) WHERE tool = 'codex'
+        """
+
     /// Rebuild `sqlite_stat1` when the table's magnitude has moved.
     ///
     /// Without statistics SQLite assumes an equality test on an indexed
@@ -882,12 +891,17 @@ public actor UsageEventLedger: CostUsageEventSink {
         // so the renamed file must upsert the rows it already produced
         // rather than insert a second copy of every request.
         let fileKey = CostUsageScanCache.entryKey(for: CodexRolloutFile.canonicalPath(batch.filePath))
+        try reingestCodexForThreadCounterIfNeeded()
         if let stored = try storedFingerprint(tool: batch.tool, fileKey: fileKey),
            stored.size == batch.size,
            abs(stored.mtime - batch.mtime.timeIntervalSince1970) <= 1.0 {
             return
         }
         let floor = try detailFloorDay(for: batch.tool)
+        // A Codex rollout's rows are replaced as a set: see
+        // `deleteCodexRowsMissing`.
+        let replacesFileRows = batch.tool == .codex
+        var writtenKeys: Set<String> = []
         try execute("BEGIN IMMEDIATE")
         do {
             let statement = try prepare(Self.insertEventSQL)
@@ -926,6 +940,8 @@ public actor UsageEventLedger: CostUsageEventSink {
                 // tool's default, so the column is uniform from the first
                 // ingest and queries never have to special-case NULL.
                 let harness = event.harness ?? Harness.defaultHarness(for: batch.tool)
+                let sourceKey = event.sourceKey ?? (replacesFileRows ? fileKey : nil)
+                if replacesFileRows { writtenKeys.insert(key) }
                 let bindings: [Binding] = [
                     .text(batch.tool.rawValue),
                     .integer(timestamp),
@@ -944,7 +960,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                     event.serviceTier.map(Binding.text) ?? .null,
                     event.isSidechain.map { Binding.integer($0 ? 1 : 0) } ?? .null,
                     event.pathRole.map { Binding.text($0.rawValue) } ?? .null,
-                    event.sourceKey.map(Binding.text) ?? .null,
+                    sourceKey.map(Binding.text) ?? .null,
                     .text(key),
                     event.durationMs.map(Binding.integer) ?? .null,
                     event.firstTokenMs.map(Binding.integer) ?? .null
@@ -957,6 +973,9 @@ public actor UsageEventLedger: CostUsageEventSink {
                 guard sqlite3_step(statement) == SQLITE_DONE else {
                     throw UsageLedgerError.statement
                 }
+            }
+            if replacesFileRows {
+                try deleteCodexRowsMissing(from: writtenKeys, fileKey: fileKey, aboveFloor: floor)
             }
             try run(
                 """
@@ -1002,6 +1021,10 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// Claude tuple key is deliberately excluded: there, two rows sharing a
     /// key really are duplicate copies of one request, and the preference
     /// order below must stay the only thing that decides between them.
+    ///
+    /// A Codex row also takes the incoming `source_key`, so a row written
+    /// before Codex rows carried their rollout's key adopts it and becomes
+    /// reachable by `deleteCodexRowsMissing`.
     ///
     /// The timing clause is the v5 backfill (`migrateTimingColumns`): a row
     /// re-read from the *same* source whose request timing differs — it had
@@ -1049,6 +1072,11 @@ public actor UsageEventLedger: CostUsageEventSink {
                    excluded.tool = 'codex'
                    AND excluded.dedupe_key LIKE 'f:%'
                    AND excluded.service_tier IS NOT usage_events.service_tier
+               )
+            OR (
+                   excluded.tool = 'codex'
+                   AND excluded.dedupe_key LIKE 'f:%'
+                   AND excluded.source_key IS NOT usage_events.source_key
                )
             OR (
                    excluded.project IS NOT usage_events.project
@@ -1141,6 +1169,104 @@ public actor UsageEventLedger: CostUsageEventSink {
         if result == SQLITE_DONE { return nil }
         guard result == SQLITE_ROW else { throw UsageLedgerError.statement }
         return (sqlite3_column_double(statement, 0), sqlite3_column_int64(statement, 1))
+    }
+
+    /// Make a re-read Codex rollout's rows *replace* the ones it produced
+    /// before, instead of adding to them.
+    ///
+    /// Codex rows are keyed by a digest of (file, position, timestamp,
+    /// model, tokens), so an unchanged request upserts in place — but a
+    /// request the parser now reads differently (the first `token_count` of
+    /// a resumed thread, which used to count the whole thread history) gets
+    /// a new key, and the old row would otherwise stay next to it forever.
+    /// Every Codex row carries its rollout's `fileKey` in `source_key`, so
+    /// after a batch is written, any row of that rollout above the detail
+    /// floor that the batch no longer produced is stale and is deleted. Ids
+    /// of the rows that did not change are kept.
+    private func deleteCodexRowsMissing(
+        from writtenKeys: Set<String>,
+        fileKey: String,
+        aboveFloor floor: String?
+    ) throws {
+        // Literal `tool = 'codex'` so the partial index can serve it.
+        let select = try prepare(
+            "SELECT id, dedupe_key, day FROM usage_events WHERE tool = 'codex' AND source_key = ?"
+        )
+        var stale: [Int64] = []
+        do {
+            defer { sqlite3_finalize(select) }
+            bind(.text(fileKey), at: 1, to: select)
+            while true {
+                let step = sqlite3_step(select)
+                if step == SQLITE_DONE { break }
+                guard step == SQLITE_ROW else { throw UsageLedgerError.statement }
+                let key = columnText(select, 1) ?? ""
+                let day = columnText(select, 2) ?? ""
+                if let floor, day <= floor { continue }
+                if !writtenKeys.contains(key) { stale.append(sqlite3_column_int64(select, 0)) }
+            }
+        }
+        guard !stale.isEmpty else { return }
+        let delete = try prepare("DELETE FROM usage_events WHERE id = ?")
+        defer { sqlite3_finalize(delete) }
+        for id in stale {
+            sqlite3_reset(delete)
+            sqlite3_clear_bindings(delete)
+            bind(.integer(id), at: 1, to: delete)
+            guard sqlite3_step(delete) == SQLITE_DONE else { throw UsageLedgerError.statement }
+        }
+    }
+
+    /// One-time re-ingest for the Codex thread-counter fix
+    /// (`CostUsageScanner.codexParserVersion` 1): the first request of a
+    /// resumed / forked rollout used to be stored with the whole thread
+    /// history as its tokens.
+    ///
+    /// Rows written before Codex rows carried `source_key` cannot be
+    /// matched to the rollout they came from, so the per-file replacement
+    /// above cannot reach them. They are detail rows only — the last
+    /// `detailDays` — and every one of them is re-derived from its rollout
+    /// by the next scan once the rollouts' ingest fingerprints are dropped.
+    /// Both happen in one transaction with the marker, so the step is
+    /// atomic and runs once; an interrupted re-ingest simply resumes with
+    /// the files whose fingerprint is still missing. `usage_daily_rollups`
+    /// are left alone: days already folded there have no detail to rebuild
+    /// them from, and the detail floor keeps a re-scan from adding to them.
+    ///
+    /// Deliberately not in `initialize`: deleting a month of Codex rows on
+    /// a large ledger is real work, and `initialize` runs on the main
+    /// thread at launch. It runs on the actor, before the first ingest.
+    static let codexThreadCounterReingestKey = "codex_thread_counter_v1"
+    private var didCheckCodexThreadCounterReingest = false
+
+    func reingestCodexForThreadCounterIfNeeded() throws {
+        guard !didCheckCodexThreadCounterReingest, let database else { return }
+        if Self.storedMetaValue(database, Self.codexThreadCounterReingestKey) != nil {
+            didCheckCodexThreadCounterReingest = true
+            return
+        }
+        try execute("BEGIN IMMEDIATE")
+        do {
+            try run(
+                "DELETE FROM usage_events WHERE tool = ? AND source_key IS NULL",
+                [.text(ToolType.codex.rawValue)]
+            )
+            let deletedRows = sqlite3_changes(database)
+            try run("DELETE FROM ingested_files WHERE tool = ?", [.text(ToolType.codex.rawValue)])
+            try run(
+                """
+                INSERT INTO ledger_meta(key, value) VALUES(?, '1')
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                [.text(Self.codexThreadCounterReingestKey)]
+            )
+            try execute("COMMIT")
+            didCheckCodexThreadCounterReingest = true
+            if deletedRows > 0 { contentRevisionValue &+= 1 }
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
     }
 
     // MARK: - Rollup / retention

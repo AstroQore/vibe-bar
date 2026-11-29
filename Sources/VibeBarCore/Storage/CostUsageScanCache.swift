@@ -173,6 +173,15 @@ public struct CostUsageScanCache: Codable, Sendable {
             if oldValue != antigravityDBParserVersion { dirty = true }
         }
     }
+    /// Version of the Codex rollout projection used to cook cached events
+    /// (`CostUsageScanner.codexParserVersion`). Like
+    /// `antigravityDBParserVersion`, advancing it re-reads only Codex
+    /// rollouts; `nil` on caches written before it existed.
+    public var codexParserVersion: Int? {
+        didSet {
+            if oldValue != codexParserVersion { dirty = true }
+        }
+    }
     public var entries: [String: FileEntry]
 
     /// Whether this copy has diverged from what is on disk.
@@ -189,16 +198,18 @@ public struct CostUsageScanCache: Codable, Sendable {
         entries: [String: FileEntry] = [:],
         retentionDays: Int? = nil,
         schemaVersion: Int = Self.currentSchemaVersion,
-        antigravityDBParserVersion: Int? = nil
+        antigravityDBParserVersion: Int? = nil,
+        codexParserVersion: Int? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.retentionDays = retentionDays.map(CostDataSettings.normalizedRetentionDays)
         self.antigravityDBParserVersion = antigravityDBParserVersion
+        self.codexParserVersion = codexParserVersion
         self.entries = entries
     }
 
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, retentionDays, antigravityDBParserVersion, entries
+        case schemaVersion, retentionDays, antigravityDBParserVersion, codexParserVersion, entries
     }
 
     public init(from decoder: Decoder) throws {
@@ -209,6 +220,7 @@ public struct CostUsageScanCache: Codable, Sendable {
             Int.self,
             forKey: .antigravityDBParserVersion
         )
+        self.codexParserVersion = try c.decodeIfPresent(Int.self, forKey: .codexParserVersion)
         self.entries = try c.decode([String: FileEntry].self, forKey: .entries)
     }
 
