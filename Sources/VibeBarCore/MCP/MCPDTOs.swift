@@ -733,6 +733,11 @@ public struct MCPSessionListDTO: Codable, Equatable, Sendable {
     /// Set when a host-side filter stopped at its scan cap, so the answer is
     /// "the first N matches" rather than "all of them".
     public let notice: String?
+    /// Guidance that only applies to this answer — how to read a hit inside
+    /// an Auto Review, why a search came back empty, why `totalCount` is
+    /// absent. Kept out of the tool description so it costs nothing until it
+    /// is relevant. Absent when there is nothing to add.
+    public let hint: String?
 
     public init(
         generatedAt: Date,
@@ -741,7 +746,8 @@ public struct MCPSessionListDTO: Codable, Equatable, Sendable {
         offset: Int?,
         limit: Int,
         hasMore: Bool? = nil,
-        notice: String? = nil
+        notice: String? = nil,
+        hint: String? = nil
     ) {
         self.generatedAt = generatedAt
         self.sessions = sessions
@@ -750,6 +756,7 @@ public struct MCPSessionListDTO: Codable, Equatable, Sendable {
         self.limit = limit
         self.hasMore = hasMore
         self.notice = notice
+        self.hint = hint
     }
 }
 
@@ -814,6 +821,13 @@ public struct MCPTranscriptDTO: Codable, Equatable, Sendable {
     /// The oldest of those reviews, up to
     /// `SessionTranscriptResult.autoReviewListLimit`.
     public let autoReviews: [MCPSessionReviewRefDTO]?
+    /// Only when the request carried `find`: whether any message matched.
+    /// `false` comes with an empty window and a `notice` saying how much of
+    /// the log was searched.
+    public let findMatched: Bool?
+    /// Only when `find` matched: the message the window is centred on. Pass it
+    /// back as `findAfter` to reach the next match.
+    public let matchedSeq: Int?
 
     public init(generatedAt: Date, result: SessionTranscriptResult) {
         let window = result.window
@@ -839,6 +853,8 @@ public struct MCPTranscriptDTO: Codable, Equatable, Sendable {
         self.autoReviews = result.autoReviews.isEmpty
             ? nil
             : result.autoReviews.map(MCPSessionReviewRefDTO.init(review:))
+        self.findMatched = window.find?.matched
+        self.matchedSeq = window.find?.matchedSeq
     }
 
     /// Deliberately not `ByteCountFormatter`: this string goes into a JSON

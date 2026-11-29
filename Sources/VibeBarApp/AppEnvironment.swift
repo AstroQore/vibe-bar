@@ -988,6 +988,16 @@ final class AppEnvironment: ObservableObject {
             }
             do { try await SuspendingClock().sleep(for: .seconds(60)) }
             catch { return }
+            // Bring an existing index's Claude titles in line with the
+            // desktop app once per launch. The after-refresh sync never runs
+            // for an install only ever read through MCP; this is a title
+            // rewrite only — no refresh, no re-parse — and a no-op without
+            // an index. Off the main actor, at utility priority, in the same
+            // idle slot as the compactor and before it.
+            _ = await Task.detached(priority: .utility) {
+                await ClaudeTitleSync.runAtLaunch()
+            }.value
+            guard !Task.isCancelled else { return }
             _ = await SessionIndexCompactor.standard.compactIfDue()
         }
     }

@@ -212,18 +212,50 @@ public enum MCPResourceCatalog {
         - **Search hit → transcript.** A hit's `matchedSeq` is a message index;
           pass it to `sessions.transcript` as `around` to read that message in
           context. It always resolves, because a hit can only come from the part
-          of the log the indexer read.
+          of the log the indexer read. Or skip the seq: pass the hit's `id` with
+          `find` set to the words you searched for, and the window is centred
+          on the first message containing them (`findMatched`, `matchedSeq`;
+          `findAfter: <matchedSeq>` for the next one). `around` wins over
+          `find`, which wins over `from`. `find` searches the same indexed head
+          of the log (`SessionIndexExcerptPolicy.headParseByteLimit`, 8 MiB) —
+          a miss beyond it says so in `notice` rather than reading further.
+        - **Prefer `format: "text"` for reading.** All three session tools take
+          it. A transcript comes back as `#<seq> <role> · <time>` lines with tool
+          calls on one line, tool output shortened, thinking left out, every cut
+          marked `[…]`, and a closing `-- messages a–b of N · more: from=k` (or
+          `end`) line; `full: true` keeps everything whole. Search and list come
+          back one line per row with a short `provider:sessionId` id that
+          `sessions.transcript` accepts. JSON stays the default and the contract.
+        - **Counts can be withheld.** `sessions.list` omits `totalCount` when a
+          `to` or `models` filter runs after the index query — page on
+          `hasMore`. `sessions.transcript` omits `totalMessageCount` whenever the
+          bounded read stopped before the end of the log, which is usual — use
+          `hasMore` / `nextFrom`, not arithmetic. A window past the 32 MiB read
+          ceiling comes back empty with `readCeiling` and no cursor, and a
+          Cursor / AntiGravity / Grok / Grok Bot store larger than that is
+          refused rather than parsed whole.
+        - **Windows are capped** by message count, a response byte budget and a
+          per-message clip. When a cap bites, `truncated` is true,
+          `truncationReasons` names it and `notice` is a sentence to relay.
+          `roles` thins a window (it never searches past it); omitting a list
+          filter means everything, an empty list means nothing.
         - **Codex Auto Reviews are part of the session they reviewed.** They are
           never rows of `sessions.list` or `sessions.search`. A search match
           inside one lands on the reviewed session with `matchedReview`
           (`id`, `sessionId`, `matchedSeq`) instead of a row `matchedSeq`: read
           it with `sessions.transcript` on `matchedReview.id`, around
           `matchedReview.matchedSeq`. A session's transcript reports
-          `autoReviewCount` and names the oldest of them in `autoReviews`.
+          `autoReviewCount` and names the oldest of them in `autoReviews`; each
+          review is its own log, read by passing its `id`.
         - **The index is as fresh as the last sweep.** A session being written
           right now is searchable up to that sweep, not up to its latest message.
           Body search also needs Vibe Bar's session body indexing switched on;
-          with it off, titles and project paths still match.
+          with it off, titles and project paths still match. An empty search
+          says which of these may apply in its `hint`.
+        - **Hand-offs.** `sessionId` is what that CLI's own `--resume` wants;
+          `projectDir` is where the work happened. Rows are labelled with the
+          harness (the usage axis), never the quota SubProvider. A search
+          `snippet` marks the hit with `<b>` — strip it or render it.
         - **`skills.install` installs; it does not browse.** Name a source —
           `owner/repo`, `owner/repo@branch`, either plus `#<skill>` when the
           repository holds several, a github.com URL, or an absolute local

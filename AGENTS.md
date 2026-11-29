@@ -665,6 +665,45 @@ findable is inside the window. Responses are capped by message count, by a
 UTF-8 budget, and per message; every cap that bit is named in
 `truncationReasons`.
 
+**`find` jumps to a match.** `sessions.transcript` also takes `find` (and
+`findAfter`): the window is centred on the first message containing that
+text, exactly as if its index had been passed as `around` — every cap, cursor
+and reason is the one `around` would produce, because
+`SessionIndexingBounds.window` resolves the find and then slices the same way.
+Precedence is `around` > `find` > `from`. Matching is `sessions.search`'s
+(`TranscriptWindowRequest.firstFindMatch`: case-insensitive substring of the
+trimmed query, CJK included), over the messages `roles` keeps. The search is
+bounded by `TranscriptWindowRequest.findScanByteLimit`, which *is*
+`SessionIndexExcerptPolicy.headParseByteLimit` (8 MiB): the read grows from
+1 MiB towards that limit only until the text turns up, never towards the
+32 MiB ceiling just to look. A match answers `findMatched: true` and
+`matchedSeq`; a miss is an empty window with no cursor, `findMatched: false`
+and a `notice` that says whether the whole log or only its indexed head was
+searched. Both fields are absent when `find` was not used.
+
+**`format: "text"` is a rendering, not a second implementation.** All three
+session tools take it. `MCPSessionText` renders the very DTO the JSON mode
+encodes, so both formats cover the same seqs and rows, and the text result
+carries no `structuredContent` (that would spend the tokens it saves). A
+transcript is `#<seq> <role> · <time>` blocks, tool calls on one `→ name(…)`
+line, tool output cut to a short head, `<thinking>` blocks left out, a
+`[…]` marker with the full size wherever anything was dropped, and a closing
+`-- messages a–b of N · more: from=k` (or `· end`; `≥N` when the read stopped
+short). `full: true` turns the shortening off and also lifts the per-message
+clip in either format — the response byte budget still bounds it. Search and
+list rows print a `provider:sessionId` id, which `SessionLocator.parse`
+accepts.
+
+**Descriptions stay short; edge cases live where they occur.** Every agent
+session pays for the three session tools' descriptions, so each is capped at
+`MCPToolCatalog.sessionDescriptionCharacterLimit` (500 characters,
+`MCPSessionToolsTests`): what it answers, the usual call, the hand-off to the
+other two. The rest lives in parameter descriptions, in a response's
+`notice`, in the list DTO's `hint` (a review hit, an empty search with body
+indexing off or a fresh session, a withheld `totalCount` — present only when
+it applies), and in `vibebar://tools` plus the bundled skill. Add new guidance
+there, not to the description.
+
 Reads resolve **through the index**: the tool takes `id` or
 `sessionId` + `provider`, never a path, so an agent can only open files Vibe
 Bar already discovered under a provider's own roots. The parse runs on a held
@@ -688,6 +727,18 @@ the store whether it has ever held a row. It must not infer it from a zero-row
 result: an offset past the end, a filter that matches nothing and an unknown id
 are all ordinary empty answers, and treating them as "unbuilt" turned each one
 into a filesystem-wide sweep.
+
+Claude rows carry the desktop app's title (`ClaudeSessionTitles.swift`), and
+the sync that writes it normally runs after each index refresh. An install
+that already has an index and is only read through MCP never refreshes, so
+`AppEnvironment.startSessionIndexMaintenance` also runs
+`ClaudeTitleSync.runAtLaunch` once, in a detached utility task in the same
+post-launch idle slot as the compactor (60 s in, before it), behind
+`SessionIndexMaintenanceGate`. It is a title rewrite only: no index file → it
+returns without creating or opening one; no Claude rows → one read-only
+`LIMIT 1` probe and no metadata scan; otherwise one desktop-metadata scan and
+the same diff-only `UPDATE`. No transcript read, no cursor change, no refresh.
+Failures return 0 silently.
 
 **Privacy.** Everything is read-only except two tools. `quota.refresh`
 is gated on `AppSettings.mcpServer.allowRefreshTools` and throttled to
