@@ -78,7 +78,7 @@ final class SkillCopiesDetailModel: ObservableObject {
 
     var mergeCopy: SkillCopy? {
         guard version(id: baseID)?.kind == .shared, let compared = version(id: comparedID),
-              compared.isReadable, compared.kind != .shared else { return nil }
+              compared.canFeedSharedCopy else { return nil }
         return compared.copy
     }
 

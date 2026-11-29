@@ -188,6 +188,19 @@ enum SkillUpdateStrings {
             "\(AppLocale.number(count)) 个技能无法检查——这表示未知，而非已是最新。"
         )
     }
+    /// workbench.skills.toast.checkInconclusive
+    static func checkInconclusive(unavailable: Int, baselineUnknown: Int) -> String {
+        if unavailable == 0 {
+            return pick(
+                "\(AppLocale.number(baselineUnknown)) skill(s) differ from their source and Vibe Bar cannot tell which side changed — that is unknown, not up to date.",
+                "\(AppLocale.number(baselineUnknown)) 个技能与来源不一致，且无法判断是哪一方改动——这表示未知，而非已是最新。"
+            )
+        }
+        return pick(
+            "\(AppLocale.number(unavailable)) skill(s) could not be checked and \(AppLocale.number(baselineUnknown)) differ from their source with no known baseline — that is unknown, not up to date.",
+            "\(AppLocale.number(unavailable)) 个技能无法检查，另有 \(AppLocale.number(baselineUnknown)) 个与来源不一致且基线未知——这表示未知，而非已是最新。"
+        )
+    }
     /// workbench.skills.toast.rateLimited
     static var rateLimited: String {
         pick(
