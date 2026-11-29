@@ -151,6 +151,14 @@ Project、Model 五张分布环形图；表格仍保持完整窗口，并增加�
 控制，面对上万行的 transcript 依然流畅；**Open** 把会话交还给它自己的 CLI
 （`claude --resume`、`codex resume`、`grok --resume`、`agy --conversation`）。
 
+harness 在项目之外开启的会话——Codex 放在「Folder for chats outside projects」里的
+对话、Claude Desktop 的 scratch workspace、AntiGravity 的「Outside of Project」
+对话——归入「项目外」分组，依据的是各 harness 自己的设置，而不是按文件夹名猜测。
+点开全文搜索的命中项，会话会停在命中的那条消息上，做出标记并高亮搜索词；查找栏
+可以在本会话的其它匹配之间跳转。会话「更多」菜单里的 **导出 Markdown…** 会把它
+（完整对话含工具调用，或仅消息；可选包含思考摘要）保存到你选定的文件，
+**复制为 Markdown** 则把同样的文本放进剪贴板。
+
 ![Sessions：左侧是会话列表，右侧是一条带工具调用的 transcript](docs/screenshots/workbench-sessions-light.png)
 
 <details>
@@ -170,6 +178,8 @@ AntiGravity、Grok Build、Cursor 和 Muse Code。每一行会把 harness 的真
 管理的软链/副本分开：原生配置禁用显示暂停标记；被其它兼容目录继续暴露的 Skill
 显示链环，而不会假装成“已关闭”。右键 harness 圆点可以选择原生启停或移除投影。
 从 ZIP 安装、认领某个 CLI 已有的 Skill、从仓库发现更多，替换前先备份。
+**检查更新**会向 GitHub 询问技能来源仓库是否有变化；更新永远要你点击确认，本地改过的
+技能只有在你明确选择「仍然更新」后才会被替换，且替换前先备份你的副本。
 
 Workbench 的**资源库**也会显示其他工具放入共享目录的技能，包括指向仓库的链接，
 并展示来源和可读取它的 Agent。**MCP 服务器**页可编辑原生配置并共享到选定的
@@ -480,6 +490,7 @@ Vibe Bar 没有遥测管线，也没有托管的明文分析后端。本地与�
 
 - CLI 的凭据与会话文件都是只读输入。唯一的例外是从 Workbench 的 Sessions 页
   整条删除会话——只在你明确要求时发生，并且从不编辑会话文件的内容。
+  把会话导出为 Markdown 时，只写入你在保存面板里选定的那一个文件。
 - Skills 管理器只写 `~/.agents/skills/`、六个受管 harness 的 skills 根目录，以及
   Codex/Claude/Gemini/Grok/Muse Code/Mistral Vibe 用户配置里明确的 Skill 启停字段；每次配置 patch 都先备份到
   `~/.vibebar/skill_backups/`。
@@ -499,7 +510,9 @@ Vibe Bar 没有遥测管线，也没有托管的明文分析后端。本地与�
   发到 `dot.mindreset.tech`，由那边画到设备上。Key 存在 Keychain Vault 里；
   `eink_state.json` 只保存上次画了什么的摘要和面板上次报告的状态。
 - Vibe Bar 其余的外发都很窄，而且每一项都由你自己发起：Skills 搜索会把你的查询
-  发给 `skills.sh`；纳管一台远端机器会提交它的名字和公钥；远端同步会向 Relay 提交
+  发给 `skills.sh`；检查更新（或默认关闭的每日检查）会向 `api.github.com` 和
+  `github.com` 询问已安装技能来源仓库所在的 commit，只下载有变化的仓库归档，
+  请求里只有仓库名和分支；纳管一台远端机器会提交它的名字和公钥；远端同步会向 Relay 提交
   确认游标，而 Relay 读不到它转发的内容。配额刷新则是把你自己配置的凭据发给对应
   的服务商，除此之外没有别的。
 - Privacy Mode 会清除衍生的成本数据，并在开启期间不把成本历史落盘。保留期可配置，

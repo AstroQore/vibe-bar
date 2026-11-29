@@ -17,6 +17,14 @@ public actor AgentLibraryService {
         files = try AgentLibraryFiles(homeDirectory: homeDirectory)
         self.beforeMCPReceiptWrite = beforeMCPReceiptWrite
     }
+    /// Internal lock-timing injection, so tests wait milliseconds, not seconds.
+    init(homeDirectory: URL, beforeMCPReceiptWrite: (@Sendable (URL) throws -> Void)? = nil,
+         claudeLock: ClaudeConfigLock) throws {
+        var files = try AgentLibraryFiles(homeDirectory: homeDirectory)
+        files.claudeLock = claudeLock
+        self.files = files
+        self.beforeMCPReceiptWrite = beforeMCPReceiptWrite
+    }
 
     public func mcpInventory() -> AgentMCPInventory {
         let receipts = try? mcpReceipts()
@@ -226,12 +234,14 @@ public actor AgentLibraryService {
         return .init(snapshot: snapshot, entries: entries, json: root, toml: nil)
     }
 
-    static let commonKeys: Set<String> = ["type", "command", "args", "env", "url", "httpUrl", "headers", "http_headers"]
+    static let commonKeys: Set<String> = ["type", "command", "args", "env", "url", "httpUrl", "serverUrl", "headers", "http_headers"]
     static func nativeKeys(_ target: AgentLibraryTarget) -> Set<String> {
         let base: Set<String> = ["command", "args", "env"]
         switch target {
         case .codex: return base.union(["url", "http_headers", "type"])
         case .gemini: return base.union(["url", "httpUrl", "headers"])
+        // No `type`: Antigravity's `url` (or legacy `serverUrl`) is always Streamable HTTP.
+        case .antigravity: return base.union(["url", "serverUrl", "headers"])
         case .claude, .cursor, .grok: return base.union(["type", "url", "headers"])
         }
     }
@@ -239,7 +249,10 @@ public actor AgentLibraryService {
         let explicit = fields["type"]?.string
         let transport: AgentMCPTransport
         let url: String?
-        if target == .gemini, let http = fields["httpUrl"]?.string { transport = .http; url = http }
+        if target == .antigravity {
+            let remote = fields["url"]?.string ?? fields["serverUrl"]?.string
+            transport = remote == nil ? .stdio : .http; url = remote
+        } else if target == .gemini, let http = fields["httpUrl"]?.string { transport = .http; url = http }
         else if let remote = fields["url"]?.string {
             transport = (target == .gemini || explicit == "sse") ? .sse : (explicit == nil || explicit == "http" ? .http : .unknown)
             url = remote
@@ -248,14 +261,17 @@ public actor AgentLibraryService {
                                             args: fields["args"]?.strings ?? [], environment: fields["env"]?.stringMap ?? [:],
                                             url: url, headers: fields[target.headerKey]?.stringMap ?? [:],
                                             rawFields: fields, sourceTarget: target)
-        for key in ["command", "url", "httpUrl"] where fields[key] != nil && fields[key]?.string == nil {
+        for key in ["command", "url", "httpUrl", "serverUrl"] where fields[key] != nil && fields[key]?.string == nil {
             definition.transport = .unknown
         }
         if fields["args"] != nil && fields["args"]?.strings == nil { definition.transport = .unknown }
-        if fields["type"] != nil && fields["type"]?.string == nil { definition.transport = .unknown }
+        if target != .antigravity && fields["type"] != nil && fields["type"]?.string == nil { definition.transport = .unknown }
         if fields["env"] != nil && fields["env"]?.stringMap == nil { definition.transport = .unknown }
         if fields[target.headerKey] != nil && fields[target.headerKey]?.stringMap == nil { definition.transport = .unknown }
         if fields["httpUrl"] != nil && fields["url"] != nil { definition.transport = .unknown }
+        if target == .antigravity, let serverURL = fields["serverUrl"], let url = fields["url"], serverURL != url {
+            definition.transport = .unknown
+        }
         return definition
     }
     static func validationError(_ definition: AgentMCPDefinition, target: AgentLibraryTarget) -> AgentLibraryError? {
@@ -268,7 +284,8 @@ public actor AgentLibraryService {
                   !definition.name.contains("__"), !definition.name.hasSuffix("_") else { return .invalidDefinition }
         }
         if definition.transport == .unknown { return .unsupportedTransport }
-        if definition.transport == .sse && target == .codex { return .unsupportedTransport }
+        // Codex has no SSE; Antigravity accepts only Streamable HTTP remotes.
+        if definition.transport == .sse && (target == .codex || target == .antigravity) { return .unsupportedTransport }
         if definition.transport == .stdio {
             if definition.command?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
                 || definition.url != nil || !definition.headers.isEmpty { return .invalidDefinition }

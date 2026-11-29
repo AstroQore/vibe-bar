@@ -237,13 +237,14 @@ public enum ToolType: String, Codable, CaseIterable, Hashable, Sendable {
     ///   *and* the persistent chat-history JSONL files under
     ///   `~/.gemini/tmp/*/chats/session-*.jsonl` (each `type:gemini`
     ///   message carries `tokens.{input,output,cached,thoughts}`).
-    /// - `.antigravity` reads the AntiGravity IDE's per-conversation
-    ///   SQLite databases under `~/.gemini/antigravity/conversations/*.db`;
-    ///   the `gen_metadata.data` protobuf blob exposes per-turn
-    ///   input / output / cumulative cache-read counts and model id. The
-    ///   `~/.gemini/antigravity-cli/conversations/*.pb` files use an
-    ///   unidentified container format and are skipped — accept that
-    ///   CLI-only AntiGravity usage stays dark for now.
+    /// - `.antigravity` reads per-conversation files under
+    ///   `~/.gemini/antigravity{,-cli,-ide}/conversations/`. A `.db` SQLite
+    ///   store is decoded offline: its `gen_metadata.data` protobuf blob
+    ///   exposes per-turn input / output / cumulative cache-read counts and
+    ///   model id. A `.pb` file is an opaque container, so a cascade without
+    ///   usable `.db` turns falls back to the running language server's
+    ///   `GetCascadeTrajectoryGeneratorMetadata` RPC, and the result is
+    ///   cached so it survives Antigravity being closed.
     /// - `.grok` reads `~/.grok/sessions/**/updates.jsonl` and takes
     ///   per-session deltas of the cumulative `params._meta.totalTokens`
     ///   field. Grok exposes only a session-level total (no per-call

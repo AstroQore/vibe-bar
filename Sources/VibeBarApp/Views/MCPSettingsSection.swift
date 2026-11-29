@@ -99,6 +99,19 @@ struct MCPSettingsSection: View {
                 systemImage: "curlybraces",
                 value: MCPClientConfig.cursorJSON(executablePath: executablePath)
             )
+            // The subtitle is the file to merge into: a path, not prose.
+            copyRow(
+                title: "Gemini CLI",
+                subtitle: MCPClientConfig.geminiConfigPath,
+                systemImage: "curlybraces",
+                value: MCPClientConfig.geminiJSON(executablePath: executablePath)
+            )
+            copyRow(
+                title: "AntiGravity",
+                subtitle: MCPClientConfig.antigravityConfigPath,
+                systemImage: "curlybraces",
+                value: MCPClientConfig.antigravityJSON(executablePath: executablePath)
+            )
             copyRow(
                 title: L10n.Settings.Mcp.otherStdioClient,
                 subtitle: L10n.Settings.Mcp.otherStdioDetail,

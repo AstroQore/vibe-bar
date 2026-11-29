@@ -455,6 +455,30 @@ pressure lasts. FSEvents on the vault (`MemoryVaultWatcher`, dot-folders
 ignored, 1.5 s debounce) triggers a reconcile; note bodies are never logged —
 only counts and timings.
 
+**A state file that is there but unreadable is unknown, never empty.**
+The small JSON files nothing can rebuild — `cost_history.json`,
+`subscription_history.json`, `chatgpt_chat_learning.json`,
+`antigravity_model_labels.json` — go through `LastGoodStateFile`
+(`Sources/VibeBarCore/Storage/`): before each write the valid generation
+it replaces is kept as `<file>.bak` (a hard link, no byte copy), an
+invalid one is copied aside as `<file>.bad-<UTC yyyyMMddTHHmmssZ>` (the
+newest three are kept), a read of a damaged file returns the `.bak`, and
+when that is unusable too the store keeps working in memory but writes
+nothing over the file. A *missing* file is a legitimate empty start and
+never looks at the `.bak`. Caches a refresh rebuilds (`quotas/`,
+`cost_snapshots/`, `scan_cache/`, pricing, service status) do not use it:
+a damaged cache is simply rebuilt, and a write there costs nothing extra.
+A new store that holds unrebuildable state should read with
+`StateFileRead` and refuse to write on `.unreadable`; the shape to avoid
+is `(try? load()) ?? []` followed by a save. `settings.json` has its own
+two-writer rules and gets no `.bak` — restoring one would roll back the
+other client's keys — but an unparsable one is copied to
+`settings.json.bad-<time>` before the launch-time defaults replace it.
+`QuotaCacheWriter` also sweeps `quotas/` once per launch for
+`quota-v1-<sha256>.json.sb-XXXXXXXX-YYYYYY` — the temporaries of an
+`.atomic` write killed before its rename — older than ten minutes, and
+nothing else (`AtomicWriteLeftovers`).
+
 `session_activity.sqlite3` is the Usage page's second sidecar, written by
 `SessionActivityStore` (`Sources/VibeBarCore/UsageDashboard/`): one row per
 scanned session file holding its tool-call counts by tool name and
@@ -517,6 +541,11 @@ summary cannot delete a different session. Vibe Bar never edits the
 *contents* of a session file, never deletes a credential file at all, and
 Other removal operations are limited to the explicitly documented resource
 manager allowlists in § 7.
+
+Exporting a session as Markdown (the conversation's More menu) is not an
+exception to any of this: `SessionMarkdownExporter` writes exactly one file,
+the one the user picked in `NSSavePanel` — an explicit user save, never a
+path the app chooses, and never into an agent's directory on its own.
 
 **Four providers are listed and readable but never deletable**, because
 another app owns the store and removing from underneath it corrupts
@@ -1076,13 +1105,55 @@ capture against § 8 before committing it — a screenshot is source content.
   `entities` entry, merge or supersede across a domain boundary, a hub's
   block lists only its own domain, and `_system/BRIEF.md` carries no domain
   content.
+
+
+  **Upstream update checks** (`SkillsService+Updates.swift`) are read-only
+  and reuse the same seam. *Network:* only on the user's **Check Updates**
+  click, or — when the off-by-default `AppSettings.skillsPeriodicUpdateCheck`
+  is on — at most once per 24 h plus up to 2 h of jitter, while the Mac is
+  input-idle (`SkillPeriodicUpdateChecker`, driven by the app-wide
+  `SkillUpdateCheckDriver`). Opening the Skills page never goes online. Per
+  repository and branch it makes one unauthenticated
+  `GET api.github.com/repos/{owner}/{repo}/commits/{branch}` with the
+  `sha` media type and the previous ETag (a 304 costs no rate limit), and
+  downloads the existing `SkillRepoFetcher` archive — same host allowlist,
+  size cap, `SkillArchiveExtractor` path checks — only when the commit moved
+  or was never recorded; one archive however many skills came from it. No
+  token, cookie, path, user name or skill content is sent. A 403/429 rate
+  limit stops every further request for the pass and backs off in memory
+  until GitHub's reset (at most an hour); it never loops. A failure is
+  `unavailable(…)` — unknown — and is never stored or shown as "no update".
+  *Records:* each repository-backed row carries an optional `upstream`
+  (`SkillUpstreamRecord`: repo path, commit from the archive's zip comment,
+  hash of the upstream tree as installed) written at install and update;
+  `skills.json` (schema 3) also keeps `updateCheckedAt`. This baseline is not
+  `contentHash`, which moves on Accept Local Changes or a copy merge. Rows
+  from before schema 3 are back-filled by a check only when provable (copy
+  equals upstream, or the recorded `contentHash` equals upstream); otherwise
+  they show `baselineUnknown` — neither an update nor an edit. *Updating*
+  goes through `SkillsService.update(_:overwritingLocalChanges:)` only: it
+  refuses (`localChangesWouldBeOverwritten`) a copy that differs from both
+  upstream and its upstream baseline, or whose baseline is unknown, unless
+  the user picks **Update Anyway**; every update backs up through
+  `SkillBackupManager` first and re-materializes copy projections (links
+  follow on their own). **Update All** takes only `updateAvailable` rows.
+  Linked and source-less skills never take part. There is no automatic
+  update and no MCP tool that checks or updates.
 - **The resource Library manages selected MCP entries and global instruction
   files through `AgentLibraryService`.** Its MCP write targets are
   `~/.codex/config.toml`, `~/.claude.json`, `~/.cursor/mcp.json`,
-  `~/.gemini/settings.json`, and `~/.grok/config.toml`. Instruction targets
-  are `~/.agents/AGENTS.md`, `~/.codex/AGENTS.md`,
-  `~/.claude/CLAUDE.md`, and `~/.gemini/GEMINI.md`; Codex's override is
-  inspected to explain precedence. The Library inventories these locations
+  `~/.gemini/settings.json`, `~/.grok/config.toml`, and Antigravity's
+  `~/.gemini/config/mcp_config.json` (shared by the app and the `agy` CLI;
+  the legacy `~/.gemini/antigravity/mcp_config.json` is neither read nor
+  written). Instruction targets are `~/.agents/AGENTS.md`,
+  `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md`, and `~/.gemini/GEMINI.md`,
+  which Gemini CLI and Antigravity both read — one file, one row, one
+  receipt; Codex's override is inspected to explain precedence. Every write
+  of `~/.claude.json` (edit, share, withdraw, backup restore) takes Claude
+  Code's own config lock — the `~/.claude.json.lock` directory, see
+  `ClaudeConfigLock` — and does its final re-read, revision check and rename
+  while holding it; a lock held past five seconds fails the write as
+  `targetBusy` rather than writing anyway. The Library inventories these locations
   without writing them. Explicit edits and selected-target sharing re-read
   revisions, preserve unrelated configuration, and make private backups under
   `~/.vibebar/agent_library/`. MCP discovery and sharing do not start servers
@@ -1292,6 +1363,43 @@ capture against § 8 before committing it — a screenshot is source content.
     attached, SwiftUI walks every responder on each update
     (`AccessibilityNode.updateFocus`), and the window walks them again for
     drag regions.
+  - Where a session sits project-wise is decided in one pure function,
+    `SessionProjectScope.placement` (Core), and carried on the row
+    (`SessionManagerModel.Row.project`) — the list grouping, the row chip,
+    the masthead chip and the label search all read it, nothing derives it in
+    a `body`. The harness's own facts come first: Codex Desktop's
+    `projectless-thread-ids` and the roots it recorded per thread
+    (`~/.codex/.codex-global-state.sqlite`, `settings` scope `global`; the
+    legacy `.codex-global-state.json` only when the database is absent), its
+    "Folder for chats outside projects" setting (`[desktop]
+    projectlessWorkspaceRoot` in `~/.codex/config.toml`, absent at the
+    default `~/Documents/Codex`), and an AntiGravity IDE conversation with no
+    workspace. Then the app-owned scratch folders, anchored at the real home:
+    Codex's `<root>/<YYYY-MM-DD>/<slug>`, Claude Desktop's
+    `Library/Application Support/Claude/scratch-workspaces/<a>/<b>/<scratch>`
+    (the app's own test), `~/.gemini/antigravity{-cli,,-ide}/scratch`. A
+    look-alike path elsewhere stays a project. The settings are read off the
+    main actor into `SessionProjectlessSignalsCache`, re-read only when a
+    watched file's size or date moved, and a change rebuilds the rows.
+    *Outside projects* and *No folder recorded* are different buckets.
+  - A full-text hit is located, not re-searched: the turn view looks for the
+    term in the prompts and answers it already holds
+    (`SessionConversationModel.focusSearch`), reveals that turn once, and
+    passes the term to that turn's rows only; `SessionTextView` tints it with
+    layout-manager temporary attributes, so the cached attributed string is
+    never rebuilt. The raw view marks the hit message, seeds its find bar
+    with the term (whose counter and previous / next then walk the session)
+    without a second scroll, and caches each highlighted body per (session,
+    message, term, fold) in `TranscriptHighlightCache`. Both match by
+    `SessionSearchHighlight` — the index's rule, bounded to 200 ranges in the
+    first 256 K UTF-16 units — and clearing the search clears the marks.
+  - Markdown export renders in Core (`SessionMarkdownExport`, pure) off the
+    main actor with a Cancel button: the turn view's own turns when it holds
+    them in full detail, otherwise the raw transcript as loaded (or read under
+    the same 32 MiB head bound, with a note saying the export is partial).
+    It contains only what the page shows — cleaned prompts, one-line step
+    summaries, answers, thinking summaries only on request — and writes the
+    home directory as `~`.
   Measured on a release build with a run-loop probe: opening a 66-turn,
   25 MB synthetic rollout shaped like the 23 MB / 1 247-record one the
   page was first profiled on (its last turns answer with tables) runs no

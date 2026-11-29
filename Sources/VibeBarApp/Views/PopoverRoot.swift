@@ -2411,9 +2411,13 @@ struct ProviderQuotaCard: View {
             }
 
             if let freshnessWarning = currentFreshnessWarning {
-                Label(statusText(freshnessWarning.label), systemImage: "clock.badge.exclamationmark")
+                Label(
+                    statusText(freshnessWarning.label),
+                    systemImage: freshnessWarning.requiresAction
+                        ? "exclamationmark.triangle.fill" : "clock.badge.exclamationmark"
+                )
                     .font(.system(size: max(9, density.subtitleFontSize - 1), weight: .medium))
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(freshnessWarning.requiresAction ? .red : .orange)
                     .fixedSize(horizontal: false, vertical: true)
                     .help(freshnessWarning.help)
             }
@@ -2432,9 +2436,16 @@ struct ProviderQuotaCard: View {
                 // account store, and neither answer can change on a tick.
                 let buckets = visibleBuckets
                 let bucketAccountId = resolvedAccount?.id
+                // An account-class failure is this card's state: the error
+                // leads, and the last reading stays only as dimmed context.
+                let actionError = resolvedActionRequiredError
+                if let actionError {
+                    messageRow(text: actionError.userFacingMessage, color: .red)
+                }
                 PageClock(interval: 30) { tickDate in
                     bucketContent(buckets, accountId: bucketAccountId, now: tickDate)
                 }
+                .opacity(actionError == nil ? 1 : 0.5)
                 if showsResetCreditInventory, let quota = resolvedQuota, quota.resetCredits?.hasAvailable == true {
                     ResetCreditsInventoryRow(credits: quota.resetCredits, buckets: quota.buckets, density: density)
                 }
@@ -2486,6 +2497,20 @@ struct ProviderQuotaCard: View {
             with: resolvedQuota,
             account: resolvedAccount
         )
+    }
+
+    /// A current account-class failure (`QuotaError.isCredentialState`) while
+    /// the card still holds an earlier reading. `QuotaService` already keeps
+    /// such errors out of `lastErrorByAccount` for its 30-minute grace after
+    /// a success, so one that is here has outlived the grace.
+    private var resolvedActionRequiredError: QuotaError? {
+        guard !isAwaitingSetup,
+              let account = resolvedAccount,
+              account.source != .notConfigured,
+              let error = quotaService.lastErrorByAccount[account.id],
+              error.isCredentialState
+        else { return nil }
+        return error
     }
 
     private var isProviderRefreshing: Bool {
@@ -2546,6 +2571,7 @@ struct ProviderQuotaCard: View {
             lastAttemptAt: quotaService.lastAttemptedByAccount[account.id],
             errorMessage: quotaService.lastErrorByAccount[account.id]?.userFacingMessage,
             staleAfter: TimeInterval(max(300, settingsStore.settings.refreshIntervalSeconds * 2)),
+            errorRequiresAction: quotaService.lastErrorByAccount[account.id]?.isCredentialState ?? false,
             now: now
         )
     }

@@ -340,9 +340,17 @@ private struct MiscQuotaBody: View {
         let credits = instanceID == nil ? nil : quota?.ollamaCredits
         if let quota, !quota.buckets.isEmpty || credits != nil {
             VStack(alignment: .leading, spacing: max(4, density.bucketRowSpacing - (isCompact ? 2 : 0))) {
+                // Past the grace window an account-class failure is the
+                // card's state: the reading below it is the last one the
+                // account returned, drawn as context.
+                let readingIsSuperseded = visibleError?.isCredentialState ?? false
+                if readingIsSuperseded, let visibleError {
+                    compactErrorText(visibleError.userFacingMessage)
+                }
                 ForEach(quota.buckets) { bucket in
                     miscBucketRow(bucket)
                 }
+                .opacity(readingIsSuperseded ? 0.5 : 1)
                 if let credits {
                     if !quota.buckets.isEmpty { Divider().opacity(0.2) }
                     ollamaCreditDetails(credits)
@@ -352,7 +360,7 @@ private struct MiscQuotaBody: View {
                         .font(.system(size: density.resetCountdownFontSize))
                         .foregroundStyle(.tertiary)
                 }
-                if let visibleError {
+                if let visibleError, !readingIsSuperseded {
                     compactErrorText(
                         L10n.Quota.Update.failed(reason: visibleError.userFacingMessage)
                     )
