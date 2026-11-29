@@ -300,13 +300,63 @@ public struct TranscriptFindOutcome: Sendable, Equatable {
     /// `TranscriptWindowRequest.findScanByteLimit` — so "no match" only
     /// covers the part that was searched.
     public var scanStoppedEarly: Bool
+    /// The request's `findAfter`, kept so a miss can say "nothing *after*
+    /// #N" — a caller stepping through matches has already seen earlier ones.
+    public var after: Int?
+    /// The request's `roles` filter, kept so a miss can say which messages
+    /// were candidates. `nil` is every role.
+    public var roles: Set<SessionRole>?
 
     public var matched: Bool { matchedSeq != nil }
 
-    public init(query: String, matchedSeq: Int?, scanStoppedEarly: Bool) {
+    public init(
+        query: String,
+        matchedSeq: Int?,
+        scanStoppedEarly: Bool,
+        after: Int? = nil,
+        roles: Set<SessionRole>? = nil
+    ) {
         self.query = query
         self.matchedSeq = matchedSeq
         self.scanStoppedEarly = scanStoppedEarly
+        self.after = after
+        self.roles = roles
+    }
+
+    /// The sentence for a miss, scoped to what was actually searched.
+    ///
+    /// "No message in this session contains it" is only true of an
+    /// unconstrained search that reached the end of the log. A `findAfter`
+    /// miss is the normal end of stepping through matches; a `roles` miss can
+    /// sit next to a match in another role; a search stopped at the scan
+    /// limit says nothing about the rest. Each constraint is named, and they
+    /// combine.
+    func missNotice(bytesRead: String, fileBytes: String) -> String? {
+        guard !matched else { return nil }
+        let after = self.after.flatMap { $0 >= 0 ? $0 : nil }
+        if after == nil, roles == nil, !scanStoppedEarly {
+            return "No message in this session contains '\(query)'."
+        }
+        if let roles, roles.isEmpty {
+            return "No message was searched for '\(query)': 'roles' is empty, so it selects none."
+        }
+        var sentence = "No match for '\(query)'"
+        if let roles {
+            sentence += " among " + roles.map(\.rawValue).sorted().joined(separator: " / ") + " messages"
+        }
+        if let after { sentence += " after message #\(after)" }
+        if scanStoppedEarly {
+            sentence += " in the first " + bytesRead + " of a " + fileBytes
+                + " log — the part sessions.search indexes; later messages were not searched"
+        }
+        sentence += "."
+        var next: [String] = []
+        if after != nil { next.append("matches at or before #\(after!) still stand") }
+        if roles != nil { next.append("drop 'roles' to search every message") }
+        if scanStoppedEarly { next.append("page on with 'from' to read past the searched part") }
+        guard !next.isEmpty else { return sentence }
+        let joined = next.joined(separator: "; ")
+        return sentence + " " + joined.prefix(1).uppercased() + joined.dropFirst() + "."
     }
 }
 
@@ -375,17 +425,10 @@ public struct TranscriptWindow: Sendable, Equatable {
         return findSentence.map { $0 + " " + truncation } ?? truncation
     }
 
-    /// Only a `find` that matched nothing has something to say. The scope is
-    /// stated either way, because "no match" over the searched head of a
-    /// 400 MB log is not "no match in the session".
+    /// Only a `find` that matched nothing has something to say, and it says
+    /// it about the range that was searched (`TranscriptFindOutcome.missNotice`).
     private func findNotice(fileByteFormatter: (Int64) -> String) -> String? {
-        guard let find, !find.matched else { return nil }
-        guard find.scanStoppedEarly else {
-            return "No message in this session contains '\(find.query)'."
-        }
-        return "No match for '\(find.query)' in the first " + fileByteFormatter(bytesRead)
-            + " of a " + fileByteFormatter(fileBytes) + " log — the part sessions.search indexes; "
-            + "later messages were not searched. Page on with 'from' to read past it."
+        find?.missNotice(bytesRead: fileByteFormatter(bytesRead), fileBytes: fileByteFormatter(fileBytes))
     }
 
     private func truncationNotice(fileByteFormatter: (Int64) -> String) -> String? {

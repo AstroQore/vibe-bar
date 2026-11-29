@@ -293,7 +293,10 @@ public enum SessionIndexingBounds {
                 bytesRead: bytesRead,
                 fileBytes: fileBytes,
                 messagesSeen: messages.count,
-                find: TranscriptFindOutcome(query: query, matchedSeq: nil, scanStoppedEarly: !reachedEndOfFile)
+                find: TranscriptFindOutcome(
+                    query: query, matchedSeq: nil, scanStoppedEarly: !reachedEndOfFile,
+                    after: request.findAfter, roles: request.roles
+                )
             )
         }
         return slice(
@@ -302,7 +305,8 @@ public enum SessionIndexingBounds {
             find: TranscriptFindOutcome(
                 // The index `around` and `findAfter` speak, which is also the
                 // message's `seq`.
-                query: query, matchedSeq: match, scanStoppedEarly: false
+                query: query, matchedSeq: match, scanStoppedEarly: false,
+                after: request.findAfter, roles: request.roles
             )
         )
     }

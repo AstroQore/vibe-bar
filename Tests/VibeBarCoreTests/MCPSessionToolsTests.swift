@@ -107,6 +107,99 @@ final class MCPSessionToolsTests: XCTestCase {
         XCTAssertTrue(notice.contains("sessions.search indexes"), notice)
     }
 
+    // MARK: - find: a miss names what was searched
+
+    private func missNotice(_ request: TranscriptWindowRequest, in all: [SessionMessage],
+                            reachedEndOfFile: Bool = true) -> String {
+        let result = window(request, in: all, reachedEndOfFile: reachedEndOfFile)
+        XCTAssertEqual(result.find?.matched, false)
+        return result.notice { "\($0) B" } ?? ""
+    }
+
+    /// Only an unconstrained search that read the whole log may say the
+    /// session has no such message.
+    func testOnlyAnUnconstrainedCompleteMissSaysTheSessionHasNone() {
+        let notice = missNotice(TranscriptWindowRequest(find: "nowhere"), in: messages(20))
+        XCTAssertEqual(notice, "No message in this session contains 'nowhere'.")
+    }
+
+    /// Stepping through matches ends in a miss; earlier matches still stand.
+    func testAMissAfterFindAfterSaysNoMoreMatchesAfterThatSeq() {
+        let all = messages(30) { $0 == 10 ? "needle" : "message \($0)" }
+        XCTAssertEqual(window(TranscriptWindowRequest(find: "needle"), in: all).find?.matchedSeq, 10)
+        let notice = missNotice(TranscriptWindowRequest(find: "needle", findAfter: 10), in: all)
+        XCTAssertEqual(
+            notice,
+            "No match for 'needle' after message #10. Matches at or before #10 still stand."
+        )
+        XCTAssertFalse(notice.contains("No message in this session"))
+        let outcome = window(TranscriptWindowRequest(find: "needle", findAfter: 10), in: all).find
+        XCTAssertEqual(outcome?.after, 10)
+    }
+
+    /// A roles filter can hide a match that exists in another role.
+    func testAMissUnderARolesFilterNamesTheRoles() {
+        // seq 3 is an assistant turn: the only one holding the word.
+        let all = messages(10) { $0 == 3 ? "needle" : "message \($0)" }
+        let notice = missNotice(TranscriptWindowRequest(roles: [.user, .tool], find: "needle"), in: all)
+        XCTAssertEqual(
+            notice,
+            "No match for 'needle' among tool / user messages. Drop 'roles' to search every message."
+        )
+        XCTAssertFalse(notice.contains("No message in this session"))
+    }
+
+    func testAnEmptyRolesFilterSaysNothingWasSearched() {
+        let notice = missNotice(TranscriptWindowRequest(roles: [], find: "needle"), in: messages(10))
+        XCTAssertTrue(notice.contains("'roles' is empty"), notice)
+    }
+
+    /// All three constraints at once, each named.
+    func testConstraintsCombineInOneNotice() {
+        let all = messages(30) { $0 == 3 ? "needle" : "message \($0)" }
+        let notice = missNotice(
+            TranscriptWindowRequest(roles: [.user], find: "needle", findAfter: 5), in: all, reachedEndOfFile: false
+        )
+        XCTAssertEqual(
+            notice,
+            "No match for 'needle' among user messages after message #5 in the first 1024 B of a 4096 B log "
+                + "— the part sessions.search indexes; later messages were not searched. "
+                + "Matches at or before #5 still stand; drop 'roles' to search every message; "
+                + "page on with 'from' to read past the searched part."
+        )
+    }
+
+    func testFindAfterAloneWithAStoppedScanNamesBoth() {
+        let notice = missNotice(
+            TranscriptWindowRequest(find: "needle", findAfter: 2), in: messages(10), reachedEndOfFile: false
+        )
+        XCTAssertTrue(notice.hasPrefix("No match for 'needle' after message #2 in the first 1024 B"), notice)
+        XCTAssertTrue(notice.contains("page on with 'from'"), notice)
+    }
+
+    /// The scoped sentence is what the agent sees, in both formats.
+    func testTheScopedMissReachesBothFormats() async throws {
+        let arguments: [String: MCPJSON] = [
+            "id": sessionID, "find": .string("message 5"), "findAfter": .int(5)
+        ]
+        let structured = try await json("sessions.transcript", arguments)
+        XCTAssertEqual(structured["findMatched"]?.boolValue, false)
+        let expected = "No match for 'message 5' after message #5. Matches at or before #5 still stand."
+        XCTAssertEqual(structured["notice"]?.stringValue, expected)
+        let output = try await text("sessions.transcript", arguments)
+        XCTAssertTrue(output.contains("-- note: " + expected), output)
+        XCTAssertFalse(output.contains("No message in this session"), output)
+
+        let roles = try await json("sessions.transcript", [
+            "id": sessionID, "find": .string("message 5"), "roles": .array([.string("user")])
+        ])
+        // seq 5 is an assistant turn in the fixture.
+        XCTAssertEqual(
+            roles["notice"]?.stringValue,
+            "No match for 'message 5' among user messages. Drop 'roles' to search every message."
+        )
+    }
+
     func testAroundOutranksFindAndFindOutranksFrom() {
         let all = messages(100) { $0 == 60 ? "needle" : "message \($0)" }
         let aroundWins = window(TranscriptWindowRequest(around: 10, radius: 1, from: 80, find: "needle"), in: all)
