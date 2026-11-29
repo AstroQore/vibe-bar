@@ -45,6 +45,8 @@ extension AgentLibraryTarget {
         case .gemini: .gemini
         case .grok: .grok
         case .antigravity: .antigravity
+        case .mistralVibe: .mistralVibe
+        case .muse: .muse
         }
     }
 }

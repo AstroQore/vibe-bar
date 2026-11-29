@@ -60,12 +60,19 @@ public struct CostUsageScanCache: Codable, Sendable {
         /// log carries no per-request timing, and for entries cached before
         /// it existed.
         private let timing: UsageRequestTimingOffsets?
+        /// What the harness itself says this request cost, in USD — Grok
+        /// Build's `turn_completed.usage.modelUsage[*].costUsdTicks`. When
+        /// set it is the event's cost and the price table is not consulted;
+        /// the usage ledger marks such rows so a pricing revision never
+        /// overwrites them. `nil` for every harness that reports no cost.
+        public let reportedCostUSD: Double?
 
         private enum CodingKeys: String, CodingKey {
             case date, model, modelFallback, input, output, cache, cacheCreation
             case sessionId, messageId, requestId, isSidechain, pathRole, sourceKey
             case serviceTier, harness, projectPath
             case timing = "rt"
+            case reportedCostUSD = "rc"
         }
 
         public init(
@@ -87,9 +94,11 @@ public struct CostUsageScanCache: Codable, Sendable {
             projectPath: String? = nil,
             requestStartedAt: Date? = nil,
             firstBlockAt: Date? = nil,
-            completedAt: Date? = nil
+            completedAt: Date? = nil,
+            reportedCostUSD: Double? = nil
         ) {
             self.date = date
+            self.reportedCostUSD = reportedCostUSD.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
             self.model = model
             self.modelFallback = modelFallback
             self.input = input
@@ -151,7 +160,8 @@ public struct CostUsageScanCache: Codable, Sendable {
                 projectPath: projectPath,
                 requestStartedAt: requestStartedAt,
                 firstBlockAt: firstBlockAt,
-                completedAt: completedAt
+                completedAt: completedAt,
+                reportedCostUSD: reportedCostUSD
             )
         }
     }
@@ -182,6 +192,17 @@ public struct CostUsageScanCache: Codable, Sendable {
             if oldValue != codexParserVersion { dirty = true }
         }
     }
+    /// Version of the parser that cooked this tool's cached events, for
+    /// providers that did not get a dedicated field. The cache file is per
+    /// tool, so one slot is enough: Grok Build stores
+    /// `CostUsageScanner.grokParserVersion` here and Mistral Vibe
+    /// `mistralVibeParserVersion`. Like `codexParserVersion`, advancing it
+    /// re-reads only that tool's sources; `nil` on caches written before it.
+    public var parserVersion: Int? {
+        didSet {
+            if oldValue != parserVersion { dirty = true }
+        }
+    }
     public var entries: [String: FileEntry]
 
     /// Whether this copy has diverged from what is on disk.
@@ -199,17 +220,19 @@ public struct CostUsageScanCache: Codable, Sendable {
         retentionDays: Int? = nil,
         schemaVersion: Int = Self.currentSchemaVersion,
         antigravityDBParserVersion: Int? = nil,
-        codexParserVersion: Int? = nil
+        codexParserVersion: Int? = nil,
+        parserVersion: Int? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.retentionDays = retentionDays.map(CostDataSettings.normalizedRetentionDays)
         self.antigravityDBParserVersion = antigravityDBParserVersion
         self.codexParserVersion = codexParserVersion
+        self.parserVersion = parserVersion
         self.entries = entries
     }
 
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, retentionDays, antigravityDBParserVersion, codexParserVersion, entries
+        case schemaVersion, retentionDays, antigravityDBParserVersion, codexParserVersion, parserVersion, entries
     }
 
     public init(from decoder: Decoder) throws {
@@ -221,6 +244,7 @@ public struct CostUsageScanCache: Codable, Sendable {
             forKey: .antigravityDBParserVersion
         )
         self.codexParserVersion = try c.decodeIfPresent(Int.self, forKey: .codexParserVersion)
+        self.parserVersion = try c.decodeIfPresent(Int.self, forKey: .parserVersion)
         self.entries = try c.decode([String: FileEntry].self, forKey: .entries)
     }
 

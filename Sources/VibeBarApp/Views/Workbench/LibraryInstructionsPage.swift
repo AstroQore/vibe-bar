@@ -14,22 +14,25 @@ struct LibraryInstructionsPage: View {
             HStack {
                 Spacer()
                 if model.isBusy { ProgressView().controlSize(.small) }
-                Button(L10n.Common.refresh) { Task { await model.refresh(.instructions) } }
+                Button(L10n.Common.refresh) { Task { await model.refresh(.instructions); await model.refresh(.blocks) } }
                     .buttonStyle(WorkbenchPillButtonStyle())
             }.disabled(model.isBusy)
             LibraryMessage(message: model.message)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: density.interSectionSpacing) {
                     ForEach(model.instructions.filter { $0.status != .unsupported }) { row in instruction(row) }
+                    LibraryBlocksSection(density: density, model: model)
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .padding(.horizontal, density.popoverPaddingH).padding(.vertical, density.popoverPaddingV)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .libraryResourceChrome(model: model)
+        .sheet(item: $model.blockEditor) { draft in LibraryBlockEditor(draft: draft, model: model) }
         .task {
             model.message = nil
             await model.refresh(.instructions)
+            await model.refresh(.blocks)
         }
     }
 
@@ -48,6 +51,10 @@ struct LibraryInstructionsPage: View {
                 LibrarySourcePath(title: L10n.Workbench.Library.linkedSource, path: resolved)
             }
             LibraryStatusLabel(status: row.status, errorCode: row.errorCode)
+            if let target = row.target, !target.instructionCompatReaders.isEmpty {
+                Text(LibraryResourceCopy.compatReaders(agents: target.instructionCompatReaders.map(\.libraryDisplayName)
+                    .joined(separator: ", "))).font(.caption).foregroundStyle(.secondary)
+            }
             if let override = row.overridePath {
                 Text(L10n.Workbench.Library.overrideActive(file: override)).font(.caption).foregroundStyle(.orange)
             }

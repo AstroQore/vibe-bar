@@ -274,27 +274,24 @@ final class AntigravityCostScannerTests: XCTestCase {
         )
         let snap = try XCTUnwrap(snapshot)
         XCTAssertEqual(snap.jsonlFilesFound, 1)
-        // Per-turn token totals fed to aggregator. `cumulativeCacheReadTokens`
-        // is a running total, so per-turn cache read is its increment:
-        //   idx 0: input 16738, output 780+705+75 = 1560, cache 0     (cum 0)
-        //   idx 1: input  2056, output 245+158+87 =  490, cache 16284 (cum 16284, +16284)
-        //   idx 2: input  9203, output 250+175+75 =  500, cache 22    (cum 16306, +22)
-        // Cache deltas sum to the final cumulative (16306) — not the
-        // re-summed running totals (0+16284+16306) that double-counted it.
-        // Total tokens (input+output+cache): 18298 + 18830 + 9725 = 46853
-        XCTAssertEqual(snap.allTimeTokens, 46_853)
+        // Per-request totals fed to the aggregator. Field 3 is the whole
+        // output (9 + 10 are its reasoning and visible parts, never added
+        // again) and field 5 the request's own cache read:
+        //   idx 0: input 16738, output 780, cache 0
+        //   idx 1: input  2056, output 245, cache 16284
+        //   idx 2: input  9203, output 250, cache 16306
+        // Total tokens (input+output+cache): 17518 + 18585 + 25759 = 61862
+        XCTAssertEqual(snap.allTimeTokens, 61_862)
         // All turns are within the last 7 days from `now`.
-        XCTAssertEqual(snap.last7DaysTokens, 46_853)
+        XCTAssertEqual(snap.last7DaysTokens, 61_862)
         XCTAssertEqual(snap.modelBreakdowns.map(\.modelName), ["gemini-3-flash-a"])
         XCTAssertGreaterThan(snap.allTimeCostUSD, 0)
     }
 
-    func testCumulativeCacheReadCountedOnceNotResummedPerTurn() async throws {
-        // `cumulativeCacheReadTokens` is a running total. The per-turn cache
-        // read is its increment, so a day's cache must equal the final
-        // cumulative — not the sum of every turn's running total, which grows
-        // quadratically and once exploded long conversations to hundreds of
-        // millions of phantom tokens.
+    /// Field 5 is each request's own cache read, not a running pool: it is
+    /// counted as it stands, including after it falls back to 0. The old
+    /// difference rule read 300, 120, 0, 250 as 300 + 0 + 0 + 250 = 550.
+    func testCacheReadIsPerRequestIncludingDropsToZero() async throws {
         let home = try makeTempHome()
         defer { cleanup(home) }
         let convDir = home
@@ -304,19 +301,111 @@ final class AntigravityCostScannerTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_779_434_500)
         let base = UInt64(now.addingTimeInterval(-600).timeIntervalSince1970)
         try writeAntigravityDB(at: convDir.appendingPathComponent("long.db"), turns: [
-            TurnSpec(idx: 0, blob: encodeTurnBlob(seconds: base + 0, input: 1, output: 0, cumulativeCache: 100)),
-            TurnSpec(idx: 1, blob: encodeTurnBlob(seconds: base + 1, input: 1, output: 0, cumulativeCache: 200)),
-            TurnSpec(idx: 2, blob: encodeTurnBlob(seconds: base + 2, input: 1, output: 0, cumulativeCache: 300)),
-            TurnSpec(idx: 3, blob: encodeTurnBlob(seconds: base + 3, input: 1, output: 0, cumulativeCache: 400)),
-            TurnSpec(idx: 4, blob: encodeTurnBlob(seconds: base + 4, input: 1, output: 0, cumulativeCache: 500))
+            TurnSpec(idx: 0, blob: encodeTurnBlob(seconds: base + 0, input: 1, output: 0, cumulativeCache: 300)),
+            TurnSpec(idx: 1, blob: encodeTurnBlob(seconds: base + 1, input: 1, output: 0, cumulativeCache: 120)),
+            TurnSpec(idx: 2, blob: encodeTurnBlob(seconds: base + 2, input: 1, output: 0, cumulativeCache: 0)),
+            TurnSpec(idx: 3, blob: encodeTurnBlob(seconds: base + 3, input: 1, output: 0, cumulativeCache: 250))
         ])
 
         let snapshot = await CostUsageScanner.scan(
             tool: .antigravity, homeDirectory: home.path, now: now
         )
         let snap = try XCTUnwrap(snapshot)
-        // input 5×1 = 5; cache = final cumulative 500, NOT 100+200+300+400+500 = 1500.
-        XCTAssertEqual(snap.allTimeTokens, 505)
+        // input 4 × 1; cache 300 + 120 + 0 + 250 = 670.
+        XCTAssertEqual(snap.allTimeTokens, 674)
+    }
+
+    /// Output is field 3; the reasoning / visible split only stands in for
+    /// it on a record that lacks it.
+    func testOutputFallsBackToItsPartsOnlyWhenFieldThreeIsMissing() async throws {
+        let home = try makeTempHome()
+        defer { cleanup(home) }
+        let convDir = home
+            .appendingPathComponent(".gemini/antigravity/conversations", isDirectory: true)
+        try FileManager.default.createDirectory(at: convDir, withIntermediateDirectories: true)
+
+        let now = Date(timeIntervalSince1970: 1_779_434_500)
+        let base = UInt64(now.addingTimeInterval(-600).timeIntervalSince1970)
+        try writeAntigravityDB(at: convDir.appendingPathComponent("split.db"), turns: [
+            // Field 3 present: 9 + 10 are its parts.
+            TurnSpec(idx: 0, blob: encodeTurnBlob(
+                seconds: base, input: 10, output: 100, cumulativeCache: 0, thoughts: 60, tool: 40
+            )),
+            // Field 3 zero, parts present: their sum is the output.
+            TurnSpec(idx: 1, blob: encodeTurnBlob(
+                seconds: base + 1, input: 10, output: 0, cumulativeCache: 0, thoughts: 30, tool: 70
+            ))
+        ])
+
+        let snapshot = await CostUsageScanner.scan(
+            tool: .antigravity, homeDirectory: home.path, now: now
+        )
+        let snap = try XCTUnwrap(snapshot)
+        XCTAssertEqual(snap.allTimeTokens, 10 + 100 + 10 + 100)
+    }
+
+    /// A cache cooked by the v3 reader (output doubled) is replayed by
+    /// nothing: the version bump re-reads the database once.
+    func testFieldSemanticsParserBumpReparsesDoubledOutput() async throws {
+        let home = try makeTempHome()
+        defer { cleanup(home) }
+        let convDir = home
+            .appendingPathComponent(".gemini/antigravity/conversations", isDirectory: true)
+        try FileManager.default.createDirectory(at: convDir, withIntermediateDirectories: true)
+        let now = Date(timeIntervalSince1970: 1_779_434_500)
+        let eventDate = now.addingTimeInterval(-600)
+        let dbURL = convDir.appendingPathComponent("doubled.db")
+        try writeAntigravityDB(at: dbURL, turns: [
+            TurnSpec(idx: 0, blob: encodeTurnBlob(
+                seconds: UInt64(eventDate.timeIntervalSince1970),
+                input: 1_000, output: 200, cumulativeCache: 0, thoughts: 150, tool: 50
+            ))
+        ])
+        let attributes = try FileManager.default.attributesOfItem(atPath: dbURL.path)
+        let mtime = try XCTUnwrap(attributes[.modificationDate] as? Date)
+        let size = try XCTUnwrap((attributes[.size] as? NSNumber)?.int64Value)
+        let scannedPath = try XCTUnwrap(
+            FileManager.default.contentsOfDirectory(at: convDir, includingPropertiesForKeys: nil).first
+        ).path
+        var cache = CostUsageScanCache(antigravityDBParserVersion: 3)
+        cache.store([CostUsageScanCache.ParsedEvent(
+            date: eventDate, model: "gemini-3-flash-a", input: 1_000, output: 400, cache: 0,
+            sessionId: "doubled"
+        )], for: scannedPath, mtime: mtime, size: size)
+        cache.save(homeDirectory: home.path, tool: .antigravity)
+
+        let snapshot = await CostUsageScanner.scan(tool: .antigravity, homeDirectory: home.path, now: now)
+        XCTAssertEqual(try XCTUnwrap(snapshot).allTimeTokens, 1_200)
+        XCTAssertEqual(
+            CostUsageScanCache.load(homeDirectory: home.path, tool: .antigravity).antigravityDBParserVersion,
+            CostUsageScanner.antigravityDBParserVersion
+        )
+    }
+
+    /// A `.pb` conversation the language server could not be asked about
+    /// was not read: the pass is incomplete, so a readable conversation's
+    /// part of the day is never taken for the whole of it by a correction.
+    func testUnreachableLanguageServerMakesThePassIncomplete() async throws {
+        let home = try makeTempHome()
+        defer { cleanup(home) }
+        defer { CostUsageScanner.antigravityTurnFetcherForTesting = nil }
+        let convDir = home
+            .appendingPathComponent(".gemini/antigravity/conversations", isDirectory: true)
+        try FileManager.default.createDirectory(at: convDir, withIntermediateDirectories: true)
+        let now = Date(timeIntervalSince1970: 1_779_434_500)
+        let base = UInt64(now.addingTimeInterval(-600).timeIntervalSince1970)
+        try writeAntigravityDB(at: convDir.appendingPathComponent("readable.db"), turns: [
+            TurnSpec(idx: 0, blob: encodeTurnBlob(seconds: base, input: 10, output: 5, cumulativeCache: 0))
+        ])
+        try Data([0x00, 0x01, 0x02]).write(to: convDir.appendingPathComponent("opaque.pb"))
+
+        CostUsageScanner.antigravityTurnFetcherForTesting = { _ in nil }
+        let unreachable = await CostUsageScanner.scan(tool: .antigravity, homeDirectory: home.path, now: now)
+        XCTAssertEqual(unreachable?.scanCoverage?.isComplete, false)
+
+        CostUsageScanner.antigravityTurnFetcherForTesting = { _ in [] }
+        let reachable = await CostUsageScanner.scan(tool: .antigravity, homeDirectory: home.path, now: now)
+        XCTAssertEqual(reachable?.scanCoverage?.isComplete, true)
     }
 
     func testScannerIgnoresUnrelatedExtensions() async throws {

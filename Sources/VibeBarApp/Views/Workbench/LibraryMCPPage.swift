@@ -15,7 +15,7 @@ struct LibraryMCPPage: View {
                     .buttonStyle(WorkbenchPillButtonStyle(prominent: true))
                 Spacer()
                 if model.isBusy { ProgressView().controlSize(.small) }
-                Button(L10n.Common.refresh) { Task { await model.refresh(.mcp) } }
+                Button(L10n.Common.refresh) { Task { await model.refresh(.mcp); await model.refresh(.provided) } }
                     .buttonStyle(WorkbenchPillButtonStyle())
             }.disabled(model.isBusy)
             LibraryMessage(message: model.message)
@@ -32,6 +32,7 @@ struct LibraryMCPPage: View {
                             LibraryStatusLabel(status: file.status, errorCode: file.errorCode)
                         }
                     }
+                    LibraryProvidedSection(density: density, items: model.providedServers)
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
         }
@@ -41,6 +42,7 @@ struct LibraryMCPPage: View {
         .task {
             model.message = nil
             await model.refresh(.mcp)
+            await model.refresh(.provided)
         }
     }
 

@@ -81,14 +81,14 @@ final class AgentLibraryResourceTests: XCTestCase {
         let files = try AgentLibraryFiles(homeDirectory: home)
         // The fixed MCP/instruction catalog is unchanged by the folder allowlist.
         XCTAssertEqual(files.allowed.count, 2 + AgentLibraryTarget.allCases.count
-                       + AgentLibraryTarget.allCases.compactMap(\.instructionRelativePath).count)
+                       + AgentLibraryTarget.allCases.compactMap(\.instructionRelativePath).count + AgentHookFormat.writable.count)
         XCTAssertTrue(files.isAllowed(".claude/agents/code-reviewer.md"))
         XCTAssertTrue(files.isAllowed(".codex/agents/code-reviewer.toml"))
         for bad in [".claude/agents/../settings.json", ".claude/agents/.hidden.md", ".claude/agents/a/b.md",
                     ".claude/agents/Upper.md", ".claude/agents/name.toml", ".codex/agents/name.md",
                     ".claude/agents/" + String(repeating: "a", count: 65) + ".md", ".claude/agents/-dash.md",
                     ".claude/agents/space name.md", ".claude/agents/.md", ".cursor/agents/x.md", ".gemini/commands/x.toml",
-                    ".codex/prompts/x.md", ".claude/settings.json", ".claude/agents"] {
+                    ".codex/prompts/x.md", ".claude/settings.local.json", ".claude/agents"] {
             XCTAssertFalse(files.isAllowed(bad), bad)
         }
     }
@@ -525,7 +525,8 @@ final class AgentLibraryResourceTests: XCTestCase {
         XCTAssertEqual(try text(".claude/settings.json"), before)
         XCTAssertFalse(exists(".vibebar"))
         let files = try AgentLibraryFiles(homeDirectory: home)
-        for (_, path) in AgentLibraryService.hookSources { XCTAssertFalse(files.isAllowed(path)) }
+        // Hook files are writable only as themselves, and only through a confirmed plan.
+        for (_, path) in AgentLibraryService.hookSources { XCTAssertTrue(files.hookPaths.contains(path)) }
         XCTAssertLessThanOrEqual(AgentLibraryService.redactHookText(String(repeating: "word ", count: 100)).count, 200)
     }
 

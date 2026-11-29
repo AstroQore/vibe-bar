@@ -69,6 +69,10 @@ public actor CostHistoryStore {
         /// `applyHistoryCorrectionsIfNeeded` (v3) and `mergeAndAugment`.
         /// `nil` when nothing is pending.
         var pendingRecentDayReplacements: [String]?
+        /// Tools whose whole retained history the next complete scan must
+        /// replace — see `applyHistoryCorrectionsIfNeeded` (v4) and
+        /// `mergeAndAugment`. `nil` when nothing is pending.
+        var pendingFullHistoryReplacements: [String]?
         var entries: [Entry]
 
         init(
@@ -76,17 +80,20 @@ public actor CostHistoryStore {
             calculationVersion: Int? = CostUsagePricing.calculationVersion,
             historyCorrectionVersion: Int? = CostHistoryStore.currentHistoryCorrectionVersion,
             pendingRecentDayReplacements: [String]? = nil,
+            pendingFullHistoryReplacements: [String]? = nil,
             entries: [Entry]
         ) {
             self.schemaVersion = schemaVersion
             self.calculationVersion = calculationVersion
             self.historyCorrectionVersion = historyCorrectionVersion
             self.pendingRecentDayReplacements = pendingRecentDayReplacements
+            self.pendingFullHistoryReplacements = pendingFullHistoryReplacements
             self.entries = entries
         }
 
         private enum CodingKeys: String, CodingKey {
-            case schemaVersion, calculationVersion, historyCorrectionVersion, pendingRecentDayReplacements, entries
+            case schemaVersion, calculationVersion, historyCorrectionVersion, pendingRecentDayReplacements
+            case pendingFullHistoryReplacements, entries
         }
 
         init(from decoder: Decoder) throws {
@@ -96,6 +103,9 @@ public actor CostHistoryStore {
             self.historyCorrectionVersion = try c.decodeIfPresent(Int.self, forKey: .historyCorrectionVersion)
             self.pendingRecentDayReplacements = try c.decodeIfPresent(
                 [String].self, forKey: .pendingRecentDayReplacements
+            )
+            self.pendingFullHistoryReplacements = try c.decodeIfPresent(
+                [String].self, forKey: .pendingFullHistoryReplacements
             )
             self.entries = try c.decode([Entry].self, forKey: .entries)
         }
@@ -145,7 +155,16 @@ public actor CostHistoryStore {
     /// those days, so the first complete Codex scan after this replaces the
     /// recent Codex days it re-derived (see `mergeAndAugment`). Older days
     /// are kept as they are.
-    private static let currentHistoryCorrectionVersion = 3
+    /// v4: three scanner corrections. Grok Build differenced the context
+    /// size instead of reading `turn_completed.usage`, and Mistral Vibe
+    /// dated a growing session at its last save, so one session landed on
+    /// two days. Their logs are kept for good, so the first complete scan
+    /// of each replaces every day of their retained history it covers (see
+    /// `mergeAndAugment`). AntiGravity counted output twice and differenced
+    /// its per-request cache read; it keeps only a few days of
+    /// conversations, so its recent days are replaced the way v3 replaces
+    /// Codex's. The v1/v2 AntiGravity drop is not repeated.
+    private static let currentHistoryCorrectionVersion = 4
 
     /// How far back a pending recent-day replacement reaches, counting
     /// today: the request ledger's detail window, so the cost cards and the
@@ -197,14 +216,17 @@ public actor CostHistoryStore {
 
     /// A one-time correction carried by a complete scan: from `fromKey` on,
     /// what the scan re-derived replaces what is stored.
-    private struct RecentDayReplacement {
-        /// First day key (inclusive) the replacement reaches.
+    private struct DayReplacement {
+        /// First day key (inclusive) the replacement reaches; `""` for a
+        /// whole-history replacement.
         let fromKey: String
         /// Day keys the scan read source files for. A day here that the
         /// series has nothing for was re-derived as empty, so its stored
         /// entry goes; a day missing here may have lost its source files
         /// and keeps what is stored.
         let coveredKeys: Set<String>
+        /// Which pending list this replacement clears.
+        let wholeHistory: Bool
     }
 
     /// With a `replacement`, a day from its `fromKey` on that the series
@@ -216,15 +238,22 @@ public actor CostHistoryStore {
         tool: ToolType,
         retentionDays: Int,
         dailyModels: [Date: [CostSnapshot.ModelBreakdown]],
-        replacement: RecentDayReplacement?
+        replacement: DayReplacement?
     ) {
         let replacingFrom = replacement?.fromKey
         var storage = load()
-        if replacement != nil {
-            // Cleared in the same write as the replacement it stands for.
+        if let replacement {
+            // Cleared in the same write as the replacement it stands for. A
+            // whole-history replacement covers the recent days too.
             storage.pendingRecentDayReplacements?.removeAll { $0 == tool.rawValue }
             if storage.pendingRecentDayReplacements?.isEmpty == true {
                 storage.pendingRecentDayReplacements = nil
+            }
+            if replacement.wholeHistory {
+                storage.pendingFullHistoryReplacements?.removeAll { $0 == tool.rawValue }
+                if storage.pendingFullHistoryReplacements?.isEmpty == true {
+                    storage.pendingFullHistoryReplacements = nil
+                }
             }
         }
         let toolKey = tool.rawValue
@@ -280,30 +309,38 @@ public actor CostHistoryStore {
     /// Merge a CostSnapshot's daily history with stored data and return a fresh
     /// snapshot whose totals reflect the max-merged daily series.
     ///
-    /// When a history correction left this tool pending
-    /// (`pendingRecentDayReplacements`) and the snapshot says its scan was
-    /// complete (`CostScanCoverage.isComplete`), the days within
-    /// `recentDayReplacementDays` that the scan covered are replaced once,
-    /// and the marker is cleared in the same write — so the correction is
-    /// applied exactly once, and re-applied (with the same result) only if
-    /// that write never reached disk. An incomplete scan, or one that says
-    /// nothing about its coverage, is max-merged and leaves the marker for
-    /// the next pass.
+    /// When a history correction left this tool pending and the snapshot
+    /// says its scan was complete (`CostScanCoverage.isComplete`), the
+    /// correction is applied once: for `pendingFullHistoryReplacements`
+    /// every covered day of the retained history is replaced, for
+    /// `pendingRecentDayReplacements` the covered days within
+    /// `recentDayReplacementDays`. The marker is cleared in the same write —
+    /// so the correction is applied exactly once, and re-applied (with the
+    /// same result) only if that write never reached disk. An incomplete
+    /// scan, or one that says nothing about its coverage, is max-merged and
+    /// leaves the marker for the next pass.
     public func mergeAndAugment(
         _ snapshot: CostSnapshot,
         retentionDays: Int = CostDataSettings.defaultRetentionDays
     ) -> CostSnapshot {
-        var replacement: RecentDayReplacement?
-        if load().pendingRecentDayReplacements?.contains(snapshot.tool.rawValue) == true,
-           let coverage = snapshot.scanCoverage, coverage.isComplete {
-            let today = calendar.startOfDay(for: snapshot.updatedAt)
-            let start = calendar.date(
-                byAdding: .day, value: -(Self.recentDayReplacementDays - 1), to: today
-            ) ?? today
-            replacement = RecentDayReplacement(
-                fromKey: dateFormatter.string(from: start),
-                coveredKeys: Set(coverage.coveredDays.map { dateFormatter.string(from: $0) })
-            )
+        var replacement: DayReplacement?
+        let storage = load()
+        let toolKey = snapshot.tool.rawValue
+        if let coverage = snapshot.scanCoverage, coverage.isComplete {
+            let coveredKeys = Set(coverage.coveredDays.map { dateFormatter.string(from: $0) })
+            if storage.pendingFullHistoryReplacements?.contains(toolKey) == true {
+                replacement = DayReplacement(fromKey: "", coveredKeys: coveredKeys, wholeHistory: true)
+            } else if storage.pendingRecentDayReplacements?.contains(toolKey) == true {
+                let today = calendar.startOfDay(for: snapshot.updatedAt)
+                let start = calendar.date(
+                    byAdding: .day, value: -(Self.recentDayReplacementDays - 1), to: today
+                ) ?? today
+                replacement = DayReplacement(
+                    fromKey: dateFormatter.string(from: start),
+                    coveredKeys: coveredKeys,
+                    wholeHistory: false
+                )
+            }
         }
         mergeSeries(
             snapshot.dailyHistory,
@@ -675,6 +712,22 @@ public actor CostHistoryStore {
             var pending = storage.pendingRecentDayReplacements ?? []
             if !pending.contains(ToolType.codex.rawValue) { pending.append(ToolType.codex.rawValue) }
             storage.pendingRecentDayReplacements = pending
+        }
+        // v4: Grok Build and Mistral Vibe rebuild their whole history from
+        // their logs; AntiGravity its recent days. Nothing is dropped here.
+        if applied < 4 {
+            var full = storage.pendingFullHistoryReplacements ?? []
+            for tool in [ToolType.grok, .mistralVibe] where !full.contains(tool.rawValue) {
+                full.append(tool.rawValue)
+            }
+            storage.pendingFullHistoryReplacements = full
+            // A file that took v1/v2 rebuilt AntiGravity from scratch already
+            // under the old reader; only its recent days need the new one.
+            var recent = storage.pendingRecentDayReplacements ?? []
+            if !recent.contains(ToolType.antigravity.rawValue) {
+                recent.append(ToolType.antigravity.rawValue)
+            }
+            storage.pendingRecentDayReplacements = recent
         }
         storage.historyCorrectionVersion = Self.currentHistoryCorrectionVersion
         return true

@@ -1,8 +1,9 @@
 import SwiftUI
 import VibeBarCore
 
-/// Subagents and slash commands kept once in the Library and written into
-/// each agent's own folder, plus a read-only list of the agents' hooks. Every
+/// Subagents, slash commands and hooks kept once in the Library and written
+/// into each agent's own files (hooks only after an explicit confirmation),
+/// plus a read-only list of the hooks already in the agents' files. Every
 /// list is drawn from inventories the model reads off the main thread and
 /// groups once per change.
 struct LibraryResourcesPage: View {
@@ -41,6 +42,9 @@ struct LibraryResourcesPage: View {
                     Button(kind == .subagent ? LibraryResourceCopy.newSubagent : LibraryResourceCopy.newCommand) {
                         model.beginNewResource(kind)
                     }.buttonStyle(WorkbenchPillButtonStyle(prominent: true))
+                } else {
+                    Button(LibraryResourceCopy.newHook) { model.beginNewHook() }
+                        .buttonStyle(WorkbenchPillButtonStyle(prominent: true))
                 }
                 Button(L10n.Common.refresh) { Task { await refresh() } }
                     .buttonStyle(WorkbenchPillButtonStyle())
@@ -55,6 +59,19 @@ struct LibraryResourcesPage: View {
         .padding(.horizontal, density.popoverPaddingH).padding(.vertical, density.popoverPaddingV)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .sheet(item: $model.resourceEditor) { draft in LibraryResourceDefinitionEditor(draft: draft, model: model) }
+        .sheet(item: $model.hookEditor) { draft in LibraryHookEditor(draft: draft, model: model) }
+        .sheet(item: $model.hookPlan) { plan in LibraryHookPlanSheet(plan: plan, model: model) }
+        .confirmationDialog(
+            model.pendingHookDelete.map { LibraryResourceCopy.confirmDeleteHook(name: $0.definition.name) } ?? "",
+            isPresented: Binding(get: { model.pendingHookDelete != nil },
+                                 set: { if !$0 { model.pendingHookDelete = nil } }),
+            titleVisibility: .visible
+        ) {
+            if let group = model.pendingHookDelete {
+                Button(L10n.Common.delete, role: .destructive) { model.deleteHook(group) }
+                Button(L10n.Common.cancel, role: .cancel) { model.pendingHookDelete = nil }
+            }
+        }
         .confirmationDialog(
             model.pendingResourceDelete.map { LibraryResourceCopy.confirmDelete(name: $0.definition.name) } ?? "",
             isPresented: Binding(get: { model.pendingResourceDelete != nil },
@@ -74,6 +91,7 @@ struct LibraryResourcesPage: View {
 
     private func refresh() async {
         await model.refresh(.resources)
+        await model.refresh(.hookLibrary)
         await model.refresh(.hooks)
     }
 
@@ -168,6 +186,8 @@ struct LibraryResourcesPage: View {
 
     @ViewBuilder
     private var hooks: some View {
+        LibraryHooksSection(density: density, model: model)
+        Text(LibraryResourceCopy.foundInAgents).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
         Text(LibraryResourceCopy.hooksReadOnly).font(.caption).foregroundStyle(.secondary)
         if model.hooks?.entries.isEmpty == true {
             CardShell(density: density) { Text(LibraryResourceCopy.emptyHooks).foregroundStyle(.secondary) }

@@ -615,14 +615,6 @@ final class SkillsManagerModel: ObservableObject {
         SkillCopiesDetailModel(service: service)
     }
 
-    /// Installs a built-in into the shared library with no harness enabled.
-    func copyToShared(_ copy: SkillCopy) {
-        perform(BusyKey.copy(copy)) { [self] in
-            let installed = try await service.copyToShared(copy)
-            toast = L10n.Workbench.Skills.Toast.copiedToShared(skill: installed.name)
-        }
-    }
-
     // MARK: - Discovery
 
     var isDiscovering: Bool { isBusy(BusyKey.discover) }

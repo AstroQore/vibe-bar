@@ -233,8 +233,12 @@ including links to repository folders, with their source and agent availability.
 Its **MCP servers** tab edits native definitions and shares them with selected
 agents; **AGENTS.md** shows and edits shared instruction sources and their
 links. **Agents & commands** keeps subagents and slash commands once and writes
-them into each selected agent's own folder, and lists each agent's hooks
-read-only. Changes use revision checks, ownership checks, and local backups.
+them into each selected agent's own folder; hooks are shared the same way but
+only after a confirmation that shows the exact command for every agent.
+Instruction files can carry a marked block Vibe Bar manages while the rest
+stays yours, and skills and MCP servers that agents load from their own
+plugins are listed read-only. Changes use revision checks, ownership checks,
+and local backups.
 See [Agent Library](docs/agent-library.md) for the supported operations.
 
 ![Skills: one row per skill, a toggle per harness, and the install, import and discover actions](docs/screenshots/workbench-skills-light.png)
@@ -317,6 +321,20 @@ Everything agents can reach is read-only except an opt-in "refresh my quota"
 tool and an opt-in skill installer; credentials are never exposed and emails
 are masked. The socket is created `0600` inside the `0700` `~/.vibebar/`,
 is never bound to a network interface, and is removed when Vibe Bar quits.
+
+## Shared memory (Obsidian)
+
+Vibe Bar can serve one Obsidian vault as the long-term memory of every agent
+on this Mac. You pick a vault Obsidian already knows on the Workbench's
+**Memory** page; Vibe Bar indexes it under `~/.vibebar/memory/` and answers
+`memory.context`, `memory.search`, `memory.read` and `memory.review` over the
+same MCP socket. With **Allow agents to write memory** switched on (off by
+default), `memory.save`, `verify`, `supersede` and `forget` record what agents
+learn: secrets are refused, a fact already in the vault gains evidence instead
+of a duplicate, a correction supersedes rather than deletes, and nothing is
+ever deleted. Notes stay plain Markdown you read and edit in Obsidian, and
+every result links back to it. The format is specified in
+[docs/memory-engine.md](docs/memory-engine.md).
 
 ## Remote machines
 
@@ -578,6 +596,7 @@ audit metadata only. Derived state stays under:
 ├── remote_usage.sqlite3
 ├── cost_history.json
 ├── eink_state.json
+├── memory/             (index, usage counts and state per bound vault)
 ├── model_usage.json
 ├── quota_alert_state.json
 └── mcp.sock            (only while the app runs, mode 0600)
@@ -594,10 +613,19 @@ audit metadata only. Derived state stays under:
 - The Library writes only the selected MCP entries in its supported native
   config files, selected global instruction files or owned links, and
   subagent or slash-command files in the agents' own folders that it created or
-  you adopted (never a file you changed; hooks are only listed). It
+  you adopted (never a file you changed), hook entries it wrote after you
+  confirmed the exact command, and its own marked blocks in instruction
+  files. It
   preserves unrelated fields and stores private, owner-only backups under
   `~/.vibebar/agent_library/`. Inventory is read-only and does not start MCP
   servers; linked skill source trees remain under their existing owner.
+- Shared memory reads only the Obsidian vault you bind (and Obsidian's vault
+  list, to offer it). It writes into that vault only: new notes under
+  `notes/`, front-matter fields of a note a tool call named, the marked block
+  of a hub, `_system/BRIEF.md` and each segregated domain's `_BRIEF.md`,
+  `_system/memory.json`, and the views when you initialise an empty vault —
+  never `.obsidian/` or any other dot-folder, never through a symbolic link,
+  and agents' writes only while you allow them. Note text is never logged.
 - Vibe Bar-owned cookies and provider secrets live inside one versioned
   Keychain Vault, not one prompt-generating item per secret.
 - E-ink displays are the only feature that sends your quota or usage figures
@@ -638,7 +666,7 @@ Vibe Bar intentionally runs **without the App Sandbox**: browser-cookie
 import and the local AntiGravity language-server probe require capabilities
 the sandbox blocks. The app is open source and reads only the provider inputs
 it needs; local writes stay under `~/.vibebar/`, the Keychain Vault and the
-explicit Skills and Library allowlists above, and what it sends out is the short, itemized
+explicit Skills, Library and shared-memory allowlists above, and what it sends out is the short, itemized
 list above. See
 [AGENTS.md](AGENTS.md#6-home-directory-and-why-we-no-longer-sandbox) for the
 full trade-off.
