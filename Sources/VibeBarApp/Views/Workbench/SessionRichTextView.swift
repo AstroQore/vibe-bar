@@ -20,6 +20,11 @@ struct SessionRichTextView: NSViewRepresentable {
     var maximumLines = 0
     /// The context menu's "copy all" item.
     var copyTitle: String
+    /// A search term to tint, with the tint. Applied as layout-manager
+    /// temporary attributes, so the cached attributed string is never
+    /// rebuilt; recomputed only when the term or the text changes.
+    var highlight: String? = nil
+    var highlightColor: NSColor = .findHighlightColor
     var copy: (String) -> Void
 
     func makeNSView(context: Context) -> SessionTextView {
@@ -32,6 +37,7 @@ struct SessionRichTextView: NSViewRepresentable {
 
     func updateNSView(_ view: SessionTextView, context: Context) {
         view.show(attributed, maximumLines: maximumLines)
+        view.highlight(highlight, color: highlightColor)
         view.copyTitle = copyTitle
         let source = text.source
         let copy = self.copy
@@ -57,6 +63,7 @@ final class SessionTextView: NSTextView {
     var copyAll: (() -> Void)?
     var copyTitle = ""
     private var shown: NSAttributedString?
+    private var highlighted: (query: String, color: NSColor)?
     private var maximumLines = 0
     private var sizes: [CGFloat: CGSize] = [:]
 
@@ -105,6 +112,33 @@ final class SessionTextView: NSTextView {
         textContainer?.lineBreakMode = maximumLines > 0 ? .byTruncatingTail : .byWordWrapping
         textStorage?.setAttributedString(text)
         sizes.removeAll(keepingCapacity: true)
+        if highlighted != nil {
+            // New text: the old tint's ranges mean nothing in it.
+            clearHighlight()
+            highlighted = nil
+        }
+    }
+
+    /// Tint every occurrence of `query` (bounded by
+    /// `SessionSearchHighlight`). Temporary attributes draw without touching
+    /// the text storage, so the measured sizes stay valid.
+    func highlight(_ query: String?, color: NSColor) {
+        if highlighted?.query == query, highlighted?.color == color { return }
+        if query == nil, highlighted == nil { return }
+        clearHighlight()
+        guard let query, let manager = layoutManager, let storage = textStorage else {
+            highlighted = nil
+            return
+        }
+        highlighted = (query, color)
+        for range in SessionSearchHighlight.ranges(in: storage.string as NSString, query: query) {
+            manager.addTemporaryAttribute(.backgroundColor, value: color, forCharacterRange: range)
+        }
+    }
+
+    private func clearHighlight() {
+        guard let manager = layoutManager, let storage = textStorage, storage.length > 0 else { return }
+        manager.removeTemporaryAttribute(.backgroundColor, forCharacterRange: NSRange(location: 0, length: storage.length))
     }
 
     /// The size the text takes at `width`, laid out once per width.

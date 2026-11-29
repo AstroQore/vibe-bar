@@ -81,8 +81,30 @@ final class SessionManagerModel: ObservableObject {
         let matchedSeq: Int?
         let matchedRelated: SessionSummary?
         let reviewCount: Int
+        /// Where the session sits, project-wise, decided once when the row
+        /// is built (`SessionProjectScope`) — never per render.
+        let project: ProjectBucket
 
         var id: String { summary.id }
+
+        init(
+            summary: SessionSummary,
+            snippet: String?,
+            matchedSeq: Int?,
+            matchedRelated: SessionSummary?,
+            reviewCount: Int,
+            signals: SessionProjectlessSignals? = nil
+        ) {
+            self.summary = summary
+            self.snippet = snippet
+            self.matchedSeq = matchedSeq
+            self.matchedRelated = matchedRelated
+            self.reviewCount = reviewCount
+            self.project = SessionManagerModel.projectBucket(
+                for: summary,
+                signals: signals ?? SessionProjectlessSignalsCache.shared.current
+            )
+        }
     }
 
     /// Which project a list row groups under.
@@ -93,6 +115,9 @@ final class SessionManagerModel: ObservableObject {
     /// language, so the old wording would sit in the headings until the next
     /// scan. `.named` holds the directory's own last component, which is not
     /// copy and is never translated.
+    ///
+    /// `.projectless` is a session its harness started outside any project;
+    /// `.noProject` is one that recorded no working directory at all.
     enum ProjectBucket: Hashable, Sendable {
         case named(String)
         case noProject
@@ -109,9 +134,15 @@ final class SessionManagerModel: ObservableObject {
         var title: String {
             switch self {
             case let .named(name): name
-            case .noProject:       L10n.Workbench.Sessions.Project.none
-            case .projectless:     L10n.Workbench.Sessions.Project.projectless
+            case .noProject:       SessionPageStrings.projectNone
+            case .projectless:     SessionPageStrings.projectOutside
             }
+        }
+
+        /// The folder a row's chip and the masthead show: a named project's
+        /// own name, "outside projects", or nothing for no folder at all.
+        var chipTitle: String? {
+            self == .noProject ? nil : title
         }
     }
 
@@ -151,6 +182,9 @@ final class SessionManagerModel: ObservableObject {
     @Published private(set) var labelHits: [SessionSummary] = [] {
         didSet { refreshRows() }
     }
+    /// The current search stopped at its ceiling (`labelHitLimit`) in the
+    /// index or in the label scan, so more sessions may match.
+    @Published private(set) var isSearchCapped = false
     @Published private(set) var indexProgress: SessionIndexRefreshCoordinator.Progress?
     @Published private(set) var isIndexAvailable = true
     @Published private(set) var isBuildingIndex = false
@@ -326,6 +360,10 @@ final class SessionManagerModel: ObservableObject {
     /// query — the review counts and the harness chip counts — is fetched
     /// once per value of this rather than on every filter change.
     @Published private(set) var indexGeneration: UInt64 = 0
+    /// Bumped when the projectless signals (`SessionProjectlessSignalsCache`)
+    /// changed, which re-derives every row's project.
+    @Published private(set) var projectScopeGeneration: UInt64 = 0
+    private var projectScopeTask: Task<Void, Never>?
     private var indexDerivedGeneration: UInt64?
     /// Parent rows already resolved for auto-review hits, valid for one
     /// `indexGeneration`.
@@ -351,6 +389,16 @@ final class SessionManagerModel: ObservableObject {
     /// one sitting, and the filters and full-text search are the way to reach
     /// the rest.
     static let maximumLoadedSummaries = 2_000
+    /// What one search returns at most, from the index and from the label
+    /// scan each.
+    static var searchResultLimit: Int { labelHitLimit }
+
+    /// Whether the index holds any listed session at all, filters aside —
+    /// the difference between "nothing on this Mac" and "nothing in this
+    /// date range or folder".
+    var indexHasSessions: Bool {
+        harnessCounts.values.contains { $0 > 0 }
+    }
 
     var hasMoreSummaries: Bool {
         summaries.count < min(totalSessionCount, Self.maximumLoadedSummaries)
@@ -428,6 +476,7 @@ final class SessionManagerModel: ObservableObject {
     // MARK: - Lifecycle
 
     func activate() {
+        refreshProjectScope()
         guard indexUpdates == nil, let refreshes = index.refreshes else { return }
         indexGeneration = refreshes.state.generation
         parentSummaryCache.removeAll(keepingCapacity: true)
@@ -453,6 +502,7 @@ final class SessionManagerModel: ObservableObject {
         if isBuildingIndex != building { isBuildingIndex = building }
         guard indexGeneration != state.generation else { return }
         indexGeneration = state.generation
+        refreshProjectScope()
         parentSummaryCache.removeAll(keepingCapacity: true)
         reloadSummaryPage(reset: true, preservingLoadedRows: true)
         rerunSearch()
@@ -493,6 +543,22 @@ final class SessionManagerModel: ObservableObject {
 
         isLoadingTranscript = false
         isPreparingRows = false
+    }
+
+    /// Re-read the harness settings the projectless decision uses, off the
+    /// main actor; a stat of four files when nothing changed.
+    private func refreshProjectScope() {
+        guard projectScopeTask == nil else { return }
+        projectScopeTask = Task { [weak self] in
+            let changed = await Task.detached(priority: .utility) {
+                SessionProjectlessSignalsCache.shared.refresh()
+            }.value
+            guard let self else { return }
+            self.projectScopeTask = nil
+            guard changed else { return }
+            self.projectScopeGeneration &+= 1
+            self.refreshRows()
+        }
     }
 
     // MARK: - Index
@@ -641,6 +707,7 @@ final class SessionManagerModel: ObservableObject {
             relatedHitByParent = [:]
             hits = []
             labelHits = []
+            if isSearchCapped { isSearchCapped = false }
             return
         }
         searchTask = Task { [weak self] in
@@ -691,6 +758,8 @@ final class SessionManagerModel: ObservableObject {
         let labelled = await labels
         guard !Task.isCancelled, generation == searchGeneration else { return }
         if labelHits != labelled { labelHits = labelled }
+        let capped = found.count >= Self.labelHitLimit || labelled.count >= Self.labelHitLimit
+        if isSearchCapped != capped { isSearchCapped = capped }
 
         // Resolve every Auto Review child to its parent in one hop, then fold
         // — the same rule `sessions.search` applies (`SessionVisibleRows`).
@@ -819,7 +888,8 @@ final class SessionManagerModel: ObservableObject {
             harnessFilter: harnessFilter,
             since: dateRange.start(),
             sortOrder: sortOrder,
-            groupByProject: groupByProject
+            groupByProject: groupByProject,
+            signals: SessionProjectlessSignalsCache.shared.current
         )
         isPreparingRows = true
         rowsTask = Task { [weak self] in
@@ -850,6 +920,7 @@ final class SessionManagerModel: ObservableObject {
         let since: Date?
         let sortOrder: SortOrder
         let groupByProject: Bool
+        let signals: SessionProjectlessSignals
     }
 
     private struct RowOutput: Sendable {
@@ -866,6 +937,7 @@ final class SessionManagerModel: ObservableObject {
     /// before the character appeared in the field.
     private nonisolated static func buildRows(_ input: RowInput) async -> RowOutput {
         await Task.detached(priority: .userInitiated) {
+            let signals = input.signals
             // Both kinds of hit, together: what the index found inside
             // sessions (with a snippet), then every loaded row whose own
             // label matches and the index did not already return. Full-text
@@ -878,7 +950,8 @@ final class SessionManagerModel: ObservableObject {
                     snippet: $0.snippet,
                     matchedSeq: $0.matchedSeq,
                     matchedRelated: input.relatedHitByParent[$0.summary.id],
-                    reviewCount: input.reviewCounts[$0.summary.sessionID] ?? 0
+                    reviewCount: input.reviewCounts[$0.summary.sessionID] ?? 0,
+                    signals: signals
                 )
             }
             let hitIDs = Set(hitRows.map(\.id))
@@ -890,7 +963,8 @@ final class SessionManagerModel: ObservableObject {
                         snippet: nil,
                         matchedSeq: nil,
                         matchedRelated: nil,
-                        reviewCount: input.reviewCounts[$0.sessionID] ?? 0
+                        reviewCount: input.reviewCounts[$0.sessionID] ?? 0,
+                        signals: signals
                     )
                 }
             let base = hitRows + labelRows
@@ -908,7 +982,7 @@ final class SessionManagerModel: ObservableObject {
         var order: [ProjectBucket] = []
         var buckets: [ProjectBucket: [Row]] = [:]
         for row in rows {
-            let key = projectBucket(for: row.summary)
+            let key = row.project
             if buckets[key] == nil {
                 buckets[key] = []
                 order.append(key)
@@ -923,49 +997,21 @@ final class SessionManagerModel: ObservableObject {
         return .named(URL(fileURLWithPath: projectDir).lastPathComponent)
     }
 
-    nonisolated static func projectBucket(for summary: SessionSummary) -> ProjectBucket {
-        if summary.provider == .codex, isGeneratedProjectlessPath(summary.projectDir) {
-            return .projectless
+    /// The one decision, made in Core (`SessionProjectScope`) against the
+    /// harness signals read off the main actor.
+    nonisolated static func projectBucket(
+        for summary: SessionSummary,
+        signals: SessionProjectlessSignals = SessionProjectlessSignalsCache.shared.current
+    ) -> ProjectBucket {
+        switch SessionProjectScope.placement(for: summary, signals: signals) {
+        case let .project(directory): projectBucket(directory)
+        case .projectless: .projectless
+        case .unknown: .noProject
         }
-        if isClaudeScratchWorkspacePath(summary.projectDir) {
-            return .projectless
-        }
-        return projectBucket(summary.projectDir)
     }
 
     nonisolated static func projectTitle(for summary: SessionSummary) -> String {
         projectBucket(for: summary).title
-    }
-
-    /// Codex Desktop creates a dated scratch cwd for a projectless task. The
-    /// state database has no `project_id` column, so this stable path shape is
-    /// the only on-disk distinction; the real cwd remains available in Details
-    /// and resume commands.
-    nonisolated static func isGeneratedProjectlessPath(_ path: String?) -> Bool {
-        guard let path else { return false }
-        let components = URL(fileURLWithPath: path).standardizedFileURL.pathComponents
-        guard let codex = components.lastIndex(of: "Codex"), components.count == codex + 3 else {
-            return false
-        }
-        let date = components[codex + 1].split(separator: "-", omittingEmptySubsequences: false)
-        return date.count == 3 && date[0].count == 4 && date[1].count == 2 && date[2].count == 2
-            && date.allSatisfy { Int($0) != nil }
-    }
-
-    /// Claude Desktop and Cowork open a projectless task in a scratch
-    /// workspace under the app's own support directory —
-    /// `Claude/scratch-workspaces/<workspace>/<task>/scratch-<date>-<id>` —
-    /// the same idea as Codex's dated scratch cwd. The path is what the
-    /// session records as its cwd, and it is nobody's project.
-    nonisolated static func isClaudeScratchWorkspacePath(_ path: String?) -> Bool {
-        guard let path else { return false }
-        let components = URL(fileURLWithPath: path).standardizedFileURL.pathComponents
-        guard let support = components.firstIndex(of: "Application Support"),
-              components.count > support + 2,
-              components[support + 1] == "Claude",
-              components[support + 2] == "scratch-workspaces"
-        else { return false }
-        return true
     }
 
     /// The loaded page filtered in memory — instant, on every keystroke —
@@ -1028,7 +1074,7 @@ final class SessionManagerModel: ObservableObject {
             // Key first, compare second: a localized comparison inside the
             // predicate would re-derive both project names on every swap.
             return rows
-                .map { (key: Self.projectTitle(for: $0.summary), row: $0) }
+                .map { (key: $0.project.title, row: $0) }
                 .sorted {
                     if $0.key != $1.key {
                         return $0.key.localizedStandardCompare($1.key) == .orderedAscending
@@ -1268,6 +1314,29 @@ final class SessionManagerModel: ObservableObject {
             selection: selectionRequest,
             headByteLimit: SessionIndexingBounds.viewerHeadParseByteLimit
         ), force: true)
+    }
+
+    /// The raw transcript an export of `summary` covers: the one on screen
+    /// when it is this session's (so the export matches what was loaded,
+    /// "Load entire transcript" included), else a read under the same head
+    /// bound the Raw view applies. Nil when it cannot be read.
+    func transcriptForExport(
+        _ summary: SessionSummary
+    ) async -> (document: TranscriptDocument, truncation: TranscriptTruncation?)? {
+        if transcriptSubject?.id == summary.id, let transcript {
+            return (transcript, transcriptTruncation)
+        }
+        guard let adapter = registry.adapter(for: summary.provider) else { return nil }
+        let parsed = await Self.parse(
+            adapter: adapter,
+            url: URL(fileURLWithPath: summary.sourcePath),
+            related: [],
+            focus: SessionTranscriptMerge.Focus(),
+            headByteLimit: SessionIndexingBounds.viewerHeadParseByteLimit,
+            scratchDirectory: VibeBarLocalStore.sessionIndexScratchDirectoryURL(homeDirectory: homeDirectory)
+        )
+        guard !Task.isCancelled, let document = parsed.document else { return nil }
+        return (document, parsed.truncation)
     }
 
     /// A Codex session's Auto Review rollouts and their count, for the

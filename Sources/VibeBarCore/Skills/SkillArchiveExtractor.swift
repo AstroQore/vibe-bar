@@ -148,6 +148,23 @@ public struct SkillArchiveExtractor {
         return written
     }
 
+    /// The commit a GitHub archive was cut from, read from the zip's global
+    /// comment, where `git archive` stores it. `nil` for any other comment —
+    /// only a bare 40- or 64-character lowercase hex id is accepted, so a
+    /// crafted comment can never become anything but "unknown".
+    public static func commitID(ofArchiveAt zipFileURL: URL) -> String? {
+        guard
+            let data = try? Data(contentsOf: zipFileURL, options: [.mappedIfSafe]),
+            case let reader = ByteReader(data: data),
+            let eocd = locateEndOfCentralDirectory(reader),
+            let length = try? Int(reader.u16(eocd + 20)),
+            length > 0, length <= 128,
+            let bytes = try? reader.slice(eocd + 22, length),
+            let comment = String(data: bytes, encoding: .ascii)
+        else { return nil }
+        return SkillUpstreamCommit.normalized(comment)
+    }
+
     // MARK: - Central directory
 
     struct Entry {

@@ -190,6 +190,17 @@ controls that stay fast on transcripts with tens of thousands of lines;
 **Open** hands the session back to its own CLI (`claude --resume`,
 `codex resume`, `grok --resume`, `agy --conversation`).
 
+A session its harness started outside any project — a Codex chat in its
+"Folder for chats outside projects", a Claude Desktop scratch workspace, an
+AntiGravity "Outside of Project" conversation — is grouped as *Outside
+projects*, read from each harness's own settings rather than guessed from a
+folder name. Picking a full-text hit opens the conversation on the message
+that matched, marked and with the term highlighted, and the find bar walks
+the session's other matches. **Export Markdown…** in a session's More menu
+saves it (whole conversation with tool calls, or messages only; thinking
+summaries optional) to a file you choose, and **Copy as Markdown** puts the
+same text on the clipboard.
+
 ![Sessions: the session list on the left, an open transcript with tool calls on the right](docs/screenshots/workbench-sessions-light.png)
 
 <details>
@@ -212,7 +223,10 @@ show a pause badge, while a skill still visible through another compatibility
 root shows a link badge instead of a false “off”. Right-click a harness dot to
 choose native enable/disable or projection removal. Install from a ZIP, adopt
 skills a CLI already has, discover more from a repository, and back up before
-anything is replaced.
+anything is replaced. **Check Updates** asks GitHub whether the repositories
+your skills came from have moved; an update always waits for your click, and a
+skill you edited locally is never overwritten without an explicit "Update
+Anyway" that backs your copy up first.
 
 The Workbench **Library** also shows shared skills added by other tools,
 including links to repository folders, with their source and agent availability.
@@ -569,6 +583,8 @@ audit metadata only. Derived state stays under:
 - CLI credential and session files are read-only inputs. The one exception
   is whole-session deletion from the Workbench's Sessions page, performed
   only at your explicit request and never editing a session file's contents.
+  Exporting a session as Markdown writes only the file you pick in the save
+  panel.
 - The Skills manager writes to `~/.agents/skills/`, six managed harness skill
   roots, and the narrow native skill fields in Codex/Claude/Gemini/Grok/Muse
   Code/Mistral Vibe user config. Every config patch is backed up under `~/.vibebar/skill_backups/`.
@@ -586,7 +602,11 @@ audit metadata only. Derived state stays under:
   Keychain Vault; `eink_state.json` holds a hash of what was last drawn and
   the panel's last reported status.
 - The other things Vibe Bar sends out are narrow and each is yours to start:
-  a Skills search sends your query to `skills.sh`; enrolling a remote machine
+  a Skills search sends your query to `skills.sh`; Check Updates (or the
+  opt-in, off-by-default daily check) asks `api.github.com` and `github.com`
+  which commit each installed skill's repository is at and downloads only the
+  archives that moved, sending the repository name and branch and nothing
+  else; enrolling a remote machine
   posts its name and public keys; remote sync posts acknowledgement cursors to
   the Relay, which cannot read the payloads it carries. Provider refreshes
   send your own credentials to the providers you configured, and nothing else.

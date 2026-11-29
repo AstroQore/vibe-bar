@@ -25,6 +25,14 @@ when to read a real home and expose a mutation to the user.
 | Cursor | `.cursor/mcp.json`, `mcpServers` | No verified file; unsupported |
 | Gemini CLI | `.gemini/settings.json`, `mcpServers` | `.gemini/GEMINI.md` |
 | Grok Build | `.grok/config.toml`, `mcp_servers` tables | Uses Claude compatibility; no separate file |
+| Antigravity | `.gemini/config/mcp_config.json`, `mcpServers` | Reads Gemini CLI's `.gemini/GEMINI.md`; no separate file |
+
+Antigravity's MCP file is shared by the desktop app and the `agy` CLI. The
+legacy `.gemini/antigravity/mcp_config.json` is outside the allowlist: it is
+neither read nor written, and a link to it is refused. `.gemini/GEMINI.md`
+stays a single Gemini CLI row with a single receipt;
+`AgentLibraryTarget.instructionHost` / `instructionReaders` let the UI say
+that Antigravity reads it too, without a second path, write or receipt.
 
 The canonical shared instruction file is `.agents/AGENTS.md`.
 Codex's non-empty `.codex/AGENTS.override.md` is reported as a higher
@@ -121,9 +129,14 @@ read receipts rather than resurrecting an earlier snapshot.
 MCP projection receipts store source, target, name and content fingerprint
 under `.vibebar/agent_library/mcp_projections.json`; they contain no command,
 environment or header payload. Conversion uses native fields: Codex
-`http_headers`, Grok/Claude/Cursor `headers`, Gemini HTTP `httpUrl`,
-Gemini SSE `url`, and explicit `type = "sse"` for Grok. Codex SSE is
-refused. Grok's confirmed server-name rules apply to new definitions and
+`http_headers`, Grok/Claude/Cursor/Antigravity `headers`, Gemini HTTP
+`httpUrl`, Gemini SSE `url`, and explicit `type = "sse"` for Grok. Codex SSE is
+refused. Antigravity has no `type` field and no SSE: its remote `url` is
+Streamable HTTP. The legacy `serverUrl` is read as the same URL (both keys
+with different values are ambiguous and read-only), a write always emits
+`url` and drops `serverUrl`, and an SSE definition is refused as
+`unsupportedTransport` — reported up front in `unsupportedTargets` — rather
+than written as HTTP. Grok's confirmed server-name rules apply to new definitions and
 sharing; invalid existing rows remain readable and deletable.
 
 Equal-semantics fields `enabled`, `startup_timeout_sec` and
@@ -131,6 +144,21 @@ Equal-semantics fields `enabled`, `startup_timeout_sec` and
 `enabled = false` is refused for targets without a verified equivalent;
 `enabled = true` may map to their default. Other target-specific metadata
 has no assumed meaning and cannot be silently dropped during conversion.
+
+Claude Code rewrites `.claude.json` whole and serialises its own saves with
+a proper-lockfile lock: a directory at the file's real path plus `.lock`,
+taken with `mkdir`, touched while held and removed with `rmdir`, and
+considered abandoned after 10 seconds without a touch. `ClaudeConfigLock`
+takes the same lock around every `.claude.json` write and restore, so the
+final re-read, revision check, backup and atomic rename cannot interleave
+with a Claude Code save. It polls every 100 ms for up to 5 seconds, takes over
+a stale directory, touches its own every 2 seconds, removes only the
+directory it made (by device and inode) and fails with `targetBusy` on
+timeout without writing. A missing parent folder means there is no lock to
+wait for. The lock sits beside the resolved, allowlisted file after the
+same ancestor checks, a link standing in its place is never followed or
+removed, and no other target takes a lock. The wait blocks only the
+`AgentLibraryService` actor, never the main thread.
 
 Selected targets are processed individually. Results report changed targets,
 unchanged targets, per-target error codes and backups. A partial failure
@@ -183,6 +211,10 @@ Native contracts checked on 2026-09-30:
 - [Cursor SDK configuration](https://cursor.com/docs/sdk/typescript) and
   [native MCP settings](https://prod.cursor.com/help/customization/mcp):
   URL/header definitions, with SDK transport declarations preserved.
+- Antigravity 2.36.0 and the `agy` CLI 1.5.20, checked locally on
+  2026-11-30: one `.gemini/config/mcp_config.json` for both, `url` as
+  Streamable HTTP with `serverUrl` still accepted, no SSE, and
+  `.gemini/GEMINI.md` as the global rules file.
 - [Codex global instructions](https://learn.chatgpt.com/docs/agent-configuration/agents-md):
   non-empty override precedence.
 

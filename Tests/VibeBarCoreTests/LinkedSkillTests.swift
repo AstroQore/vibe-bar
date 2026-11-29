@@ -99,7 +99,8 @@ final class LinkedSkillTests: XCTestCase {
         let url = VibeBarLocalStore.skillsStoreURL(homeDirectory: home.path)
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
         XCTAssertEqual(object["schemaVersion"] as? Int, SkillsStore.currentSchemaVersion)
-        XCTAssertEqual(SkillsStore.currentSchemaVersion, 2)
+        // Links arrived in version 2; later versions only add optional keys.
+        XCTAssertGreaterThanOrEqual(SkillsStore.currentSchemaVersion, 2)
         let row = try XCTUnwrap((object["skills"] as? [[String: Any]])?.first)
         XCTAssertEqual((row["link"] as? [String: Any])?["target"] as? String, receipt.target)
         XCTAssertNil(row["contentHash"], "a linked row carries no content hash")

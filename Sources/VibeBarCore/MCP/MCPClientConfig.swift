@@ -48,6 +48,22 @@ public enum MCPClientConfig {
         """
     }
 
+    /// Antigravity's global MCP file, shared by the desktop app and the agy
+    /// CLI. It is not Gemini CLI's `settings.json`.
+    public static let antigravityConfigPath = "~/.gemini/config/mcp_config.json"
+    public static let geminiConfigPath = "~/.gemini/settings.json"
+
+    /// `~/.gemini/config/mcp_config.json`, same `mcpServers` shape as Cursor.
+    public static func antigravityJSON(executablePath: String = canonicalExecutablePath) -> String {
+        cursorJSON(executablePath: executablePath)
+    }
+
+    /// The `mcpServers` object in `~/.gemini/settings.json`, merged beside
+    /// Gemini CLI's other settings.
+    public static func geminiJSON(executablePath: String = canonicalExecutablePath) -> String {
+        cursorJSON(executablePath: executablePath)
+    }
+
     /// The `mcpServers` entry on its own, for a client whose config file this
     /// has to be merged into rather than replace.
     public static func genericJSON(executablePath: String = canonicalExecutablePath) -> String {

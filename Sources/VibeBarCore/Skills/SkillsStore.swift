@@ -17,7 +17,11 @@ public actor SkillsStore {
     /// file decodes with every row `.owned`, and a build that predates links
     /// drops the key and sees the shared entry as a link it does not own —
     /// read-only, never written through.
-    public static let currentSchemaVersion = 2
+    ///
+    /// 3 added the optional per-row `upstream` record (the update-check
+    /// baseline) and the top-level `updateCheckedAt`. Both are optional: an
+    /// older file decodes with neither, and an older build ignores them.
+    public static let currentSchemaVersion = 3
 
     /// Repositories the discovery browser reads by default. These are *state*,
     /// not preferences — they live here rather than in `AppSettings` because
@@ -34,19 +38,25 @@ public actor SkillsStore {
         var schemaVersion: Int
         var skills: [Skill]
         var discoverRepos: [String]
+        /// When the last update check finished, manual or periodic. The
+        /// periodic check's 24-hour interval counts from here, so it has to
+        /// survive a relaunch; per-skill results deliberately do not.
+        var updateCheckedAt: Date?
 
         init(
             schemaVersion: Int = SkillsStore.currentSchemaVersion,
             skills: [Skill],
-            discoverRepos: [String] = SkillsStore.defaultDiscoverRepos
+            discoverRepos: [String] = SkillsStore.defaultDiscoverRepos,
+            updateCheckedAt: Date? = nil
         ) {
             self.schemaVersion = schemaVersion
             self.skills = skills
             self.discoverRepos = discoverRepos
+            self.updateCheckedAt = updateCheckedAt
         }
 
         private enum CodingKeys: String, CodingKey {
-            case schemaVersion, skills, discoverRepos
+            case schemaVersion, skills, discoverRepos, updateCheckedAt
         }
 
         private struct LossySkill: Decodable {
@@ -66,6 +76,7 @@ public actor SkillsStore {
             // array means the user cleared the list and is left empty.
             self.discoverRepos = try c.decodeIfPresent([String].self, forKey: .discoverRepos)
                 ?? SkillsStore.defaultDiscoverRepos
+            self.updateCheckedAt = try? c.decodeIfPresent(Date.self, forKey: .updateCheckedAt)
         }
     }
 
@@ -202,6 +213,41 @@ public actor SkillsStore {
         guard !appsBySkill.isEmpty || !contentHashBackfills.isEmpty else { return storage.skills }
         try save(storage)
         return storage.skills
+    }
+
+    // MARK: - Update checks
+
+    public func updateCheckedAt() -> Date? {
+        loaded().updateCheckedAt
+    }
+
+    public func setUpdateCheckedAt(_ date: Date) throws {
+        var storage = loaded()
+        storage.updateCheckedAt = date
+        try save(storage)
+    }
+
+    /// Writes `record` as the upstream baseline of the row `id`, but only
+    /// while that row still carries `expected`. An update check reads the
+    /// record, goes to the network, and comes back: an install, update, or
+    /// uninstall that landed meanwhile wins, and the check's now-stale
+    /// conclusion is dropped. Touches nothing else on the row.
+    @discardableResult
+    public func setUpstream(
+        _ record: SkillUpstreamRecord,
+        for id: SkillID,
+        expected: SkillUpstreamRecord?
+    ) throws -> Bool {
+        var storage = loaded()
+        guard
+            let index = storage.skills.firstIndex(where: { $0.id == id }),
+            !storage.skills[index].isLinked,
+            storage.skills[index].upstream == expected
+        else { return false }
+        guard storage.skills[index].upstream != record else { return true }
+        storage.skills[index].upstream = record
+        try save(storage)
+        return true
     }
 
     @discardableResult
