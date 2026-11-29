@@ -164,6 +164,11 @@ public struct AppSettings: Codable, Equatable, Sendable {
     /// here: this group changes only when the user edits it.
     public var quotaAlerts: QuotaAlertSettings = .default
 
+    /// The Workbench Usage page's display choices (used or remaining in its
+    /// quota section, cards or table, masked account names). Changed only
+    /// from that page's controls.
+    public var usagePage: UsagePageSettings = .default
+
     /// Curves the user switched **off** in the Overview's all-providers quota
     /// history chart, as `"<tool>|<accountId>|<bucketId>"`.
     ///
@@ -594,6 +599,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case memory
         case modelEndpoints
         case quotaAlerts
+        case usagePage
     }
 
     public init(from decoder: Decoder) throws {
@@ -858,6 +864,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.quotaAlerts =
             (try? c.decodeIfPresent(QuotaAlertSettings.self, forKey: .quotaAlerts))
             ?? Self.default.quotaAlerts
+        self.usagePage =
+            (try? c.decodeIfPresent(UsagePageSettings.self, forKey: .usagePage))
+            ?? .default
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -930,6 +939,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         try c.encode(memory, forKey: .memory)
         try c.encode(modelEndpoints.sanitized, forKey: .modelEndpoints)
         try c.encode(quotaAlerts, forKey: .quotaAlerts)
+        try c.encode(usagePage, forKey: .usagePage)
     }
 
     public func menuBarItem(_ kind: MenuBarItemKind) -> MenuBarItemSettings {
