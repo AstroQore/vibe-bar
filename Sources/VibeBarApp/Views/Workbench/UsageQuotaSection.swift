@@ -95,7 +95,13 @@ struct UsageQuotaSection: View {
                 ))
             }
         }
-        return out
+        // The X Subscription pool once, not once per account that reads it.
+        return UsageQuotaTable.foldingSharedPool(
+            out,
+            pool: SharedPoolSummary.resolve(environment: environment),
+            grokAccountId: environment.account(for: .grok)?.id,
+            cursorAccountId: environment.account(for: .cursor)?.id
+        )
     }
 
     // MARK: Cards
@@ -112,7 +118,7 @@ struct UsageQuotaSection: View {
                         Circle()
                             .fill(Theme.providerAccent(for: account.tool))
                             .frame(width: 6, height: 6)
-                        Text(account.tool.displayName)
+                        Text(account.name)
                             .font(.system(size: 11.5, weight: .semibold))
                             .lineLimit(1)
                         if let plan = account.plan {
@@ -188,7 +194,7 @@ struct UsageQuotaSection: View {
                             Circle()
                                 .fill(Theme.providerAccent(for: row.tool))
                                 .frame(width: 6, height: 6)
-                            Text(row.tool.displayName).lineLimit(1)
+                            Text(row.providerName).lineLimit(1)
                         }
                         .frame(width: 130, alignment: .leading)
                         Text(row.accountLabel ?? "—")

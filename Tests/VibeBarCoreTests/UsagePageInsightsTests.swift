@@ -449,6 +449,101 @@ final class UsagePageInsightsTests: XCTestCase {
         XCTAssertEqual(UsageDashboardSnapshot.Ranking(totalTokens: 9, metric: .tokens).metricTotal, 9)
     }
 
+    func testQuotaSectionNamesAccountsBySubProviderNotLocalTool() {
+        let weekly = QuotaBucket(id: "weekly", title: "Weekly", shortLabel: "Weekly", usedPercent: 5)
+        let codex = UsageQuotaTable.Account(tool: .codex, accountId: "x", label: nil, plan: nil, buckets: [weekly])
+        let claude = UsageQuotaTable.Account(tool: .claude, accountId: "c", label: nil, plan: nil, buckets: [weekly])
+        XCTAssertEqual(codex.name, "ChatGPT Agentic")
+        XCTAssertEqual(claude.name, "Claude")
+        let rows = UsageQuotaTable.rows([codex, claude], mode: .used, masked: false)
+        XCTAssertEqual(rows.map(\.providerName), ["ChatGPT Agentic", "Claude"])
+        XCTAssertFalse(rows.contains { $0.providerName == ToolType.codex.displayName || $0.providerName == ToolType.claude.displayName })
+        let bot = QuotaBucket(id: "grok_bot_weekly", title: "Weekly", shortLabel: "Weekly", usedPercent: 1)
+        let cursor = UsageQuotaTable.Account(tool: .cursor, accountId: "u", label: nil, plan: nil, buckets: [bot])
+        XCTAssertEqual(UsageQuotaTable.rows([cursor], mode: .used, masked: false).first?.providerName, "Grok Bot")
+    }
+
+    func testSharedXSubscriptionPoolIsShownOnce() {
+        let reset = date("2026-05-10T00:00:00Z")
+        let grokWeekly = QuotaBucket(id: "weekly", title: "Weekly", shortLabel: "Weekly", usedPercent: 12, resetAt: reset)
+        let grokQuota = AccountQuota(accountId: "g", tool: .grok, buckets: [grokWeekly], plan: "SuperGrok")
+        let poolOnCursor = QuotaBucket(id: "grok_bot_weekly", title: "Weekly", shortLabel: "Weekly", usedPercent: 12.4,
+                                       resetAt: reset.addingTimeInterval(0.2))
+        let cursorQuota = AccountQuota(accountId: "u", tool: .cursor, buckets: [poolOnCursor])
+        let pool = SharedPoolSummary.make(grok: grokQuota, cursor: cursorQuota)
+        XCTAssertNotNil(pool)
+
+        let accounts = [
+            UsageQuotaTable.Account(tool: .grok, accountId: "g", label: nil, plan: nil, buckets: grokQuota.buckets),
+            UsageQuotaTable.Account(tool: .cursor, accountId: "u", label: nil, plan: "Pro", buckets: cursorQuota.buckets),
+        ]
+        let folded = UsageQuotaTable.foldingSharedPool(accounts, pool: pool, grokAccountId: "g", cursorAccountId: "u")
+        XCTAssertEqual(folded.count, 1, "one pool, one card")
+        XCTAssertEqual(folded.first?.name, SharedPoolSummary.subProviderName)
+        XCTAssertEqual(folded.first?.plan, "Pro")
+        let rows = UsageQuotaTable.rows(folded, mode: .used, masked: false)
+        XCTAssertEqual(rows.count, 1, "one pool, one table row")
+        XCTAssertEqual(rows.first?.shownPercent ?? -1, 12.4, accuracy: 1e-9, "Cursor's finer reading, not Grok's rounded one")
+
+        // Two pools that do not reset together stay two.
+        let otherCursor = AccountQuota(accountId: "u", tool: .cursor, buckets: [
+            QuotaBucket(id: "grok_bot_weekly", title: "Weekly", shortLabel: "Weekly", usedPercent: 3, resetAt: reset.addingTimeInterval(86_400)),
+        ])
+        let none = SharedPoolSummary.make(grok: grokQuota, cursor: otherCursor)
+        XCTAssertEqual(UsageQuotaTable.foldingSharedPool(accounts, pool: none, grokAccountId: "g", cursorAccountId: "u"), accounts)
+    }
+
+    func testTrendSplitIsCurrentOnlyForTheSameFiltersAndLedgerRevision() {
+        let starts = [date("2026-05-06T00:00:00Z"), date("2026-05-07T00:00:00Z")]
+        let read = UsageTrendBreakdown.Validity(starts: starts, harnesses: [.claudeCode], model: nil, project: nil, ledgerRevision: 4)
+        var breakdown = UsageTrendBreakdown(dimension: .model, metric: .tokens, starts: starts, series: [])
+        XCTAssertFalse(breakdown.isCurrent(for: read, dimension: .model, metric: .tokens), "an unstamped split is never current")
+        breakdown.validity = read
+        XCTAssertTrue(breakdown.isCurrent(for: read, dimension: .model, metric: .tokens))
+
+        var harness = read
+        harness.harnesses = [.codex]
+        var model = read
+        model.model = "gpt-5"
+        var project = read
+        project.project = "/Users/example/app"
+        var newRows = read
+        newRows.ledgerRevision = 5
+        for moved in [harness, model, project, newRows] {
+            XCTAssertEqual(moved.starts, read.starts, "same bars")
+            XCTAssertFalse(breakdown.isCurrent(for: moved, dimension: .model, metric: .tokens))
+        }
+        XCTAssertFalse(breakdown.isCurrent(for: read, dimension: .project, metric: .tokens))
+        XCTAssertFalse(breakdown.isCurrent(for: read, dimension: .model, metric: .cost))
+
+        let snapshot = UsageDashboardSnapshot.empty(query: UsageDashboardQuery(
+            range: .week, interval: DateInterval(start: starts[0], duration: 7 * 86_400), harnesses: [.claudeCode]
+        ))
+        let fromSnapshot = UsageTrendBreakdown.Validity(snapshot)
+        XCTAssertEqual(fromSnapshot.harnesses, [.claudeCode])
+        XCTAssertEqual(fromSnapshot.starts, snapshot.trend.points.map(\.start))
+    }
+
+    func testCancellingAnExportStopsTheReaderBeforeTheEnd() async throws {
+        let rows = (0..<200).map { index in
+            row(Int64(index), at: String(format: "2026-05-07T%02d:%02d:00Z", 10 + index / 60, index % 60), model: "skip")
+        }
+        let stream = pages(rows, size: 10)
+        let counter = PageCounter()
+        let merger = UsageRequestMerger(streams: [UsageRequestMerger.Stream { $0.model == "match" }], pageSize: 10) { _, cursor in
+            let read = await counter.bump()
+            if read == 3 { withUnsafeCurrentTask { $0?.cancel() } }
+            return stream(cursor)
+        }
+        do {
+            _ = try await merger.next(count: 1_000)
+            XCTFail("a cancelled read throws")
+        } catch is CancellationError {
+        }
+        let pagesRead = await counter.count
+        XCTAssertLessThan(pagesRead, 20, "the export stopped instead of reading every page")
+    }
+
     func testUsagePageSettingsDecodeLossilyAndRoundTrip() throws {
         let decoded = try JSONDecoder().decode(
             UsagePageSettings.self,
@@ -480,5 +575,13 @@ final class UsageRequestLogCustomKeyTests: XCTestCase {
         XCTAssertNotEqual(key(end: "2026-05-03T00:00:00Z"), key(end: "2026-05-04T00:00:00Z"))
         XCTAssertEqual(key(end: "2026-05-07T09:00:00Z"), key(end: "2026-05-07T10:30:00Z"), "a range through today moves only at midnight")
         XCTAssertEqual(key(end: "2026-05-07T09:00:00Z", range: .week), key(end: "2026-05-08T10:30:00Z", range: .week), "presets ignore the end")
+    }
+}
+
+private actor PageCounter {
+    private(set) var count = 0
+    func bump() -> Int {
+        count += 1
+        return count
     }
 }

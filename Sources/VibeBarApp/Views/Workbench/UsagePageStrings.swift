@@ -92,6 +92,10 @@ enum UsagePageStrings {
     static func exportTruncated(count: String, file: String) -> String {
         pick("Saved the first \(count) requests to \(file).", "已将前 \(count) 条请求保存到 \(file)。")
     }
+    /// workbench.usage.export.cancel
+    static var exportCancel: String { pick("Cancel export", "取消导出") }
+    /// workbench.usage.export.cancelled
+    static var exportCancelled: String { pick("Export cancelled; no file was written.", "已取消导出，未写入文件。") }
     /// workbench.usage.export.failed — "The CSV could not be saved: {reason}"
     static func exportFailed(reason: String) -> String {
         pick("The CSV could not be saved: \(reason)", "无法保存 CSV：\(reason)")

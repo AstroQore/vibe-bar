@@ -29,16 +29,29 @@ struct UsageRequestsCard: View {
                             .foregroundStyle(.secondary)
                     }
                     UsageRequestSearchField(model: model)
-                    Button {
-                        model.exportRequestsCSV()
-                    } label: {
-                        Label(model.isExportingRequests ? UsagePageStrings.exportRunning : UsagePageStrings.exportButton,
-                              systemImage: "square.and.arrow.up")
-                            .font(.system(size: 11, weight: .semibold))
+                    if model.isExportingRequests {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            Button {
+                                model.cancelExport()
+                            } label: {
+                                Label(UsagePageStrings.exportCancel, systemImage: "xmark.circle")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            .buttonStyle(WorkbenchPillButtonStyle())
+                            .help(UsagePageStrings.exportRunning)
+                        }
+                    } else {
+                        Button {
+                            model.exportRequestsCSV()
+                        } label: {
+                            Label(UsagePageStrings.exportButton, systemImage: "square.and.arrow.up")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .buttonStyle(WorkbenchPillButtonStyle())
+                        .disabled(!model.isLedgerAvailable)
+                        .help(UsagePageStrings.exportHelp)
                     }
-                    .buttonStyle(WorkbenchPillButtonStyle())
-                    .disabled(model.isExportingRequests || !model.isLedgerAvailable)
-                    .help(UsagePageStrings.exportHelp)
                 }
             }
             if let notice = model.requestNotice {

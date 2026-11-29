@@ -61,6 +61,7 @@ struct UsageStatsPage: View {
             density: density,
             trend: snapshot.trend,
             breakdown: model.trendBreakdown,
+            breakdownValidity: model.trendBreakdownValidity,
             isLoadingBreakdown: model.isLoadingTrendBreakdown,
             onSplitChange: { [model] dimension, metric in model.requestTrendBreakdown(dimension: dimension, metric: metric) }
         )

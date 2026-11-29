@@ -79,6 +79,7 @@ final class UsageStatsViewModel {
     /// Title and folder by session id, for the rows on screen.
     private(set) var requestSessions: [String: UsageRequestSessionInfo] = [:]
     private(set) var isExportingRequests = false
+    @ObservationIgnored private var exportTask: Task<Void, Never>?
     /// The last export's outcome, shown under the log until the next one.
     private(set) var requestNotice: String?
 
@@ -87,6 +88,9 @@ final class UsageStatsViewModel {
     // MARK: On-demand sections
 
     private(set) var trendBreakdown: UsageTrendBreakdown?
+    /// What the trend on screen was read from, kept with the snapshot so
+    /// the chart compares it without deriving it per render.
+    private(set) var trendBreakdownValidity: UsageTrendBreakdown.Validity?
     private(set) var isLoadingTrendBreakdown = false
     @ObservationIgnored private var breakdownRequest: (dimension: UsageTrendDimension, metric: UsageMetric)?
     @ObservationIgnored private var breakdownTask: Task<Void, Never>?
@@ -209,6 +213,9 @@ final class UsageStatsViewModel {
         pollTask = nil
         reloadTask?.cancel()
         reloadTask = nil
+        // Leaving the page abandons an export rather than leaving it to
+        // scan the ledger unseen.
+        cancelExport()
         isLoading = false
         isEnriching = false
         isBuildingIndex = false
@@ -475,7 +482,8 @@ final class UsageStatsViewModel {
         let home = RealHomeDirectory.path
         isExportingRequests = true
         requestNotice = nil
-        Task { [weak self] in
+        exportTask?.cancel()
+        exportTask = Task { [weak self] in
             let notice: String
             do {
                 let sessions = await aggregator.requestSessionInfo(query)
@@ -483,7 +491,11 @@ final class UsageStatsViewModel {
                     ? nil
                     : UsageRequestSearchPlan(text: search, models: options.models, projects: options.projects, sessions: sessions)
                 let reader = await Self.requestReader(ledger: ledger, aggregator: aggregator, query: query, plan: plan)
+                // No scan budget: an export reads the whole query. It can be
+                // long on a big ledger, so it stops at every page when the
+                // user cancels or leaves the page (`cancelExport`).
                 let rows = try await reader.next(count: UsageRequestCSV.rowLimit + 1)
+                try Task.checkCancellation()
                 let truncated = rows.count > UsageRequestCSV.rowLimit
                 let kept = Array(rows.prefix(UsageRequestCSV.rowLimit))
                 let project = query.project
@@ -496,6 +508,8 @@ final class UsageStatsViewModel {
                         homeDirectory: home
                     )
                 }.value
+                // A cancelled export writes nothing.
+                try Task.checkCancellation()
                 try await Task.detached(priority: .userInitiated) {
                     try Data(text.utf8).write(to: url, options: .atomic)
                 }.value
@@ -503,13 +517,26 @@ final class UsageStatsViewModel {
                 notice = truncated
                     ? UsagePageStrings.exportTruncated(count: count, file: url.lastPathComponent)
                     : UsagePageStrings.exportSaved(count: count, file: url.lastPathComponent)
+            } catch is CancellationError {
+                return
             } catch {
                 notice = UsagePageStrings.exportFailed(reason: error.localizedDescription)
             }
-            guard let self else { return }
+            guard let self, !Task.isCancelled else { return }
             self.isExportingRequests = false
             self.requestNotice = notice
+            self.exportTask = nil
         }
+    }
+
+    /// Abandon the export in progress: the read stops at its next page and
+    /// no file is written.
+    func cancelExport() {
+        guard let task = exportTask else { return }
+        task.cancel()
+        exportTask = nil
+        isExportingRequests = false
+        requestNotice = UsagePageStrings.exportCancelled
     }
 
     // MARK: Trend split and year view
@@ -538,9 +565,12 @@ final class UsageStatsViewModel {
         let snapshot = self.snapshot
         let aggregator = self.aggregator
         breakdownTask = Task { [weak self] in
-            let breakdown = await aggregator.trendBreakdown(
+            var breakdown = await aggregator.trendBreakdown(
                 snapshot.query, trend: snapshot.trend, dimension: request.dimension, metric: request.metric
             )
+            // Stamped with the snapshot it was read for, so the chart draws
+            // it only over that snapshot's bars.
+            breakdown?.validity = UsageTrendBreakdown.Validity(snapshot)
             guard let self, !Task.isCancelled else { return }
             self.isLoadingTrendBreakdown = false
             if self.trendBreakdown != breakdown { self.trendBreakdown = breakdown }
@@ -617,6 +647,8 @@ final class UsageStatsViewModel {
         if comparable != snapshot || !hasAppliedSnapshot {
             let previous = snapshot
             snapshot = next
+            let validity = UsageTrendBreakdown.Validity(next)
+            if trendBreakdownValidity != validity { trendBreakdownValidity = validity }
             hasAppliedSnapshot = true
             // The on-demand sections follow what they were read from — not
             // every re-read: a rolling window's end moves each pass while

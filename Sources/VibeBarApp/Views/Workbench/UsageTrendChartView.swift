@@ -125,12 +125,15 @@ struct UsageTrendPlan: Equatable {
         trend: UsageDashboardSnapshot.Trend,
         metric: UsageTrendMetric,
         split: UsageTrendSplit,
-        breakdown: UsageTrendBreakdown? = nil
+        breakdown: UsageTrendBreakdown? = nil,
+        current: UsageTrendBreakdown.Validity? = nil
     ) {
         let points = trend.points
+        // A split read for other bars, filters or ledger rows is not drawn;
+        // the unsplit bars stand in until the current one arrives.
         if let amount = metric.usageMetric, let dimension = split.dimension,
-           let breakdown, breakdown.dimension == dimension, breakdown.metric == amount,
-           breakdown.starts == points.map(\.start) {
+           let breakdown, let current,
+           breakdown.isCurrent(for: current, dimension: dimension, metric: amount) {
             self = Self.split(trend: trend, metric: metric, breakdown: breakdown, amount: amount)
             return
         }
@@ -304,6 +307,9 @@ struct UsageTrendChartView: View, Equatable {
     let trend: UsageDashboardSnapshot.Trend
     /// The model or project split, once read; `nil` otherwise.
     var breakdown: UsageTrendBreakdown?
+    /// What the bars on screen were read from; a breakdown is drawn only
+    /// when it was read from the same (`UsageTrendBreakdown.isCurrent`).
+    var breakdownValidity: UsageTrendBreakdown.Validity?
     var isLoadingBreakdown = false
     /// The split or metric changed: what to read on demand, if anything.
     var onSplitChange: (UsageTrendDimension?, UsageMetric?) -> Void = { _, _ in }
@@ -314,7 +320,8 @@ struct UsageTrendChartView: View, Equatable {
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.density == rhs.density && lhs.trend == rhs.trend
-            && lhs.breakdown == rhs.breakdown && lhs.isLoadingBreakdown == rhs.isLoadingBreakdown
+            && lhs.breakdown == rhs.breakdown && lhs.breakdownValidity == rhs.breakdownValidity
+            && lhs.isLoadingBreakdown == rhs.isLoadingBreakdown
     }
 
     private var title: String {
@@ -368,6 +375,7 @@ struct UsageTrendChartView: View, Equatable {
         }
         .onChange(of: trend) { _, _ in rebuild() }
         .onChange(of: breakdown) { _, _ in rebuild() }
+        .onChange(of: breakdownValidity) { _, _ in rebuild() }
         .onChange(of: metric) { _, value in
             if !value.canSplit, split != .flow { split = .flow }
             rebuild()
@@ -380,7 +388,7 @@ struct UsageTrendChartView: View, Equatable {
     }
 
     private func rebuild() {
-        plan = UsageTrendPlan(trend: trend, metric: metric, split: split, breakdown: breakdown)
+        plan = UsageTrendPlan(trend: trend, metric: metric, split: split, breakdown: breakdown, current: breakdownValidity)
     }
 
     private func announceSplit() {

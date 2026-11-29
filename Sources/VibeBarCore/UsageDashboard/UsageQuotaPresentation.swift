@@ -78,6 +78,10 @@ public struct UsageQuotaTableRow: Sendable, Equatable, Identifiable {
     }
 
     public var tool: ToolType
+    /// The quota-side name: the SubProvider (`ToolType.quotaSubProviderName`),
+    /// or "X Subscription" for the pool Grok and Cursor share — never a
+    /// harness or local tool name.
+    public var providerName: String
     public var accountId: String
     public var accountLabel: String?
     public var plan: String?
@@ -110,13 +114,56 @@ public enum UsageQuotaTable {
         public var label: String?
         public var plan: String?
         public var buckets: [QuotaBucket]
+        /// A name that replaces the SubProvider's for the whole account
+        /// ("X Subscription" once the shared pool is folded in).
+        public var nameOverride: String?
 
-        public init(tool: ToolType, accountId: String, label: String?, plan: String?, buckets: [QuotaBucket]) {
+        public init(tool: ToolType, accountId: String, label: String?, plan: String?, buckets: [QuotaBucket], nameOverride: String? = nil) {
             self.tool = tool
             self.accountId = accountId
             self.label = label
             self.plan = plan
             self.buckets = buckets
+            self.nameOverride = nameOverride
+        }
+
+        /// The card's title: the quota-side name, never `ToolType.displayName`
+        /// (which is the local tool, "Codex" / "Claude Code").
+        public var name: String { nameOverride ?? tool.quotaSubProviderName() }
+
+        /// A bucket's provider column in the table.
+        public func name(for bucket: QuotaBucket) -> String {
+            nameOverride ?? tool.quotaSubProviderName(bucketID: bucket.id)
+        }
+    }
+
+    /// Folds the X Subscription pool that Grok and a unified Cursor seat
+    /// both report into one reading, as the Overview and provider pages do.
+    ///
+    /// `pool` is `SharedPoolSummary.make` for the two accounts named, which
+    /// only exists when both read the same pool. Grok's account then
+    /// carries the pool (Cursor's finer percent) under "X Subscription",
+    /// and Cursor's account drops its copy, leaving the account out if
+    /// nothing else remains. Without a pool the accounts pass unchanged.
+    public static func foldingSharedPool(
+        _ accounts: [Account],
+        pool: SharedPoolSummary?,
+        grokAccountId: String?,
+        cursorAccountId: String?
+    ) -> [Account] {
+        guard let pool, let grokAccountId, let cursorAccountId else { return accounts }
+        let cursorPlan = accounts.first { $0.tool == .cursor && $0.accountId == cursorAccountId }?.plan
+        return accounts.compactMap { account in
+            var account = account
+            if account.tool == .grok, account.accountId == grokAccountId {
+                account.buckets = account.buckets.map { $0.id == pool.bucket.id ? pool.bucket : $0 }
+                account.nameOverride = SharedPoolSummary.subProviderName
+                account.plan = account.plan ?? cursorPlan
+            } else if account.tool == .cursor, account.accountId == cursorAccountId {
+                account.buckets.removeAll { $0.id == "grok_bot_weekly" }
+                if account.buckets.isEmpty { return nil }
+            }
+            return account
         }
     }
 
@@ -158,6 +205,7 @@ public enum UsageQuotaTable {
             QuotaBucketGroups.ordered(account.buckets, title: groupTitle).map { bucket in
                 UsageQuotaTableRow(
                     tool: account.tool,
+                    providerName: account.name(for: bucket),
                     accountId: account.accountId,
                     accountLabel: UsageAccountLabel.display(account.label, masked: masked),
                     plan: account.plan,

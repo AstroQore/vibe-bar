@@ -57,12 +57,53 @@ public struct UsageTrendBreakdown: Sendable, Equatable {
         }
     }
 
+    /// What a breakdown was read from. A split is drawn over a snapshot's
+    /// bars only while this matches the snapshot's own: the same bars, the
+    /// same harness / model / project narrowing and the same ledger
+    /// revision. Equal bar starts alone are not enough — a changed filter
+    /// or new rows in the same window keep the starts and move the totals,
+    /// and a stale split stacked over them would not add up to its bar.
+    public struct Validity: Hashable, Sendable {
+        public var starts: [Date]
+        public var harnesses: [Harness]?
+        public var model: String?
+        public var project: String?
+        public var ledgerRevision: UInt64?
+
+        public init(starts: [Date], harnesses: [Harness]?, model: String?, project: String?, ledgerRevision: UInt64?) {
+            self.starts = starts
+            self.harnesses = harnesses
+            self.model = model
+            self.project = project
+            self.ledgerRevision = ledgerRevision
+        }
+
+        public init(_ snapshot: UsageDashboardSnapshot) {
+            self.init(
+                starts: snapshot.trend.points.map(\.start),
+                harnesses: snapshot.query.harnesses,
+                model: snapshot.query.model,
+                project: snapshot.query.project,
+                ledgerRevision: snapshot.ledgerRevision
+            )
+        }
+    }
+
     public var dimension: UsageTrendDimension
     public var metric: UsageMetric
     /// The trend's bar starts, ascending.
     public var starts: [Date]
     /// Heaviest first by `metric`; the remainder, when there is one, last.
     public var series: [Series]
+    /// What this was read from; `nil` until the reader stamps it, and a
+    /// breakdown without one is never current.
+    public var validity: Validity?
+
+    /// Whether this split may be drawn over the bars `current` describes.
+    public func isCurrent(for current: Validity, dimension: UsageTrendDimension, metric: UsageMetric) -> Bool {
+        self.dimension == dimension && self.metric == metric
+            && starts == current.starts && validity == current
+    }
 
     public init(dimension: UsageTrendDimension, metric: UsageMetric, starts: [Date], series: [Series]) {
         self.dimension = dimension
