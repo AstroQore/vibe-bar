@@ -428,8 +428,12 @@ final class KimiParserTests: XCTestCase {
         } catch let error as QuotaError {
             XCTAssertEqual(error, .network("timeout"))
         }
+        // The legacy fallback ran. Whether the membership request was already
+        // under way when the 1 ms timer fired is up to the scheduler (the
+        // request runs in its own detached task), so its order is not asserted.
         let requestedPaths = await recorder.requestedPaths()
-        XCTAssertEqual(requestedPaths, [membershipPath, legacyPath])
+        XCTAssertEqual(requestedPaths.filter { $0 == legacyPath }.count, 1)
+        XCTAssertTrue(Set(requestedPaths).isSubset(of: [membershipPath, legacyPath]))
     }
 
     func testMembershipCancellationDoesNotCallLegacy() async throws {
