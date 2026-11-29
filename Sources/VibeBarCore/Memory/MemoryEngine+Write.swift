@@ -179,6 +179,12 @@ extension MemoryEngine {
                     message: "The vault already records this fact; nothing new to add."
                 )
             }
+            // The evidence lands in the existing note, so its links resolve
+            // from that note's folder, not where a new note would have gone.
+            let sameFolder = same.path.split(separator: "/").dropLast().joined(separator: "/")
+            if let crossing = crossDomainLink(in: added, destination: same.domain, scopeHint: false, folder: sameFolder) {
+                return refusal(crossing)
+            }
             do {
                 try updateFrontMatter(same, [
                     ("evidence", .list(existingList + added)),
@@ -370,11 +376,12 @@ extension MemoryEngine {
             guard !matches.isEmpty, !matches.contains(where: { admissible($0.domain) }) else { return .some(nil) }
             return .some(matches.compactMap(\.domain).first)
         }
-        for text in texts where text.contains("[[") || text.contains("](") {
+        for text in texts where text.contains("[[") || text.contains("](") || text.contains("]:") {
             // A wikilink path starts at the vault root; a Markdown link path
             // starts at the linking note's folder unless it begins with `/`.
             let targets = MemoryMarkdown.wikilinks(in: text).map { ($0.target, "[[\($0.target)]]", true) }
                 + MemoryMarkdown.markdownLinkTargets(in: text).map { ($0, "(\($0))", false) }
+                + MemoryMarkdown.referenceDefinitionTargets(in: text).map { ($0, "[…]: \($0)", false) }
             for (target, shown, wikilink) in targets {
                 let path = target.trimmingCharacters(in: .whitespaces)
                 let rooted = wikilink || path.hasPrefix("/")

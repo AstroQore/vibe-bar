@@ -204,7 +204,7 @@ struct MemoryPage: View {
 
     private var previewColumn: some View {
         SettingsSectionCard(title: controller.preview?.title ?? MemoryStrings.title, density: density) {
-            if let preview = controller.preview, preview.id == selectedID {
+            if let preview = controller.preview, controller.previewID == selectedID {
                 HStack(spacing: 6) {
                     Text([preview.kind ?? "note", preview.scope, preview.status].joined(separator: " · "))
                     Text(preview.trust).foregroundStyle(.secondary)
@@ -218,6 +218,8 @@ struct MemoryPage: View {
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
+            } else if selectedID != nil, controller.previewID == selectedID, controller.previewMissing {
+                Text(MemoryStrings.previewMissing).font(.caption).foregroundStyle(.secondary)
             } else if selectedID != nil {
                 Text(MemoryStrings.loading).font(.caption).foregroundStyle(.secondary)
             } else {
