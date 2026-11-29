@@ -18,6 +18,10 @@ final class MemoryController: ObservableObject {
     @Published private(set) var isIndexing = false
     @Published private(set) var searchResults: [MemorySearchItem]?
     @Published private(set) var preview: MemoryReadResult?
+    /// The note `preview` (or the read in flight) is for, and whether that
+    /// read found nothing.
+    @Published private(set) var previewID: String?
+    @Published private(set) var previewMissing = false
     @Published var message: String?
 
     private let settingsStore: SettingsStore
@@ -30,6 +34,12 @@ final class MemoryController: ObservableObject {
     private var cancellables: Set<AnyCancellable> = []
     private var evaluation: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
+    private var previewTask: Task<Void, Never>?
+    /// Only the latest preview read may publish (`MemoryLatestRequest`).
+    private var previewRequests = MemoryLatestRequest()
+    /// Only the latest search may publish, even one that slipped past its
+    /// cancellation check.
+    private var searchRequests = MemoryLatestRequest()
     /// Settings as last applied, read by the MCP closure without a hop.
     private var settings: MemorySettings
 
@@ -123,10 +133,8 @@ final class MemoryController: ObservableObject {
                 await self?.engineFailed(generation: generation, message: error.localizedDescription)
                 return
             }
-            // § 12: the generator is set at bind when no Mac holds it yet.
-            if await engine.currentVaultConfig().generator == nil {
-                try? await engine.claimGenerator()
-            }
+            // § 12: the generator is settled by the maintenance pass the
+            // installed engine runs, never by an open that may be dropped.
             await self?.engineReady(engine, generation: generation, root: candidate.path)
         }
     }
@@ -165,8 +173,13 @@ final class MemoryController: ObservableObject {
         maintenanceTimer = nil
         engine = nil
         searchTask?.cancel()
+        searchRequests.invalidate()
         searchResults = nil
+        previewTask?.cancel()
+        previewRequests.invalidate()
         preview = nil
+        previewID = nil
+        previewMissing = false
     }
 
     private func syncIndexing() {
@@ -221,14 +234,17 @@ final class MemoryController: ObservableObject {
         if thenMaintain, state.isReady { maintain() }
     }
 
-    private func publishSearch(_ items: [MemorySearchItem], generation: UInt64) {
-        guard lifecycle.isCurrent(generation) else { return }
+    private func publishSearch(_ items: [MemorySearchItem], ticket: UInt64, generation: UInt64) {
+        guard lifecycle.isCurrent(generation), searchRequests.accepts(ticket) else { return }
         searchResults = items
     }
 
-    private func publishPreview(_ result: MemoryReadResult?, generation: UInt64) {
-        guard lifecycle.isCurrent(generation) else { return }
+    private func publishPreview(_ result: MemoryReadResult?, id: String, ticket: UInt64, generation: UInt64) {
+        // A read for a note no longer selected, or of an older engine, is
+        // dropped: the latest selection never waits on a slower old read.
+        guard lifecycle.isCurrent(generation), previewRequests.accepts(ticket), previewID == id else { return }
         preview = result
+        previewMissing = result == nil
     }
 
     // MARK: Actions
@@ -256,12 +272,14 @@ final class MemoryController: ObservableObject {
         }
     }
 
+    /// The user confirmed "make this Mac the generator" (§ 12): the only
+    /// path that replaces another Mac's claim.
     func takeOverGenerator() {
-        guard let engine else { return }
+        guard let engine, lifecycle.isCurrent(lifecycle.generation) else { return }
         let generation = lifecycle.generation
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                try await engine.claimGenerator()
+                try await engine.takeOverGenerator()
                 let overview = await engine.overview()
                 await self?.publish(overview, generation: generation)
             } catch {
@@ -273,6 +291,7 @@ final class MemoryController: ObservableObject {
     /// Debounced by the caller's typing; one search in flight at a time.
     func search(_ query: String) {
         searchTask?.cancel()
+        let ticket = searchRequests.begin()
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let engine, !trimmed.isEmpty else {
             searchResults = nil
@@ -287,16 +306,22 @@ final class MemoryController: ObservableObject {
                 query: trimmed, includeCold: true, limit: 30, maxChars: 40_000, includeSuperseded: true
             ))
             guard !Task.isCancelled else { return }
-            await self?.publishSearch(result.items, generation: generation)
+            await self?.publishSearch(result.items, ticket: ticket, generation: generation)
         }
     }
 
     func loadPreview(id: String) {
+        previewTask?.cancel()
+        let ticket = previewRequests.begin()
+        previewID = id
+        preview = nil
+        previewMissing = false
         guard let engine else { return }
         let generation = lifecycle.generation
-        Task.detached(priority: .userInitiated) { [weak self] in
+        previewTask = Task.detached(priority: .userInitiated) { [weak self] in
             let result = await engine.read(handle: id, section: nil, maxChars: 20_000)
-            await self?.publishPreview(result, generation: generation)
+            guard !Task.isCancelled else { return }
+            await self?.publishPreview(result, id: id, ticket: ticket, generation: generation)
         }
     }
 
@@ -312,7 +337,7 @@ final class MemoryController: ObservableObject {
     nonisolated func mcpAvailability() async -> MemoryMCPAvailability {
         await MainActor.run {
             MemoryEngineGate.availability(
-                engine: engine, state: state,
+                engine: engine, state: state, binding: settings.binding,
                 policy: MemoryMCPPolicy(allowWriteTools: settings.allowWriteTools)
             )
         }

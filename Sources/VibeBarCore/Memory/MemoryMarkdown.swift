@@ -128,6 +128,37 @@ public enum MemoryMarkdown {
         return result
     }
 
+    /// `[label]: destination` (up to three spaces in, optionally inside a
+    /// blockquote), with the destination bare or in `<…>`.
+    private static let referenceDefinitionPattern = try! NSRegularExpression(
+        pattern: #"^(?:\s{0,3}>)*\s{0,3}\[[^\]\n]+\]:\s*(?:<([^>\n]+)>|(\S+))"#
+    )
+
+    /// Destinations of reference-style link definitions Obsidian resolves
+    /// inside the vault (`[ref]: company/x.md`, used as `[text][ref]`,
+    /// `[ref][]` or `[ref]`), outside fenced code, percent-decoded and
+    /// without `#heading`. Every use resolves through a definition, so these
+    /// are all the targets reference links can reach.
+    public static func referenceDefinitionTargets(in text: String) -> [String] {
+        var result: [String] = []
+        var inFence = false
+        for line in lines(text) {
+            if isFence(line) { inFence.toggle(); continue }
+            guard !inFence, line.contains("]:") else { continue }
+            let range = NSRange(line.startIndex..., in: line)
+            guard let match = referenceDefinitionPattern.firstMatch(in: line, range: range) else { continue }
+            let group = match.range(at: 1).location != NSNotFound ? 1 : 2
+            guard let inner = Range(match.range(at: group), in: line) else { continue }
+            var target = String(line[inner])
+            if let hash = target.firstIndex(of: "#") { target = String(target[..<hash]) }
+            target = target.removingPercentEncoding ?? target
+            guard !target.isEmpty, target.range(of: #"^[A-Za-z][A-Za-z0-9+.-]*:"#, options: .regularExpression) == nil
+            else { continue }
+            result.append(target)
+        }
+        return result
+    }
+
     /// One link body, also used for front-matter values like `"[[vibe-bar]]"`.
     public static func parseLink(_ raw: String, embed: Bool = false) -> MemoryWikilink? {
         var body = raw
