@@ -156,6 +156,8 @@ final class MemoryHardeningTests: XCTestCase {
     // MARK: 3 — reference-style links
 
     func testReferenceStyleLinksAreChecked() async throws {
+        XCTAssertEqual(MemoryMarkdown.referenceDefinitionTargets(in: "[a]:\n   company/x.md\n[b]: <y.md>"), ["company/x.md", "y.md"])
+        XCTAssertEqual(MemoryMarkdown.referenceDefinitionTargets(in: "> [a]:\n> <company/x.md>"), ["company/x.md"])
         let vault = try V()
         try vault.write("company/hubs/acme.md", V.note(id: V.ulid(1), title: "Acme", kind: "hub", scope: "company", body: "# Acme\n"))
         let engine = try vault.engine()
@@ -167,7 +169,10 @@ final class MemoryHardeningTests: XCTestCase {
             MemorySaveRequest(text: "See [acme][].\n\n[acme]: <company/hubs/acme.md> \"Plan\"", scope: "global"),
             MemorySaveRequest(text: "See [acme].\n\n> [acme]: ../../company/hubs/acme.md#Plan", scope: "global"),
             MemorySaveRequest(text: "See [the plan][p].", why: "[p]: company/hubs/acme.md", scope: "global"),
-            MemorySaveRequest(text: "Plain text.", evidence: ["[p]: company/hubs/acme%2Emd"], scope: "global")
+            MemorySaveRequest(text: "Plain text.", evidence: ["[p]: company/hubs/acme%2Emd"], scope: "global"),
+            // The destination may follow the colon on the next line.
+            MemorySaveRequest(text: "See [the plan][acme].\n\n[acme]:\n  company/hubs/acme.md", scope: "global"),
+            MemorySaveRequest(text: "See [acme].\n\n> [acme]:\n> <company/hubs/acme.md> \"Plan\"", scope: "global")
         ]
         for request in refused {
             let result = await engine.save(request)
