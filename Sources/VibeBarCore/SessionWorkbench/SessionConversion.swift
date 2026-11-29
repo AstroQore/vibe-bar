@@ -113,11 +113,43 @@ struct ConversationTranscript {
         items[index].resultIsError = isError
     }
 
-    var hasUserText: Bool {
+    /// Something the person did: a message, or a shell command they ran
+    /// themselves with `!`. A session made only of `!` commands is still
+    /// theirs to carry over.
+    var hasUserContent: Bool {
         items.contains {
-            if case let .user(text, images) = $0.kind { return !text.isEmpty || !images.isEmpty }
-            return false
+            switch $0.kind {
+            case let .user(text, images): return !text.isEmpty || !images.isEmpty
+            case let .otherTool(name, _): return name == SessionConversionLimits.userShellName
+            case .assistant, .shell: return false
+            }
         }
+    }
+
+    // MARK: Claude rewinds
+
+    /// Where each Claude turn's items start, and the turn each line's
+    /// `uuid` belongs to. A prompt whose `parentUuid` sits in an earlier turn
+    /// is a rewind: the turns after that one are off the conversation's
+    /// branch and are not carried over — the same rule
+    /// `ClaudeSessionStructureParser` marks them `abandoned` by.
+    var turnStarts: [Int] = []
+    var uuidToTurn: [String: Int] = [:]
+
+    mutating func beginTurn(parent: String?) {
+        if let parent, let anchor = uuidToTurn[parent], anchor < turnStarts.count - 1 {
+            let cut = turnStarts[anchor + 1]
+            omitted += items.count - cut
+            items.removeSubrange(cut...)
+            turnStarts.removeSubrange((anchor + 1)...)
+            uuidToTurn = uuidToTurn.filter { $0.value <= anchor }
+        }
+        turnStarts.append(items.count)
+    }
+
+    mutating func note(uuid: String?) {
+        guard let uuid, !turnStarts.isEmpty else { return }
+        uuidToTurn[uuid] = turnStarts.count - 1
     }
 }
 
@@ -246,20 +278,38 @@ enum ClaudeConversationReader {
     static func add(_ data: Data, to transcript: inout ConversationTranscript) {
         guard let line = ConversionJSON.object(data) else { return }
         let type = line["type"] as? String
-        guard type == "user" || type == "assistant" else { return }
+        let uuid = line["uuid"] as? String
+        let isSidechain = line["isSidechain"] as? Bool == true
+        guard type == "user" || type == "assistant" else {
+            // System and attachment lines are links in the chain a later
+            // prompt can hang off.
+            if !isSidechain { transcript.note(uuid: uuid) }
+            return
+        }
         if transcript.cwd == nil, let cwd = line["cwd"] as? String, !cwd.isEmpty { transcript.cwd = cwd }
-        if line["isSidechain"] as? Bool == true { return }
+        if isSidechain { return }
         if line["isMeta"] as? Bool == true || line["isCompactSummary"] as? Bool == true {
             transcript.omitted += 1
+            transcript.note(uuid: uuid)
             return
         }
         guard let message = line["message"] as? [String: Any] else { return }
         let timestamp = ConversionJSON.date(line["timestamp"])
         if type == "user" {
+            if opensTurn(message["content"]) { transcript.beginTurn(parent: line["parentUuid"] as? String) }
             readUser(message["content"], timestamp: timestamp, into: &transcript)
         } else {
             readAssistant(message["content"], timestamp: timestamp, into: &transcript)
         }
+        transcript.note(uuid: uuid)
+    }
+
+    /// A user line that says something (text or an image), as opposed to
+    /// one that only carries tool results back.
+    private static func opensTurn(_ content: Any?) -> Bool {
+        if content is String { return true }
+        guard let blocks = content as? [[String: Any]] else { return false }
+        return blocks.contains { ["text", "image"].contains($0["type"] as? String ?? "") }
     }
 
     private static func readUser(_ content: Any?, timestamp: Date?, into transcript: inout ConversationTranscript) {
