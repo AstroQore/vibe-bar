@@ -829,7 +829,36 @@ final class AntigravityCostScannerTests: XCTestCase {
         ))
     }
 
+    /// The bundled table plus Gemini rows the bundle may not have yet, at
+    /// fixed synthetic rates, so a test never depends on this machine's
+    /// refreshed pricing cache.
+    static func pricingWithGemini(_ extra: [String: PricingDataSet.GeminiEntry]) -> PricingDataSet {
+        let base = PricingHardcoded.fallback
+        return PricingDataSet(
+            schemaVersion: base.schemaVersion,
+            updatedAt: "test-fixed",
+            calculationVersion: base.calculationVersion,
+            providers: .init(
+                codex: base.providers.codex,
+                claude: base.providers.claude,
+                gemini: .init(
+                    displayName: base.providers.gemini.displayName,
+                    models: base.providers.gemini.models.merging(extra) { _, new in new }
+                ),
+                grok: base.providers.grok,
+                antigravity: base.providers.antigravity,
+                muse: base.providers.muse,
+                mistral: base.providers.mistral,
+                cognition: base.providers.cognition
+            )
+        )
+    }
+
     func testResolvesPlaceholderModelNameAndReprices() async throws {
+        PricingResolver.testOverride = Self.pricingWithGemini([
+            "gemini-3.5-flash": .init(input: 1.5e-6, output: 9e-6, cacheRead: 1.5e-7)
+        ])
+        defer { PricingResolver.testOverride = nil }
         let home = try makeTempHome()
         defer { cleanup(home) }
         // Seed the label store: placeholder id -> real Flash label.
@@ -852,10 +881,8 @@ final class AntigravityCostScannerTests: XCTestCase {
         let snap = try XCTUnwrap(snapshot)
         // Name resolved to the real label, not the raw placeholder.
         XCTAssertEqual(snap.modelBreakdowns.map(\.modelName), ["Gemini 3.5 Flash (High)"])
-        // Re-priced at the Flash rate — strictly cheaper than the
-        // antigravity-default ($3 / Mtok) the bare placeholder would hit.
-        XCTAssertGreaterThan(snap.allTimeCostUSD, 0)
-        XCTAssertLessThan(snap.allTimeCostUSD, 3.0)
+        // Priced at the resolved label's Gemini row: 1M input at $1.5 / Mtok.
+        XCTAssertEqual(snap.allTimeCostUSD, 1.5, accuracy: 1e-9)
     }
 
     func testKeepsRawModelIdWhenNoLabelKnown() async throws {

@@ -24,6 +24,20 @@ public enum PricingResolver {
     /// `tearDown` of any suite that touches it.
     public static var testOverride: PricingDataSet?
 
+    /// Debug builds only: `VIBEBAR_TEST_IGNORE_PRICING_CACHE=1` makes the
+    /// account's own home resolve as a machine with no refreshed cache does
+    /// (bundled table, then the hardcoded floor), so the test suite can be
+    /// run the way CI sees it on a machine whose home holds a fresher
+    /// catalog. Caches under any other home — the tests' temp homes — still
+    /// load.
+    static var ignoresCacheForTesting: Bool {
+        #if DEBUG
+        ProcessInfo.processInfo.environment["VIBEBAR_TEST_IGNORE_PRICING_CACHE"] == "1"
+        #else
+        false
+        #endif
+    }
+
     /// Guards `loadedState`. `active` is read from detached cost-scan
     /// tasks while `reloadIfChanged` swaps on the main actor — the
     /// previous `static let` got its thread safety from the runtime's
@@ -86,7 +100,8 @@ public enum PricingResolver {
     /// Test-friendly entry point. Production code path goes through
     /// `active` which uses the real home directory.
     public static func resolve(homeDirectory: String) -> PricingDataSet {
-        if let cached = loadCache(homeDirectory: homeDirectory) {
+        let skipsCache = ignoresCacheForTesting && homeDirectory == RealHomeDirectory.systemPath
+        if !skipsCache, let cached = loadCache(homeDirectory: homeDirectory) {
             return cached
         }
         if let bundled = loadBundled() {
