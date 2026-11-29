@@ -562,8 +562,7 @@ struct SkillsManagerPage: View {
                         SkillBuiltInRow(
                             density: density,
                             copy: copy,
-                            isBusy: model.isBusy(SkillsManagerModel.BusyKey.copy(copy)),
-                            onCopyToShared: { model.copyToShared(copy) }
+                            isBusy: model.isBusy(SkillsManagerModel.BusyKey.copy(copy))
                         )
                     }
                 }

@@ -16,6 +16,33 @@ public enum AgentInstructionFile: Hashable, Sendable, Identifiable {
     }
 }
 
+/// What saving a block across several instruction files does. Rows that
+/// resolve to the same file (the shared source and every agent file linked
+/// to it) are one destination: it keeps the block while any of its rows is
+/// selected and loses it only when none is.
+public struct AgentManagedBlockChange: Equatable, Sendable {
+    /// The row the write goes through.
+    public let file: AgentInstructionFile
+    public let upsert: Bool
+
+    public static func plan(files: [AgentManagedBlockFile], selected: Set<AgentInstructionFile>,
+                            present: Set<AgentInstructionFile>) -> [AgentManagedBlockChange] {
+        var order: [String] = []
+        var groups: [String: [AgentManagedBlockFile]] = [:]
+        for file in files {
+            let destination = file.resolvedPath ?? file.path
+            if groups[destination] == nil { order.append(destination) }
+            groups[destination, default: []].append(file)
+        }
+        return order.compactMap { destination in
+            let rows = groups[destination]!
+            if let chosen = rows.first(where: { selected.contains($0.file) }) { return .init(file: chosen.file, upsert: true) }
+            if let held = rows.first(where: { present.contains($0.file) }) { return .init(file: held.file, upsert: false) }
+            return nil
+        }
+    }
+}
+
 /// One managed block found in a file.
 public struct AgentManagedBlock: Sendable, Identifiable, Equatable {
     public let blockID: String
@@ -127,9 +154,12 @@ struct AgentManagedBlockText {
         return open == nil ? result : nil
     }
 
+    /// Whether `inserting` puts a blank line before the block: only after a
+    /// last line that is not already blank.
+    var insertionAddsBlankLine: Bool { lines.last.map { !$0.isEmpty } ?? false }
     func inserting(_ id: String, body: [String]) -> AgentManagedBlockText {
         var lines = lines
-        if let last = lines.last, !last.isEmpty { lines.append("") }
+        if insertionAddsBlankLine { lines.append("") }
         lines += [Self.begin(id)] + body + [Self.end(id)]
         return .init(lines: lines, newline: newline, endsWithNewline: true)
     }
@@ -138,14 +168,15 @@ struct AgentManagedBlockText {
         lines.replaceSubrange((range.lowerBound + 1)..<range.upperBound, with: body)
         return .init(lines: lines, newline: newline, endsWithNewline: endsWithNewline)
     }
-    /// Drops the block with its markers and the blank line `inserting` put
-    /// before it, so an inserted-then-removed block leaves the file as it was.
-    func removing(_ range: ClosedRange<Int>, dropTrailingNewline: Bool) -> AgentManagedBlockText {
+    /// Drops the block with its markers and, only when `inserting` added it,
+    /// the blank line before it, so an inserted-then-removed block leaves the
+    /// file as it was — a blank line the user already had stays.
+    func removing(_ range: ClosedRange<Int>, dropBlankLine: Bool, dropTrailingNewline: Bool) -> AgentManagedBlockText {
         var lines = lines
         lines.removeSubrange(range)
         let start = range.lowerBound
         let atEnd = start == lines.count
-        if start > 0, lines[start - 1].isEmpty, atEnd || lines[start].isEmpty { lines.remove(at: start - 1) }
+        if dropBlankLine, start > 0, lines[start - 1].isEmpty { lines.remove(at: start - 1) }
         return .init(lines: lines, newline: newline, endsWithNewline: endsWithNewline && !(atEnd && dropTrailingNewline))
     }
 }
@@ -158,6 +189,9 @@ struct AgentManagedBlockReceipt: Codable {
     let fingerprint: String
     /// The file had no final newline before the block was appended.
     let addedTrailingNewline: Bool
+    /// Insertion put a blank line before the begin marker. Receipts written
+    /// before this was recorded decode as nil and keep the old rule.
+    let addedBlankLine: Bool?
     static func key(_ relative: String, _ id: String) -> String { relative + "|" + id }
 }
 
@@ -225,6 +259,7 @@ extension AgentLibraryService {
         var receipts = try blockReceipts()
         let updated: AgentManagedBlockText
         var addedNewline = false
+        var addedBlank: Bool?
         if let range {
             let current = Array(document.lines[(range.lowerBound + 1)..<range.upperBound])
             guard let receipt = receipts[key] else { throw AgentLibraryError.sameNameConflict }
@@ -232,15 +267,17 @@ extension AgentLibraryService {
             if current == body { return .init(unchanged: file.target.map { [$0] } ?? []) }
             updated = document.replacing(range, body: body)
             addedNewline = receipt.addedTrailingNewline
+            addedBlank = receipt.addedBlankLine
         } else {
             updated = document.inserting(id, body: body)
             addedNewline = !document.lines.isEmpty && !document.endsWithNewline
+            addedBlank = document.insertionAddsBlankLine
         }
         let backup = try files.write(relative, data: Data(updated.text.utf8), expectedRevision: expectedRevision,
                                      allowInstructionLink: true)
         receipts = try blockReceipts()
         receipts[key] = .init(relativePath: resolved, blockID: id, fingerprint: Self.blockFingerprint(body),
-                              addedTrailingNewline: addedNewline)
+                              addedTrailingNewline: addedNewline, addedBlankLine: addedBlank)
         try saveBlockReceipts(receipts)
         return .init(changed: file.target.map { [$0] } ?? [], backups: [backup])
     }
@@ -256,7 +293,12 @@ extension AgentLibraryService {
         guard let receipt = receipts[key] else { throw AgentLibraryError.notOwnedProjection }
         let current = Array(document.lines[(range.lowerBound + 1)..<range.upperBound])
         guard receipt.fingerprint == Self.blockFingerprint(current) else { throw AgentLibraryError.projectionModified }
-        let updated = document.removing(range, dropTrailingNewline: receipt.addedTrailingNewline)
+        // A receipt from before `addedBlankLine` was recorded: the blank line
+        // goes only where the old rule put it (end of file or before a blank).
+        let after = range.upperBound + 1
+        let legacyBlank = after == document.lines.count || (after < document.lines.count && document.lines[after].isEmpty)
+        let updated = document.removing(range, dropBlankLine: receipt.addedBlankLine ?? legacyBlank,
+                                        dropTrailingNewline: receipt.addedTrailingNewline)
         _ = try files.prepareWrite(relative, data: Data(updated.text.utf8), expectedRevision: expectedRevision,
                                    allowInstructionLink: true)
         receipts.removeValue(forKey: key)

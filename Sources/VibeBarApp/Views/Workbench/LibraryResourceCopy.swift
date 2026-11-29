@@ -133,6 +133,7 @@ enum LibraryResourceCopy {
         case .remove: pick("Remove", "移除")
         case .unchanged: pick("Already up to date", "已是最新")
         case .reuse: pick("Already there (yours); nothing written", "已存在（属于你），不写入")
+        case .release: pick("Stop managing it", "不再管理")
         }
     }
     /// workbench.library.hook.file
@@ -161,7 +162,13 @@ enum LibraryResourceCopy {
     }
     /// workbench.library.hook.modified
     static var hookModified: String {
-        pick("You changed this entry, so it is yours; Vibe Bar leaves it alone.", "这个条目已被你改动，归你所有；Vibe Bar 不再处理。")
+        pick("You changed or removed this entry, so it is yours; click its circle to stop managing it — the file is left as it is.",
+             "这个条目已被你改动或删除，归你所有；点它的圆圈即可放弃管理，文件内容保持原样。")
+    }
+    /// workbench.library.hook.releaseNote
+    static var releaseNote: String {
+        pick("The entry Vibe Bar wrote is gone or you changed it. Vibe Bar only forgets it; the file stays exactly as it is.",
+             "Vibe Bar 写入的条目已不存在或被你改过。Vibe Bar 只放弃对它的管理，文件内容保持原样。")
     }
     /// workbench.library.hook.outdated
     static var hookOutdated: String {

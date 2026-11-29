@@ -186,7 +186,7 @@ struct LibraryHookPlanSheet: View {
                 Button(plan.isWithdrawal ? LibraryResourceCopy.confirmRemove : LibraryResourceCopy.confirmWrite,
                        role: plan.isWithdrawal ? .destructive : nil) { model.confirmHookPlan(plan) }
                     .buttonStyle(WorkbenchPillButtonStyle(prominent: true))
-                    .disabled(model.isBusy || !plan.items.contains(where: \.writes))
+                    .disabled(model.isBusy || !plan.items.contains(where: \.acts))
             }
         }.padding(20).frame(minWidth: 640, minHeight: 420)
             .vibeBarNoInitialFocus().vibeBarSystemControlFocus()
@@ -197,6 +197,17 @@ struct LibraryHookPlanSheet: View {
             Text(item.target.libraryDisplayName + " · " + LibraryResourceCopy.planAction(item.action))
                 .font(.subheadline.weight(.semibold))
             LibrarySourcePath(title: LibraryResourceCopy.planFile, path: item.path)
+            if item.action == .release {
+                Text(LibraryResourceCopy.releaseNote).font(.caption).foregroundStyle(.secondary)
+            } else {
+                details(item)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func details(_ item: AgentHookPlanItem) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
             LabeledContent(LibraryResourceCopy.hookEvent, value: item.nativeEvent).font(.caption)
             LabeledContent(LibraryResourceCopy.hookMatcher, value: item.matcher ?? LibraryResourceCopy.allTools).font(.caption)
             if let timeout = item.timeout {

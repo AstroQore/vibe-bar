@@ -1175,11 +1175,14 @@ capture against § 8 before committing it — a screenshot is source content.
   provenance and never writes it, and pre-uninstall snapshots stay under
   `~/.vibebar/skill_backups/`. The harness built-in folders listed in
   `SkillAppCatalog.builtInRelativePaths` (Codex `~/.codex/skills/.system`,
-  Grok `~/.grok/bundled/skills`, Cursor `~/.cursor/skills-cursor`) are read
-  by `SkillCopyScanner` to show every copy of a skill and are never written:
+  Grok `~/.grok/bundled/skills`, Cursor `~/.cursor/skills-cursor`,
+  Antigravity's two `builtin/skills` folders) are read by `SkillCopyScanner`
+  to show every copy of a skill and are never written:
   `SkillAppCatalog.isWriteAllowed` refuses them even where one sits inside
-  an allowlisted root, and a copy found there only ever flows *into* the
-  SSOT (`SkillsService.replaceSharedCopy` / `copyToShared`, backup first).
+  an allowlisted root. They take no part in sharing either: a built-in copy
+  is never a source for `SkillsService.replaceSharedCopy` / `copyToShared`
+  (`SkillError.builtInReadOnly`); only other harness-folder copies flow into
+  the SSOT, backup first.
   The copies sheet's version list and file/line diff
   (`SkillVersionScanner`, `SkillContentDiff`) are read-only and read only
   inside `SkillReadScope` — the SSOT, the app skills folders, the built-in
@@ -1340,7 +1343,8 @@ capture against § 8 before committing it — a screenshot is source content.
   permission and no MCP tool that writes a hook. Only the entry the Library
   wrote is added, replaced in place or removed; the user's entries and every
   other key stay, and an entry no longer equal to its receipt is the user's
-  and is never touched. A portable event maps to each agent's own name or is
+  and is never touched — withdrawing it only drops the receipt (`release`),
+  so the definition can then be deleted. A portable event maps to each agent's own name or is
   refused — never approximated (table in `docs/agent-library-core.md`).
   Codex runs a hook only after the user trusts it in Codex (its
   `[hooks.state."<file>:<event>:<group>:<handler>"]` tables in
@@ -1375,6 +1379,9 @@ capture against § 8 before committing it — a screenshot is source content.
   a share circle, and no write path accepts them: none of those files is in
   any allowlist. Antigravity's two `builtin/skills` folders are also listed
   as built-ins by the Skills page (`SkillAppCatalog.builtInRelativePaths`).
+  Built-in rows of every harness are reveal-only: `SkillsService` refuses a
+  built-in as the source of a copy into, or over, the shared library
+  (`SkillError.builtInReadOnly`).
 
   Shared skills discovered on disk are a separate, read-only inventory.
   Valid external links expose their logical path, resolved source, metadata,

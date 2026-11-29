@@ -135,14 +135,15 @@ final class SkillsServiceCopiesTests: XCTestCase {
         let home = try SkillTestHome()
         let (service, skill) = try await installAlpha(in: home)
         try await service.setEnabled(skill.id, app: .claude, enabled: true, method: .copy)
+        // An independent copy in another harness's folder; a built-in is never a source.
         let builtIn = try home.makeSkillDirectory(
-            at: codexSystem(home).appendingPathComponent("alpha"),
+            at: home.appDirectory(.gemini).appendingPathComponent("alpha"),
             description: "bundled wording",
             extraFiles: ["ref.md": "bundled"]
         )
         let builtInBefore = try SkillDirectoryHasher.hash(directory: builtIn)
         let before = await service.installedSkills()
-        let copy = try XCTUnwrap(before.first?.otherCopies.first)
+        let copy = try XCTUnwrap(before.first?.otherCopies.first { $0.location == .appFolder(.gemini) })
         XCTAssertFalse(copy.sameAsShared)
 
         let replaced = try await service.replaceSharedCopy(skill.id, with: copy)
@@ -224,7 +225,7 @@ final class SkillsServiceCopiesTests: XCTestCase {
         // Same directory, different frontmatter name: name-keyed native
         // switches would be re-pointed, so the swap is refused up front.
         try home.makeSkillDirectory(
-            at: codexSystem(home).appendingPathComponent("alpha"),
+            at: home.appDirectory(.gemini).appendingPathComponent("alpha"),
             name: "alpha-renamed",
             extraFiles: ["ref.md": "bundled"]
         )
@@ -246,7 +247,7 @@ final class SkillsServiceCopiesTests: XCTestCase {
         // Codex matches its name blocks exactly, so a case-only respelling
         // is a different name too.
         try home.makeSkillDirectory(
-            at: codexSystem(home).appendingPathComponent("alpha"),
+            at: home.appDirectory(.gemini).appendingPathComponent("alpha"),
             name: "ALPHA",
             extraFiles: ["ref.md": "bundled"]
         )
@@ -264,28 +265,35 @@ final class SkillsServiceCopiesTests: XCTestCase {
         XCTAssertEqual(unchanged?.name, "alpha")
     }
 
-    func testCopyToSharedInstallsABuiltInWithNoAppsEnabled() async throws {
+    func testBuiltInSkillsAreNeverCopiedIntoOrOverTheSharedLibrary() async throws {
         let home = try SkillTestHome()
-        let service = SkillsService(homeDirectory: home.path)
-        let builtIn = try home.makeSkillDirectory(
+        let (service, skill) = try await installAlpha(in: home)
+        _ = try home.makeSkillDirectory(
             at: codexSystem(home).appendingPathComponent("imagegen"),
             description: "bundled",
             extraFiles: ["ref.md": "bundled"]
         )
+        _ = try home.makeSkillDirectory(
+            at: codexSystem(home).appendingPathComponent("alpha"),
+            description: "bundled alpha",
+            extraFiles: ["ref.md": "bundled"]
+        )
         let builtInBefore = home.lstatSnapshot().filter { $0.key.contains("/.system") }
+        let sharedBefore = try SkillDirectoryHasher.hash(directory: home.ssot.appendingPathComponent("alpha"))
         let builtIns = await service.builtInSkills()
-        let copy = try XCTUnwrap(builtIns.first)
-
-        let installed = try await service.copyToShared(copy)
-
-        XCTAssertEqual(installed.id, .local(directory: "imagegen"))
-        XCTAssertTrue(installed.apps.isEmpty)
-        XCTAssertEqual(installed.contentHash, try SkillDirectoryHasher.hash(directory: builtIn))
+        let copy = try XCTUnwrap(builtIns.first { $0.directoryName == "imagegen" })
+        do {
+            _ = try await service.copyToShared(copy)
+            XCTFail("a built-in must not be copied into the shared library")
+        } catch { XCTAssertEqual(error as? SkillError, .builtInReadOnly("imagegen")) }
+        let installedNow = await service.installedSkills()
+        let alphaBuiltIn = try XCTUnwrap(installedNow.first?.otherCopies.first { $0.location.isBuiltIn })
+        do {
+            _ = try await service.replaceSharedCopy(skill.id, with: alphaBuiltIn)
+            XCTFail("a built-in must not replace the shared copy")
+        } catch { XCTAssertEqual(error as? SkillError, .builtInReadOnly("alpha")) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home.ssot.appendingPathComponent("imagegen").path))
+        XCTAssertEqual(try SkillDirectoryHasher.hash(directory: home.ssot.appendingPathComponent("alpha")), sharedBefore)
         XCTAssertEqual(home.lstatSnapshot().filter { $0.key.contains("/.system") }, builtInBefore)
-        // Now installed, the built-in becomes one of its copies rather than a
-        // standalone row.
-        let inventory = await service.inventory()
-        XCTAssertEqual(inventory.builtIns, [])
-        XCTAssertEqual(inventory.installed.first?.otherCopies.map(\.sameAsShared), [true])
     }
 }

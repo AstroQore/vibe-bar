@@ -176,7 +176,12 @@ public struct AgentHookLibraryInventory: Sendable {
 
 /// Everything one confirmation shows, and exactly what the write may do.
 public struct AgentHookPlanItem: Sendable, Identifiable, Equatable, Codable {
-    public enum Action: String, Sendable, Codable { case add, update, remove, unchanged, reuse }
+    public enum Action: String, Sendable, Codable {
+        case add, update, remove, unchanged, reuse
+        /// The entry is gone or the user changed it: only the Library's
+        /// receipt is dropped, and the file stays exactly as it is.
+        case release
+    }
     public let target: AgentLibraryTarget
     public let path: String
     public let action: Action
@@ -194,6 +199,8 @@ public struct AgentHookPlanItem: Sendable, Identifiable, Equatable, Codable {
     public let needsCodexReview: Bool
     public var id: String { target.rawValue }
     public var writes: Bool { action == .add || action == .update || action == .remove }
+    /// Writes a file or drops a receipt; what a confirmation can carry out.
+    public var acts: Bool { writes || action == .release }
 }
 
 public struct AgentHookPlan: Sendable, Identifiable {
@@ -266,7 +273,11 @@ extension AgentLibraryService {
             var targets: [AgentLibraryTarget: AgentHookTargetStatus] = [:]
             for format in AgentHookFormat.writable {
                 let path = files.home.appendingPathComponent(format.relativePath).path
-                guard case .success(let event) = format.nativeEvent(definition.event) else {
+                let receipt = receipts[AgentHookReceipt.key(format.target, definition.name)]
+                // A target that still holds a Library copy stays withdrawable
+                // even when the definition can no longer go there.
+                let event = try? format.nativeEvent(definition.event).get()
+                if event == nil && receipt == nil {
                     targets[format.target] = .init(share: .unavailable(code: AgentLibraryError.unsupportedTarget.code), path: path,
                                                    nativeEvent: nil, outdated: false, modified: false, codexTrust: nil)
                     continue
@@ -275,19 +286,21 @@ extension AgentLibraryService {
                 switch documents[format.target]! {
                 case .success(let value): document = value
                 case .failure(let error):
-                    targets[format.target] = .init(share: .unavailable(code: Self.code(error)), path: path, nativeEvent: event,
-                                                   outdated: false, modified: false, codexTrust: nil)
+                    // An unreadable file: a receipt can still be released.
+                    targets[format.target] = .init(share: receipt == nil ? .unavailable(code: Self.code(error)) : .differs,
+                                                   path: path, nativeEvent: event, outdated: false, modified: receipt != nil,
+                                                   codexTrust: nil)
                     continue
                 }
                 let desired = format.entry(definition)
-                let receipt = receipts[AgentHookReceipt.key(format.target, definition.name)]
                 var share = AgentLibraryShareState.off
                 var outdated = false, modified = false
                 var trust: AgentCodexHookTrust?
                 if let receipt {
                     if let index = document.index(event: receipt.event, fingerprint: receipt.fingerprint) {
                         outdated = receipt.event != event || receipt.fingerprint != Self.definitionFingerprint(desired)
-                        share = outdated ? .differs : .shared(managed: true)
+                        // No longer shareable there: the circle withdraws it.
+                        share = outdated && event != nil ? .differs : .shared(managed: true)
                         if format.target == .codex {
                             trust = trusted.contains(Self.codexTrustKey(path: path, event: receipt.event, group: index))
                                 ? .reviewRecorded : .awaitingReview
@@ -295,7 +308,7 @@ extension AgentLibraryService {
                     } else {
                         modified = true; share = .differs
                     }
-                } else if document.index(event: event, fingerprint: Self.definitionFingerprint(desired)) != nil {
+                } else if let event, document.index(event: event, fingerprint: Self.definitionFingerprint(desired)) != nil {
                     share = .shared(managed: false)
                 }
                 targets[format.target] = .init(share: share, path: path, nativeEvent: event, outdated: outdated,
@@ -382,9 +395,18 @@ extension AgentLibraryService {
         guard let receipt = try hookReceipts()[AgentHookReceipt.key(target, definition.name)] else {
             throw AgentLibraryError.notOwnedProjection
         }
-        let document = try hookFile(format)
+        let document: HookFile
+        do { document = try hookFile(format) } catch {
+            return Self.releasePlan(id: id, storeRevision: loaded.revision, target: target, receipt: receipt,
+                                    path: files.home.appendingPathComponent(format.relativePath).path,
+                                    revision: (try? files.snapshot(format.relativePath).revision) ?? "unavailable")
+        }
         guard let index = document.index(event: receipt.event, fingerprint: receipt.fingerprint),
-              let written = document.list(receipt.event)?[index].object else { throw AgentLibraryError.projectionModified }
+              let written = document.list(receipt.event)?[index].object else {
+            // Removed or changed by the user: theirs now. Withdrawal forgets the receipt only.
+            return Self.releasePlan(id: id, storeRevision: loaded.revision, target: target, receipt: receipt,
+                                    path: document.snapshot.logical.path, revision: document.snapshot.revision)
+        }
         // Shown as it stands in the file, which is what will be removed.
         let handler = format.flat ? written : (written["hooks"].flatMap { if case .array(let h) = $0 { h.first?.object } else { nil } } ?? [:])
         var timeout: Int?
@@ -417,6 +439,15 @@ extension AgentLibraryService {
         guard let definition = store.definitions.first(where: { $0.id == confirmed.hookID }) else { throw AgentLibraryError.notFound }
         var result = AgentLibraryMutationResult(problems: confirmed.problems)
         for item in confirmed.items {
+            if item.action == .release {
+                do {
+                    var receipts = try hookReceipts()
+                    receipts.removeValue(forKey: AgentHookReceipt.key(item.target, definition.name))
+                    try saveHookReceipts(receipts)
+                    result.unchanged.append(item.target)
+                } catch { result.problems.append(.init(target: item.target, code: Self.code(error))) }
+                continue
+            }
             guard item.writes else { result.unchanged.append(item.target); continue }
             do {
                 guard let format = AgentHookFormat.format(item.target) else { throw AgentLibraryError.unsupportedTarget }
@@ -455,6 +486,13 @@ extension AgentLibraryService {
             } catch { result.problems.append(.init(target: item.target, code: Self.code(error))) }
         }
         return result
+    }
+
+    static func releasePlan(id: String, storeRevision: String, target: AgentLibraryTarget, receipt: AgentHookReceipt,
+                            path: String, revision: String) -> AgentHookPlan {
+        let item = AgentHookPlanItem(target: target, path: path, action: .release, nativeEvent: receipt.event, matcher: nil,
+                                     command: "", timeout: nil, revision: revision, alsoRunBy: [], needsCodexReview: false)
+        return plan(hookID: id, storeRevision: storeRevision, items: [item], problems: [], withdrawal: true)
     }
 
     static func planItem(format: AgentHookFormat, path: String, action: AgentHookPlanItem.Action, event: String,

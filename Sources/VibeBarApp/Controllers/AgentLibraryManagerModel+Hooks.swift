@@ -61,7 +61,8 @@ extension AgentLibraryManagerModel {
     /// confirmation sheet shows exactly what would go into the agent's file.
     func toggleHook(_ group: AgentHookGroup, target: AgentLibraryTarget) {
         guard let status = group.targets[target] else { return }
-        if status.modified { explain(code: AgentLibraryError.projectionModified.code); return }
+        // The user's entry now: withdrawing only lets go of the Library's receipt.
+        if status.modified { plan { try await self.service.planHookWithdrawal(id: group.id, target: target) }; return }
         switch status.share {
         case .off, .differs:
             plan { try await self.service.planHookShare(id: group.id, targets: [target]) }
@@ -87,7 +88,7 @@ extension AgentLibraryManagerModel {
     private func plan(_ make: @escaping @MainActor () async throws -> AgentHookPlan) {
         perform {
             let plan = try await make()
-            if plan.items.contains(where: \.writes) {
+            if plan.items.contains(where: \.acts) {
                 self.hookPlan = plan
             } else {
                 self.report(.init(unchanged: plan.items.map(\.target), problems: plan.problems))
@@ -129,22 +130,19 @@ extension AgentLibraryManagerModel {
     func saveBlock(_ draft: LibraryBlockDraft, id: String, content: String, selected: Set<AgentInstructionFile>) {
         perform {
             var result = AgentLibraryMutationResult()
-            var written: Set<String> = []
-            for file in draft.files {
-                let destination = file.resolvedPath ?? file.path
-                let wanted = selected.contains(file.file)
-                let present = draft.current[file.file] != nil
-                guard wanted || present, written.insert(destination).inserted else { continue }
+            let changes = AgentManagedBlockChange.plan(files: draft.files, selected: selected, present: Set(draft.current.keys))
+            for planned in changes {
+                let file = planned.file
                 do {
                     // Re-read: an earlier write through a shared source moved this revision.
-                    let fresh = try await self.service.managedBlockInventory().first { $0.file == file.file }
-                    let revision = fresh?.revision ?? file.revision
-                    let change = wanted
-                        ? try await self.service.upsertManagedBlock(file: file.file, id: id, content: content, expectedRevision: revision)
-                        : try await self.service.removeManagedBlock(file: file.file, id: id, expectedRevision: revision)
+                    let fresh = try await self.service.managedBlockInventory().first { $0.file == file }
+                    let revision = fresh?.revision ?? draft.files.first { $0.file == file }?.revision ?? "missing"
+                    let change = planned.upsert
+                        ? try await self.service.upsertManagedBlock(file: file, id: id, content: content, expectedRevision: revision)
+                        : try await self.service.removeManagedBlock(file: file, id: id, expectedRevision: revision)
                     result.changed += change.changed; result.unchanged += change.unchanged; result.backups += change.backups
                 } catch {
-                    result.problems.append(.init(target: file.file.libraryTarget,
+                    result.problems.append(.init(target: file.libraryTarget,
                                                  code: (error as? AgentLibraryError)?.code ?? AgentLibraryError.ioFailure.code))
                 }
             }

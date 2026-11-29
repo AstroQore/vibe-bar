@@ -359,7 +359,11 @@ no remembered approval.
 the SHA-256 of the entry object as written. An entry is found by that
 fingerprint, never by position. A user entry equal to the definition is
 reused without being claimed; an entry no longer equal to its receipt is the
-user's (`projectionModified`) and is neither updated nor removed. Updates
+user's (`projectionModified`) and is neither updated nor removed: withdrawing
+it plans a `release`, which drops only the receipt and leaves the file as it
+is, after which the definition can be deleted. A target that still holds a
+Library copy stays withdrawable when an edited definition can no longer go
+there (for example a portable hook changed to another agent's own event). Updates
 replace the owned entry in place (moving it when the event changed);
 removal deletes only it, dropping an event list left empty. Every write
 withdraws the old receipt first, backs up the file and publishes the new
@@ -406,7 +410,9 @@ any broken marker (a near-miss spelling, upper-case id, duplicate, unmatched
 or nested pair) has no blocks: every write is refused with `corruptMarkers`
 and the inventory flags it.
 
-Insert appends after one blank line and ends the file with a newline;
+Insert appends after one blank line (only when the last line is not
+already blank; the receipt records whether it added one) and ends the file
+with a newline;
 update replaces only the lines between the markers; remove drops both
 markers and the blank line insert added, restoring the original bytes
 (including a missing final newline, recorded in the receipt). The file's
@@ -420,7 +426,10 @@ written through — the block lands in the shared file, `affectedTargets`
 names every agent reading it (link readers, `instructionReaders`,
 compatibility readers) — and the link is never replaced. A whole-file
 instruction restore withdraws that file's block receipts. These calls never
-touch `.claude.json`, so Claude's config lock is not involved.
+touch `.claude.json`, so Claude's config lock is not involved. Saving one
+block across several rows treats rows that resolve to the same file as one
+destination (`AgentManagedBlockChange.plan`): it keeps the block while any of
+them is selected.
 
 ## What agents load on their own
 

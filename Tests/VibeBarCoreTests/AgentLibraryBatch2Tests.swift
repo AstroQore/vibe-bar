@@ -167,7 +167,8 @@ final class AgentLibraryBatch2Tests: XCTestCase {
         let plan = try await service.planHookShare(id: "hook:notify", targets: [.claude])
         XCTAssertTrue(plan.items.isEmpty)
         XCTAssertEqual(plan.problems.first?.code, AgentLibraryError.projectionModified.code)
-        await expect(.projectionModified) { _ = try await self.service.planHookWithdrawal(id: "hook:notify", target: .claude) }
+        let release = try await service.planHookWithdrawal(id: "hook:notify", target: .claude)
+        XCTAssertEqual(release.items.map(\.action), [.release])
         XCTAssertTrue(try text(".claude/settings.json").contains("edited by user"))
     }
 
@@ -390,6 +391,75 @@ final class AgentLibraryBatch2Tests: XCTestCase {
         let canonical = try XCTUnwrap(unwrapped376)
         XCTAssertEqual(canonical.blocks.first?.owned, true)
         XCTAssertEqual(AgentLibraryTarget.claude.instructionCompatReaders, [.grok])
+    }
+
+    func testRemovingABlockRestoresTheBytesWhateverTheFileEndedWith() async throws {
+        for original in ["no newline", "one newline\n", "blank line at end\n\n", "crlf blank\r\n\r\n", "crlf\r\n", ""] {
+            try write(".codex/AGENTS.md", original)
+            _ = try await upsert(.agent(.codex), "memory", "kept")
+            _ = try await remove(.agent(.codex), "memory")
+            XCTAssertEqual(try text(".codex/AGENTS.md"), original, original.debugDescription)
+        }
+    }
+
+    func testABlockSaveKeepsASharedFileWhileAnyRowReadingItIsSelected() async throws {
+        try write(".agents/AGENTS.md", "shared\n")
+        try link(".claude/CLAUDE.md", to: "../.agents/AGENTS.md")
+        try write(".codex/AGENTS.md", "codex\n")
+        let files = await service.managedBlockInventory()
+        let present: Set<AgentInstructionFile> = [.canonical, .agent(.claude), .agent(.codex)]
+        // Unticking the shared row while the linked Claude row stays ticked keeps the block.
+        let keep = AgentManagedBlockChange.plan(files: files, selected: [.agent(.claude)], present: present)
+        XCTAssertEqual(keep, [.init(file: .agent(.claude), upsert: true), .init(file: .agent(.codex), upsert: false)])
+        let either = AgentManagedBlockChange.plan(files: files, selected: [.canonical], present: present)
+        XCTAssertEqual(either.filter(\.upsert).map(\.file), [.canonical])
+        // Only when every row reading the file is unticked is it removed, once.
+        let none = AgentManagedBlockChange.plan(files: files, selected: [], present: present)
+        XCTAssertEqual(none, [.init(file: .canonical, upsert: false), .init(file: .agent(.codex), upsert: false)])
+        XCTAssertEqual(AgentManagedBlockChange.plan(files: files, selected: [], present: []), [])
+    }
+
+    func testAHookWhoseEventNoLongerFitsAnAgentCanStillBeWithdrawnAndDeleted() async throws {
+        try await addHook(Self.notify)
+        _ = try await service.applyHookPlan(service.planHookShare(id: "hook:notify", targets: [.claude, .cursor]))
+        var claudeOnly = Self.notify; claudeOnly.event = .native(.claude, "Notification")
+        _ = try await service.saveHook(claudeOnly, expectedStoreRevision: storeRevision(), isNew: false)
+        let cursor = try await group("notify").targets[.cursor]
+        XCTAssertEqual(cursor?.share, .shared(managed: true), "a target holding a Library copy stays withdrawable")
+        XCTAssertEqual(cursor?.outdated, true)
+        let withdrawal = try await service.planHookWithdrawal(id: "hook:notify", target: .cursor)
+        XCTAssertEqual(withdrawal.items.first?.action, .remove)
+        _ = try await service.applyHookPlan(withdrawal)
+        XCTAssertEqual(try eventList(".cursor/hooks.json", "stop"), [])
+        let afterCursor = try await group("notify").targets[.cursor]
+        XCTAssertEqual(afterCursor?.share, .unavailable(code: AgentLibraryError.unsupportedTarget.code))
+        _ = try await service.applyHookPlan(service.planHookWithdrawal(id: "hook:notify", target: .claude))
+        _ = try await service.deleteHook(id: "hook:notify", storeRevision: storeRevision())
+    }
+
+    func testAHookTheUserRemovedOrChangedIsReleasedWithoutTouchingTheFile() async throws {
+        try await addHook(Self.notify)
+        _ = try await service.applyHookPlan(service.planHookShare(id: "hook:notify", targets: [.claude, .codex]))
+        try write(".claude/settings.json", #"{"hooks":{},"model":"opus"}"#)
+        try write(".codex/hooks.json", try text(".codex/hooks.json").replacingOccurrences(of: "say done", with: "say mine"))
+        let codexBytes = try text(".codex/hooks.json")
+        for target in [AgentLibraryTarget.claude, .codex] {
+            let status = try await group("notify").targets[target]
+            XCTAssertEqual(status?.modified, true)
+            let plan = try await service.planHookWithdrawal(id: "hook:notify", target: target)
+            XCTAssertEqual(plan.items.map(\.action), [.release])
+            XCTAssertTrue(plan.items.allSatisfy(\.acts))
+            let result = try await service.applyHookPlan(plan)
+            XCTAssertEqual(result.changed, [])
+            XCTAssertTrue(result.backups.isEmpty)
+        }
+        XCTAssertEqual(try text(".claude/settings.json"), #"{"hooks":{},"model":"opus"}"#)
+        XCTAssertEqual(try text(".codex/hooks.json"), codexBytes, "the user's entry stays as they left it")
+        let released = try await group("notify").targets[.codex]
+        XCTAssertEqual(released?.share, .off)
+        _ = try await service.deleteHook(id: "hook:notify", storeRevision: storeRevision())
+        let left = await service.hookLibraryInventory().groups
+        XCTAssertTrue(left.isEmpty)
     }
 
     // MARK: Agent-provided inventory
