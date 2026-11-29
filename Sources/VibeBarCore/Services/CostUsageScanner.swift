@@ -95,7 +95,12 @@ public enum CostUsageScanner {
             URL(fileURLWithPath: homeDirectory).appendingPathComponent(".codex/sessions"),
             URL(fileURLWithPath: homeDirectory).appendingPathComponent(".codex/archived_sessions")
         ]
-        let files = preferringPlainRollouts(roots.flatMap { collectJSONL(under: $0, includingCompressed: true) })
+        // A tree that could not be listed in full makes the pass incomplete:
+        // the rollouts it hid were not read, however well the rest went.
+        var discovery = DiscoveryOutcome()
+        let files = preferringPlainRollouts(roots.flatMap {
+            collectJSONL(under: $0, includingCompressed: true, discovery: &discovery)
+        })
         // Older rollouts omit the tier. The current config is an estimate
         // for those requests; explicit per-request/turn metadata wins.
         let configuredTier = codexServiceTier(homeDirectory: homeDirectory)
@@ -111,7 +116,7 @@ public enum CostUsageScanner {
         // Whether every rollout was read this pass. It decides both the
         // parser-version stamp and `CostScanCoverage.isComplete`, so the
         // cost history's one-time correction waits on the same evidence.
-        var allRolloutsRead = true
+        var allRolloutsRead = discovery.isComplete
         var coverage = ScanCoverageRecorder(now: now)
 
         for file in files {
@@ -248,7 +253,11 @@ public enum CostUsageScanner {
                 allRolloutsRead = false
             }
         }
-        cache.prune(known: Set(files.map { CodexRolloutFile.canonicalPath($0.path) }))
+        // A partial listing is no evidence that the rollouts it missed are
+        // gone; their cache entries stay.
+        if discovery.isComplete {
+            cache.prune(known: Set(files.map { CodexRolloutFile.canonicalPath($0.path) }))
+        }
         if !shouldReparseRollouts || allRolloutsRead {
             cache.codexParserVersion = codexParserVersion
         }
@@ -1205,7 +1214,8 @@ public enum CostUsageScanner {
             .appendingPathComponent(".grok/sessions")
         // Sorted, so the session that keeps a turn two copies share is the
         // same on every pass.
-        let files = collectGrokUpdatesFiles(under: root).sorted { $0.path < $1.path }
+        var discovery = DiscoveryOutcome()
+        let files = collectGrokUpdatesFiles(under: root, discovery: &discovery).sorted { $0.path < $1.path }
         var aggregator = CostAggregator(tool: .grok, now: now)
         var cache = CostUsageScanCacheStore.shared.checkout(
             homeDirectory: homeDirectory, tool: .grok, retentionDays: retentionDays
@@ -1215,7 +1225,7 @@ public enum CostUsageScanner {
         // Whether every session was read; it decides both the parser-version
         // stamp and `CostScanCoverage.isComplete`. The whole-history
         // correction needs every covered day, so coverage is untracked.
-        var allSessionsRead = true
+        var allSessionsRead = discovery.isComplete
         var coverage = ScanCoverageRecorder(now: now, trackedDays: nil)
         // A turn copied into a second session (a fork whose summary lost its
         // `created_at`, a restored session) still counts once.
@@ -1277,7 +1287,7 @@ public enum CostUsageScanner {
                            sourceKey: sourceKey, retainedSince: cutoff)
             }
         }
-        cache.prune(known: Set(files.map(\.path)))
+        if discovery.isComplete { cache.prune(known: Set(files.map(\.path))) }
         if !shouldReparse || allSessionsRead {
             cache.parserVersion = grokParserVersion
         }
@@ -1591,14 +1601,15 @@ public enum CostUsageScanner {
     ) async -> CostSnapshot {
         let root = URL(fileURLWithPath: homeDirectory, isDirectory: true)
             .appendingPathComponent(".vibe/logs/session", isDirectory: true)
-        let files = collectMistralVibeMetaFiles(under: root)
+        var discovery = DiscoveryOutcome()
+        let files = collectMistralVibeMetaFiles(under: root, discovery: &discovery)
         var aggregator = CostAggregator(tool: .mistralVibe, now: now)
         var cache = CostUsageScanCacheStore.shared.checkout(
             homeDirectory: homeDirectory, tool: .mistralVibe, retentionDays: retentionDays
         )
         let cutoff = retentionCutoff(now: now, retentionDays: retentionDays)
         let shouldReparse = cache.parserVersion != mistralVibeParserVersion
-        var allSessionsRead = true
+        var allSessionsRead = discovery.isComplete
         var coverage = ScanCoverageRecorder(now: now, trackedDays: nil)
 
         for file in files {
@@ -1652,7 +1663,7 @@ public enum CostUsageScanner {
                            sourceKey: mistralVibeSourceKey(for: file), retainedSince: cutoff)
             }
         }
-        cache.prune(known: Set(files.map(\.path)))
+        if discovery.isComplete { cache.prune(known: Set(files.map(\.path))) }
         if !shouldReparse || allSessionsRead {
             cache.parserVersion = mistralVibeParserVersion
         }
@@ -1677,13 +1688,23 @@ public enum CostUsageScanner {
     /// Every session `meta.json`, sub-agent sessions included; the `active/`
     /// lease directory and anything symlinked are not sessions.
     static func collectMistralVibeMetaFiles(under root: URL) -> [URL] {
-        guard FileManager.default.fileExists(atPath: root.path),
-              let enumerator = FileManager.default.enumerator(
-                  at: root,
-                  includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
-                  options: [.skipsHiddenFiles]
-              )
-        else { return [] }
+        var discovery = DiscoveryOutcome()
+        return collectMistralVibeMetaFiles(under: root, discovery: &discovery)
+    }
+
+    static func collectMistralVibeMetaFiles(under root: URL, discovery: inout DiscoveryOutcome) -> [URL] {
+        guard FileManager.default.fileExists(atPath: root.path) else { return [] }
+        let failures = DiscoveryOutcome.Recorder()
+        guard let enumerator = FileManager.default.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles],
+            errorHandler: failures.handler
+        ) else {
+            discovery.isComplete = false
+            return []
+        }
+        defer { discovery.merge(failures) }
         var out: [URL] = []
         for case let url as URL in enumerator {
             if url.lastPathComponent == "active" {
@@ -1910,10 +1931,10 @@ public enum CostUsageScanner {
     /// alongside standard ones is still found: the old "recurse only when the
     /// fast walk found nothing" fallback silently dropped it, and the cache
     /// prune that follows then deleted its previously cached events.
-    private static func collectGrokUpdatesFiles(under root: URL) -> [URL] {
+    private static func collectGrokUpdatesFiles(under root: URL, discovery: inout DiscoveryOutcome) -> [URL] {
         guard FileManager.default.fileExists(atPath: root.path) else { return [] }
         var out: [URL] = []
-        collectGrokStreams(in: root, depth: 0, into: &out)
+        collectGrokStreams(in: root, depth: 0, into: &out, discovery: &discovery)
         return out
     }
 
@@ -1927,12 +1948,20 @@ public enum CostUsageScanner {
         .contentModificationDateKey, .fileSizeKey
     ]
 
-    private static func collectGrokStreams(in directory: URL, depth: Int, into out: inout [URL]) {
-        guard let entries = try? FileManager.default.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: grokDirectoryKeys,
-            options: [.skipsHiddenFiles]
-        ) else { return }
+    private static func collectGrokStreams(
+        in directory: URL, depth: Int, into out: inout [URL], discovery: inout DiscoveryOutcome
+    ) {
+        let entries: [URL]
+        do {
+            entries = try FileManager.default.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: grokDirectoryKeys,
+                options: [.skipsHiddenFiles]
+            )
+        } catch {
+            discovery.note(error)
+            return
+        }
         // A directory holding a stream *is* the session; its own contents are
         // transcript artefacts, not more sessions.
         if let stream = grokPreferredStream(in: entries) {
@@ -1946,7 +1975,7 @@ public enum CostUsageScanner {
             // `collectJSONL` skips symlinked files — they can resolve outside
             // `~/.grok`, and they are how a walk finds a cycle.
             guard values?.isDirectory == true, values?.isSymbolicLink != true else { continue }
-            collectGrokStreams(in: entry, depth: depth + 1, into: &out)
+            collectGrokStreams(in: entry, depth: depth + 1, into: &out, discovery: &discovery)
         }
     }
 
@@ -2271,7 +2300,8 @@ public enum CostUsageScanner {
         let roots = antigravityConversationDirs.map {
             URL(fileURLWithPath: homeDirectory).appendingPathComponent($0)
         }
-        let cascades = collectAntigravityCascades(under: roots)
+        var discovery = DiscoveryOutcome()
+        let cascades = collectAntigravityCascades(under: roots, discovery: &discovery)
         var aggregator = CostAggregator(tool: .antigravity, now: now)
         var cache = CostUsageScanCacheStore.shared.checkout(
             homeDirectory: homeDirectory, tool: .antigravity, retentionDays: retentionDays
@@ -2291,11 +2321,11 @@ public enum CostUsageScanner {
 
         var knownPaths: Set<String> = []
         var fileCount = 0
-        var completedRequiredDatabaseReparses = true
+        var completedRequiredDatabaseReparses = discovery.isComplete
         // Every conversation read (a locked `.db` is not); decides
         // `CostScanCoverage.isComplete`, which the recent-day correction
         // waits on.
-        var allDatabasesRead = true
+        var allDatabasesRead = discovery.isComplete
         var coverage = ScanCoverageRecorder(now: now)
 
         for cascade in cascades {
@@ -2446,7 +2476,7 @@ public enum CostUsageScanner {
                 }
             }
         }
-        cache.prune(known: knownPaths)
+        if discovery.isComplete { cache.prune(known: knownPaths) }
         if !shouldReparseDatabases || completedRequiredDatabaseReparses {
             cache.antigravityDBParserVersion = antigravityDBParserVersion
         }
@@ -2466,11 +2496,13 @@ public enum CostUsageScanner {
         var pbFiles: [URL]
     }
 
-    private static func collectAntigravityCascades(under roots: [URL]) -> [AntigravityCascade] {
+    private static func collectAntigravityCascades(
+        under roots: [URL], discovery: inout DiscoveryOutcome
+    ) -> [AntigravityCascade] {
         var byID: [String: AntigravityCascade] = [:]
         var order: [String] = []
         for root in roots {
-            for file in collectAntigravityConversationFiles(under: root) {
+            for file in collectAntigravityConversationFiles(under: root, discovery: &discovery) {
                 let id = file.deletingPathExtension().lastPathComponent
                 if byID[id] == nil {
                     byID[id] = AntigravityCascade(id: id, dbFiles: [], pbFiles: [])
@@ -2486,16 +2518,24 @@ public enum CostUsageScanner {
         return order.compactMap { byID[$0] }
     }
 
-    private static func collectAntigravityConversationFiles(under root: URL) -> [URL] {
+    private static func collectAntigravityConversationFiles(
+        under root: URL, discovery: inout DiscoveryOutcome
+    ) -> [URL] {
         guard FileManager.default.fileExists(atPath: root.path) else { return [] }
-        guard let entries = try? FileManager.default.contentsOfDirectory(
-            at: root,
-            includingPropertiesForKeys: [
-                .isRegularFileKey, .isSymbolicLinkKey,
-                .contentModificationDateKey, .fileSizeKey
-            ],
-            options: [.skipsHiddenFiles]
-        ) else { return [] }
+        let entries: [URL]
+        do {
+            entries = try FileManager.default.contentsOfDirectory(
+                at: root,
+                includingPropertiesForKeys: [
+                    .isRegularFileKey, .isSymbolicLinkKey,
+                    .contentModificationDateKey, .fileSizeKey
+                ],
+                options: [.skipsHiddenFiles]
+            )
+        } catch {
+            discovery.note(error)
+            return []
+        }
         return entries.filter { url in
             guard url.pathExtension == "db" || url.pathExtension == "pb" else { return false }
             let values = try? url.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
@@ -3226,16 +3266,79 @@ public enum CostUsageScanner {
     /// other harness writes compressed logs, and a compressed copy a user
     /// keeps beside a Claude transcript must not be scanned as a second
     /// transcript.
+    /// Whether a pass's discovery phase listed everything it walked. A
+    /// directory that exists but could not be listed — no permission, an
+    /// I/O error, an enumerator that would not start — hides sources the
+    /// pass then never reads, so it makes the pass incomplete
+    /// (`CostScanCoverage.isComplete`), keeps the parser-version stamp off,
+    /// and keeps the cache from being pruned against a partial list. An entry
+    /// that vanished between being listed and being opened is not a
+    /// failure: it is gone, and the next pass agrees.
+    struct DiscoveryOutcome {
+        var isComplete = true
+
+        mutating func note(_ error: Error) {
+            if Self.isFailure(error) { isComplete = false }
+        }
+
+        mutating func merge(_ recorder: Recorder) {
+            if recorder.failed { isComplete = false }
+        }
+
+        static func isFailure(_ error: Error) -> Bool {
+            let error = error as NSError
+            let missing: (NSError) -> Bool = {
+                ($0.domain == NSCocoaErrorDomain
+                    && ($0.code == NSFileReadNoSuchFileError || $0.code == NSFileNoSuchFileError))
+                    || ($0.domain == NSPOSIXErrorDomain && $0.code == Int(ENOENT))
+            }
+            if missing(error) { return false }
+            if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError, missing(underlying) {
+                return false
+            }
+            return true
+        }
+
+        /// Collects a `FileManager` enumerator's errors; the walk goes on
+        /// past them, so the rest of the tree is still found.
+        final class Recorder: @unchecked Sendable {
+            private(set) var failed = false
+
+            var handler: (URL, Error) -> Bool {
+                { [self] _, error in
+                    if DiscoveryOutcome.isFailure(error) { failed = true }
+                    return true
+                }
+            }
+        }
+    }
+
     private static func collectJSONL(under root: URL, includingCompressed: Bool = false) -> [URL] {
+        var discovery = DiscoveryOutcome()
+        return collectJSONL(under: root, includingCompressed: includingCompressed, discovery: &discovery)
+    }
+
+    /// Every `.jsonl` under `root`, noting in `discovery` any directory the
+    /// walk could not list. A missing `root` is not a failure: the harness
+    /// is simply not installed.
+    private static func collectJSONL(
+        under root: URL, includingCompressed: Bool, discovery: inout DiscoveryOutcome
+    ) -> [URL] {
         guard FileManager.default.fileExists(atPath: root.path) else { return [] }
+        let failures = DiscoveryOutcome.Recorder()
         guard let enumerator = FileManager.default.enumerator(
             at: root,
             includingPropertiesForKeys: [
                 .isRegularFileKey, .isSymbolicLinkKey,
                 .contentModificationDateKey, .fileSizeKey
             ],
-            options: [.skipsHiddenFiles]
-        ) else { return [] }
+            options: [.skipsHiddenFiles],
+            errorHandler: failures.handler
+        ) else {
+            discovery.isComplete = false
+            return []
+        }
+        defer { discovery.merge(failures) }
         var out: [URL] = []
         for case let url as URL in enumerator
         where includingCompressed ? CodexRolloutFile.isJSONL(url) : url.pathExtension == CodexRolloutFile.plainExtension {

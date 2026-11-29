@@ -2648,7 +2648,12 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
   `CostUsageScanner.ScanCoverageRecorder`): `CostHistoryStore` reads it,
   and `CostUsageScanner.scan` hands the same `isComplete` to the ledger's
   `scanPassFinished`. A Grok session without usage covers no day, so a
-  day only pre-usage logs remember keeps its stored total.
+  day only pre-usage logs remember keeps its stored total. Discovery
+  counts too (`CostUsageScanner.DiscoveryOutcome`): a directory that
+  exists but cannot be listed makes the pass incomplete, leaves the
+  parser version unstamped and the cache unpruned; a root that does not
+  exist (harness not installed) and an entry that vanished mid-walk do
+  not.
 - **Avoid `TimelineView(.periodic(...))` in deep view trees** that may
   be eagerly instantiated. Scope live timers to the visible surface.
 - **New persistent state** goes through `VibeBarLocalStore` and lives
