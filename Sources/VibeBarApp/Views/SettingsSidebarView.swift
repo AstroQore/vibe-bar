@@ -22,9 +22,11 @@ struct SettingsSidebarView: View {
     private let basicPages: [SettingsSectionID] = [
         .system,
         .permissions,
+        .quotaAlerts,
         .costData,
         .pricing,
         .mcp,
+        .models,
         .remote,
         .privacy,
         .menuBar,

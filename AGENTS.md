@@ -424,8 +424,10 @@ Vibe Bar persists derived data under the user's **real** home directory:
 ├── service_status.json
 ├── cost_history.json
 ├── mini_window_geometry.json
+├── quota_alert_state.json      (what quota alerts were already sent, see below)
 ├── session_structure.sqlite3   (derived turn/step outline + stats, see below)
 ├── session_activity.sqlite3    (derived tool / skill counts for the Usage page, see below)
+├── model_usage.json            (model layer's daily counts and last error category, § 7)
 └── mcp.sock          (socket, 0600, only while the app runs — see § 5.1)
 ```
 
@@ -435,7 +437,7 @@ Deleting it resets the app to first-run state.
 **A state file that is there but unreadable is unknown, never empty.**
 The small JSON files nothing can rebuild — `cost_history.json`,
 `subscription_history.json`, `chatgpt_chat_learning.json`,
-`antigravity_model_labels.json` — go through `LastGoodStateFile`
+`antigravity_model_labels.json`, `quota_alert_state.json` — go through `LastGoodStateFile`
 (`Sources/VibeBarCore/Storage/`): before each write the valid generation
 it replaces is kept as `<file>.bak` (a hard link, no byte copy), an
 invalid one is copied aside as `<file>.bad-<UTC yyyyMMddTHHmmssZ>` (the
@@ -455,6 +457,17 @@ other client's keys — but an unparsable one is copied to
 `quota-v1-<sha256>.json.sb-XXXXXXXX-YYYYYY` — the temporaries of an
 `.atomic` write killed before its rename — older than ten minutes, and
 nothing else (`AtomicWriteLeftovers`).
+
+`quota_alert_state.json` is the quota alerts' record of what was already
+said, owned by `QuotaAlertStateStore` (Core, an actor): one mark per (kind,
+account, bucket or credit, threshold) with the window reset it was said for,
+and the (kind, account) pairs that have had their silent first look. It is
+written only when an evaluation changed it — a refresh that sends nothing and
+re-arms nothing writes nothing — and never holds a setting; the user's choices
+are `AppSettings.quotaAlerts`. It keeps a `.bak` like the files above, but its
+loss is mild by design: an account with no record gets a silent first look
+again, so the worst case is one missed alert, never a burst of repeats. An
+unreadable file is left alone and the store runs in memory.
 
 `session_activity.sqlite3` is the Usage page's second sidecar, written by
 `SessionActivityStore` (`Sources/VibeBarCore/UsageDashboard/`): one row per
@@ -546,6 +559,127 @@ adapters open the SQLite stores through the package's
 opens the real file `SQLITE_OPEN_READONLY` and falls back to a private
 temp-directory snapshot it deletes again.
 
+### Quota alerts (system notifications)
+
+Optional, off by default (`AppSettings.quotaAlerts.enabled`). Four kinds:
+a window reaching a used-percent threshold (80 and 95 by default), a window
+longer than a day renewing within N hours with at least M% unused (24 h /
+50%), reset credits expiring within N hours (48 h), and a dollar balance at or
+below an amount (Codex credits, OpenRouter, Ollama; off by default). The rules
+live in `QuotaAlertEvaluator` (Core, pure, tested):
+
+- **Evaluated in the `$lastSuccessByAccount` sink** of `AppEnvironment`, i.e.
+  after a refresh lands — no timer, no request of its own. Evaluations are
+  serialized on the store actor and coalesce.
+- **Once per window cycle.** A mark remembers the reset it was said for
+  (10-minute tolerance, because Codex quotes its reset from the read time); a
+  new reset, or use falling back under the threshold, re-arms it. One read
+  past two thresholds says only the higher.
+- **Old numbers say nothing.** A reading kept through a failed refresh
+  (`lastErrorByAccount` set) or older than two refresh intervals (at least 15
+  minutes — the launch-time cache falls here) neither alerts nor clears.
+  A window whose reset already passed, and a window that has not started,
+  never trigger a threshold or a renewal reminder.
+- **The first look is silent**, per (kind, account): switching alerts (or a
+  kind) on, or adding an account, records what is already true without
+  sending it. Switching alerts off forgets the record. A muted provider is
+  still recorded, so unmuting is quiet.
+- **Permission** is requested once, from the Settings switch
+  (`QuotaAlertNotifier.requestAuthorizationIfNeeded`), never at launch.
+  Reading the status never prompts. A refusal shows in Settings with a link to
+  System Settings and is never asked again; a request that fails outright is
+  shown as such rather than as "not asked".
+- `UNUserNotificationCenter` is touched only from an `.app` bundle with a
+  bundle identifier (`QuotaAlertNotifier.isAvailable`), never in demo mode,
+  and never in mock mode. No entitlement is involved — local notifications
+  need none — so `Resources/VibeBar.entitlements` stays an empty dict.
+- **Content**: provider, window, numbers. Never an email, account id or
+  token; when a tool has several accounts the masked `EmailMasker` label
+  names one. In privacy mode a low-balance alert leaves out both amounts.
+  The request identifier is a digest of the state key, not the key.
+- Clicking a notification opens the popover.
+- No outside push channel (Bark, Telegram, …) exists or should be added here.
+
+### Not-started windows
+
+Claude's and Codex's 5-hour and weekly windows begin at the account's first
+request. `QuotaBucket.notStarted` marks one that has not begun, from
+provider evidence only (`QuotaWindowStart`): Codex lists it at
+`used_percent: 0` with `reset_after_seconds` equal to the window (or
+`reset_at` a whole window after the read — a reset that slides with every
+read); Claude sends the entry with no reset and zero use, or leaves the key
+out, in which case `QuotaService` carries a headline window this account was
+seen with, and whose reset has passed, forward as not started. Model-scoped
+buckets and every other provider are never flagged. A not-started window
+draws "Not started · starts on first use" where the countdown goes, has no
+pace and no forecast (`UsagePace` / `QuotaPaceForecast` return nil), is left
+out of Upcoming Resets, never triggers an alert, and carries
+`notStarted: true` in MCP `quota.get`. `resetAt` keeps what the provider
+reported; **every surface that draws a reset countdown or reset time reads
+`QuotaBucket.countdownResetAt`** (nil for a window not started) — the cards
+through `QuotaWindowStart.caption`, the mini window's layouts and canvas, the
+Resets page and the compact rows through the App's `QuotaCountdownText`
+(short "Not started"), menu-bar snapshots (reset fields and pace drop out),
+and e-ink rows. A new countdown call site reads that property, never
+`resetAt`. Vibe Bar never sends a request to start a window.
+
+### Whole-window estimates
+
+`QuotaCapacityEstimator` estimates what a whole window holds: the tokens and
+API-list-price cost this Mac's ledger attributes to the pool since the window
+began (`resetAt − rawWindowSeconds`), divided by the share used. The join
+between the quota axis and the usage axis is one table,
+`QuotaCapacityAttributionTable` — Codex 5 Hours / Weekly ↔ Codex + ChatGPT
+Work; Claude 5 Hours / Weekly ↔ Claude Code + Claude Cowork; Claude's Opus,
+Sonnet and Fable weekly limits ↔ the same harnesses, models containing that
+family name; AntiGravity's Gemini and Claude + GPT pools ↔ AntiGravity rows
+by model family. A bucket without a row gets no estimate.
+
+**It is a lower bound of the window, from this Mac's usage only.** The web
+and desktop apps, cloud tasks and other machines draw on the same pool
+without reaching this ledger, so local tokens ÷ used share understates the
+window, and the UI says "this Mac's usage only". Other skews, stated rather
+than corrected: Claude Code rows billed to an API key rather than the
+subscription inflate it; usage after the last cost scan (15-minute cadence)
+is missing until the next one; Codex Spark usage is counted in the Codex pool
+because the code has no evidence it is not. No figure is given — the reason
+is an enum — under 5% used, at 100% (later calls may be paid from credits),
+without a window start, for a window not started, without attribution,
+when the ledger does not reach back to the window start (it began later, or
+the start falls in days already folded into daily rollups), with nothing
+attributed in the window, when another account of the same provider had a
+window overlapping this one and was read during it (`multipleAccounts` — the
+ledger has no account dimension, so one Mac's usage would be counted against
+every account's window), when the allowance refilled inside the window at a
+time not known to within 30 minutes or the reads leave a gap over 12 hours
+that could hide such a refill (`refilledMidWindow`), in privacy mode, or
+without a ledger. With a single account in use the estimate is unaffected.
+
+**A refill inside the window moves the counting start.** A reset credit or an
+early provider reset refills the allowance while the scheduled reset stays,
+so `resetAt − window` would still name the old fill's start and count its
+tokens against the new share. `QuotaCapacityEstimator.countingStart` reads
+only what is already recorded — the bucket's used-percent reads
+(`observationsByAccountBucket`: a fall of two points or more between reads),
+its cycles (`historyByAccountBucket`: one completed inside the window,
+bracketed by `resetDetails` or exact when a credit receipt is attached) and
+the account's credit events (`resetRedemptions`: receipts are exact,
+inferred ones bracketed by `observedAfter`). Events within five minutes of
+the window start are the reset that began it. The latest refill inside the
+window, bracketed within 30 minutes, makes its first-read-after the counting
+start (the minutes before that read are left out, keeping a lower bound);
+anything less certain is `refilledMidWindow`.
+
+The query (`UsageEventLedger.quotaWindowUsage`) is a range scan of
+`usage_events_tool_ts_idx` for one tool and one window plus two `MIN`
+lookups. `AppEnvironment.scheduleCapacityEstimates` runs it off the main
+actor after a refresh, caches the answer per (account, bucket) stamped with
+the window start and `contentRevision()`, re-queries only when either moved,
+and publishes `capacityEstimates` only on change. Cards read the dictionary;
+nothing queries while drawing. The card shows a reliable estimate as one
+caption line and nothing otherwise; MCP `quota.get` with `includeForecast`
+carries `capacityEstimate` with its basis or reason.
+
 ### Session index refresh
 
 The Sessions page draws its cached first page before loading the whole-index
@@ -600,6 +734,12 @@ process exits with the pump. Missing socket ⇒ exit 1 with
 "Vibe Bar.app" first.` on stderr. `VIBEBAR_MCP_SOCKET` overrides the path;
 it exists so tests (and a second build) can point at a temporary socket,
 and it is documented rather than hidden for that reason.
+
+**`quota.get` additions are optional fields, never changed meanings.** A
+bucket carries `notStarted: true` only for a window that has not started, and
+`capacityEstimate` (`tokens`, `costUSD`, `basis`, `windowStart`,
+`unreliableReason`) only when `includeForecast` is set and the bucket is in
+the attribution table; the default output of every other bucket is unchanged.
 
 **Tools.** `quota.get`, `quota.refresh`, `usage.summary`, `usage.trend`,
 `usage.requests`, `cost.snapshot`, `cost.history`, `sessions.search`,
@@ -1250,8 +1390,9 @@ capture against § 8 before committing it — a screenshot is source content.
   (`SkillReadScope` still refuses it), unless the user explicitly converts
   the skill to a copy. Managed skill mutations retain the Skills manager's
   allowlist and ownership checks above.
-- **E-ink displays are the one path that writes off this Mac.** Every
-  other feature reads the network and writes the local disk; this one
+- **E-ink displays are one of the two paths that write off this Mac** (the
+  other is the model layer, next bullet). Every other feature reads the
+  network and writes the local disk; this one
   sends the user's numbers *out* — the panel has no local API, so every
   slide is posted to `dot.mindreset.tech` with the user's key and
   rendered onto the device by the vendor's service. It is the only path
@@ -1355,6 +1496,82 @@ capture against § 8 before committing it — a screenshot is source content.
   preview is `EInkPreviewPlanner.planGroup` — the engine's own
   `EInkScreenGroupRenderer.boxes`. `EInkGroupLayoutTests` audits every
   template on both arrangements; `VIBEBAR_EINK_PNG_DIR` makes it draw them.
+- **The model layer is the other path that writes off this Mac.** It sends
+  text a feature chose to a model endpoint the user configured, so its
+  boundaries are as narrow as E-ink's and none of them is optional.
+  - *One code path.* `ModelGateway` (`Sources/VibeBarCore/Intelligence/`)
+    is the only thing that sends a request to a model endpoint, and it
+    reaches the network only through `URLSessionModelTransport`. The wire
+    clients (`HTTPGenerativeModelClient`, the `DecisionModelAdapter`s) are
+    built by the gateway and never by a caller; no other call site talks to
+    a model API, and nothing outside the gateway decides when a request is
+    sent. Callers get a `ModelResult` and must cope with `.unavailable`.
+  - *Off by default, four switches deep.* Nothing is sent until the user
+    turns `ModelEndpointSettings.enabled` on, configures an endpoint, routes
+    a use (`decision` / `generation`) to it, and permits the caller's
+    `ModelDataClass` (`metadataOnly`, `memoryNote`, `sessionExcerpt`, each
+    off by default). Every call names its `ModelCallPurpose` (purpose and
+    data class) and is refused, unsent, when the class is not permitted.
+    Privacy mode (`CostDataSettings.privacyModeEnabled`) and demo mode stop
+    every request, connection tests included (demo mode simulates a test's
+    success). A day's request and token budgets and a concurrency limit are
+    enforced per HTTP request: a request that waited for a slot runs the
+    whole check again (demo, privacy, master switch, data class, route
+    still on the same endpoint, budget) before it is sent, and each
+    response's tokens are charged the moment it returns, so the generative
+    fallback's per-question requests stop as soon as the budget is spent
+    (answers already received are kept; `DecisionResponse.skippedReason`
+    says why the rest are missing).
+  - *What is sent, and where.* Only the `system` / `user` text of a
+    `GenerationRequest`, or a `DecisionRequest`'s `state` and questions, plus
+    the model id and the protocol's fixed fields — to the base URL the user
+    typed, which `ModelEndpointURLPolicy` accepts only as `https`, or plain
+    `http` to `localhost` / `127.0.0.1` / `[::1]`, with no credentials, query
+    or fragment in it. No redirect is followed (same host or not), no cookie
+    is stored or sent, nothing is cached, the response is cut off past
+    `ModelResponseLimit.maxBytes` while it streams, and the `User-Agent` is
+    the bare `VibeBar` — no user name, path or host name in any header.
+    **Test Connection** sends one fixed sentence and no user data; it is the
+    only request that may be sent while the master switch is off. It has
+    its own fixed timeout (`ModelGateway.connectionTestTimeout`, 30 s), and
+    Settings cancels it on Cancel, on leaving the page, or when the endpoint
+    it tests is removed or re-pointed; a cancelled call leaves the slot
+    queue at once. Lowering the concurrency limit takes effect at the next
+    hand-over: freed slots are not passed on until in-flight requests are
+    under the new limit.
+  - *Keys.* Every API key lives in the credential vault behind
+    `ModelEndpointCredentialStore` (service
+    `com.astroqore.VibeBar.model-endpoints`) and is read from it for each
+    HTTP request only after that request holds its slot and has passed the
+    checks, so a key deleted or replaced while a call waited is never sent;
+    the metered transport adds the auth header at that moment. `settings.json` holds only `apiKeyPresent`; a key is never
+    copied into `AppSettings`, written under `~/.vibebar/`, logged (not even
+    truncated), put in a URL, or carried by an error or MCP output.
+  - *Nothing about the content is kept.* Request and response bodies are
+    never written to disk or to a log. The gateway writes one `SafeLog.net`
+    line per call — purpose (sanitized), data class, provider kind, outcome
+    category, elapsed milliseconds, token count — and the one new file,
+    `~/.vibebar/model_usage.json` (`ModelUsageStateStore`, through
+    `VibeBarLocalStore`), holds today's request and token counts, budget
+    refusals and the last error's category, and is not rewritten when
+    nothing changed. It goes through `LastGoodStateFile` (`.bak` of the
+    last good generation): a file that is there but unreadable, with no
+    usable backup, is unknown — budgeted calls are refused for the rest of
+    that day with `.usageStateUnreadable`, nothing is written over it, and
+    on the next day it is quarantined as `.bad-<time>` before it is
+    replaced. `ModelCallError` carries categories, never a server
+    body.
+  - *Vendors are documented, not guessed.* Each adapter cites the vendor
+    page its request and response shapes come from (TypeSafe System One,
+    OpenAI Decisions, Gemini Decisions; OpenAI Chat Completions, Anthropic
+    Messages, Gemini `generateContent`), and tests hold fixtures copied from
+    those pages. A vendor whose contract cannot be confirmed gets the
+    `DecisionModelAdapter` extension point and nothing more. The generative
+    fallback approximates the three decision primitives and always reports
+    `calibrated == false`.
+  - *No MCP surface.* No MCP tool reaches the gateway. Widening what is sent
+    (a new data class, a new caller, a new kind of content) widens the
+    READMEs' privacy section in the same change.
 - **Performance.** Avoid `TimelineView(.periodic(...))` in deep view
   trees that may be eagerly instantiated; prefer scoping to the visible
   surface. The mini window's screen position is persisted to its own

@@ -96,6 +96,24 @@ The verdict is only as good as its history, so a freshly added provider says
 `Learning` until enough reset cycles have been observed to trust a
 projection; the forecast never claims a confidence it does not have.
 
+Claude's and Codex's 5-hour and weekly windows only start counting at your
+first request. When one has not started, its card says **Not started ·
+starts on first use** instead of drawing a countdown or a forecast for a
+window that is not running. Where the pool's local usage is known — Codex,
+Claude and its per-model weekly limits, AntiGravity's two pools — a quota
+row can also show roughly what the **whole window** holds, in tokens and at
+API list prices. It counts only the usage this Mac logged, so it is a lower
+bound: the web and desktop apps, cloud tasks and other machines draw on the
+same window unseen.
+
+**Optional quota alerts.** Turn them on in Settings › Quota Alerts and
+macOS notifications tell you when a window reaches a threshold (80% and 95%
+by default), when a weekly window is about to renew with much of it unused,
+when reset credits are about to expire, and — if you ask — when a balance
+runs low. Each is sent once per window cycle; numbers kept from a failed
+refresh never send one; and permission is requested only when you flip the
+switch.
+
 ## Mini window
 
 Every active quota as a gauge that stays above your work — on a second
@@ -476,6 +494,9 @@ Legend: ● full · ◐ partial · ○ not yet · — exempt
 | Browser-cookie providers | ● | ○ | Windows blocks third-party cookie reads; explicit import there |
 | Observation and forecast history | ● | ◐ | Desktop records observations and draws the reset-history strip; the quota history chart with its brush is not ported |
 | Service status sources | ● 5 | ● 4 | |
+| Not-started windows (Claude, Codex) | ● | ○ | `notStarted` on the cached bucket; Desktop still draws Codex's quoted reset as a countdown |
+| Whole-window estimate | ● | ○ | Needs the per-request ledger |
+| Quota alerts (system notifications) | ● | ○ | Settings key `quotaAlerts`; Desktop keeps it on write but does not evaluate it |
 | **Menu bar / tray** |
 | Rich-text and two-row title | ● | — | Windows and Linux trays have no title at all, only an icon |
 | Field editor with style scopes | ● | ○ | |
@@ -561,6 +582,8 @@ audit metadata only. Derived state stays under:
 ├── remote_usage.sqlite3
 ├── cost_history.json
 ├── eink_state.json
+├── model_usage.json
+├── quota_alert_state.json
 └── mcp.sock            (only while the app runs, mode 0600)
 ```
 
@@ -589,6 +612,17 @@ audit metadata only. Derived state stays under:
   your Dot. API key and drawn onto the device there. The key lives in the
   Keychain Vault; `eink_state.json` holds a hash of what was last drawn and
   the panel's last reported status.
+- Models (Settings › Models) is off by default and sends nothing until you
+  switch it on, add an endpoint, choose it for a use and allow a kind of data
+  (metadata only, memory notes, session excerpts — each off until you turn it
+  on). Then a request carries only the text a feature put in it, goes only to
+  the base URL you entered (`https`, or plain `http` to this Mac's loopback),
+  never follows a redirect, sends no cookie, and carries that endpoint's key
+  from the Keychain Vault. Privacy Mode and demo mode stop every request. No
+  request or response body is written to disk or to the log;
+  `model_usage.json` holds only today's request and token counts and the last
+  error's category. No feature in this release sends anything through it yet
+  beyond **Test Connection**, which sends one fixed sentence.
 - The other things Vibe Bar sends out are narrow and each is yours to start:
   a Skills search sends your query to `skills.sh`; Check Updates (or the
   opt-in, off-by-default daily check) asks `api.github.com` and `github.com`
@@ -598,6 +632,11 @@ audit metadata only. Derived state stays under:
   posts its name and public keys; remote sync posts acknowledgement cursors to
   the Relay, which cannot read the payloads it carries. Provider refreshes
   send your own credentials to the providers you configured, and nothing else.
+- Quota alerts are optional system notifications, off until you turn them
+  on; they are posted by macOS on this Mac and go nowhere else. They name the
+  provider, the window and the numbers — never an email, an account id or a
+  token — and leave dollar amounts out in Privacy Mode.
+  `quota_alert_state.json` records which alerts were already sent.
 - Privacy Mode clears derived cost data and keeps cost history off disk while
   enabled. Retention is configurable, and Cost Data can be cleared manually.
 
