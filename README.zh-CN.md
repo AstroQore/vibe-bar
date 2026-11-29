@@ -196,8 +196,10 @@ AntiGravity、Grok Build、Cursor 和 Muse Code。每一行会把 harness 的真
 Workbench 的**资源库**也会显示其他工具放入共享目录的技能，包括指向仓库的链接，
 并展示来源和可读取它的 Agent。**MCP 服务器**页可编辑原生配置并共享到选定的
 Agent；**AGENTS.md** 页可查看、编辑共享指令源及其链接；**Agents & commands** 页把
-子 Agent 与斜杠命令只存一份、写入选定 Agent 自己的目录，并只读列出各 Agent 的
-hooks。修改前检查文件版本和
+子 Agent 与斜杠命令只存一份、写入选定 Agent 自己的目录；hooks 也这样共享，但每次
+都要先确认展示给每个 Agent 的完整命令。指令文件里可以放一段由 Vibe Bar 管理的
+标记块，其余内容仍归你；各 Agent 通过自带插件加载的技能与 MCP 服务器只读列出。
+修改前检查文件版本和
 管理权，并保留本地备份。支持范围见[资源库说明](docs/agent-library.md)。
 
 ![Skills：每个 Skill 一行，每个 harness 一个开关，以及安装、导入和发现操作](docs/screenshots/workbench-skills-light.png)
@@ -501,8 +503,8 @@ Vibe Bar 没有遥测管线，也没有托管的明文分析后端。本地与�
   Codex/Claude/Gemini/Grok/Muse Code/Mistral Vibe 用户配置里明确的 Skill 启停字段；每次配置 patch 都先备份到
   `~/.vibebar/skill_backups/`。
 - 资源库只修改选定的原生 MCP 配置条目、全局指令文件或自己创建的链接，以及它在
-  Agent 目录里创建或经你认领的子 Agent / 斜杠命令文件（你改过的文件不再碰；hooks
-  只读列出），保留无关
+  Agent 目录里创建或经你认领的子 Agent / 斜杠命令文件（你改过的文件不再碰）、经你确认
+  完整命令后写入的 hook 条目，以及它自己在指令文件中的标记块，保留无关
   字段，并将仅当前用户可读的备份放在 `~/.vibebar/agent_library/`。读取清单不写入
   配置，也不启动 MCP 服务器；外链技能的源目录继续由原工具管理。
 - Vibe Bar 自己的 Cookie 与服务商密钥保存在一个带版本的 Keychain Vault 里，而不是

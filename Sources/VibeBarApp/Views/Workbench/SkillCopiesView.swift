@@ -38,14 +38,12 @@ extension SkillCopy {
 /// A skill a harness ships in its own built-in folder, with no shared copy.
 ///
 /// Read-only by construction: no harness toggles (the harness already loads
-/// it, and its folder is not Vibe Bar's to change), only Reveal and a copy
-/// into the shared library, after which it becomes an ordinary installed row
-/// that lists this built-in under its copies.
+/// it, and its folder is not Vibe Bar's to change) and no copy into the
+/// shared library — only Reveal.
 struct SkillBuiltInRow: View {
     let density: Theme.Density
     let copy: SkillCopy
     let isBusy: Bool
-    let onCopyToShared: () -> Void
 
     @State private var isHovering = false
 
@@ -121,12 +119,10 @@ struct SkillBuiltInRow: View {
 
     private var overflowMenu: some View {
         Menu {
+            // Reveal only: an agent's own skill is never copied into the shared
+            // library (`SkillError.builtInReadOnly`).
             Button(L10n.Workbench.Skills.menuRevealInFinder, systemImage: "folder") {
                 copy.revealInFinder()
-            }
-            Divider()
-            Button(L10n.Workbench.Skills.Copies.copyToShared, systemImage: "square.and.arrow.down") {
-                onCopyToShared()
             }
         } label: {
             Image(systemName: "ellipsis")
