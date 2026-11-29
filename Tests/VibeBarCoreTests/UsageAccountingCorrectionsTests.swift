@@ -238,7 +238,7 @@ final class UsageAccountingCorrectionsTests: XCTestCase {
 
     // MARK: - History correction v5
 
-    func testHistoryCorrectionFiveQueuesCodexClaudeAndAntigravity() async throws {
+    func testHistoryCorrectionFiveQueuesCodexClaudeAntigravityAndGemini() async throws {
         let url = home.appendingPathComponent("cost_history.json")
         try #"{"schemaVersion":2,"calculationVersion":\#(CostUsagePricing.calculationVersion),"historyCorrectionVersion":4,"entries":[]}"#
             .write(to: url, atomically: true, encoding: .utf8)
@@ -246,10 +246,124 @@ final class UsageAccountingCorrectionsTests: XCTestCase {
         _ = await store.history(for: .codex)
         await store.flushPendingWrites()
         let raw = try String(contentsOf: url, encoding: .utf8)
-        for tool in ["codex", "claude", "antigravity"] {
+        for tool in ["codex", "claude", "antigravity", "gemini"] {
             XCTAssertTrue(raw.contains(#""\#(tool)""#), "\(tool) pending: \(raw)")
         }
         XCTAssertTrue(raw.contains(#""historyCorrectionVersion":5"#), raw)
+    }
+
+    // MARK: - Review round (#484)
+
+    /// A rollout that records usage for some responses and not others: the
+    /// recorded ones count from their records, the rest from their
+    /// `token_count`, nothing twice — and a snapshot written before any turn
+    /// of the file (the state a resumed thread carried in) not at all.
+    func testCodexMixedRolloutCountsUnrecordedResponsesOnce() async throws {
+        func tokenCount(total: (Int, Int, Int), last: (Int, Int, Int)) -> String {
+            #"{"timestamp":"\#(stamp)","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":\#(total.0),"cached_input_tokens":\#(total.1),"output_tokens":\#(total.2)},"last_token_usage":{"input_tokens":\#(last.0),"cached_input_tokens":\#(last.1),"output_tokens":\#(last.2)}}}}"#
+        }
+        let record = #"{"timestamp":"\#(stamp)","type":"token_usage_record","payload":{"thread_id":"t","turn_id":"a","response_id":"resp-a","usage":{"input_tokens":1000,"cached_input_tokens":200,"cache_write_input_tokens":0,"output_tokens":100,"reasoning_output_tokens":0,"total_tokens":1100}}}"#
+        _ = try write([
+            #"{"timestamp":"\#(stamp)","type":"turn_context","payload":{"model":"gpt-5"}}"#,
+            // Carried in from the thread this rollout resumes.
+            tokenCount(total: (90_000, 0, 900), last: (9_000, 0, 90)),
+            #"{"timestamp":"\#(stamp)","type":"event_msg","payload":{"type":"task_started","turn_id":"a"}}"#,
+            tokenCount(total: (91_000, 200, 1_000), last: (1_000, 200, 100)),
+            record,
+            tokenCount(total: (93_000, 1_700, 1_300), last: (2_000, 1_500, 300))
+        ], to: ".codex/sessions/2026/09/30/rollout-2026-09-30T10-00-00-mixed.jsonl")
+        let snapshot = try await scan(.codex)
+        XCTAssertEqual(snapshot.allTimeTokens, 1_100 + 2_300)
+    }
+
+    /// A chat file that appears after its session's telemetry was ingested
+    /// replaces the telemetry rows, though the log itself did not change.
+    func testGeminiTelemetryRowsGiveWayWhenTheChatFileAppears() async throws {
+        let telemetry = #"{"timestamp":"\#(stamp)","body":"gemini_cli.api_response","attributes":{"event.name":"gemini_cli.api_response","session.id":"later-chat","model":"gemini-2.5-flash","input_token_count":1000,"output_token_count":100,"cached_content_token_count":0,"prompt_id":"p"}}"#
+        _ = try write([telemetry], to: ".gemini/telemetry.log")
+        let (ledger, directory) = try UsageLedgerFixtures.makeLedger("GeminiLateChat")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        _ = try await scan(.gemini, sink: ledger)
+        _ = try write([
+            #"{"sessionId":"later-chat","projectHash":"h"}"#,
+            #"{"id":"m1","type":"gemini","timestamp":"\#(stamp)","model":"gemini-2.5-flash","tokens":{"input":1000,"output":100,"cached":0,"thoughts":0,"tool":0,"total":1100}}"#
+        ], to: ".gemini/tmp/h/chats/session-1.jsonl")
+        let snapshot = try await scan(.gemini, sink: ledger)
+        XCTAssertEqual(snapshot.scanCoverage?.isComplete, true)
+        let summary = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: now))
+        XCTAssertEqual(summary.requests, 1)
+        XCTAssertEqual(summary.realTotalTokens, 1_100)
+    }
+
+    /// A Mistral share folded unpriced and later priced moves its rollup
+    /// once: when the session grows afterwards, the day's cost is the new
+    /// share's, and the unpriced count never goes below zero.
+    func testRepricingAFoldedShareKeepsTheRollupConsistent() async throws {
+        PricingResolver.testOverride = nil
+        let (ledger, directory) = try UsageLedgerFixtures.makeLedger("FoldedShareReprice")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let start = now.addingTimeInterval(-40 * 86_400)
+        func session(_ input: Int, cost: Double?, size: Int64) -> UsageEventFileBatch {
+            UsageEventFileBatch(
+                tool: .mistralVibe, filePath: "/v/session_1/meta.json",
+                mtime: Date(timeIntervalSince1970: 1_700_000_000), size: size,
+                events: [UsageLedgerFixtures.priced(UsageLedgerFixtures.event(
+                    date: start, model: "fixture-vibe", input: input, output: 0
+                ), costUSD: cost)],
+                sourceKey: "vibe-session-1"
+            )
+        }
+        try await ledger.ingest(session(1_000_000, cost: nil, size: 1))
+        try await ledger.rollupAndPrune(now: now, detailDays: 30, retentionDays: 365)
+
+        let base = PricingHardcoded.fallback
+        PricingResolver.testOverride = PricingDataSet(
+            schemaVersion: base.schemaVersion, updatedAt: "fixture-priced",
+            calculationVersion: base.calculationVersion,
+            providers: .init(
+                codex: base.providers.codex, claude: base.providers.claude, gemini: base.providers.gemini,
+                grok: base.providers.grok, antigravity: base.providers.antigravity,
+                muse: base.providers.muse,
+                mistral: .init(displayName: "Mistral AI", models: ["fixture-vibe": .init(input: 1e-6, output: 1e-6, cacheRead: nil)]),
+                cognition: base.providers.cognition
+            )
+        )
+        _ = try await ledger.repriceForPricingRevision("fixture-priced-\(UUID().uuidString)")
+        XCTAssertEqual(try ledgerRows(directory, "SELECT cost_micros, unpriced FROM usage_daily_rollups WHERE tool = 'mistralVibe'"),
+                       [["1000000", "0"]])
+
+        try await ledger.ingest(session(2_000_000, cost: 2.0, size: 2))
+        XCTAssertEqual(try ledgerRows(directory, "SELECT cost_micros, unpriced FROM usage_daily_rollups WHERE tool = 'mistralVibe'"),
+                       [["2000000", "0"]])
+    }
+
+    /// Failed requests outlive their detail rows as a per-day count, so the
+    /// failed total does not shrink when a day is folded.
+    func testFailedRequestsSurviveFolding() async throws {
+        let (ledger, directory) = try UsageLedgerFixtures.makeLedger("FailedFolded")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let old = now.addingTimeInterval(-40 * 86_400)
+        try await ledger.ingest(UsageLedgerFixtures.batch(
+            tool: .grok, path: "/g/s/updates.jsonl", size: 1,
+            events: [
+                UsageLedgerFixtures.priced(CostUsageScanCache.ParsedEvent(
+                    date: old, model: "grok-build", input: 0, output: 0, cache: 0,
+                    messageId: "bad", requestStatus: .failed
+                ), costUSD: 0),
+                UsageLedgerFixtures.priced(CostUsageScanCache.ParsedEvent(
+                    date: old, model: "grok-build", input: 100, output: 0, cache: 0,
+                    messageId: "ok", requestStatus: .succeeded
+                ), costUSD: 0.01)
+            ]
+        ))
+        let filter = UsageLedgerFixtures.wideFilter(around: now)
+        let before = try await ledger.summary(filter)
+        XCTAssertEqual(before.failedRequests, 1)
+        try await ledger.rollupAndPrune(now: now, detailDays: 30, retentionDays: 365)
+        let after = try await ledger.summary(filter)
+        XCTAssertEqual(after.failedRequests, 1)
+        XCTAssertEqual(after.requests, 1)
+        XCTAssertEqual(after.realTotalTokens, 100)
     }
 
     // MARK: - Helpers

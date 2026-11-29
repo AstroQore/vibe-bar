@@ -51,7 +51,9 @@ public struct UsageQueryFilter: Sendable, Equatable {
     /// every request that did not fail: a failed request carries no tokens
     /// and no bill, and is counted only in
     /// `UsageSummaryMetrics.failedRequests` or under an explicit filter
-    /// (`[.failed]` for "only failed requests").
+    /// (`[.failed]` for "only failed requests"). Individual failed
+    /// requests exist only within the ledger's detail window (about 30
+    /// days); older days keep how many failed, not which ones.
     public var statuses: [UsageRequestStatusFilter]?
 
     public init(
@@ -227,8 +229,9 @@ public struct UsageSummaryMetrics: Sendable, Equatable {
     public let cacheRead: Int64
     public let cacheCreation: Int64
     /// Requests the harness logged as failed, in range and matching the
-    /// filter's other dimensions. Never part of `requests` or of any token
-    /// or cost total.
+    /// filter's other dimensions — counted from detail rows and, for days
+    /// already folded into daily rollups, from their failed count. Never
+    /// part of `requests` or of any token or cost total.
     public let failedRequests: Int
 
     public init(

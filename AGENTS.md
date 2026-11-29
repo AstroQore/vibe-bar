@@ -2864,10 +2864,14 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
   totals yet, no date, or a start before the retention cutoff is
   `.unusable`: nothing is emitted, so the session's rows stay.
 - **Codex counts `token_usage_record`, priced at the thread's tier.** A
-  rollout that has usage records is counted from them, one per
-  `response_id` (a response whose record has no `token_count` after it —
-  a turn that ended, a compaction — was missed); older rollouts fall back
-  to `token_count`. The tier is the thread's own:
+  response with a usage record is counted from it, one per `response_id`
+  (a response whose record has no `token_count` after it — a turn that
+  ended, a compaction — was missed); a `token_count` no record reports
+  (same input / cached / output) still counts, so rollouts that record
+  only some turns lose nothing (`codexMergeUsage`). In a rollout that
+  records usage, a `token_count` written before the file's first
+  `task_started` is the state a resumed thread carried in and is not
+  counted. The tier is the thread's own:
   `thread_settings_applied.thread_settings.service_tier`, then
   `turn_context`, then a per-request field. A request no line names a
   tier for is stored with no tier (undetermined) and priced at the
@@ -2893,17 +2897,27 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
   replaying but never checkpointing the `-wal`) and fingerprinted with
   their `-wal`, so turns not yet checkpointed count.
 - **Gemini CLI's two sources.** Chat files are authoritative; a telemetry
-  request whose `session.id` a chat file holds is dropped.
+  request whose `session.id` a chat file holds is dropped, and the set of
+  covered sessions is folded into the telemetry batch's fingerprint
+  (`geminiTelemetryFingerprint`), so a chat file that appears later
+  re-ingests the unchanged log. Gemini reports `scanCoverage` too.
 - **Request status.** `usage_events.status` is `succeeded` / `failed` /
   NULL (unknown), set only where the log says: Grok's
   `turn_completed` with `stop_reason: "error"` (failed, no usage) and its
   counted turns; Claude's `isApiErrorMessage` (failed) and its counted
   responses. Codex logs no request failure (`turn_aborted` is a user
   interruption), so it and the rest stay unknown. A failed request has
-  no tokens and costs 0; it is left out of every total, rollup and
-  request count, reported as `UsageSummaryMetrics.failedRequests`, and
+  no tokens and costs 0; it is left out of every total and request
+  count, reported as `UsageSummaryMetrics.failedRequests` (detail rows
+  plus the rollups' `failed` column, so folding keeps the count), and
   listed with `UsageQueryFilter.statuses` (`statuses` on the MCP usage
-  tools).
+  tools) — individually only inside the detail window. A pricing
+  revision that prices a folded Mistral Vibe share moves its rollup by
+  the same amount, so a later re-read subtracts what the rollup holds.
+  `VIBEBAR_TEST_IGNORE_PRICING_CACHE=1` (debug builds) runs the tests as
+  a machine without a refreshed pricing cache does — the way CI runs;
+  a test that needs a model the bundled `pricing.json` lacks pins its
+  rates with `PricingResolver.testOverride`.
 - **Second-batch markers.** Ledger: `mistral_vibe_folded_share_v1`
   (rebuilds Mistral rollups to learn the shares), `devin_session_key_v1`,
   `gemini_dual_source_v1`, `codex_usage_record_v1`,
@@ -2911,9 +2925,10 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
   `pricing_rules_v2` (forgets the pricing revision so every row is
   repriced once). Scan cache: `codexParserVersion` 2, `grokParserVersion`
   2, `claudeParserVersion` 1. `cost_history.json`
-  `historyCorrectionVersion` 5 queues Codex, Claude and AntiGravity for a
-  recent-day replacement on their first complete scan (Claude now
-  reports `scanCoverage`).
+  `historyCorrectionVersion` 5 queues Codex, Claude, AntiGravity and
+  Gemini CLI for a recent-day replacement on their first complete scan
+  (Claude and Gemini now report `scanCoverage`; Claude's projects
+  discovery feeds `DiscoveryOutcome` like the others).
 - **Corrections of this release, and their markers.** Scan cache:
   `grokParserVersion` and `mistralVibeParserVersion` (both in the
   per-tool `parserVersion` slot) and `antigravityDBParserVersion` 4

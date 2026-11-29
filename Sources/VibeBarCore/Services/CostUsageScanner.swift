@@ -361,10 +361,11 @@ public enum CostUsageScanner {
     /// (`subagent_history_start_ordinal`) is never counted.
     /// Internal (not private) so tests assert against the constant.
     ///
-    /// v2 counts a rollout from its `token_usage_record`s — one per
-    /// response, by `response_id` — when it has them; the `token_count`
-    /// reading missed a response whose record came with no snapshot after
-    /// it (a turn that ended, a compaction). It also prices each request at
+    /// v2 counts each response from its `token_usage_record` — one per
+    /// `response_id` — and a `token_count` only where no record reports the
+    /// same response (`codexMergeUsage`); the `token_count` reading alone
+    /// missed a response whose record came with no snapshot after it (a
+    /// turn that ended, a compaction). It also prices each request at
     /// the tier its thread ran on (`thread_settings_applied.thread_settings
     /// .service_tier`) instead of today's config, leaving the tier
     /// undetermined (standard price) when the rollout never names one.
@@ -478,6 +479,8 @@ public enum CostUsageScanner {
         var requestStartedAt: Date? = nil
         var firstBlockAt: Date? = nil
         var completedAt: Date? = nil
+        /// A `token_count` written before any turn started in its file.
+        var beforeFirstTurn = false
     }
 
     /// Returns the file's token events plus its `session_meta` originator,
@@ -499,6 +502,10 @@ public enum CostUsageScanner {
         /// rule `CodexSessionStructureParser` applies.
         var inheritedBelowOrdinal: Int?
         var timing = CodexRequestTimingTracker()
+        // Whether a turn has started in this file. A `token_count` before
+        // the first one is the state a resumed or forked thread carried in,
+        // not a request of this rollout.
+        var sawTurn = false
         // `token_usage_record` is the usage of one response, by its
         // `response_id`. A rollout that has them is counted from them alone
         // (below); its `token_count`s are the fallback for rollouts written
@@ -522,6 +529,7 @@ public enum CostUsageScanner {
                     timing.observe(probe.kind, at: date)
                     recordTiming.observe(probe.kind, at: date)
                 }
+                if !sawTurn, lineData.contains(asciiSequence: "\"task_started\"") { sawTurn = true }
                 guard lineData.contains(asciiSequence: "token_count") ||
                         lineData.contains(asciiSequence: "token_usage_record") ||
                         lineData.contains(asciiSequence: "session_meta") ||
@@ -626,6 +634,7 @@ public enum CostUsageScanner {
                     info["service_tier"] as? String ?? payload["service_tier"] as? String ?? obj["service_tier"] as? String
                 ) ?? currentTier
                 var event = CodexEvent(date: timestamp, model: currentModel, delta: delta, serviceTier: tier)
+                event.beforeFirstTurn = !sawTurn
                 let closed = timing.close()
                 event.requestStartedAt = closed.start
                 event.firstBlockAt = closed.firstBlock
@@ -633,8 +642,40 @@ public enum CostUsageScanner {
                 events.append(event)
             }
         }
-        let counted = records.isEmpty ? events : records
+        let counted = codexMergeUsage(records: records, snapshots: events)
         return didRead ? (counted, originator, projectPath, true) : ([], originator, projectPath, false)
+    }
+
+    /// One rollout's requests from its two readings. A response with a
+    /// `token_usage_record` is counted from the record; the `token_count`
+    /// that reports the same response (the same input / cached / output)
+    /// is that response again and is dropped. A `token_count` no record
+    /// matches — a turn written before Codex recorded usage, or a response
+    /// whose record is missing — still counts, unless it was written before
+    /// any turn of the file started: in a rollout that records usage, that
+    /// snapshot is the state a resumed or forked thread carried in (every
+    /// such snapshot on this machine was), and counting it would bill the
+    /// parent's last request again. Each record covers one snapshot at
+    /// most, so two equal responses stay two.
+    static func codexMergeUsage(records: [CodexEvent], snapshots: [CodexEvent]) -> [CodexEvent] {
+        guard !records.isEmpty else { return snapshots }
+        struct Key: Hashable { let input: Int; let cached: Int; let output: Int }
+        var unmatched: [Key: Int] = [:]
+        for record in records {
+            unmatched[Key(input: record.delta.input, cached: record.delta.cached, output: record.delta.output), default: 0] += 1
+        }
+        var merged = records.enumerated().map { (index: $0.offset, event: $0.element) }
+        for snapshot in snapshots {
+            let key = Key(input: snapshot.delta.input, cached: snapshot.delta.cached, output: snapshot.delta.output)
+            if let left = unmatched[key], left > 0 {
+                unmatched[key] = left - 1
+                continue
+            }
+            if snapshot.beforeFirstTurn { continue }
+            merged.append((index: merged.count, event: snapshot))
+        }
+        // In time order; ties keep the order read, so the result is stable.
+        return merged.sorted { ($0.event.date, $0.index) < ($1.event.date, $1.index) }.map(\.event)
     }
 
     /// The ordinal below which a rollout's lines are its parent's history,
@@ -673,8 +714,12 @@ public enum CostUsageScanner {
         let projectsRoot = URL(fileURLWithPath: homeDirectory).appendingPathComponent(".claude/projects")
         let altRoot = URL(fileURLWithPath: homeDirectory).appendingPathComponent(".config/claude/projects")
         let coworkRoot = claudeCoworkRoot(homeDirectory: homeDirectory)
-        let files = collectJSONL(under: projectsRoot)
-            + collectJSONL(under: altRoot)
+        // A projects directory that exists but cannot be listed hides
+        // transcripts this pass then never reads: the pass is incomplete,
+        // as for every scanner whose history a correction replaces.
+        var discovery = DiscoveryOutcome()
+        let files = collectJSONL(under: projectsRoot, includingCompressed: false, discovery: &discovery)
+            + collectJSONL(under: altRoot, includingCompressed: false, discovery: &discovery)
             + collectClaudeCoworkJSONL(under: coworkRoot)
         var aggregator = CostAggregator(tool: .claude, now: now)
         var cache = CostUsageScanCacheStore.shared.checkout(
@@ -685,7 +730,7 @@ public enum CostUsageScanner {
         let shouldReparse = cache.parserVersion != claudeParserVersion
         // Same completeness record as the other corrected scanners: the
         // history correction for Claude waits on it.
-        var allFilesRead = true
+        var allFilesRead = discovery.isComplete
         var coverage = ScanCoverageRecorder(now: now)
 
         for file in files {
@@ -843,7 +888,7 @@ public enum CostUsageScanner {
                 allFilesRead = false
             }
         }
-        cache.prune(known: Set(files.map(\.path)))
+        if discovery.isComplete { cache.prune(known: Set(files.map(\.path))) }
         if !shouldReparse || allFilesRead {
             cache.parserVersion = claudeParserVersion
         }
@@ -924,6 +969,10 @@ public enum CostUsageScanner {
         )
         let cutoff = retentionCutoff(now: now, retentionDays: retentionDays)
         var chatSessions: Set<String> = []
+        // The same completeness record as the other corrected scanners: the
+        // recent-day correction for Gemini waits on it.
+        var allFilesRead = true
+        var coverage = ScanCoverageRecorder(now: now)
 
         for file in allFiles {
             if Task.isCancelled {
@@ -931,7 +980,9 @@ public enum CostUsageScanner {
                     cache, homeDirectory: homeDirectory, tool: .gemini,
                     retentionDays: retentionDays, persist: false
                 )
-                return aggregator.snapshot(jsonlFilesFound: allFiles.count)
+                var partial = aggregator.snapshot(jsonlFilesFound: allFiles.count)
+                partial.scanCoverage = coverage.coverage(isComplete: false)
+                return partial
             }
             let isChatFile = file.path.contains("/chats/")
             let (mtime, size) = fileFingerprint(file)
@@ -954,11 +1005,20 @@ public enum CostUsageScanner {
                         file: file, now: now, cutoff: cutoff, pricing: pricing, aggregator: &scratch
                     )
                 }
-                guard outcome.1 else { continue }
+                guard outcome.1 else {
+                    allFilesRead = false
+                    continue
+                }
                 events = outcome.0.map(\.event)
                 cache.store(events, for: file.path, mtime: mtime, size: size)
             }
             let counted: [CostUsageScanCache.ParsedEvent]
+            // The telemetry batch depends on which of its sessions the chat
+            // files cover, not only on the log's own bytes: a chat file that
+            // appears later must make the unchanged log re-ingest, or its
+            // stored rows would stay beside the chat rows. That set is
+            // folded into the batch's fingerprint.
+            var batchSize = size
             if isChatFile {
                 chatSessions.formUnion(events.compactMap(\.sessionId))
                 counted = events
@@ -967,7 +1027,10 @@ public enum CostUsageScanner {
                     guard let session = event.sessionId else { return true }
                     return !chatSessions.contains(session)
                 }
+                let covered = Set(events.compactMap(\.sessionId)).intersection(chatSessions)
+                batchSize = geminiTelemetryFingerprint(size: size, coveredSessions: covered)
             }
+            coverage.record(eventDates: counted.lazy.map(\.date), lastWrite: mtime)
             var priced: [PricedUsageEvent] = []
             priced.reserveCapacity(eventSink == nil ? 0 : counted.count)
             for event in counted {
@@ -978,14 +1041,28 @@ public enum CostUsageScanner {
                 aggregator.add(at: event.date, model: event.model, input: event.input,
                                output: event.output, cache: event.cache, costUSD: optionalCost ?? 0)
             }
-            await emit(eventSink, tool: .gemini, file: file, mtime: mtime, size: size, events: priced,
+            await emit(eventSink, tool: .gemini, file: file, mtime: mtime, size: batchSize, events: priced,
                        retainedSince: cutoff)
         }
         cache.prune(known: Set(allFiles.map(\.path)))
         CostUsageScanCacheStore.shared.checkin(
             cache, homeDirectory: homeDirectory, tool: .gemini, retentionDays: retentionDays
         )
-        return aggregator.snapshot(jsonlFilesFound: allFiles.count)
+        var snapshot = aggregator.snapshot(jsonlFilesFound: allFiles.count)
+        snapshot.scanCoverage = coverage.coverage(isComplete: allFilesRead)
+        return snapshot
+    }
+
+    /// The telemetry log's ingest fingerprint size: its byte size, mixed
+    /// with the set of its sessions the chat files cover. Unchanged when no
+    /// session is covered; never negative (`staleFallbackSize`).
+    static func geminiTelemetryFingerprint(size: Int64, coveredSessions: Set<String>) -> Int64 {
+        guard !coveredSessions.isEmpty else { return size }
+        let digest = PrivacyPreservingHash.fileComponent(
+            prefix: "gemini-covered-v1", rawValue: coveredSessions.sorted().joined(separator: "\u{0}")
+        )
+        let mix = Int64(bitPattern: UInt64(digest.suffix(12), radix: 16) ?? 1)
+        return (size ^ (mix << 20)) & Int64.max
     }
 
     /// Parse the original Gemini CLI OpenTelemetry telemetry-log

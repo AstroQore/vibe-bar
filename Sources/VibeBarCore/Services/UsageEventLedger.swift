@@ -322,6 +322,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                 cache_creation INTEGER NOT NULL DEFAULT 0,
                 cost_micros INTEGER NOT NULL DEFAULT 0,
                 unpriced INTEGER NOT NULL DEFAULT 0,
+                failed INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY(day, tool, harness, model)
             );
             CREATE TABLE IF NOT EXISTS ingested_files (
@@ -383,12 +384,17 @@ public actor UsageEventLedger: CostUsageEventSink {
         }
         // Same for the one-hour cache-write split and the request status:
         // nullable, detail-only, filled as sources are re-read.
-        for (column, type) in [("cache_creation_1h", "INTEGER"), ("status", "TEXT")] {
-            guard let has = hasColumn(database, table: "usage_events", column: column) else {
+        for (table, column, type) in [
+            ("usage_events", "cache_creation_1h", "INTEGER"),
+            ("usage_events", "status", "TEXT"),
+            // A day's failed requests outlive its detail rows here.
+            ("usage_daily_rollups", "failed", "INTEGER NOT NULL DEFAULT 0")
+        ] {
+            guard let has = hasColumn(database, table: table, column: column) else {
                 throw UsageLedgerError.open
             }
             if !has,
-               sqlite3_exec(database, "ALTER TABLE usage_events ADD COLUMN \(column) \(type)", nil, nil, nil) != SQLITE_OK {
+               sqlite3_exec(database, "ALTER TABLE \(table) ADD COLUMN \(column) \(type)", nil, nil, nil) != SQLITE_OK {
                 throw UsageLedgerError.open
             }
         }
@@ -1977,7 +1983,7 @@ public actor UsageEventLedger: CostUsageEventSink {
             """
             DELETE FROM usage_daily_rollups
              WHERE tool = ? AND requests <= 0 AND fresh_input <= 0 AND output <= 0
-               AND cache_read <= 0 AND cache_creation <= 0 AND cost_micros <= 0
+               AND cache_read <= 0 AND cache_creation <= 0 AND cost_micros <= 0 AND failed <= 0
             """,
             [.text(tool.rawValue)]
         )
@@ -2247,18 +2253,23 @@ public actor UsageEventLedger: CostUsageEventSink {
           WHERE key LIKE '\(rollupRebuildPendingPrefix)%')
         """
 
+    /// Failed requests fold into the day's `failed` count only: they are no
+    /// request, token or cost of the day (a day of failures alone is a row
+    /// with `requests = 0`).
     private static let rollupSQL = """
         INSERT INTO usage_daily_rollups(
                day, tool, harness, model, requests, fresh_input, output,
-               cache_read, cache_creation, cost_micros, unpriced
+               cache_read, cache_creation, cost_micros, unpriced, failed
            )
-           SELECT day, tool, COALESCE(harness, \(defaultHarnessCaseSQL())), model, COUNT(*),
+           SELECT day, tool, COALESCE(harness, \(defaultHarnessCaseSQL())), model,
+                  SUM(CASE WHEN \(succeededOrUnknownSQL) THEN 1 ELSE 0 END),
                   COALESCE(SUM(fresh_input), 0), COALESCE(SUM(output), 0),
                   COALESCE(SUM(cache_read), 0), COALESCE(SUM(cache_creation), 0),
                   COALESCE(SUM(cost_micros), 0),
-                  SUM(CASE WHEN cost_micros IS NULL THEN 1 ELSE 0 END)
+                  SUM(CASE WHEN cost_micros IS NULL AND \(succeededOrUnknownSQL) THEN 1 ELSE 0 END),
+                  SUM(CASE WHEN \(succeededOrUnknownSQL) THEN 0 ELSE 1 END)
              FROM usage_events
-            WHERE day < ? AND tool NOT IN \(rebuildingToolsSQL) AND \(succeededOrUnknownSQL)
+            WHERE day < ? AND tool NOT IN \(rebuildingToolsSQL)
             GROUP BY day, tool, COALESCE(harness, \(defaultHarnessCaseSQL())), model
            ON CONFLICT(day, tool, harness, model) DO UPDATE SET
                requests = usage_daily_rollups.requests + excluded.requests,
@@ -2267,7 +2278,8 @@ public actor UsageEventLedger: CostUsageEventSink {
                cache_read = usage_daily_rollups.cache_read + excluded.cache_read,
                cache_creation = usage_daily_rollups.cache_creation + excluded.cache_creation,
                cost_micros = usage_daily_rollups.cost_micros + excluded.cost_micros,
-               unpriced = usage_daily_rollups.unpriced + excluded.unpriced
+               unpriced = usage_daily_rollups.unpriced + excluded.unpriced,
+               failed = usage_daily_rollups.failed + excluded.failed
         """
 
     /// Wipe every ingested row. The schema (and its version stamp) stays so
@@ -2379,8 +2391,40 @@ public actor UsageEventLedger: CostUsageEventSink {
         }
 
         let rollups = try fullyUnpricedRollupRows()
+        let shares = try fullyUnpricedSourceShares()
         try execute("BEGIN IMMEDIATE")
         do {
+            // A day folded from sources that still change (Mistral Vibe)
+            // carries each source's share beside it; pricing a share moves
+            // its rollup by the same amount, so the share a later re-read
+            // subtracts is the one the rollup holds.
+            for share in shares {
+                guard CostUsagePricing.canRepriceAggregate(tool: share.row.tool, model: share.row.model),
+                      let micros = costMicros(for: share.row)
+                else { continue }
+                record(share.row, from: nil, to: micros)
+                try run(
+                    """
+                    UPDATE usage_source_rollups SET cost_micros = ?, unpriced = 0
+                     WHERE tool = ? AND source_key = ? AND day = ? AND harness = ? AND model = ?
+                    """,
+                    [
+                        .integer(micros), .text(share.row.tool.rawValue), .text(share.source),
+                        .text(share.row.day), .text(share.row.harness ?? ""), .text(share.row.model)
+                    ]
+                )
+                try run(
+                    """
+                    UPDATE usage_daily_rollups
+                       SET cost_micros = cost_micros + ?, unpriced = MAX(0, unpriced - ?)
+                     WHERE tool = ? AND day = ? AND harness = ? AND model = ?
+                    """,
+                    [
+                        .integer(micros), .integer(share.unpriced), .text(share.row.tool.rawValue),
+                        .text(share.row.day), .text(share.row.harness ?? ""), .text(share.row.model)
+                    ]
+                )
+            }
             for row in rollups {
                 guard CostUsagePricing.canRepriceAggregate(tool: row.tool, model: row.model) else {
                     continue
@@ -2510,12 +2554,51 @@ public actor UsageEventLedger: CostUsageEventSink {
         return rows
     }
 
+    /// Folded source shares (`usage_source_rollups`) priced at nothing yet.
+    private func fullyUnpricedSourceShares() throws -> [(row: RepricingRow, source: String, unpriced: Int64)] {
+        let statement = try prepare(
+            """
+            SELECT day, tool, harness, model, fresh_input, output, cache_read, cache_creation,
+                   source_key, unpriced
+              FROM usage_source_rollups WHERE unpriced > 0 AND unpriced = requests
+            """
+        )
+        defer { sqlite3_finalize(statement) }
+        var shares: [(row: RepricingRow, source: String, unpriced: Int64)] = []
+        while sqlite3_step(statement) == SQLITE_ROW {
+            guard let day = columnText(statement, 0),
+                  let rawTool = columnText(statement, 1),
+                  let tool = ToolType(rawValue: rawTool),
+                  let model = columnText(statement, 3),
+                  let source = columnText(statement, 8)
+            else { continue }
+            shares.append((
+                row: RepricingRow(
+                    id: 0, day: day, tool: tool, harness: columnText(statement, 2) ?? "", model: model,
+                    freshInput: sqlite3_column_int64(statement, 4),
+                    output: sqlite3_column_int64(statement, 5),
+                    cacheRead: sqlite3_column_int64(statement, 6),
+                    cacheCreation: sqlite3_column_int64(statement, 7),
+                    serviceTier: nil, sourceKey: nil, costMicros: nil
+                ),
+                source: source,
+                unpriced: sqlite3_column_int64(statement, 9)
+            ))
+        }
+        return shares
+    }
+
     private func fullyUnpricedRollupRows() throws -> [RepricingRow] {
         let statement = try prepare(
             """
             SELECT day, tool, harness, model, fresh_input, output,
                    cache_read, cache_creation
-              FROM usage_daily_rollups WHERE unpriced > 0 AND unpriced = requests
+              FROM usage_daily_rollups r
+             WHERE unpriced > 0 AND unpriced = requests
+               AND NOT EXISTS(
+                   SELECT 1 FROM usage_source_rollups s
+                    WHERE s.tool = r.tool AND s.day = r.day AND s.harness = r.harness AND s.model = r.model
+               )
             """
         )
         defer { sqlite3_finalize(statement) }
@@ -2724,8 +2807,19 @@ public actor UsageEventLedger: CostUsageEventSink {
         let failedStatement = try prepare("SELECT COUNT(*) FROM usage_events WHERE \(failed.sql)")
         defer { sqlite3_finalize(failedStatement) }
         bindAll(failed.bindings, to: failedStatement)
-        let failedRequests = sqlite3_step(failedStatement) == SQLITE_ROW
+        var failedRequests = sqlite3_step(failedStatement) == SQLITE_ROW
             ? Int(sqlite3_column_int64(failedStatement, 0)) : 0
+        // Days already folded keep their failed requests as a count.
+        var foldedFilter = filter
+        foldedFilter.statuses = nil
+        if let folded = rollupPredicate(foldedFilter, keepingFailedOnlyDays: true) {
+            let statement = try prepare("SELECT COALESCE(SUM(failed), 0) FROM usage_daily_rollups WHERE \(folded.sql)")
+            defer { sqlite3_finalize(statement) }
+            bindAll(folded.bindings, to: statement)
+            if sqlite3_step(statement) == SQLITE_ROW {
+                failedRequests += Int(sqlite3_column_int64(statement, 0))
+            }
+        }
 
         return UsageSummaryMetrics(
             requests: requests,
@@ -3339,7 +3433,7 @@ public actor UsageEventLedger: CostUsageEventSink {
             """
             SELECT model FROM usage_events\(clause) AND \(Self.succeededOrUnknownSQL)
             UNION
-            SELECT model FROM usage_daily_rollups\(clause)
+            SELECT model FROM usage_daily_rollups\(clause) AND requests > 0
             ORDER BY 1
             """
         )
@@ -3614,7 +3708,7 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// filter covers end to end. A range that starts mid-afternoon simply
     /// does not see that day's rollup — which is correct, because a partial
     /// day cannot be reconstructed from a daily total.
-    private func rollupPredicate(_ filter: UsageQueryFilter) -> Predicate? {
+    private func rollupPredicate(_ filter: UsageQueryFilter, keepingFailedOnlyDays: Bool = false) -> Predicate? {
         // A rollup holds no failed requests and cannot tell succeeded from
         // unknown ones, so it answers only for a filter that takes both.
         if let statuses = filter.statuses,
@@ -3632,6 +3726,9 @@ public actor UsageEventLedger: CostUsageEventSink {
         else { return nil }
 
         var clauses = ["day >= ?", "day <= ?"]
+        // A day that held only failed requests folds to a row of no
+        // requests; it is in no total, model list or breakdown.
+        if !keepingFailedOnlyDays { clauses.append("requests > 0") }
         var bindings: [Binding] = [.text(dayString(for: firstFull)), .text(dayString(for: lastFull))]
         if let tools = filter.tools {
             clauses.append("tool IN (\(placeholders(tools.count)))")

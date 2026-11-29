@@ -168,7 +168,9 @@ public actor CostHistoryStore {
     /// the tier each thread ran on (not today's config), Claude priced with
     /// one-hour cache writes and counted once per response across copied
     /// sessions, AntiGravity priced at its Gemini / Claude list prices, and
-    /// every long-context request billed whole. Their recent days are
+    /// every long-context request billed whole; Gemini CLI counted once for
+    /// a request both its chat files and its telemetry log recorded (the
+    /// stored days hold the sum of both). Their recent days are
     /// replaced by the first complete scan, as v3 did for Codex.
     private static let currentHistoryCorrectionVersion = 5
 
@@ -737,7 +739,7 @@ public actor CostHistoryStore {
         }
         if applied < 5 {
             var recent = storage.pendingRecentDayReplacements ?? []
-            for tool in [ToolType.codex, .claude, .antigravity] where !recent.contains(tool.rawValue) {
+            for tool in [ToolType.codex, .claude, .antigravity, .gemini] where !recent.contains(tool.rawValue) {
                 recent.append(tool.rawValue)
             }
             storage.pendingRecentDayReplacements = recent
