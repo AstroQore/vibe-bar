@@ -104,17 +104,21 @@ extension SkillsService {
                 continue
             }
             localHashes[skill.id] = local
-            let key = ref.descriptor.lowercased()
+            let key = Self.upstreamKey(for: ref)
             groups[key, default: UpdateGroup(key: key, ref: ref)].skills.append(skill)
         }
 
         // Phase 1, sequential on purpose: which commit is each branch at? A
         // rate limit here holds every later request back for the pass.
         var needArchive: [UpdateGroup] = []
+        var rateLimitedUntil: Date??
         for key in groups.keys.sorted() {
             guard var group = groups[key] else { continue }
             switch await resolveHead(for: group.ref, key: key) {
             case let .failed(reason):
+                if case let .rateLimited(retryAfter) = reason, rateLimitedUntil == nil {
+                    rateLimitedUntil = .some(retryAfter)
+                }
                 for skill in group.skills {
                     states[skill.id] = Self.state(
                         skill,
@@ -147,6 +151,24 @@ extension SkillsService {
             guard !pending.isEmpty else { continue }
             group.skills = pending
             needArchive.append(group)
+        }
+
+        // A rate limit anywhere in phase 1 holds back every archive this
+        // pass has not started yet — including repositories that were queued
+        // before the limit answered. They are "try later", and nothing about
+        // them is recorded.
+        if case let .some(retryAfter) = rateLimitedUntil {
+            for group in needArchive {
+                for skill in group.skills {
+                    states[skill.id] = Self.state(
+                        skill,
+                        local: localHashes[skill.id],
+                        status: .unavailable(.rateLimited(retryAfter: retryAfter)),
+                        at: checkedAt
+                    )
+                }
+            }
+            needArchive = []
         }
 
         // Phase 2: one archive per repository that needs one, in parallel.
@@ -259,6 +281,16 @@ extension SkillsService {
         lastUpdateStates = sorted
         updateCheckRevision &+= 1
         return sorted
+    }
+
+    /// Grouping and ETag-cache key for one tracked branch. GitHub matches
+    /// owner and repository names case-insensitively, so those fold; branch
+    /// names are case-sensitive refs (`main` and `Main` can both exist) and
+    /// are kept exactly as recorded. No branch means the default branch.
+    static func upstreamKey(for ref: SkillRepoRef) -> String {
+        let repository = "\(ref.owner.lowercased())/\(ref.repo.lowercased())"
+        guard let branch = ref.branch else { return repository }
+        return "\(repository)@\(branch)"
     }
 
     private func resolveHead(for ref: SkillRepoRef, key: String) async -> HeadOutcome {

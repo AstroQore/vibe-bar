@@ -264,6 +264,77 @@ final class SkillUpstreamUpdateTests: XCTestCase {
         XCTAssertEqual(fetcher.downloadCount, 1, "Only the install downloaded")
     }
 
+    func testARateLimitLaterInThePassStopsArchivesQueuedEarlier() async throws {
+        let home = try SkillTestHome()
+        let fetcher = UpstreamFakeFetcher()
+        fetcher.setRepo("acme/aaa", branch: "main", commit: Self.shaA, skills: [
+            "first": ["SKILL.md": Self.frontmatter("First"), "ref.md": "v1"],
+        ])
+        fetcher.setRepo("acme/zzz", branch: "main", commit: Self.shaA, skills: [
+            "last": ["SKILL.md": Self.frontmatter("Last")],
+        ])
+        let service = SkillsService(homeDirectory: home.path, fetcher: fetcher)
+        _ = try await Self.installAll(from: "acme/aaa", service: service)
+        _ = try await Self.installAll(from: "acme/zzz", service: service)
+        let clock = TestClock(Date(timeIntervalSince1970: 1_800_000_000))
+        await service.setClock { clock.now }
+        let recorded = await service.skill(with: .repo(owner: "acme", repo: "aaa", directory: "first"))?.upstream
+        let downloads = fetcher.downloadCount
+        // "acme/aaa" sorts first and has moved, so it is queued for an
+        // archive before "acme/zzz" answers with a rate limit.
+        fetcher.setFile("acme/aaa", path: "first", name: "ref.md", contents: "v2")
+        fetcher.setCommit("acme/aaa", Self.shaB)
+        let resetAt = clock.now.addingTimeInterval(900)
+        fetcher.setCommitError(SkillUpstreamError.rateLimited(retryAfter: resetAt), for: "acme/zzz")
+
+        let states = try await Self.statesByName(service.checkForUpdates())
+
+        XCTAssertEqual(fetcher.lookedUpRefs, ["acme/aaa@main", "acme/zzz@main"])
+        XCTAssertEqual(fetcher.downloadCount, downloads, "No archive starts once the pass was rate limited")
+        XCTAssertEqual(states["First"]?.status, .unavailable(.rateLimited(retryAfter: resetAt)))
+        XCTAssertEqual(states["Last"]?.status, .unavailable(.rateLimited(retryAfter: resetAt)))
+        XCTAssertEqual(states["First"]?.updateAvailable, false)
+        let afterLimit = await service.skill(with: .repo(owner: "acme", repo: "aaa", directory: "first"))?.upstream
+        XCTAssertEqual(afterLimit, recorded, "A held-back repository records no baseline")
+    }
+
+    func testRepositoryNamesFoldCaseButBranchesDoNot() async throws {
+        let home = try SkillTestHome()
+        let fetcher = UpstreamFakeFetcher()
+        fetcher.setRepo("acme/one", branch: "main", commit: Self.shaA, skills: [
+            "alpha": ["SKILL.md": Self.frontmatter("Alpha")],
+            "beta": ["SKILL.md": Self.frontmatter("Beta")],
+            "gamma": ["SKILL.md": Self.frontmatter("Gamma")],
+        ])
+        let service = SkillsService(homeDirectory: home.path, fetcher: fetcher)
+        let installed = try await Self.installAll(from: "acme/one", service: service)
+        let store = await service.store
+        // Beta tracks a branch that differs from alpha's only in case.
+        var beta = try XCTUnwrap(installed.first { $0.directory == "beta" })
+        beta.repoBranch = "Main"
+        try await store.upsert(beta)
+        // Gamma names the same repository and branch as alpha, spelled in
+        // another case — one repository to GitHub.
+        var gamma = try XCTUnwrap(installed.first { $0.directory == "gamma" })
+        gamma.id = .repo(owner: "ACME", repo: "One", directory: "gamma")
+        try await store.upsert(gamma)
+
+        _ = await service.checkForUpdates()
+
+        XCTAssertEqual(fetcher.commitLookups, 2, "main and Main are two refs; ACME/One@main is acme/one@main")
+        XCTAssertTrue(fetcher.lookedUpRefs.contains { $0.hasSuffix("@Main") })
+        XCTAssertTrue(fetcher.lookedUpRefs.contains { $0.hasSuffix("@main") })
+
+        // Each ref keeps its own ETag: the second pass sends both, unmixed.
+        _ = await service.checkForUpdates()
+        XCTAssertEqual(
+            fetcher.etagsSent.suffix(2).sorted(),
+            ["\"etag-acme/one\"", "\"etag-acme/one@Main\""]
+        )
+        XCTAssertEqual(SkillsService.upstreamKey(for: SkillRepoRef("ACME/One@Main")!), "acme/one@Main")
+        XCTAssertEqual(SkillsService.upstreamKey(for: SkillRepoRef("ACME/One")!), "acme/one")
+    }
+
     // MARK: - Updating
 
     func testUpdateRefusesLocalChangesUntilToldAndBacksThemUp() async throws {
@@ -657,10 +728,19 @@ final class UpstreamFakeFetcher: SkillRepoFetching, @unchecked Sendable {
     private var etags: [String] = []
     private var downloadFailure: Error?
     private var commitFailure: Error?
+    private var commitFailuresBySlug: [String: Error] = [:]
+    private var lookedUp: [String] = []
 
     var downloadCount: Int { lock.withLock { downloads.count } }
     var downloadedSlugs: [String] { lock.withLock { downloads } }
     var commitLookups: Int { lock.withLock { lookups } }
+    /// Every ref the commits API was asked about, as `owner/repo@branch`.
+    var lookedUpRefs: [String] { lock.withLock { lookedUp } }
+
+    /// Fails the commit lookup for one repository only.
+    func setCommitError(_ error: Error?, for slug: String) {
+        lock.withLock { commitFailuresBySlug[slug.lowercased()] = error }
+    }
     var etagsSent: [String] { lock.withLock { etags } }
     var downloadError: Error? {
         get { lock.withLock { downloadFailure } }
@@ -693,7 +773,7 @@ final class UpstreamFakeFetcher: SkillRepoFetching, @unchecked Sendable {
     }
 
     func downloadRevision(_ ref: SkillRepoRef, into tempDir: URL) async throws -> SkillRepoDownload {
-        let (repo, failure) = lock.withLock { (repos[ref.slug], downloadFailure) }
+        let (repo, failure) = lock.withLock { (repos[ref.slug.lowercased()], downloadFailure) }
         if let failure { throw failure }
         guard let repo else {
             throw SkillRepoError.branchNotFound(slug: ref.slug, tried: SkillRepoFetcher.branchCandidates(for: ref))
@@ -718,18 +798,23 @@ final class UpstreamFakeFetcher: SkillRepoFetching, @unchecked Sendable {
     }
 
     func latestCommit(_ ref: SkillRepoRef, ifNoneMatch etag: String?) async throws -> SkillUpstreamHead? {
+        let slug = ref.slug.lowercased()
         let (repo, failure): (Repo?, Error?) = lock.withLock {
             lookups += 1
+            lookedUp.append(ref.descriptor)
             if let etag { etags.append(etag) }
-            return (repos[ref.slug], commitFailure)
+            return (repos[slug], commitFailuresBySlug[slug] ?? commitFailure)
         }
         if let failure { throw failure }
         guard let repo else { throw SkillUpstreamError.repositoryUnreachable(status: 404) }
         guard let commit = repo.commit else { return nil }
-        let tag = "\"etag-\(ref.slug)\""
-        // Like GitHub: the ETag answers for one commit.
-        if etag == tag, lock.withLock({ lastAnswered[ref.slug] }) == commit { return .notModified }
-        lock.withLock { lastAnswered[ref.slug] = commit }
+        // Like GitHub: one ETag per ref, answering for one commit. The
+        // default branch keeps the plain tag older tests expect.
+        let tag = ref.branch.map { $0 == repo.branch ? "\"etag-\(slug)\"" : "\"etag-\(slug)@\($0)\"" }
+            ?? "\"etag-\(slug)\""
+        let answered = "\(slug)@\(ref.branch ?? "")"
+        if etag == tag, lock.withLock({ lastAnswered[answered] }) == commit { return .notModified }
+        lock.withLock { lastAnswered[answered] = commit }
         return .commit(sha: commit, etag: tag)
     }
 
