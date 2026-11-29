@@ -1,0 +1,275 @@
+import Foundation
+
+/// Where a session stands with respect to its user.
+public enum SessionAttentionState: String, Codable, CaseIterable, Sendable, Hashable {
+    /// The agent finished a turn and asked something, or handed the turn back.
+    case waitingReply
+    /// A tool call is pending on an idle log — most often a permission prompt.
+    case waitingApproval
+    /// The log is being written.
+    case running
+    /// Done: the work was reported, the user stopped it, or nothing has
+    /// happened for a long time.
+    case ended
+    /// The last turn stopped on a failed action.
+    case error
+
+    /// The two states the "Waiting for me" group collects.
+    public var needsUser: Bool { self == .waitingReply || self == .waitingApproval }
+}
+
+/// The structural facts the status rules read. Everything here comes from
+/// the session's structure (`SessionStructure`) and the file's modification
+/// date; `lastMessageTail` stays on this Mac unless the model is asked.
+public struct SessionAttentionSignals: Equatable, Sendable {
+    /// Index of the last turn, `nil` when the structure had none.
+    public var lastTurnIndex: Int?
+    public var lastTurnStatus: SessionStructure.TurnStatus?
+    /// The end of the last turn's final assistant message, capped locally.
+    public var lastMessageTail: String?
+    /// Action steps of the last turn still waiting for their result.
+    public var pendingActions: Int
+    /// The last action of the last turn reported failure.
+    public var lastActionFailed: Bool
+    /// Seconds since the log was last written.
+    public var secondsSinceWrite: TimeInterval
+
+    public init(
+        lastTurnIndex: Int?,
+        lastTurnStatus: SessionStructure.TurnStatus?,
+        lastMessageTail: String? = nil,
+        pendingActions: Int = 0,
+        lastActionFailed: Bool = false,
+        secondsSinceWrite: TimeInterval
+    ) {
+        self.lastTurnIndex = lastTurnIndex
+        self.lastTurnStatus = lastTurnStatus
+        self.lastMessageTail = lastMessageTail
+        self.pendingActions = pendingActions
+        self.lastActionFailed = lastActionFailed
+        self.secondsSinceWrite = secondsSinceWrite
+    }
+
+    /// Reads the signals off a structure whose last turn is in full detail
+    /// (steps and final answer present). An outline-only last turn still
+    /// yields status, counts and the write age.
+    public init(structure: SessionStructure, lastTurn: SessionStructure.Turn?, secondsSinceWrite: TimeInterval) {
+        let turn = lastTurn ?? structure.turns.last
+        let actions = turn?.steps.filter { $0.kind.isAction } ?? []
+        self.init(
+            lastTurnIndex: turn?.index,
+            lastTurnStatus: turn?.status,
+            lastMessageTail: turn?.finalAnswer.map { String($0.suffix(SessionAttentionRules.tailLimit)) },
+            pendingActions: actions.filter { $0.pairing == .pending }.count,
+            lastActionFailed: actions.last?.isError ?? false,
+            secondsSinceWrite: secondsSinceWrite
+        )
+    }
+}
+
+public struct SessionAttentionVerdict: Equatable, Sendable, Hashable {
+    public var state: SessionAttentionState
+    public var confidence: Double
+    public var source: InsightSource
+    /// The turn the verdict is about, for notification de-duplication.
+    public var turnIndex: Int?
+
+    public init(state: SessionAttentionState, confidence: Double, source: InsightSource, turnIndex: Int?) {
+        self.state = state
+        self.confidence = confidence
+        self.source = source
+        self.turnIndex = turnIndex
+    }
+
+    /// Shown as "uncertain" rather than as `state`.
+    public var isUncertain: Bool { InsightConfidence.isUncertain(confidence) }
+}
+
+/// The structural rules. Code owns the decision; the model is consulted only
+/// for `needsModel` verdicts — a completed turn whose last message neither
+/// ends in a question nor is old enough to count as ended — and only with
+/// the end of that message.
+public enum SessionAttentionRules {
+    /// A log written this recently is running.
+    public static let runningWindow: TimeInterval = 45
+    /// A log idle this long is ended, whatever its last turn said.
+    public static let endedAfter: TimeInterval = 12 * 3_600
+    /// The end of the last message kept locally.
+    public static let tailLimit = 1_200
+    /// What a model sees of it.
+    public static let excerptLimit = 600
+
+    public struct Outcome: Equatable, Sendable {
+        public var verdict: SessionAttentionVerdict
+        /// The structure could not decide between waiting and finished; a
+        /// model may refine the verdict from the last message.
+        public var needsModel: Bool
+    }
+
+    public static func classify(_ signals: SessionAttentionSignals) -> Outcome {
+        let turn = signals.lastTurnIndex
+        func verdict(_ state: SessionAttentionState, _ confidence: Double, model: Bool = false) -> Outcome {
+            Outcome(
+                verdict: SessionAttentionVerdict(state: state, confidence: confidence, source: .rule, turnIndex: turn),
+                needsModel: model
+            )
+        }
+        let idle = signals.secondsSinceWrite
+        guard let status = signals.lastTurnStatus else {
+            if idle < runningWindow { return verdict(.running, InsightConfidence.ruleLikely) }
+            return verdict(.ended, idle >= endedAfter ? InsightConfidence.ruleDefinite : InsightConfidence.ruleWeak)
+        }
+        if idle < runningWindow, status == .open {
+            return verdict(.running, InsightConfidence.ruleDefinite)
+        }
+        if idle >= endedAfter {
+            return verdict(signals.lastActionFailed && status != .completed ? .error : .ended, InsightConfidence.ruleDefinite)
+        }
+        switch status {
+        case .open:
+            if signals.pendingActions > 0 { return verdict(.waitingApproval, InsightConfidence.ruleLikely) }
+            if signals.lastActionFailed { return verdict(.error, InsightConfidence.ruleLikely) }
+            if signals.lastMessageTail != nil { return messageVerdict(signals, verdict: verdict) }
+            // Stopped mid-turn with nothing pending and nothing said.
+            return verdict(.ended, InsightConfidence.ruleWeak)
+        case .aborted:
+            return verdict(signals.lastActionFailed ? .error : .ended, InsightConfidence.ruleDefinite)
+        case .abandoned:
+            return verdict(.ended, InsightConfidence.ruleLikely)
+        case .completed:
+            return messageVerdict(signals, verdict: verdict)
+        }
+    }
+
+    private static func messageVerdict(
+        _ signals: SessionAttentionSignals,
+        verdict: (SessionAttentionState, Double, Bool) -> Outcome
+    ) -> Outcome {
+        let tail = (signals.lastMessageTail ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if endsWithQuestion(tail) { return verdict(.waitingReply, InsightConfidence.ruleDefinite - 0.05, false) }
+        guard !tail.isEmpty else { return verdict(.waitingReply, InsightConfidence.ruleWeak, false) }
+        // The turn is back with the user, but whether they are being asked
+        // something or told the work is done is in the words, not the shape.
+        return verdict(.waitingReply, InsightConfidence.ruleWeak, true)
+    }
+
+    static func endsWithQuestion(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "*_`)\"'”）")))
+        guard let last = trimmed.last else { return false }
+        return last == "?" || last == "？"
+    }
+}
+
+/// The one model question status asks, batched across sessions.
+public enum SessionAttentionModel {
+    public static let batchSize = 8
+    static let optionWaiting = "waiting_for_user"
+    static let optionFinished = "finished"
+
+    public struct Item: Equatable, Sendable {
+        public var id: String
+        public var excerpt: String
+
+        public init(id: String, excerpt: String) {
+            self.id = id
+            self.excerpt = excerpt
+        }
+    }
+
+    /// One state with an excerpt per item (`m0`, `m1`, …), one Choice each.
+    /// Each excerpt has already been through `InsightText.excerpt`.
+    public static func request(for items: [Item]) -> DecisionRequest {
+        var state: [String: JSONValue] = [:]
+        var questions: [DecisionQuestion] = []
+        for (offset, item) in items.enumerated() {
+            let field = "m\(offset)"
+            state[field] = .string(item.excerpt)
+            questions.append(.choice(
+                field,
+                "`\(field)` is the end of the last message an AI coding agent sent its user. Is the agent now waiting for the user — asking a question, offering options, or requesting a decision or a check — or has it finished and simply reported what it did?",
+                options: [
+                    DecisionOption(optionWaiting, description: "The message asks the user something or waits for their input or decision."),
+                    DecisionOption(optionFinished, description: "The message reports finished work and asks nothing."),
+                ]
+            ))
+        }
+        return DecisionRequest(state: .object(state), questions: questions)
+    }
+
+    /// Folds the model's answer for `index` into the rule verdict. A low
+    /// probability keeps the rule's state at the rule's confidence, so it
+    /// stays uncertain.
+    public static func apply(
+        _ response: DecisionResponse,
+        index: Int,
+        to verdict: SessionAttentionVerdict
+    ) -> SessionAttentionVerdict {
+        guard let answer = response.choice("m\(index)"), answer.probability >= InsightConfidence.modelAnswer else {
+            return verdict
+        }
+        var out = verdict
+        out.state = answer.option == optionFinished ? .ended : .waitingReply
+        out.confidence = answer.probability
+        out.source = .model
+        return out
+    }
+}
+
+/// Which turn ends were already announced, and what each tracked session
+/// looked like last time. A session is announced when it moves from
+/// `running` to a state that needs the user, once per turn.
+public struct SessionTurnNotificationGate: Codable, Equatable, Sendable {
+    /// Last announced turn per session key.
+    public var announcedTurns: [String: Int]
+    /// The last state seen per session key (not persisted across a long
+    /// gap: entries older than a day are dropped by `prune`).
+    public var lastStates: [String: SessionAttentionState]
+    public var lastSeen: [String: Date]
+
+    public init(
+        announcedTurns: [String: Int] = [:],
+        lastStates: [String: SessionAttentionState] = [:],
+        lastSeen: [String: Date] = [:]
+    ) {
+        self.announcedTurns = announcedTurns
+        self.lastStates = lastStates
+        self.lastSeen = lastSeen
+    }
+
+    public enum Decision: Equatable, Sendable {
+        case notify
+        /// A turn ended but the user is looking at that session already.
+        case suppressed
+        case none
+    }
+
+    /// Records `verdict` for `key` and says whether it is a turn end worth
+    /// a notification. A suppressed turn end counts as announced, so it is
+    /// not announced later either.
+    public mutating func observe(
+        key: String,
+        verdict: SessionAttentionVerdict,
+        isBeingViewed: Bool,
+        now: Date
+    ) -> Decision {
+        let previous = lastStates[key]
+        lastStates[key] = verdict.state
+        lastSeen[key] = now
+        guard previous == .running, verdict.state.needsUser, !verdict.isUncertain else { return .none }
+        let turn = verdict.turnIndex ?? -1
+        guard announcedTurns[key] != turn else { return .none }
+        announcedTurns[key] = turn
+        return isBeingViewed ? .suppressed : .notify
+    }
+
+    /// Forgets sessions not seen for `age` seconds.
+    public mutating func prune(olderThan age: TimeInterval, now: Date) {
+        let cutoff = now.addingTimeInterval(-age)
+        let stale = lastSeen.filter { $0.value < cutoff }.map(\.key)
+        for key in stale {
+            lastSeen[key] = nil
+            lastStates[key] = nil
+            announcedTurns[key] = nil
+        }
+    }
+}
