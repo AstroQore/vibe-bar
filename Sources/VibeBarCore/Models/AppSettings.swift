@@ -146,6 +146,11 @@ public struct AppSettings: Codable, Equatable, Sendable {
     /// the installed ones. On by default so they are discoverable; the
     /// toolbar toggle is for people who only want their own skills listed.
     public var skillsShowBuiltIn: Bool
+    /// Opt-in: ask GitHub about upstream changes to repository-backed skills
+    /// at most once a day, jittered, while the app is idle. Off by default —
+    /// with it off, Skills reaches the network only when the user clicks
+    /// Check Updates. It only ever *checks*; updating waits for a click.
+    public var skillsPeriodicUpdateCheck: Bool
 
     /// The local MCP server: whether it listens, and whether agents reaching it
     /// may ask for a quota refresh.
@@ -415,6 +420,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         skillsSyncMethod: SkillSyncMethod = .auto,
         skillsDefaultApps: [SkillAppTarget] = [],
         skillsShowBuiltIn: Bool = true,
+        skillsPeriodicUpdateCheck: Bool = false,
         mcpServer: MCPServerSettings = .default
     ) {
         self.displayMode = displayMode
@@ -473,6 +479,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.skillsSyncMethod = skillsSyncMethod
         self.skillsDefaultApps = Self.normalizedSkillsDefaultApps(skillsDefaultApps)
         self.skillsShowBuiltIn = skillsShowBuiltIn
+        self.skillsPeriodicUpdateCheck = skillsPeriodicUpdateCheck
         self.mcpServer = mcpServer
     }
 
@@ -569,6 +576,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case skillsSyncMethod
         case skillsDefaultApps
         case skillsShowBuiltIn
+        case skillsPeriodicUpdateCheck
         case mcpServer
     }
 
@@ -817,6 +825,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.skillsShowBuiltIn =
             (try? c.decodeIfPresent(Bool.self, forKey: .skillsShowBuiltIn))
             ?? Self.default.skillsShowBuiltIn
+        self.skillsPeriodicUpdateCheck =
+            (try? c.decodeIfPresent(Bool.self, forKey: .skillsPeriodicUpdateCheck))
+            ?? Self.default.skillsPeriodicUpdateCheck
         // A settings file written before the MCP server existed enables it,
         // which is the point: the one-line client setup only works if the
         // socket is already there when the agent first looks.
@@ -890,6 +901,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         try c.encode(skillsSyncMethod, forKey: .skillsSyncMethod)
         try c.encode(skillsDefaultApps, forKey: .skillsDefaultApps)
         try c.encode(skillsShowBuiltIn, forKey: .skillsShowBuiltIn)
+        try c.encode(skillsPeriodicUpdateCheck, forKey: .skillsPeriodicUpdateCheck)
         try c.encode(mcpServer, forKey: .mcpServer)
     }
 

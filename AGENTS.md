@@ -1025,6 +1025,39 @@ capture against § 8 before committing it — a screenshot is source content.
   discovery, SSOT copy, and materialization the Workbench uses. An agent
   can therefore reach no path a user could not, and the gate on it is a
   settings toggle, not a second implementation.
+
+  **Upstream update checks** (`SkillsService+Updates.swift`) are read-only
+  and reuse the same seam. *Network:* only on the user's **Check Updates**
+  click, or — when the off-by-default `AppSettings.skillsPeriodicUpdateCheck`
+  is on — at most once per 24 h plus up to 2 h of jitter, while the Mac is
+  input-idle (`SkillPeriodicUpdateChecker`, driven by the app-wide
+  `SkillUpdateCheckDriver`). Opening the Skills page never goes online. Per
+  repository and branch it makes one unauthenticated
+  `GET api.github.com/repos/{owner}/{repo}/commits/{branch}` with the
+  `sha` media type and the previous ETag (a 304 costs no rate limit), and
+  downloads the existing `SkillRepoFetcher` archive — same host allowlist,
+  size cap, `SkillArchiveExtractor` path checks — only when the commit moved
+  or was never recorded; one archive however many skills came from it. No
+  token, cookie, path, user name or skill content is sent. A 403/429 rate
+  limit stops every further request for the pass and backs off in memory
+  until GitHub's reset (at most an hour); it never loops. A failure is
+  `unavailable(…)` — unknown — and is never stored or shown as "no update".
+  *Records:* each repository-backed row carries an optional `upstream`
+  (`SkillUpstreamRecord`: repo path, commit from the archive's zip comment,
+  hash of the upstream tree as installed) written at install and update;
+  `skills.json` (schema 3) also keeps `updateCheckedAt`. This baseline is not
+  `contentHash`, which moves on Accept Local Changes or a copy merge. Rows
+  from before schema 3 are back-filled by a check only when provable (copy
+  equals upstream, or the recorded `contentHash` equals upstream); otherwise
+  they show `baselineUnknown` — neither an update nor an edit. *Updating*
+  goes through `SkillsService.update(_:overwritingLocalChanges:)` only: it
+  refuses (`localChangesWouldBeOverwritten`) a copy that differs from both
+  upstream and its upstream baseline, or whose baseline is unknown, unless
+  the user picks **Update Anyway**; every update backs up through
+  `SkillBackupManager` first and re-materializes copy projections (links
+  follow on their own). **Update All** takes only `updateAvailable` rows.
+  Linked and source-less skills never take part. There is no automatic
+  update and no MCP tool that checks or updates.
 - **The resource Library manages selected MCP entries and global instruction
   files through `AgentLibraryService`.** Its MCP write targets are
   `~/.codex/config.toml`, `~/.claude.json`, `~/.cursor/mcp.json`,
