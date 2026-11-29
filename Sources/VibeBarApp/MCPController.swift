@@ -161,7 +161,14 @@ final class MCPController: ObservableObject, MCPDataSource {
                     queriedAt: Date(timeIntervalSince1970: 0)
                 )
             var forecasts: [String: QuotaPaceForecast] = [:]
+            var capacity: [String: QuotaCapacityEstimate] = [:]
             if includeForecast {
+                // Read from the environment's cache, computed after the last
+                // refresh; never a ledger query on the request path.
+                for bucket in quota.buckets {
+                    let key = SubscriptionHistoryKey(accountId: quota.accountId, bucketId: bucket.id)
+                    if let estimate = environment.capacityEstimates[key] { capacity[bucket.id] = estimate }
+                }
                 let snapshot = environment.costService.snapshot(for: quota.tool)
                 for bucket in quota.buckets {
                     forecasts[bucket.id] = quotaService.paceForecast(
@@ -180,7 +187,8 @@ final class MCPController: ObservableObject, MCPDataSource {
                 lastAttempted: quotaService.lastAttemptedByAccount[identity.id],
                 inFlight: quotaService.inFlightAccountIds.contains(identity.id),
                 error: quotaService.lastErrorByAccount[identity.id],
-                forecastsByBucketID: forecasts
+                forecastsByBucketID: forecasts,
+                capacityByBucketID: capacity
             )
         }
     }

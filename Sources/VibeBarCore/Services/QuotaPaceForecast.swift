@@ -139,6 +139,10 @@ public struct QuotaPaceForecast: Sendable, Equatable {
         allowsPostResetGrace: Bool = false
     ) -> QuotaPaceForecast? {
         guard bucket.supportsForecast else { return nil }
+        // Nothing to project for a window that has not started: its quoted
+        // reset (Codex) slides with every read, and the window may not begin
+        // for days. A forecast would invent a cycle the user has not opened.
+        guard !bucket.notStarted else { return nil }
         guard let resetAt = bucket.resetAt,
               let rawWindowSeconds = bucket.rawWindowSeconds,
               rawWindowSeconds > 0

@@ -69,6 +69,9 @@ public struct UsagePace: Sendable, Equatable {
         allowsPostResetGrace: Bool = false
     ) -> UsagePace? {
         guard bucket.supportsForecast else { return nil }
+        // A window that has not started has no elapsed time to pace against;
+        // Codex's quoted reset for it is "if you started now".
+        guard !bucket.notStarted else { return nil }
         return compute(
             usedPercent: bucket.usedPercent,
             resetAt: bucket.resetAt,

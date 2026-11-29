@@ -33,6 +33,19 @@ final class AppEnvironment: ObservableObject {
     /// agent installing a skill while the page is open could drop a record.
     /// Free to hold: the registry file is read lazily on first access.
     let skillsService = SkillsService()
+    /// Quota alerts as macOS notifications. Evaluated after each successful
+    /// refresh (the `$lastSuccessByAccount` sink); asks for permission only
+    /// when the user turns alerts on in Settings.
+    let quotaAlerts = QuotaAlertNotifier()
+    /// Whole-window size estimates per (account, bucket), computed off the
+    /// main actor after a refresh and published only when one changes. Views
+    /// read this dictionary; nothing queries the ledger while drawing.
+    @Published private(set) var capacityEstimates: [SubscriptionHistoryKey: QuotaCapacityEstimate] = [:]
+    /// The ledger answers the estimates were computed from, keyed by account
+    /// and bucket and stamped with the window start and ledger revision.
+    private var capacityUsageCache: [SubscriptionHistoryKey: CapacityUsageEntry] = [:]
+    private var capacityTask: Task<Void, Never>?
+    private var capacityPending = false
     /// The opt-in daily skill update check. Built outside demo mode only;
     /// idle — no timer, no request — while its setting is off (the default).
     private var skillUpdateCheckDriver: SkillUpdateCheckDriver?
@@ -364,6 +377,27 @@ final class AppEnvironment: ObservableObject {
             }
             .store(in: &cancellables)
 
+        // An edit to the alert settings is evaluated at once: switching alerts
+        // off forgets the record, switching a kind on takes its silent first
+        // look. Both are user actions, never refresh ticks.
+        settings.$settings
+            .dropFirst()
+            .map(\.quotaAlerts)
+            .removeDuplicates()
+            .sink { [weak self] _ in self?.scheduleQuotaAlertEvaluation() }
+            .store(in: &cancellables)
+
+        // Privacy mode clears derived spend data, the window estimates included.
+        settings.$settings
+            .dropFirst()
+            .map(\.costData.privacyModeEnabled)
+            .removeDuplicates()
+            .sink { [weak self] _ in self?.scheduleCapacityEstimates() }
+            .store(in: &cancellables)
+
+        quotaAlerts.install()
+        quotaAlerts.openPopover = { [weak self] in self?.presentPopoverHandler?() }
+
         settings.$settings
             .dropFirst()
             .map(\.pricingRefreshIntervalSeconds)
@@ -486,6 +520,8 @@ final class AppEnvironment: ObservableObject {
                     }
                     self.scheduleClaudeRoutineBudgetPatchIfNeeded(for: quota)
                 }
+                self.scheduleQuotaAlertEvaluation()
+                self.scheduleCapacityEstimates()
                 if self.handledQuotaByAccount.contains(where: { map[$0.key] == nil }) {
                     self.handledQuotaByAccount = self.handledQuotaByAccount.filter {
                         map[$0.key] != nil
@@ -1474,5 +1510,151 @@ private struct EInkConfiguration: Equatable {
     init(settings: AppSettings) {
         self.sync = settings.einkSync
         self.layouts = settings.einkCanvasLayouts
+    }
+}
+
+// MARK: - Quota alerts and window-size estimates
+
+/// One cached ledger answer for a window estimate. Valid while the window
+/// start and the ledger revision it was read at both hold.
+struct CapacityUsageEntry: Equatable {
+    let windowStart: Date
+    let revision: UInt64
+    let usage: QuotaWindowLedgerUsage?
+}
+
+extension AppEnvironment {
+    /// Queue an alert pass over every account's current numbers. In-memory
+    /// work plus, only when the record changed, one small file write on the
+    /// store's actor; no timer, no request.
+    func scheduleQuotaAlertEvaluation() {
+        guard QuotaAlertNotifier.isAvailable, !settingsStore.mockEnabled else { return }
+        quotaAlerts.scheduleEvaluation { [weak self] in
+            self?.quotaAlertInput()
+        }
+    }
+
+    private func quotaAlertInput() -> QuotaAlertNotifier.Input? {
+        let settings = settingsStore.settings
+        guard !settingsStore.mockEnabled else { return nil }
+        let accounts = accountStore.accounts
+        let countsByTool = Dictionary(grouping: accounts, by: \.tool).mapValues(\.count)
+        let snapshots: [QuotaAlertSnapshot] = accounts.compactMap { account in
+            guard let quota = quotaService.cachedQuota(for: account.id) else { return nil }
+            let label: String? = (countsByTool[account.tool] ?? 0) > 1
+                ? account.email.map(EmailMasker.mask)
+                : nil
+            return QuotaAlertSnapshot(
+                accountId: account.id,
+                tool: account.tool,
+                accountLabel: label,
+                buckets: quota.buckets,
+                resetCredits: quota.resetCredits,
+                balanceUSD: quota.providerExtras?.creditsRemainingUSD ?? quota.ollamaCredits?.balanceUSD,
+                queriedAt: quotaService.lastUpdatedByAccount[account.id] ?? quota.queriedAt,
+                isRetainedAfterFailure: quotaService.lastErrorByAccount[account.id] != nil
+            )
+        }
+        // A reading older than two refresh intervals (at least 15 minutes) is
+        // not news: the launch-time cache and a long sleep both fall here.
+        let maxAge = TimeInterval(max(900, settings.refreshIntervalSeconds * 2))
+        return QuotaAlertNotifier.Input(
+            snapshots: snapshots,
+            settings: settings.quotaAlerts,
+            maxReadingAge: maxAge,
+            hidesSpendFigures: settings.costData.privacyModeEnabled
+        )
+    }
+
+    /// Recompute window estimates for every attributed bucket, off the main
+    /// actor. A ledger query runs only for a bucket whose window start or the
+    /// ledger revision moved since its cached answer; everything else is a
+    /// division. Calls during a pass coalesce into one more pass.
+    func scheduleCapacityEstimates() {
+        guard capacityTask == nil else {
+            capacityPending = true
+            return
+        }
+        capacityTask = Task { @MainActor [weak self] in
+            repeat {
+                guard let self else { return }
+                self.capacityPending = false
+                await self.recomputeCapacityEstimates()
+            } while self?.capacityPending == true
+            self?.capacityTask = nil
+        }
+    }
+
+    private func recomputeCapacityEstimates() async {
+        let privacy = settingsStore.settings.costData.privacyModeEnabled
+        let ledger = usageLedger
+        let revision = await ledger?.contentRevision() ?? 0
+        var next: [SubscriptionHistoryKey: QuotaCapacityEstimate] = [:]
+        var cache: [SubscriptionHistoryKey: CapacityUsageEntry] = [:]
+        let quotas = accountStore.accounts.compactMap { quotaService.cachedQuota(for: $0.id) }
+        for quota in quotas {
+            for bucket in quota.buckets
+            where QuotaCapacityAttributionTable.attribution(tool: quota.tool, bucketId: bucket.id) != nil {
+                let key = SubscriptionHistoryKey(accountId: quota.accountId, bucketId: bucket.id)
+                // The ledger has no account dimension: with a second account
+                // of the same provider in use during this window, its usage
+                // would be counted against both.
+                let shared = QuotaCapacityEstimator.windowStart(for: bucket).flatMap { start in
+                    bucket.resetAt.map { end in
+                        QuotaCapacityEstimator.hasOverlappingAccount(
+                            accountId: quota.accountId, tool: quota.tool,
+                            windowStart: start, windowEnd: end, accounts: quotas
+                        )
+                    }
+                } ?? false
+                switch QuotaCapacityEstimator.preflight(
+                    tool: quota.tool, bucket: bucket, privacyMode: privacy, sharedWithOtherAccount: shared
+                ) {
+                case .settled(let estimate):
+                    next[key] = estimate
+                case let .query(attribution, windowStart):
+                    // A refill inside the window (a credit, an early reset)
+                    // moves where counting starts, from what is already
+                    // recorded: the bucket's reads, its cycles, the account's
+                    // credit events.
+                    let counting = QuotaCapacityEstimator.countingStart(
+                        bucketId: bucket.id,
+                        windowStart: windowStart,
+                        now: Date(),
+                        observations: quotaService.observationsByAccountBucket[key] ?? [],
+                        cycles: quotaService.historyByAccountBucket[key] ?? [],
+                        redemptions: quotaService.resetRedemptions
+                            .filter { $0.accountId == quota.accountId }
+                            .map(\.credit)
+                    )
+                    guard case .from(let countFrom) = counting else {
+                        next[key] = QuotaCapacityEstimator.estimate(
+                            tool: quota.tool, bucket: bucket, usage: nil, privacyMode: privacy,
+                            sharedWithOtherAccount: shared, countingStart: counting
+                        )
+                        continue
+                    }
+                    var entry = capacityUsageCache[key]
+                    if entry?.windowStart != countFrom || entry?.revision != revision {
+                        let end = bucket.resetAt ?? Date()
+                        let usage = try? await ledger?.quotaWindowUsage(
+                            tool: attribution.ledgerTool,
+                            harnesses: attribution.harnesses,
+                            modelSubstrings: attribution.modelSubstrings,
+                            from: countFrom,
+                            to: end
+                        )
+                        entry = CapacityUsageEntry(windowStart: countFrom, revision: revision, usage: usage)
+                    }
+                    cache[key] = entry
+                    next[key] = QuotaCapacityEstimator.estimate(
+                        tool: quota.tool, bucket: bucket, usage: entry?.usage, privacyMode: privacy,
+                        sharedWithOtherAccount: shared, countingStart: counting
+                    )
+                }
+            }
+        }
+        capacityUsageCache = cache
+        if next != capacityEstimates { capacityEstimates = next }
     }
 }

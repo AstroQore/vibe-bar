@@ -469,7 +469,7 @@ private struct MiscQuotaBody: View {
                     .font(.system(size: density.resetCountdownFontSize))
                     .foregroundStyle(.tertiary)
             }
-            if let countdown = ResetCountdownFormatter.stringWithAbsoluteTime(from: bucket.resetAt) {
+            if let countdown = ResetCountdownFormatter.stringWithAbsoluteTime(from: bucket.countdownResetAt) {
                 Text(L10n.Quota.Reset.`in`(when: countdown))
                     .font(.system(size: density.resetCountdownFontSize))
                     .foregroundStyle(.tertiary)

@@ -52,6 +52,14 @@ used as it stands rather than reconstructed from the nominal window
 short span is usually the truth), and the observation stamped at a
 cycle's end belongs to the cycle that follows.
 
+A bucket with `notStarted: true` (Claude's and Codex's 5-hour and weekly
+windows before the account's first request) has **no** forecast and no
+pace, whatever reset it carries: Codex quotes "a whole window from now" for
+such a window and that reset slides with every read. No vector carries the
+flag, so the cases above are unchanged; a second implementation must apply
+the same guard before evaluating any of them. The cached bucket writes the
+key only when it is true.
+
 Regenerate the cycle-carrying cases with:
 
 ```sh
@@ -77,3 +85,14 @@ in-memory settings model — every surface reads the file when it needs it
 — so its writes are a locked read, the changed keys set on top, and a
 write. There is no second state to reconcile there, and a merge it never
 calls would be worse than none.
+
+### Settings keys added without a contract change
+
+`quotaAlerts` (an object: `enabled`, `usageThresholdsEnabled`,
+`usageThresholds`, `unusedBeforeResetEnabled`, `unusedBeforeResetLeadHours`,
+`unusedBeforeResetMinimumRemainingPercent`, `resetCreditExpiryEnabled`,
+`resetCreditExpiryLeadHours`, `lowBalanceEnabled`, `lowBalanceThresholdUSD`,
+`mutedTools`) is an ordinary top-level key: a client that does not know it
+keeps it on write, as the first merge case requires. Nothing it holds changes
+as the app runs — the record of sent alerts is `quota_alert_state.json`,
+which only this client reads.

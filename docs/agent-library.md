@@ -1,7 +1,8 @@
 # Agent Library
 
 The Workbench's Library occupies the existing Skills navigation position.
-Its three tabs manage Skills, MCP servers, and AGENTS.md resources.
+Its sidebar rows manage Skills, MCP servers, AGENTS.md, and agents & commands
+(subagents, slash commands and a read-only hooks list).
 
 The design was informed by [Magpie's Library](https://github.com/yetone/magpie/tree/4f01baa65f23bf610df4ee849f0b3848d459174b/internal/library):
 show the resource source, agent assignments, and the ownership of each change.
@@ -91,6 +92,28 @@ Unsupported global instruction targets are reported explicitly. Linking uses
 Core's conflict and revision checks. Existing user links are reused without
 being claimed; Remove Link is available for projections owned by Vibe Bar and
 restores their backed-up prior state.
+
+## Agents & commands
+
+One sidebar row holds subagents, slash commands and hooks. A subagent or
+command is kept once in the Library and has a brand circle for each agent
+that can read it: Claude Code, Codex and Grok Build for subagents; Claude
+Code and Cursor for commands. Switching a circle on writes the agent's own
+file; switching it off removes a copy Vibe Bar wrote, after a backup. A
+circle's tooltip names the fields a copy there will not carry (for example
+`model` and `tools` from a Claude Code subagent going to Codex). Editing a
+definition updates the copies Vibe Bar still owns; a copy the user changed
+shows as different and is left alone, as is any file of the same name Vibe
+Bar did not write.
+
+Files the agents already have are listed under *Found in agents*. Adopt
+records one as a Library definition without moving or rewriting it, after
+which it can be shared like any other. Codex's retired custom prompts are
+listed but cannot be adopted.
+
+Hooks are listed read-only, per agent file, with event, matcher, handler
+type and a redacted command summary. Vibe Bar never runs, edits or shares a
+hook.
 
 Every mutation is an explicit user action through AgentLibraryService. The
 Core format mappings, backups, receipts, and write boundaries are documented

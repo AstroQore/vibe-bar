@@ -11,6 +11,7 @@ enum WorkbenchPage: String, CaseIterable, Identifiable {
     case skillsManager
     case libraryMCP
     case libraryInstructions
+    case libraryResources
     case settings
 
     var id: String { rawValue }
@@ -23,6 +24,7 @@ enum WorkbenchPage: String, CaseIterable, Identifiable {
         case .skillsManager: L10n.Workbench.Page.Skills.title
         case .libraryMCP: L10n.Workbench.Library.mcp
         case .libraryInstructions: L10n.Workbench.Library.instructions
+        case .libraryResources: LibraryResourceCopy.page
         case .settings: L10n.Popover.Header.settings
         }
     }
@@ -35,6 +37,7 @@ enum WorkbenchPage: String, CaseIterable, Identifiable {
         case .skillsManager: "puzzlepiece.extension"
         case .libraryMCP: "server.rack"
         case .libraryInstructions: "doc.text"
+        case .libraryResources: "person.2.badge.gearshape"
         case .settings: "gearshape"
         }
     }
@@ -47,7 +50,7 @@ enum WorkbenchPage: String, CaseIterable, Identifiable {
         case .sessionManager: L10n.Workbench.Page.Sessions.subtitle
         case .resets: L10n.Workbench.Page.Resets.subtitle
         case .skillsManager: L10n.Workbench.Page.Skills.subtitle
-        case .libraryMCP, .libraryInstructions: L10n.Workbench.Library.subtitle
+        case .libraryMCP, .libraryInstructions, .libraryResources: L10n.Workbench.Library.subtitle
         case .settings: L10n.Workbench.Page.Settings.subtitle
         }
     }
@@ -187,7 +190,7 @@ struct WorkbenchRootView: View {
                   let countdown = ResetCountdownFormatter.string(from: next.resetAt, now: Date())
             else { return L10n.Workbench.Status.cachedQuotas }
             return L10n.Workbench.Status.nextRefill(countdown: countdown)
-        case .skillsManager, .libraryMCP, .libraryInstructions:
+        case .skillsManager, .libraryMCP, .libraryInstructions, .libraryResources:
             return L10n.Workbench.Status.sharedLibrary
         case .settings:
             return settingsDestination.title(settings: settingsStore.settings)
@@ -206,6 +209,11 @@ struct WorkbenchRootView: View {
         case .skillsManager: workbench.skills.refresh()
         case .libraryMCP: Task { await workbench.library.refresh(.mcp) }
         case .libraryInstructions: Task { await workbench.library.refresh(.instructions) }
+        case .libraryResources:
+            Task {
+                await workbench.library.refresh(.resources)
+                await workbench.library.refresh(.hooks)
+            }
         case .settings: break
         }
     }
@@ -292,6 +300,8 @@ struct WorkbenchRootView: View {
             LibraryMCPPage(density: density, model: workbench.library)
         case .libraryInstructions:
             LibraryInstructionsPage(density: density, model: workbench.library)
+        case .libraryResources:
+            LibraryResourcesPage(density: density, model: workbench.library)
         case .sessionManager, .settings:
             EmptyView()
         }
@@ -305,7 +315,7 @@ private struct WorkbenchSidebar: View {
     @Binding var selection: WorkbenchPage?
     @Environment(\.colorScheme) private var colorScheme
     private let primaryPages: [WorkbenchPage] = [.usageStats, .sessionManager, .resets]
-    private let libraryPages: [WorkbenchPage] = [.skillsManager, .libraryMCP, .libraryInstructions]
+    private let libraryPages: [WorkbenchPage] = [.skillsManager, .libraryMCP, .libraryInstructions, .libraryResources]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -362,7 +372,7 @@ private struct WorkbenchSidebar: View {
         case .usageStats: WorkbenchPorcelain.accent
         case .sessionManager: Color(red: 20 / 255, green: 169 / 255, blue: 124 / 255)
         case .resets: Color(red: 88 / 255, green: 134 / 255, blue: 220 / 255)
-        case .skillsManager, .libraryMCP, .libraryInstructions: Color(red: 217 / 255, green: 137 / 255, blue: 11 / 255)
+        case .skillsManager, .libraryMCP, .libraryInstructions, .libraryResources: Color(red: 217 / 255, green: 137 / 255, blue: 11 / 255)
         case .settings: .secondary
         }
     }
