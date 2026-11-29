@@ -21,6 +21,7 @@ struct MCPSettingsSection: View {
             statusSection
             setupSection
             behaviourSection
+            MemorySettingsSection(density: density)
         }
     }
 

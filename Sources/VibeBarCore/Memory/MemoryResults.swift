@@ -1,0 +1,218 @@
+import Foundation
+
+/// One retrieved chunk, ready to show an agent or the Workbench.
+public struct MemorySearchItem: Hashable, Sendable, Encodable {
+    public let id: String
+    public let title: String
+    public let path: String
+    public let kind: String?
+    public let scope: String
+    public let status: String
+    public let heading: String
+    public let text: String
+    public let trust: String
+    public let link: String
+    /// `stale` (volatile, verified > 30 days ago), `candidate`, `superseded`,
+    /// `pinned`, `hub`, `graph` (added by graph expansion).
+    public let flags: [String]
+    public let score: Double
+}
+
+public struct MemorySearchResult: Sendable, Encodable {
+    public let items: [MemorySearchItem]
+    /// Results that matched but did not fit `maxChars`.
+    public let omitted: Int
+    public let notice: String?
+}
+
+public struct MemoryReadResult: Sendable, Encodable {
+    public let id: String
+    public let title: String
+    public let path: String
+    public let kind: String?
+    public let scope: String
+    public let status: String
+    public let trust: String
+    public let link: String
+    public let section: String?
+    public let text: String
+    public let truncated: Bool
+    public let totalCharacters: Int
+    public let supersededBy: [String]
+}
+
+public struct MemoryContextSection: Sendable, Encodable {
+    public let title: String
+    public let items: [MemorySearchItem]
+}
+
+public struct MemoryContextResult: Sendable, Encodable {
+    public let project: String?
+    public let sections: [MemoryContextSection]
+    public let omitted: Int
+    public let notice: String?
+}
+
+public struct MemoryReviewEntry: Hashable, Sendable, Encodable {
+    public enum Category: String, Sendable, Encodable, CaseIterable {
+        case candidate, conflict, stale, oversized, nonconforming, duplicate, proposal, pending
+    }
+
+    public let category: Category
+    public let id: String
+    public let title: String
+    public let path: String
+    public let reason: String
+    public let link: String
+}
+
+public struct MemoryReviewResult: Sendable, Encodable {
+    public let entries: [MemoryReviewEntry]
+    public let counts: [String: Int]
+    public let omitted: Int
+}
+
+/// What a write tool did (§ 8: "answers with what it did … and why").
+public struct MemoryWriteResult: Sendable, Encodable, Equatable {
+    public enum Action: String, Sendable, Encodable {
+        case created
+        case merged
+        case alreadyKnown = "already-known"
+        case superseded
+        case candidate
+        case notKept = "not-kept"
+        case refused
+        case verified
+        case archived
+    }
+
+    public let action: Action
+    public let id: String?
+    public let title: String?
+    public let path: String?
+    public let link: String?
+    public let related: [String]
+    public let message: String
+}
+
+/// Rendering rules shared by every surface: trust tags (§ 6), Obsidian links
+/// (§ 11), and the compact text form of a result.
+public enum MemoryFormatting {
+    /// `obsidian://open?vault=<id>&file=<path>`, both percent-encoded.
+    public static func obsidianLink(vaultID: String, path: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        let vault = vaultID.addingPercentEncoding(withAllowedCharacters: allowed) ?? vaultID
+        let file = path.addingPercentEncoding(withAllowedCharacters: allowed) ?? path
+        return "obsidian://open?vault=\(vault)&file=\(file)"
+    }
+
+    /// The tag an agent can act on, and whether the note is stale.
+    public static func trust(for record: MemoryNoteRecord, clock: MemoryClock) -> (tag: String, stale: Bool) {
+        let status = record.statusValue
+        if status == .superseded {
+            let by = record.supersededBy.first.map { " by \($0)" } ?? ""
+            return ("[\(record.domain.map { "\($0) · " } ?? "")superseded\(by) · do not rely on it]", false)
+        }
+        let domain = record.domain.map { "\($0) · " } ?? ""
+        let candidate = domain + (status == .candidate ? "candidate · " : "")
+        let verifiedDate = clock.parse(record.verified)
+        let verifiedDay = verifiedDate.map { clock.day($0) }
+        if record.volatility == MemoryVolatility.volatile.rawValue {
+            if let verifiedDate, let verifiedDay {
+                if clock.now().timeIntervalSince(verifiedDate) > MemoryLifecyclePolicy.volatileStaleAfter {
+                    return ("[\(candidate)volatile · verified \(verifiedDay) · re-check before relying on it]", true)
+                }
+                return ("[\(candidate)volatile · verified \(verifiedDay)]", false)
+            }
+            return ("[\(candidate)volatile · unverified · re-check before relying on it]", true)
+        }
+        switch record.source.flatMap(MemorySource.init(rawValue:)) {
+        case .verified?:
+            return (verifiedDay.map { "[\(candidate)verified \($0)]" } ?? "[\(candidate)verified]", false)
+        case .userStated?:
+            return ("[\(candidate)user-stated]", false)
+        case .inferred?:
+            return ("[\(candidate)inferred]", false)
+        case .unverified?, nil:
+            return ("[\(candidate)unverified]", false)
+        }
+    }
+
+    // MARK: Compact text
+
+    public static func text(_ item: MemorySearchItem, index: Int? = nil) -> String {
+        var header = index.map { "[\($0)] " } ?? "- "
+        header += item.title
+        var facets: [String] = []
+        if let kind = item.kind { facets.append(kind) }
+        facets.append(item.scope)
+        header += " · " + facets.joined(separator: " · ") + " " + item.trust
+        var lines = [header, "  id \(item.id) · \(item.link)"]
+        if !item.heading.isEmpty { lines.append("  § " + item.heading) }
+        lines.append(item.text)
+        return lines.joined(separator: "\n")
+    }
+
+    public static func text(_ result: MemorySearchResult) -> String {
+        guard !result.items.isEmpty else {
+            return result.notice ?? "No memory matched."
+        }
+        var parts = result.items.enumerated().map { text($1, index: $0 + 1) }
+        if result.omitted > 0 {
+            parts.append("-- \(result.omitted) more match(es) did not fit maxChars.")
+        }
+        if let notice = result.notice { parts.append("-- note: " + notice) }
+        return parts.joined(separator: "\n\n")
+    }
+
+    public static func text(_ result: MemoryContextResult) -> String {
+        var parts: [String] = []
+        if let project = result.project { parts.append("Project: \(project)") }
+        for section in result.sections where !section.items.isEmpty {
+            parts.append("## " + section.title + "\n\n" + section.items.map { text($0) }.joined(separator: "\n\n"))
+        }
+        if parts.isEmpty { parts.append("No memory for this task yet.") }
+        if result.omitted > 0 { parts.append("-- \(result.omitted) more item(s) did not fit maxChars.") }
+        if let notice = result.notice { parts.append("-- note: " + notice) }
+        return parts.joined(separator: "\n\n")
+    }
+
+    public static func text(_ result: MemoryReadResult) -> String {
+        var header = "\(result.title) · \(result.kind ?? "note") · \(result.scope) · \(result.status) \(result.trust)"
+        if !result.supersededBy.isEmpty { header += "\nsuperseded by \(result.supersededBy.joined(separator: ", "))" }
+        var out = header + "\nid \(result.id) · \(result.link)"
+        if let section = result.section { out += "\n§ " + section }
+        out += "\n\n" + result.text
+        if result.truncated {
+            out += "\n\n-- truncated at maxChars (\(result.totalCharacters) characters in all); pass 'section' or a larger 'maxChars'."
+        }
+        return out
+    }
+
+    public static func text(_ result: MemoryReviewResult) -> String {
+        guard !result.entries.isEmpty else { return "The review queue is empty." }
+        let summary = MemoryReviewEntry.Category.allCases.compactMap { category -> String? in
+            guard let count = result.counts[category.rawValue], count > 0 else { return nil }
+            return "\(category.rawValue) \(count)"
+        }.joined(separator: " · ")
+        var lines = ["Review queue: " + summary]
+        for entry in result.entries {
+            lines.append("- [\(entry.category.rawValue)] \(entry.title) (id \(entry.id)): \(entry.reason)\n  \(entry.link)")
+        }
+        if result.omitted > 0 { lines.append("-- \(result.omitted) more entr(ies) beyond 'limit'.") }
+        return lines.joined(separator: "\n")
+    }
+
+    public static func text(_ result: MemoryWriteResult) -> String {
+        var lines = ["\(result.action.rawValue): \(result.message)"]
+        if let id = result.id {
+            var line = "id \(id)"
+            if let title = result.title { line += " · \(title)" }
+            lines.append(line)
+        }
+        if let link = result.link { lines.append(link) }
+        if !result.related.isEmpty { lines.append("related: " + result.related.joined(separator: ", ")) }
+        return lines.joined(separator: "\n")
+    }
+}

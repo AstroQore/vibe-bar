@@ -1,0 +1,465 @@
+import Foundation
+import SQLite3
+
+/// What the index keeps per note: everything retrieval, ranking and review
+/// need without re-reading the file. The body lives in `chunks`.
+public struct MemoryNoteRecord: Codable, Hashable, Sendable {
+    public var path: String
+    public var basename: String
+    public var folderClass: MemoryFolderClass
+    public var id: String?
+    public var kind: String?
+    public var title: String
+    public var status: String
+    public var scope: String
+    public var entities: [String]
+    public var pinned: Bool
+    public var verified: String?
+    public var volatility: String?
+    public var source: String?
+    public var origin: String?
+    public var author: String?
+    public var created: String?
+    public var updated: String?
+    public var tags: [String]
+    public var supersedes: [String]
+    public var supersededBy: [String]
+    public var contradicts: [String]
+    public var issues: [MemoryNoteIssue]
+    public var characterCount: Int
+    public var isHub: Bool
+    public var openTasks: [String]
+    public var mtimeNs: Int64
+    public var fileSize: Int64
+
+    /// The segregated domain (first folder) of a note in one, else `nil`.
+    public var domain: String? {
+        folderClass == .segregated ? path.split(separator: "/").first.map(String.init) : nil
+    }
+    public var statusValue: MemoryNoteStatus { MemoryNoteStatus(rawValue: status) ?? .active }
+    public var kindValue: MemoryNoteKind? { kind.flatMap(MemoryNoteKind.init(rawValue:)) }
+    public var scopeValue: MemoryScope { MemoryScope(raw: scope) }
+    /// The note's handle in tool calls: its id, or its basename when the user
+    /// wrote it without one.
+    public var handle: String { id ?? basename }
+    /// Hubs this note names in `entities`, as link keys.
+    public var entityKeys: [String] {
+        entities.compactMap { MemoryMarkdown.frontMatterLink($0)?.key ?? MemoryMarkdown.linkKey($0) }
+    }
+
+    init(note: MemoryParsedNote, mtimeNs: Int64, fileSize: Int64) {
+        path = note.relativePath
+        basename = note.basename
+        folderClass = note.folderClass
+        id = note.id
+        kind = note.kindRaw
+        title = note.title
+        status = note.status.rawValue
+        scope = note.scopeRaw ?? "global"
+        entities = note.entities
+        pinned = note.pinned
+        verified = note.verified
+        volatility = note.volatilityRaw
+        source = note.sourceRaw
+        origin = note.origin
+        author = note.author
+        created = note.created
+        updated = note.updated
+        tags = note.tags
+        supersedes = note.supersedes
+        supersededBy = note.supersededBy
+        contradicts = note.contradicts
+        issues = note.issues
+        characterCount = note.characterCount
+        isHub = note.isHub
+        openTasks = note.isHub ? MemoryMarkdown.openTasks(in: note.body) : []
+        self.mtimeNs = mtimeNs
+        self.fileSize = fileSize
+    }
+}
+
+/// One lexical hit.
+public struct MemoryChunkHit: Hashable, Sendable {
+    public let path: String
+    public let ordinal: Int
+    public let heading: String
+    public let text: String
+    /// Lower is better (SQLite `bm25`), or a synthetic rank for fallbacks.
+    public let rank: Double
+}
+
+/// `index.sqlite3`: notes, chunks, an FTS5 trigram table over chunk text and
+/// titles, and the link graph (§ 5). Owned by one `MemoryIndex` actor; not
+/// thread-safe on its own beyond SQLite's FULLMUTEX.
+final class MemoryIndexDatabase {
+    static let schemaVersion: Int32 = 1
+    private let db: TimelineSQLite
+    private let decoder = JSONDecoder()
+    private let encoder = JSONEncoder()
+
+    init?(url: URL) {
+        try? FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        guard var opened = TimelineSQLite(url: url) else { return nil }
+        if opened.userVersion != Self.schemaVersion {
+            // Derived data: a different schema is rebuilt, never migrated.
+            opened.close()
+            for suffix in ["", "-wal", "-shm"] {
+                try? FileManager.default.removeItem(atPath: url.path + suffix)
+            }
+            guard let fresh = TimelineSQLite(url: url) else { return nil }
+            opened = fresh
+        }
+        db = opened
+        db.exec("PRAGMA journal_mode = WAL")
+        db.exec("PRAGMA synchronous = NORMAL")
+        guard db.exec("""
+            CREATE TABLE IF NOT EXISTS notes (
+                path TEXT PRIMARY KEY,
+                id TEXT,
+                basename_key TEXT NOT NULL,
+                folder_class TEXT NOT NULL,
+                status TEXT NOT NULL,
+                kind TEXT,
+                is_hub INTEGER NOT NULL,
+                pinned INTEGER NOT NULL,
+                mtime_ns INTEGER NOT NULL,
+                file_size INTEGER NOT NULL,
+                record TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS notes_id ON notes(id);
+            CREATE INDEX IF NOT EXISTS notes_basename ON notes(basename_key);
+            CREATE TABLE IF NOT EXISTS chunks (
+                rowid INTEGER PRIMARY KEY,
+                path TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                heading TEXT NOT NULL,
+                text TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS chunks_path ON chunks(path);
+            CREATE VIRTUAL TABLE IF NOT EXISTS chunk_fts USING fts5(
+                title, heading, text, tokenize = 'trigram'
+            );
+            CREATE TABLE IF NOT EXISTS links (
+                src_path TEXT NOT NULL,
+                target_key TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS links_src ON links(src_path);
+            CREATE INDEX IF NOT EXISTS links_target ON links(target_key);
+            CREATE TABLE IF NOT EXISTS embeddings (
+                chunk_rowid INTEGER PRIMARY KEY,
+                model TEXT NOT NULL,
+                vector BLOB NOT NULL
+            );
+            """) else {
+            db.close()
+            return nil
+        }
+        db.userVersion = Self.schemaVersion
+    }
+
+    deinit { db.close() }
+
+    // MARK: Transactions
+
+    func begin() { db.exec("BEGIN IMMEDIATE") }
+    func commit() { db.exec("COMMIT") }
+
+    // MARK: Writes
+
+    func fileStates() -> [String: (mtimeNs: Int64, size: Int64)] {
+        guard let statement = db.prepare("SELECT path, mtime_ns, file_size FROM notes") else { return [:] }
+        defer { sqlite3_finalize(statement) }
+        var result: [String: (Int64, Int64)] = [:]
+        while sqlite3_step(statement) == SQLITE_ROW {
+            guard let path = db.columnText(statement, 0) else { continue }
+            result[path] = (sqlite3_column_int64(statement, 1), sqlite3_column_int64(statement, 2))
+        }
+        return result
+    }
+
+    func upsert(_ note: MemoryParsedNote, mtimeNs: Int64, fileSize: Int64) {
+        delete(path: note.relativePath)
+        let record = MemoryNoteRecord(note: note, mtimeNs: mtimeNs, fileSize: fileSize)
+        guard let recordJSON = try? encoder.encode(record),
+              let insert = db.prepare("""
+                INSERT INTO notes (path, id, basename_key, folder_class, status, kind, is_hub, pinned,
+                    mtime_ns, file_size, record) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                """)
+        else { return }
+        db.bindText(insert, 1, record.path)
+        if let id = record.id { db.bindText(insert, 2, id) } else { sqlite3_bind_null(insert, 2) }
+        db.bindText(insert, 3, record.basename.lowercased())
+        db.bindText(insert, 4, record.folderClass.rawValue)
+        db.bindText(insert, 5, record.status)
+        if let kind = record.kind { db.bindText(insert, 6, kind) } else { sqlite3_bind_null(insert, 6) }
+        sqlite3_bind_int(insert, 7, record.isHub ? 1 : 0)
+        sqlite3_bind_int(insert, 8, record.pinned ? 1 : 0)
+        sqlite3_bind_int64(insert, 9, mtimeNs)
+        sqlite3_bind_int64(insert, 10, fileSize)
+        db.bindText(insert, 11, String(decoding: recordJSON, as: UTF8.self))
+        sqlite3_step(insert)
+        sqlite3_finalize(insert)
+
+        var chunks = MemoryMarkdown.chunks(body: note.body)
+        if chunks.isEmpty { chunks = [MemoryChunk(ordinal: 0, heading: "", text: note.title)] }
+        if let chunkInsert = db.prepare("INSERT INTO chunks (path, ordinal, heading, text) VALUES (?,?,?,?)"),
+           let ftsInsert = db.prepare("INSERT INTO chunk_fts (rowid, title, heading, text) VALUES (?,?,?,?)") {
+            let searchTitle = ([note.title] + note.tags).joined(separator: " ")
+            for chunk in chunks {
+                sqlite3_reset(chunkInsert)
+                db.bindText(chunkInsert, 1, note.relativePath)
+                sqlite3_bind_int(chunkInsert, 2, Int32(chunk.ordinal))
+                db.bindText(chunkInsert, 3, chunk.heading)
+                db.bindText(chunkInsert, 4, chunk.text)
+                guard sqlite3_step(chunkInsert) == SQLITE_DONE else { continue }
+                let rowid = sqlite3_last_insert_rowid(db.handle)
+                sqlite3_reset(ftsInsert)
+                sqlite3_bind_int64(ftsInsert, 1, rowid)
+                db.bindText(ftsInsert, 2, searchTitle)
+                db.bindText(ftsInsert, 3, chunk.heading)
+                db.bindText(ftsInsert, 4, chunk.text)
+                sqlite3_step(ftsInsert)
+            }
+            sqlite3_finalize(chunkInsert)
+            sqlite3_finalize(ftsInsert)
+        }
+
+        if let linkInsert = db.prepare("INSERT INTO links (src_path, target_key) VALUES (?,?)") {
+            for key in Set(note.links.map(\.key)) {
+                sqlite3_reset(linkInsert)
+                db.bindText(linkInsert, 1, note.relativePath)
+                db.bindText(linkInsert, 2, key)
+                sqlite3_step(linkInsert)
+            }
+            sqlite3_finalize(linkInsert)
+        }
+    }
+
+    func delete(path: String) {
+        if let statement = db.prepare("SELECT rowid FROM chunks WHERE path = ?") {
+            db.bindText(statement, 1, path)
+            var rowids: [Int64] = []
+            while sqlite3_step(statement) == SQLITE_ROW { rowids.append(sqlite3_column_int64(statement, 0)) }
+            sqlite3_finalize(statement)
+            if !rowids.isEmpty {
+                let list = rowids.map(String.init).joined(separator: ",")
+                db.exec("DELETE FROM chunk_fts WHERE rowid IN (\(list))")
+                db.exec("DELETE FROM embeddings WHERE chunk_rowid IN (\(list))")
+            }
+        }
+        for sql in ["DELETE FROM chunks WHERE path = ?", "DELETE FROM links WHERE src_path = ?", "DELETE FROM notes WHERE path = ?"] {
+            if let statement = db.prepare(sql) {
+                db.bindText(statement, 1, path)
+                sqlite3_step(statement)
+                sqlite3_finalize(statement)
+            }
+        }
+    }
+
+    // MARK: Reads
+
+    private func records(_ sql: String, bind: (OpaquePointer) -> Void = { _ in }) -> [MemoryNoteRecord] {
+        guard let statement = db.prepare(sql) else { return [] }
+        defer { sqlite3_finalize(statement) }
+        bind(statement)
+        var result: [MemoryNoteRecord] = []
+        while sqlite3_step(statement) == SQLITE_ROW {
+            guard let text = db.columnText(statement, 0),
+                  let record = try? decoder.decode(MemoryNoteRecord.self, from: Data(text.utf8))
+            else { continue }
+            result.append(record)
+        }
+        return result
+    }
+
+    func allRecords() -> [MemoryNoteRecord] {
+        records("SELECT record FROM notes ORDER BY path")
+    }
+
+    func record(path: String) -> MemoryNoteRecord? {
+        records("SELECT record FROM notes WHERE path = ?") { self.db.bindText($0, 1, path) }.first
+    }
+
+    /// By id first, then by basename (a note the user wrote without an id).
+    func records(handle: String) -> [MemoryNoteRecord] {
+        let byID = records("SELECT record FROM notes WHERE id = ?") { self.db.bindText($0, 1, handle) }
+        if !byID.isEmpty { return byID }
+        return records("SELECT record FROM notes WHERE basename_key = ?") {
+            self.db.bindText($0, 1, MemoryMarkdown.linkKey(handle))
+        }
+    }
+
+    func records(basenameKey: String) -> [MemoryNoteRecord] {
+        records("SELECT record FROM notes WHERE basename_key = ?") { self.db.bindText($0, 1, basenameKey) }
+    }
+
+    func noteCount() -> Int {
+        guard let statement = db.prepare("SELECT COUNT(*) FROM notes") else { return 0 }
+        defer { sqlite3_finalize(statement) }
+        return sqlite3_step(statement) == SQLITE_ROW ? Int(sqlite3_column_int64(statement, 0)) : 0
+    }
+
+    func chunks(path: String) -> [MemoryChunk] {
+        guard let statement = db.prepare("SELECT ordinal, heading, text FROM chunks WHERE path = ? ORDER BY ordinal") else { return [] }
+        defer { sqlite3_finalize(statement) }
+        db.bindText(statement, 1, path)
+        var result: [MemoryChunk] = []
+        while sqlite3_step(statement) == SQLITE_ROW {
+            result.append(MemoryChunk(
+                ordinal: Int(sqlite3_column_int(statement, 0)),
+                heading: db.columnText(statement, 1) ?? "",
+                text: db.columnText(statement, 2) ?? ""
+            ))
+        }
+        return result
+    }
+
+    func outgoingLinkKeys(path: String) -> [String] {
+        guard let statement = db.prepare("SELECT target_key FROM links WHERE src_path = ?") else { return [] }
+        defer { sqlite3_finalize(statement) }
+        db.bindText(statement, 1, path)
+        var result: [String] = []
+        while sqlite3_step(statement) == SQLITE_ROW {
+            if let key = db.columnText(statement, 0) { result.append(key) }
+        }
+        return result
+    }
+
+    func backlinkPaths(targetKey: String) -> [String] {
+        guard let statement = db.prepare("SELECT DISTINCT src_path FROM links WHERE target_key = ?") else { return [] }
+        defer { sqlite3_finalize(statement) }
+        db.bindText(statement, 1, targetKey)
+        var result: [String] = []
+        while sqlite3_step(statement) == SQLITE_ROW {
+            if let path = db.columnText(statement, 0) { result.append(path) }
+        }
+        return result
+    }
+
+    /// FTS5 trigram over chunk text, headings and titles. Each whitespace
+    /// term of three or more characters is a quoted substring, OR-ed.
+    /// `classes` limits the folder classes a hit may come from.
+    func lexical(query: String, classes: Set<MemoryFolderClass>, limit: Int) -> [MemoryChunkHit] {
+        let terms = Self.ftsTerms(query)
+        guard !terms.isEmpty, !classes.isEmpty else { return [] }
+        let match = terms.map { "\"" + $0.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
+            .joined(separator: " OR ")
+        let classList = classes.map { "'\($0.rawValue)'" }.joined(separator: ",")
+        let sql = """
+            SELECT c.path, c.ordinal, c.heading, c.text, bm25(chunk_fts, 4.0, 2.0, 1.0) AS score
+            FROM chunk_fts JOIN chunks c ON c.rowid = chunk_fts.rowid
+            JOIN notes n ON n.path = c.path
+            WHERE chunk_fts MATCH ? AND n.folder_class IN (\(classList))
+            ORDER BY score LIMIT ?
+            """
+        guard let statement = db.prepare(sql) else { return [] }
+        defer { sqlite3_finalize(statement) }
+        db.bindText(statement, 1, match)
+        sqlite3_bind_int(statement, 2, Int32(limit))
+        var hits: [MemoryChunkHit] = []
+        while sqlite3_step(statement) == SQLITE_ROW {
+            hits.append(MemoryChunkHit(
+                path: db.columnText(statement, 0) ?? "",
+                ordinal: Int(sqlite3_column_int(statement, 1)),
+                heading: db.columnText(statement, 2) ?? "",
+                text: db.columnText(statement, 3) ?? "",
+                rank: sqlite3_column_double(statement, 4)
+            ))
+        }
+        return hits
+    }
+
+    static func ftsTerms(_ query: String) -> [String] {
+        query.split(whereSeparator: { $0.isWhitespace })
+            .map { String($0).trimmingCharacters(in: .punctuationCharacters) }
+            .filter { $0.count >= 3 }
+    }
+
+    // MARK: Embeddings (the semantic stage's storage; empty without a provider)
+
+    func embedding(chunkPath: String, ordinal: Int, model: String) -> [Float]? {
+        guard let statement = db.prepare("""
+            SELECT e.vector FROM embeddings e JOIN chunks c ON c.rowid = e.chunk_rowid
+            WHERE c.path = ? AND c.ordinal = ? AND e.model = ?
+            """) else { return nil }
+        defer { sqlite3_finalize(statement) }
+        db.bindText(statement, 1, chunkPath)
+        sqlite3_bind_int(statement, 2, Int32(ordinal))
+        db.bindText(statement, 3, model)
+        guard sqlite3_step(statement) == SQLITE_ROW, let blob = sqlite3_column_blob(statement, 0) else { return nil }
+        let count = Int(sqlite3_column_bytes(statement, 0)) / MemoryLayout<Float>.size
+        return Array(UnsafeBufferPointer(start: blob.assumingMemoryBound(to: Float.self), count: count))
+    }
+
+    func storeEmbedding(chunkPath: String, ordinal: Int, model: String, vector: [Float]) {
+        guard let statement = db.prepare("""
+            INSERT OR REPLACE INTO embeddings (chunk_rowid, model, vector)
+            SELECT rowid, ?, ? FROM chunks WHERE path = ? AND ordinal = ?
+            """) else { return }
+        defer { sqlite3_finalize(statement) }
+        db.bindText(statement, 1, model)
+        vector.withUnsafeBytes { buffer in
+            _ = sqlite3_bind_blob(statement, 2, buffer.baseAddress, Int32(buffer.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        }
+        db.bindText(statement, 3, chunkPath)
+        sqlite3_bind_int(statement, 4, Int32(ordinal))
+        sqlite3_step(statement)
+    }
+}
+
+/// `usage.sqlite3`: per-note hit counts per device (§ 5). Never written into
+/// a note.
+final class MemoryUsageDatabase {
+    private let db: TimelineSQLite
+
+    init?(url: URL) {
+        guard let opened = TimelineSQLite(url: url) else { return nil }
+        db = opened
+        db.exec("PRAGMA journal_mode = WAL")
+        guard db.exec("""
+            CREATE TABLE IF NOT EXISTS hits (
+                note TEXT NOT NULL,
+                device TEXT NOT NULL,
+                count INTEGER NOT NULL,
+                last_hit REAL NOT NULL,
+                PRIMARY KEY (note, device)
+            );
+            """) else {
+            db.close()
+            return nil
+        }
+    }
+
+    deinit { db.close() }
+
+    func record(notes: [String], device: String, at date: Date) {
+        guard !notes.isEmpty, let statement = db.prepare("""
+            INSERT INTO hits (note, device, count, last_hit) VALUES (?, ?, 1, ?)
+            ON CONFLICT(note, device) DO UPDATE SET count = count + 1, last_hit = excluded.last_hit
+            """) else { return }
+        defer { sqlite3_finalize(statement) }
+        db.exec("BEGIN")
+        for note in Set(notes) {
+            sqlite3_reset(statement)
+            db.bindText(statement, 1, note)
+            db.bindText(statement, 2, device)
+            sqlite3_bind_double(statement, 3, date.timeIntervalSince1970)
+            sqlite3_step(statement)
+        }
+        db.exec("COMMIT")
+    }
+
+    /// Summed over every device row present.
+    func counts() -> [String: Int] {
+        guard let statement = db.prepare("SELECT note, SUM(count) FROM hits GROUP BY note") else { return [:] }
+        defer { sqlite3_finalize(statement) }
+        var result: [String: Int] = [:]
+        while sqlite3_step(statement) == SQLITE_ROW {
+            if let note = db.columnText(statement, 0) { result[note] = Int(sqlite3_column_int64(statement, 1)) }
+        }
+        return result
+    }
+}

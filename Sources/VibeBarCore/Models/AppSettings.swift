@@ -151,6 +151,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
     /// may ask for a quota refresh.
     public var mcpServer: MCPServerSettings
 
+    /// The memory engine: bound vault and its switches (`docs/memory-engine.md`).
+    public var memory: MemorySettings = .default
+
     /// Curves the user switched **off** in the Overview's all-providers quota
     /// history chart, as `"<tool>|<accountId>|<bucketId>"`.
     ///
@@ -570,6 +573,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case skillsDefaultApps
         case skillsShowBuiltIn
         case mcpServer
+        case memory
     }
 
     public init(from decoder: Decoder) throws {
@@ -823,6 +827,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.mcpServer =
             (try? c.decodeIfPresent(MCPServerSettings.self, forKey: .mcpServer))
             ?? Self.default.mcpServer
+        self.memory = (try? c.decodeIfPresent(MemorySettings.self, forKey: .memory)) ?? .default
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -891,6 +896,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         try c.encode(skillsDefaultApps, forKey: .skillsDefaultApps)
         try c.encode(skillsShowBuiltIn, forKey: .skillsShowBuiltIn)
         try c.encode(mcpServer, forKey: .mcpServer)
+        try c.encode(memory, forKey: .memory)
     }
 
     public func menuBarItem(_ kind: MenuBarItemKind) -> MenuBarItemSettings {

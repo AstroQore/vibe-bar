@@ -96,6 +96,9 @@ final class MCPController: ObservableObject, MCPDataSource {
         }
         guard socketServer == nil else { return }
         let server = MCPServer(dataSource: self)
+        if let memory = environment?.memory {
+            server.memory = MemoryMCPSurface { await memory.mcpAvailability() }
+        }
         let socket = MCPSocketServer(
             server: server,
             socketPath: socketPath,

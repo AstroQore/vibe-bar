@@ -165,6 +165,9 @@ public final class MCPServer: @unchecked Sendable {
     private let now: @Sendable () -> Date
     private let lock = NSLock()
     private var lastForcedRefreshAt: Date?
+    /// The `memory.*` tools, when the app provides them. See `MemoryMCPSurface`.
+    public var memory: MemoryMCPSurface?
+    private var memoryClients = MemoryMCPClientNames()
 
     public init(dataSource: any MCPDataSource, now: @escaping @Sendable () -> Date = { Date() }) {
         self.dataSource = dataSource
@@ -207,11 +210,12 @@ public final class MCPServer: @unchecked Sendable {
     private func result(for request: MCPRequest) async throws -> MCPJSON {
         switch request.method {
         case "initialize":
+            recordClient(request.params)
             return await initializeResult()
         case "ping":
             return .object([:])
         case "tools/list":
-            return .object(["tools": .array(MCPToolCatalog.all.map(\.json))])
+            return .object(["tools": .array((MCPToolCatalog.all + (memory == nil ? [] : MemoryMCPSurface.tools)).map(\.json))])
         case "resources/list":
             return .object(["resources": .array(MCPResourceCatalog.all.map(\.json))])
         case "resources/templates/list":
@@ -229,6 +233,7 @@ public final class MCPServer: @unchecked Sendable {
 
     private func initializeResult() async -> MCPJSON {
         let info = await dataSource.serverInfo()
+        let memoryInstructions = await memory?.instructions().map { " " + $0 } ?? ""
         return .object([
             "protocolVersion": .string(Self.protocolVersion),
             "capabilities": .object([
@@ -244,6 +249,7 @@ public final class MCPServer: @unchecked Sendable {
                     + "agent sessions. Read the vibebar://naming-spec resource before comparing "
                     + "providers: quota answers use company / SubProvider names, usage answers use "
                     + "harness names, and the two must never be mixed in one list."
+                    + memoryInstructions
             )
         ])
     }
@@ -273,6 +279,9 @@ public final class MCPServer: @unchecked Sendable {
     private func callTool(_ params: MCPJSON?) async throws -> MCPJSON {
         guard let name = params?["name"]?.stringValue, !name.isEmpty else {
             throw MCPRPCError.invalidParams("tools/call needs a string 'name'.")
+        }
+        if let memory, MemoryMCPSurface.handles(name) {
+            return try await memory.call(name: name, rawArguments: params?["arguments"], clientName: memoryClientName())
         }
         guard let tool = MCPToolCatalog.tool(named: name) else {
             throw MCPRPCError.invalidParams("Unknown tool '\(name)'.")
@@ -581,6 +590,21 @@ public final class MCPServer: @unchecked Sendable {
             method = requested
         }
         return try await dataSource.installSkill(source: source, apps: apps, method: method)
+    }
+
+    // MARK: Memory author
+
+    private func recordClient(_ params: MCPJSON?) {
+        guard let name = params?["clientInfo"]?["name"]?.stringValue else { return }
+        lock.lock()
+        memoryClients.record(name)
+        lock.unlock()
+    }
+
+    private func memoryClientName() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return memoryClients.unambiguousName
     }
 
     // MARK: Forced-refresh throttle

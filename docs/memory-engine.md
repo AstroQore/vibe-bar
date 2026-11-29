@@ -52,9 +52,10 @@ that prepares a vault for it. It is normative for the vault format ("format 2").
 }
 ```
 
-`restricted` folders are excluded from every result unless a call asks for
-that scope (§ 7). `cold` folders are indexed lazily and searched only when a
-call sets `includeCold`.
+`restricted` folders are **segregated domains** (§ 7): searched like any other
+note and labelled with their domain, but never cross-referenced by the engine.
+(The key keeps its name for format compatibility.) `cold` folders are indexed
+lazily and searched only when a call sets `includeCold`.
 
 ## 3. Vault layout
 
@@ -64,7 +65,8 @@ _system/BRIEF.md         generated daily brief (fallback when MCP is absent)
 hubs/<slug>.md           one hub per entity: project, host, service, harness, person
 notes/<yyyy>/<file>.md   atomic notes, any kind
 user/preferences.md      a hub like any other, kind: hub, entity: user
-company/…                restricted; same shapes inside
+company/…                segregated domain; same shapes inside
+company/_BRIEF.md        the domain's own generated brief
 archive/…                cold; never rewritten by the engine
 ```
 
@@ -161,14 +163,33 @@ Every result line carries a trust tag the agent can act on:
 `[verified 2026-11-20]`, `[unverified]`, `[volatile · verified 2026-09-01 ·
 re-check before relying on it]`.
 
-## 7. Scopes
+## 7. Segregated domains
 
-`restricted` folders (default `company`) are invisible unless the call passes
-`scope: "company"` explicitly **and** the setting "Allow restricted scope over
-MCP" is on. A note saved with restricted content is written inside that
-folder. When a decision model is configured it also judges whether new content
-concerns the restricted domain; an uncertain answer is treated as restricted.
-Nothing from a restricted folder reaches `BRIEF.md` or a hub outside it.
+The folders listed under `restricted` (default `company`) are segregated
+domains. The one rule is that the engine does not cross-reference them.
+
+- **Retrieval.** Notes in a domain take part in `memory.search`,
+  `memory.context` and `memory.read` and rank like any other note, but every
+  result's trust tag names the domain (`[company · verified 2026-11-20]`). A
+  call may pass `scope: "company"` to search only that domain or
+  `scope: "-company"` to leave it out. `memory.context` prefers the domain of
+  the project `cwd` maps to; otherwise a domain note enters the brief only when
+  it ranks among the top results for `task`, always with its tag.
+- **No cross-references the engine makes.** A new note in a domain links only
+  hubs of that domain; a note outside never gains a `[[link]]`, `entities` or
+  `supersedes` pointing into one. Finding neighbours and relating (§ 9) happen
+  inside one domain, so content is never merged across the boundary, and
+  `supersede` never crosses it. A hub's state block lists only notes of its own
+  domain (outside every domain, or inside the same one).
+- **Attribution.** A note's domain comes from the caller's `scope`; without
+  one, a `cwd` inside a domain's project puts it there, otherwise it is written
+  outside. A decision model may be asked whether content concerns a domain;
+  an uncertain answer falls back to the caller's or the `cwd`'s attribution.
+- `_system/BRIEF.md` never carries domain content — every agent reads it. Each
+  domain gets its own `<domain>/_BRIEF.md`, built the same way from that domain
+  only.
+- Cross-domain links the user writes in Obsidian are indexed and shown as they
+  are; the engine neither removes nor reports them.
 
 ## 8. MCP tools
 
@@ -179,13 +200,13 @@ off by default.
 | Tool | Does |
 | --- | --- |
 | `memory.context` | `{cwd?, task?, maxChars?}` → one brief for the start of a task: the user's standing preferences, the project hub's state block, open workstreams, and the notes most relevant to `task`. Default 3,000 characters. |
-| `memory.search` | `{query, scope?, kind?, project?, includeCold?, limit?, maxChars?}` → ranked chunks with note id, title, trust tag and an `obsidian://` link. |
+| `memory.search` | `{query, scope?, kind?, project?, includeCold?, limit?, maxChars?}` → ranked chunks with note id, title, trust tag and an `obsidian://` link. `scope` is a note scope, a domain (`company`) or an excluded domain (`-company`). |
 | `memory.read` | `{id, section?, maxChars?}` → one note or one of its sections. |
-| `memory.save` | `{text, title?, kind?, project?, evidence?, source?, why?}` → runs the write pipeline (§ 9). Answers with what it did: created, merged into an existing note's evidence, recorded as superseding, or held as a candidate, and why. |
+| `memory.save` | `{text, title?, kind?, project?, evidence?, source?, why?, scope?, cwd?}` → runs the write pipeline (§ 9). Answers with what it did: created, merged into an existing note's evidence, recorded as superseding, or held as a candidate, and why. |
 | `memory.verify` | `{id, evidence?}` → the caller re-checked this against reality; sets `verified` to today and `source: verified`. |
 | `memory.supersede` | `{id, text, evidence?, why}` → writes the replacement and links both notes. The old note stays, marked `superseded`. |
 | `memory.forget` | `{id, why}` → `status: archived`. |
-| `memory.review` | `{limit?}` → the queue a maintainer works through: candidates, conflicts, stale volatile notes, oversized notes. |
+| `memory.review` | `{limit?, scope?}` → the queue a maintainer works through: candidates, conflicts, stale volatile notes, oversized notes. |
 
 Server instructions tell an agent to call `memory.context` once when it starts
 a task, `memory.search` before asking the user something they may have said
@@ -203,9 +224,9 @@ session.
    same state; without one, the caller's arguments are used and missing ones
    get conservative defaults.
 3. **Find neighbours.** Retrieve the notes closest to the new text in the same
-   scope.
+   scope and the same domain (§ 7).
 4. **Relate.** For each neighbour decide: same fact, update of it, contradicts
-   it, or unrelated. Same fact → add the new evidence to the existing note, no
+   it, or unrelated, never across a domain boundary. Same fact → add the new evidence to the existing note, no
    new note. Update → write the new note and supersede the old. Contradiction →
    write the new note as `candidate`, flag both for review. With no decision
    model, an exact or near-exact text match counts as "same" and everything
@@ -231,9 +252,11 @@ session.
   `obsidian://open?vault=<id>&file=<path>`.
 - The engine ships `.base` views into `_system/views/` on initialise: review
   queue, stale notes, by project. They are plain files the user may edit.
-- The engine writes only: new files under `notes/`, front-matter fields of
-  notes named in a tool call, the marked block of a hub, `_system/BRIEF.md`,
-  and the views on initialise.
+- The engine writes only: new files under `notes/` (or `<domain>/notes/`),
+  front-matter fields of notes named in a tool call, the marked block of a hub,
+  `_system/BRIEF.md` and each `<domain>/_BRIEF.md`, `_system/memory.json`
+  (on initialise and when this Mac takes the `generator` role), and the views
+  on initialise.
 
 ## 12. More than one Mac
 
@@ -255,8 +278,9 @@ engine against its own copy.
 When Vibe Bar is not running, the MCP tools are unavailable. `_system/BRIEF.md`
 is the fallback: a daily, budgeted digest (preferences, each active project's
 state in one line, open workstreams) that an agent's rules can point at. It is
-generated, carries no restricted content, and is the one place the user's
-global rules need to mention.
+generated, carries no segregated-domain content (each domain has its own
+`<domain>/_BRIEF.md`), and is the one place the user's global rules need to
+mention.
 
 ## 14. Models
 
@@ -264,10 +288,10 @@ Both model roles are optional and come from the Models settings.
 
 | Role | Used for | Without it |
 | --- | --- | --- |
-| Decision | classify on save, relate to neighbours, rerank, restricted-domain check, verify hub sentences | caller arguments, exact-match de-duplication, lexical order, folder-based restriction, no generated hub state |
+| Decision | classify on save, relate to neighbours, rerank, domain check, verify hub sentences | caller arguments, exact-match de-duplication, lexical order, domain from `scope` / `cwd`, no generated hub state |
 | Generation | hub state blocks, `BRIEF.md` prose | state block lists note titles; brief is assembled from pinned notes verbatim |
 | Embedding | semantic stage | lexical and graph only |
 
 Vault text sent to a model endpoint is the `memoryNote` data class and stays
-on this Mac until the user allows that class. Restricted-scope text is never
-sent.
+on this Mac until the user allows that class. Segregated-domain text is the
+same class under the same switch.
