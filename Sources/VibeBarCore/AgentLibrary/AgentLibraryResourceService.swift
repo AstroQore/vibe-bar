@@ -317,6 +317,11 @@ extension AgentLibraryService {
         guard current == expectedRevision else { throw AgentLibraryError.staleRevision }
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(store)
+        // A store larger than `readStorage` accepts would lock every later
+        // read, edit and delete out; refuse the save and keep the old file.
+        guard data.count <= AgentLibraryFiles.storageLimit(Self.resourceStorePath) else {
+            throw AgentLibraryError.oversizedFile
+        }
         try files.atomic(data, to: files.storageURL(Self.resourceStorePath))
         return AgentLibraryFiles.digest(data)
     }

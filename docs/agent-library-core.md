@@ -257,7 +257,10 @@ copies, withdrawing the receipt first and backing up the file under
 `backups/`; `restoreBackup` returns the bytes and withdraws ownership.
 Adopt records an agent's existing file as a definition and receipt without
 writing the agent's folder. Store and receipt writes are revision-checked
-and atomic.
+and atomic. A definition's prompt is capped at 256 KiB and its description
+at 4,000 bytes, and a save that would make `resources.json` larger than the
+4 MiB `readStorage` accepts is refused as `oversizedFile` before anything is
+written, so the store can always be read, edited and deleted from.
 
 ## Hooks (read-only)
 

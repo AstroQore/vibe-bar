@@ -326,9 +326,14 @@ struct AgentLibraryFiles: Sendable {
             if errno == ENOENT { return nil }; throw AgentLibraryError.ioFailure
         }
         guard (info.st_mode & S_IFMT) == S_IFREG else { throw AgentLibraryError.unsafePath }
-        let limit = relative.hasPrefix("backups/") ? Self.maximumBytes * 2 : Self.maximumBytes
+        let limit = Self.storageLimit(relative)
         guard info.st_size <= limit else { throw AgentLibraryError.oversizedFile }
         return try Data(contentsOf: target)
+    }
+    /// The most `readStorage` accepts for a file; writers check against the
+    /// same number so nothing is stored that could not be read back.
+    static func storageLimit(_ relative: String) -> Int {
+        relative.hasPrefix("backups/") ? maximumBytes * 2 : maximumBytes
     }
     func atomic(_ data: Data, to target: URL) throws {
         try ancestors(target.deletingLastPathComponent(), create: true)

@@ -124,6 +124,10 @@ public struct AgentResourceInventory: Sendable {
 /// text and never reinterpreted for another agent.
 enum AgentResourceFormatter {
     static let reservedKeys: Set<String> = ["name", "description", "developer_instructions"]
+    /// Per definition; well under the 512 KiB an agent file may be and the
+    /// 4 MiB the whole store may be.
+    static let maximumBodyBytes = 256 * 1024
+    static let maximumDescriptionBytes = 4_000
 
     static func validName(_ name: String) -> Bool {
         name.range(of: #"^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$"#, options: .regularExpression) != nil
@@ -154,11 +158,15 @@ enum AgentResourceFormatter {
     static func validate(_ definition: AgentResourceDefinition) throws {
         guard validName(definition.name),
               !definition.description.unicodeScalars.contains(where: { $0.value < 32 && $0 != "\n" && $0 != "\t" }),
-              definition.description.utf8.count <= 4_000, definition.body.utf8.count <= 256 * 1024,
               Set(definition.nativeFields.map(\.key)).count == definition.nativeFields.count,
               definition.nativeFields.allSatisfy({ !reservedKeys.contains($0.key) }),
               definition.nativeFields.isEmpty || definition.nativeTarget.flatMap(definition.kind.location) != nil
         else { throw AgentLibraryError.invalidDefinition }
+        guard definition.description.utf8.count <= maximumDescriptionBytes,
+              definition.body.utf8.count <= maximumBodyBytes,
+              definition.nativeFields.reduce(0, { $0 + $1.raw.utf8.count }) <= maximumBodyBytes else {
+            throw AgentLibraryError.oversizedFile
+        }
         if definition.kind == .subagent {
             guard !definition.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   !definition.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {

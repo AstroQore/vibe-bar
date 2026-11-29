@@ -279,6 +279,64 @@ final class AgentLibraryResourceTests: XCTestCase {
         }
     }
 
+    func testOversizedDefinitionIsRefusedWithOversizedFile() async throws {
+        let store = await inventory().storeRevision
+        let big = AgentResourceDefinition(kind: .command, name: "big",
+                                          body: String(repeating: "x", count: AgentResourceFormatter.maximumBodyBytes + 1))
+        await expect(.oversizedFile) { _ = try await self.service.saveResource(big, expectedStoreRevision: store, isNew: true) }
+        let wordy = AgentResourceDefinition(kind: .command, name: "wordy", description: String(repeating: "d", count: 4_001), body: "b")
+        await expect(.oversizedFile) { _ = try await self.service.saveResource(wordy, expectedStoreRevision: store, isNew: true) }
+        XCTAssertFalse(exists(".vibebar"))
+        // At the limit is fine.
+        var edge = big
+        edge.body = String(repeating: "x", count: AgentResourceFormatter.maximumBodyBytes)
+        try await create(edge)
+        let edited = try await group("command:big")
+        var tooLong = edited.definition
+        tooLong.body += "y"
+        let revision = await inventory().storeRevision
+        await expect(.oversizedFile) {
+            _ = try await self.service.saveResource(tooLong, expectedStoreRevision: revision, isNew: false)
+        }
+        let after = try await group("command:big")
+        XCTAssertEqual(after.definition.body.utf8.count, AgentResourceFormatter.maximumBodyBytes)
+    }
+
+    func testStoreThatWouldOutgrowItsReadLimitIsNeverWritten() async throws {
+        let body = String(repeating: "x", count: AgentResourceFormatter.maximumBodyBytes - 10)
+        var saved = 0
+        var refused = false
+        let storeURL = home.appendingPathComponent(".vibebar/agent_library/resources.json")
+        for index in 0..<40 {
+            let definition = AgentResourceDefinition(kind: .command, name: "cmd-\(index)", body: body)
+            let revision = await inventory().storeRevision
+            let before = try? Data(contentsOf: storeURL)
+            do {
+                _ = try await service.saveResource(definition, expectedStoreRevision: revision, isNew: true)
+                saved += 1
+            } catch {
+                XCTAssertEqual(error as? AgentLibraryError, .oversizedFile)
+                XCTAssertEqual(try? Data(contentsOf: storeURL), before, "the stored file is left as it was")
+                refused = true
+                break
+            }
+        }
+        XCTAssertTrue(refused); XCTAssertGreaterThan(saved, 0)
+        let size = try XCTUnwrap(try FileManager.default.attributesOfItem(atPath: storeURL.path)[.size] as? Int)
+        XCTAssertLessThanOrEqual(size, AgentLibraryFiles.maximumBytes)
+        // Everything saved so far is still readable, editable and deletable.
+        let result = await inventory()
+        XCTAssertEqual(result.storeStatus, .ready)
+        XCTAssertEqual(result.groups.count, saved)
+        var first = try XCTUnwrap(result.groups.first { $0.id == "command:cmd-0" }).definition
+        first.body = "short"
+        _ = try await service.saveResource(first, expectedStoreRevision: result.storeRevision, isNew: false)
+        _ = try await service.deleteResource(id: "command:cmd-1", storeRevision: await inventory().storeRevision)
+        let final = await inventory()
+        XCTAssertEqual(final.storeStatus, .ready)
+        XCTAssertEqual(final.groups.count, saved - 1)
+    }
+
     // MARK: Adoption and deletion
 
     func testAdoptRecordsWithoutWritingThenSharesWithHonestLossList() async throws {
