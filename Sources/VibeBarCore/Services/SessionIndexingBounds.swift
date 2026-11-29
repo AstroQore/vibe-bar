@@ -177,7 +177,6 @@ public enum SessionIndexingBounds {
                 ceilingBytes: byteCeiling
             )
         }
-        let needed = request.upperBound
         var limit = min(agentTranscriptInitialByteLimit, byteCeiling)
         var read = try readTranscript(
             adapter: adapter,
@@ -186,6 +185,36 @@ public enum SessionIndexingBounds {
             scratchDirectory: scratchDirectory,
             isCancelled: isCancelled
         )
+        // `find` first has to locate its window, and it may only look as far
+        // as the indexed head: grow the read until the text turns up or that
+        // limit is reached — never towards the full ceiling just to search.
+        var effective = request
+        if request.searchesForWindow {
+            let findCeiling = min(byteCeiling, TranscriptWindowRequest.findScanByteLimit)
+            var match = request.firstFindMatch(in: read.document.messages)
+            while match == nil, read.isHeadTruncated, limit < findCeiling {
+                limit = min(findCeiling, limit * 4)
+                read = try readTranscript(
+                    adapter: adapter,
+                    fileURL: fileURL,
+                    headByteLimit: limit,
+                    scratchDirectory: scratchDirectory,
+                    isCancelled: isCancelled
+                )
+                match = request.firstFindMatch(in: read.document.messages)
+            }
+            guard let match else {
+                return window(
+                    for: request,
+                    in: read.document.messages,
+                    reachedEndOfFile: !read.isHeadTruncated,
+                    bytesRead: read.isHeadTruncated ? limit : read.fileByteSize,
+                    fileBytes: read.fileByteSize
+                )
+            }
+            effective = request.centred(on: match)
+        }
+        let needed = effective.upperBound
         while read.isHeadTruncated, read.document.messages.count <= needed, limit < byteCeiling {
             limit = min(byteCeiling, Self.nextByteLimit(after: limit, read: read, needed: needed))
             read = try readTranscript(
@@ -242,6 +271,54 @@ public enum SessionIndexingBounds {
         bytesRead: Int64,
         fileBytes: Int64
     ) -> TranscriptWindow {
+        // A `find` is resolved here, against exactly the messages the window
+        // is cut from, and then behaves as the `around` it found — so every
+        // cap, cursor and reason below is the one `around` would produce.
+        guard request.searchesForWindow, let query = request.find else {
+            return slice(
+                for: request, in: messages, reachedEndOfFile: reachedEndOfFile,
+                bytesRead: bytesRead, fileBytes: fileBytes, find: nil
+            )
+        }
+        guard let match = request.firstFindMatch(in: messages) else {
+            // Nothing to centre on. An empty answer with no cursor: paging
+            // from here would only re-run the same search.
+            return TranscriptWindow(
+                messages: [],
+                textTruncated: [],
+                textBytes: [],
+                totalMessageCount: reachedEndOfFile ? messages.count : nil,
+                nextFrom: nil,
+                reasons: [],
+                bytesRead: bytesRead,
+                fileBytes: fileBytes,
+                messagesSeen: messages.count,
+                find: TranscriptFindOutcome(
+                    query: query, matchedSeq: nil, scanStoppedEarly: !reachedEndOfFile,
+                    after: request.findAfter, roles: request.roles
+                )
+            )
+        }
+        return slice(
+            for: request.centred(on: match), in: messages, reachedEndOfFile: reachedEndOfFile,
+            bytesRead: bytesRead, fileBytes: fileBytes,
+            find: TranscriptFindOutcome(
+                // The index `around` and `findAfter` speak, which is also the
+                // message's `seq`.
+                query: query, matchedSeq: match, scanStoppedEarly: false,
+                after: request.findAfter, roles: request.roles
+            )
+        )
+    }
+
+    private static func slice(
+        for request: TranscriptWindowRequest,
+        in messages: [SessionMessage],
+        reachedEndOfFile: Bool,
+        bytesRead: Int64,
+        fileBytes: Int64,
+        find: TranscriptFindOutcome?
+    ) -> TranscriptWindow {
         var reasons: [TranscriptTruncationReason] = []
         // The window asked for more than the read could see. Say so rather
         // than returning an empty slice that reads like "no such messages".
@@ -274,7 +351,7 @@ public enum SessionIndexingBounds {
             }
             // Always let the first message through: a response of zero
             // messages plus "the budget was full" is not an answer.
-            let cost = Self.clipped(message).utf8.count
+            let cost = Self.clipped(message, full: request.full).utf8.count
             if !chosen.isEmpty, spent + cost > TranscriptWindowRequest.maximumTextBytes {
                 reasons.append(.byteBudget)
                 hitCap = true
@@ -292,7 +369,7 @@ public enum SessionIndexingBounds {
         var originalBytes: [Int] = []
         for index in chosen {
             let message = messages[index]
-            let clipped = Self.clipped(message)
+            let clipped = Self.clipped(message, full: request.full)
             if clipped != message.text {
                 if !reasons.contains(.messageText) { reasons.append(.messageText) }
                 truncatedFlags.append(true)
@@ -347,7 +424,9 @@ public enum SessionIndexingBounds {
             nextFrom: nextFrom,
             reasons: reasons,
             bytesRead: bytesRead,
-            fileBytes: fileBytes
+            fileBytes: fileBytes,
+            messagesSeen: messages.count,
+            find: find
         )
     }
 
@@ -387,11 +466,28 @@ public enum SessionIndexingBounds {
         return order
     }
 
-    private static func clipped(_ message: SessionMessage) -> String {
-        SessionParsing.truncate(
-            message.text,
-            limit: TranscriptWindowRequest.maximumMessageTextCharacters
-        )
+    /// One message's text as a window may carry it.
+    ///
+    /// The default cap is `maximumMessageTextCharacters`. `full` lifts that
+    /// cap but not the response budget: a message longer than the whole
+    /// budget is still clipped to it, on a character boundary, so `full` can
+    /// never turn one pasted log into a multi-megabyte answer.
+    static func clipped(_ message: SessionMessage, full: Bool = false) -> String {
+        guard full else {
+            return SessionParsing.truncate(
+                message.text,
+                limit: TranscriptWindowRequest.maximumMessageTextCharacters
+            )
+        }
+        let budget = TranscriptWindowRequest.maximumTextBytes
+        guard message.text.utf8.count > budget else { return message.text }
+        // Room for the "…" marker `SessionParsing.truncate` also ends with.
+        var remaining = budget - "…".utf8.count
+        let prefix = message.text.prefix { character in
+            remaining -= character.utf8.count
+            return remaining >= 0
+        }
+        return String(prefix) + "…"
     }
 
     /// The indexer calls this directly for zstd to budget decoded bytes,

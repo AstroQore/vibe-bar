@@ -23,6 +23,7 @@ enum SettingsSectionID: String {
     case remote
     case mcp
     case models
+    case quotaAlerts
 
     var id: String { rawValue }
 
@@ -49,6 +50,7 @@ enum SettingsSectionID: String {
         case .remote: L10n.Settings.Section.remoteProbes
         case .mcp: L10n.Settings.Mcp.title
         case .models: ModelEndpointStrings.sectionTitle
+        case .quotaAlerts: QuotaAlertStrings.sectionTitle
         }
     }
 
@@ -75,6 +77,7 @@ enum SettingsSectionID: String {
         case .remote: "antenna.radiowaves.left.and.right"
         case .mcp: "point.3.connected.trianglepath.dotted"
         case .models: "cpu"
+        case .quotaAlerts: "bell.badge"
         }
     }
 }
@@ -860,6 +863,11 @@ struct SettingsView: View {
                     if selectedSection == .models {
                     ModelEndpointsSettingsSection(density: density, gateway: environment.modelGateway)
                         .id(SettingsSectionID.models.id)
+                    }
+
+                    if selectedSection == .quotaAlerts {
+                    QuotaAlertsSettingsSection(density: density, notifier: environment.quotaAlerts)
+                        .id(SettingsSectionID.quotaAlerts.id)
                     }
 
                     if selectedSection == .einkDisplays, let eink = environment.einkSyncService {

@@ -96,6 +96,24 @@ The verdict is only as good as its history, so a freshly added provider says
 `Learning` until enough reset cycles have been observed to trust a
 projection; the forecast never claims a confidence it does not have.
 
+Claude's and Codex's 5-hour and weekly windows only start counting at your
+first request. When one has not started, its card says **Not started ·
+starts on first use** instead of drawing a countdown or a forecast for a
+window that is not running. Where the pool's local usage is known — Codex,
+Claude and its per-model weekly limits, AntiGravity's two pools — a quota
+row can also show roughly what the **whole window** holds, in tokens and at
+API list prices. It counts only the usage this Mac logged, so it is a lower
+bound: the web and desktop apps, cloud tasks and other machines draw on the
+same window unseen.
+
+**Optional quota alerts.** Turn them on in Settings › Quota Alerts and
+macOS notifications tell you when a window reaches a threshold (80% and 95%
+by default), when a weekly window is about to renew with much of it unused,
+when reset credits are about to expire, and — if you ask — when a balance
+runs low. Each is sent once per window cycle; numbers kept from a failed
+refresh never send one; and permission is requested only when you flip the
+switch.
+
 ## Mini window
 
 Every active quota as a gauge that stays above your work — on a second
@@ -214,7 +232,9 @@ The Workbench **Library** also shows shared skills added by other tools,
 including links to repository folders, with their source and agent availability.
 Its **MCP servers** tab edits native definitions and shares them with selected
 agents; **AGENTS.md** shows and edits shared instruction sources and their
-links. Changes use revision checks, ownership checks, and local backups.
+links. **Agents & commands** keeps subagents and slash commands once and writes
+them into each selected agent's own folder, and lists each agent's hooks
+read-only. Changes use revision checks, ownership checks, and local backups.
 See [Agent Library](docs/agent-library.md) for the supported operations.
 
 ![Skills: one row per skill, a toggle per harness, and the install, import and discover actions](docs/screenshots/workbench-skills-light.png)
@@ -470,6 +490,9 @@ Legend: ● full · ◐ partial · ○ not yet · — exempt
 | Browser-cookie providers | ● | ○ | Windows blocks third-party cookie reads; explicit import there |
 | Observation and forecast history | ● | ◐ | Desktop records observations and draws the reset-history strip; the quota history chart with its brush is not ported |
 | Service status sources | ● 5 | ● 4 | |
+| Not-started windows (Claude, Codex) | ● | ○ | `notStarted` on the cached bucket; Desktop still draws Codex's quoted reset as a countdown |
+| Whole-window estimate | ● | ○ | Needs the per-request ledger |
+| Quota alerts (system notifications) | ● | ○ | Settings key `quotaAlerts`; Desktop keeps it on write but does not evaluate it |
 | **Menu bar / tray** |
 | Rich-text and two-row title | ● | — | Windows and Linux trays have no title at all, only an icon |
 | Field editor with style scopes | ● | ○ | |
@@ -556,6 +579,7 @@ audit metadata only. Derived state stays under:
 ├── cost_history.json
 ├── eink_state.json
 ├── model_usage.json
+├── quota_alert_state.json
 └── mcp.sock            (only while the app runs, mode 0600)
 ```
 
@@ -568,7 +592,9 @@ audit metadata only. Derived state stays under:
   roots, and the narrow native skill fields in Codex/Claude/Gemini/Grok/Muse
   Code/Mistral Vibe user config. Every config patch is backed up under `~/.vibebar/skill_backups/`.
 - The Library writes only the selected MCP entries in its supported native
-  config files, and selected global instruction files or owned links. It
+  config files, selected global instruction files or owned links, and
+  subagent or slash-command files in the agents' own folders that it created or
+  you adopted (never a file you changed; hooks are only listed). It
   preserves unrelated fields and stores private, owner-only backups under
   `~/.vibebar/agent_library/`. Inventory is read-only and does not start MCP
   servers; linked skill source trees remain under their existing owner.
@@ -600,6 +626,11 @@ audit metadata only. Derived state stays under:
   posts its name and public keys; remote sync posts acknowledgement cursors to
   the Relay, which cannot read the payloads it carries. Provider refreshes
   send your own credentials to the providers you configured, and nothing else.
+- Quota alerts are optional system notifications, off until you turn them
+  on; they are posted by macOS on this Mac and go nowhere else. They name the
+  provider, the window and the numbers — never an email, an account id or a
+  token — and leave dollar amounts out in Privacy Mode.
+  `quota_alert_state.json` records which alerts were already sent.
 - Privacy Mode clears derived cost data and keeps cost history off disk while
   enabled. Retention is configurable, and Cost Data can be cleared manually.
 

@@ -248,8 +248,8 @@ public struct EInkDataAssembler: Sendable {
                     providerDisplayName: parts.first ?? selector.tool.quotaSubProviderName(bucketID: selector.bucketID),
                     windowTitle: parts.dropFirst().joined(separator: EInkSlotLabel.separator),
                     remainingPercent: remaining,
-                    resetAt: bucket.resetAt,
-                    countdown: EInkFormat.countdown(bucket.resetAt, now: now),
+                    resetAt: bucket.countdownResetAt,
+                    countdown: EInkFormat.countdown(bucket.countdownResetAt, now: now),
                     plan: account.plan ?? "",
                     // Resolved here because this is the one place that holds
                     // the live registry: a discovered bucket's group has no
