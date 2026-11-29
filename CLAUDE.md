@@ -96,8 +96,10 @@ ignored. The full reasoning and grep recipes live in `AGENTS.md`.
    endpoint, only to the base URL the user configured (`https`, or
    `http` to loopback only), off by default and gated per data class,
    keys in the vault behind `ModelEndpointCredentialStore`, no request
-   or response body on disk or in a log, and the only new file is
-   `~/.vibebar/model_usage.json`; and the memory engine, which writes
+   or response body on disk or in a log, and the only new files are
+   `~/.vibebar/model_usage.json` and its applications'
+   `~/.vibebar/session_insights.json` (counts and verdicts, no content);
+   and the memory engine, which writes
    into the one Obsidian vault the user bound and nowhere else, only
    through `MemoryVaultFiles` (new notes under `notes/` or
    `<domain>/notes/`, named front-matter keys of a note a tool call
