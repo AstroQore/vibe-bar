@@ -83,6 +83,9 @@ struct SessionListView: View {
                         if model.isSummaryListCapped, model.searchText.isEmpty {
                             capNotice
                         }
+                        if model.isSearchCapped, !model.searchText.isEmpty {
+                            searchCapNotice
+                        }
                     }
                     .padding(.horizontal, 6)
                     .padding(.vertical, 6)
@@ -160,6 +163,19 @@ struct SessionListView: View {
             shown: SessionManagerModel.maximumLoadedSummaries,
             total: model.totalSessionCount
         ))
+            .font(.system(size: max(10, density.resetCountdownFontSize)))
+            .foregroundStyle(.tertiary)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+    }
+
+    /// A search answers at most `searchResultLimit` sessions from each of
+    /// its two passes; say so when it stopped there, the way the browsing
+    /// list says it stopped at its ceiling.
+    private var searchCapNotice: some View {
+        Text(SessionPageStrings.searchCapNotice(count: AppLocale.number(SessionManagerModel.searchResultLimit)))
             .font(.system(size: max(10, density.resetCountdownFontSize)))
             .foregroundStyle(.tertiary)
             .multilineTextAlignment(.center)
@@ -248,6 +264,11 @@ struct SessionListView: View {
         }
         if !model.searchText.isEmpty {
             return L10n.Workbench.Sessions.Empty.searchNoMatchDetail
+        }
+        // The index has sessions; the date range or the folder filters left
+        // none of them. "No session logs on this Mac" would be wrong.
+        if model.indexHasSessions {
+            return SessionPageStrings.filtersNoMatchDetail
         }
         return L10n.Workbench.Sessions.Empty.noLogsDetail(count: Harness.allCases.count)
     }
@@ -385,7 +406,7 @@ struct SessionRow: View, Equatable {
         var parts = [SessionRowText.title(summary: summary, listing: row.listing), summary.effectiveHarness.displayName]
         if let kind = kindChip, let label = SessionRowText.kindLabel(kind) { parts.append(label) }
         if let modelLabel { parts.append(modelLabel) }
-        if !isThread, summary.projectDir != nil { parts.append(SessionManagerModel.projectTitle(for: summary)) }
+        if !isThread, let project = row.row.project.chipTitle { parts.append(project) }
         if let stamp = summary.lastActiveAt ?? summary.createdAt {
             parts.append(Self.relative.localizedString(for: stamp, relativeTo: Date()))
         }
@@ -476,8 +497,8 @@ struct SessionRow: View, Equatable {
                     .background(Capsule().fill(Color.primary.opacity(0.07)))
                     .layoutPriority(-1)
             }
-            if summary.projectDir != nil, !isThread {
-                Label(SessionManagerModel.projectTitle(for: summary), systemImage: "folder")
+            if !isThread, let project = row.row.project.chipTitle {
+                Label(project, systemImage: row.row.project == .projectless ? "tray" : "folder")
                     .labelStyle(.titleAndIcon)
                     .lineLimit(1)
                     .layoutPriority(-2)

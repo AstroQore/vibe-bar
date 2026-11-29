@@ -173,6 +173,20 @@ public struct TranscriptWindowRequest: Sendable, Equatable {
     /// It also outranks `around`'s guarantee to include its target: a caller
     /// asking for user turns only did not ask for an assistant one.
     public var roles: Set<SessionRole>?
+    /// Jump to the first message containing this text and centre the window
+    /// on it, as if its index had been passed as `around`. Ignored when
+    /// `around` is set; outranks `from`. Matched the way `sessions.search`
+    /// matches message text — a case-insensitive substring, so partial words
+    /// and CJK work — against messages the `roles` filter keeps. Stored
+    /// trimmed; `nil` (or blank) means no search.
+    public var find: String?
+    /// With `find`: only consider messages after this index, so the next
+    /// match is one call away (`findAfter: <previous matchedSeq>`).
+    public var findAfter: Int?
+    /// Lift the per-message clip (`maximumMessageTextCharacters`) and, in the
+    /// text format, the tool-call and tool-output shortening. The response
+    /// byte budget still applies, so one message can never exceed it.
+    public var full: Bool
 
     public static let defaultRadius = 20
     public static let defaultLimit = 40
@@ -189,19 +203,61 @@ public struct TranscriptWindowRequest: Sendable, Equatable {
     /// what actually bounds the payload; this only stops one message from
     /// being the whole of it.
     public static let maximumMessageTextCharacters = 8_000
+    /// How much of a log `find` searches: the same head the indexer parses
+    /// (`SessionIndexExcerptPolicy.headParseByteLimit`), so anything
+    /// `sessions.search` can return a hit for is inside it. Past this a find
+    /// stops and says so rather than growing towards the 32 MiB read ceiling.
+    public static let findScanByteLimit: Int64 = SessionIndexExcerptPolicy.standard.headParseByteLimit
 
     public init(
         around: Int? = nil,
         radius: Int = TranscriptWindowRequest.defaultRadius,
         from: Int = 0,
         limit: Int = TranscriptWindowRequest.defaultLimit,
-        roles: Set<SessionRole>? = nil
+        roles: Set<SessionRole>? = nil,
+        find: String? = nil,
+        findAfter: Int? = nil,
+        full: Bool = false
     ) {
         self.around = around
         self.radius = max(0, radius)
         self.from = max(0, from)
         self.limit = min(max(1, limit), TranscriptWindowRequest.maximumMessages)
         self.roles = roles
+        let needle = find?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.find = (needle?.isEmpty ?? true) ? nil : needle
+        self.findAfter = findAfter.map { max(-1, $0) }
+        self.full = full
+    }
+
+    /// True when this request has to locate its window by searching first:
+    /// a `find` with no `around` to outrank it.
+    public var searchesForWindow: Bool { around == nil && find != nil }
+
+    /// Index of the first message that satisfies `find`, or `nil`.
+    ///
+    /// The same rule `sessions.search` applies to message text — a
+    /// case-insensitive substring of the whole query — so a phrase that found
+    /// the session finds the moment in it. Only messages the `roles` filter
+    /// keeps are candidates: a match the window would then filter away is no
+    /// match at all.
+    public func firstFindMatch(in messages: [SessionMessage]) -> Int? {
+        guard let find else { return nil }
+        let start = (findAfter ?? -1) + 1
+        guard start < messages.count else { return nil }
+        for index in start..<messages.count {
+            let message = messages[index]
+            if let roles, !roles.contains(message.role) { continue }
+            if message.text.range(of: find, options: [.caseInsensitive]) != nil { return index }
+        }
+        return nil
+    }
+
+    /// This request with `around` set — what a resolved `find` turns into.
+    func centred(on index: Int) -> TranscriptWindowRequest {
+        var copy = self
+        copy.around = index
+        return copy
     }
 
     /// First message index this request needs, before any role filtering.
@@ -233,6 +289,77 @@ public enum TranscriptTruncationReason: String, Sendable, Codable, CaseIterable 
     case readCeiling
 }
 
+/// What a `find` came to.
+public struct TranscriptFindOutcome: Sendable, Equatable {
+    /// The trimmed text that was searched for.
+    public var query: String
+    /// Index of the message the window is centred on; `nil` when nothing
+    /// matched.
+    public var matchedSeq: Int?
+    /// True when the search stopped before the end of the log — at
+    /// `TranscriptWindowRequest.findScanByteLimit` — so "no match" only
+    /// covers the part that was searched.
+    public var scanStoppedEarly: Bool
+    /// The request's `findAfter`, kept so a miss can say "nothing *after*
+    /// #N" — a caller stepping through matches has already seen earlier ones.
+    public var after: Int?
+    /// The request's `roles` filter, kept so a miss can say which messages
+    /// were candidates. `nil` is every role.
+    public var roles: Set<SessionRole>?
+
+    public var matched: Bool { matchedSeq != nil }
+
+    public init(
+        query: String,
+        matchedSeq: Int?,
+        scanStoppedEarly: Bool,
+        after: Int? = nil,
+        roles: Set<SessionRole>? = nil
+    ) {
+        self.query = query
+        self.matchedSeq = matchedSeq
+        self.scanStoppedEarly = scanStoppedEarly
+        self.after = after
+        self.roles = roles
+    }
+
+    /// The sentence for a miss, scoped to what was actually searched.
+    ///
+    /// "No message in this session contains it" is only true of an
+    /// unconstrained search that reached the end of the log. A `findAfter`
+    /// miss is the normal end of stepping through matches; a `roles` miss can
+    /// sit next to a match in another role; a search stopped at the scan
+    /// limit says nothing about the rest. Each constraint is named, and they
+    /// combine.
+    func missNotice(bytesRead: String, fileBytes: String) -> String? {
+        guard !matched else { return nil }
+        let after = self.after.flatMap { $0 >= 0 ? $0 : nil }
+        if after == nil, roles == nil, !scanStoppedEarly {
+            return "No message in this session contains '\(query)'."
+        }
+        if let roles, roles.isEmpty {
+            return "No message was searched for '\(query)': 'roles' is empty, so it selects none."
+        }
+        var sentence = "No match for '\(query)'"
+        if let roles {
+            sentence += " among " + roles.map(\.rawValue).sorted().joined(separator: " / ") + " messages"
+        }
+        if let after { sentence += " after message #\(after)" }
+        if scanStoppedEarly {
+            sentence += " in the first " + bytesRead + " of a " + fileBytes
+                + " log — the part sessions.search indexes; later messages were not searched"
+        }
+        sentence += "."
+        var next: [String] = []
+        if after != nil { next.append("matches at or before #\(after!) still stand") }
+        if roles != nil { next.append("drop 'roles' to search every message") }
+        if scanStoppedEarly { next.append("page on with 'from' to read past the searched part") }
+        guard !next.isEmpty else { return sentence }
+        let joined = next.joined(separator: "; ")
+        return sentence + " " + joined.prefix(1).uppercased() + joined.dropFirst() + "."
+    }
+}
+
 /// One slice of a transcript, plus everything needed to ask for the next.
 public struct TranscriptWindow: Sendable, Equatable {
     public var messages: [SessionMessage]
@@ -255,6 +382,11 @@ public struct TranscriptWindow: Sendable, Equatable {
     /// Bytes of the log actually parsed, and its size on disk.
     public var bytesRead: Int64
     public var fileBytes: Int64
+    /// How many messages the read parsed — the whole session when
+    /// `totalMessageCount` is set, otherwise a lower bound on it.
+    public var messagesSeen: Int
+    /// Set when the request carried a `find` that decided the window.
+    public var find: TranscriptFindOutcome?
 
     public var hasMore: Bool { nextFrom != nil }
     public var isTruncated: Bool { !reasons.isEmpty }
@@ -267,7 +399,9 @@ public struct TranscriptWindow: Sendable, Equatable {
         nextFrom: Int?,
         reasons: [TranscriptTruncationReason],
         bytesRead: Int64,
-        fileBytes: Int64
+        fileBytes: Int64,
+        messagesSeen: Int? = nil,
+        find: TranscriptFindOutcome? = nil
     ) {
         self.messages = messages
         self.textTruncated = textTruncated
@@ -277,10 +411,27 @@ public struct TranscriptWindow: Sendable, Equatable {
         self.reasons = reasons
         self.bytesRead = bytesRead
         self.fileBytes = fileBytes
+        self.messagesSeen = messagesSeen ?? totalMessageCount ?? (messages.last.map { $0.seq + 1 } ?? 0)
+        self.find = find
     }
 
-    /// One sentence an agent can relay, or `nil` when nothing was cut.
+    /// One sentence an agent can relay, or `nil` when nothing was cut and no
+    /// `find` came up empty.
     public func notice(fileByteFormatter: (Int64) -> String) -> String? {
+        let findSentence = findNotice(fileByteFormatter: fileByteFormatter)
+        guard let truncation = truncationNotice(fileByteFormatter: fileByteFormatter) else {
+            return findSentence
+        }
+        return findSentence.map { $0 + " " + truncation } ?? truncation
+    }
+
+    /// Only a `find` that matched nothing has something to say, and it says
+    /// it about the range that was searched (`TranscriptFindOutcome.missNotice`).
+    private func findNotice(fileByteFormatter: (Int64) -> String) -> String? {
+        find?.missNotice(bytesRead: fileByteFormatter(bytesRead), fileBytes: fileByteFormatter(fileBytes))
+    }
+
+    private func truncationNotice(fileByteFormatter: (Int64) -> String) -> String? {
         guard isTruncated else { return nil }
         var parts: [String] = []
         if reasons.contains(.readCeiling) {

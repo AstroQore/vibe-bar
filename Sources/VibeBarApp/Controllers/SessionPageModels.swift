@@ -28,6 +28,7 @@ final class SessionsPageController {
     let navigation: SessionNavigationModel
     let list: SessionListModel
     let conversation: SessionConversationModel
+    let exporter: SessionMarkdownExporter
 
     /// Turns or the raw transcript. Sticky across sessions; a provider the
     /// turn view cannot read always shows the transcript.
@@ -58,6 +59,7 @@ final class SessionsPageController {
             await manager?.listedSourcePathsByHarness() ?? [:]
         }
         self.list = SessionListModel(structure: structure)
+        self.exporter = SessionMarkdownExporter(manager: manager, structure: structure)
         self.conversation = SessionConversationModel(
             source: SessionStructureConversationSource(
                 service: structure,
@@ -124,7 +126,24 @@ final class SessionsPageController {
                 // here a turn later must not replace that thread.
                 if let selection, self.conversation.trail.last?.id == selection.id { return }
                 self.conversation.open(selection)
+                // A row picked out of a full-text result opens on the turn
+                // that holds the term, with the term tinted there.
+                self.conversation.focusSearch(self.manager.focusSeq != nil ? self.manager.searchText : nil)
             }
+            .store(in: &cancellables)
+        // Clearing the search clears what it marked.
+        manager.$searchText
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .removeDuplicates()
+            .filter { $0 }
+            .sink { [weak self] _ in self?.conversation.focusSearch(nil) }
+            .store(in: &cancellables)
+        // A change of harness settings can move a session in or out of
+        // "outside projects"; the rows carry the answer, so rebuild them.
+        manager.$projectScopeGeneration
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] _ in self?.list.invalidateProjectScope() }
             .store(in: &cancellables)
     }
 
@@ -148,6 +167,7 @@ final class SessionsPageController {
     }
 
     func stop() {
+        exporter.cancel()
         manager.stop()
         list.stop()
         needsConversationResume = needsConversationResume || conversation.phase == .loading
@@ -448,6 +468,12 @@ final class SessionListModel {
         rebuild()
     }
 
+    /// The projectless signals moved: group headings follow on the next
+    /// build (the rows themselves arrive re-derived from the manager).
+    func invalidateProjectScope() {
+        rebuild()
+    }
+
     func stop() {
         worker?.cancel()
         worker = nil
@@ -703,7 +729,7 @@ final class SessionListModel {
             var order: [SessionManagerModel.ProjectBucket] = []
             var buckets: [SessionManagerModel.ProjectBucket: [DisplayRow]] = [:]
             for entry in rootsInOrder {
-                let key = SessionManagerModel.projectBucket(for: entry.root.summary)
+                let key = entry.root.row.project
                 if buckets[key] == nil {
                     buckets[key] = []
                     order.append(key)

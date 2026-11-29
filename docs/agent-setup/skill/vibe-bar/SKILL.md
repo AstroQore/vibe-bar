@@ -158,15 +158,41 @@ call. `sessions.transcript` exists so you never have to.
 
 ### Read
 
-`sessions.transcript` takes `id`, or `sessionId` plus `provider`. Two window
-shapes:
+`sessions.transcript` takes `id`, or `sessionId` plus `provider`. Three window
+shapes, in this order of precedence:
 
 - **`around: <seq>`** with `radius` (default 20) — a match in context. Pass a
   search hit's `matchedSeq` directly; it always resolves, and the message you
   named is always in the result. Widen `radius` freely: when the response caps
   bite, the window shrinks *towards* your message rather than dropping it.
+- **`find: "<words>"`** — the one-step version. The window is centred on the
+  first message containing those words (same matching as `sessions.search`:
+  case-insensitive substring, CJK works), and the answer carries
+  `findMatched` and `matchedSeq`. For the next occurrence pass
+  `findAfter: <matchedSeq>`. A miss is not an error: an empty window,
+  `findMatched: false`, and a `notice`. `find` only searches the indexed head
+  of the log (the first 8 MB — everything `sessions.search` can see); when
+  the notice says the search stopped there, page on with `from` instead.
 - **`from` / `limit`** — paging. Feed the response's `nextFrom` back as `from`
   until `hasMore` is false.
+
+**Use `format: "text"` to read.** It is the same window as JSON at a fraction
+of the tokens: `#<seq> <role> · <time>` blocks, a tool call as one
+`→ Tool(key: value)` line, tool output cut to its first lines, thinking left
+out, and every cut marked `[… … bytes in full …]`. The last line tells you
+where you are: `-- messages 120–159 of ≥412 · more: from=160` (keep going with
+`from: 160`) or `… · end`. When a marker hides something you need, re-read
+that window with `full: true`. `sessions.search` and `sessions.list` take
+`format: "text"` too — one line per row with a short `provider:sessionId` id
+that `sessions.transcript` accepts as `id`. Use JSON when you need fields the
+text leaves out (`sourcePath`, `autoReviews`, `textBytes`).
+
+The default reading loop is therefore:
+
+1. `sessions.search` with `query` (and `projectDir`), `format: "text"`.
+2. `sessions.transcript` with the hit's `id`, `find` set to the same words,
+   `format: "text"`.
+3. Widen with `radius`, follow `more: from=…`, or `findAfter` for the next hit.
 
 Codex Auto Review passes are part of the session they reviewed, so they are
 never rows of `sessions.list` or `sessions.search`. When a search matched
@@ -214,6 +240,10 @@ the failure mode here.
   the index ranks, so a query whose top hits are all excluded can come back
   short. When that happens the payload says so — read `notice` before telling
   anyone nothing matched.
+- **Read `hint` when it is there.** Search and list add one only when it
+  applies: how to read a hit inside an Auto Review, why a search came back
+  empty (body indexing off, or a session newer than the last sweep), or why
+  `totalCount` is missing (a `to` / `models` filter — page on `hasMore`).
 - **Sessions are read-only here.** There is no edit, no delete, no resume.
   Hand the user a resume command; do not try to drive another agent's session.
 
@@ -232,9 +262,10 @@ Code", "Codex"), and only mention companies if the user asked at that level.
 
 **"Another agent was working on the socket server here — what did it try?"**
 `sessions.search` with `query: "socket server"` and `projectDir` set to the
-repo you are in. Take the newest hit, then `sessions.transcript` with its `id`
-and `around: <matchedSeq>` to read the match in context. Widen with `radius`,
-or page from `nextFrom`, before concluding anything — one message is rarely
+repo you are in, `format: "text"`. Take the newest hit, then
+`sessions.transcript` with its `id`, `find: "socket server"` and
+`format: "text"` to read the match in context. Widen with `radius`, page from
+`nextFrom`, or step to the next mention with `findAfter`, before concluding anything — one message is rarely
 the whole attempt. Report the harness and `lastActiveAt` so the user knows
 whose work it was and how old.
 

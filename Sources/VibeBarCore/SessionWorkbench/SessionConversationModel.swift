@@ -98,6 +98,11 @@ public final class SessionConversationModel {
         public var total: Int { allow + deny }
     }
 
+    public struct SearchHit: Sendable, Equatable {
+        public var query: String
+        public var turn: Int?
+    }
+
     public enum Notice: Sendable, Equatable {
         /// A subagent step's thread could not be found on disk or in the
         /// index.
@@ -137,6 +142,10 @@ public final class SessionConversationModel {
     public private(set) var subagentLinks: [SessionSubagentLink] = []
     public private(set) var verdictTotals = VerdictTotals()
     public private(set) var notice: Notice?
+    /// The full-text search the conversation was opened from, and the turn
+    /// its term was found in (nil until located, or when no loaded prompt or
+    /// answer holds it — the raw transcript can still show the message).
+    public private(set) var searchHit: SearchHit?
 
     // MARK: Configuration
 
@@ -182,6 +191,9 @@ public final class SessionConversationModel {
     @ObservationIgnored private var turnsTask: Task<Void, Never>?
     @ObservationIgnored private var verdictTask: Task<Void, Never>?
     @ObservationIgnored private var childTask: Task<Void, Never>?
+    @ObservationIgnored private var searchTask: Task<Void, Never>?
+    /// A search focus asked for before the conversation was ready.
+    @ObservationIgnored private var pendingSearch: String?
     /// What a staged load awaits between the frames it publishes. The
     /// default lets the run loop draw; a test hands in a gate it opens one
     /// frame at a time, so what it observes between frames is not a race
@@ -262,6 +274,7 @@ public final class SessionConversationModel {
         turnsTask?.cancel()
         verdictTask?.cancel()
         childTask?.cancel()
+        searchTask?.cancel()
         loadTask = nil
         turnsTask = nil
         verdictTask = nil
@@ -322,6 +335,10 @@ public final class SessionConversationModel {
         update(\.subagentLinks, [])
         update(\.verdictTotals, VerdictTotals())
         update(\.notice, nil)
+        update(\.searchHit, nil)
+        searchTask?.cancel()
+        searchTask = nil
+        pendingSearch = nil
         outlineTurns = []
         fullTurns = nil
         presentations = [:]
@@ -374,6 +391,7 @@ public final class SessionConversationModel {
         rebuildItems()
         if summary.provider == .codex { loadVerdicts(summary, generation: generation) }
         enqueueTurns(window.range)
+        locatePendingSearch()
     }
 
     /// A file within the full-parse limit is read, sliced and presented
@@ -417,6 +435,7 @@ public final class SessionConversationModel {
         initialScrollPending = false
         contentToken &+= 1
         listToken &+= 1
+        locatePendingSearch()
 
         // The rest of the first window, a turn a frame, above what is on
         // screen. The view rests on the end of the conversation, which a
@@ -807,6 +826,70 @@ public final class SessionConversationModel {
         rebuildItems()
     }
 
+    // MARK: - Search hit
+
+    /// Open on the turn a full-text search found `query` in, and tint the
+    /// term there; nil clears both. Located once per session and query —
+    /// the first loaded turn whose prompt or answer holds the term — and
+    /// scrolled to once. Only that turn's rows carry the term, so only they
+    /// compute a highlight.
+    public func focusSearch(_ query: String?) {
+        guard let needle = SessionSearchHighlight.needle(query) else {
+            searchTask?.cancel()
+            searchTask = nil
+            pendingSearch = nil
+            if searchHit != nil {
+                searchHit = nil
+                rebuildItems()
+            }
+            return
+        }
+        if searchHit?.query == needle || pendingSearch == needle { return }
+        searchTask?.cancel()
+        searchTask = nil
+        if searchHit != nil {
+            searchHit = nil
+            rebuildItems()
+        }
+        pendingSearch = needle
+        locatePendingSearch()
+    }
+
+    private func locatePendingSearch() {
+        guard phase == .ready, let needle = pendingSearch else { return }
+        pendingSearch = nil
+        // What is in memory: every turn of a file read whole, else the
+        // outline's prompt previews and the turns already presented.
+        var candidates: [(index: Int, texts: [String])] = []
+        if let fullTurns {
+            candidates = fullTurns.map { ($0.index, [$0.prompt.text, $0.finalAnswer].compactMap { $0 }) }
+        } else {
+            for (index, outline) in outlineTurns.enumerated() {
+                var texts: [String] = []
+                if let presentation = presentations[index] {
+                    if let prompt = presentation.prompt?.source { texts.append(prompt) }
+                    if let answer = presentation.answer?.source { texts.append(answer) }
+                } else if let preview = outline.promptPreview {
+                    texts.append(preview)
+                }
+                candidates.append((index, texts))
+            }
+        }
+        let generation = self.generation
+        searchTask = Task { [weak self] in
+            let found = await Task.detached(priority: .userInitiated) {
+                candidates.first { candidate in
+                    candidate.texts.contains { SessionSearchHighlight.contains($0, query: needle) }
+                }?.index
+            }.value
+            guard let self, !Task.isCancelled, generation == self.generation else { return }
+            self.searchTask = nil
+            self.searchHit = SearchHit(query: needle, turn: found)
+            self.rebuildItems()
+            if let found { self.reveal(turn: found) }
+        }
+    }
+
     // MARK: - Viewport
 
     /// The rows currently on screen (`onScrollTargetVisibilityChange`). The
@@ -843,7 +926,8 @@ public final class SessionConversationModel {
             isLoadingEarlier: isLoadingEarlier,
             isLoadingLater: isLoadingLater,
             pendingState: pendingState,
-            unavailableTurns: unavailableTurns
+            unavailableTurns: unavailableTurns,
+            searchHit: searchHit.flatMap { hit in hit.turn.map { ($0, hit.query) } }
         )))
     }
 

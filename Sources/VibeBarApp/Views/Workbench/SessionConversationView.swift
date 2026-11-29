@@ -95,6 +95,9 @@ struct SessionConversationView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .overlay(alignment: .bottom) {
+            SessionExportProgress(density: density, exporter: controller.exporter)
+        }
     }
 
     private var actions: SessionConversationActions {
@@ -493,6 +496,15 @@ private struct SessionConversationHeader: View {
                         manager.copyToClipboard(project, note: L10n.Workbench.Sessions.Toast.cwdCopied)
                     }
                 }
+                Divider()
+                Button(SessionPageStrings.exportMenu) {
+                    controller.exporter.exportToFile(summary, title: title, stats: conversation.stats)
+                }
+                .disabled(controller.exporter.running != nil)
+                Button(SessionPageStrings.exportCopy) {
+                    controller.exporter.copyToClipboard(summary, title: title, stats: conversation.stats)
+                }
+                .disabled(controller.exporter.running != nil)
                 if summary.provider == .antigravity {
                     Divider()
                     Text(L10n.Workbench.Sessions.antigravityNotice)
@@ -677,15 +689,20 @@ private struct SessionMetaStrip: View {
     var body: some View {
         let stats = conversation.stats
         MenuBarChipFlow(spacing: 6, lineSpacing: 5) {
+            let bucket = SessionManagerModel.projectBucket(for: summary)
             if let project = summary.projectDir {
-                let folder = SessionManagerModel.projectTitle(for: summary)
+                let folder = bucket.title
                 Button {
                     controller.manager.revealFolder(project)
                 } label: {
-                    SessionMetaChip(systemImage: "folder", text: folder)
+                    SessionMetaChip(systemImage: bucket == .projectless ? "tray" : "folder", text: folder)
                 }
                 .buttonStyle(.vibeBar)
                 .help(L10n.Workbench.Sessions.Meta.revealFolder(folder: project))
+            } else if bucket == .projectless {
+                // Outside a project with no folder recorded (an AntiGravity
+                // "Outside of Project" conversation): nothing to reveal.
+                SessionMetaChip(systemImage: "tray", text: bucket.title)
             }
             if let range = SessionMetaText.timeRange(stats: stats, summary: summary) {
                 SessionMetaChip(systemImage: "clock", text: range.text)
@@ -844,5 +861,30 @@ enum SessionDurationText {
         let seconds = Double(milliseconds) / 1000
         let figure = seconds.formatted(.number.precision(.fractionLength(seconds < 10 ? 1 : 0)).locale(AppLocale.current))
         return L10n.Workbench.Sessions.Duration.seconds(seconds: figure)
+    }
+}
+
+/// The export in progress, at the foot of the conversation: a spinner and
+/// the way out. Its own view, so only it observes the exporter.
+private struct SessionExportProgress: View {
+    let density: Theme.Density
+    let exporter: SessionMarkdownExporter
+
+    var body: some View {
+        if exporter.running != nil {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(SessionPageStrings.exportProgress)
+                    .font(.system(size: density.subtitleFontSize - 0.5))
+                    .foregroundStyle(.secondary)
+                Button(L10n.Common.cancel) { exporter.cancel() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .workbenchOverlaySurface(in: Capsule())
+            .padding(.bottom, 12)
+        }
     }
 }
