@@ -39,27 +39,34 @@ public struct AntigravityModelLabelStore: Codable, Sendable, Equatable {
             .appendingPathComponent("antigravity_model_labels.json")
     }
 
+    /// The labels a reader can resolve with. An unreadable file reads as no
+    /// labels here; `merge` is the path that must tell the two apart.
     public static func load(homeDirectory: String = RealHomeDirectory.path) -> AntigravityModelLabelStore {
-        let url = fileURL(homeDirectory: homeDirectory)
-        guard let data = try? Data(contentsOf: url),
-              let store = try? JSONDecoder().decode(AntigravityModelLabelStore.self, from: data)
-        else {
-            return AntigravityModelLabelStore()
-        }
-        return store
+        read(homeDirectory: homeDirectory).value ?? AntigravityModelLabelStore()
+    }
+
+    /// Labels accumulate across sessions — a model that has left
+    /// `GetUserStatus` is never listed again — so the file keeps a last good
+    /// generation and an unreadable one is never replaced by a fresh merge.
+    static func stateFile(homeDirectory: String) -> LastGoodStateFile {
+        LastGoodStateFile(url: fileURL(homeDirectory: homeDirectory), maxBytes: 1024 * 1024)
+    }
+
+    static func read(homeDirectory: String) -> StateFileRead<AntigravityModelLabelStore> {
+        var file = stateFile(homeDirectory: homeDirectory)
+        return file.read { try JSONDecoder().decode(AntigravityModelLabelStore.self, from: $0) }
     }
 
     public func save(homeDirectory: String = RealHomeDirectory.path) {
         let url = Self.fileURL(homeDirectory: homeDirectory)
-        let parent = url.deletingLastPathComponent()
-        let fm = FileManager.default
-        try? fm.createDirectory(at: parent, withIntermediateDirectories: true)
-        guard let data = try? JSONEncoder().encode(self) else { return }
-        try? data.write(to: url, options: .atomic)
-        try? fm.setAttributes(
-            [.posixPermissions: NSNumber(value: Int16(0o600))],
-            ofItemAtPath: url.path
+        try? FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true
         )
+        guard let data = try? JSONEncoder().encode(self) else { return }
+        var file = Self.stateFile(homeDirectory: homeDirectory)
+        try? file.write(data) {
+            (try? JSONDecoder().decode(AntigravityModelLabelStore.self, from: $0)) != nil
+        }
     }
 
     /// Merge new `id → label` pairs into the persisted store. Empty
@@ -75,14 +82,17 @@ public struct AntigravityModelLabelStore: Codable, Sendable, Equatable {
             let label = pair.value.trimmingCharacters(in: .whitespacesAndNewlines)
             if !id.isEmpty && !label.isEmpty { acc[id] = label }
         }
-        var store = load(homeDirectory: homeDirectory)
+        let existing = read(homeDirectory: homeDirectory)
+        var store = existing.value ?? AntigravityModelLabelStore()
         guard !cleaned.isEmpty else { return store }
         var changed = false
         for (id, label) in cleaned where store.labels[id] != label {
             store.labels[id] = label
             changed = true
         }
-        if changed { store.save(homeDirectory: homeDirectory) }
+        // Unreadable: resolve with this refresh's labels, but leave the file
+        // alone rather than replace every label it held with them.
+        if changed, !existing.isUnreadable { store.save(homeDirectory: homeDirectory) }
         return store
     }
 }

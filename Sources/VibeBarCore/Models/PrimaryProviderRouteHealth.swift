@@ -427,8 +427,16 @@ public enum PrimaryProviderRouteHealthChecker {
         ), result.terminationStatus == 0 else {
             return false
         }
-        let output = result.output.lowercased()
-        return output.contains("language_server_macos") && output.contains("antigravity")
+        return antigravityLanguageServerRunning(psOutput: result.output)
+    }
+
+    /// One `ps -o command=` line per process. Shares the quota adapter's
+    /// matcher, which knows both 1.x `language_server_macos` and 2.x
+    /// `…/Antigravity.app/Contents/Resources/bin/language_server`.
+    static func antigravityLanguageServerRunning(psOutput: String) -> Bool {
+        psOutput.split(separator: "\n").contains {
+            AntigravityLanguageServerClient.matchesAntigravityProcess(lowercasedCommand: $0.lowercased())
+        }
     }
 
     static func captureProcessOutput(

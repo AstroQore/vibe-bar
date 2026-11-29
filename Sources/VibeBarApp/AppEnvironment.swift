@@ -42,6 +42,9 @@ final class AppEnvironment: ObservableObject {
         let box = modelGatewayEnvironment
         return ModelGateway(environment: { box.value })
     }()
+    /// The opt-in daily skill update check. Built outside demo mode only;
+    /// idle — no timer, no request — while its setting is off (the default).
+    private var skillUpdateCheckDriver: SkillUpdateCheckDriver?
 
     @Published private(set) var hasClaudeWebCookies: Bool
     @Published private(set) var hasOpenAIWebCookies: Bool
@@ -464,6 +467,7 @@ final class AppEnvironment: ObservableObject {
         serviceStatus.start()
         remoteProbeService.start()
         eink.start()
+        skillUpdateCheckDriver = SkillUpdateCheckDriver(service: skillsService, settings: settings)
         installEInkWakeObserver()
 
         // Kick off the cost scan loop: once at launch, then on its own slow

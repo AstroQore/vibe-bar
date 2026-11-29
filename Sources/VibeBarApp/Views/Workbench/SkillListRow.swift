@@ -406,8 +406,8 @@ struct SkillListRow: View {
                 if skill.isLocallyModified {
                     modifiedBadge
                 }
-                if updateState?.updateAvailable == true {
-                    updateBadge
+                if let updateState {
+                    updateStatusBadge(updateState)
                 }
                 if !skill.otherCopies.isEmpty {
                     copiesBadge
@@ -534,26 +534,62 @@ struct SkillListRow: View {
         .help(L10n.Workbench.Skills.Badge.modifiedHelp)
     }
 
+    /// The last update check's verdict. Everything here reads the state the
+    /// model already holds — no hashing, no IO. "Locally modified" with no
+    /// upstream change is left to the MODIFIED capsule beside it, and "up to
+    /// date" draws nothing: a row with no capsule is the quiet case.
     @ViewBuilder
-    private var updateBadge: some View {
-        // Updating replaces the shared copy wholesale; when that copy carries
-        // edits, say so before the click rather than after.
-        if skill.isLocallyModified {
-            updateCapsule.help(L10n.Workbench.Skills.Badge.updateHelpModified)
-        } else {
-            updateCapsule
+    private func updateStatusBadge(_ state: SkillUpdateState) -> some View {
+        switch state.status {
+        case .updateAvailable:
+            // A button: the page decides whether it may run straight away.
+            Button(action: onUpdate) { updateCapsule(L10n.Workbench.Skills.Badge.update, tint: .accentColor) }
+                .buttonStyle(.vibeBar)
+                .help(SkillUpdateStrings.updateAvailableHelp)
+        case .locallyModifiedWithUpdate:
+            // Updating replaces the shared copy wholesale; when that copy
+            // carries edits, say so before the click rather than after.
+            Button(action: onUpdate) { updateCapsule(L10n.Workbench.Skills.Badge.update, tint: .orange) }
+                .buttonStyle(.vibeBar)
+                .help(SkillUpdateStrings.updateWithLocalChangesHelp)
+        case .baselineUnknown:
+            Button(action: onUpdate) { updateCapsule(SkillUpdateStrings.badgeDiffersFromUpstream, tint: .orange) }
+                .buttonStyle(.vibeBar)
+                .help(SkillUpdateStrings.differsFromUpstreamHelp)
+        case .upstreamRemoved:
+            updateCapsule(SkillUpdateStrings.badgeUpstreamRemoved, tint: .secondary)
+                .help(SkillUpdateStrings.upstreamRemovedHelp)
+        case let .unavailable(reason):
+            if case .rateLimited = reason {
+                updateCapsule(SkillUpdateStrings.badgeTryLater, tint: .secondary)
+                    .help(SkillUpdateStrings.unavailableHelp(reason))
+            } else {
+                updateCapsule(SkillUpdateStrings.badgeCheckFailed, tint: .secondary)
+                    .help(SkillUpdateStrings.unavailableHelp(reason))
+            }
+        case .locallyModified:
+            if !skill.isLocallyModified {
+                // Edited relative to upstream, but the edit was accepted as
+                // the local baseline, so MODIFIED is not showing.
+                updateCapsule(L10n.Workbench.Skills.Badge.modified, tint: .orange)
+                    .help(SkillUpdateStrings.locallyModifiedHelp)
+            }
+        case .upToDate:
+            EmptyView()
         }
     }
 
-    private var updateCapsule: some View {
-        Text(L10n.Workbench.Skills.Badge.update)
+    private func updateCapsule(_ title: String, tint: Color) -> some View {
+        Text(title)
             .font(.system(size: max(10, density.resetCountdownFontSize - 2), weight: .semibold))
             .tracking(0.4)
-            .foregroundStyle(Color.accentColor)
+            .foregroundStyle(tint)
+            .lineLimit(1)
             .padding(.horizontal, 6)
             .padding(.vertical, 1)
-            .background(Capsule().fill(Color.accentColor.opacity(0.14)))
-            .overlay(Capsule().stroke(Color.accentColor.opacity(0.45), lineWidth: 0.7))
+            .background(Capsule().fill(tint.opacity(0.14)))
+            .overlay(Capsule().stroke(tint.opacity(0.45), lineWidth: 0.7))
+            .contentShape(Capsule())
     }
 
     private var copiesBadge: some View {
@@ -610,7 +646,10 @@ struct SkillListRow: View {
                     L10n.Workbench.Skills.menuUpdateFromRepository,
                     systemImage: "arrow.down.circle"
                 ) { onUpdate() }
-                    .disabled(!skill.id.isRepositoryBacked)
+                    .disabled(skill.upstreamEligibility != .tracked)
+                    .help(skill.upstreamEligibility == .tracked
+                        ? SkillUpdateStrings.checkHelp
+                        : SkillUpdateStrings.notApplicableHelp(skill.upstreamEligibility))
                 Button(
                     L10n.Workbench.Skills.menuAcceptLocalChanges,
                     systemImage: "checkmark.seal"

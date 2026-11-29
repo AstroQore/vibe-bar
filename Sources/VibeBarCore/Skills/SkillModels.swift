@@ -325,6 +325,52 @@ public enum SkillLinkCheck: Hashable, Sendable {
     }
 }
 
+/// What Vibe Bar recorded about the upstream revision a repository-backed
+/// skill's shared copy was written from: the baseline an update check
+/// compares against.
+///
+/// Deliberately separate from `Skill.contentHash`. That hash is "what Vibe
+/// Bar last vouched for on disk" and moves when the user accepts local
+/// edits, replaces the shared copy from another one, or merges; this one
+/// only moves when content actually arrives from the repository (install,
+/// update) or a check proves the repository still holds exactly this
+/// content. Comparing upstream against `contentHash` would report an
+/// accepted local edit as an upstream update.
+///
+/// The repository itself is `Skill.id` (`owner/repo`) and the tracked ref is
+/// `Skill.repoBranch`; this adds what an update check needs beyond them.
+public struct SkillUpstreamRecord: Codable, Hashable, Sendable {
+    /// Repository-relative directory the skill was found in, `""` when the
+    /// repository root is the skill. `nil` when it was never learned (a
+    /// record back-filled before the directory was matched).
+    public var repoPath: String?
+    /// Commit the content corresponds to, when the archive or the commits
+    /// API said so. `nil` means "compare content", never "up to date".
+    public var commit: String?
+    /// `SkillDirectoryHasher` hash of the upstream tree as it was written
+    /// into the shared library.
+    public var contentHash: String
+    public var recordedAt: Date
+
+    public init(repoPath: String?, commit: String?, contentHash: String, recordedAt: Date) {
+        self.repoPath = repoPath
+        self.commit = commit
+        self.contentHash = contentHash
+        self.recordedAt = recordedAt
+    }
+}
+
+/// Whether a registered skill takes part in upstream update checks at all.
+public enum SkillUpstreamEligibility: Hashable, Sendable {
+    /// Repository-backed and owned: checked and updatable.
+    case tracked
+    /// Installed by hand, from a zip, or adopted without provenance.
+    case noSource
+    /// A link to a folder Vibe Bar does not manage; its files are never
+    /// replaced from a repository.
+    case linked
+}
+
 /// A skill installed in the SSOT (`~/.agents/skills/<directory>`), plus the
 /// per-app materializations Vibe Bar knows about.
 public struct Skill: Codable, Hashable, Sendable, Identifiable {
@@ -356,6 +402,12 @@ public struct Skill: Codable, Hashable, Sendable, Identifiable {
     /// fails. An edited copy is the user's and stays a conflict. Persisted
     /// as the optional `retiredCopies` key.
     public var retiredCopyHashes: [SkillAppTarget: String] = [:]
+    /// Repository-backed owned rows: the upstream revision the shared copy
+    /// came from. Persisted as the optional `upstream` key; a row written
+    /// before update checks recorded it decodes as `nil` and is back-filled
+    /// by the first check that can prove it (see
+    /// `SkillsService.checkForUpdates`).
+    public var upstream: SkillUpstreamRecord?
     /// Live native-harness state, derived on reload and omitted from
     /// `skills.json`.
     public var nativeDisabledApps: Set<SkillAppTarget>
@@ -373,6 +425,21 @@ public struct Skill: Codable, Hashable, Sendable, Identifiable {
         guard let localContentHash, let contentHash else { return false }
         return localContentHash != contentHash
     }
+    /// Whether update checks apply to this row. Cheap — no IO — so views may
+    /// read it directly.
+    public var upstreamEligibility: SkillUpstreamEligibility {
+        if isLinked { return .linked }
+        return id.isRepositoryBacked ? .tracked : .noSource
+    }
+
+    /// The shared copy no longer matches the upstream content it was written
+    /// from. `nil` when either side is unknown — a missing record or an
+    /// unreadable directory is not evidence of an edit.
+    public var isModifiedSinceUpstream: Bool? {
+        guard let upstream, let localContentHash else { return nil }
+        return localContentHash != upstream.contentHash
+    }
+
     /// Every other copy of this skill on the Mac — real directories in a
     /// harness folder and harness built-ins with the same name — attached by
     /// `SkillsService.installedSkills()`. Transient like the native state:
@@ -467,6 +534,7 @@ public struct Skill: Codable, Hashable, Sendable, Identifiable {
     private enum CodingKeys: String, CodingKey {
         case id, name, description, directory, repoBranch, installedAt, contentHash, updatedAt, apps, link
         case retiredCopies
+        case upstream
     }
 
     public init(from decoder: Decoder) throws {
@@ -505,6 +573,9 @@ public struct Skill: Codable, Hashable, Sendable, Identifiable {
             retired[app] = hash
         }
         self.retiredCopyHashes = retired
+        // Lossy on purpose: a record that does not decode only costs the
+        // next check a content comparison.
+        self.upstream = try? c.decodeIfPresent(SkillUpstreamRecord.self, forKey: .upstream)
         self.nativeDisabledApps = []
         self.nativeStateUnknownApps = []
         self.localContentHash = nil
@@ -529,6 +600,7 @@ public struct Skill: Codable, Hashable, Sendable, Identifiable {
             for (app, hash) in retiredCopyHashes { rawRetired[app.rawValue] = hash }
             try c.encode(rawRetired, forKey: .retiredCopies)
         }
+        try c.encodeIfPresent(upstream, forKey: .upstream)
     }
 }
 
@@ -567,6 +639,10 @@ public enum SkillError: Error, Equatable, Sendable {
     /// The linked folder now names its skill differently (directory, new
     /// name). Native switches are keyed by name, so it is not renamed.
     case linkedSkillRenamed(String, String)
+    /// Updating would replace a shared copy that differs from the upstream
+    /// content it was installed from (or whose baseline is unknown). Only an
+    /// explicit "update anyway" may proceed, and it backs the copy up first.
+    case localChangesWouldBeOverwritten(String)
 }
 
 extension SkillError: LocalizedError {
@@ -622,6 +698,8 @@ extension SkillError: LocalizedError {
             return "\"\(name)\" is too large to copy into the shared library."
         case let .linkedSkillRenamed(name, newName):
             return "\"\(name)\" now links to a skill named \"\(newName)\". Agent switches are kept by skill name, so Vibe Bar does not rename it: unlink it and adopt the link again."
+        case let .localChangesWouldBeOverwritten(name):
+            return "\"\(name)\" has local changes that updating would replace. Review the differences, or choose Update Anyway to back them up and update."
         }
     }
 }

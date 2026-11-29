@@ -88,6 +88,29 @@ struct SkillsManagerPage: View {
                 .vibeBarNoInitialFocus()
                 .vibeBarSystemControlFocus()
         }
+        // An update that would replace local changes — or a copy whose
+        // baseline is unknown — waits here. "Copies and Differences…" is the
+        // existing diff view of what changed locally.
+        .confirmationDialog(
+            model.pendingUpdateConfirmation.map(updateConfirmTitle) ?? "",
+            isPresented: Binding(
+                get: { model.pendingUpdateConfirmation != nil },
+                set: { if !$0 { model.pendingUpdateConfirmation = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: model.pendingUpdateConfirmation
+        ) { skill in
+            Button(L10n.Workbench.Skills.menuCopiesAndDiff) {
+                model.pendingUpdateConfirmation = nil
+                model.presentCopies(skill)
+            }
+            Button(SkillUpdateStrings.updateAnyway, role: .destructive) {
+                model.updateSkillOverwritingLocalChanges(skill)
+            }
+            Button(L10n.Common.cancel, role: .cancel) { model.pendingUpdateConfirmation = nil }
+        } message: { _ in
+            Text(SkillUpdateStrings.confirmMessage)
+        }
         .confirmationDialog(
             pendingBulk.map(bulkConfirmTitle) ?? "",
             isPresented: Binding(
@@ -174,6 +197,25 @@ struct SkillsManagerPage: View {
             }
             .buttonStyle(.vibeBar(cornerRadius: 11))
             .disabled(model.isBusy(SkillsManagerModel.BusyKey.updates))
+            .help(SkillUpdateStrings.checkHelp)
+
+            if model.safeUpdateCount > 0 {
+                Button {
+                    model.updateAllSafe()
+                } label: {
+                    buttonLabel(
+                        systemImage: "arrow.down.circle",
+                        title: SkillUpdateStrings.updateAll(count: model.safeUpdateCount),
+                        busy: false
+                    )
+                    .porcelainToolbarButton()
+                }
+                .buttonStyle(.vibeBar(cornerRadius: 11))
+                .disabled(model.isBusy(SkillsManagerModel.BusyKey.updates))
+                .help(SkillUpdateStrings.updateAllHelp)
+            }
+
+            periodicUpdateToggle
 
             Button {
                 showsZipImporter = true
@@ -228,6 +270,31 @@ struct SkillsManagerPage: View {
             .buttonStyle(.vibeBar(cornerRadius: 11))
             .help(L10n.Workbench.Skills.discoverHelp)
         }
+    }
+
+    /// The opt-in daily check, styled like the built-in toggle. Writes the
+    /// setting on click only.
+    private var periodicUpdateToggle: some View {
+        Button {
+            model.setPeriodicUpdateCheck(!model.periodicUpdateCheck)
+        } label: {
+            buttonLabel(
+                systemImage: model.periodicUpdateCheck ? "checkmark.square" : "square",
+                title: SkillUpdateStrings.periodicToggle,
+                busy: false
+            )
+            .porcelainToolbarButton()
+        }
+        .buttonStyle(.vibeBar(cornerRadius: 11))
+        .accessibilityAddTraits(model.periodicUpdateCheck ? [.isSelected] : [])
+        .help(SkillUpdateStrings.periodicHelp)
+    }
+
+    private func updateConfirmTitle(_ skill: Skill) -> String {
+        if model.updateState(for: skill)?.status == .baselineUnknown {
+            return SkillUpdateStrings.confirmTitleUnknown(skill: skill.name)
+        }
+        return SkillUpdateStrings.confirmTitle(skill: skill.name)
     }
 
     /// Only offered when this Mac has built-ins to show, so the toolbar of
@@ -420,6 +487,11 @@ struct SkillsManagerPage: View {
         // the other's sentence.
         let modified = model.locallyModifiedCount
         if modified > 0 { parts.append(L10n.Workbench.Skills.modifiedCount(count: modified)) }
+        // Only once anything was ever checked, or the user turned the daily
+        // check on: a page that never went online stays as it was.
+        if model.lastUpdateCheckAt != nil || model.periodicUpdateCheck {
+            parts.append(SkillUpdateStrings.lastChecked(model.lastUpdateCheckAt))
+        }
         // What the list shows: already empty while the toggle hides them,
         // and narrowed by the search like the installed count.
         let builtIns = model.filteredBuiltIns.count
