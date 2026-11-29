@@ -151,6 +151,12 @@ public struct AppSettings: Codable, Equatable, Sendable {
     /// may ask for a quota refresh.
     public var mcpServer: MCPServerSettings
 
+    /// Quota alerts — system notifications for thresholds, unused windows,
+    /// expiring reset credits and low balances. Off by default. What was
+    /// already announced is kept in `~/.vibebar/quota_alert_state.json`, not
+    /// here: this group changes only when the user edits it.
+    public var quotaAlerts: QuotaAlertSettings = .default
+
     /// Curves the user switched **off** in the Overview's all-providers quota
     /// history chart, as `"<tool>|<accountId>|<bucketId>"`.
     ///
@@ -415,7 +421,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         skillsSyncMethod: SkillSyncMethod = .auto,
         skillsDefaultApps: [SkillAppTarget] = [],
         skillsShowBuiltIn: Bool = true,
-        mcpServer: MCPServerSettings = .default
+        mcpServer: MCPServerSettings = .default,
+        quotaAlerts: QuotaAlertSettings = .default
     ) {
         self.displayMode = displayMode
         self.overviewQuotaGranularity = overviewQuotaGranularity
@@ -474,6 +481,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.skillsDefaultApps = Self.normalizedSkillsDefaultApps(skillsDefaultApps)
         self.skillsShowBuiltIn = skillsShowBuiltIn
         self.mcpServer = mcpServer
+        self.quotaAlerts = quotaAlerts
     }
 
     /// Managed harnesses only, first occurrence wins: a hand-edited file
@@ -570,6 +578,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case skillsDefaultApps
         case skillsShowBuiltIn
         case mcpServer
+        case quotaAlerts
     }
 
     public init(from decoder: Decoder) throws {
@@ -823,6 +832,10 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.mcpServer =
             (try? c.decodeIfPresent(MCPServerSettings.self, forKey: .mcpServer))
             ?? Self.default.mcpServer
+        // Absent (every file written before alerts existed) is "off".
+        self.quotaAlerts =
+            (try? c.decodeIfPresent(QuotaAlertSettings.self, forKey: .quotaAlerts))
+            ?? Self.default.quotaAlerts
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -891,6 +904,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         try c.encode(skillsDefaultApps, forKey: .skillsDefaultApps)
         try c.encode(skillsShowBuiltIn, forKey: .skillsShowBuiltIn)
         try c.encode(mcpServer, forKey: .mcpServer)
+        try c.encode(quotaAlerts, forKey: .quotaAlerts)
     }
 
     public func menuBarItem(_ kind: MenuBarItemKind) -> MenuBarItemSettings {

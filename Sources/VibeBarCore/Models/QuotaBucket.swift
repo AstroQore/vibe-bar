@@ -38,6 +38,18 @@ public struct QuotaBucket: Codable, Identifiable, Hashable, Sendable {
     /// one (Grok's X Subscription pool: Build, Chat). Nil for every other
     /// bucket and for every bucket cached before this field existed.
     public var shares: [QuotaBucketShare]?
+    /// True when the provider reports this rolling window as not yet begun:
+    /// Claude's and Codex's 5-hour and weekly windows start counting at the
+    /// account's first request after a reset, and until then the provider
+    /// reports no running window (see `QuotaWindowStart` for the exact rules,
+    /// which are per provider and never inferred for anyone else).
+    ///
+    /// Distinct from "no data" (the bucket would be missing or the read
+    /// failed) and from "0% used and counting" (the window has a real reset).
+    /// A not-started window has no countdown, no pace and no forecast; Codex
+    /// still reports a `resetAt` for it — always a whole window from the
+    /// moment of the read — which is kept as reported but never drawn.
+    public var notStarted: Bool
 
     public var hasPercentage: Bool { quantity.map { $0.usedPercent != nil } ?? true }
     public var supportsForecast: Bool { hasPercentage }
@@ -52,8 +64,10 @@ public struct QuotaBucket: Codable, Identifiable, Hashable, Sendable {
         groupTitle: String? = nil,
         quantity: QuotaQuantity? = nil,
         hasRollingReset: Bool = false,
-        shares: [QuotaBucketShare]? = nil
+        shares: [QuotaBucketShare]? = nil,
+        notStarted: Bool = false
     ) {
+        self.notStarted = notStarted
         self.hasRollingReset = hasRollingReset
         self.shares = shares.flatMap { $0.isEmpty ? nil : $0 }
         self.quantity = quantity
@@ -86,6 +100,7 @@ public struct QuotaBucket: Codable, Identifiable, Hashable, Sendable {
         case quantity
         case hasRollingReset
         case shares
+        case notStarted
     }
 
     public init(from decoder: Decoder) throws {
@@ -100,7 +115,8 @@ public struct QuotaBucket: Codable, Identifiable, Hashable, Sendable {
             groupTitle: try container.decodeIfPresent(String.self, forKey: .groupTitle),
             quantity: try container.decodeIfPresent(QuotaQuantity.self, forKey: .quantity),
             hasRollingReset: try container.decodeIfPresent(Bool.self, forKey: .hasRollingReset) ?? false,
-            shares: try container.decodeIfPresent([QuotaBucketShare].self, forKey: .shares)
+            shares: try container.decodeIfPresent([QuotaBucketShare].self, forKey: .shares),
+            notStarted: try container.decodeIfPresent(Bool.self, forKey: .notStarted) ?? false
         )
     }
 
@@ -118,6 +134,8 @@ public struct QuotaBucket: Codable, Identifiable, Hashable, Sendable {
         // was; only the buckets that carry one pay a key.
         if hasRollingReset { try container.encode(true, forKey: .hasRollingReset) }
         try container.encodeIfPresent(shares, forKey: .shares)
+        // Same rule as `hasRollingReset`: absent means false.
+        if notStarted { try container.encode(true, forKey: .notStarted) }
     }
 
     /// Quota-window names are ordinary UI copy, not telemetry codes. Keep

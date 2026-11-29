@@ -81,6 +81,16 @@ public struct MCPQuotaBucketDTO: Codable, Equatable, Sendable {
     /// it (Grok's X Subscription pool). Shares sum to `usedPercent`; they
     /// are not allowances and carry no remaining value or forecast.
     public let shares: [MCPQuotaShareDTO]?
+    /// `true` when the window has not started: Claude's and Codex's 5-hour
+    /// and weekly windows begin at the account's first request. Absent
+    /// otherwise. `resetAt` keeps what the provider reported (Codex quotes
+    /// "a whole window from now" for a window not started).
+    public let notStarted: Bool?
+    /// What the whole window is estimated to hold, from this Mac's ledger.
+    /// Only with `includeForecast`, and only for buckets the attribution
+    /// table covers. A lower bound: other machines and the provider's own
+    /// apps draw on the same pool unseen.
+    public let capacityEstimate: MCPQuotaCapacityEstimateDTO?
 
     public init(
         id: String,
@@ -93,7 +103,9 @@ public struct MCPQuotaBucketDTO: Codable, Equatable, Sendable {
         windowSeconds: Int?,
         forecast: MCPQuotaForecastDTO?,
         quantity: MCPQuotaQuantityDTO? = nil,
-        shares: [MCPQuotaShareDTO]? = nil
+        shares: [MCPQuotaShareDTO]? = nil,
+        notStarted: Bool? = nil,
+        capacityEstimate: MCPQuotaCapacityEstimateDTO? = nil
     ) {
         self.id = id
         self.title = title
@@ -106,6 +118,30 @@ public struct MCPQuotaBucketDTO: Codable, Equatable, Sendable {
         self.forecast = forecast
         self.quantity = quantity
         self.shares = shares
+        self.notStarted = notStarted == true ? true : nil
+        self.capacityEstimate = capacityEstimate
+    }
+}
+
+/// `buckets[].capacityEstimate`: `tokens` and `costUSD` (API list prices)
+/// the whole window is estimated to hold, `basis` naming what it counts
+/// (`localLedgerLowerBound`), and, when no figure is given, why
+/// (`unreliableReason`: `lowUsage`, `limitReached`, `windowStartUnknown`,
+/// `notStarted`, `attributionUnknown`, `ledgerCoverage`, `noAttributedUsage`,
+/// `privacyMode`, `ledgerUnavailable`).
+public struct MCPQuotaCapacityEstimateDTO: Codable, Equatable, Sendable {
+    public let tokens: Int64?
+    public let costUSD: Double?
+    public let basis: String
+    public let windowStart: Date?
+    public let unreliableReason: String?
+
+    public init(_ estimate: QuotaCapacityEstimate) {
+        tokens = estimate.tokens
+        costUSD = estimate.costUSD
+        basis = QuotaCapacityEstimate.basis
+        windowStart = estimate.windowStart
+        unreliableReason = estimate.unreliableReason?.rawValue
     }
 }
 
@@ -236,7 +272,7 @@ extension MCPQuotaForecastDTO {
 }
 
 extension MCPQuotaBucketDTO {
-    public init(bucket: QuotaBucket, forecast: QuotaPaceForecast?) {
+    public init(bucket: QuotaBucket, forecast: QuotaPaceForecast?, capacity: QuotaCapacityEstimate? = nil) {
         self.init(
             id: bucket.id,
             title: bucket.title,
@@ -248,7 +284,9 @@ extension MCPQuotaBucketDTO {
             windowSeconds: bucket.rawWindowSeconds,
             forecast: bucket.supportsForecast ? forecast.map(MCPQuotaForecastDTO.init(forecast:)) : nil,
             quantity: bucket.quantity.map(MCPQuotaQuantityDTO.init),
-            shares: bucket.hasPercentage ? bucket.shares?.map(MCPQuotaShareDTO.init) : nil
+            shares: bucket.hasPercentage ? bucket.shares?.map(MCPQuotaShareDTO.init) : nil,
+            notStarted: bucket.notStarted ? true : nil,
+            capacityEstimate: capacity.map(MCPQuotaCapacityEstimateDTO.init)
         )
     }
 }
@@ -263,7 +301,8 @@ extension MCPQuotaAccountDTO {
         lastAttempted: Date?,
         inFlight: Bool,
         error: QuotaError?,
-        forecastsByBucketID: [String: QuotaPaceForecast] = [:]
+        forecastsByBucketID: [String: QuotaPaceForecast] = [:],
+        capacityByBucketID: [String: QuotaCapacityEstimate] = [:]
     ) {
         self.init(
             accountId: quota.accountId,
@@ -273,7 +312,11 @@ extension MCPQuotaAccountDTO {
             plan: quota.plan,
             email: quota.email.map(EmailMasker.mask),
             buckets: quota.buckets.map {
-                MCPQuotaBucketDTO(bucket: $0, forecast: forecastsByBucketID[$0.id])
+                MCPQuotaBucketDTO(
+                    bucket: $0,
+                    forecast: forecastsByBucketID[$0.id],
+                    capacity: capacityByBucketID[$0.id]
+                )
             },
             queriedAt: quota.queriedAt,
             lastUpdated: lastUpdated,
