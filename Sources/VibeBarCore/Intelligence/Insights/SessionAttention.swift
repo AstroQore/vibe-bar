@@ -246,16 +246,22 @@ public struct SessionTurnNotificationGate: Codable, Equatable, Sendable {
     /// Records `verdict` for `key` and says whether it is a turn end worth
     /// a notification. A suppressed turn end counts as announced, so it is
     /// not announced later either.
+    ///
+    /// `lastStates` keeps the last *certain* state: an uncertain verdict —
+    /// typically a finished turn the rules hand to the model — does not
+    /// replace `.running`, so the model's confirmation on a later pass is
+    /// still read as the turn ending.
     public mutating func observe(
         key: String,
         verdict: SessionAttentionVerdict,
         isBeingViewed: Bool,
         now: Date
     ) -> Decision {
+        lastSeen[key] = now
+        guard !verdict.isUncertain else { return .none }
         let previous = lastStates[key]
         lastStates[key] = verdict.state
-        lastSeen[key] = now
-        guard previous == .running, verdict.state.needsUser, !verdict.isUncertain else { return .none }
+        guard previous == .running, verdict.state.needsUser else { return .none }
         let turn = verdict.turnIndex ?? -1
         guard announcedTurns[key] != turn else { return .none }
         announcedTurns[key] = turn
@@ -271,5 +277,53 @@ public struct SessionTurnNotificationGate: Codable, Equatable, Sendable {
             lastStates[key] = nil
             announcedTurns[key] = nil
         }
+    }
+}
+
+/// What one status pass evaluates, what it publishes to the Sessions page,
+/// and what it hands to turn-end notifications. The page's statuses cover
+/// exactly the page's rows; the sessions tracked for notifications are
+/// evaluated with them but never shown in the page's counts or group.
+public struct SessionStatusPassPlan: Equatable, Sendable {
+    /// Evaluated once, page rows first, without duplicates.
+    public var evaluate: [SessionSummary]
+    /// The page's rows to publish statuses for; `nil` leaves the page's
+    /// published statuses as they are (the page is not on screen, or status
+    /// is off).
+    public var publish: [SessionSummary]?
+    /// Sessions whose verdicts feed the notification gate.
+    public var notify: [SessionSummary]
+
+    public static func make(
+        pageRows: [SessionSummary],
+        pageVisible: Bool,
+        statusEnabled: Bool,
+        tracked: [SessionSummary],
+        notificationsEnabled: Bool
+    ) -> SessionStatusPassPlan {
+        let publish = statusEnabled && pageVisible ? pageRows : nil
+        let notify = notificationsEnabled ? tracked : []
+        var seen = Set<String>()
+        var evaluate: [SessionSummary] = []
+        for summary in (publish ?? []) + notify where seen.insert(summary.id).inserted {
+            evaluate.append(summary)
+        }
+        return SessionStatusPassPlan(evaluate: evaluate, publish: publish, notify: notify)
+    }
+}
+
+/// Whether the user is looking at a session right now: the app is active,
+/// the Workbench window is on screen, its Sessions page is the one shown,
+/// and that page shows this session. A session left open on the Sessions
+/// page while the user moved to Skills or Settings is not being viewed.
+public enum SessionViewing {
+    public static func isViewing(
+        sessionID: String,
+        displayedID: String?,
+        appActive: Bool,
+        windowOnScreen: Bool,
+        sessionsPageShown: Bool
+    ) -> Bool {
+        appActive && windowOnScreen && sessionsPageShown && displayedID == sessionID
     }
 }

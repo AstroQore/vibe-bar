@@ -161,17 +161,17 @@ public enum ProjectAttributionModel {
         for (offset, item) in items.enumerated() {
             let field = "p\(offset)"
             var fields: [String: JSONValue] = [:]
-            if let title = InsightText.excerpt(item.evidence.title, limit: 160, homeDirectory: homeDirectory) {
+            if let title = InsightText.excerpt(item.evidence.title, limit: 160, home: homeDirectory) {
                 fields["title"] = .string(title)
             }
             let paths = item.evidence.mentionedPaths.prefix(12).compactMap {
-                InsightText.excerpt($0, limit: 160, homeDirectory: homeDirectory)
+                InsightText.excerpt($0, limit: 160, home: homeDirectory)
             }
             fields["paths_used"] = .array(paths.map(JSONValue.string))
             state[field] = .object(fields)
             let ids = optionIDs(for: item.candidates, homeDirectory: homeDirectory)
             var options = zip(ids, item.candidates).map { id, candidate in
-                DecisionOption(id, description: InsightText.excerpt(candidate.path, limit: 160, homeDirectory: homeDirectory))
+                DecisionOption(id, description: InsightText.excerpt(candidate.path, limit: 160, home: homeDirectory))
             }
             options.append(DecisionOption(noneOption, description: "The session belongs to none of these projects."))
             questions.append(.choice(

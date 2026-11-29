@@ -64,6 +64,12 @@ final class SessionInsightsController: ObservableObject {
     private let environmentBox: ModelGatewayEnvironmentBox
     private let notifier: QuotaAlertNotifier
     private let sessionIndex: () -> SharedSessionIndex
+    /// Whether the Workbench window is visible, not miniaturized and not
+    /// fully covered.
+    private let workbenchOnScreen: () -> Bool
+    /// The Sessions page is the Workbench page being shown.
+    private var sessionsPageShown = false
+    private var indexDiscoveryRequested = false
     /// Its own structure reader (no sidecar), so status parses never evict
     /// what the conversation pane keeps.
     private let structure = SessionStructureService(store: nil, configuration: .init(cacheCapacity: 4))
@@ -87,7 +93,7 @@ final class SessionInsightsController: ObservableObject {
     static let statusInterval: Duration = .seconds(15)
     static let indexRefreshInterval: TimeInterval = 120
     static let categoryRowLimit = 2_000
-    static let suggestionSessionLimit = 20
+    nonisolated static let suggestionSessionLimit = 20
     static let skillWindowDays = 30
 
     init(
@@ -96,8 +102,10 @@ final class SessionInsightsController: ObservableObject {
         environmentBox: ModelGatewayEnvironmentBox,
         notifier: QuotaAlertNotifier,
         sessionIndex: @escaping () -> SharedSessionIndex,
+        workbenchOnScreen: @escaping () -> Bool,
         store: SessionInsightStore = SessionInsightStore()
     ) {
+        self.workbenchOnScreen = workbenchOnScreen
         self.settingsStore = settingsStore
         self.environmentBox = environmentBox
         self.notifier = notifier
@@ -148,6 +156,7 @@ final class SessionInsightsController: ObservableObject {
         if insights.turnEndNotificationsEnabled, !previous.turnEndNotificationsEnabled {
             notifier.requestAuthorizationIfNeeded()
         }
+        updateIndexDiscovery()
         updateStatusLoop()
         if insights.workCategoriesEnabled, !previous.workCategoriesEnabled { scheduleCategories() }
         if insights.projectAttributionEnabled, !previous.projectAttributionEnabled { scheduleSuggestions() }
@@ -194,6 +203,23 @@ final class SessionInsightsController: ObservableObject {
         updateStatusLoop()
     }
 
+    /// The Sessions page itself (not only the insight strip) appeared or
+    /// went away — a page switch inside the Workbench, or the window closing.
+    func sessionsPage(shown: Bool) {
+        sessionsPageShown = shown
+    }
+
+    /// With notifications on, the shared index keeps discovering new
+    /// sessions even when no page that reads it was opened: the
+    /// coordinator's existing budgeted background passes, joined as their
+    /// own consumer. Nothing else is scanned.
+    private func updateIndexDiscovery() {
+        let wanted = settings.turnEndNotificationsEnabled
+        guard wanted != indexDiscoveryRequested else { return }
+        indexDiscoveryRequested = wanted
+        sessionIndex().refreshes?.setVisible(.notifications, wanted)
+    }
+
     func select(_ summary: SessionSummary) {
         page?.manager.select(summary)
     }
@@ -229,21 +255,22 @@ final class SessionInsightsController: ObservableObject {
 
     private func runStatusPass() async {
         let now = Date()
-        var summaries: [SessionSummary] = []
-        var seen = Set<String>()
-        if settings.sessionStatusEnabled, pageVisible {
-            for row in pageRows where seen.insert(row.summary.id).inserted { summaries.append(row.summary) }
-        }
-        if settings.turnEndNotificationsEnabled {
-            for summary in await recentFromIndex(now: now) where seen.insert(summary.id).inserted {
-                summaries.append(summary)
-            }
-        }
-        guard !summaries.isEmpty else { return }
-        let verdicts = await attentionEvaluator.evaluate(summaries, now: now)
+        let tracked = settings.turnEndNotificationsEnabled ? await recentFromIndex(now: now) : []
+        let plan = SessionStatusPassPlan.make(
+            pageRows: pageRows.map(\.summary),
+            pageVisible: pageVisible,
+            statusEnabled: settings.sessionStatusEnabled,
+            tracked: tracked,
+            notificationsEnabled: settings.turnEndNotificationsEnabled
+        )
+        guard !plan.evaluate.isEmpty else { return }
+        let verdicts = await attentionEvaluator.evaluate(plan.evaluate, now: now)
         guard !Task.isCancelled else { return }
-        if settings.sessionStatusEnabled { publishAttention(verdicts, summaries: summaries) }
-        if settings.turnEndNotificationsEnabled { await announceTurnEnds(verdicts, summaries: summaries, now: now) }
+        if let publish = plan.publish, settings.sessionStatusEnabled {
+            let ids = Set(publish.map(\.id))
+            publishAttention(verdicts.filter { ids.contains($0.key) }, summaries: publish)
+        }
+        if !plan.notify.isEmpty { await announceTurnEnds(verdicts, summaries: plan.notify, now: now) }
     }
 
     /// Recent Claude Code and Codex sessions from the shared index, for
@@ -299,12 +326,20 @@ final class SessionInsightsController: ObservableObject {
     }
 
     private func announceTurnEnds(_ verdicts: [String: SessionAttentionVerdict], summaries: [SessionSummary], now: Date) async {
-        let viewedID = NSApp.isActive ? page?.displayedID : nil
+        let displayedID = page?.displayedID
+        let appActive = NSApp.isActive
+        let onScreen = workbenchOnScreen()
+        let shown = sessionsPageShown
         let observations = summaries.compactMap { summary -> (String, SessionSummary, SessionAttentionVerdict)? in
             verdicts[summary.id].map { (SessionInsightKey.of(summary), summary, $0) }
         }
-        let inputs = observations.map { ($0.0, $0.2, $0.1.id == viewedID) }
-        let decisions = await store.update { state -> [SessionTurnNotificationGate.Decision] in
+        let inputs = observations.map { key, summary, verdict in
+            (key, verdict, SessionViewing.isViewing(
+                sessionID: summary.id, displayedID: displayedID,
+                appActive: appActive, windowOnScreen: onScreen, sessionsPageShown: shown
+            ))
+        }
+        let decisions = store.update { state -> [SessionTurnNotificationGate.Decision] in
             let result = inputs.map { key, verdict, viewed in
                 state.notifications.observe(key: key, verdict: verdict, isBeingViewed: viewed, now: now)
             }
@@ -392,7 +427,7 @@ final class SessionInsightsController: ObservableObject {
         suggestionPass = Task { [weak self] in
             try? await Task.sleep(for: .seconds(2))
             guard !Task.isCancelled else { return }
-            let decided = await store.snapshot().attributions
+            let decided = store.snapshot().attributions
             let input = Self.SuggestionInput(rows: rows, previews: previews, decided: decided)
             let (evidence, candidates, byKey) = await Self.suggestionEvidence(input, structure: structure, cache: evidenceCache)
             guard !Task.isCancelled else { return }
@@ -477,8 +512,8 @@ final class SessionInsightsController: ObservableObject {
         let key = item.suggestion.key
         Task { [weak self] in
             guard let self else { return }
-            await self.store.update { state in state.attributions[key] = decision }
-            await self.store.flush()
+            self.store.update { state in state.attributions[key] = decision }
+            self.store.flush()
             await self.loadAssignments()
         }
     }
@@ -486,7 +521,7 @@ final class SessionInsightsController: ObservableObject {
     /// Accepted suggestions become `SessionProjectlessSignals.assignedProjects`,
     /// so the Sessions page groups those sessions under their project.
     private func loadAssignments() async {
-        let decided = await store.snapshot().attributions
+        let decided = store.snapshot().attributions
         var assigned: [String: String] = [:]
         for (key, decision) in decided where decision.choice == .accepted {
             if let path = decision.projectPath { assigned[key] = path }
@@ -536,7 +571,7 @@ final class SessionInsightsController: ObservableObject {
         categoryPass?.cancel()
         suggestionPass?.cancel()
         skillPass?.cancel()
-        Task { await store.flush() }
+        store.flush()
     }
 }
 
@@ -553,7 +588,7 @@ extension QuotaAlertNotifier {
         guard status == .authorized || status == .provisional else { return }
         let content = UNMutableNotificationContent()
         content.title = SessionInsightStrings.notificationTitle(harness: summary.effectiveHarness.displayName, state: state)
-        content.body = InsightText.excerpt(summary.title, limit: 120, homeDirectory: RealHomeDirectory.path) ?? ""
+        content.body = InsightText.excerpt(summary.title, limit: 120) ?? ""
         let request = UNNotificationRequest(
             identifier: "session-waiting." + SHA256.hash(data: Data(key.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined(),
             content: content,

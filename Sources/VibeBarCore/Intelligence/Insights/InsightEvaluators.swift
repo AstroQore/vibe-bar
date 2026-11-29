@@ -128,7 +128,7 @@ public actor SessionWorkCategoryEvaluator {
     }
 
     public func categorize(_ items: [SessionWorkMetadata], now: Date) async -> [String: SessionWorkCategoryVerdict] {
-        let cached = await store.snapshot().workCategories
+        let cached = store.snapshot().workCategories
         var out: [String: SessionWorkCategoryVerdict] = [:]
         var fresh: [String: SessionWorkCategoryVerdict] = [:]
         var askModel: [SessionWorkMetadata] = []
@@ -163,7 +163,7 @@ public actor SessionWorkCategoryEvaluator {
         }
         if !fresh.isEmpty {
             let changes = fresh
-            await store.update { state in
+            store.update { state in
                 for (key, verdict) in changes { state.workCategories[key] = verdict }
             }
         }

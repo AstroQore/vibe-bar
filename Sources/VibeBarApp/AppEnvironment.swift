@@ -467,7 +467,8 @@ final class AppEnvironment: ObservableObject {
             gateway: modelGateway,
             environmentBox: modelGatewayEnvironment,
             notifier: quotaAlerts,
-            sessionIndex: { [unowned self] in self.sessionIndex }
+            sessionIndex: { [unowned self] in self.sessionIndex },
+            workbenchOnScreen: { [unowned self] in self.workbenchWindowController.isWindowOnScreen }
         )
         sessionInsights = insights
         let memoryBox = modelGatewayEnvironment

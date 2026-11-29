@@ -1753,13 +1753,20 @@ capture against § 8 before committing it — a screenshot is source content.
     `availability`, which sends nothing. Requests are batched (8–10
     sessions per request), excerpts go through `InsightText.excerpt`
     (`VisibleSecretRedactor`, `EmailMasker`, `SafeLog.sanitize`, home as
-    `~`, cut to a fixed length), and nothing a request carried or a model
+    `~`, cut to a fixed length) — and `InsightModelClient` rewrites every
+    string of every request once more with `InsightText.redactingHomePaths`
+    (the real home, at path boundaries only, becomes `~`; any other
+    `/Users/<name>` or `/home/<name>` becomes `<user>`), so no caller can
+    send a home path by forgetting a parameter — and nothing a request carried or a model
     answered is written down: `~/.vibebar/session_insights.json`
     (`SessionInsightStore`, through `VibeBarLocalStore`) holds per-purpose
     counts, category verdicts keyed by provider and session id with the log
     fingerprint they were made for (a session is judged again only when its
     log changes), the user's accepted or ignored project suggestions, and
-    which turn of which session was already announced. An accepted
+    which turn of which session was already announced. It goes through
+    `LastGoodStateFile` (`.bak`, `.bad-<UTC>`; a file that is there but
+    unreadable is unknown and never written over) and is flushed
+    synchronously on quit. An accepted
     suggestion only changes how Vibe Bar groups the session
     (`SessionProjectlessSignals.assignedProjects`); no agent file is ever
     touched. Every threshold is in `InsightConfidence`: a model answer
@@ -1770,8 +1777,16 @@ capture against § 8 before committing it — a screenshot is source content.
     `SessionInsightsController`; a view only reads published results. Turn-end
     notifications (own switch, off by default) reuse quota alerts'
     notification permission, fire once per turn on a move from running to
-    waiting, and are suppressed while the app is active and that session is
-    on screen.
+    waiting, and are suppressed only while the app is active, the Workbench
+    window is on screen, its Sessions page is shown and shows that session
+    (`SessionViewing`). With notifications on, the shared session index joins
+    the coordinator's existing budgeted background passes as the
+    `notifications` consumer (a bounded recent pass every two minutes,
+    discovery every ten), so new sessions are found without a page open; the
+    tracked set (≤ 40 recent Claude Code / Codex sessions) is stat-ed every
+    15 s and parsed only when a log goes idle with new content. The Sessions
+    page's counts and *Waiting for me* group cover the page's rows only
+    (`SessionStatusPassPlan`).
   - *No MCP surface.* No MCP tool reaches the gateway. Widening what is sent
     (a new data class, a new caller, a new kind of content) widens the
     READMEs' privacy section in the same change.

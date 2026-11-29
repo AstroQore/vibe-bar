@@ -142,7 +142,7 @@ final class InsightModelClientTests: XCTestCase {
         let gateway = FakeInsightGateway.choosing("finished", probability: 0.9)
         let sut = client(gateway, store: store)
         _ = await sut.decide(SessionAttentionModel.request(for: [.init(id: "a", excerpt: "x")]), purpose: .sessionStatus)
-        await store.flush()
+        store.flush()
         let data = try Data(contentsOf: url)
         let text = String(decoding: data, as: UTF8.self)
         XCTAssertTrue(text.contains("insights.sessionStatus"))
@@ -547,7 +547,7 @@ final class InsightSettingsTests: XCTestCase {
 
     func testExcerptMasksAndTruncates() {
         let text = "Contact jane.doe@example.com, token sk-proj-SYNTHETIC00000000 in /Users/example/code/app\n\nthen more"
-        let out = InsightText.excerpt(text, limit: 200, homeDirectory: "/Users/example") ?? ""
+        let out = InsightText.excerpt(text, limit: 200, home: "/Users/example") ?? ""
         XCTAssertFalse(out.contains("jane.doe@example.com"))
         XCTAssertFalse(out.contains("SYNTHETIC00000000"))
         XCTAssertTrue(out.contains("~/code/app"))

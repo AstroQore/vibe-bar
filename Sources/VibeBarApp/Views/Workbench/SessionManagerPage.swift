@@ -126,6 +126,8 @@ struct SessionManagerPage: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear { controller.insights?.sessionsPage(shown: true) }
+        .onDisappear { controller.insights?.sessionsPage(shown: false) }
         .overlay(alignment: .bottom) { toastBanner }
         .confirmationDialog(
             deletionTitle,

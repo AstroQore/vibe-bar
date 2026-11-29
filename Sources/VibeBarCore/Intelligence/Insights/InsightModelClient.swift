@@ -61,6 +61,8 @@ public actor InsightModelClient {
     private let now: @Sendable () -> Date
     private let timeZone: TimeZone
     private let cooldown: TimeInterval
+    /// Rewritten to `~` in every request (`InsightText.redactingHomePaths`).
+    private let home: String
     private var cooldownUntil: [InsightPurpose: Date] = [:]
 
     public init(
@@ -69,8 +71,10 @@ public actor InsightModelClient {
         store: SessionInsightStore,
         now: @escaping @Sendable () -> Date = { Date() },
         timeZone: TimeZone = .current,
-        cooldown: TimeInterval = InsightModelClient.defaultCooldown
+        cooldown: TimeInterval = InsightModelClient.defaultCooldown,
+        home: String = RealHomeDirectory.path
     ) {
+        self.home = home
         self.gateway = gateway
         self.settings = settings
         self.store = store
@@ -88,7 +92,7 @@ public actor InsightModelClient {
         let date = now()
         if let until = cooldownUntil[purpose], until > date { return .coolingDown(until: until) }
         let day = ModelUsageState.dayKey(for: date, timeZone: timeZone)
-        let state = await store.snapshot()
+        let state = store.snapshot()
         let used = state.budgetDay == day ? state.budgetCounts[purpose.rawValue] ?? 0 : 0
         if used >= current.dailyRequestLimitPerPurpose { return .dailyCapReached }
         if let reason = await gateway.availability(for: .decision, dataClass: purpose.dataClass) {
@@ -103,7 +107,7 @@ public actor InsightModelClient {
         let limit = settings().dailyRequestLimitPerPurpose
         let day = ModelUsageState.dayKey(for: now(), timeZone: timeZone)
         // Reserve before sending, so concurrent callers cannot overrun the cap.
-        let reserved = await store.update { state -> Bool in
+        let reserved = store.update { state -> Bool in
             if state.budgetDay != day {
                 state.budgetDay = day
                 state.budgetCounts = [:]
@@ -114,13 +118,15 @@ public actor InsightModelClient {
             return true
         }
         guard reserved else { return .skipped(.dailyCapReached) }
-        let result = await gateway.decide(request, purpose: purpose.callPurpose)
+        // Whatever a caller built, no home path leaves the Mac.
+        let outgoing = InsightText.redactingHomePaths(request, home: home)
+        let result = await gateway.decide(outgoing, purpose: purpose.callPurpose)
         switch result {
         case let .success(response):
             return .answered(response)
         case let .unavailable(reason):
             // Nothing was sent: give the reservation back.
-            await store.update { state in
+            store.update { state in
                 guard state.budgetDay == day, let used = state.budgetCounts[purpose.rawValue], used > 0 else { return }
                 state.budgetCounts[purpose.rawValue] = used - 1
             }
@@ -139,7 +145,7 @@ public actor InsightModelClient {
     /// Today's request count per purpose, for Settings.
     public func todayCounts() async -> [InsightPurpose: Int] {
         let day = ModelUsageState.dayKey(for: now(), timeZone: timeZone)
-        let state = await store.snapshot()
+        let state = store.snapshot()
         guard state.budgetDay == day else { return [:] }
         var out: [InsightPurpose: Int] = [:]
         for purpose in InsightPurpose.allCases {
