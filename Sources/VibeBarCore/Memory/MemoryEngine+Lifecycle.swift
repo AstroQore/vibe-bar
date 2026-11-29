@@ -155,6 +155,7 @@ extension MemoryEngine {
             }
         }
         updateState { $0.lastMaintenance = now }
+        settleGenerator()
 
         guard briefEnabled else {
             report.skipped = "daily brief is off"
@@ -425,15 +426,100 @@ extension MemoryEngine {
 
     // MARK: Generator
 
-    /// Claims generation for this Mac (§ 12). Called at bind when no Mac has
-    /// it, or after the user confirms a takeover. Rewrites only `generator`.
-    public func claimGenerator() throws {
-        guard reloadVaultConfig() else { throw MemoryVaultWriteError("The vault is not available.") }
-        var config = vaultConfig
-        guard config.generator != configuration.deviceID else { return }
-        config.generator = configuration.deviceID
-        try files.write(config.encoded(), to: MemoryVaultPaths.configPath, target: .config, config: vaultConfig, exclusive: false)
-        reloadVaultConfig()
+    /// Settles who generates the brief (§ 12), from `_system/memory.json` as
+    /// it is on disk now: claims an unclaimed vault, keeps a claim this Mac
+    /// holds, re-asserts an automatic claim another Mac made later under a
+    /// sync delay, and otherwise leaves another Mac's claim alone. Never
+    /// takes over a claim on its own. Runs at the start of every maintenance
+    /// pass, which only the current engine starts.
+    @discardableResult
+    func settleGenerator() -> MemoryGeneratorOutcome {
+        let device = configuration.deviceID
+        let now = configuration.now()
+        var outcome = MemoryGeneratorOutcome.unavailable
+        let wrote = try? compareAndWriteConfig { config in
+            switch MemoryGeneratorRule.decide(config: config, device: device, ownClaim: state.generatorClaimedAt, now: now) {
+            case let .keep(stamp):
+                outcome = .holds
+                if state.generatorClaimedAt != stamp { updateState { $0.generatorClaimedAt = stamp } }
+                return nil
+            case .yield:
+                outcome = .heldByOther
+                if state.generatorClaimedAt != nil { updateState { $0.generatorClaimedAt = nil } }
+                return nil
+            case let .claim(next):
+                outcome = .claimed
+                return next
+            }
+        }
+        switch wrote {
+        case .some(true):
+            updateState { $0.generatorClaimedAt = vaultConfig.generatorClaimedAt }
+            return outcome
+        case .some(false):
+            return outcome
+        case .none:
+            // Unreadable, or changed under every attempt: nothing written;
+            // the next pass looks again.
+            reloadVaultConfig()
+            return outcome == .claimed ? .raced : .unavailable
+        }
+    }
+
+    /// Makes this Mac the generator because the user asked on this Mac
+    /// (§ 12). The only path that replaces another Mac's claim.
+    public func takeOverGenerator() async throws {
+        let device = configuration.deviceID
+        let stamp = MemoryGeneratorRule.stamp(configuration.now())
+        let result: Result<Void, MemoryVaultWriteError> = await serializedWrite {
+            await self.performTakeOver(device: device, stamp: stamp)
+        }
+        try result.get()
+    }
+
+    private func performTakeOver(device: String, stamp: String) -> Result<Void, MemoryVaultWriteError> {
+        do {
+            let wrote = try compareAndWriteConfig { config in
+                var next = config
+                next.generator = device
+                next.generatorClaimedAt = stamp
+                next.generatorClaim = MemoryGeneratorRule.takeover
+                return next
+            }
+            guard wrote != nil else { return .failure(MemoryVaultWriteError("_system/memory.json kept changing; try again.")) }
+            // A takeover is not an automatic claim: nothing to re-assert.
+            updateState { $0.generatorClaimedAt = nil }
+            return .success(())
+        } catch let error as MemoryVaultWriteError {
+            return .failure(error)
+        } catch {
+            return .failure(MemoryVaultWriteError(error.localizedDescription))
+        }
+    }
+
+    /// Reads `_system/memory.json`, lets `change` decide on that exact copy
+    /// (`nil`: nothing to write), and writes only if the file still has the
+    /// bytes it was decided on; otherwise decides again on the new copy, at
+    /// most three times. `true` when written, `false` when nothing was to be
+    /// written, `nil` when every attempt raced. Throws when the file is not
+    /// a format 2 config.
+    func compareAndWriteConfig(_ change: (MemoryVaultConfig) -> MemoryVaultConfig?) throws -> Bool? {
+        for _ in 0..<3 {
+            guard let read = try? files.read(MemoryVaultPaths.configPath),
+                  let config = MemoryVaultConfig(data: Data(read.utf8)), config.isFormat2 else {
+                throw MemoryVaultWriteError("The vault is not available.")
+            }
+            guard let next = change(config), next != config else {
+                reloadVaultConfig()
+                return false
+            }
+            configWriteHook?()
+            guard (try? files.read(MemoryVaultPaths.configPath)) == read else { continue }
+            try files.write(next.encoded(), to: MemoryVaultPaths.configPath, target: .config, config: config, exclusive: false)
+            reloadVaultConfig()
+            return true
+        }
+        return nil
     }
 
     // MARK: Workbench
@@ -472,3 +558,77 @@ extension MemoryNoteRecord {
     /// preferences rather than a project's state.
     var isUserHub: Bool { isHub && path.hasPrefix("user/") }
 }
+
+public enum MemoryGeneratorOutcome: Equatable, Sendable {
+    /// This Mac holds the claim.
+    case holds
+    /// This Mac just claimed (or re-asserted) it.
+    case claimed
+    /// Another Mac holds it; this one does not generate.
+    case heldByOther
+    /// The file changed under every attempt; nothing was written.
+    case raced
+    /// `_system/memory.json` could not be read.
+    case unavailable
+}
+
+/// § 12's rule for the `generator` key, as a pure function of the file.
+///
+/// An unclaimed vault is claimed automatically. Two automatic claims can
+/// both land when Obsidian Sync has not yet carried one Mac's claim to the
+/// other; whichever value the file ends up with, the earlier claim wins
+/// (equal times: the smaller device id), so both Macs converge on the same
+/// answer: the earlier claimer re-asserts its claim with its original time,
+/// and the later one, reading that, yields and forgets its own. A takeover
+/// the user asked for always stands and is never re-asserted against.
+public enum MemoryGeneratorRule {
+    public static let auto = "auto"
+    public static let takeover = "takeover"
+
+    public enum Decision: Equatable, Sendable {
+        /// This Mac holds it; `stamp` is the claim time to remember.
+        case keep(String?)
+        case yield
+        case claim(MemoryVaultConfig)
+    }
+
+    public static func stamp(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        formatter.timeZone = TimeZone(identifier: "UTC")
+        return formatter.string(from: date)
+    }
+
+    static func date(_ stamp: String?) -> Date? {
+        guard let stamp else { return nil }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = formatter.date(from: stamp) { return date }
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.date(from: stamp)
+    }
+
+    /// `ownClaim`: the time of this Mac's automatic claim it still holds.
+    public static func decide(config: MemoryVaultConfig, device: String, ownClaim: String?, now: Date) -> Decision {
+        guard let holder = config.generator else {
+            var next = config
+            next.generator = device
+            next.generatorClaimedAt = stamp(now)
+            next.generatorClaim = auto
+            return .claim(next)
+        }
+        if holder == device { return .keep(config.generatorClaim == takeover ? nil : config.generatorClaimedAt) }
+        // Another Mac. Only an automatic claim of ours made earlier than
+        // its automatic claim stands against it.
+        guard let ownClaim, let mine = date(ownClaim), config.generatorClaim != takeover,
+              let theirs = date(config.generatorClaimedAt) else { return .yield }
+        let earlier = mine < theirs || (mine == theirs && device < holder)
+        guard earlier else { return .yield }
+        var next = config
+        next.generator = device
+        next.generatorClaimedAt = ownClaim
+        next.generatorClaim = auto
+        return .claim(next)
+    }
+}
+

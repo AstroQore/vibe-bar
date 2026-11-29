@@ -113,6 +113,8 @@ enum MemoryStrings {
     static var openInObsidian: String { pick("Open in Obsidian", "在 Obsidian 中打开") }
     /// workbench.memory.preview.loading
     static var loading: String { pick("Loading…", "正在加载…") }
+    /// workbench.memory.preview.missing
+    static var previewMissing: String { pick("This note is no longer in the index.", "索引中已没有这条笔记。") }
 
     /// workbench.memory.review.category.* — {category}
     static func category(_ category: MemoryReviewEntry.Category) -> String {

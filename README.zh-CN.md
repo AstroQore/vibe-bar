@@ -161,7 +161,10 @@ Project、Model 五张分布环形图；表格仍保持完整窗口，并增加�
 每一个本地 Agent 会话都被建入索引，可对提示词、回复和工具调用做全文搜索，按项目
 分组，按公司、harness 或时间过滤。打开一条，transcript 就在旁边，带查找栏和分页
 控制，面对上万行的 transcript 依然流畅；**Open** 把会话交还给它自己的 CLI
-（`claude --resume`、`codex resume`、`grok --resume`、`agy --conversation`）。
+（`claude --resume`、`codex resume`、`grok --resume`、`agy --conversation`、`opencode --session`）。
+覆盖 Codex、ChatGPT Work、Claude Code、Claude Cowork、Gemini CLI、AntiGravity、
+Grok Build、Cursor、Grok Bot、Muse Code、Muse、Devin、Mistral Vibe、DeepSeek
+Harness、OpenCode、WorkBuddy 与 CodeBuddy Code；子 agent 会话折叠在发起它的会话下。
 
 harness 在项目之外开启的会话——Codex 放在「Folder for chats outside projects」里的
 对话、Claude Desktop 的 scratch workspace、AntiGravity 的「Outside of Project」
@@ -357,11 +360,12 @@ API Key 发到 `dot.mindreset.tech`，由那边画到你的设备上。在你填
 | ChatGPT | 同一卡片展示 Codex 订阅窗口、Spark、绘图、Deep Research 剩余额度与 Chat 模型历史估算；OpenAI 状态；[配置说明](docs/chatgpt-chat.md) | `~/.codex/sessions/**/*.jsonl`；已保存的云端 Chat 历史用于消息计数（排除 Work） |
 | Claude Code / Cowork | 5 Hours、Weekly、按模型的周窗口、Anthropic 状态 | `~/.claude/projects/**/*.jsonl`，以及 Claude.app 的 Cowork transcript |
 | Gemini + AntiGravity | Gemini Web 配额、本地 AntiGravity Language Server 配额 | 本地 Gemini / AntiGravity 用量记录 |
-| Grok + Cursor | Grok 配额、Cursor Models 与 Other Models、Grok Bot 周配额、SpaceXAI + Cursor 状态 | 本地 Grok 记录、Cursor 账户用量事件；Grok Bot 仅显示配额 |
+| Grok + Cursor | Grok 配额、Cursor Models 与 Other Models、Grok Bot 周配额、SpaceXAI + Cursor 状态 | 本地 Grok 记录、Cursor 账户用量事件；Cursor 会话来自 `~/.cursor/chats` 与 `~/.cursor/projects/*/agent-transcripts` 下的 agent transcript；Grok Bot 仅显示配额 |
 | Devin | Cognition 的 Daily 与 Weekly 窗口，来自 `devin` CLI 的套餐缓存；Devin 状态 | `~/.local/share/devin/cli/sessions.db`（CLI 与 Devin 桌面 app 共用），按模型计价 |
-| Mistral Vibe | Mistral AI 的 Monthly 窗口，来自 console.mistral.ai 的浏览器会话；Mistral 状态 | `~/.vibe/logs/session/*/meta.json`，按 Mistral API 单价折算 |
+| Mistral Vibe | Mistral AI 的 Monthly 窗口，来自 console.mistral.ai 的浏览器会话；Mistral 状态 | `~/.vibe/logs/session/*/meta.json`，按 Mistral API 单价折算；Vibe 3.1 的统一存储（`~/.vibe/logs/session/unified/`）作为只读会话 |
 | Muse Code | Meta AI 的 5 Hours 与 Weekly 窗口，macOS 允许后读取 `muse` CLI 的登录信息；Meta Model API 状态 | `~/.local/share/muse/sessions/**/session.jsonl` —— token 用量，成本按 Meta API 单价折算（订阅本身不按 token 计费） |
 | Muse | Meta AI 的 Weekly 窗口与套餐，来自 muse.ai 的浏览器会话，调用网页自身的订阅请求（其随部署变化的 id 从 muse.ai 的公开脚本中自动发现并缓存）；没有公开状态页 | Muse.app 缓存的主聊天（`~/Library/Caches/ConversationCache/hatch-*.json`），作为只读会话 —— 不含模型与 token 数，因此没有成本 |
+| DeepSeek Harness、OpenCode、WorkBuddy、CodeBuddy Code | 不跟踪额度 | 仅会话，只读：`~/.dsh/sessions`（`dsh` CLI 与 app）、`~/.local/share/opencode/opencode.db`、`~/.workbuddy` / `~/.workbuddy-ai` / `~/.codebuddy`——暂不统计用量与成本 |
 | Misc Providers | 各服务商自己的 Coding/Token Plan 接口 | 除非 Adapter 能取得本地用量，否则仅显示额度 |
 
 服务商的接口随时可能变化。Vibe Bar 会明确显示刷新错误，保留上一次成功的快照，

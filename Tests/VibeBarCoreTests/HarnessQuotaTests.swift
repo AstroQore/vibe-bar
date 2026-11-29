@@ -15,7 +15,7 @@ final class HarnessQuotaTests: XCTestCase {
     }
 
     func testEachHarnessMapsToItsQuotaToolAndCompany() {
-        let expected: [Harness: (ToolType, ToolType)] = [
+        let expected: [Harness: (ToolType?, ToolType?)] = [
             .codex:        (.codex, .codex),
             .chatgptWork:  (.codex, .codex),
             .claudeCode:   (.claude, .claude),
@@ -33,7 +33,12 @@ final class HarnessQuotaTests: XCTestCase {
             // company.
             .museAgent:    (.museAgent, .muse),
             .devin:        (.devin, .devin),
-            .mistralVibe:  (.mistralVibe, .mistralVibe)
+            .mistralVibe:  (.mistralVibe, .mistralVibe),
+            // Session-only harnesses: listed and searchable, no quota claimed.
+            .deepSeekHarness: (nil, nil),
+            .openCode:     (nil, nil),
+            .workBuddy:    (nil, nil),
+            .codeBuddy:    (nil, nil)
         ]
         XCTAssertEqual(expected.count, Harness.allCases.count)
         for harness in Harness.allCases {
@@ -52,6 +57,29 @@ final class HarnessQuotaTests: XCTestCase {
         XCTAssertEqual(Harness.museAgent.displayName, "Muse")
         XCTAssertEqual(Harness.devin.companyName, "Cognition")
         XCTAssertEqual(Harness.mistralVibe.companyName, "Mistral AI")
+        XCTAssertEqual(Harness.deepSeekHarness.companyName, "DeepSeek")
+        XCTAssertEqual(Harness.openCode.companyName, "OpenCode")
+        XCTAssertEqual(Harness.workBuddy.companyName, "Tencent")
+        XCTAssertEqual(Harness.codeBuddy.companyName, "Tencent")
+    }
+
+    /// The four harnesses kit 0.14 added have sessions but no quota tool, and
+    /// nothing on the quota or usage axis may pick them up by accident.
+    func testSessionOnlyHarnessesStayOffTheQuotaAxis() {
+        let sessionOnly: [Harness] = [.deepSeekHarness, .openCode, .workBuddy, .codeBuddy]
+        XCTAssertEqual(Harness.allCases.filter(\.isSessionOnly), sessionOnly)
+        for tool in ToolType.allCases {
+            XCTAssertTrue(
+                Set(Harness.harnesses(forCompany: tool)).isDisjoint(with: sessionOnly),
+                "\(tool) must not claim a session-only harness"
+            )
+            if let harness = Harness.defaultHarness(for: tool) {
+                XCTAssertFalse(harness.isSessionOnly, "\(tool) backfills into a session-only harness")
+            }
+        }
+        // A usage filter naming only session-only harnesses narrows to no tool.
+        XCTAssertEqual(UsageEventLedger.floorCheckTools(tools: nil, harnesses: sessionOnly), [])
+        XCTAssertEqual(UsageEventLedger.floorCheckTools(tools: nil, harnesses: [.openCode, .claudeCode]), [.claude])
     }
 
     /// Every cost-aware tool has a harness to attribute rows to. The one tool
@@ -115,7 +143,7 @@ final class HarnessQuotaTests: XCTestCase {
                 [.mistralVibe]
             ]
         )
-        XCTAssertEqual(groups.flatMap(\.harnesses), Harness.allCases)
+        XCTAssertEqual(groups.flatMap(\.harnesses), Harness.allCases.filter { !$0.isSessionOnly })
     }
 
     func testChipGroupsNarrowToTheHarnessesAPageKnowsAbout() {

@@ -368,6 +368,19 @@ enum Theme {
         }
     }
 
+    /// A harness's accent: its quota tool's where it has one, else the colour
+    /// its maker already owns in this table. DeepSeek is the one maker with no
+    /// `ToolType`, so it keeps a hue of its own here.
+    static func harnessAccent(for harness: Harness) -> Color {
+        if let tool = harness.quotaTool ?? harness.brandTool {
+            return providerAccent(for: tool)
+        }
+        switch harness {
+        case .workBuddy, .codeBuddy: return providerAccent(for: .tencentHunyuan)
+        default:                     return Color(red: 0.30, green: 0.42, blue: 0.98)  // deepseek blue
+        }
+    }
+
     private static var adaptiveNeutralAccent: Color {
         Color(
             nsColor: NSColor(name: nil) { appearance in

@@ -47,7 +47,8 @@ final class SessionDisplayTitleTests: XCTestCase {
     func testAntigravityPlaceholderFallsThrough() {
         let id = "6529ee47-1111-2222-3333-444455556666"
         let placeholder = "Conversation 6529ee47…"
-        XCTAssertEqual(SessionDisplayTitle.antigravityFallbackTitle(sessionID: id), placeholder)
+        XCTAssertEqual(SessionSummary.placeholderTitle(provider: .antigravity, sessionID: id), placeholder)
+        XCTAssertTrue(summary(.antigravity, id: id, title: placeholder).hasPlaceholderTitle)
         XCTAssertNil(SessionDisplayTitle.resolve(summary: summary(.antigravity, id: id, title: placeholder), listingTitle: nil))
         XCTAssertEqual(
             SessionDisplayTitle.resolve(summary: summary(.antigravity, id: id, title: placeholder, summary: "Fix the login flow"), listingTitle: nil),
@@ -61,6 +62,28 @@ final class SessionDisplayTitleTests: XCTestCase {
         // Another harness's identical words are its title.
         XCTAssertEqual(
             SessionDisplayTitle.resolve(summary: summary(.codex, id: id, title: placeholder), listingTitle: nil),
+            placeholder
+        )
+    }
+
+    func testCursorAgentPlaceholderFallsThrough() {
+        let id = "ef677032-aaaa-bbbb-cccc-ddddeeeeffff"
+        guard let placeholder = SessionSummary.placeholderTitle(provider: .cursor, sessionID: id) else {
+            return XCTFail("the kit names a Cursor placeholder")
+        }
+        XCTAssertNil(SessionDisplayTitle.resolve(summary: summary(.cursor, id: id, title: placeholder), listingTitle: nil))
+        XCTAssertEqual(
+            SessionDisplayTitle.resolve(summary: summary(.cursor, id: id, title: placeholder), listingTitle: "Parsed prompt"),
+            "Parsed prompt"
+        )
+        // The placeholder from the structure parse is skipped too.
+        XCTAssertEqual(
+            SessionDisplayTitle.resolve(summary: summary(.cursor, id: id, title: nil, summary: "Line"), listingTitle: placeholder),
+            "Line"
+        )
+        // New providers have no placeholder: their own words are the title.
+        XCTAssertEqual(
+            SessionDisplayTitle.resolve(summary: summary(.openCode, id: id, title: placeholder), listingTitle: nil),
             placeholder
         )
     }
