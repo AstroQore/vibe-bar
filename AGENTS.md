@@ -426,6 +426,7 @@ Vibe Bar persists derived data under the user's **real** home directory:
 ├── mini_window_geometry.json
 ├── session_structure.sqlite3   (derived turn/step outline + stats, see below)
 ├── session_activity.sqlite3    (derived tool / skill counts for the Usage page, see below)
+├── model_usage.json            (model layer's daily counts and last error category, § 7)
 └── mcp.sock          (socket, 0600, only while the app runs — see § 5.1)
 ```
 
@@ -1034,8 +1035,9 @@ capture against § 8 before committing it — a screenshot is source content.
   (`SkillReadScope` still refuses it), unless the user explicitly converts
   the skill to a copy. Managed skill mutations retain the Skills manager's
   allowlist and ownership checks above.
-- **E-ink displays are the one path that writes off this Mac.** Every
-  other feature reads the network and writes the local disk; this one
+- **E-ink displays are one of the two paths that write off this Mac** (the
+  other is the model layer, next bullet). Every other feature reads the
+  network and writes the local disk; this one
   sends the user's numbers *out* — the panel has no local API, so every
   slide is posted to `dot.mindreset.tech` with the user's key and
   rendered onto the device by the vendor's service. It is the only path
@@ -1139,6 +1141,63 @@ capture against § 8 before committing it — a screenshot is source content.
   preview is `EInkPreviewPlanner.planGroup` — the engine's own
   `EInkScreenGroupRenderer.boxes`. `EInkGroupLayoutTests` audits every
   template on both arrangements; `VIBEBAR_EINK_PNG_DIR` makes it draw them.
+- **The model layer is the other path that writes off this Mac.** It sends
+  text a feature chose to a model endpoint the user configured, so its
+  boundaries are as narrow as E-ink's and none of them is optional.
+  - *One code path.* `ModelGateway` (`Sources/VibeBarCore/Intelligence/`)
+    is the only thing that sends a request to a model endpoint, and it
+    reaches the network only through `URLSessionModelTransport`. The wire
+    clients (`HTTPGenerativeModelClient`, the `DecisionModelAdapter`s) are
+    built by the gateway and never by a caller; no other call site talks to
+    a model API, and nothing outside the gateway decides when a request is
+    sent. Callers get a `ModelResult` and must cope with `.unavailable`.
+  - *Off by default, four switches deep.* Nothing is sent until the user
+    turns `ModelEndpointSettings.enabled` on, configures an endpoint, routes
+    a use (`decision` / `generation`) to it, and permits the caller's
+    `ModelDataClass` (`metadataOnly`, `memoryNote`, `sessionExcerpt`, each
+    off by default). Every call names its `ModelCallPurpose` (purpose and
+    data class) and is refused, unsent, when the class is not permitted.
+    Privacy mode (`CostDataSettings.privacyModeEnabled`) and demo mode stop
+    every request, connection tests included (demo mode simulates a test's
+    success). A day's request and token budgets and a concurrency limit are
+    enforced per HTTP request.
+  - *What is sent, and where.* Only the `system` / `user` text of a
+    `GenerationRequest`, or a `DecisionRequest`'s `state` and questions, plus
+    the model id and the protocol's fixed fields — to the base URL the user
+    typed, which `ModelEndpointURLPolicy` accepts only as `https`, or plain
+    `http` to `localhost` / `127.0.0.1` / `[::1]`, with no credentials, query
+    or fragment in it. No redirect is followed (same host or not), no cookie
+    is stored or sent, nothing is cached, the response is cut off past
+    `ModelResponseLimit.maxBytes` while it streams, and the `User-Agent` is
+    the bare `VibeBar` — no user name, path or host name in any header.
+    **Test Connection** sends one fixed sentence and no user data; it is the
+    only request that may be sent while the master switch is off.
+  - *Keys.* Every API key lives in the credential vault behind
+    `ModelEndpointCredentialStore` (service
+    `com.astroqore.VibeBar.model-endpoints`) and is read from it for each
+    request. `settings.json` holds only `apiKeyPresent`; a key is never
+    copied into `AppSettings`, written under `~/.vibebar/`, logged (not even
+    truncated), put in a URL, or carried by an error or MCP output.
+  - *Nothing about the content is kept.* Request and response bodies are
+    never written to disk or to a log. The gateway writes one `SafeLog.net`
+    line per call — purpose (sanitized), data class, provider kind, outcome
+    category, elapsed milliseconds, token count — and the one new file,
+    `~/.vibebar/model_usage.json` (`ModelUsageStateStore`, through
+    `VibeBarLocalStore`), holds today's request and token counts, budget
+    refusals and the last error's category, and is not rewritten when
+    nothing changed. `ModelCallError` carries categories, never a server
+    body.
+  - *Vendors are documented, not guessed.* Each adapter cites the vendor
+    page its request and response shapes come from (TypeSafe System One,
+    OpenAI Decisions, Gemini Decisions; OpenAI Chat Completions, Anthropic
+    Messages, Gemini `generateContent`), and tests hold fixtures copied from
+    those pages. A vendor whose contract cannot be confirmed gets the
+    `DecisionModelAdapter` extension point and nothing more. The generative
+    fallback approximates the three decision primitives and always reports
+    `calibrated == false`.
+  - *No MCP surface.* No MCP tool reaches the gateway. Widening what is sent
+    (a new data class, a new caller, a new kind of content) widens the
+    READMEs' privacy section in the same change.
 - **Performance.** Avoid `TimelineView(.periodic(...))` in deep view
   trees that may be eagerly instantiated; prefer scoping to the visible
   surface. The mini window's screen position is persisted to its own

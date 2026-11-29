@@ -243,6 +243,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
     /// drops the stored bodies on the next pass and leaves title / project /
     /// id search working.
     public var sessionBodyIndexingEnabled: Bool
+    /// The optional model-calling layer (`ModelGateway`). Its own top-level
+    /// key; off, empty and permitting nothing by default. Never holds a key.
+    public var modelEndpoints: ModelEndpointSettings = .default
 
     /// How many named arrangements one page may keep. Generous relative to the
     /// handful a menu stays usable with.
@@ -570,6 +573,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case skillsDefaultApps
         case skillsShowBuiltIn
         case mcpServer
+        case modelEndpoints
     }
 
     public init(from decoder: Decoder) throws {
@@ -823,6 +827,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.mcpServer =
             (try? c.decodeIfPresent(MCPServerSettings.self, forKey: .mcpServer))
             ?? Self.default.mcpServer
+        self.modelEndpoints =
+            (try? c.decodeIfPresent(ModelEndpointSettings.self, forKey: .modelEndpoints))
+            ?? .default
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -891,6 +898,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         try c.encode(skillsDefaultApps, forKey: .skillsDefaultApps)
         try c.encode(skillsShowBuiltIn, forKey: .skillsShowBuiltIn)
         try c.encode(mcpServer, forKey: .mcpServer)
+        try c.encode(modelEndpoints.sanitized, forKey: .modelEndpoints)
     }
 
     public func menuBarItem(_ kind: MenuBarItemKind) -> MenuBarItemSettings {

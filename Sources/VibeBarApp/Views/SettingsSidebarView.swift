@@ -25,6 +25,7 @@ struct SettingsSidebarView: View {
         .costData,
         .pricing,
         .mcp,
+        .models,
         .remote,
         .privacy,
         .menuBar,
