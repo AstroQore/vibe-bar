@@ -11,6 +11,19 @@ final class QuotaCacheWriterTests: XCTestCase {
         private let lock = NSLock()
         private var storage: [(accountId: String, plan: String?)] = []
         private var deletions: [String] = []
+        private var sweepCount = 0
+
+        func recordSweep() {
+            lock.lock()
+            sweepCount += 1
+            lock.unlock()
+        }
+
+        var sweeps: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return sweepCount
+        }
 
         func record(_ quota: AccountQuota) {
             lock.lock()
@@ -52,8 +65,24 @@ final class QuotaCacheWriterTests: XCTestCase {
         QuotaCacheWriter(
             throttleInterval: throttle,
             write: { recorder.record($0) },
-            remove: { recorder.recordDeletion($0) }
+            remove: { recorder.recordDeletion($0) },
+            // Never the real quota directory from a test.
+            sweepLeftovers: { recorder.recordSweep() }
         )
+    }
+
+    func testLeftoverSweepRunsOnceBeforeTheFirstWrite() async {
+        let recorder = Recorder()
+        let writer = makeWriter(recorder, throttle: 0)
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertEqual(recorder.sweeps, 0)
+
+        await writer.save(quota(plan: "first"), now: start)
+        await writer.save(quota(plan: "second"), now: start.addingTimeInterval(1))
+        await writer.save(quota(accountId: "acct-2", plan: "other"), now: start.addingTimeInterval(2))
+
+        XCTAssertEqual(recorder.sweeps, 1)
+        XCTAssertEqual(recorder.writes.count, 3)
     }
 
     func testFirstWritePerAccountLandsImmediately() async {

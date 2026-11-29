@@ -19,10 +19,16 @@ public enum QuotaFreshnessLabel {
     public struct Description: Equatable, Sendable {
         public let label: String
         public let help: String
+        /// The current failure is about the account, not the transport: the
+        /// numbers under this line are the last ones that account returned,
+        /// not its state now, and the user has to do something before they
+        /// move again. Cards draw it as the card's state, not as a footnote.
+        public let requiresAction: Bool
 
-        public init(label: String, help: String) {
+        public init(label: String, help: String, requiresAction: Bool = false) {
             self.label = label
             self.help = help
+            self.requiresAction = requiresAction
         }
     }
 
@@ -34,11 +40,14 @@ public enum QuotaFreshnessLabel {
     ///   - errorMessage: `QuotaError.userFacingMessage` for a failure that is
     ///     still current, or nil when the last attempt succeeded.
     ///   - staleAfter: how old successful data may get before it is stale.
+    ///   - errorRequiresAction: the failure is account-class
+    ///     (`QuotaError.isCredentialState`). Ignored without a failure.
     public static func describe(
         lastSuccessAt: Date?,
         lastAttemptAt: Date?,
         errorMessage: String?,
         staleAfter: TimeInterval,
+        errorRequiresAction: Bool = false,
         now: Date = Date()
     ) -> Description? {
         // Nothing has ever been tried for this account — the card shows its
@@ -68,7 +77,8 @@ public enum QuotaFreshnessLabel {
                     // theirs, so it is not translated here.
                     reason: shortened(failure)
                 ),
-                help: failure
+                help: failure,
+                requiresAction: errorRequiresAction
             )
         }
         guard let successAge else {
