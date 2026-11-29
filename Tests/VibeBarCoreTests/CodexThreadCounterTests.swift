@@ -535,7 +535,8 @@ final class CodexThreadCounterTests: XCTestCase {
 
         let rows = try ledgerRows(directory, "SELECT tool, fresh_input FROM usage_events ORDER BY fresh_input")
         XCTAssertEqual(rows, [["codex", "44"], ["codex", "111"], ["gemini", "222"]])
-        XCTAssertEqual(try ledgerRows(directory, "SELECT COUNT(*) FROM usage_events WHERE tool = 'gemini' AND source_key IS NOT NULL"), [["0"]])
+        // Gemini is replaced per source too, by its own file: untouched here.
+        XCTAssertEqual(try ledgerRows(directory, "SELECT COUNT(*) FROM usage_events WHERE tool = 'gemini' AND source_key IS NOT NULL"), [["1"]])
     }
 
     /// Rows stored before Codex rows carried their rollout's key cannot be

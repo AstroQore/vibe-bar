@@ -57,6 +57,16 @@ public struct UsageEventFileBatch: Sendable {
     public let mtime: Date
     public let size: Int64
     public let events: [PricedUsageEvent]
+    /// Stable identity of the source these events came from, when it is not
+    /// the file path itself: a Grok Build session directory, a Mistral Vibe
+    /// session. `nil` means the file is its own source. The usage ledger
+    /// replaces a source's rows as a set (see `UsageEventLedger.ingest`), so
+    /// this must survive the renames a harness performs on its own files.
+    public let sourceKey: String?
+    /// The scanner's retention cutoff for this pass: events before it were
+    /// left out on purpose, not because the source lost them. Source
+    /// replacement never deletes a stored row older than this.
+    public let retainedSince: Date?
 
     /// Sentinel `size` for a batch whose events came from a stale cache
     /// fallback rather than from the file on disk (the AntiGravity `.pb`
@@ -71,13 +81,17 @@ public struct UsageEventFileBatch: Sendable {
         filePath: String,
         mtime: Date,
         size: Int64,
-        events: [PricedUsageEvent]
+        events: [PricedUsageEvent],
+        sourceKey: String? = nil,
+        retainedSince: Date? = nil
     ) {
         self.tool = tool
         self.filePath = filePath
         self.mtime = mtime
         self.size = size
         self.events = events
+        self.sourceKey = sourceKey
+        self.retainedSince = retainedSince
     }
 }
 
@@ -88,4 +102,13 @@ public struct UsageEventFileBatch: Sendable {
 /// backfills from a warm scan cache on the very first pass.
 public protocol CostUsageEventSink: Sendable {
     func consume(_ batch: UsageEventFileBatch) async
+    /// Called once after a scan pass over `tool` returns. `complete` is true
+    /// only when the pass was not cancelled and every source it found could
+    /// be read — the condition a history rebuild waits for before it
+    /// replaces anything.
+    func scanPassFinished(tool: ToolType, complete: Bool) async
+}
+
+public extension CostUsageEventSink {
+    func scanPassFinished(tool: ToolType, complete: Bool) async {}
 }

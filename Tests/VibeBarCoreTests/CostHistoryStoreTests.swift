@@ -853,4 +853,106 @@ final class CostHistoryStoreTests: XCTestCase {
         let freshCodex = await fresh.history(for: .codex, days: nil, retentionDays: 30).days
         XCTAssertEqual(freshCodex.map(\.totalTokens), [90_000])
     }
+
+    // MARK: - Grok Build / Mistral Vibe / AntiGravity corrections (v4)
+
+    /// The first complete Grok scan after v4 replaces the whole retained
+    /// history it covers: reported days take the scan's value, a stored day
+    /// inside the span the logs cover that the scan found empty is removed,
+    /// and days before that span (logs gone) stay. Other tools stay.
+    func testGrokCorrectionReplacesWholeCoveredHistoryOnce() async throws {
+        let fixture = try codexCorrectionFixture("GrokCorrection", correctionVersion: 3, entries: [
+            ("grok", 200, 50, 5_000_000),   // before the logs: kept
+            ("grok", 120, 80, 8_000_000),   // replaced (lower)
+            ("grok", 60, 30, 3_000_000),    // covered, empty now: removed
+            ("grok", 2, 10, 1_000_000),     // replaced (higher)
+            ("codex", 60, 7, 70_000),
+            ("cursor", 60, 3, 30_000)
+        ])
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let today = fixture.today
+        let unlimited = CostDataSettings.unlimitedRetentionDays
+        let store = CostHistoryStore(fileURL: fixture.url)
+
+        _ = await store.mergeAndAugment(snapshot(
+            tool: .grok,
+            dailyHistory: [
+                DailyCostPoint(date: day(today, 120), costUSD: 20, totalTokens: 2_000_000),
+                DailyCostPoint(date: day(today, 2), costUSD: 40, totalTokens: 4_000_000)
+            ],
+            dailyModels: [:], now: Date()
+        ), retentionDays: unlimited)
+        await store.flushPendingWrites()
+
+        let grok = await store.history(for: .grok, days: nil, retentionDays: unlimited).days
+        XCTAssertEqual(grok.map(\.totalTokens), [5_000_000, 2_000_000, 4_000_000])
+        let codex = await store.history(for: .codex, days: nil, retentionDays: unlimited).days
+        XCTAssertEqual(codex.map(\.totalTokens), [70_000])
+        let cursor = await store.history(for: .cursor, days: nil, retentionDays: unlimited).days
+        XCTAssertEqual(cursor.map(\.totalTokens), [30_000])
+
+        // Once: the next scan max-merges again.
+        let reopened = CostHistoryStore(fileURL: fixture.url)
+        _ = await reopened.mergeAndAugment(snapshot(
+            tool: .grok,
+            dailyHistory: [DailyCostPoint(date: day(today, 2), costUSD: 1, totalTokens: 100)],
+            dailyModels: [:], now: Date()
+        ), retentionDays: unlimited)
+        let again = await reopened.history(for: .grok, days: nil, retentionDays: unlimited).days
+        XCTAssertEqual(again.map(\.totalTokens), [5_000_000, 2_000_000, 4_000_000])
+    }
+
+    /// An incomplete pass max-merges and leaves the correction pending.
+    func testIncompleteScanLeavesTheCorrectionPending() async throws {
+        let fixture = try codexCorrectionFixture("GrokCorrectionIncomplete", correctionVersion: 3, entries: [
+            ("grok", 2, 900, 9_000_000)
+        ])
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let today = fixture.today
+        let store = CostHistoryStore(fileURL: fixture.url)
+        let partial = snapshot(
+            tool: .grok,
+            dailyHistory: [DailyCostPoint(date: day(today, 2), costUSD: 1, totalTokens: 10_000)],
+            dailyModels: [:], now: Date()
+        )
+        _ = await store.mergeAndAugment(partial, retentionDays: 30, isComplete: false)
+        var grok = await store.history(for: .grok, days: nil, retentionDays: 30).days
+        XCTAssertEqual(grok.map(\.totalTokens), [9_000_000])
+        _ = await store.mergeAndAugment(partial, retentionDays: 30, isComplete: true)
+        grok = await store.history(for: .grok, days: nil, retentionDays: 30).days
+        XCTAssertEqual(grok.map(\.totalTokens), [10_000])
+    }
+
+    /// Mistral Vibe takes the same whole-history replacement; AntiGravity
+    /// replaces only its recent days, and a v2 file's AntiGravity days are
+    /// not dropped again.
+    func testMistralWholeAndAntigravityRecentCorrections() async throws {
+        let fixture = try codexCorrectionFixture("VibeAntigravityCorrection", correctionVersion: 3, entries: [
+            ("mistralVibe", 10, 5, 500_000),     // the session's start day: replaced
+            ("mistralVibe", 9, 5, 500_000),      // the old end-day copy: removed
+            ("antigravity", 3, 8, 800_000),      // doubled output: replaced
+            ("antigravity", 45, 8, 800_000)      // outside the window: kept
+        ])
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let today = fixture.today
+        let unlimited = CostDataSettings.unlimitedRetentionDays
+        let store = CostHistoryStore(fileURL: fixture.url)
+        _ = await store.mergeAndAugment(snapshot(
+            tool: .mistralVibe,
+            dailyHistory: [DailyCostPoint(date: day(today, 10), costUSD: 5, totalTokens: 500_000)],
+            dailyModels: [:], now: Date()
+        ), retentionDays: unlimited)
+        _ = await store.mergeAndAugment(snapshot(
+            tool: .antigravity,
+            dailyHistory: [
+                DailyCostPoint(date: day(today, 45), costUSD: 1, totalTokens: 100_000),
+                DailyCostPoint(date: day(today, 3), costUSD: 4, totalTokens: 450_000)
+            ],
+            dailyModels: [:], now: Date()
+        ), retentionDays: unlimited)
+        let vibe = await store.history(for: .mistralVibe, days: nil, retentionDays: unlimited).days
+        XCTAssertEqual(vibe.map(\.totalTokens), [500_000])
+        let antigravity = await store.history(for: .antigravity, days: nil, retentionDays: unlimited).days
+        XCTAssertEqual(antigravity.map(\.totalTokens), [800_000, 450_000])
+    }
 }

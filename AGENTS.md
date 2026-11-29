@@ -1491,7 +1491,7 @@ display names). The mapping from a harness onto the quota axis —
 | Claude Cowork | Anthropic  | `…/Application Support/Claude/local-agent-mode-sessions/**/.claude/projects` |
 | Gemini CLI    | Google AI  | `~/.gemini/tmp/*/chats/session-*.jsonl`, telemetry log |
 | AntiGravity   | Google AI  | `~/.gemini/antigravity{,-cli,-ide}/conversations`    |
-| Grok Build    | SpaceXAI   | `~/.grok/sessions/**/updates.jsonl`                  |
+| Grok Build    | SpaceXAI   | `~/.grok/sessions/**/updates.jsonl` — usage from each `turn_completed`'s `usage.modelUsage`, cost from its `costUsdTicks` |
 | Cursor        | SpaceXAI   | `~/.cursor/chats/**/store.db` for sessions; dashboard events for cost |
 | Grok Bot      | SpaceXAI   | `~/Library/Application Support/Grok Bot/sand-client-persistence` — sessions only; quota rides in on Cursor's `grok_bot_weekly` bucket |
 | Muse Code     | Meta AI    | `~/.local/share/muse/sessions/YYYY/MM/DD/<id>/session.jsonl`, plus `<id>/subagent/*` for reminder children |
@@ -1529,13 +1529,13 @@ Sessions page; "Delete" is § 5's read-only rule.
 | Claude Cowork | ✅ `message.model`                 | ✅ local JSONL            | ✅ `ClaudeCoworkSessionAdapter` | ❌ Claude.app's container |
 | Gemini CLI    | ⚠️ newer vintages only             | ✅ telemetry + chat JSONL | ✅ `GeminiSessionAdapter`    | ✅ |
 | AntiGravity   | ✅ `gen_metadata` turn             | ✅ conversation databases | ✅ `AntigravitySessionAdapter` | ❌ live WAL handles |
-| Grok Build    | ✅ `current_model_id`              | ✅ local session state    | ✅ `GrokSessionAdapter`      | ✅ |
+| Grok Build    | ✅ `current_model_id`              | ✅ per turn and model, Grok's own cost | ✅ `GrokSessionAdapter`      | ✅ |
 | Cursor        | ⚠️ when a turn recorded one        | ☁️ dashboard events only  | ✅ `CursorSessionAdapter`    | ❌ store stays open |
 | Grok Bot      | ❌ never recorded locally          | ❌ cloud-only             | ✅ `GrokBotSessionAdapter`, read-only | ❌ the app's own cloud cache |
 | Muse Code     | ✅ `model_completed.model`         | ✅ local logs, API rates  | ✅ `MuseSessionAdapter`, read-only | ❌ the CLI indexes and locks it |
 | Muse          | ❌ never recorded locally          | ❌ no tokens in the cache | ✅ `MuseAgentSessionAdapter`, read-only | ❌ the app's own cache |
 | Devin         | ✅ `metadata.generation_model`     | ✅ per response, by model | ✅ `DevinSessionAdapter`, read-only | ❌ rows in another app's live database |
-| Mistral Vibe  | ⚠️ the session's last model only   | ✅ per session, API rates | ✅ `MistralVibeSessionAdapter`, read-only | ❌ |
+| Mistral Vibe  | ⚠️ the session's last model only   | ⚠️ per session (no per-turn usage in the log), dated at its start, API rates | ✅ `MistralVibeSessionAdapter`, read-only | ❌ |
 
 Where a ⚠️ appears the log genuinely does not carry the value — an aborted
 Cursor conversation records no `modelName` at all, and old Gemini CLI
@@ -2319,6 +2319,74 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
   `historyCorrectionVersion` 3. Days already folded into ledger rollups
   or older than the window keep their old values: nothing is left to
   recompute them from.
+- **The ledger replaces rows per source.** Every local harness except
+  Claude is in `UsageEventLedger.sourceReplacedTools`: each row carries
+  its source's stable identity in `source_key` (Codex: the rollout's
+  canonical path; Grok Build: the session id; Mistral Vibe: the session
+  directory's name; Devin: each session of the one database; AntiGravity,
+  Muse Code and Gemini CLI: the file — the telemetry log and each chat
+  file are separate sources), and after a source's batch is written,
+  `deleteSourceRowsMissing` deletes that source's rows the batch no
+  longer produced. It is scoped to the batch's tool and sources, to rows
+  above the detail floor, and never reaches a row older than the
+  scanner's retention cutoff (`UsageEventFileBatch.retainedSince`); it
+  runs in the ingest transaction and looks rows up through the partial
+  index `usage_events_source_idx (tool, source_key) WHERE source_key IS
+  NOT NULL`, built off the main thread in `optimizeStorage`. Unchanged
+  rows keep their ids. So a parser correction replaces the rows it got
+  wrong instead of adding to them — a new scanner must give its batches a
+  source identity that survives the harness's own renames, and a scanner
+  that cannot read a source must emit nothing for it (an empty batch says
+  "this source is now empty"). Claude keeps its (session, message,
+  request) key; Cursor keeps its per-event `cursor-event-v1` identity,
+  because its batch is a window of an account ledger, not a whole source.
+- **Grok Build usage is `turn_completed.usage`, never `_meta.totalTokens`.**
+  `_meta.totalTokens` is the context size at a model call: it falls back
+  whenever the session compacts, and differencing it (the old rule)
+  counted context re-sends as usage, missed the cache split, and read
+  the `turn_completed` line — `_meta` without `totalTokens` — as a zero.
+  Each `turn_completed` is the turn's own total: one event per model in
+  `modelUsage`; `inputTokens` holds the cache reads and writes, so fresh
+  input is what is left; `outputTokens` already holds the reasoning. A
+  repeated `(eventId, model)` counts once, and a fork counts only lines
+  from its `summary.json` `created_at` on. The cost is Grok's own
+  `costUsdTicks` (1e-10 USD), stored with `cost_source = 'reported'` and
+  never repriced; only a turn without it is priced from the table. A
+  turn that errored has no `usage` and costs nothing. Logs from before
+  Grok CLI wrote usage on `turn_completed` count nothing.
+- **AntiGravity's `.db` fields are a split, not addends.** Field 3 is the
+  whole output with the thinking in it — fields 9 and 10 are its
+  reasoning and visible parts — and field 5 is the request's own cache
+  read (it falls back to 0), not a running pool. Output is field 3 alone
+  (9 + 10 only when 3 is missing); cache read is field 5 as it stands
+  (`antigravityDBParserVersion` 4).
+- **Mistral Vibe has no per-turn usage.** `meta.json` holds running
+  session totals and `messages.jsonl` neither usage nor timestamps, so a
+  session is one event, replaced as a set, dated at its `start_time` —
+  the one date that does not move as the session grows. Dated at its
+  last save, a session that crossed midnight moved days and the cost
+  history's max-merge kept both.
+- **Corrections of this release, and their markers.** Scan cache:
+  `grokParserVersion` and `mistralVibeParserVersion` (both in the
+  per-tool `parserVersion` slot) and `antigravityDBParserVersion` 4
+  re-read only their tool, stamped after a complete pass with nothing
+  unreadable. Ledger, each in its own transaction on the actor before
+  the first ingest: `grok_turn_usage_v1`, `mistral_vibe_session_v1` and
+  `antigravity_fields_v1` drop the tool's rows without `source_key` and
+  its fingerprints; `source_key_backfill_v1:{muse,devin,gemini}` drop
+  only fingerprints, so their rows adopt a source in place. Grok and
+  Mistral Vibe also set `rollup_rebuild_pending:<tool>` when they have
+  rollups: until a complete pass (`CostUsageEventSink.scanPassFinished`
+  with every batch ingested) the tool's detail is not folded, events on
+  folded days are staged per source in `usage_rollup_rebuild`, and then
+  each day the logs still cover replaces its rollups; days no log covers
+  keep theirs. `cost_history.json` `historyCorrectionVersion` 4 replaces
+  Grok's and Mistral Vibe's whole retained history on their first
+  complete scan (`pendingFullHistoryReplacements`: reported days replace,
+  covered days found empty are removed, days before the logs stay) and
+  AntiGravity's recent days (`pendingRecentDayReplacements`). An
+  incomplete pass (`CostUsageScanner.scanPass` → `isComplete`) leaves
+  every correction pending.
 - **Avoid `TimelineView(.periodic(...))` in deep view trees** that may
   be eagerly instantiated. Scope live timers to the visible surface.
 - **New persistent state** goes through `VibeBarLocalStore` and lives

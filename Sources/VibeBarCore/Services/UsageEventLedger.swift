@@ -49,20 +49,31 @@ public enum UsageLedgerError: Error, Sendable {
 /// - **Gemini** — both the OTLP and chat-history parsers store
 ///   `max(0, rawInput - cached)` in `input` and `cached` in `cache`;
 ///   `cacheCreation` is never set.
-/// - **Grok** — the session total is split 70/30 into `input`/`output`
-///   with `cache = 0`; no cache columns exist in the source at all.
-/// - **AntiGravity** — the `.db` decoder stores this turn's cache-read
-///   increment in `cache` and leaves `cacheCreation` nil (the protobuf has
-///   no cache-creation field); the `.pb` RPC fallback has no cache data at
+/// - **Grok** — one row per model of each `turn_completed`: `input` is the
+///   prompt minus cache reads and writes, `cache` is reads + writes and
+///   `cacheCreation` the writes; the cost is Grok's own `costUsdTicks`
+///   (`cost_source = 'reported'`) when the turn carries it.
+/// - **AntiGravity** — the `.db` decoder stores the request's fresh prompt
+///   (field 2) in `input`, its own cache read (field 5) in `cache`, and
+///   leaves `cacheCreation` nil; the `.pb` RPC fallback has no cache data at
 ///   all and stores `0`.
 /// - **Cursor** — dashboard rows report fresh input, cache writes, cache reads,
 ///   output, and authoritative metered cents independently. The fetcher keeps
 ///   those token columns non-overlapping and records them under `.grok`, so the
 ///   Workbench final total matches the combined SpaceXAI cost card.
 ///
-/// So `cache_creation` is non-zero for Claude and Cursor when their sources
-/// report writes, and the three columns sum to the real token count without
-/// double counting anywhere.
+/// So `cache_creation` is non-zero for Claude, Grok and Cursor when their
+/// sources report writes, and the three columns sum to the real token count
+/// without double counting anywhere.
+///
+/// # Source replacement
+///
+/// Every local harness except Claude has its rows replaced per source:
+/// each row carries its source's stable identity in `source_key`, and after
+/// a source's batch is written, the rows of that source the batch no longer
+/// produced are deleted (`deleteSourceRowsMissing`). A parser correction
+/// therefore replaces the rows it got wrong instead of adding to them. See
+/// `sourceReplacedTools` for the members and their keys.
 public actor UsageEventLedger: CostUsageEventSink {
     private var database: OpaquePointer?
     /// In-process change token for cheap view-model cache invalidation. It
@@ -112,6 +123,12 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// `migrateAntigravityRelativeClockReingest`.
     static let antigravityReclockKey = "antigravity_reclock_v1"
     static let codexCostingTierKey = "codex_costing_tier_v1"
+    /// `cost_source` of a row whose cost the harness reported itself. Such a
+    /// cost is a fact, not a price-table estimate: repricing leaves it alone.
+    static let reportedCostSource = "reported"
+    /// Marks a tool whose rollups the next complete scan rebuilds; see
+    /// `finishRollupRebuildIfPending`.
+    static let rollupRebuildPendingPrefix = "rollup_rebuild_pending:"
     private static let pricingRevisionKey = "pricing_revision"
     /// Row count at the last `ANALYZE`. See `refreshStatisticsIfStale`.
     private static let analyzeRowCountKey = "analyze_rows"
@@ -174,7 +191,9 @@ public actor UsageEventLedger: CostUsageEventSink {
         guard !didOptimizeStorage, let database else { return }
         didOptimizeStorage = true
         _ = sqlite3_exec(database, Self.harnessIndexSQL, nil, nil, nil)
-        _ = sqlite3_exec(database, Self.codexSourceIndexSQL, nil, nil, nil)
+        _ = sqlite3_exec(database, Self.sourceIndexSQL, nil, nil, nil)
+        // Superseded by the general source index above (branch builds only).
+        _ = sqlite3_exec(database, "DROP INDEX IF EXISTS usage_events_codex_source_idx", nil, nil, nil)
         Self.refreshStatisticsIfStale(database)
         Self.reclaimFreePages(database)
     }
@@ -281,7 +300,8 @@ public actor UsageEventLedger: CostUsageEventSink {
                 source_key TEXT,
                 dedupe_key TEXT NOT NULL UNIQUE,
                 duration_ms INTEGER,
-                first_token_ms INTEGER
+                first_token_ms INTEGER,
+                cost_source TEXT
             );
             CREATE INDEX IF NOT EXISTS usage_events_tool_ts_idx ON usage_events(tool, ts);
             CREATE INDEX IF NOT EXISTS usage_events_ts_id_idx ON usage_events(ts DESC, id DESC);
@@ -309,8 +329,33 @@ public actor UsageEventLedger: CostUsageEventSink {
                 size INTEGER NOT NULL,
                 PRIMARY KEY(tool, file_key)
             );
+            CREATE TABLE IF NOT EXISTS usage_rollup_rebuild (
+                tool TEXT NOT NULL,
+                source_key TEXT NOT NULL,
+                day TEXT NOT NULL,
+                harness TEXT NOT NULL DEFAULT '',
+                model TEXT NOT NULL,
+                requests INTEGER NOT NULL DEFAULT 0,
+                fresh_input INTEGER NOT NULL DEFAULT 0,
+                output INTEGER NOT NULL DEFAULT 0,
+                cache_read INTEGER NOT NULL DEFAULT 0,
+                cache_creation INTEGER NOT NULL DEFAULT 0,
+                cost_micros INTEGER NOT NULL DEFAULT 0,
+                unpriced INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(tool, source_key, day, harness, model)
+            );
             """
         guard sqlite3_exec(database, schema, nil, nil, nil) == SQLITE_OK else {
+            throw UsageLedgerError.open
+        }
+        // `cost_source` is nullable and detail-only; adding it is a schema
+        // edit SQLite does without touching a row, so it needs no version
+        // bump and no re-ingest.
+        guard let hasCostSource = hasColumn(database, table: "usage_events", column: "cost_source") else {
+            throw UsageLedgerError.open
+        }
+        if !hasCostSource,
+           sqlite3_exec(database, "ALTER TABLE usage_events ADD COLUMN cost_source TEXT", nil, nil, nil) != SQLITE_OK {
             throw UsageLedgerError.open
         }
         // Harness first: the Cursor migration below writes `usage_daily_rollups`
@@ -774,12 +819,16 @@ public actor UsageEventLedger: CostUsageEventSink {
             ON usage_events(harness, ts DESC, id DESC)
         """
 
-    /// `deleteCodexRowsMissing` looks a rollout's rows up after every Codex
-    /// batch. Partial, so only Codex rows pay for it; built here rather than
-    /// in `initialize` for the same launch-time reason as the harness index.
-    private static let codexSourceIndexSQL = """
-        CREATE INDEX IF NOT EXISTS usage_events_codex_source_idx
-            ON usage_events(source_key) WHERE tool = 'codex'
+    /// `deleteSourceRowsMissing` looks a source's rows up after every batch
+    /// of a source-replaced tool, as `tool = ? AND source_key = ?`. Partial
+    /// on `source_key IS NOT NULL` (which that equality implies, so SQLite
+    /// uses it): rows without a source — the pre-replacement ones — cost it
+    /// nothing. Built in `optimizeStorage` rather than in `initialize` for
+    /// the same launch-time reason as the harness index; `ingest` makes sure
+    /// it exists before the first lookup.
+    private static let sourceIndexSQL = """
+        CREATE INDEX IF NOT EXISTS usage_events_source_idx
+            ON usage_events(tool, source_key) WHERE source_key IS NOT NULL
         """
 
     /// Rebuild `sqlite_stat1` when the table's magnitude has moved.
@@ -875,12 +924,49 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// corrupt database must never take the scan (or the popover) down with
     /// it. The next refresh retries the same batch.
     public func consume(_ batch: UsageEventFileBatch) async {
-        try? ingest(batch)
+        do {
+            try ingest(batch)
+        } catch {
+            // Remembered until the pass ends: a rebuild must not take a
+            // pass whose batch never landed as complete.
+            passIngestFailures.insert(batch.tool)
+        }
+    }
+
+    /// `CostUsageEventSink` conformance: the scanner finished a pass over
+    /// `tool`. A complete pass whose every batch was ingested finishes a
+    /// pending rollup rebuild; see `finishRollupRebuildIfPending`.
+    public func scanPassFinished(tool: ToolType, complete: Bool) async {
+        let failed = passIngestFailures.remove(tool) != nil
+        guard complete, !failed else { return }
+        try? finishRollupRebuildIfPending(tool)
     }
 
     public func contentRevision() -> UInt64 {
         contentRevisionValue
     }
+
+    /// Tools whose rows are replaced per source, and what their source is.
+    /// A row's `source_key` is `event.sourceKey` when the scanner set one,
+    /// else the batch's `sourceKey`, else the file's own key:
+    ///
+    /// - Codex — the rollout's canonical path (`.jsonl` and its `.zst`).
+    /// - Grok Build — the session (`CostUsageScanner.grokSourceKey`).
+    /// - Mistral Vibe — the session directory (`mistralVibeSourceKey`).
+    /// - Devin — each session in the one database (`devinSourceKey`).
+    /// - AntiGravity, Muse Code, Gemini CLI — the file: each `.db` / `.pb`
+    ///   conversation, each `session.jsonl`, the telemetry log and each chat
+    ///   file are sources of their own.
+    ///
+    /// Claude is not one of them: its rows are keyed by (session, message,
+    /// request), which already upserts a re-read request in place, and a
+    /// request copied into a subagent transcript is the same row as the
+    /// parent's. Cursor is not either: its batch is a window of an account
+    /// ledger, not a whole source, and each of its events carries its own
+    /// identity (`cursor-event-v1`), revised in place.
+    static let sourceReplacedTools: Set<ToolType> = [
+        .codex, .grok, .mistralVibe, .devin, .antigravity, .muse, .gemini
+    ]
 
     /// Throwing form of `consume`, for tests and for callers that want to
     /// see ingest failures.
@@ -891,17 +977,24 @@ public actor UsageEventLedger: CostUsageEventSink {
         // so the renamed file must upsert the rows it already produced
         // rather than insert a second copy of every request.
         let fileKey = CostUsageScanCache.entryKey(for: CodexRolloutFile.canonicalPath(batch.filePath))
-        try reingestCodexForThreadCounterIfNeeded()
+        try runReingestMigrationsIfNeeded()
+        // Source replacement looks rows up by source; never without its index.
+        optimizeStorage()
         if let stored = try storedFingerprint(tool: batch.tool, fileKey: fileKey),
            stored.size == batch.size,
            abs(stored.mtime - batch.mtime.timeIntervalSince1970) <= 1.0 {
             return
         }
         let floor = try detailFloorDay(for: batch.tool)
-        // A Codex rollout's rows are replaced as a set: see
-        // `deleteCodexRowsMissing`.
-        let replacesFileRows = batch.tool == .codex
+        let replacesSourceRows = Self.sourceReplacedTools.contains(batch.tool)
+        let batchSource = batch.sourceKey ?? fileKey
+        // While a rollup rebuild is pending, the events below the floor —
+        // the days already folded into rollups — are collected per source
+        // instead of being dropped.
+        let stagesRollups = try replacesSourceRows && isRollupRebuildPending(batch.tool)
+        var coveredSources: Set<String> = replacesSourceRows ? [batchSource] : []
         var writtenKeys: Set<String> = []
+        var staged: [StagedRollupKey: StagedRollup] = [:]
         try execute("BEGIN IMMEDIATE")
         do {
             let statement = try prepare(Self.insertEventSQL)
@@ -916,19 +1009,38 @@ public actor UsageEventLedger: CostUsageEventSink {
                 if Task.isCancelled { throw CancellationError() }
                 let event = priced.event
                 let day = dayString(for: event.date)
-                // Below the floor the detail rows have already been folded
-                // into `usage_daily_rollups`; re-inserting them would double
-                // count every historical day on the next full re-scan.
-                if let floor, day <= floor { continue }
+                let sourceKey = replacesSourceRows ? (event.sourceKey ?? batchSource) : event.sourceKey
+                if replacesSourceRows, let sourceKey { coveredSources.insert(sourceKey) }
                 let cacheCreation = Int64(max(0, event.cacheCreation ?? 0))
                 let cacheRead = max(0, Int64(event.cache) - cacheCreation)
                 let freshInput = Int64(max(0, event.input))
                 let output = Int64(max(0, event.output))
+                // A scanner that could not name the harness still gets the
+                // tool's default, so the column is uniform from the first
+                // ingest and queries never have to special-case NULL.
+                let harness = event.harness ?? Harness.defaultHarness(for: batch.tool)
+                // Below the floor the detail rows have already been folded
+                // into `usage_daily_rollups`; re-inserting them would double
+                // count every historical day on the next full re-scan.
+                if let floor, day <= floor {
+                    if stagesRollups, let sourceKey {
+                        let key = StagedRollupKey(
+                            source: sourceKey, day: day,
+                            harness: harness?.rawValue ?? "", model: event.model
+                        )
+                        staged[key, default: StagedRollup()].add(
+                            freshInput: freshInput, output: output, cacheRead: cacheRead,
+                            cacheCreation: cacheCreation, costMicros: priced.costMicros
+                        )
+                    }
+                    continue
+                }
                 let timestamp = Int64(event.date.timeIntervalSince1970.rounded(.down))
                 let key = dedupeKey(
                     event: event,
                     tool: batch.tool,
                     fileKey: fileKey,
+                    sourceKey: sourceKey,
                     index: index,
                     timestamp: timestamp,
                     freshInput: freshInput,
@@ -936,12 +1048,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                     cacheRead: cacheRead,
                     cacheCreation: cacheCreation
                 )
-                // A scanner that could not name the harness still gets the
-                // tool's default, so the column is uniform from the first
-                // ingest and queries never have to special-case NULL.
-                let harness = event.harness ?? Harness.defaultHarness(for: batch.tool)
-                let sourceKey = event.sourceKey ?? (replacesFileRows ? fileKey : nil)
-                if replacesFileRows { writtenKeys.insert(key) }
+                if replacesSourceRows { writtenKeys.insert(key) }
                 let bindings: [Binding] = [
                     .text(batch.tool.rawValue),
                     .integer(timestamp),
@@ -963,7 +1070,8 @@ public actor UsageEventLedger: CostUsageEventSink {
                     sourceKey.map(Binding.text) ?? .null,
                     .text(key),
                     event.durationMs.map(Binding.integer) ?? .null,
-                    event.firstTokenMs.map(Binding.integer) ?? .null
+                    event.firstTokenMs.map(Binding.integer) ?? .null,
+                    event.reportedCostUSD == nil ? .null : .text(Self.reportedCostSource)
                 ]
                 sqlite3_reset(statement)
                 sqlite3_clear_bindings(statement)
@@ -974,8 +1082,17 @@ public actor UsageEventLedger: CostUsageEventSink {
                     throw UsageLedgerError.statement
                 }
             }
-            if replacesFileRows {
-                try deleteCodexRowsMissing(from: writtenKeys, fileKey: fileKey, aboveFloor: floor)
+            if replacesSourceRows {
+                try deleteSourceRowsMissing(
+                    from: writtenKeys,
+                    tool: batch.tool,
+                    sources: coveredSources,
+                    aboveFloor: floor,
+                    retainedSince: batch.retainedSince
+                )
+                if stagesRollups {
+                    try replaceStagedRollups(staged, tool: batch.tool, sources: coveredSources)
+                }
             }
             try run(
                 """
@@ -1022,9 +1139,14 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// key really are duplicate copies of one request, and the preference
     /// order below must stay the only thing that decides between them.
     ///
-    /// A Codex row also takes the incoming `source_key`, so a row written
-    /// before Codex rows carried their rollout's key adopts it and becomes
-    /// reachable by `deleteCodexRowsMissing`.
+    /// An `f:` row also takes the incoming `source_key`, so a row written
+    /// before its tool's rows carried their source adopts it and becomes
+    /// reachable by `deleteSourceRowsMissing`.
+    ///
+    /// The content clause makes an id-keyed `f:` row (Grok's: the key does
+    /// not encode the tokens) take a re-read of the same source whose
+    /// numbers changed. A row whose numbers did not change is left as it is,
+    /// so an unchanged re-read writes nothing.
     ///
     /// The timing clause is the v5 backfill (`migrateTimingColumns`): a row
     /// re-read from the *same* source whose request timing differs — it had
@@ -1035,8 +1157,9 @@ public actor UsageEventLedger: CostUsageEventSink {
         INSERT INTO usage_events(
                tool, ts, day, model, harness, project, fresh_input, output, cache_read, cache_creation,
                cost_micros, session_id, message_id, request_id, service_tier,
-               is_sidechain, path_role, source_key, dedupe_key, duration_ms, first_token_ms
-           ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               is_sidechain, path_role, source_key, dedupe_key, duration_ms, first_token_ms,
+               cost_source
+           ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(dedupe_key) DO UPDATE SET
                tool = excluded.tool,
                ts = excluded.ts,
@@ -1057,7 +1180,8 @@ public actor UsageEventLedger: CostUsageEventSink {
                path_role = excluded.path_role,
                source_key = excluded.source_key,
                duration_ms = excluded.duration_ms,
-               first_token_ms = excluded.first_token_ms
+               first_token_ms = excluded.first_token_ms,
+               cost_source = excluded.cost_source
            WHERE
                (
                    excluded.tool = 'cursor'
@@ -1074,9 +1198,22 @@ public actor UsageEventLedger: CostUsageEventSink {
                    AND excluded.service_tier IS NOT usage_events.service_tier
                )
             OR (
-                   excluded.tool = 'codex'
-                   AND excluded.dedupe_key LIKE 'f:%'
+                   excluded.dedupe_key LIKE 'f:%'
                    AND excluded.source_key IS NOT usage_events.source_key
+               )
+            OR (
+                   excluded.dedupe_key LIKE 'f:%'
+                   AND excluded.source_key IS usage_events.source_key
+                   AND (
+                       excluded.ts IS NOT usage_events.ts
+                       OR excluded.model IS NOT usage_events.model
+                       OR excluded.fresh_input IS NOT usage_events.fresh_input
+                       OR excluded.output IS NOT usage_events.output
+                       OR excluded.cache_read IS NOT usage_events.cache_read
+                       OR excluded.cache_creation IS NOT usage_events.cache_creation
+                       OR excluded.cost_micros IS NOT usage_events.cost_micros
+                       OR excluded.cost_source IS NOT usage_events.cost_source
+                   )
                )
             OR (
                    excluded.project IS NOT usage_events.project
@@ -1119,6 +1256,7 @@ public actor UsageEventLedger: CostUsageEventSink {
         event: CostUsageScanCache.ParsedEvent,
         tool: ToolType,
         fileKey: String,
+        sourceKey: String?,
         index: Int,
         timestamp: Int64,
         freshInput: Int64,
@@ -1148,6 +1286,15 @@ public actor UsageEventLedger: CostUsageEventSink {
                 rawValue: sourceKey
             )
         }
+        if tool == .grok, let eventID = event.messageId, let sourceKey {
+            // A Grok turn has an id of its own (`_meta.eventId`), unique per
+            // turn and parsed once per model, so its row keeps its key — and
+            // its id — however the lines around it change.
+            let seed = [tool.rawValue, sourceKey, eventID, event.model]
+                .map { "\($0.utf8.count):\($0)" }
+                .joined(separator: "|")
+            return "f:" + PrivacyPreservingHash.fileComponent(prefix: "ue-id-v1", rawValue: seed)
+        }
         let seed = [
             tool.rawValue, fileKey, String(index), String(timestamp), event.model,
             String(freshInput), String(output), String(cacheRead), String(cacheCreation)
@@ -1171,39 +1318,53 @@ public actor UsageEventLedger: CostUsageEventSink {
         return (sqlite3_column_double(statement, 0), sqlite3_column_int64(statement, 1))
     }
 
-    /// Make a re-read Codex rollout's rows *replace* the ones it produced
-    /// before, instead of adding to them.
+    /// Make a re-read source's rows *replace* the ones it produced before,
+    /// instead of adding to them.
     ///
-    /// Codex rows are keyed by a digest of (file, position, timestamp,
-    /// model, tokens), so an unchanged request upserts in place — but a
-    /// request the parser now reads differently (the first `token_count` of
-    /// a resumed thread, which used to count the whole thread history) gets
-    /// a new key, and the old row would otherwise stay next to it forever.
-    /// Every Codex row carries its rollout's `fileKey` in `source_key`, so
-    /// after a batch is written, any row of that rollout above the detail
-    /// floor that the batch no longer produced is stale and is deleted. Ids
-    /// of the rows that did not change are kept.
-    private func deleteCodexRowsMissing(
+    /// Most rows are keyed by a digest of (file, position, timestamp, model,
+    /// tokens), so an unchanged request upserts in place — but a request the
+    /// parser now reads differently (Codex's resumed-thread first request,
+    /// a Grok turn read from `turn_completed` instead of the context size, a
+    /// Mistral Vibe session that grew) gets a new key, and the old row would
+    /// otherwise stay next to it forever. After a batch is written, every row
+    /// of the batch's sources that the batch no longer produced is stale and
+    /// is deleted. Ids of the rows that did not change are kept.
+    ///
+    /// Bounded on purpose: only `tool` (a source key never reaches another
+    /// tool), only the sources this batch covers, only rows above the detail
+    /// floor (below it they are folded into rollups and are not rows any
+    /// more), and never a row older than the scanner's retention cutoff —
+    /// the scanner leaves those out by choice, not because the source lost
+    /// them. Runs inside `ingest`'s transaction.
+    private func deleteSourceRowsMissing(
         from writtenKeys: Set<String>,
-        fileKey: String,
-        aboveFloor floor: String?
+        tool: ToolType,
+        sources: Set<String>,
+        aboveFloor floor: String?,
+        retainedSince: Date?
     ) throws {
-        // Literal `tool = 'codex'` so the partial index can serve it.
         let select = try prepare(
-            "SELECT id, dedupe_key, day FROM usage_events WHERE tool = 'codex' AND source_key = ?"
+            "SELECT id, dedupe_key, day, ts FROM usage_events WHERE tool = ? AND source_key = ?"
         )
+        let retainedFrom = retainedSince.map { Int64($0.timeIntervalSince1970.rounded(.down)) }
         var stale: [Int64] = []
         do {
             defer { sqlite3_finalize(select) }
-            bind(.text(fileKey), at: 1, to: select)
-            while true {
-                let step = sqlite3_step(select)
-                if step == SQLITE_DONE { break }
-                guard step == SQLITE_ROW else { throw UsageLedgerError.statement }
-                let key = columnText(select, 1) ?? ""
-                let day = columnText(select, 2) ?? ""
-                if let floor, day <= floor { continue }
-                if !writtenKeys.contains(key) { stale.append(sqlite3_column_int64(select, 0)) }
+            for source in sources.sorted() {
+                sqlite3_reset(select)
+                sqlite3_clear_bindings(select)
+                bind(.text(tool.rawValue), at: 1, to: select)
+                bind(.text(source), at: 2, to: select)
+                while true {
+                    let step = sqlite3_step(select)
+                    if step == SQLITE_DONE { break }
+                    guard step == SQLITE_ROW else { throw UsageLedgerError.statement }
+                    let key = columnText(select, 1) ?? ""
+                    let day = columnText(select, 2) ?? ""
+                    if let floor, day <= floor { continue }
+                    if let retainedFrom, sqlite3_column_int64(select, 3) < retainedFrom { continue }
+                    if !writtenKeys.contains(key) { stale.append(sqlite3_column_int64(select, 0)) }
+                }
             }
         }
         guard !stale.isEmpty else { return }
@@ -1217,13 +1378,15 @@ public actor UsageEventLedger: CostUsageEventSink {
         }
     }
 
+    // MARK: - Re-ingest migrations
+
     /// One-time re-ingest for the Codex thread-counter fix
     /// (`CostUsageScanner.codexParserVersion` 1): the first request of a
     /// resumed / forked rollout used to be stored with the whole thread
     /// history as its tokens.
     ///
     /// Rows written before Codex rows carried `source_key` cannot be
-    /// matched to the rollout they came from, so the per-file replacement
+    /// matched to the rollout they came from, so the per-source replacement
     /// above cannot reach them. They are detail rows only — the last
     /// `detailDays` — and every one of them is re-derived from its rollout
     /// by the next scan once the rollouts' ingest fingerprints are dropped.
@@ -1232,37 +1395,263 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// the files whose fingerprint is still missing. `usage_daily_rollups`
     /// are left alone: days already folded there have no detail to rebuild
     /// them from, and the detail floor keeps a re-scan from adding to them.
-    ///
-    /// Deliberately not in `initialize`: deleting a month of Codex rows on
-    /// a large ledger is real work, and `initialize` runs on the main
-    /// thread at launch. It runs on the actor, before the first ingest.
     static let codexThreadCounterReingestKey = "codex_thread_counter_v1"
-    private var didCheckCodexThreadCounterReingest = false
+    /// Grok Build read from `turn_completed.usage`
+    /// (`CostUsageScanner.grokParserVersion` 1). Every Grok row before it
+    /// came from differencing the context size and has no `source_key`.
+    /// Drops them and the Grok fingerprints, and — because the days already
+    /// folded into rollups were computed the same wrong way — marks Grok's
+    /// rollups for a rebuild from the logs (`finishRollupRebuildIfPending`).
+    static let grokTurnUsageReingestKey = "grok_turn_usage_v1"
+    /// Mistral Vibe dated at `start_time` and replaced per session
+    /// (`CostUsageScanner.mistralVibeParserVersion` 1). Each time a session
+    /// grew, the old rule left its previous snapshot row beside the new one,
+    /// so the rows and the rollups made from them over-count; same repair.
+    static let mistralVibeSessionReingestKey = "mistral_vibe_session_v1"
+    /// AntiGravity's `.db` fields read by what they hold
+    /// (`CostUsageScanner.antigravityDBParserVersion` 4): output was counted
+    /// twice and cache reads differenced. The detail rows are dropped and
+    /// re-derived; rollups are left alone — AntiGravity keeps only a few
+    /// days of conversations, so the folded days have nothing to rebuild
+    /// them from.
+    static let antigravityFieldsReingestKey = "antigravity_fields_v1"
+    /// Muse Code, Devin and Gemini CLI join source replacement with their
+    /// numbers unchanged: dropping their fingerprints makes the next scan
+    /// re-ingest each source, and every row the parse still produces
+    /// adopts its `source_key` in place. Nothing is deleted.
+    static let sourceKeyBackfillKey = "source_key_backfill_v1"
 
+    /// The rows each one-time re-ingest drops: one tool's rows that predate
+    /// `source_key`, which no source can replace.
+    private struct ReingestMigration {
+        let key: String
+        let tool: ToolType
+        let dropsUnsourcedRows: Bool
+        let rebuildsRollups: Bool
+    }
+
+    private static let reingestMigrations: [ReingestMigration] = [
+        ReingestMigration(key: codexThreadCounterReingestKey, tool: .codex,
+                          dropsUnsourcedRows: true, rebuildsRollups: false),
+        ReingestMigration(key: grokTurnUsageReingestKey, tool: .grok,
+                          dropsUnsourcedRows: true, rebuildsRollups: true),
+        ReingestMigration(key: mistralVibeSessionReingestKey, tool: .mistralVibe,
+                          dropsUnsourcedRows: true, rebuildsRollups: true),
+        ReingestMigration(key: antigravityFieldsReingestKey, tool: .antigravity,
+                          dropsUnsourcedRows: true, rebuildsRollups: false),
+        ReingestMigration(key: sourceKeyBackfillKey + ":muse", tool: .muse,
+                          dropsUnsourcedRows: false, rebuildsRollups: false),
+        ReingestMigration(key: sourceKeyBackfillKey + ":devin", tool: .devin,
+                          dropsUnsourcedRows: false, rebuildsRollups: false),
+        ReingestMigration(key: sourceKeyBackfillKey + ":gemini", tool: .gemini,
+                          dropsUnsourcedRows: false, rebuildsRollups: false)
+    ]
+    private var didCheckReingestMigrations = false
+    /// Tools with a batch that failed to ingest during the current pass.
+    private var passIngestFailures: Set<ToolType> = []
+
+    /// Kept for the Codex tests that call it by name.
     func reingestCodexForThreadCounterIfNeeded() throws {
-        guard !didCheckCodexThreadCounterReingest, let database else { return }
-        if Self.storedMetaValue(database, Self.codexThreadCounterReingestKey) != nil {
-            didCheckCodexThreadCounterReingest = true
-            return
+        try runReingestMigrationsIfNeeded()
+    }
+
+    /// Run every pending one-time re-ingest, each in its own transaction
+    /// with its own marker, so each is atomic and runs exactly once: either
+    /// the rows are dropped, the fingerprints cleared and the marker written
+    /// together, or none of it is and the next ingest tries again. A re-ingest
+    /// interrupted after that resumes by itself — the files whose fingerprint
+    /// is still missing are ingested on the next pass.
+    ///
+    /// Deliberately not in `initialize`: deleting a month of rows on a large
+    /// ledger is real work, and `initialize` runs on the main thread at
+    /// launch. It runs on the actor, before the first ingest.
+    func runReingestMigrationsIfNeeded() throws {
+        guard !didCheckReingestMigrations, let database else { return }
+        for migration in Self.reingestMigrations
+        where Self.storedMetaValue(database, migration.key) == nil {
+            try execute("BEGIN IMMEDIATE")
+            do {
+                var deletedRows: Int32 = 0
+                if migration.dropsUnsourcedRows {
+                    try run(
+                        "DELETE FROM usage_events WHERE tool = ? AND source_key IS NULL",
+                        [.text(migration.tool.rawValue)]
+                    )
+                    deletedRows = sqlite3_changes(database)
+                }
+                try run("DELETE FROM ingested_files WHERE tool = ?", [.text(migration.tool.rawValue)])
+                if migration.rebuildsRollups {
+                    try run("DELETE FROM usage_rollup_rebuild WHERE tool = ?", [.text(migration.tool.rawValue)])
+                    // Only a ledger that already folded days of this tool
+                    // has rollups to rebuild.
+                    try run(
+                        """
+                        INSERT INTO ledger_meta(key, value)
+                             SELECT ?, '1'
+                              WHERE EXISTS(SELECT 1 FROM usage_daily_rollups WHERE tool = ?)
+                           ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                        """,
+                        [
+                            .text(Self.rollupRebuildPendingPrefix + migration.tool.rawValue),
+                            .text(migration.tool.rawValue)
+                        ]
+                    )
+                }
+                try run(
+                    """
+                    INSERT INTO ledger_meta(key, value) VALUES(?, '1')
+                       ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    [.text(migration.key)]
+                )
+                try execute("COMMIT")
+                if deletedRows > 0 { contentRevisionValue &+= 1 }
+            } catch {
+                try? execute("ROLLBACK")
+                throw error
+            }
         }
+        didCheckReingestMigrations = true
+    }
+
+    // MARK: - Rollup rebuild
+
+    /// Whether `tool`'s daily rollups wait for a rebuild from its logs.
+    func isRollupRebuildPending(_ tool: ToolType) throws -> Bool {
+        try scalarText(
+            "SELECT value FROM ledger_meta WHERE key = ?",
+            [.text(Self.rollupRebuildPendingPrefix + tool.rawValue)]
+        ) != nil
+    }
+
+    private struct StagedRollupKey: Hashable {
+        let source: String
+        let day: String
+        let harness: String
+        let model: String
+    }
+
+    private struct StagedRollup {
+        var requests: Int64 = 0
+        var freshInput: Int64 = 0
+        var output: Int64 = 0
+        var cacheRead: Int64 = 0
+        var cacheCreation: Int64 = 0
+        var costMicros: Int64 = 0
+        var unpriced: Int64 = 0
+
+        mutating func add(
+            freshInput: Int64, output: Int64, cacheRead: Int64,
+            cacheCreation: Int64, costMicros: Int64?
+        ) {
+            requests += 1
+            self.freshInput += freshInput
+            self.output += output
+            self.cacheRead += cacheRead
+            self.cacheCreation += cacheCreation
+            if let costMicros { self.costMicros += costMicros } else { unpriced += 1 }
+        }
+    }
+
+    /// Replace the staged rollup rows of `sources` with this batch's: a
+    /// source re-read during the rebuild stands for itself once, not once
+    /// per read. Inside `ingest`'s transaction, so a source's staged rows
+    /// and its ingest fingerprint are committed together — the rebuild
+    /// resumes after an interruption without re-reading what it staged.
+    private func replaceStagedRollups(
+        _ staged: [StagedRollupKey: StagedRollup],
+        tool: ToolType,
+        sources: Set<String>
+    ) throws {
+        let delete = try prepare("DELETE FROM usage_rollup_rebuild WHERE tool = ? AND source_key = ?")
+        do {
+            defer { sqlite3_finalize(delete) }
+            for source in sources.sorted() {
+                sqlite3_reset(delete)
+                sqlite3_clear_bindings(delete)
+                bind(.text(tool.rawValue), at: 1, to: delete)
+                bind(.text(source), at: 2, to: delete)
+                guard sqlite3_step(delete) == SQLITE_DONE else { throw UsageLedgerError.statement }
+            }
+        }
+        guard !staged.isEmpty else { return }
+        let insert = try prepare(
+            """
+            INSERT INTO usage_rollup_rebuild(
+                   tool, source_key, day, harness, model, requests, fresh_input, output,
+                   cache_read, cache_creation, cost_micros, unpriced
+               ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """
+        )
+        defer { sqlite3_finalize(insert) }
+        for (key, value) in staged {
+            sqlite3_reset(insert)
+            sqlite3_clear_bindings(insert)
+            bindAll([
+                .text(tool.rawValue), .text(key.source), .text(key.day), .text(key.harness),
+                .text(key.model), .integer(value.requests), .integer(value.freshInput),
+                .integer(value.output), .integer(value.cacheRead), .integer(value.cacheCreation),
+                .integer(value.costMicros), .integer(value.unpriced)
+            ], to: insert)
+            guard sqlite3_step(insert) == SQLITE_DONE else { throw UsageLedgerError.statement }
+        }
+    }
+
+    /// Finish a pending rollup rebuild for `tool` after a complete pass.
+    ///
+    /// During the rebuild every source of the tool is re-ingested once (its
+    /// fingerprint was dropped by the migration that started it), and the
+    /// events that fall on days already folded into rollups are staged per
+    /// source instead of being dropped. Meanwhile `rollupAndPrune` leaves the
+    /// tool's detail rows and floor alone, so the staged days and the detail
+    /// days cannot overlap. When a complete pass has seen every source, each
+    /// day the logs still cover gets the staged totals in place of its old
+    /// rollups. A day no surviving log covers keeps the rollups it had —
+    /// there is nothing to rebuild it from. One transaction: the old rollups,
+    /// the staging and the pending marker go together or not at all, and a
+    /// repeat finds no marker and does nothing.
+    func finishRollupRebuildIfPending(_ tool: ToolType) throws {
+        guard try isRollupRebuildPending(tool) else { return }
         try execute("BEGIN IMMEDIATE")
         do {
-            try run(
-                "DELETE FROM usage_events WHERE tool = ? AND source_key IS NULL",
-                [.text(ToolType.codex.rawValue)]
-            )
-            let deletedRows = sqlite3_changes(database)
-            try run("DELETE FROM ingested_files WHERE tool = ?", [.text(ToolType.codex.rawValue)])
+            let toolBinding = Binding.text(tool.rawValue)
             try run(
                 """
-                INSERT INTO ledger_meta(key, value) VALUES(?, '1')
-                   ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                DELETE FROM usage_daily_rollups
+                 WHERE tool = ?
+                   AND day IN (SELECT DISTINCT day FROM usage_rollup_rebuild WHERE tool = ?)
                 """,
-                [.text(Self.codexThreadCounterReingestKey)]
+                [toolBinding, toolBinding]
+            )
+            try run(
+                """
+                INSERT INTO usage_daily_rollups(
+                       day, tool, harness, model, requests, fresh_input, output,
+                       cache_read, cache_creation, cost_micros, unpriced
+                   )
+                   SELECT day, tool, harness, model, SUM(requests), SUM(fresh_input),
+                          SUM(output), SUM(cache_read), SUM(cache_creation),
+                          SUM(cost_micros), SUM(unpriced)
+                     FROM usage_rollup_rebuild WHERE tool = ?
+                    GROUP BY day, tool, harness, model
+                   ON CONFLICT(day, tool, harness, model) DO UPDATE SET
+                       requests = excluded.requests,
+                       fresh_input = excluded.fresh_input,
+                       output = excluded.output,
+                       cache_read = excluded.cache_read,
+                       cache_creation = excluded.cache_creation,
+                       cost_micros = excluded.cost_micros,
+                       unpriced = excluded.unpriced
+                """,
+                [toolBinding]
+            )
+            try run("DELETE FROM usage_rollup_rebuild WHERE tool = ?", [toolBinding])
+            try run(
+                "DELETE FROM ledger_meta WHERE key = ?",
+                [.text(Self.rollupRebuildPendingPrefix + tool.rawValue)]
             )
             try execute("COMMIT")
-            didCheckCodexThreadCounterReingest = true
-            if deletedRows > 0 { contentRevisionValue &+= 1 }
+            contentRevisionValue &+= 1
         } catch {
             try? execute("ROLLBACK")
             throw error
@@ -1305,8 +1694,14 @@ public actor UsageEventLedger: CostUsageEventSink {
 
         try execute("BEGIN IMMEDIATE")
         do {
+            // A tool whose rollups are being rebuilt keeps its detail rows
+            // and its floor until the rebuild finishes; see
+            // `finishRollupRebuildIfPending`.
             try run(Self.rollupSQL, [.text(rollupCutoffDay)])
-            try run("DELETE FROM usage_events WHERE day < ?", [.text(rollupCutoffDay)])
+            try run(
+                "DELETE FROM usage_events WHERE day < ? AND tool NOT IN \(Self.rebuildingToolsSQL)",
+                [.text(rollupCutoffDay)]
+            )
             if let retentionDay {
                 try run("DELETE FROM usage_daily_rollups WHERE day < ?", [.text(retentionDay)])
                 try run("DELETE FROM usage_events WHERE day < ?", [.text(retentionDay)])
@@ -1315,6 +1710,7 @@ public actor UsageEventLedger: CostUsageEventSink {
             // provider whose first scan lands after this call must still be
             // allowed to backfill its own history.
             for tool in try ingestedTools() {
+                if try isRollupRebuildPending(tool) { continue }
                 let current = try detailFloorDay(for: tool)
                 guard current == nil || current! < floorTarget else { continue }
                 try run(
@@ -1337,6 +1733,12 @@ public actor UsageEventLedger: CostUsageEventSink {
         }
     }
 
+    /// The tools with a pending rollup rebuild, as a subquery.
+    private static let rebuildingToolsSQL = """
+        (SELECT substr(key, \(rollupRebuildPendingPrefix.count + 1)) FROM ledger_meta
+          WHERE key LIKE '\(rollupRebuildPendingPrefix)%')
+        """
+
     private static let rollupSQL = """
         INSERT INTO usage_daily_rollups(
                day, tool, harness, model, requests, fresh_input, output,
@@ -1347,7 +1749,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                   COALESCE(SUM(cache_read), 0), COALESCE(SUM(cache_creation), 0),
                   COALESCE(SUM(cost_micros), 0),
                   SUM(CASE WHEN cost_micros IS NULL THEN 1 ELSE 0 END)
-             FROM usage_events WHERE day < ?
+             FROM usage_events WHERE day < ? AND tool NOT IN \(rebuildingToolsSQL)
             GROUP BY day, tool, COALESCE(harness, \(defaultHarnessCaseSQL())), model
            ON CONFLICT(day, tool, harness, model) DO UPDATE SET
                requests = usage_daily_rollups.requests + excluded.requests,
@@ -1367,6 +1769,7 @@ public actor UsageEventLedger: CostUsageEventSink {
             try execute("DELETE FROM usage_events")
             try execute("DELETE FROM usage_daily_rollups")
             try execute("DELETE FROM ingested_files")
+            try execute("DELETE FROM usage_rollup_rebuild")
             try run("DELETE FROM ledger_meta WHERE key <> ?", [.text(Self.schemaVersionKey)])
             try execute("COMMIT")
             contentRevisionValue &+= 1
@@ -1437,6 +1840,9 @@ public actor UsageEventLedger: CostUsageEventSink {
                     // not estimates from our price table. Source provenance
                     // keeps repricing from overwriting them with catalog rates.
                     if row.sourceKey?.hasPrefix("cursor-event-v1") == true { continue }
+                    // A cost the harness reported (Grok's `costUsdTicks`) is
+                    // the bill itself; no price table revises it.
+                    if row.costSource == Self.reportedCostSource { continue }
                     let micros = costMicros(for: row)
                     record(row, from: row.costMicros, to: micros)
                     let costBinding: Binding = if let micros {
@@ -1535,6 +1941,8 @@ public actor UsageEventLedger: CostUsageEventSink {
         let cacheCreation: Int64
         let serviceTier: String?
         let sourceKey: String?
+        /// `cost_source`; `reported` rows are never repriced.
+        var costSource: String? = nil
         /// Stored cost before repricing; `nil` when unpriced. Rollup rows
         /// are only read when fully unpriced, so theirs is always `nil`.
         let costMicros: Int64?
@@ -1546,7 +1954,7 @@ public actor UsageEventLedger: CostUsageEventSink {
         let statement = try prepare(
             """
             SELECT id, day, tool, model, fresh_input, output,
-                   cache_read, cache_creation, service_tier, source_key, cost_micros
+                   cache_read, cache_creation, service_tier, source_key, cost_micros, cost_source
               FROM usage_events WHERE id > ? ORDER BY id LIMIT ?
             """
         )
@@ -1571,6 +1979,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                 cacheCreation: sqlite3_column_int64(statement, 7),
                 serviceTier: columnText(statement, 8),
                 sourceKey: columnText(statement, 9),
+                costSource: columnText(statement, 11),
                 costMicros: sqlite3_column_type(statement, 10) == SQLITE_NULL
                     ? nil : sqlite3_column_int64(statement, 10)
             ))
@@ -1651,9 +2060,10 @@ public actor UsageEventLedger: CostUsageEventSink {
                 outputTokens: output
             )
         case .grok:
+            // Cache writes are uncached input; only reads take the cached rate.
             CostUsagePricing.grokCostUSD(
                 model: row.model,
-                inputTokens: inputWithCache,
+                inputTokens: inputWithCache + cacheCreation,
                 cachedInputTokens: cacheRead,
                 outputTokens: output
             )

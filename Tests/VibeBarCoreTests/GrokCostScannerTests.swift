@@ -2,17 +2,13 @@ import XCTest
 @testable import VibeBarCore
 
 /// Grok stores each session as `~/.grok/sessions/<urlEncodedCwd>/
-/// <sessionUUID>/updates.jsonl`. Modern records carry a cumulative
-/// `params._meta.totalTokens` plus `params._meta.agentTimestampMs` — per-turn token
-/// delta is the only "what did this turn cost" signal Grok hands us,
-/// so the scanner deltas the running total and 70 / 30 splits the
-/// number across input vs output for cost.
+/// <sessionUUID>/updates.jsonl`, one ACP `session/update` per line. What a
+/// turn cost is its `turn_completed` line's `usage`: the turn's own totals,
+/// split per model in `modelUsage`, with Grok's own price in
+/// `costUsdTicks` (1e-10 USD). `_meta.totalTokens` on the other lines is the
+/// context size at that call, never usage.
 final class GrokCostScannerTests: XCTestCase {
-    private static let isoFormatter: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime]
-        return f
-    }()
+    private let now = Date(timeIntervalSince1970: 1_779_434_500)
 
     private func makeTempHome() throws -> URL {
         let url = FileManager.default.temporaryDirectory
@@ -23,338 +19,419 @@ final class GrokCostScannerTests: XCTestCase {
     }
 
     private func cleanup(_ url: URL) {
+        try? FileManager.default.chmodTree(url)
         try? FileManager.default.removeItem(at: url)
     }
 
-    private func writeUpdatesFile(
-        home: URL,
-        cwdLabel: String,
-        sessionId: String,
-        records: [(date: Date, total: Int)],
-        nestedMeta: Bool = false
-    ) throws -> URL {
-        let dir = home
-            .appendingPathComponent(".grok", isDirectory: true)
-            .appendingPathComponent("sessions", isDirectory: true)
-            .appendingPathComponent(cwdLabel, isDirectory: true)
-            .appendingPathComponent(sessionId, isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let file = dir.appendingPathComponent("updates.jsonl")
-        let lines = records.map { record -> String in
-            let ms = Int64(record.date.timeIntervalSince1970 * 1000)
-            if nestedMeta {
-                return """
-                {"method":"session/update","params":{"sessionId":"\(sessionId)","_meta":{"totalTokens":\(record.total),"agentTimestampMs":\(ms),"updateType":"AvailableCommandsUpdate"}}}
-                """
-            }
-            return """
-            {"_meta":{"totalTokens":\(record.total),"agentTimestampMs":\(ms),"updateType":"AvailableCommandsUpdate"},"payload":{}}
-            """
+    private func sessionDirectory(_ home: URL, cwd: String = "%2FUsers%2Fexample%2Fproject", id: String) -> URL {
+        home.appendingPathComponent(".grok/sessions", isDirectory: true)
+            .appendingPathComponent(cwd, isDirectory: true)
+            .appendingPathComponent(id, isDirectory: true)
+    }
+
+    struct ModelUsage {
+        var model: String
+        var input: Int
+        var cachedRead: Int = 0
+        var cacheWrite: Int = 0
+        var output: Int
+        var reasoning: Int = 0
+        var ticks: Int? = nil
+    }
+
+    /// A `turn_completed` line in the shape Grok CLI writes.
+    private func turnCompleted(
+        session: String, eventId: String?, at date: Date, models: [ModelUsage], perModel: Bool = true
+    ) -> String {
+        func counts(_ m: ModelUsage) -> String {
+            var fields = [
+                #""inputTokens":\#(m.input)"#, #""cachedReadTokens":\#(m.cachedRead)"#,
+                #""cacheCreationTokens":\#(m.cacheWrite)"#, #""outputTokens":\#(m.output)"#,
+                #""reasoningTokens":\#(m.reasoning)"#, #""totalTokens":\#(m.input + m.output)"#,
+                #""modelCalls":1"#, #""apiDurationMs":900"#
+            ]
+            if let ticks = m.ticks { fields.append(#""costUsdTicks":\#(ticks)"#) }
+            return "{" + fields.joined(separator: ",") + "}"
         }
-        try lines.joined(separator: "\n").write(to: file, atomically: true, encoding: .utf8)
+        let total = ModelUsage(
+            model: "",
+            input: models.reduce(0) { $0 + $1.input },
+            cachedRead: models.reduce(0) { $0 + $1.cachedRead },
+            cacheWrite: models.reduce(0) { $0 + $1.cacheWrite },
+            output: models.reduce(0) { $0 + $1.output },
+            reasoning: models.reduce(0) { $0 + $1.reasoning },
+            ticks: models.allSatisfy { $0.ticks != nil } ? models.reduce(0) { $0 + ($1.ticks ?? 0) } : nil
+        )
+        var usage = String(counts(total).dropLast())
+        if perModel {
+            let entries = models.map { #""\#($0.model)":\#(counts($0))"# }.joined(separator: ",")
+            usage += #","modelUsage":{\#(entries)},"numTurns":1}"#
+        } else {
+            usage += "}"
+        }
+        let ms = Int64(date.timeIntervalSince1970 * 1000)
+        let meta = eventId.map { #""eventId":"\#($0)","agentTimestampMs":\#(ms)"# } ?? #""agentTimestampMs":\#(ms)"#
+        return #"{"method":"session/update","params":{"_meta":{\#(meta)},"sessionId":"\#(session)","update":{"prompt_id":"p","sessionUpdate":"turn_completed","stop_reason":"end_turn","usage":\#(usage)}},"timestamp":\#(Int64(date.timeIntervalSince1970))}"#
+    }
+
+    /// A tool-call line carrying the context-size field the old parser read.
+    private func contextLine(session: String, at date: Date, contextTokens: Int) -> String {
+        let ms = Int64(date.timeIntervalSince1970 * 1000)
+        return #"{"method":"session/update","params":{"_meta":{"agentTimestampMs":\#(ms),"eventId":"ctx-\#(ms)","totalTokens":\#(contextTokens),"updateType":"ToolCall"},"sessionId":"\#(session)","update":{"sessionUpdate":"tool_call"}},"timestamp":\#(Int64(date.timeIntervalSince1970))}"#
+    }
+
+    @discardableResult
+    private func writeSession(
+        _ home: URL, cwd: String = "%2FUsers%2Fexample%2Fproject", id: String, lines: [String],
+        summary: String? = nil
+    ) throws -> URL {
+        let dir = sessionDirectory(home, cwd: cwd, id: id)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try (lines.joined(separator: "\n") + "\n").write(
+            to: dir.appendingPathComponent("updates.jsonl"), atomically: true, encoding: .utf8
+        )
+        if let summary {
+            try summary.write(to: dir.appendingPathComponent("summary.json"), atomically: true, encoding: .utf8)
+        }
         return dir
     }
 
-    private func writeEventsFile(
-        sessionDirectory: URL,
-        records: [(date: Date, model: String)]
-    ) throws {
-        let file = sessionDirectory.appendingPathComponent("events.jsonl")
-        let lines = records.map { record -> String in
-            """
-            {"ts":"\(Self.isoFormatter.string(from: record.date))","type":"turn_started","model_id":"\(record.model)"}
-            """
-        }
-        try lines.joined(separator: "\n").write(to: file, atomically: true, encoding: .utf8)
+    private func grokScan(_ home: URL, sink: (any CostUsageEventSink)? = nil) async throws -> CostSnapshot {
+        let scanned = await CostUsageScanner.scan(tool: .grok, homeDirectory: home.path, now: now, eventSink: sink)
+        return try XCTUnwrap(scanned)
     }
 
+    // MARK: - Discovery
+
     /// Discovery is a bounded depth-first walk that stops at the first
-    /// directory holding a stream, rather than the fixed `<cwd>/<session>`
-    /// walk with a "recurse only if nothing was found" fallback. That
-    /// fallback silently dropped every deeper entry in a *mixed* tree — one
-    /// standard entry made the fast walk non-empty — and the cache prune that
-    /// follows then deleted those sessions' previously cached events.
+    /// directory holding a stream. A deeper entry beside a standard one is
+    /// found too, and a session's own subdirectories are never sessions.
     func testMixedStandardAndDeeperLayoutsAreBothFound() async throws {
         let home = try makeTempHome()
         defer { cleanup(home) }
-
-        let now = Date(timeIntervalSince1970: 1_762_339_200)
-        let sessions = home
-            .appendingPathComponent(".grok", isDirectory: true)
-            .appendingPathComponent("sessions", isDirectory: true)
-
-        func writeUpdates(at directory: URL, total: Int) throws {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let ms = Int64(now.addingTimeInterval(-3_600).timeIntervalSince1970 * 1000)
-            let line = """
-            {"_meta":{"totalTokens":\(total),"agentTimestampMs":\(ms),"updateType":"AvailableCommandsUpdate"},"payload":{}}
-            """
-            try line.write(
-                to: directory.appendingPathComponent("updates.jsonl"),
-                atomically: true,
-                encoding: .utf8
-            )
-        }
-
-        // Standard: <sessions>/<cwd>/<session>/updates.jsonl
-        try writeUpdates(
-            at: sessions
-                .appendingPathComponent("cwd-label", isDirectory: true)
-                .appendingPathComponent("standard-session", isDirectory: true),
-            total: 10_000
-        )
-        // Deeper, alongside it and under the *same* cwd directory.
-        try writeUpdates(
-            at: sessions
-                .appendingPathComponent("cwd-label", isDirectory: true)
-                .appendingPathComponent("archived", isDirectory: true)
-                .appendingPathComponent("migrated-session", isDirectory: true),
-            total: 30_000
-        )
-        // Deeper again, under a different cwd directory.
-        try writeUpdates(
-            at: sessions
-                .appendingPathComponent("other-cwd", isDirectory: true)
-                .appendingPathComponent("extra-level", isDirectory: true)
-                .appendingPathComponent("legacy-session", isDirectory: true),
-            total: 5_000
-        )
-        // Session artefacts must not be mistaken for further sessions: a
-        // subdirectory of a session directory is never descended into.
-        let noise = sessions
-            .appendingPathComponent("cwd-label", isDirectory: true)
-            .appendingPathComponent("standard-session", isDirectory: true)
+        let at = now.addingTimeInterval(-3_600)
+        try writeSession(home, cwd: "cwd-label", id: "standard-session", lines: [
+            turnCompleted(session: "s1", eventId: "e1", at: at, models: [.init(model: "grok-build", input: 9_000, output: 1_000)])
+        ])
+        try writeSession(home, cwd: "cwd-label/archived", id: "migrated-session", lines: [
+            turnCompleted(session: "s2", eventId: "e2", at: at, models: [.init(model: "grok-build", input: 29_000, output: 1_000)])
+        ])
+        try writeSession(home, cwd: "other-cwd/extra-level", id: "legacy-session", lines: [
+            turnCompleted(session: "s3", eventId: "e3", at: at, models: [.init(model: "grok-build", input: 4_000, output: 1_000)])
+        ])
+        let noise = sessionDirectory(home, cwd: "cwd-label", id: "standard-session")
             .appendingPathComponent("attachments", isDirectory: true)
         try FileManager.default.createDirectory(at: noise, withIntermediateDirectories: true)
-        try "{}".write(
-            to: noise.appendingPathComponent("updates.jsonl"),
-            atomically: true,
-            encoding: .utf8
-        )
+        try turnCompleted(session: "x", eventId: "x", at: at, models: [.init(model: "grok-build", input: 1, output: 1)])
+            .write(to: noise.appendingPathComponent("updates.jsonl"), atomically: true, encoding: .utf8)
 
-        let snapshot = await CostUsageScanner.scan(
-            tool: .grok,
-            homeDirectory: home.path,
-            now: now
-        )
-        XCTAssertEqual(
-            snapshot?.jsonlFilesFound, 3,
-            "the standard entry and both deeper entries, and nothing inside a session"
-        )
-        // First-row totals are the floor, so each session contributes its own.
+        let snapshot = await CostUsageScanner.scan(tool: .grok, homeDirectory: home.path, now: now)
+        XCTAssertEqual(snapshot?.jsonlFilesFound, 3, "the standard entry and both deeper entries, and nothing inside a session")
         XCTAssertEqual(snapshot?.allTimeTokens, 45_000)
-    }
-
-    func testDeeperNestingStillFindsUpdatesFiles() async throws {
-        let home = try makeTempHome()
-        defer { cleanup(home) }
-
-        let now = Date(timeIntervalSince1970: 1_762_339_200)
-        let dir = home
-            .appendingPathComponent(".grok", isDirectory: true)
-            .appendingPathComponent("sessions", isDirectory: true)
-            .appendingPathComponent("cwd-label", isDirectory: true)
-            .appendingPathComponent("extra-level", isDirectory: true)
-            .appendingPathComponent("session-uuid", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let ms = Int64(now.addingTimeInterval(-3_600).timeIntervalSince1970 * 1000)
-        let line = """
-        {"_meta":{"totalTokens":10000,"agentTimestampMs":\(ms),"updateType":"AvailableCommandsUpdate"},"payload":{}}
-        """
-        try line.write(
-            to: dir.appendingPathComponent("updates.jsonl"),
-            atomically: true,
-            encoding: .utf8
-        )
-
-        let snapshot = await CostUsageScanner.scan(
-            tool: .grok,
-            homeDirectory: home.path,
-            now: now
-        )
-        XCTAssertEqual(snapshot?.jsonlFilesFound, 1)
-        XCTAssertEqual(snapshot?.allTimeTokens, 10_000)
     }
 
     func testEmptyHomeProducesEmptySnapshot() async throws {
         let home = try makeTempHome()
         defer { cleanup(home) }
-
-        let snapshot = await CostUsageScanner.scan(
-            tool: .grok,
-            homeDirectory: home.path,
-            now: Date()
-        )
-        let snap = try XCTUnwrap(snapshot)
+        let snap = try await grokScan(home)
         XCTAssertEqual(snap.jsonlFilesFound, 0)
         XCTAssertEqual(snap.allTimeTokens, 0)
         XCTAssertEqual(snap.allTimeCostUSD, 0)
     }
 
-    func testSingleSessionDeltaSplitsInputOutputAndCostsAtGrokBuildRate() async throws {
+    // MARK: - Counting
+
+    /// One event per model of each turn, in the ledger's non-overlapping
+    /// columns, priced at Grok's own `costUsdTicks`.
+    func testTurnCompletedCountsPerModelWithCacheSplitAtReportedCost() async throws {
         let home = try makeTempHome()
         defer { cleanup(home) }
-
-        let now = Date(timeIntervalSince1970: 1_779_434_500)
-        let t0 = now.addingTimeInterval(-200)
-        let t1 = now.addingTimeInterval(-100)
-        let t2 = now
-        try writeUpdatesFile(
-            home: home,
-            cwdLabel: "%2FUsers%2Fexample%2Fproject",
-            sessionId: "019e4e90-f8b7-7473-9f42-4eba2e254caf",
-            records: [
-                (t0, 1_000),
-                (t1, 6_000),
-                (t2, 11_000)
-            ]
-        )
-
-        let snapshot = await CostUsageScanner.scan(
-            tool: .grok,
-            homeDirectory: home.path,
-            now: now
-        )
-        let snap = try XCTUnwrap(snapshot)
-        XCTAssertEqual(snap.jsonlFilesFound, 1)
-        XCTAssertEqual(snap.allTimeTokens, 11_000,
-                       "First-row floor (1000) + two 5000 deltas should equal the latest cumulative")
-
-        // 70 / 30 split → per-Mtok blended cost for grok-build:
-        //   0.7 * $1 + 0.3 * $2 = $1.30 per million tokens
-        // 11_000 tokens * $1.30/Mtok = $0.01430
-        XCTAssertEqual(snap.allTimeCostUSD, 0.0143, accuracy: 0.0001)
-        XCTAssertEqual(snap.modelBreakdowns.map(\.modelName), ["grok-build"])
+        try writeSession(home, id: "per-model", lines: [
+            turnCompleted(session: "per-model", eventId: "turn-1", at: now.addingTimeInterval(-120), models: [
+                .init(model: "grok-4.6-build", input: 100_000, cachedRead: 80_000, cacheWrite: 5_000,
+                      output: 2_000, reasoning: 1_500, ticks: 1_234_500_000),
+                .init(model: "grok-4-fast", input: 10_000, cachedRead: 0, output: 500, ticks: 20_000_000)
+            ])
+        ])
+        let sink = CollectingGrokSink()
+        let snap = try await grokScan(home, sink: sink)
+        let events = await sink.events.sorted { $0.event.model < $1.event.model }
+        XCTAssertEqual(events.map(\.event.model), ["grok-4-fast", "grok-4.6-build"])
+        let build = try XCTUnwrap(events.last)
+        XCTAssertEqual(build.event.input, 15_000, "prompt minus cache reads and writes")
+        XCTAssertEqual(build.event.cache, 85_000, "reads + writes")
+        XCTAssertEqual(build.event.cacheCreation, 5_000)
+        XCTAssertEqual(build.event.output, 2_000, "reasoning is already inside output")
+        XCTAssertEqual(build.event.messageId, "turn-1")
+        XCTAssertEqual(build.event.harness, .grokBuild)
+        XCTAssertEqual(build.costMicros, 123_450, "1_234_500_000 ticks = $0.12345")
+        XCTAssertEqual(events.first?.costMicros, 2_000)
+        // Totals: 102_000 + 10_500 tokens; cost is the reported sum.
+        XCTAssertEqual(snap.allTimeTokens, 112_500)
+        XCTAssertEqual(snap.allTimeCostUSD, 0.12545, accuracy: 1e-9)
     }
 
-    func testNestedSessionUpdateMetaAndSiblingModelAreParsed() async throws {
+    /// No `costUsdTicks` (or zero): the price table prices the same tokens,
+    /// a cache write as uncached input.
+    func testMissingReportedCostFallsBackToPriceTable() async throws {
         let home = try makeTempHome()
         defer { cleanup(home) }
+        try writeSession(home, id: "no-ticks", lines: [
+            turnCompleted(session: "no-ticks", eventId: "t1", at: now.addingTimeInterval(-60), models: [
+                .init(model: "grok-build", input: 1_000_000, cachedRead: 0, output: 1_000_000)
+            ])
+        ])
+        let sink = CollectingGrokSink()
+        let snap = try await grokScan(home, sink: sink)
+        // grok-build is $1 / $2 per million.
+        XCTAssertEqual(snap.allTimeCostUSD, 3.0, accuracy: 1e-9)
+        let collected = await sink.events
+        let event = try XCTUnwrap(collected.first)
+        XCTAssertNil(event.event.reportedCostUSD)
+        XCTAssertEqual(event.costMicros, 3_000_000)
+    }
 
-        let now = Date(timeIntervalSince1970: 1_779_434_500)
-        let t0 = now.addingTimeInterval(-240)
-        let t1 = now.addingTimeInterval(-120)
-        let sessionDirectory = try writeUpdatesFile(
-            home: home,
-            cwdLabel: "%2FUsers%2Fexample%2Fproject",
-            sessionId: "session-model",
-            records: [
-                (t0, 2_000),
-                (t1, 7_000)
-            ],
-            nestedMeta: true
-        )
-        try writeEventsFile(
-            sessionDirectory: sessionDirectory,
-            records: [(t0.addingTimeInterval(-1), "grok-4-fast")]
-        )
-
-        let snapshot = await CostUsageScanner.scan(
-            tool: .grok,
-            homeDirectory: home.path,
-            now: now
-        )
-        let snap = try XCTUnwrap(snapshot)
-        XCTAssertEqual(snap.jsonlFilesFound, 1)
-        XCTAssertEqual(snap.allTimeTokens, 7_000)
+    /// A turn without `modelUsage` is the session's model, from
+    /// `summary.json`.
+    func testTurnWithoutModelUsageUsesTheSessionModel() async throws {
+        let home = try makeTempHome()
+        defer { cleanup(home) }
+        try writeSession(home, id: "flat", lines: [
+            turnCompleted(session: "flat", eventId: "t1", at: now.addingTimeInterval(-60),
+                          models: [.init(model: "ignored", input: 7_000, output: 300, ticks: 10_000_000)],
+                          perModel: false)
+        ], summary: #"{"info":{"id":"flat","cwd":"/Users/example/project"},"created_at":"2026-05-20T10:00:00Z","current_model_id":"grok-4-fast"}"#)
+        let snap = try await grokScan(home)
         XCTAssertEqual(snap.modelBreakdowns.map(\.modelName), ["grok-4-fast"])
-        // 7000 tokens split 70 / 30 at grok-4-fast's $0.20 / $0.50 per Mtok.
-        XCTAssertEqual(snap.allTimeCostUSD, 0.00203, accuracy: 0.00001)
+        XCTAssertEqual(snap.allTimeTokens, 7_300)
+        XCTAssertEqual(snap.allTimeCostUSD, 0.001, accuracy: 1e-12)
     }
 
-    func testMultipleSessionsAggregateAcrossWorkingDirectories() async throws {
+    /// The same turn written twice counts once; two models of one turn are
+    /// two events, not a duplicate.
+    func testRepeatedEventIdCountsOnce() async throws {
         let home = try makeTempHome()
         defer { cleanup(home) }
+        let line = turnCompleted(session: "dup", eventId: "same", at: now.addingTimeInterval(-60), models: [
+            .init(model: "grok-build", input: 1_000, output: 100),
+            .init(model: "grok-4-fast", input: 2_000, output: 200)
+        ])
+        try writeSession(home, id: "dup", lines: [line, line])
+        let snap = try await grokScan(home)
+        XCTAssertEqual(snap.allTimeTokens, 3_300)
+    }
 
-        let now = Date(timeIntervalSince1970: 1_779_434_500)
-        try writeUpdatesFile(
-            home: home,
-            cwdLabel: "%2FUsers%2Fexample%2Fa",
-            sessionId: "session-a",
-            records: [
-                (now.addingTimeInterval(-3 * 86_400), 2_000),
-                (now.addingTimeInterval(-3 * 86_400 + 60), 4_500)
-            ]
-        )
-        try writeUpdatesFile(
-            home: home,
-            cwdLabel: "%2FUsers%2Fexample%2Fb",
-            sessionId: "session-b",
-            records: [
-                (now.addingTimeInterval(-1 * 86_400), 1_000),
-                (now.addingTimeInterval(-1 * 86_400 + 60), 3_000)
-            ]
-        )
+    /// The context size rises, falls back on compaction and rises again;
+    /// none of it is usage. A `turn_completed` without `_meta.totalTokens`
+    /// is no zero snapshot that makes the next line count the context again.
+    func testContextSizeNeverAffectsCounts() async throws {
+        let home = try makeTempHome()
+        defer { cleanup(home) }
+        let t = now.addingTimeInterval(-600)
+        try writeSession(home, id: "compacting", lines: [
+            contextLine(session: "c", at: t, contextTokens: 398_927),
+            turnCompleted(session: "c", eventId: "t1", at: t.addingTimeInterval(1), models: [
+                .init(model: "grok-build", input: 400_000, cachedRead: 390_000, output: 1_000)
+            ]),
+            contextLine(session: "c", at: t.addingTimeInterval(2), contextTokens: 31_442),
+            contextLine(session: "c", at: t.addingTimeInterval(3), contextTokens: 52_000),
+            turnCompleted(session: "c", eventId: "t2", at: t.addingTimeInterval(4), models: [
+                .init(model: "grok-build", input: 52_000, cachedRead: 30_000, output: 500)
+            ]),
+            contextLine(session: "c", at: t.addingTimeInterval(5), contextTokens: 60_000)
+        ])
+        let snap = try await grokScan(home)
+        XCTAssertEqual(snap.allTimeTokens, 401_000 + 52_500)
+        XCTAssertEqual(snap.jsonlFilesFound, 1)
+    }
 
-        let snapshot = await CostUsageScanner.scan(
-            tool: .grok,
-            homeDirectory: home.path,
-            now: now
-        )
-        let snap = try XCTUnwrap(snapshot)
-        XCTAssertEqual(snap.jsonlFilesFound, 2)
-        // session-a: 2000 + (4500 - 2000) = 4500
-        // session-b: 1000 + (3000 - 1000) = 3000
-        XCTAssertEqual(snap.allTimeTokens, 7_500)
-        XCTAssertGreaterThan(snap.dailyHistory.count, 1)
+    /// A session with only context-size lines and errored turns (no
+    /// `usage`) counts nothing — the old reader made up a usage for it.
+    func testLogWithoutUsageCountsNothing() async throws {
+        let home = try makeTempHome()
+        defer { cleanup(home) }
+        let t = now.addingTimeInterval(-600)
+        try writeSession(home, id: "errored", lines: [
+            contextLine(session: "e", at: t, contextTokens: 12_000),
+            #"{"method":"session/update","params":{"_meta":{"agentTimestampMs":\#(Int64(t.timeIntervalSince1970 * 1000) + 1),"eventId":"err"},"sessionId":"e","update":{"sessionUpdate":"turn_completed","stop_reason":"error","agent_result":"x"}},"timestamp":\#(Int64(t.timeIntervalSince1970))}"#
+        ])
+        let snap = try await grokScan(home)
+        XCTAssertEqual(snap.allTimeTokens, 0)
+    }
+
+    /// A fork starts with a copy of its source's lines; only its own turns
+    /// (written from its `created_at` on) count in it.
+    func testForkCountsOnlyItsOwnTurns() async throws {
+        let home = try makeTempHome()
+        defer { cleanup(home) }
+        let t1 = Date(timeIntervalSince1970: 1_779_430_000)
+        let t2 = t1.addingTimeInterval(600)
+        let forkedAt = t2.addingTimeInterval(60.5)
+        let t3 = forkedAt.addingTimeInterval(60)
+        let first = turnCompleted(session: "parent", eventId: "p1", at: t1, models: [.init(model: "grok-build", input: 1_000, output: 10)])
+        let second = turnCompleted(session: "parent", eventId: "p2", at: t2, models: [.init(model: "grok-build", input: 2_000, output: 20)])
+        try writeSession(home, id: "parent", lines: [first, second])
+        // The fork's copy re-stamps nothing but its session id.
+        func copied(_ line: String, id: String) -> String {
+            line.replacingOccurrences(of: #""eventId":"p"#, with: #""eventId":"\#(id)-p"#)
+                .replacingOccurrences(of: #""sessionId":"parent""#, with: #""sessionId":"fork""#)
+        }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        try writeSession(home, id: "fork", lines: [
+            copied(first, id: "f"), copied(second, id: "f"),
+            turnCompleted(session: "fork", eventId: "f3", at: t3, models: [.init(model: "grok-build", input: 4_000, output: 40)])
+        ], summary: #"{"info":{"id":"fork","cwd":"/Users/example/project"},"created_at":"\#(iso.string(from: forkedAt))","parent_session_id":"parent","current_model_id":"grok-build"}"#)
+
+        let snap = try await grokScan(home)
+        XCTAssertEqual(snap.allTimeTokens, 1_010 + 2_020 + 4_040)
+    }
+
+    /// A file that cannot be read is not cached as empty and does not reach
+    /// the ledger; the pass reports itself incomplete.
+    func testUnreadableSessionIsNotCachedEmpty() async throws {
+        let home = try makeTempHome()
+        defer { cleanup(home) }
+        let dir = try writeSession(home, id: "locked", lines: [
+            turnCompleted(session: "locked", eventId: "t1", at: now.addingTimeInterval(-60), models: [
+                .init(model: "grok-build", input: 5_000, output: 50)
+            ])
+        ])
+        let file = dir.appendingPathComponent("updates.jsonl")
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: file.path)
+        let sink = CollectingGrokSink()
+        let blocked = await CostUsageScanner.scanPass(tool: .grok, homeDirectory: home.path, now: now, eventSink: sink)
+        XCTAssertFalse(blocked.isComplete)
+        let batches = await sink.batches
+        XCTAssertEqual(batches, 0)
+        let finished = await sink.finished
+        XCTAssertEqual(finished.map(\.complete), [false])
+        XCTAssertTrue(CostUsageScanCache.load(homeDirectory: home.path, tool: .grok).entries.isEmpty)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+        let readable = await CostUsageScanner.scanPass(tool: .grok, homeDirectory: home.path, now: now)
+        XCTAssertTrue(readable.isComplete)
+        XCTAssertEqual(readable.snapshot?.allTimeTokens, 5_050)
+    }
+
+    /// A cache cooked by the context-size reader (no parser version) is not
+    /// replayed: every session is read again once, and the version stamped.
+    func testParserVersionBumpReplaysEveryCachedSession() async throws {
+        let home = try makeTempHome()
+        defer { cleanup(home) }
+        let dir = try writeSession(home, id: "cached", lines: [
+            turnCompleted(session: "cached", eventId: "t1", at: now.addingTimeInterval(-60), models: [
+                .init(model: "grok-build", input: 900, output: 100)
+            ])
+        ])
+        // The first scan stores the fingerprint; then rewind the cache to
+        // what the old reader left under that same fingerprint.
+        _ = await CostUsageScanner.scan(tool: .grok, homeDirectory: home.path, now: now)
+        var cache = CostUsageScanCache.load(homeDirectory: home.path, tool: .grok)
+        let entry = try XCTUnwrap(cache.entries.values.first)
+        var stale = CostUsageScanCache(parserVersion: nil)
+        stale.store([CostUsageScanCache.ParsedEvent(
+            date: now.addingTimeInterval(-60), model: "grok-build", input: 280_000, output: 120_000, cache: 0
+        )], for: dir.appendingPathComponent("updates.jsonl").path, mtime: entry.mtime, size: entry.size)
+        stale.save(homeDirectory: home.path, tool: .grok)
+
+        let snap = try await grokScan(home)
+        XCTAssertEqual(snap.allTimeTokens, 1_000)
+        cache = CostUsageScanCache.load(homeDirectory: home.path, tool: .grok)
+        XCTAssertEqual(cache.parserVersion, CostUsageScanner.grokParserVersion)
     }
 
     func testCacheReusesEventsWhenFingerprintMatches() async throws {
         let home = try makeTempHome()
         defer { cleanup(home) }
-
-        let now = Date(timeIntervalSince1970: 1_779_434_500)
-        try writeUpdatesFile(
-            home: home,
-            cwdLabel: "%2FUsers%2Fexample%2Fc",
-            sessionId: "session-c",
-            records: [
-                (now.addingTimeInterval(-300), 1_000),
-                (now.addingTimeInterval(-200), 5_000)
-            ]
-        )
-
-        let firstScan = await CostUsageScanner.scan(
-            tool: .grok,
-            homeDirectory: home.path,
-            now: now
-        )
-        let firstSnap = try XCTUnwrap(firstScan)
-        let secondScan = await CostUsageScanner.scan(
-            tool: .grok,
-            homeDirectory: home.path,
-            now: now
-        )
-        let secondSnap = try XCTUnwrap(secondScan)
-        XCTAssertEqual(firstSnap.allTimeTokens, secondSnap.allTimeTokens)
-        XCTAssertEqual(firstSnap.allTimeCostUSD, secondSnap.allTimeCostUSD, accuracy: 1e-9)
+        try writeSession(home, id: "warm", lines: [
+            turnCompleted(session: "warm", eventId: "t1", at: now.addingTimeInterval(-60), models: [
+                .init(model: "grok-build", input: 4_000, output: 1_000, ticks: 50_000_000)
+            ])
+        ])
+        let first = try await grokScan(home)
+        let second = try await grokScan(home)
+        XCTAssertEqual(first.allTimeTokens, second.allTimeTokens)
+        XCTAssertEqual(second.allTimeCostUSD, 0.005, accuracy: 1e-12, "the reported cost survives the cache")
     }
 
     func testGrokPricingAtPublishedRates() throws {
         // grok-build is published at $1 / $2 per million tokens.
         let oneMillionInput = try XCTUnwrap(CostUsagePricing.grokCostUSD(
-            model: "grok-build",
-            inputTokens: 1_000_000,
-            cachedInputTokens: 0,
-            outputTokens: 0
+            model: "grok-build", inputTokens: 1_000_000, cachedInputTokens: 0, outputTokens: 0
         ))
         XCTAssertEqual(oneMillionInput, 1.0, accuracy: 1e-9)
-
         let oneMillionOutput = try XCTUnwrap(CostUsagePricing.grokCostUSD(
-            model: "grok-build",
-            inputTokens: 0,
-            cachedInputTokens: 0,
-            outputTokens: 1_000_000
+            model: "grok-build", inputTokens: 0, cachedInputTokens: 0, outputTokens: 1_000_000
         ))
         XCTAssertEqual(oneMillionOutput, 2.0, accuracy: 1e-9)
-
         // grok-4 fast variant: $0.20 / $0.50 per Mtok.
         let fastInput = try XCTUnwrap(CostUsagePricing.grokCostUSD(
-            model: "grok-4-fast",
-            inputTokens: 1_000_000,
-            cachedInputTokens: 0,
-            outputTokens: 0
+            model: "grok-4-fast", inputTokens: 1_000_000, cachedInputTokens: 0, outputTokens: 0
         ))
         XCTAssertEqual(fastInput, 0.2, accuracy: 1e-9)
+    }
+
+    // MARK: - Ledger
+
+    /// End to end: a session that grows keeps one row per turn and model,
+    /// rows keep their ids, and the reported cost is never repriced.
+    func testLedgerKeepsOneRowPerTurnAcrossRescansAndNeverRepricesReportedCost() async throws {
+        let home = try makeTempHome()
+        defer { cleanup(home) }
+        let (ledger, directory) = try UsageLedgerFixtures.makeLedger("GrokLedger")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let turn1 = turnCompleted(session: "grow", eventId: "t1", at: now.addingTimeInterval(-300), models: [
+            .init(model: "grok-build", input: 1_000, output: 100, ticks: 30_000_000)
+        ])
+        try writeSession(home, id: "grow", lines: [turn1])
+        _ = await CostUsageScanner.scan(tool: .grok, homeDirectory: home.path, now: now, eventSink: ledger)
+        let filter = UsageLedgerFixtures.wideFilter(around: now)
+        let firstPage = try await ledger.requestPage(filter, pageSize: 10)
+        let firstID = try XCTUnwrap(firstPage.rows.first?.id)
+
+        try writeSession(home, id: "grow", lines: [
+            contextLine(session: "grow", at: now.addingTimeInterval(-310), contextTokens: 9_999),
+            turn1,
+            turnCompleted(session: "grow", eventId: "t2", at: now.addingTimeInterval(-200), models: [
+                .init(model: "grok-build", input: 2_000, output: 200, ticks: 60_000_000)
+            ])
+        ])
+        _ = await CostUsageScanner.scan(tool: .grok, homeDirectory: home.path, now: now, eventSink: ledger)
+        let summary = try await ledger.summary(filter)
+        XCTAssertEqual(summary.requests, 2)
+        XCTAssertEqual(summary.realTotalTokens, 3_300)
+        XCTAssertEqual(summary.costMicros, 9_000)
+        let page = try await ledger.requestPage(filter, pageSize: 10)
+        XCTAssertTrue(page.rows.contains { $0.id == firstID }, "the unchanged turn keeps its row")
+
+        _ = try await ledger.prepareForPricingRevision("grok-reported-\(UUID().uuidString)")
+        let repriced = try await ledger.summary(filter)
+        XCTAssertEqual(repriced.costMicros, 9_000)
+    }
+}
+
+private actor CollectingGrokSink: CostUsageEventSink {
+    private(set) var events: [PricedUsageEvent] = []
+    private(set) var batches = 0
+    private(set) var finished: [(tool: ToolType, complete: Bool)] = []
+
+    func consume(_ batch: UsageEventFileBatch) async {
+        batches += 1
+        events.append(contentsOf: batch.events)
+    }
+
+    func scanPassFinished(tool: ToolType, complete: Bool) async {
+        finished.append((tool, complete))
+    }
+}
+
+private extension FileManager {
+    /// Restore permissions so a test's temp tree can always be removed.
+    func chmodTree(_ url: URL) throws {
+        guard let enumerator = enumerator(at: url, includingPropertiesForKeys: nil) else { return }
+        for case let item as URL in enumerator {
+            try? setAttributes([.posixPermissions: 0o755], ofItemAtPath: item.path)
+        }
     }
 }
