@@ -127,8 +127,12 @@ struct SessionListView: View {
         }
         .disabled(!canResume)
         Button(L10n.Workbench.Skills.menuRevealInFinder) { model.revealInFinder(row.summary) }
+        if let target = SessionConversionTarget.target(for: row.summary.provider) {
+            Button(SessionPageStrings.convertMenu(target)) { model.requestConvert(row.summary) }
+                .disabled(!SessionManagerModel.isConvertible(row.summary) || model.isConverting)
+        }
         Divider()
-        Button(L10n.Workbench.Sessions.deleteEllipsis, role: .destructive) {
+        Button(SessionPageStrings.trashMenu, role: .destructive) {
             model.requestDelete([row.summary])
         }
             .disabled(!SessionManagerModel.isDeletable(row.summary))

@@ -160,6 +160,7 @@ there, not in the package.
 | Session discovery, per-harness adapters, transcript parsing | kit | Provider-agnostic, testable without a network, useful to any host. |
 | `SessionIndexStore` / `SessionIndexService` (SQLite + FTS5) | kit | Same. The index location is a parameter, never a constant. |
 | `SessionDeleter`, deletion planning, `LiveSQLiteReader` | kit | The containment and symlink rules belong next to the adapters that define the roots. |
+| `SessionTrasher`, `SessionConverter` | Vibe Bar (Core) | Host actions built only on the kit's public adapter API (`roots`, `deletionPlan`, `extractMetadata`); they restate `SessionDeleter`'s fence (`SessionPathFence`) rather than change the kit. Folding the Trash step into `SessionDeleter` upstream would let the restatement go. |
 | `Harness`, `HarnessCatalog` — the **usage** axis | kit | Naming a CLI is not naming a billing plan. |
 | MCP transports + JSON-RPC primitives | kit | A socket and a byte pump have no opinions about Vibe Bar. |
 | `RealHomeDirectory`, `JSONLLineScanner`, `JSONLHeadTail`, `Base32` | kit | Shared primitives with the same invariants on both sides. |
@@ -520,17 +521,27 @@ writes the renewed tokens back to the CLI's own credential file
 (`~/.codex/auth.json` via `CodexCredentialReader.saveOAuth`,
 `~/.grok/auth.json` via `GrokCredentialsStore.writeRefreshed`; see § 7).
 
-There is exactly one exception, and it is whole-session deletion:
-`SessionDeleter` (agent-session-kit) removes a session's
-own log files, only when the user explicitly asks for that session to go
-from the Workbench's Sessions page. It is fenced accordingly — every
+There are exactly two exceptions. The first is whole-session removal,
+only when the user explicitly asks for that session to go from the
+Workbench's Sessions page, and it is recoverable: `SessionTrasher`
+(`Sources/VibeBarCore/Services/`) moves the session's own log files — the
+log and the companion files or folder its adapter's deletion plan names —
+to the system Trash through `FileManager.trashItem`, the session log last.
+It is fenced exactly like agent-session-kit's `SessionDeleter` — every
 target is canonicalized and must resolve strictly below one of the owning
 adapter's provider roots, a target that is itself a symlink is refused,
-and the session file is re-parsed immediately before removal so a stale
-summary cannot delete a different session. Vibe Bar never edits the
-*contents* of a session file, never deletes a credential file at all, and
-Other removal operations are limited to the explicitly documented resource
-manager allowlists in § 7.
+and the session file is re-parsed immediately before anything moves so a
+stale summary cannot remove a different session. When the Trash is
+unavailable (a volume without one), nothing is removed in its place: the
+page says so and asks, and only if the user then picks Delete Permanently
+does `SessionDeleter`, with its own identical checks, remove what is left
+for good. The Trash operation is injected, so tests never touch the real
+Trash. The second exception is session conversion, which only ever
+*creates* a new file in Claude Code's or Codex's own session store through
+`SessionConverter`, on the terms set out in § 7. Vibe Bar never edits the
+*contents* of an existing session file, never deletes a credential file
+at all, and other removal operations are limited to the explicitly
+documented resource manager allowlists in § 7.
 
 Exporting a session as Markdown (the conversation's More menu) is not an
 exception to any of this: `SessionMarkdownExporter` writes exactly one file,
@@ -1330,6 +1341,36 @@ capture against § 8 before committing it — a screenshot is source content.
   (`SkillReadScope` still refuses it), unless the user explicitly converts
   the skill to a copy. Managed skill mutations retain the Skills manager's
   allowlist and ownership checks above.
+- **Session conversion is a narrow, documented exception to that write
+  scope.** On the Sessions page the user may explicitly convert one Claude
+  Code session into a new Codex session, or one Codex session into a new
+  Claude Code session (row or conversation More menu → Convert → confirm).
+  It is the only path that *creates* a file in an agent's own session store,
+  and it goes through `SessionConverter`
+  (`Sources/VibeBarCore/SessionWorkbench/`) and nothing else, on these
+  terms: the source is verified the way `SessionDeleter` verifies a target
+  (canonicalized and strictly below its adapter's roots, not a symlink,
+  re-parsed to the session id the row named) and is only ever read; the new
+  file lands strictly below the target harness's own root —
+  `~/.claude/projects/<project-folder>/<new-uuid>.jsonl` or
+  `~/.codex/sessions/<yyyy>/<MM>/<dd>/rollout-<stamp>-<new-uuidv7>.jsonl` —
+  which must already exist (a harness never run here is refused, not
+  created); every directory walked or created on the way must be a real
+  directory, never a symlink; the session id is freshly generated; the file
+  is written to a hidden temporary sibling (`O_EXCL | O_NOFOLLOW`, `0600`),
+  `fsync`ed, and moved into place with `renamex_np(…, RENAME_EXCL)`, so an
+  existing file is never replaced, modified or appended to; and the new file
+  must read back through the kit adapter as the new id, or it is unlinked
+  again. The only other file it reads is `~/.codex/config.toml`'s top-level
+  `model_provider` (Codex refuses to resume a thread saved under another
+  provider). What carries over: user and assistant text, pasted images,
+  the working directory and timestamps; shell calls become the target's own
+  shell tool call with their output (Claude Code `Bash` ⇄ Codex
+  `exec_command`); every other tool call becomes a text summary marked
+  `[Converted tool call: …]`; thinking / reasoning blocks, signatures,
+  encrypted content, developer instructions and injected harness context are
+  not carried. The result dialog states how many of each. The work runs off
+  the main actor.
 - **E-ink displays are one of the two paths that write off this Mac** (the
   other is the model layer, next bullet). Every other feature reads the
   network and writes the local disk; this one

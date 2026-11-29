@@ -122,11 +122,73 @@ struct SessionManagerPage: View {
             isPresented: deletionBinding,
             titleVisibility: .visible
         ) {
-            Button(L10n.Common.delete, role: .destructive) { model.confirmDelete() }
+            Button(SessionPageStrings.trashButton, role: .destructive) { model.confirmDelete() }
             Button(L10n.Common.cancel, role: .cancel) { model.cancelDelete() }
         } message: {
             Text(deletionMessage)
         }
+        .confirmationDialog(
+            SessionPageStrings.trashUnavailableTitle(count: model.pendingPermanentDeletion?.count ?? 0),
+            isPresented: permanentDeletionBinding,
+            titleVisibility: .visible
+        ) {
+            Button(SessionPageStrings.deletePermanently, role: .destructive) { model.confirmPermanentDelete() }
+            Button(SessionPageStrings.keepSessions, role: .cancel) { model.cancelPermanentDelete() }
+        } message: {
+            Text(SessionPageStrings.trashUnavailableMessage)
+        }
+        .confirmationDialog(
+            conversionTarget.map(SessionPageStrings.convertConfirm) ?? "",
+            isPresented: conversionBinding,
+            titleVisibility: .visible
+        ) {
+            Button(SessionPageStrings.convertButton) { model.confirmConvert() }
+            Button(L10n.Common.cancel, role: .cancel) { model.cancelConvert() }
+        } message: {
+            Text(conversionTarget.map(SessionPageStrings.convertMessage) ?? "")
+        }
+        .alert(
+            model.conversionReport.map { SessionPageStrings.convertDoneTitle($0.result.target) } ?? "",
+            isPresented: conversionReportBinding,
+            presenting: model.conversionReport
+        ) { report in
+            if report.canResume {
+                Button(L10n.Workbench.Sessions.copyResumeCommand) {
+                    model.copyResumeCommand(for: report.result.summary)
+                }
+                Button(L10n.Workbench.Sessions.openInTerminal) {
+                    model.resumeInTerminal(report.result.summary)
+                }
+            }
+            Button(L10n.Common.done, role: .cancel) {}
+        } message: { report in
+            Text(SessionPageStrings.convertDoneMessage(report.result.stats))
+        }
+    }
+
+    private var permanentDeletionBinding: Binding<Bool> {
+        Binding(
+            get: { model.pendingPermanentDeletion != nil },
+            set: { if !$0 { model.cancelPermanentDelete() } }
+        )
+    }
+
+    private var conversionTarget: SessionConversionTarget? {
+        model.pendingConversion.flatMap { SessionConversionTarget.target(for: $0.provider) }
+    }
+
+    private var conversionBinding: Binding<Bool> {
+        Binding(
+            get: { model.pendingConversion != nil },
+            set: { if !$0 { model.cancelConvert() } }
+        )
+    }
+
+    private var conversionReportBinding: Binding<Bool> {
+        Binding(
+            get: { model.conversionReport != nil },
+            set: { if !$0 { model.conversionReport = nil } }
+        )
     }
 
     private var deletionBinding: Binding<Bool> {
@@ -139,7 +201,7 @@ struct SessionManagerPage: View {
     /// Counts every log that goes, Auto Reviews included: they are removed
     /// from disk with the session they belong to.
     private var deletionTitle: String {
-        L10n.Workbench.Sessions.Delete.confirm(count: model.pendingDeletion?.count ?? 0)
+        SessionPageStrings.trashConfirm(count: model.pendingDeletion?.count ?? 0)
     }
 
     /// The usual warning, plus — when the selection takes Auto Reviews with
@@ -147,9 +209,9 @@ struct SessionManagerPage: View {
     /// once, so this is string assembly, not a pass over the reviews.
     private var deletionMessage: String {
         guard let plan = model.pendingDeletion, !plan.reviews.isEmpty else {
-            return L10n.Workbench.Sessions.Delete.message
+            return SessionPageStrings.trashMessage
         }
-        return L10n.Workbench.Sessions.Delete.message
+        return SessionPageStrings.trashMessage
             + "\n"
             + L10n.Workbench.Sessions.Row.autoReviewsMerged(count: plan.reviews.count)
             + " · "
@@ -158,7 +220,15 @@ struct SessionManagerPage: View {
 
     @ViewBuilder
     private var toastBanner: some View {
-        if let toast = model.toast {
+        if model.isConverting {
+            Text(SessionPageStrings.convertProgress)
+                .font(.system(size: density.subtitleFontSize))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .workbenchOverlaySurface(in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .padding(.bottom, 16)
+        } else if let toast = model.toast {
             Text(toast)
                 .font(.system(size: density.subtitleFontSize))
                 .foregroundStyle(.primary)
@@ -597,8 +667,8 @@ struct SessionFiltersBar: View {
                 model.requestDelete(model.checkedSummaries)
             } label: {
                 Text(model.checkedIDs.isEmpty
-                    ? L10n.Common.delete
-                    : L10n.Workbench.Sessions.Delete.countButton(count: model.checkedIDs.count))
+                    ? SessionPageStrings.trashButton
+                    : SessionPageStrings.trashCountButton(count: model.checkedIDs.count))
                     .font(.system(size: density.segmentedFontSize - 1, weight: .semibold))
             }
             .buttonStyle(WorkbenchPillButtonStyle(prominent: true, tint: .red))

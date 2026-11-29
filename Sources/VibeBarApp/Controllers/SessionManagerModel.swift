@@ -283,6 +283,14 @@ final class SessionManagerModel: ObservableObject {
     /// What the confirmation is asking about: the selection, plus the Auto
     /// Reviews that go with it.
     @Published private(set) var pendingDeletion: SessionDeletionCascade.Plan?
+    /// What could not go to the Trash because its volume has none. Nothing
+    /// is removed for good until the user says so in the follow-up dialog.
+    @Published private(set) var pendingPermanentDeletion: SessionDeletionCascade.Plan?
+    /// The session the user asked to convert, awaiting their confirmation.
+    @Published private(set) var pendingConversion: SessionSummary?
+    /// The finished conversion, for the result dialog.
+    @Published var conversionReport: SessionConversionReport?
+    @Published private(set) var isConverting = false
     @Published private(set) var toast: String?
 
     /// Whether selecting a session also reads its flat transcript. The
@@ -317,7 +325,11 @@ final class SessionManagerModel: ObservableObject {
     private let revealer = SessionSourceRevealer { target in
         NSWorkspace.shared.activateFileViewerSelecting([target])
     }
+    /// Permanent removal: used only when the Trash is unavailable and the
+    /// user chose to delete for good.
     private let deleter: SessionDeleter
+    private let trasher: SessionTrasher
+    private let converter: SessionConverter
     private let index: SharedSessionIndex
 
     private var store: SessionIndexStore? { index.store }
@@ -428,6 +440,8 @@ final class SessionManagerModel: ObservableObject {
         // bounded one and lives on `SharedSessionIndex`.
         self.registry = SessionProviderRegistry.standard(homeDirectory: homeDirectory)
         self.deleter = SessionDeleter(homeDirectory: homeDirectory)
+        self.trasher = SessionTrasher(homeDirectory: homeDirectory)
+        self.converter = SessionConverter(homeDirectory: homeDirectory, registry: registry)
         self.index = index
         self.isIndexAvailable = index.store != nil
         refreshAntigravityModelLabels()
@@ -1666,25 +1680,73 @@ final class SessionManagerModel: ObservableObject {
         pendingDeletion = nil
     }
 
+    /// Moves the confirmed plan to the Trash. Every file — review or not —
+    /// goes through `SessionTrasher`, so each one gets the same containment,
+    /// symlink and re-parsed-id checks the deleter applies; a session whose
+    /// review could not go is kept with it.
     func confirmDelete() {
         guard let plan = pendingDeletion else { return }
         pendingDeletion = nil
-        let deleter = self.deleter
+        let trasher = self.trasher
         let registry = self.registry
         if !plan.reviews.isEmpty {
             SafeLog.info(
-                "Session delete: \(plan.selected.count) selected with \(plan.reviews.count) Auto Review(s), "
+                "Session trash: \(plan.selected.count) selected with \(plan.reviews.count) Auto Review(s), "
                     + "\(plan.totalBytes) bytes"
             )
         }
         Task { [weak self] in
-            // Every file — review or not — through the deleter, so each one
-            // gets the same containment, symlink and re-parsed-id checks; a
-            // session whose review could not go is kept with it.
+            let (outcomes, unavailable) = await Self.performTrash(trasher: trasher, registry: registry, plan: plan)
+            guard let self else { return }
+            await self.finish(outcomes, trashed: true)
+            if !unavailable.isEmpty {
+                // Only what the missing Trash held back — those files, and
+                // the sessions kept with an Auto Review that could not go —
+                // for the user to delete for good or keep.
+                let failed = Set(outcomes.filter { !$0.success }.map(\.summary.id))
+                let reviews = plan.reviews.filter { unavailable.contains($0.id) }
+                let parents = Set(reviews.compactMap(SessionVisibleRows.reviewParentID(of:)))
+                let selected = plan.selected.filter {
+                    failed.contains($0.id)
+                        && (unavailable.contains($0.id) || ($0.provider == .codex && parents.contains($0.sessionID)))
+                }
+                self.pendingPermanentDeletion = SessionDeletionCascade.Plan(selected: selected, reviews: reviews)
+            }
+        }
+    }
+
+    private nonisolated static func performTrash(
+        trasher: SessionTrasher,
+        registry: SessionProviderRegistry,
+        plan: SessionDeletionCascade.Plan
+    ) async -> ([SessionDeleteOutcome], Set<String>) {
+        var unavailable: Set<String> = []
+        let outcomes = SessionDeletionCascade.execute(plan) { batch in
+            let results = trasher.trash(batch, registry: registry)
+            for result in results where result.trashUnavailable {
+                unavailable.insert(result.outcome.summary.id)
+            }
+            return results.map(\.outcome)
+        }
+        return (outcomes, unavailable)
+    }
+
+    /// The user's explicit choice after the Trash was unavailable: the kit's
+    /// `SessionDeleter`, with its own checks, removes what is left for good.
+    func confirmPermanentDelete() {
+        guard let plan = pendingPermanentDeletion else { return }
+        pendingPermanentDeletion = nil
+        let deleter = self.deleter
+        let registry = self.registry
+        Task { [weak self] in
             let outcomes = await Self.performDelete(deleter: deleter, registry: registry, plan: plan)
             guard let self else { return }
-            await self.finish(outcomes)
+            await self.finish(outcomes, trashed: false)
         }
+    }
+
+    func cancelPermanentDelete() {
+        pendingPermanentDeletion = nil
     }
 
     private nonisolated static func performDelete(
@@ -1695,7 +1757,7 @@ final class SessionManagerModel: ObservableObject {
         SessionDeletionCascade.execute(plan) { deleter.delete($0, registry: registry) }
     }
 
-    private func finish(_ outcomes: [SessionDeleteOutcome]) async {
+    private func finish(_ outcomes: [SessionDeleteOutcome], trashed: Bool) async {
         let removed = outcomes.filter(\.success).map(\.summary)
         // The index is a cache of the filesystem, so the rows go now rather
         // than waiting for the next scan's prune pass to notice.
@@ -1712,10 +1774,18 @@ final class SessionManagerModel: ObservableObject {
 
         let failures = outcomes.filter { !$0.success }
         if failures.isEmpty {
-            show(toast: L10n.Workbench.Sessions.Toast.deleted(count: removed.count))
+            show(toast: trashed
+                ? SessionPageStrings.trashedToast(count: removed.count)
+                : L10n.Workbench.Sessions.Toast.deleted(count: removed.count))
         } else if let first = failures.first?.failureReason {
             show(toast: removed.isEmpty
                 ? first.message
+                : trashed
+                ? SessionPageStrings.trashedPartialToast(
+                    trashed: removed.count,
+                    kept: failures.count,
+                    reason: first.message
+                )
                 : L10n.Workbench.Sessions.Toast.deletedPartial(
                     deleted: removed.count,
                     kept: failures.count,
@@ -1723,6 +1793,64 @@ final class SessionManagerModel: ObservableObject {
                 ))
         }
     }
+
+    // MARK: - Conversion
+
+    static func isConvertible(_ summary: SessionSummary) -> Bool {
+        SessionConverter.canConvert(summary) && !ClaudeSubagentFiles.isSubagentSummary(summary)
+    }
+
+    func requestConvert(_ summary: SessionSummary) {
+        guard Self.isConvertible(summary), !isConverting else { return }
+        pendingConversion = summary
+    }
+
+    func cancelConvert() {
+        pendingConversion = nil
+    }
+
+    /// Writes the new session off the main actor — a large log is a long
+    /// read — then rescans so it appears in the list.
+    func confirmConvert() {
+        guard let summary = pendingConversion else { return }
+        pendingConversion = nil
+        isConverting = true
+        let converter = self.converter
+        Task { [weak self] in
+            let outcome = await Self.performConvert(converter: converter, summary: summary)
+            guard let self else { return }
+            self.isConverting = false
+            switch outcome {
+            case let .success(result):
+                SafeLog.info(
+                    "Session convert: \(summary.provider.rawValue) → \(result.target.rawValue), "
+                        + "\(result.stats.messages) messages, \(result.stats.toolCallsKept) tool calls kept, "
+                        + "\(result.stats.toolCallsSummarized) summarized, \(result.stats.omitted) omitted"
+                )
+                self.conversionReport = SessionConversionReport(
+                    result: result,
+                    canResume: self.resumeShellLine(for: result.summary) != nil
+                )
+                self.refreshIndex()
+            case let .failure(error):
+                self.show(toast: SessionPageStrings.convertFailed(reason: SessionPageStrings.convertError(error)))
+            }
+        }
+    }
+
+    private nonisolated static func performConvert(
+        converter: SessionConverter,
+        summary: SessionSummary
+    ) async -> Result<SessionConversionResult, SessionConversionError> {
+        do {
+            return .success(try converter.convert(summary))
+        } catch let error as SessionConversionError {
+            return .failure(error)
+        } catch {
+            return .failure(.writeFailed(error.localizedDescription))
+        }
+    }
+
 
     // MARK: - Options
 
@@ -1788,4 +1916,11 @@ final class SessionManagerModel: ObservableObject {
         toastTask?.cancel()
         toast = nil
     }
+}
+
+/// A finished conversion as the result dialog shows it.
+struct SessionConversionReport: Identifiable {
+    let id = UUID()
+    let result: SessionConversionResult
+    let canResume: Bool
 }
