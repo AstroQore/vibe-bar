@@ -644,8 +644,25 @@ the start falls in days already folded into daily rollups), with nothing
 attributed in the window, when another account of the same provider had a
 window overlapping this one and was read during it (`multipleAccounts` — the
 ledger has no account dimension, so one Mac's usage would be counted against
-every account's window), in privacy mode, or without a ledger. With a single
-account in use the estimate is unaffected.
+every account's window), when the allowance refilled inside the window at a
+time not known to within 30 minutes or the reads leave a gap over 12 hours
+that could hide such a refill (`refilledMidWindow`), in privacy mode, or
+without a ledger. With a single account in use the estimate is unaffected.
+
+**A refill inside the window moves the counting start.** A reset credit or an
+early provider reset refills the allowance while the scheduled reset stays,
+so `resetAt − window` would still name the old fill's start and count its
+tokens against the new share. `QuotaCapacityEstimator.countingStart` reads
+only what is already recorded — the bucket's used-percent reads
+(`observationsByAccountBucket`: a fall of two points or more between reads),
+its cycles (`historyByAccountBucket`: one completed inside the window,
+bracketed by `resetDetails` or exact when a credit receipt is attached) and
+the account's credit events (`resetRedemptions`: receipts are exact,
+inferred ones bracketed by `observedAfter`). Events within five minutes of
+the window start are the reset that began it. The latest refill inside the
+window, bracketed within 30 minutes, makes its first-read-after the counting
+start (the minutes before that read are left out, keeping a lower bound);
+anything less certain is `refilledMidWindow`.
 
 The query (`UsageEventLedger.quotaWindowUsage`) is a range scan of
 `usage_events_tool_ts_idx` for one tool and one window plus two `MIN`

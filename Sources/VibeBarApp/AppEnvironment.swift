@@ -1599,22 +1599,43 @@ extension AppEnvironment {
                 case .settled(let estimate):
                     next[key] = estimate
                 case let .query(attribution, windowStart):
+                    // A refill inside the window (a credit, an early reset)
+                    // moves where counting starts, from what is already
+                    // recorded: the bucket's reads, its cycles, the account's
+                    // credit events.
+                    let counting = QuotaCapacityEstimator.countingStart(
+                        bucketId: bucket.id,
+                        windowStart: windowStart,
+                        now: Date(),
+                        observations: quotaService.observationsByAccountBucket[key] ?? [],
+                        cycles: quotaService.historyByAccountBucket[key] ?? [],
+                        redemptions: quotaService.resetRedemptions
+                            .filter { $0.accountId == quota.accountId }
+                            .map(\.credit)
+                    )
+                    guard case .from(let countFrom) = counting else {
+                        next[key] = QuotaCapacityEstimator.estimate(
+                            tool: quota.tool, bucket: bucket, usage: nil, privacyMode: privacy,
+                            sharedWithOtherAccount: shared, countingStart: counting
+                        )
+                        continue
+                    }
                     var entry = capacityUsageCache[key]
-                    if entry?.windowStart != windowStart || entry?.revision != revision {
+                    if entry?.windowStart != countFrom || entry?.revision != revision {
                         let end = bucket.resetAt ?? Date()
                         let usage = try? await ledger?.quotaWindowUsage(
                             tool: attribution.ledgerTool,
                             harnesses: attribution.harnesses,
                             modelSubstrings: attribution.modelSubstrings,
-                            from: windowStart,
+                            from: countFrom,
                             to: end
                         )
-                        entry = CapacityUsageEntry(windowStart: windowStart, revision: revision, usage: usage)
+                        entry = CapacityUsageEntry(windowStart: countFrom, revision: revision, usage: usage)
                     }
                     cache[key] = entry
                     next[key] = QuotaCapacityEstimator.estimate(
                         tool: quota.tool, bucket: bucket, usage: entry?.usage, privacyMode: privacy,
-                        sharedWithOtherAccount: shared
+                        sharedWithOtherAccount: shared, countingStart: counting
                     )
                 }
             }
