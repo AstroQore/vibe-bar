@@ -1,0 +1,273 @@
+# Memory engine
+
+Vibe Bar can serve one Obsidian vault as the shared long-term memory of every
+agent on this Mac. The vault holds the data, as plain Markdown the user reads
+and edits in Obsidian. Vibe Bar holds the engine: indexing, retrieval, the
+write pipeline, lifecycle, and the MCP tools. Agents use the tools; they do not
+read or write vault files themselves.
+
+This document is the contract between the engine, its MCP tools, and any tool
+that prepares a vault for it. It is normative for the vault format ("format 2").
+
+## 1. Principles
+
+1. **One door.** Agents reach memory only through `memory.*` MCP tools. The
+   engine guarantees format, links, timestamps and de-duplication, so no agent
+   has to follow a written protocol and no linter has to catch what one missed.
+2. **The vault is the truth, the index is a cache.** Everything under
+   `~/.vibebar/memory/` can be deleted and rebuilt from the vault.
+3. **The user's edits win.** A note changed in Obsidian is re-read as it is.
+   The engine rewrites a note only through an explicit tool call, and never a
+   region it does not own.
+4. **Nothing is deleted.** Forgetting archives. Correcting supersedes.
+5. **Select, do not generate.** Where a model helps, it classifies, ranks or
+   verifies. It never rewrites a fact. Generated text is confined to marked
+   summary blocks and is checked against the notes it summarises.
+6. **Off until bound.** The feature does nothing until the user picks a vault,
+   and the choice is limited to vaults Obsidian itself has registered.
+
+## 2. Binding a vault
+
+- Candidates come from Obsidian's registry
+  (`~/Library/Application Support/obsidian/obsidian.json`, key `vaults`:
+  id → `{path, ts, open?}`). An arbitrary folder cannot be chosen.
+- The binding stores the vault id and path in `AppSettings`. If the path
+  disappears or the id leaves the registry, the engine pauses and says so.
+- A vault is usable when `_system/memory.json` exists with `"format": 2`.
+  A vault without it is offered **initialise** (empty vault: writes the file
+  and the folders in § 3) or is reported as needing migration (it has notes in
+  another shape; migration is a separate, explicit tool and not part of the
+  app).
+- Never touched: `.obsidian/`, `.git/`, `.trash/`, any dot-folder.
+
+`_system/memory.json`:
+
+```json
+{
+  "format": 2,
+  "restricted": ["company"],
+  "cold": ["archive"],
+  "timezone": "Asia/Shanghai",
+  "brief": {"maxChars": 4000}
+}
+```
+
+`restricted` folders are excluded from every result unless a call asks for
+that scope (§ 7). `cold` folders are indexed lazily and searched only when a
+call sets `includeCold`.
+
+## 3. Vault layout
+
+```
+_system/memory.json      format marker and vault-level settings
+_system/BRIEF.md         generated daily brief (fallback when MCP is absent)
+hubs/<slug>.md           one hub per entity: project, host, service, harness, person
+notes/<yyyy>/<file>.md   atomic notes, any kind
+user/preferences.md      a hub like any other, kind: hub, entity: user
+company/…                restricted; same shapes inside
+archive/…                cold; never rewritten by the engine
+```
+
+- Basenames are unique vault-wide, so `[[basename]]` always resolves.
+- A new atomic note is named `<yyyy-mm-dd>-<kebab-title>-<4 hex>.md`. The
+  suffix makes two devices creating a note in the same minute collision-free.
+- Existing folders outside this list are left alone and indexed as notes.
+
+## 4. Note format
+
+YAML front matter followed by Markdown. Unknown keys are preserved.
+
+| Key | Required | Values |
+| --- | --- | --- |
+| `id` | yes | 26-char ULID, assigned once, never reused |
+| `kind` | yes | `hub`, `fact`, `decision`, `incident`, `runbook`, `preference`, `capability`, `workstream`, `reference` |
+| `title` | yes | one line |
+| `status` | yes | `active`, `candidate`, `superseded`, `archived` |
+| `scope` | yes | `global`, or `project:<slug>`, `host:<slug>`, `service:<slug>`, `harness:<slug>`, `company` |
+| `entities` | no | list of quoted wikilinks to hubs, e.g. `["[[vibe-bar]]"]` |
+| `origin` | yes | `user`, `agent`, `distilled`, `imported` |
+| `author` | yes | free-form caller identity (the MCP client name), not an enum |
+| `created`, `updated` | yes | ISO 8601 with offset |
+| `verified` | no | date the content was last checked against reality |
+| `volatility` | yes | `stable`, `slow`, `volatile` |
+| `confidence` | yes | `high`, `medium`, `low` |
+| `source` | yes | `verified`, `user-stated`, `inferred`, `unverified` |
+| `supersedes`, `superseded_by` | no | note ids |
+| `evidence` | no | list of strings: session refs, commands, paths, URLs |
+| `pinned` | no | boolean |
+| `tags` | no | list |
+
+Rules the engine enforces on its own writes and reports (never "fixes") on
+notes it did not write:
+
+- An atomic note states one thing. Soft size target 4,000 characters; the
+  engine warns above 12,000 and suggests a split. There is no hard cap.
+- A note with a `project:`/`host:`/`service:`/`harness:` scope links its hub
+  in `entities`.
+- `status: superseded` carries `superseded_by`.
+
+### Hubs
+
+A hub is the entry point for one entity. It has two parts:
+
+```markdown
+<!-- vibebar:begin state -->
+…generated "current state" summary and the list of open workstreams…
+<!-- vibebar:end -->
+
+Anything outside the markers belongs to the user and is never rewritten.
+```
+
+The marked block is the only generated prose in the vault. Each sentence in it
+carries the id of the note that supports it; a sentence the verifier cannot
+tie to a note is dropped before the block is written.
+
+## 5. Index and sidecar
+
+`~/.vibebar/memory/<vault id>/`:
+
+- `index.sqlite3` — notes, front matter, chunks (split on headings, then on
+  paragraphs to a target of ~1,200 characters), an FTS5 trigram table over
+  chunk text and titles, the link graph, and optional chunk embeddings.
+- `usage.sqlite3` — per-note hit count and last hit time, per device.
+  Usage is never written into a note.
+- `state.json` — last brief time, last full scan, pending write journal.
+
+The vault is watched with FSEvents. A changed file is re-parsed and re-chunked
+when its size or mtime moves; a full reconciliation runs at bind and daily.
+Indexing runs off the main thread and yields under battery or thermal
+pressure, like the session index.
+
+## 6. Retrieval
+
+A query runs up to four stages; each later stage is optional and degrades to
+the one before it.
+
+1. **Lexical** — FTS5 trigram over chunks and titles (substring match, CJK
+   safe); queries under three characters fall back to title and tag match.
+2. **Semantic** — cosine over chunk embeddings when an embedding provider is
+   configured. Fused with lexical by reciprocal rank.
+3. **Graph** — the hubs linked from the top results, and for a `cwd` the hub
+   of the project that directory belongs to, are added as candidates.
+4. **Judge** — when a decision model is configured, candidates are scored for
+   relevance to the query and task in one batched call; candidates under the
+   threshold are dropped.
+
+Ranking then applies: `pinned` up, `status: candidate` down, `volatile` notes
+whose `verified` is older than 30 days down and flagged. Results are trimmed
+to the caller's character budget, never mid-chunk.
+
+Every result line carries a trust tag the agent can act on:
+`[verified 2026-11-20]`, `[unverified]`, `[volatile · verified 2026-09-01 ·
+re-check before relying on it]`.
+
+## 7. Scopes
+
+`restricted` folders (default `company`) are invisible unless the call passes
+`scope: "company"` explicitly **and** the setting "Allow restricted scope over
+MCP" is on. A note saved with restricted content is written inside that
+folder. When a decision model is configured it also judges whether new content
+concerns the restricted domain; an uncertain answer is treated as restricted.
+Nothing from a restricted folder reaches `BRIEF.md` or a hub outside it.
+
+## 8. MCP tools
+
+All tools answer compact text by default (`format: "json"` available). Read
+tools are always on once a vault is bound. Write tools are behind one setting,
+off by default.
+
+| Tool | Does |
+| --- | --- |
+| `memory.context` | `{cwd?, task?, maxChars?}` → one brief for the start of a task: the user's standing preferences, the project hub's state block, open workstreams, and the notes most relevant to `task`. Default 3,000 characters. |
+| `memory.search` | `{query, scope?, kind?, project?, includeCold?, limit?, maxChars?}` → ranked chunks with note id, title, trust tag and an `obsidian://` link. |
+| `memory.read` | `{id, section?, maxChars?}` → one note or one of its sections. |
+| `memory.save` | `{text, title?, kind?, project?, evidence?, source?, why?}` → runs the write pipeline (§ 9). Answers with what it did: created, merged into an existing note's evidence, recorded as superseding, or held as a candidate, and why. |
+| `memory.verify` | `{id, evidence?}` → the caller re-checked this against reality; sets `verified` to today and `source: verified`. |
+| `memory.supersede` | `{id, text, evidence?, why}` → writes the replacement and links both notes. The old note stays, marked `superseded`. |
+| `memory.forget` | `{id, why}` → `status: archived`. |
+| `memory.review` | `{limit?}` → the queue a maintainer works through: candidates, conflicts, stale volatile notes, oversized notes. |
+
+Server instructions tell an agent to call `memory.context` once when it starts
+a task, `memory.search` before asking the user something they may have said
+before, and `memory.save` when it learns something that will matter in a later
+session.
+
+## 9. Write pipeline
+
+`memory.save` is the only way new knowledge enters the vault.
+
+1. **Refuse secrets.** Text matching credential patterns is rejected with the
+   reason; nothing is stored.
+2. **Classify.** `kind`, `scope`, `volatility` and whether the text is worth
+   keeping at all. With a decision model these are parallel judgments over the
+   same state; without one, the caller's arguments are used and missing ones
+   get conservative defaults.
+3. **Find neighbours.** Retrieve the notes closest to the new text in the same
+   scope.
+4. **Relate.** For each neighbour decide: same fact, update of it, contradicts
+   it, or unrelated. Same fact → add the new evidence to the existing note, no
+   new note. Update → write the new note and supersede the old. Contradiction →
+   write the new note as `candidate`, flag both for review. With no decision
+   model, an exact or near-exact text match counts as "same" and everything
+   else is "unrelated".
+5. **Trust.** `source` defaults to `unverified`. A caller may claim
+   `user-stated` or `verified` only by supplying `evidence`.
+6. **Write.** One new file, written to a temporary name and renamed. The
+   engine is the single writer on this Mac (one actor), so tool calls from
+   several agents queue rather than race.
+
+## 10. Lifecycle
+
+- A `candidate` untouched for 30 days becomes `archived`.
+- A `volatile` note whose `verified` is older than 30 days is flagged in
+  results and listed in `memory.review`; it is not archived for age alone.
+- A `runbook` retrieved often is proposed as a skill in the review queue.
+- A fact repeated across several project scopes is proposed for `global`.
+- The engine never deletes or moves a note. Archiving is a status.
+
+## 11. Obsidian
+
+- Every note in the Workbench and every MCP result links to
+  `obsidian://open?vault=<id>&file=<path>`.
+- The engine ships `.base` views into `_system/views/` on initialise: review
+  queue, stale notes, by project. They are plain files the user may edit.
+- The engine writes only: new files under `notes/`, front-matter fields of
+  notes named in a tool call, the marked block of a hub, `_system/BRIEF.md`,
+  and the views on initialise.
+
+## 12. More than one Mac
+
+The vault may be synced between Macs (Obsidian Sync). Each Mac runs its own
+engine against its own copy.
+
+- New notes never collide (unique file names).
+- Front-matter updates rewrite the whole file from the copy read just before
+  the write, so the window is small; a sync conflict leaves Obsidian's
+  conflict copy, which shows up in `memory.review`.
+- `BRIEF.md` and hub state blocks are generated by one Mac only: the device
+  named in `_system/memory.json` as `"generator"` (set at bind; another Mac
+  asks before taking it over).
+- Usage counts are per device and summed at read time when both sidecars are
+  present.
+
+## 13. Without the app
+
+When Vibe Bar is not running, the MCP tools are unavailable. `_system/BRIEF.md`
+is the fallback: a daily, budgeted digest (preferences, each active project's
+state in one line, open workstreams) that an agent's rules can point at. It is
+generated, carries no restricted content, and is the one place the user's
+global rules need to mention.
+
+## 14. Models
+
+Both model roles are optional and come from the Models settings.
+
+| Role | Used for | Without it |
+| --- | --- | --- |
+| Decision | classify on save, relate to neighbours, rerank, restricted-domain check, verify hub sentences | caller arguments, exact-match de-duplication, lexical order, folder-based restriction, no generated hub state |
+| Generation | hub state blocks, `BRIEF.md` prose | state block lists note titles; brief is assembled from pinned notes verbatim |
+| Embedding | semantic stage | lexical and graph only |
+
+Vault text sent to a model endpoint is the `memoryNote` data class and stays
+on this Mac until the user allows that class. Restricted-scope text is never
+sent.
