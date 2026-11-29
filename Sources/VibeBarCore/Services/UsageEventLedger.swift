@@ -2835,6 +2835,72 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// Earliest retained fact for an optional SubProvider filter. The All
     /// preset uses this real boundary instead of manufacturing decades of
     /// empty trend buckets from a distant sentinel date.
+    /// Usage attributed to one quota pool since `from`, for the window-size
+    /// estimate (`QuotaCapacityEstimator`), plus what the ledger knows about
+    /// its own coverage of that start.
+    ///
+    /// Cost: one range scan of `usage_events_tool_ts_idx` (`tool = ? AND ts
+    /// BETWEEN ? AND ?`), filtered by harness and — for a model-scoped pool —
+    /// a case-insensitive substring of the model, so the work is the rows of
+    /// one tool inside one window (a week at most) rather than the table. The
+    /// coverage half is two `MIN` lookups (the same index, and the rollup
+    /// primary key's day prefix) and one meta read. Request rows only: a
+    /// window start inside a folded day is reported through `detailFloorDay`
+    /// and judged unreliable by the estimator rather than half counted.
+    public func quotaWindowUsage(
+        tool: ToolType,
+        harnesses: [Harness],
+        modelSubstrings: [String]?,
+        from: Date,
+        to: Date
+    ) throws -> QuotaWindowLedgerUsage {
+        var clauses = ["tool = ?", "ts >= ?", "ts < ?"]
+        var bindings: [Binding] = [
+            .text(tool.rawValue),
+            .integer(Int64(from.timeIntervalSince1970.rounded(.down))),
+            .integer(Int64(to.timeIntervalSince1970.rounded(.up)))
+        ]
+        if !harnesses.isEmpty {
+            clauses.append("harness IN (\(placeholders(harnesses.count)))")
+            bindings.append(contentsOf: harnesses.map { .text($0.rawValue) })
+        }
+        let patterns = (modelSubstrings ?? []).map { $0.lowercased() }.filter { !$0.isEmpty }
+        if !patterns.isEmpty {
+            clauses.append("(" + patterns.map { _ in "lower(model) LIKE ?" }.joined(separator: " OR ") + ")")
+            bindings.append(contentsOf: patterns.map { .text("%" + $0 + "%") })
+        }
+        let statement = try prepare(
+            """
+            SELECT COUNT(*),
+                   COALESCE(SUM(fresh_input + output + cache_read + cache_creation), 0),
+                   COALESCE(SUM(cost_micros), 0),
+                   COALESCE(SUM(CASE WHEN cost_micros IS NULL THEN 1 ELSE 0 END), 0)
+              FROM usage_events WHERE \(clauses.joined(separator: " AND "))
+            """
+        )
+        defer { sqlite3_finalize(statement) }
+        bindAll(bindings, to: statement)
+        var requests = 0
+        var tokens: Int64 = 0
+        var cost: Int64 = 0
+        var unpriced = 0
+        if sqlite3_step(statement) == SQLITE_ROW {
+            requests = Int(sqlite3_column_int64(statement, 0))
+            tokens = sqlite3_column_int64(statement, 1)
+            cost = sqlite3_column_int64(statement, 2)
+            unpriced = Int(sqlite3_column_int64(statement, 3))
+        }
+        return QuotaWindowLedgerUsage(
+            requests: requests,
+            unpricedRequests: unpriced,
+            tokens: tokens,
+            costMicros: cost,
+            earliestUsageAt: try earliestUsageDate(tools: [tool], harnesses: harnesses.isEmpty ? nil : harnesses),
+            detailFloorDay: try detailFloorDay(for: tool),
+            windowStartDay: dayString(for: from)
+        )
+    }
+
     public func earliestUsageDate(
         tools: [ToolType]? = nil,
         harnesses: [Harness]? = nil

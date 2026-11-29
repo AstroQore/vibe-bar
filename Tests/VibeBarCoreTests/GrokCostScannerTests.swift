@@ -300,8 +300,8 @@ final class GrokCostScannerTests: XCTestCase {
         let file = dir.appendingPathComponent("updates.jsonl")
         try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: file.path)
         let sink = CollectingGrokSink()
-        let blocked = await CostUsageScanner.scanPass(tool: .grok, homeDirectory: home.path, now: now, eventSink: sink)
-        XCTAssertFalse(blocked.isComplete)
+        let blocked = await CostUsageScanner.scan(tool: .grok, homeDirectory: home.path, now: now, eventSink: sink)
+        XCTAssertEqual(blocked?.scanCoverage?.isComplete, false)
         let batches = await sink.batches
         XCTAssertEqual(batches, 0)
         let finished = await sink.finished
@@ -309,9 +309,11 @@ final class GrokCostScannerTests: XCTestCase {
         XCTAssertTrue(CostUsageScanCache.load(homeDirectory: home.path, tool: .grok).entries.isEmpty)
 
         try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
-        let readable = await CostUsageScanner.scanPass(tool: .grok, homeDirectory: home.path, now: now)
-        XCTAssertTrue(readable.isComplete)
-        XCTAssertEqual(readable.snapshot?.allTimeTokens, 5_050)
+        let readable = await CostUsageScanner.scan(tool: .grok, homeDirectory: home.path, now: now)
+        XCTAssertEqual(readable?.scanCoverage?.isComplete, true)
+        XCTAssertEqual(readable?.scanCoverage?.coveredDays,
+                       [Calendar(identifier: .gregorian).startOfDay(for: now.addingTimeInterval(-60))])
+        XCTAssertEqual(readable?.allTimeTokens, 5_050)
     }
 
     /// A cache cooked by the context-size reader (no parser version) is not

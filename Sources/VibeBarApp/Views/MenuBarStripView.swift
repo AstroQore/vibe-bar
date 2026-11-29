@@ -318,7 +318,9 @@ enum MenuBarStripResolver {
                 label: label(for: field, bucket: bucket, itemSettings: itemSettings),
                 usedPercent: bucket.usedPercent,
                 displayPercent: bucket.displayPercent(settings.displayMode, tool: field.tool),
-                resetAt: bucket.resetAt,
+                // A window not started has no reset to count down to: the
+                // reset fields drop out and pace has nothing to measure.
+                resetAt: bucket.countdownResetAt,
                 rawWindowSeconds: bucket.rawWindowSeconds,
                 forecast: forecast,
                 quantity: bucket.quantity

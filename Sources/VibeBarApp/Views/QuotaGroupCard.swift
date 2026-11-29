@@ -533,7 +533,13 @@ struct QuotaGroupCard: View {
         // A window that already rolled over is showing the previous cycle's
         // fill. Say so on the reset line and pull the percentage and bar back
         // to secondary, so a stale 100% cannot pass for a live one.
-        let resetStatus = ResetCountdownFormatter.resetStatus(resetAt: bucket.resetAt, now: now)
+        // A window that has not started has no countdown at all — Codex's
+        // quoted reset for it is "if you started now" (`QuotaWindowStart`).
+        let caption = QuotaWindowStart.caption(for: bucket, now: now)
+        let resetStatus: ResetCountdownFormatter.ResetStatus? = {
+            if case .reset(let status) = caption { return status }
+            return nil
+        }()
         let isExpired = resetStatus?.isExpired ?? false
         VStack(alignment: .leading, spacing: density.bucketRowSpacing) {
             HStack(alignment: .firstTextBaseline) {
@@ -551,6 +557,14 @@ struct QuotaGroupCard: View {
                         .minimumScaleFactor(0.9)
                         .layoutPriority(1)
                         .help(resetStatus.label)
+                } else if caption == .notStarted {
+                    Text(QuotaAlertStrings.notStarted)
+                        .font(.system(size: density.resetCountdownFontSize))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.9)
+                        .layoutPriority(1)
+                        .help(QuotaAlertStrings.notStartedHelp)
                 }
                 Spacer(minLength: 6)
                 if bucket.hasPercentage {
@@ -589,7 +603,7 @@ struct QuotaGroupCard: View {
             )
             Text(SubscriptionWindowProgress.summary(
                 usedPercent: used,
-                resetAt: bucket.resetAt,
+                resetAt: bucket.notStarted ? nil : bucket.resetAt,
                 rawWindowSeconds: bucket.rawWindowSeconds,
                 displayMode: mode,
                 now: now
@@ -597,6 +611,13 @@ struct QuotaGroupCard: View {
                 .font(.system(size: density.subtitleFontSize, weight: .semibold))
                 .foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)
+            if let capacity = capacityText(for: item) {
+                Text(capacity)
+                    .font(.system(size: max(9, density.subtitleFontSize - 1)))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(QuotaAlertStrings.capacityHelp)
+            }
             if let forecast {
                 QuotaForecastRow(
                     forecast: forecast,
@@ -684,6 +705,28 @@ struct QuotaGroupCard: View {
                 }
             }
         }
+    }
+
+    /// The whole-window estimate line, from the environment's cache — a
+    /// dictionary read; the ledger query ran after the refresh. Shown only
+    /// when the estimate is reliable: an unreliable one says nothing here
+    /// (MCP's `capacityEstimate` carries the reason).
+    private func capacityText(for item: QuotaGroupModule.Row) -> String? {
+        guard let accountId = item.accountId,
+              let estimate = environment.capacityEstimates[
+                  SubscriptionHistoryKey(accountId: accountId, bucketId: item.bucket.id)
+              ],
+              estimate.isReliable,
+              let tokens = estimate.tokens
+        else { return nil }
+        let tokenText = UsageFormatting.compactTokens(tokens)
+        guard let cost = estimate.costUSD else {
+            return QuotaAlertStrings.capacityEstimateTokensOnly(tokens: tokenText)
+        }
+        return QuotaAlertStrings.capacityEstimate(
+            tokens: tokenText,
+            cost: UsageFormatting.compactUSD(Int64((cost * 1_000_000).rounded()))
+        )
     }
 
     private func paceForecast(for item: QuotaGroupModule.Row) -> QuotaPaceForecast? {

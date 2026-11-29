@@ -747,9 +747,33 @@ final class CostHistoryStoreTests: XCTestCase {
         Calendar.current.date(byAdding: .day, value: -daysAgo, to: today)!
     }
 
+    /// A Codex scan snapshot as the scanner hands it over: with its coverage.
+    private func codexScan(
+        _ points: [DailyCostPoint],
+        complete: Bool = true,
+        covering covered: [Date]? = nil
+    ) -> CostSnapshot {
+        toolScan(.codex, points, complete: complete, covering: covered)
+    }
+
+    /// Any tool's scan snapshot, with the coverage its scanner reports.
+    private func toolScan(
+        _ tool: ToolType,
+        _ points: [DailyCostPoint],
+        complete: Bool = true,
+        covering covered: [Date]? = nil
+    ) -> CostSnapshot {
+        var scanned = snapshot(tool: tool, dailyHistory: points, dailyModels: [:], now: Date())
+        scanned.scanCoverage = CostScanCoverage(
+            isComplete: complete,
+            coveredDays: Set((covered ?? points.map(\.date)).map { Calendar.current.startOfDay(for: $0) })
+        )
+        return scanned
+    }
+
     /// The first complete Codex scan after the correction lowers the recent
     /// days the old parser inflated — max-merge never could — and leaves
-    /// days outside the window, days the scan has nothing for, and every
+    /// days outside the window, days the scan read no file for, and every
     /// other tool alone. It happens once: later scans max-merge again.
     func testCodexCorrectionReplacesRecentDaysOnce() async throws {
         let fixture = try codexCorrectionFixture("CodexCorrection", correctionVersion: 2, entries: [
@@ -764,35 +788,84 @@ final class CostHistoryStoreTests: XCTestCase {
         let store = CostHistoryStore(fileURL: fixture.url)
         let unlimited = CostDataSettings.unlimitedRetentionDays
 
-        _ = await store.mergeAndAugment(snapshot(
-            tool: .codex,
-            dailyHistory: [
-                DailyCostPoint(date: day(today, 45), costUSD: 7, totalTokens: 70_000),
-                DailyCostPoint(date: day(today, 3), costUSD: 9, totalTokens: 90_000)
-            ],
-            dailyModels: [:],
-            now: Date()
-        ), retentionDays: unlimited)
+        _ = await store.mergeAndAugment(codexScan([
+            DailyCostPoint(date: day(today, 45), costUSD: 7, totalTokens: 70_000),
+            DailyCostPoint(date: day(today, 3), costUSD: 9, totalTokens: 90_000)
+        ]), retentionDays: unlimited)
         await store.flushPendingWrites()
 
         var codex = await store.history(for: .codex, days: nil, retentionDays: unlimited).days
         XCTAssertEqual(codex.map(\.totalTokens), [8_000_000, 400_000, 90_000],
-                       "inside the window the scan's day replaces; outside, and where the scan saw nothing, the stored day stays")
+                       "inside the window the scan's day replaces; outside, and where no file was read, the stored day stays")
         let claude = await store.history(for: .claude, days: nil, retentionDays: unlimited).days
         XCTAssertEqual(claude.map(\.totalTokens), [120_000])
         let antigravity = await store.history(for: .antigravity, days: nil, retentionDays: unlimited).days
         XCTAssertEqual(antigravity.map(\.totalTokens), [40_000], "a v2 file keeps its rebuilt AntiGravity days")
 
-        // Once: a fresh store over the same file max-merges again.
+        // Once: a fresh store over the same file max-merges again, even for
+        // a complete scan that covers the day.
         let reopened = CostHistoryStore(fileURL: fixture.url)
-        _ = await reopened.mergeAndAugment(snapshot(
-            tool: .codex,
-            dailyHistory: [DailyCostPoint(date: day(today, 3), costUSD: 1, totalTokens: 10_000)],
-            dailyModels: [:],
-            now: Date()
-        ), retentionDays: unlimited)
+        _ = await reopened.mergeAndAugment(
+            codexScan([DailyCostPoint(date: day(today, 3), costUSD: 1, totalTokens: 10_000)],
+                      covering: [day(today, 3), day(today, 5)]),
+            retentionDays: unlimited
+        )
         codex = await reopened.history(for: .codex, days: nil, retentionDays: unlimited).days
         XCTAssertEqual(codex.map(\.totalTokens), [8_000_000, 400_000, 90_000])
+    }
+
+    /// A scan that could not read every rollout is not the evidence the
+    /// correction needs: it is max-merged and the correction stays pending
+    /// for the next complete scan. So is a snapshot without coverage.
+    func testIncompleteCodexScanLeavesTheCorrectionPending() async throws {
+        let fixture = try codexCorrectionFixture("CodexCorrectionIncomplete", correctionVersion: 2, entries: [
+            ("codex", 2, 900, 9_000_000),
+            ("codex", 4, 300, 3_000_000)
+        ])
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let today = fixture.today
+        let store = CostHistoryStore(fileURL: fixture.url)
+
+        _ = await store.mergeAndAugment(
+            codexScan([DailyCostPoint(date: day(today, 2), costUSD: 2, totalTokens: 20_000)],
+                      complete: false, covering: [day(today, 2), day(today, 4)]),
+            retentionDays: 30
+        )
+        _ = await store.mergeAndAugment(snapshot(
+            tool: .codex,
+            dailyHistory: [DailyCostPoint(date: day(today, 2), costUSD: 2, totalTokens: 20_000)],
+            dailyModels: [:],
+            now: Date()
+        ), retentionDays: 30)
+        var codex = await store.history(for: .codex, days: nil, retentionDays: 30).days
+        XCTAssertEqual(codex.map(\.totalTokens), [3_000_000, 9_000_000])
+
+        _ = await store.mergeAndAugment(
+            codexScan([DailyCostPoint(date: day(today, 2), costUSD: 2, totalTokens: 20_000)],
+                      covering: [day(today, 2), day(today, 4)]),
+            retentionDays: 30
+        )
+        codex = await store.history(for: .codex, days: nil, retentionDays: 30).days
+        XCTAssertEqual(codex.map(\.totalTokens), [20_000],
+                       "the complete scan replaces day 2 and clears day 4, which it read and found empty")
+    }
+
+    /// A day whose only rollout now yields no request (an inherited thread
+    /// total with an all-zero `last`) is missing from the scan's daily
+    /// series. Its file was read, so the stored, inflated day is removed —
+    /// while a day no read file reaches keeps its value.
+    func testCoveredDayWithoutUsageIsClearedAndUncoveredDayKept() async throws {
+        let fixture = try codexCorrectionFixture("CodexCorrectionCleared", correctionVersion: 2, entries: [
+            ("codex", 3, 900, 9_000_000),
+            ("codex", 6, 50, 500_000)
+        ])
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let today = fixture.today
+        let store = CostHistoryStore(fileURL: fixture.url)
+
+        _ = await store.mergeAndAugment(codexScan([], covering: [day(today, 3)]), retentionDays: 30)
+        let codex = await store.history(for: .codex, days: nil, retentionDays: 30).days
+        XCTAssertEqual(codex.map(\.totalTokens), [500_000])
     }
 
     /// Other tools' scans neither take the Codex replacement nor clear it.
@@ -805,21 +878,21 @@ final class CostHistoryStoreTests: XCTestCase {
         let today = fixture.today
         let store = CostHistoryStore(fileURL: fixture.url)
 
-        _ = await store.mergeAndAugment(snapshot(
+        var claudeScan = snapshot(
             tool: .claude,
             dailyHistory: [DailyCostPoint(date: day(today, 2), costUSD: 1, totalTokens: 10_000)],
             dailyModels: [:],
             now: Date()
-        ), retentionDays: 30)
+        )
+        claudeScan.scanCoverage = CostScanCoverage(isComplete: true, coveredDays: [day(today, 2)])
+        _ = await store.mergeAndAugment(claudeScan, retentionDays: 30)
         let claude = await store.history(for: .claude, days: nil, retentionDays: 30).days
         XCTAssertEqual(claude.map(\.totalTokens), [120_000], "claude still max-merges")
 
-        _ = await store.mergeAndAugment(snapshot(
-            tool: .codex,
-            dailyHistory: [DailyCostPoint(date: day(today, 2), costUSD: 2, totalTokens: 20_000)],
-            dailyModels: [:],
-            now: Date()
-        ), retentionDays: 30)
+        _ = await store.mergeAndAugment(
+            codexScan([DailyCostPoint(date: day(today, 2), costUSD: 2, totalTokens: 20_000)]),
+            retentionDays: 30
+        )
         let codex = await store.history(for: .codex, days: nil, retentionDays: 30).days
         XCTAssertEqual(codex.map(\.totalTokens), [20_000])
     }
@@ -833,33 +906,29 @@ final class CostHistoryStoreTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: fixture.directory) }
         let today = fixture.today
         let store = CostHistoryStore(fileURL: fixture.url)
-        _ = await store.mergeAndAugment(snapshot(
-            tool: .codex,
-            dailyHistory: [DailyCostPoint(date: day(today, 2), costUSD: 2, totalTokens: 20_000)],
-            dailyModels: [:],
-            now: Date()
-        ), retentionDays: 30)
+        _ = await store.mergeAndAugment(
+            codexScan([DailyCostPoint(date: day(today, 2), costUSD: 2, totalTokens: 20_000)]),
+            retentionDays: 30
+        )
         let codex = await store.history(for: .codex, days: nil, retentionDays: 30).days
         XCTAssertEqual(codex.map(\.totalTokens), [9_000_000])
 
         let fresh = CostHistoryStore(fileURL: fixture.directory.appendingPathComponent("fresh.json"))
         await fresh.mergeSeries([DailyCostPoint(date: day(today, 2), costUSD: 9, totalTokens: 90_000)], tool: .codex)
-        _ = await fresh.mergeAndAugment(snapshot(
-            tool: .codex,
-            dailyHistory: [DailyCostPoint(date: day(today, 2), costUSD: 1, totalTokens: 10_000)],
-            dailyModels: [:],
-            now: Date()
-        ), retentionDays: 30)
+        _ = await fresh.mergeAndAugment(
+            codexScan([DailyCostPoint(date: day(today, 2), costUSD: 1, totalTokens: 10_000)]),
+            retentionDays: 30
+        )
         let freshCodex = await fresh.history(for: .codex, days: nil, retentionDays: 30).days
         XCTAssertEqual(freshCodex.map(\.totalTokens), [90_000])
     }
 
     // MARK: - Grok Build / Mistral Vibe / AntiGravity corrections (v4)
 
-    /// The first complete Grok scan after v4 replaces the whole retained
-    /// history it covers: reported days take the scan's value, a stored day
-    /// inside the span the logs cover that the scan found empty is removed,
-    /// and days before that span (logs gone) stay. Other tools stay.
+    /// The first complete Grok scan after v4 replaces every covered day of
+    /// the retained history, however old: reported days take the scan's
+    /// value, a covered day the scan found empty is removed, and a day no
+    /// surviving session covers (logs gone) stays. Other tools stay.
     func testGrokCorrectionReplacesWholeCoveredHistoryOnce() async throws {
         let fixture = try codexCorrectionFixture("GrokCorrection", correctionVersion: 3, entries: [
             ("grok", 200, 50, 5_000_000),   // before the logs: kept
@@ -874,14 +943,10 @@ final class CostHistoryStoreTests: XCTestCase {
         let unlimited = CostDataSettings.unlimitedRetentionDays
         let store = CostHistoryStore(fileURL: fixture.url)
 
-        _ = await store.mergeAndAugment(snapshot(
-            tool: .grok,
-            dailyHistory: [
-                DailyCostPoint(date: day(today, 120), costUSD: 20, totalTokens: 2_000_000),
-                DailyCostPoint(date: day(today, 2), costUSD: 40, totalTokens: 4_000_000)
-            ],
-            dailyModels: [:], now: Date()
-        ), retentionDays: unlimited)
+        _ = await store.mergeAndAugment(toolScan(.grok, [
+            DailyCostPoint(date: day(today, 120), costUSD: 20, totalTokens: 2_000_000),
+            DailyCostPoint(date: day(today, 2), costUSD: 40, totalTokens: 4_000_000)
+        ], covering: [day(today, 120), day(today, 60), day(today, 2)]), retentionDays: unlimited)
         await store.flushPendingWrites()
 
         let grok = await store.history(for: .grok, days: nil, retentionDays: unlimited).days
@@ -893,11 +958,9 @@ final class CostHistoryStoreTests: XCTestCase {
 
         // Once: the next scan max-merges again.
         let reopened = CostHistoryStore(fileURL: fixture.url)
-        _ = await reopened.mergeAndAugment(snapshot(
-            tool: .grok,
-            dailyHistory: [DailyCostPoint(date: day(today, 2), costUSD: 1, totalTokens: 100)],
-            dailyModels: [:], now: Date()
-        ), retentionDays: unlimited)
+        _ = await reopened.mergeAndAugment(toolScan(.grok, [
+            DailyCostPoint(date: day(today, 2), costUSD: 1, totalTokens: 100)
+        ]), retentionDays: unlimited)
         let again = await reopened.history(for: .grok, days: nil, retentionDays: unlimited).days
         XCTAssertEqual(again.map(\.totalTokens), [5_000_000, 2_000_000, 4_000_000])
     }
@@ -910,15 +973,17 @@ final class CostHistoryStoreTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: fixture.directory) }
         let today = fixture.today
         let store = CostHistoryStore(fileURL: fixture.url)
-        let partial = snapshot(
-            tool: .grok,
-            dailyHistory: [DailyCostPoint(date: day(today, 2), costUSD: 1, totalTokens: 10_000)],
-            dailyModels: [:], now: Date()
-        )
-        _ = await store.mergeAndAugment(partial, retentionDays: 30, isComplete: false)
+        let points = [DailyCostPoint(date: day(today, 2), costUSD: 1, totalTokens: 10_000)]
+        _ = await store.mergeAndAugment(toolScan(.grok, points, complete: false), retentionDays: 30)
         var grok = await store.history(for: .grok, days: nil, retentionDays: 30).days
         XCTAssertEqual(grok.map(\.totalTokens), [9_000_000])
-        _ = await store.mergeAndAugment(partial, retentionDays: 30, isComplete: true)
+        // A snapshot that says nothing about its coverage is not complete.
+        _ = await store.mergeAndAugment(
+            snapshot(tool: .grok, dailyHistory: points, dailyModels: [:], now: Date()), retentionDays: 30
+        )
+        grok = await store.history(for: .grok, days: nil, retentionDays: 30).days
+        XCTAssertEqual(grok.map(\.totalTokens), [9_000_000])
+        _ = await store.mergeAndAugment(toolScan(.grok, points), retentionDays: 30)
         grok = await store.history(for: .grok, days: nil, retentionDays: 30).days
         XCTAssertEqual(grok.map(\.totalTokens), [10_000])
     }
@@ -937,19 +1002,14 @@ final class CostHistoryStoreTests: XCTestCase {
         let today = fixture.today
         let unlimited = CostDataSettings.unlimitedRetentionDays
         let store = CostHistoryStore(fileURL: fixture.url)
-        _ = await store.mergeAndAugment(snapshot(
-            tool: .mistralVibe,
-            dailyHistory: [DailyCostPoint(date: day(today, 10), costUSD: 5, totalTokens: 500_000)],
-            dailyModels: [:], now: Date()
-        ), retentionDays: unlimited)
-        _ = await store.mergeAndAugment(snapshot(
-            tool: .antigravity,
-            dailyHistory: [
-                DailyCostPoint(date: day(today, 45), costUSD: 1, totalTokens: 100_000),
-                DailyCostPoint(date: day(today, 3), costUSD: 4, totalTokens: 450_000)
-            ],
-            dailyModels: [:], now: Date()
-        ), retentionDays: unlimited)
+        // The session ran from day 10 to day 9: both days are covered.
+        _ = await store.mergeAndAugment(toolScan(.mistralVibe, [
+            DailyCostPoint(date: day(today, 10), costUSD: 5, totalTokens: 500_000)
+        ], covering: [day(today, 10), day(today, 9)]), retentionDays: unlimited)
+        _ = await store.mergeAndAugment(toolScan(.antigravity, [
+            DailyCostPoint(date: day(today, 45), costUSD: 1, totalTokens: 100_000),
+            DailyCostPoint(date: day(today, 3), costUSD: 4, totalTokens: 450_000)
+        ]), retentionDays: unlimited)
         let vibe = await store.history(for: .mistralVibe, days: nil, retentionDays: unlimited).days
         XCTAssertEqual(vibe.map(\.totalTokens), [500_000])
         let antigravity = await store.history(for: .antigravity, days: nil, retentionDays: unlimited).days

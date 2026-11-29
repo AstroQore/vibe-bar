@@ -176,6 +176,8 @@ public enum MCPToolCatalog {
             Ollama's reported credit wallet is under accounts[].ollamaCredits, separate from quota buckets. \
             Manual usage-limit resets (Codex, Claude, Grok) are under accounts[].resetCredits: how many are \
             left and, per credit, when it expires and which bucket ids it clears. \
+            A bucket with notStarted: true is a window that begins at the account's next request \
+            (Claude, Codex 5 Hours / Weekly): it has no running countdown. \
             'lastUpdated' is when the numbers \
             were fetched; 'lastAttempted' is when a refresh last ran, successful or not — quote \
             'generatedAt' when reporting. For tokens spent or money, use usage.summary or cost.snapshot \
@@ -184,7 +186,10 @@ public enum MCPToolCatalog {
         inputSchema: object(properties: [
             "tools": toolFilter,
             "includeForecast": boolean(
-                "Include Vibe Bar's pace forecast per bucket (projected use at reset, run-out time). Default false."
+                "Include Vibe Bar's pace forecast per bucket (projected use at reset, run-out time) and, for "
+                    + "buckets with a known local attribution, capacityEstimate: the whole window's estimated "
+                    + "tokens and list-price cost from this Mac's usage only (a lower bound), or why none is "
+                    + "given. Default false."
             )
         ])
     )

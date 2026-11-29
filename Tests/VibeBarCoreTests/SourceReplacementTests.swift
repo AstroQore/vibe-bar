@@ -290,16 +290,16 @@ final class SourceReplacementTests: XCTestCase {
         let unlimited = CostDataSettings.unlimitedRetentionDays
 
         try write(end: "2025-11-04T23:30:00+00:00", prompt: 1_000, completion: 100)
-        let first = await CostUsageScanner.scanPass(tool: .mistralVibe, homeDirectory: home.path, now: scanNow, eventSink: ledger)
-        _ = await history.mergeAndAugment(try XCTUnwrap(first.snapshot), retentionDays: unlimited, isComplete: first.isComplete)
+        let first = await CostUsageScanner.scan(tool: .mistralVibe, homeDirectory: home.path, now: scanNow, eventSink: ledger)
+        _ = await history.mergeAndAugment(try XCTUnwrap(first), retentionDays: unlimited)
         // Later the same session, resumed past midnight, has grown.
         try write(end: "2025-11-05T01:00:00+00:00", prompt: 5_000, completion: 500)
         try FileManager.default.setAttributes(
             [.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: dir.appendingPathComponent("meta.json").path
         )
-        let second = await CostUsageScanner.scanPass(tool: .mistralVibe, homeDirectory: home.path, now: scanNow, eventSink: ledger)
-        XCTAssertTrue(second.isComplete)
-        _ = await history.mergeAndAugment(try XCTUnwrap(second.snapshot), retentionDays: unlimited, isComplete: second.isComplete)
+        let second = await CostUsageScanner.scan(tool: .mistralVibe, homeDirectory: home.path, now: scanNow, eventSink: ledger)
+        XCTAssertEqual(second?.scanCoverage?.isComplete, true)
+        _ = await history.mergeAndAugment(try XCTUnwrap(second), retentionDays: unlimited)
 
         let summary = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: scanNow))
         XCTAssertEqual(summary.requests, 1)

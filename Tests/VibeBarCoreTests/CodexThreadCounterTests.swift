@@ -447,12 +447,97 @@ final class CodexThreadCounterTests: XCTestCase {
             throw XCTSkip("running with privileges that read a mode-000 file")
         }
 
-        _ = try await scan(home)
+        let incomplete = try await scan(home)
         let reloaded = CostUsageScanCache.load(homeDirectory: home.path, tool: .codex)
         XCTAssertNil(reloaded.codexParserVersion)
+        XCTAssertEqual(incomplete.scanCoverage?.isComplete, false,
+                       "the cost history must not take this pass as the complete re-derivation")
+    }
+
+    /// A rollout mixing snapshots that carry only `last` with ones that
+    /// carry only the counter: the request counted from its `last` moves the
+    /// baseline, so the next counter step is not counted on top of it.
+    func testLastOnlySnapshotMovesTheCounterBaseline() async throws {
+        let (home, sessions) = try makeHome("MixedShapes")
+        defer { try? FileManager.default.removeItem(at: home) }
+        let at = now.addingTimeInterval(-3_600)
+        try write([
+            meta(at, id: "thread-13"),
+            tokenCount(at.addingTimeInterval(1), total: Usage(input: 100), last: nil),
+            tokenCount(at.addingTimeInterval(2), total: nil, last: Usage(input: 50)),
+            tokenCount(at.addingTimeInterval(3), total: Usage(input: 200), last: nil)
+        ], to: sessions.appendingPathComponent("rollout-mixed.jsonl"))
+
+        let sink = CapturingSink()
+        let snapshot = try await scan(home, sink: sink)
+        let captured = await sink.events()
+        XCTAssertEqual(tokens(captured), [100, 50, 50])
+        XCTAssertEqual(snapshot.allTimeTokens, 200)
+    }
+
+    // MARK: - Scan coverage
+
+    func testRolloutFileNameStartIsParsedInLocalTime() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.locale = Locale(identifier: "en_US_POSIX")
+        let start = try XCTUnwrap(CostUsageScanner.CodexScanCoverageRecorder.rolloutStart(
+            fileName: "rollout-2025-11-05T07-08-09-0199aaaa-bbbb-cccc-dddd-eeeeffff0000.jsonl.zst",
+            calendar: calendar
+        ))
+        let parts = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: start)
+        XCTAssertEqual([parts.year, parts.month, parts.day, parts.hour, parts.minute, parts.second],
+                       [2025, 11, 5, 7, 8, 9])
+        XCTAssertNil(CostUsageScanner.CodexScanCoverageRecorder.rolloutStart(fileName: "rollout-resumed.jsonl", calendar: calendar))
+        XCTAssertNil(CostUsageScanner.CodexScanCoverageRecorder.rolloutStart(fileName: "session.jsonl", calendar: calendar))
+    }
+
+    /// A rollout whose only snapshot is an inherited thread total with an
+    /// all-zero `last` yields no request, so its day is absent from the
+    /// daily series — but the scan says it read a file for that day, from
+    /// the rollout's start (its name) through its last write, and that it
+    /// read everything.
+    func testCompleteScanReportsTheDaysOfEveryRolloutItRead() async throws {
+        let (home, sessions) = try makeHome("Coverage")
+        defer { try? FileManager.default.removeItem(at: home) }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.locale = Locale(identifier: "en_US_POSIX")
+        let today = calendar.startOfDay(for: now)
+        let started = try XCTUnwrap(calendar.date(byAdding: .hour, value: 10, to: try XCTUnwrap(calendar.date(byAdding: .day, value: -5, to: today))))
+        let lastWrite = try XCTUnwrap(calendar.date(byAdding: .day, value: 1, to: started))
+        let parts = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: started)
+        let name = String(format: "rollout-%04d-%02d-%02dT%02d-%02d-%02d-thread-14.jsonl",
+                          parts.year!, parts.month!, parts.day!, parts.hour!, parts.minute!, parts.second!)
+        let rollout = sessions.appendingPathComponent(name)
+        try write([
+            meta(started, id: "thread-14"),
+            tokenCount(started.addingTimeInterval(5), total: Usage(input: 4_000_000), last: Usage(input: 0))
+        ], to: rollout)
+        try FileManager.default.setAttributes([.modificationDate: lastWrite], ofItemAtPath: rollout.path)
+
+        let sink = CapturingSink()
+        let snapshot = try await scan(home, sink: sink)
+        let captured = await sink.events()
+        XCTAssertTrue(captured.isEmpty)
+        XCTAssertTrue(snapshot.dailyHistory.isEmpty)
+        let coverage = try XCTUnwrap(snapshot.scanCoverage)
+        XCTAssertTrue(coverage.isComplete)
+        XCTAssertEqual(coverage.coveredDays, [calendar.startOfDay(for: started), calendar.startOfDay(for: lastWrite)])
     }
 
     // MARK: - Request ledger
+
+    /// The same case on the ledger side: the re-read rollout produces no
+    /// rows at all, and its old inflated row goes with the empty batch.
+    func testRolloutThatNowYieldsNoRequestsLosesItsRows() async throws {
+        let (ledger, directory) = try UsageLedgerFixtures.makeLedger("CodexEmptyBatch")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try await ledger.ingest(UsageLedgerFixtures.batch(size: 100, events: [
+            UsageLedgerFixtures.priced(UsageLedgerFixtures.event(date: now.addingTimeInterval(-3_600), input: 4_000_000, output: 0))
+        ]))
+        try await ledger.ingest(UsageLedgerFixtures.batch(size: 200, events: []))
+        XCTAssertEqual(try ledgerRows(directory, "SELECT COUNT(*) FROM usage_events"), [["0"]])
+        XCTAssertEqual(try ledgerRows(directory, "SELECT size FROM ingested_files WHERE tool = 'codex'"), [["200"]])
+    }
 
     private func ledgerRows(_ directory: URL, _ sql: String) throws -> [[String]] {
         var db: OpaquePointer?

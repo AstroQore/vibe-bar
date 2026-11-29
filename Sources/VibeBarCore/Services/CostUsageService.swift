@@ -305,7 +305,7 @@ public final class CostUsageService: ObservableObject {
             // keep the tool's last-known snapshot and move on, so the loop
             // always completes and the refresh self-heals next pass.
             let outcome = await AsyncTimeout.run(seconds: Self.perToolScanTimeoutSeconds) {
-                await CostUsageScanner.scanPass(
+                await CostUsageScanner.scan(
                     tool: tool,
                     homeDirectory: home,
                     now: now,
@@ -313,23 +313,24 @@ public final class CostUsageService: ObservableObject {
                     eventSink: sink
                 )
             }
-            let pass: CostUsageScanner.Pass
+            let scanned: CostSnapshot?
             switch outcome {
-            case .completed(let completed):
-                pass = completed
+            case .completed(let snapshot):
+                scanned = snapshot
             case .timedOut:
                 if let previous = localSnapshots[tool] { results[tool] = previous }
                 continue
             }
-            if let scanned = pass.snapshot {
+            if let scanned {
                 guard !costDataSettingsProvider().privacyModeEnabled else {
                     await eraseLocalCostData()
                     return
                 }
                 // A pending history correction replaces stored days, so it
-                // waits for a pass that saw every source.
+                // waits for a scan whose `scanCoverage` says it saw every
+                // source.
                 let merged = await CostHistoryStore.shared.mergeAndAugment(
-                    scanned, retentionDays: retentionDays, isComplete: pass.isComplete
+                    scanned, retentionDays: retentionDays
                 )
                 results[tool] = merged
                 // Persist the post-merge snapshot so a future launch can show

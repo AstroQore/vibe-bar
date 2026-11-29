@@ -159,7 +159,7 @@ public actor CostHistoryStore {
     /// size instead of reading `turn_completed.usage`, and Mistral Vibe
     /// dated a growing session at its last save, so one session landed on
     /// two days. Their logs are kept for good, so the first complete scan
-    /// of each replaces their whole retained history (see
+    /// of each replaces every day of their retained history it covers (see
     /// `mergeAndAugment`). AntiGravity counted output twice and differenced
     /// its per-request cache read; it keeps only a few days of
     /// conversations, so its recent days are replaced the way v3 replaces
@@ -210,44 +210,52 @@ public actor CostHistoryStore {
     ) {
         mergeSeries(
             series, tool: tool, retentionDays: retentionDays,
-            dailyModels: dailyModels, replacingFrom: nil
+            dailyModels: dailyModels, replacement: nil
         )
     }
 
-    /// `replacingFrom`: a day key from which on a day the series reports
-    /// replaces the stored one instead of being max-merged. A day the
-    /// series has nothing for keeps what is stored — its source logs may be
-    /// gone, and there is nothing to correct it with.
-    ///
-    /// `replacingWholeHistory`: every day the series reports replaces the
-    /// stored one, and a stored day the series has nothing for is removed
-    /// when it is on or after the first day the series does report — a day
-    /// inside the span the surviving logs cover, which the corrected scan
-    /// counted as empty. Stored days before that span keep their values:
-    /// their logs are gone.
+    /// A one-time correction carried by a complete scan: from `fromKey` on,
+    /// what the scan re-derived replaces what is stored.
+    private struct DayReplacement {
+        /// First day key (inclusive) the replacement reaches; `""` for a
+        /// whole-history replacement.
+        let fromKey: String
+        /// Day keys the scan read source files for. A day here that the
+        /// series has nothing for was re-derived as empty, so its stored
+        /// entry goes; a day missing here may have lost its source files
+        /// and keeps what is stored.
+        let coveredKeys: Set<String>
+        /// Which pending list this replacement clears.
+        let wholeHistory: Bool
+    }
+
+    /// With a `replacement`, a day from its `fromKey` on that the series
+    /// reports replaces the stored one instead of being max-merged, and a
+    /// covered day the series has nothing for is removed (an absent day is
+    /// a zero everywhere this store is read).
     private func mergeSeries(
         _ series: [DailyCostPoint],
         tool: ToolType,
         retentionDays: Int,
         dailyModels: [Date: [CostSnapshot.ModelBreakdown]],
-        replacingFrom: String?,
-        replacingWholeHistory: Bool = false
+        replacement: DayReplacement?
     ) {
+        let replacingFrom = replacement?.fromKey
         var storage = load()
-        if replacingFrom != nil || replacingWholeHistory {
-            // Cleared in the same write as the replacement it stands for.
+        if let replacement {
+            // Cleared in the same write as the replacement it stands for. A
+            // whole-history replacement covers the recent days too.
             storage.pendingRecentDayReplacements?.removeAll { $0 == tool.rawValue }
             if storage.pendingRecentDayReplacements?.isEmpty == true {
                 storage.pendingRecentDayReplacements = nil
             }
-        }
-        if replacingWholeHistory {
-            storage.pendingFullHistoryReplacements?.removeAll { $0 == tool.rawValue }
-            if storage.pendingFullHistoryReplacements?.isEmpty == true {
-                storage.pendingFullHistoryReplacements = nil
+            if replacement.wholeHistory {
+                storage.pendingFullHistoryReplacements?.removeAll { $0 == tool.rawValue }
+                if storage.pendingFullHistoryReplacements?.isEmpty == true {
+                    storage.pendingFullHistoryReplacements = nil
+                }
             }
         }
-        let replacingFrom = replacingWholeHistory ? "" : replacingFrom
         let toolKey = tool.rawValue
         let cutoffKey = retentionCutoffKey(retentionDays: retentionDays)
         var modelsByKey: [String: [CostSnapshot.ModelBreakdown]] = [:]
@@ -283,15 +291,15 @@ public actor CostHistoryStore {
                 ))
             }
         }
-        if replacingWholeHistory {
-            let reported = Set(series.compactMap { point -> String? in
-                guard point.costUSD > 0 || point.totalTokens > 0 else { return nil }
-                return dateFormatter.string(from: point.date)
-            })
-            if let firstReported = reported.min() {
-                storage.entries.removeAll {
-                    $0.tool == toolKey && $0.date >= firstReported && !reported.contains($0.date)
-                }
+        if let replacement {
+            let reported = Set(series.lazy
+                .filter { $0.costUSD > 0 || $0.totalTokens > 0 }
+                .map { self.dateFormatter.string(from: $0.date) })
+            storage.entries.removeAll { entry in
+                entry.tool == toolKey
+                    && entry.date >= replacement.fromKey
+                    && replacement.coveredKeys.contains(entry.date)
+                    && !reported.contains(entry.date)
             }
         }
         prune(&storage, retentionDays: retentionDays)
@@ -301,46 +309,45 @@ public actor CostHistoryStore {
     /// Merge a CostSnapshot's daily history with stored data and return a fresh
     /// snapshot whose totals reflect the max-merged daily series.
     ///
-    /// When a history correction left this tool pending and `isComplete`
-    /// says the scan saw every source, the correction is applied once: for
-    /// `pendingRecentDayReplacements`, its days within
-    /// `recentDayReplacementDays` replace the stored ones; for
-    /// `pendingFullHistoryReplacements`, its whole series does (see
-    /// `mergeSeries`). The marker is cleared in the same write — so the
-    /// correction is applied exactly once, and re-applied (with the same
-    /// result) only if that write never reached disk. An incomplete scan is
-    /// max-merged as usual and leaves the correction pending.
+    /// When a history correction left this tool pending and the snapshot
+    /// says its scan was complete (`CostScanCoverage.isComplete`), the
+    /// correction is applied once: for `pendingFullHistoryReplacements`
+    /// every covered day of the retained history is replaced, for
+    /// `pendingRecentDayReplacements` the covered days within
+    /// `recentDayReplacementDays`. The marker is cleared in the same write —
+    /// so the correction is applied exactly once, and re-applied (with the
+    /// same result) only if that write never reached disk. An incomplete
+    /// scan, or one that says nothing about its coverage, is max-merged and
+    /// leaves the marker for the next pass.
     public func mergeAndAugment(
         _ snapshot: CostSnapshot,
-        retentionDays: Int = CostDataSettings.defaultRetentionDays,
-        isComplete: Bool = true
+        retentionDays: Int = CostDataSettings.defaultRetentionDays
     ) -> CostSnapshot {
-        var replacingFrom: String?
+        var replacement: DayReplacement?
         let storage = load()
-        if isComplete, storage.pendingFullHistoryReplacements?.contains(snapshot.tool.rawValue) == true {
-            mergeSeries(
-                snapshot.dailyHistory,
-                tool: snapshot.tool,
-                retentionDays: retentionDays,
-                dailyModels: snapshot.dailyModelBreakdown,
-                replacingFrom: nil,
-                replacingWholeHistory: true
-            )
-            return augmentedSnapshot(snapshot, retentionDays: retentionDays)
-        }
-        if isComplete, storage.pendingRecentDayReplacements?.contains(snapshot.tool.rawValue) == true {
-            let today = calendar.startOfDay(for: snapshot.updatedAt)
-            let start = calendar.date(
-                byAdding: .day, value: -(Self.recentDayReplacementDays - 1), to: today
-            ) ?? today
-            replacingFrom = dateFormatter.string(from: start)
+        let toolKey = snapshot.tool.rawValue
+        if let coverage = snapshot.scanCoverage, coverage.isComplete {
+            let coveredKeys = Set(coverage.coveredDays.map { dateFormatter.string(from: $0) })
+            if storage.pendingFullHistoryReplacements?.contains(toolKey) == true {
+                replacement = DayReplacement(fromKey: "", coveredKeys: coveredKeys, wholeHistory: true)
+            } else if storage.pendingRecentDayReplacements?.contains(toolKey) == true {
+                let today = calendar.startOfDay(for: snapshot.updatedAt)
+                let start = calendar.date(
+                    byAdding: .day, value: -(Self.recentDayReplacementDays - 1), to: today
+                ) ?? today
+                replacement = DayReplacement(
+                    fromKey: dateFormatter.string(from: start),
+                    coveredKeys: coveredKeys,
+                    wholeHistory: false
+                )
+            }
         }
         mergeSeries(
             snapshot.dailyHistory,
             tool: snapshot.tool,
             retentionDays: retentionDays,
             dailyModels: snapshot.dailyModelBreakdown,
-            replacingFrom: replacingFrom
+            replacement: replacement
         )
         return augmentedSnapshot(snapshot, retentionDays: retentionDays)
     }

@@ -2731,7 +2731,11 @@ struct ProviderBucketRow: View {
         // Same expired-window treatment as `QuotaGroupCard`: past the reset
         // grace this row is drawing the previous cycle, so it says "reset
         // passed" and drops the live percent colour.
-        let resetStatus = ResetCountdownFormatter.resetStatus(resetAt: bucket.resetAt, now: now)
+        let caption = QuotaWindowStart.caption(for: bucket, now: now)
+        let resetStatus: ResetCountdownFormatter.ResetStatus? = {
+            if case .reset(let status) = caption { return status }
+            return nil
+        }()
         let isExpired = resetStatus?.isExpired ?? false
         VStack(alignment: .leading, spacing: density.bucketRowSpacing) {
             HStack(alignment: .firstTextBaseline) {
@@ -2749,6 +2753,14 @@ struct ProviderBucketRow: View {
                         .minimumScaleFactor(0.9)
                         .layoutPriority(1)
                         .help(resetStatus.label)
+                } else if caption == .notStarted {
+                    Text(QuotaAlertStrings.notStarted)
+                        .font(.system(size: density.resetCountdownFontSize))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.9)
+                        .layoutPriority(1)
+                        .help(QuotaAlertStrings.notStartedHelp)
                 }
                 Spacer(minLength: 6)
                 if bucket.hasPercentage {
