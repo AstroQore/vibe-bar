@@ -57,9 +57,14 @@ extension MemoryEngine {
                 path: record.path, reason: reason, link: link(record.path)
             ))
         }
-        let byHandle = Dictionary(visible.map { ($0.handle, $0) }, uniquingKeysWith: { first, _ in first })
-        var basenames: [String: [MemoryNoteRecord]] = [:]
-        for record in visible { basenames[record.basename.lowercased(), default: []].append(record) }
+        // Every comparison stays inside one domain (`nil`: outside them all):
+        // a finding about one note never reveals a note of another domain.
+        struct DomainKey: Hashable { let domain: String?; let key: String }
+        let byHandle = Dictionary(
+            visible.map { (DomainKey(domain: $0.domain, key: $0.handle), $0) }, uniquingKeysWith: { first, _ in first }
+        )
+        var basenames: [DomainKey: [MemoryNoteRecord]] = [:]
+        for record in visible { basenames[DomainKey(domain: record.domain, key: record.basename.lowercased()), default: []].append(record) }
 
         for record in visible where record.statusValue != .archived {
             if record.statusValue == .candidate {
@@ -67,7 +72,7 @@ extension MemoryEngine {
                 add(.candidate, record, age.map { "candidate for \($0) day(s); archived after 30 untouched" } ?? "candidate")
             }
             if !record.contradicts.isEmpty {
-                let others = record.contradicts.map { byHandle[$0]?.title ?? $0 }
+                let others = record.contradicts.map { byHandle[DomainKey(domain: record.domain, key: $0)]?.title ?? $0 }
                 add(.conflict, record, "contradicts " + others.joined(separator: ", "))
             }
             if record.issues.contains(where: { $0.code == .syncConflictCopy }) {
@@ -83,7 +88,7 @@ extension MemoryEngine {
             if !problems.isEmpty {
                 add(.nonconforming, record, problems.map(\.text).joined(separator: "; "))
             }
-            if (basenames[record.basename.lowercased()]?.count ?? 0) > 1 {
+            if (basenames[DomainKey(domain: record.domain, key: record.basename.lowercased())]?.count ?? 0) > 1 {
                 add(.duplicate, record, "another note shares the basename \(record.basename); [[links]] are ambiguous")
             }
             if record.kind == MemoryNoteKind.runbook.rawValue,
@@ -92,16 +97,24 @@ extension MemoryEngine {
             }
         }
         // A fact repeated across several project scopes: propose `global`.
-        var byStatement: [String: [MemoryNoteRecord]] = [:]
+        var byStatement: [DomainKey: [MemoryNoteRecord]] = [:]
         for record in visible where record.statusValue == .active && record.scopeValue.prefix == .project && !record.isHub {
-            byStatement[MemoryRuleJudge.normalise(record.title), default: []].append(record)
+            byStatement[DomainKey(domain: record.domain, key: MemoryRuleJudge.normalise(record.title)), default: []].append(record)
         }
         for group in byStatement.values where Set(group.map(\.scope)).count >= 2 {
             if let first = group.first {
                 add(.proposal, first, "the same title appears in \(Set(group.map(\.scope)).count) project scopes; consider scope global")
             }
         }
-        for path in state.pendingWrites where filter.onlyDomain == nil {
+        // An interrupted write is listed only to a call that may see its
+        // folder's domain.
+        func pathDomain(_ path: String) -> String? {
+            let top = path.split(separator: "/").first.map(String.init)
+            return vaultConfig.restricted.first { $0 == top }
+        }
+        for path in state.pendingWrites
+            where filter.onlyDomain.map({ $0 == pathDomain(path) }) ?? true
+                && !(pathDomain(path).map { filter.excludedDomains.contains($0) } ?? false) {
             entries.append(MemoryReviewEntry(
                 category: .pending, id: MemoryVaultPaths.basename(of: path), title: MemoryVaultPaths.basename(of: path),
                 path: path, reason: "a write was interrupted; check the note in Obsidian", link: link(path)
@@ -213,7 +226,9 @@ extension MemoryEngine {
             }
         }
 
-        let pinned = all.filter { $0.pinned && !$0.isHub }.sorted { ($0.updated ?? "") > ($1.updated ?? "") }
+        // Hubs come in under Projects, except the user hub (§ 3): pinned, it
+        // carries standing preferences, so it enters here like a note.
+        let pinned = all.filter { $0.pinned && (!$0.isHub || $0.isUserHub) }.sorted { ($0.updated ?? "") > ($1.updated ?? "") }
         if !pinned.isEmpty {
             append("\n## Pinned\n")
             for record in pinned {
@@ -260,6 +275,27 @@ extension MemoryEngine {
             out += "\n_\(omitted) more section(s) did not fit the brief's \(maxChars)-character budget._\n"
         }
         return out
+    }
+
+    /// A note's whole body as `pinnedParagraphs` gives it, within
+    /// `maxChars`: whole paragraphs while they fit, then `continuation`.
+    /// `nil` when not even the first paragraph fits.
+    func wholeBody(_ record: MemoryNoteRecord, maxChars: Int) -> String? {
+        let paragraphs = pinnedParagraphs(record)
+        let whole = paragraphs.joined(separator: "\n\n")
+        if whole.count <= maxChars { return whole }
+        let pointer = continuation(record)
+        var kept: [String] = []
+        for paragraph in paragraphs {
+            guard (kept + [paragraph]).joined(separator: "\n\n").count + pointer.count <= maxChars else { break }
+            kept.append(paragraph)
+        }
+        return kept.isEmpty ? nil : kept.joined(separator: "\n\n") + pointer
+    }
+
+    /// The pointer after a body cut short.
+    func continuation(_ record: MemoryNoteRecord) -> String {
+        "\n\n_Continues in [[\(record.basename)]] (\(record.handle))._"
     }
 
     /// A pinned note's whole body for the brief, verbatim, as paragraphs:
@@ -429,4 +465,10 @@ extension MemoryEngine {
             generatorDevice: vaultConfig.generator
         )
     }
+}
+
+extension MemoryNoteRecord {
+    /// The user hub (`user/preferences.md`, § 3): a hub that holds standing
+    /// preferences rather than a project's state.
+    var isUserHub: Bool { isHub && path.hasPrefix("user/") }
 }

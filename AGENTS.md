@@ -444,6 +444,8 @@ chunks split on headings then paragraphs to ~1 200 characters, an FTS5
 trigram table over chunk text, headings and titles, the wikilink graph, and
 an (empty unless an embedder is configured) embeddings table; a schema
 version other than the current one is deleted and rebuilt, never migrated.
+A rebuild swaps through an `index-swap-*` placeholder in the same directory
+(never the system temp folder), cleared when the engine opens.
 `usage.sqlite3` counts retrievals per note and device and is never written
 into a note. `state.json` records the last full scan, the last brief day and
 writes that were started but not finished. The whole directory is derived:

@@ -139,6 +139,10 @@ tie to a note is dropped before the block is written.
   Usage is never written into a note.
 - `state.json` — last brief time, last full scan, pending write journal.
 
+A rebuild swaps the index through a placeholder database in the same
+directory (`index-swap-*`), never the system temp folder; a placeholder left
+by an interrupted swap is removed when the engine opens.
+
 The vault is watched with FSEvents. A changed file is re-parsed and re-chunked
 when its size or mtime moves; a full reconciliation runs at bind and daily.
 Indexing runs off the main thread and yields under battery or thermal
@@ -209,9 +213,17 @@ domains. The one rule is that the engine does not cross-reference them.
   a vault path in `text`, `why` and `evidence` (code is not a link); a link
   points into a domain when its path starts with that domain's folder
   (`[[company/hubs/acme]]`), or, without a folder, when its basename matches
-  only notes of that domain. Such a call is refused with the link named and
-  nothing written — the text is never rewritten. A link that matches no note
-  is kept.
+  only notes of that domain. A path is normalised first: every `.` and `..`
+  is resolved, from the vault root for a wikilink or a `/` path, and from the
+  linking note's folder for any other Markdown link; both readings are
+  checked, and a link that climbs above the vault root is refused. Such a
+  call is refused with the link named and nothing written — the text is
+  never rewritten. A link that matches no note is kept.
+- **Review.** `memory.review` compares notes only within one domain (or
+  among notes outside every domain): a shared basename, a repeated title
+  across project scopes and a `contradicts` title never name a note of
+  another domain. An interrupted write is listed only to a call whose
+  `scope` admits its folder's domain.
 - `memory.context` resolves `cwd` to an active project hub only: an
   archived or superseded hub is not the project's entry point. (Domain
   attribution on save still counts a retired hub, so a domain project's new
@@ -227,7 +239,7 @@ off by default.
 
 | Tool | Does |
 | --- | --- |
-| `memory.context` | `{cwd?, task?, maxChars?}` → one brief for the start of a task: the user's standing preferences, the project hub's state block, open workstreams, and the notes most relevant to `task`. Default 3,000 characters. |
+| `memory.context` | `{cwd?, task?, maxChars?}` → one brief for the start of a task: the user's standing preferences, the project hub's state block, open workstreams, and the notes most relevant to `task`. Default 3,000 characters. A preference note enters whole (not its first chunk), sharing the section's budget; a longer one is cut at a paragraph and points to the note. |
 | `memory.search` | `{query, scope?, kind?, project?, includeCold?, limit?, maxChars?}` → ranked chunks with note id, title, trust tag and an `obsidian://` link. `scope` is a note scope, a domain (`company`) or an excluded domain (`-company`). |
 | `memory.read` | `{id, section?, maxChars?}` → one note or one of its sections. |
 | `memory.save` | `{text, title?, kind?, project?, evidence?, source?, why?, scope?, cwd?}` → runs the write pipeline (§ 9). Answers with what it did: created, merged into an existing note's evidence, recorded as superseding, or held as a candidate, and why. |
@@ -322,7 +334,10 @@ generated, carries no segregated-domain content (each domain has its own
 mention. A pinned note enters it whole (its body verbatim, its H1 replaced by
 the entry's title, its headings nested under it); one longer than the budget
 left is cut at a paragraph boundary and points to the note, and one whose
-first paragraph does not fit is left out and counted.
+first paragraph does not fit is left out and counted. Hubs enter under
+Projects, except the user hub (`user/preferences.md`): pinned, it enters as a
+note does, since it carries standing preferences. It is outside every domain,
+so it never enters a `<domain>/_BRIEF.md`.
 
 ## 14. Models
 

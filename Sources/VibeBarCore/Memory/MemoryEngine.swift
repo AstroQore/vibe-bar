@@ -171,6 +171,7 @@ public actor MemoryEngine {
             at: configuration.sidecarDirectory, withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
+        Self.removeSwapLeftovers(in: configuration.sidecarDirectory)
         guard let database = MemoryIndexDatabase(
             url: configuration.sidecarDirectory.appendingPathComponent("index.sqlite3")
         ) else { throw OpenError.indexUnavailable }
@@ -380,15 +381,33 @@ public actor MemoryEngine {
         return await reconcile()
     }
 
+    /// Prefix of the placeholder database `replaceIndexFile` opens while
+    /// the old index is removed. It lives in the sidecar directory, never
+    /// the system temp folder: the engine writes only under
+    /// `~/.vibebar/memory/` and the bound vault.
+    static let swapFilePrefix = "index-swap-"
+
     private func replaceIndexFile() {
-        let url = configuration.sidecarDirectory.appendingPathComponent("index.sqlite3")
+        let directory = configuration.sidecarDirectory
+        let url = directory.appendingPathComponent("index.sqlite3")
         // Swap in a throwaway handle first so the old file can be removed.
-        let scratch = FileManager.default.temporaryDirectory
-            .appendingPathComponent("vibebar-memory-swap-\(UUID().uuidString).sqlite3")
+        let scratch = directory.appendingPathComponent("\(Self.swapFilePrefix)\(UUID().uuidString).sqlite3")
         if let placeholder = MemoryIndexDatabase(url: scratch) { index = placeholder }
         for suffix in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: url.path + suffix) }
-        if let fresh = MemoryIndexDatabase(url: url) { index = fresh }
-        for suffix in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: scratch.path + suffix) }
+        // Should the fresh index fail to open, the placeholder stays in use
+        // and the next launch clears it.
+        guard let fresh = MemoryIndexDatabase(url: url) else { return }
+        index = fresh
+        Self.removeSwapLeftovers(in: directory)
+    }
+
+    /// Removes placeholder databases (and their -wal/-shm) left by an
+    /// interrupted swap. The current index is never one of them.
+    static func removeSwapLeftovers(in directory: URL) {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        for name in names where name.hasPrefix(swapFilePrefix) {
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
+        }
     }
 
     public func noteCount() -> Int { index.noteCount() }

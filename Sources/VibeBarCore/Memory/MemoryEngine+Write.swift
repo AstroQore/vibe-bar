@@ -349,30 +349,47 @@ extension MemoryEngine {
     /// an explicit folder (`[[company/hubs/acme]]`, `[x](company/x.md)`) or,
     /// without one, by basename; a basename that matches no note, or matches
     /// at least one note the destination may link, is kept.
-    func crossDomainLink(in texts: [String], destination: String?, scopeHint: Bool = true) -> String? {
+    ///
+    /// A path is normalised lexically first: every `.` and `..` is resolved,
+    /// against the vault root and against the linking note's folder
+    /// (`folder`, by default where a new note in `destination` goes), and
+    /// a link is refused when either reading lands in a domain it may not
+    /// link. A link that climbs above the vault root is refused outright.
+    func crossDomainLink(in texts: [String], destination: String?, scopeHint: Bool = true, folder: String? = nil) -> String? {
         let domains = vaultConfig.restricted
+        let noteFolder = folder ?? (destination.map { $0 + "/" + MemoryVaultPaths.notesFolder } ?? MemoryVaultPaths.notesFolder)
+            + "/" + clock.year(configuration.now())
         func admissible(_ target: String?) -> Bool { target == nil || target == destination }
+        func domain(of components: [String]) -> String?? {
+            if components.count > 1 {
+                let top = components[0].lowercased()
+                return .some(domains.first { $0.lowercased() == top })
+            }
+            guard let name = components.first else { return .some(nil) }
+            let matches = index.records(basenameKey: MemoryMarkdown.linkKey(name))
+            guard !matches.isEmpty, !matches.contains(where: { admissible($0.domain) }) else { return .some(nil) }
+            return .some(matches.compactMap(\.domain).first)
+        }
         for text in texts where text.contains("[[") || text.contains("](") {
-            let targets = MemoryMarkdown.wikilinks(in: text).map { ($0.target, "[[\($0.target)]]") }
-                + MemoryMarkdown.markdownLinkTargets(in: text).map { ($0, "(\($0))") }
-            for (target, shown) in targets {
-                var path = target.trimmingCharacters(in: .whitespaces)
-                // Relative forms climb out of the linking note's folder; what
-                // is left names a vault folder (or just a basename).
-                while true {
-                    if path.hasPrefix("/") { path.removeFirst(1) } else if path.hasPrefix("./") { path.removeFirst(2) }
-                    else if path.hasPrefix("../") { path.removeFirst(3) } else { break }
+            // A wikilink path starts at the vault root; a Markdown link path
+            // starts at the linking note's folder unless it begins with `/`.
+            let targets = MemoryMarkdown.wikilinks(in: text).map { ($0.target, "[[\($0.target)]]", true) }
+                + MemoryMarkdown.markdownLinkTargets(in: text).map { ($0, "(\($0))", false) }
+            for (target, shown, wikilink) in targets {
+                let path = target.trimmingCharacters(in: .whitespaces)
+                let rooted = wikilink || path.hasPrefix("/")
+                // Both readings are checked, since Obsidian may fall back
+                // from one to the other; the one the link resolves by first
+                // must stay inside the vault.
+                let fromRoot = Self.normalisedLinkPath(path, base: [])
+                let fromNote = path.hasPrefix("/") ? nil
+                    : Self.normalisedLinkPath(path, base: noteFolder.split(separator: "/").map(String.init))
+                if (rooted ? fromRoot : fromNote) == nil {
+                    return "Refused: the link \(shown) climbs above the vault root (docs/memory-engine.md § 7). "
+                        + "Nothing was stored. Remove the link or point it at a note inside the vault."
                 }
-                let into: String?
-                if let slash = path.firstIndex(of: "/") {
-                    let folder = path[..<slash].lowercased()
-                    into = domains.first { $0.lowercased() == folder }
-                } else {
-                    let matches = index.records(basenameKey: MemoryMarkdown.linkKey(path))
-                    guard !matches.isEmpty, !matches.contains(where: { admissible($0.domain) }) else { continue }
-                    into = matches.compactMap(\.domain).first
-                }
-                guard let into, !admissible(into) else { continue }
+                let reached: [String] = [fromRoot, fromNote].compactMap { $0 }.compactMap { domain(of: $0) ?? nil }
+                guard let into = reached.first(where: { !admissible($0) }) else { continue }
                 let side = destination.map { "this note belongs to the domain '\($0)', and one domain does not link into another" }
                     ?? "this note would be written outside it, and notes outside a domain do not link into it"
                 let hint = destination == nil && scopeHint ? ", or pass scope \"\(into)\" if the note belongs there" : ""
@@ -381,6 +398,22 @@ extension MemoryEngine {
             }
         }
         return nil
+    }
+
+    /// `path`'s components after resolving every `.` and `..` (and empty
+    /// segments) on top of `base`; `nil` when a `..` climbs above the root.
+    static func normalisedLinkPath(_ path: String, base: [String]) -> [String]? {
+        var stack = base
+        for part in path.split(separator: "/", omittingEmptySubsequences: true).map(String.init) {
+            switch part {
+            case ".": continue
+            case "..":
+                guard !stack.isEmpty else { return nil }
+                stack.removeLast()
+            default: stack.append(part)
+            }
+        }
+        return stack
     }
 
     /// `[[slug]]` for a scoped note — unless that hub lives in another
@@ -567,7 +600,8 @@ extension MemoryEngine {
         case let .failure(error): return refusal(error.message)
         case let .success(found): record = found
         }
-        if let crossing = crossDomainLink(in: evidence, destination: record.domain, scopeHint: false) {
+        let recordFolder = record.path.split(separator: "/").dropLast().joined(separator: "/")
+        if let crossing = crossDomainLink(in: evidence, destination: record.domain, scopeHint: false, folder: recordFolder) {
             return refusal(crossing)
         }
         var updates: [(String, MemoryYAMLValue)] = [

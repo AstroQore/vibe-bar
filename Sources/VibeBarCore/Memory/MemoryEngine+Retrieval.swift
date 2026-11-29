@@ -378,17 +378,36 @@ extension MemoryEngine {
         // Standing preferences: the user hub, then active global preferences
         // outside any domain, plus the project domain's own preferences.
         var preferences: [MemorySearchItem] = []
+        let preferenceCap = min(remaining, max(0, Int(Double(maxChars) * 0.35)))
+        var preferenceLeft = preferenceCap
         if let userHub = all.first(where: { $0.path == "user/preferences.md" }) {
-            preferences.append(item(record: userHub, chunk: hubChunk(userHub), score: 1))
+            let hubItem = item(record: userHub, chunk: hubChunk(userHub), score: 1)
+            preferences.append(hubItem)
+            preferenceLeft -= MemoryFormatting.text(hubItem).count + 2
         }
-        preferences += all
+        let preferenceNotes = all
             .filter {
                 $0.kind == MemoryNoteKind.preference.rawValue && $0.statusValue == .active
                     && ($0.domain == nil ? $0.scope == MemoryScope.global.raw : $0.domain == projectDomain)
             }
             .sorted { ($0.pinned ? 0 : 1, $1.updated ?? "") < ($1.pinned ? 0 : 1, $0.updated ?? "") }
             .prefix(6)
-            .map { item(record: $0, chunk: firstChunk($0), score: 1) }
+        // A preference is short and read whole: its body (not its first
+        // chunk, which may be only the H1) shares the section's budget, cut
+        // at a paragraph with a pointer to the note when it is longer.
+        for (offset, record) in preferenceNotes.enumerated() {
+            let empty = item(record: record, chunk: MemoryChunk(ordinal: 0, heading: "", text: ""), score: 1)
+            let overhead = MemoryFormatting.text(empty).count + 2
+            let share = preferenceLeft / max(1, preferenceNotes.count - offset)
+            // Not even one paragraph fits the share: offer the first one
+            // anyway and let the section budget decide.
+            let body = wholeBody(record, maxChars: share - overhead)
+                ?? (pinnedParagraphs(record).first ?? record.title) + continuation(record)
+            let full = item(record: record, chunk: MemoryChunk(ordinal: 0, heading: "", text: body), score: 1)
+            preferences.append(full)
+            let cost = MemoryFormatting.text(full).count + 2
+            if cost <= preferenceLeft { preferenceLeft -= cost }
+        }
         addSection("Preferences", preferences, share: 0.35)
 
         // The project hub's state block.
