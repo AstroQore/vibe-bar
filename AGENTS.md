@@ -2643,12 +2643,16 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
   only rows of the tool's own harness (`grokBuild` / `mistralVibe`, and
   the pre-dimension `''`): Cursor and Grok Bot rows that sit under
   `tool = 'grok'` with their own harness are never touched. Known limit:
-  Cursor history folded under `grok` before the harness dimension
-  existed carries Grok Build's harness, so a Grok day is left exactly as
-  it was when its Grok Build rows hold a model Grok Build never reports
-  (not `grok…`), or when it precedes the ledger's first Cursor-tool day;
-  Cursor usage of a `grok…` model folded on a later day could still be
-  replaced. A source that is gone keeps its rows in every harness — a
+  Cursor history folded under `grok` by v1.3.0-dev.30 (2026-08-17, before
+  the harness dimension existed) carries Grok Build's harness, so a Grok
+  day is left exactly as it was when it falls in the window that build
+  could fold (up to `UsageEventLedger.cursorUnderGrokLastFoldedDay`,
+  2026-08-01) or when its Grok Build rows hold a model Grok Build never
+  reports (not `grok…`). Every later Grok day is Grok Build's alone and is
+  rebuilt. An AntiGravity `.pb` conversation the language server could
+  not be asked about, like a locked `.db`, makes the pass incomplete. A
+  Devin scan cache from before session sources (`devinParserVersion` 1,
+  in `parserVersion`) is re-parsed once. A source that is gone keeps its rows in every harness — a
   deleted log file sends no batch, and a session deleted from Devin's
   `sessions.db` is simply not in the database's batch; only a source
   that is read and comes back changed or empty is replaced. Grok sessions

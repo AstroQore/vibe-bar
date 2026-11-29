@@ -89,6 +89,33 @@ final class DevinMistralVibeCostScannerTests: XCTestCase {
         XCTAssertNil(unlisted.costMicros, "a model no price list knows yet stays unpriced")
     }
 
+    /// A warm cache from before each session was its own ledger source is
+    /// re-parsed once, so every event reaches the ledger with its session's
+    /// `sourceKey` — never the database's.
+    func testDevinCacheFromBeforeSessionSourcesIsReparsed() async throws {
+        try makeDevinDatabase([
+            ("quiet-harbor", 1, assistant(request: "req-1", input: 100, cacheRead: 0, output: 10, model: "swe-1.7-high"))
+        ])
+        let url = CostUsageScanner.devinDatabaseURL(homeDirectory: home.path)
+        let values = try url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+        var stale = CostUsageScanCache()
+        stale.store([CostUsageScanCache.ParsedEvent(
+            date: now.addingTimeInterval(-3_600), model: "swe-1.7-high", input: 100, output: 10, cache: 0,
+            sessionId: "quiet-harbor", messageId: "req-1", requestId: "req-1", harness: .devin
+        )], for: url.path, mtime: try XCTUnwrap(values.contentModificationDate),
+           size: Int64(try XCTUnwrap(values.fileSize)))
+        stale.save(homeDirectory: home.path, tool: .devin)
+
+        let sink = CollectingSink()
+        _ = await CostUsageScanner.scan(tool: .devin, homeDirectory: home.path, now: now, eventSink: sink)
+        let events = await sink.events
+        XCTAssertEqual(events.map(\.event.sourceKey), [CostUsageScanner.devinSourceKey(sessionID: "quiet-harbor")])
+        XCTAssertEqual(
+            CostUsageScanCache.load(homeDirectory: home.path, tool: .devin).parserVersion,
+            CostUsageScanner.devinParserVersion
+        )
+    }
+
     func testNoDevinDatabaseIsAnEmptySnapshot() async throws {
         let scanned = await CostUsageScanner.scan(tool: .devin, homeDirectory: home.path, now: now)
         XCTAssertEqual(try XCTUnwrap(scanned).jsonlFilesFound, 0)

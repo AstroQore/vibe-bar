@@ -7,6 +7,9 @@ import SQLite3
 /// the rows it produced before instead of adding to them.
 final class SourceReplacementTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_762_339_200)
+    /// 2026-12-01: Grok days well after the Cursor-under-Grok window
+    /// (`UsageEventLedger.cursorUnderGrokLastFoldedDay`).
+    private let afterCursorEra = Date(timeIntervalSince1970: 1_796_083_200)
 
     private func batch(
         _ tool: ToolType, path: String, size: Int64, sourceKey: String? = nil,
@@ -188,14 +191,14 @@ final class SourceReplacementTests: XCTestCase {
     func testGrokRollupsAreRebuiltFromTheLogsAfterACompletePass() async throws {
         let (ledger, directory) = try UsageLedgerFixtures.makeLedger("GrokRebuild")
         defer { try? FileManager.default.removeItem(at: directory) }
-        let covered = now.addingTimeInterval(-60 * 86_400)
-        let uncovered = now.addingTimeInterval(-50 * 86_400)
+        let covered = afterCursorEra.addingTimeInterval(-60 * 86_400)
+        let uncovered = afterCursorEra.addingTimeInterval(-50 * 86_400)
         let path = "/Users/example/.grok/sessions/c/s1/updates.jsonl"
         try await ledger.ingest(batch(.grok, path: path, size: 1, [
             event(covered, input: 400_000, model: "grok-build"), event(uncovered, input: 300_000, model: "grok-build")
         ]))
         try await ledger.ingest(batch(.codex, path: "/c/rollout.jsonl", size: 1, [event(covered, input: 7)]))
-        try await ledger.rollupAndPrune(now: now, detailDays: 30, retentionDays: 365)
+        try await ledger.rollupAndPrune(now: afterCursorEra, detailDays: 30, retentionDays: 365)
         try execute(directory, """
             UPDATE usage_events SET source_key = NULL WHERE tool = 'grok';
             DELETE FROM ledger_meta WHERE key = '\(UsageEventLedger.grokTurnUsageReingestKey)';
@@ -206,14 +209,14 @@ final class SourceReplacementTests: XCTestCase {
         let pending = try await upgraded.isRollupRebuildPending(.grok)
         XCTAssertTrue(pending)
 
-        // The re-read: the covered day, now right, plus a recent turn.
-        let recent = now.addingTimeInterval(-3_600)
+        // The re-read: the covered day, afterCursorEra right, plus a recent turn.
+        let recent = afterCursorEra.addingTimeInterval(-3_600)
         try await upgraded.ingest(batch(.grok, path: path, size: 2, sourceKey: "grok-s1", [
             event(covered, input: 1_000, model: "grok-build", messageId: "t1"),
             event(recent, input: 50, model: "grok-build", messageId: "t2")
         ]))
         // Nothing is folded or replaced while the pass is incomplete.
-        try await upgraded.rollupAndPrune(now: now.addingTimeInterval(40 * 86_400), detailDays: 30, retentionDays: 365)
+        try await upgraded.rollupAndPrune(now: afterCursorEra.addingTimeInterval(40 * 86_400), detailDays: 30, retentionDays: 365)
         await upgraded.scanPassFinished(tool: .grok, complete: false)
         XCTAssertEqual(
             try ledgerRows(directory, "SELECT fresh_input FROM usage_daily_rollups WHERE tool = 'grok' ORDER BY day"),
@@ -299,30 +302,25 @@ final class SourceReplacementTests: XCTestCase {
     /// Build's to rebuild: a rebuild replaces only Grok Build's own-harness
     /// rows, and leaves a whole day alone when its Grok Build rows hold a
     /// model Grok Build never reports (Cursor rows folded before the harness
-    /// dimension existed) or when it precedes the ledger's first Cursor day.
+    /// dimension existed).
     func testGrokRebuildNeverDeletesAnotherSourcesHistory() async throws {
-        let mixed = now.addingTimeInterval(-60 * 86_400)
-        let pure = now.addingTimeInterval(-50 * 86_400)
-        let beforeCursor = now.addingTimeInterval(-90 * 86_400)
-        let firstCursor = now.addingTimeInterval(-80 * 86_400)
+        let mixed = afterCursorEra.addingTimeInterval(-60 * 86_400)
+        let pure = afterCursorEra.addingTimeInterval(-50 * 86_400)
         let (ledger, directory) = try await pendingRebuildLedger(
-            "GrokRebuildScope", tool: .grok, floor: now.addingTimeInterval(-31 * 86_400),
+            "GrokRebuildScope", tool: .grok, floor: afterCursorEra.addingTimeInterval(-31 * 86_400),
             rollups: [
                 (mixed, "grok", "grokBuild", "grok-build", 900),
                 (mixed, "grok", "grokBuild", "claude-4-sonnet", 800),   // Cursor, pre-harness
                 (pure, "grok", "grokBuild", "grok-build", 700),
                 (pure, "grok", "cursor", "grok-code-fast-1", 600),       // Cursor, harness-stamped
                 (pure, "grok", "grokBot", "grok-bot", 500),
-                (beforeCursor, "grok", "grokBuild", "grok-build", 400),
-                (firstCursor, "cursor", "cursor", "gpt-5", 300)
             ]
         )
         defer { try? FileManager.default.removeItem(at: directory) }
 
         try await ledger.ingest(batch(.grok, path: "/g/s1/updates.jsonl", size: 1, sourceKey: "grok-s1", [
             event(mixed, input: 10, model: "grok-build", messageId: "t1"),
-            event(pure, input: 20, model: "grok-build", messageId: "t2"),
-            event(beforeCursor, input: 30, model: "grok-build", messageId: "t3")
+            event(pure, input: 20, model: "grok-build", messageId: "t2")
         ]))
         await ledger.scanPassFinished(tool: .grok, complete: true)
 
@@ -330,7 +328,6 @@ final class SourceReplacementTests: XCTestCase {
             SELECT day, harness, model, fresh_input FROM usage_daily_rollups WHERE tool = 'grok' ORDER BY day, harness, model
             """)
         XCTAssertEqual(rows, [
-            [dayKey(beforeCursor), "grokBuild", "grok-build", "400"],
             [dayKey(mixed), "grokBuild", "claude-4-sonnet", "800"],
             [dayKey(mixed), "grokBuild", "grok-build", "900"],
             [dayKey(pure), "cursor", "grok-code-fast-1", "600"],
@@ -391,6 +388,50 @@ final class SourceReplacementTests: XCTestCase {
         XCTAssertEqual(
             try ledgerRows(directory, "SELECT fresh_input FROM usage_events WHERE tool = 'devin' ORDER BY fresh_input"),
             [["150"], ["200"]]
+        )
+    }
+
+    private func noon(_ day: String) -> Date {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .current
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        return formatter.date(from: day + " 12:00")!
+    }
+
+    /// The Cursor-under-Grok window is a fixed stretch of 2026: recent
+    /// Cursor rows on the ledger do not make every older Grok day
+    /// ambiguous. A day after the window is rebuilt; a day inside it, which
+    /// that build could have folded Cursor usage into, is kept.
+    func testRecentCursorRowsDoNotBlockTheGrokRebuild() async throws {
+        let inWindow = noon("2026-07-20")
+        let afterWindow = noon("2026-09-10")
+        let (ledger, directory) = try await pendingRebuildLedger(
+            "GrokRebuildCursorWindow", tool: .grok, floor: noon("2026-10-01"),
+            rollups: [
+                (inWindow, "grok", "grokBuild", "grok-build", 4_000),
+                (afterWindow, "grok", "grokBuild", "grok-build", 9_000)
+            ]
+        )
+        defer { try? FileManager.default.removeItem(at: directory) }
+        // Recent Cursor dashboard rows, as any Cursor user's ledger has.
+        try await ledger.ingest(UsageLedgerFixtures.batch(
+            tool: .cursor, path: "cursor-dashboard://source", size: 1,
+            events: [UsageLedgerFixtures.priced(UsageLedgerFixtures.event(
+                date: noon("2026-10-20"), model: "gpt-5", input: 1, output: 0,
+                sourceKey: "cursor-event-v1-synthetic", harness: .cursor
+            ))]
+        ))
+        try await ledger.ingest(batch(.grok, path: "/g/s1/updates.jsonl", size: 1, sourceKey: "grok-s1", [
+            event(inWindow, input: 40, model: "grok-build", messageId: "t1"),
+            event(afterWindow, input: 90, model: "grok-build", messageId: "t2")
+        ]))
+        await ledger.scanPassFinished(tool: .grok, complete: true)
+
+        XCTAssertEqual(
+            try ledgerRows(directory, "SELECT day, fresh_input FROM usage_daily_rollups WHERE tool = 'grok' ORDER BY day"),
+            [["2026-07-20", "4000"], ["2026-09-10", "90"]]
         )
     }
 

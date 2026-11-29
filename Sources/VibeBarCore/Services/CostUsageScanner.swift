@@ -363,6 +363,11 @@ public enum CostUsageScanner {
     /// The Codex name the recorder was introduced under.
     typealias CodexScanCoverageRecorder = ScanCoverageRecorder
 
+    /// Stands in for the language-server RPC that reads an opaque `.pb`
+    /// conversation; `nil` result = the RPC failed. Tests only.
+    nonisolated(unsafe) static var antigravityTurnFetcherForTesting:
+        ((String) async -> [AntigravityCascadeUsageFetcher.Turn]?)?
+
     /// Version of the Codex rollout projection used to cook cached events.
     /// Separate from `CostUsageScanCache.currentSchemaVersion` for the same
     /// reason as `antigravityDBParserVersion`: advancing it re-reads only
@@ -1447,7 +1452,11 @@ public enum CostUsageScanner {
 
         let events: [CostUsageScanCache.ParsedEvent]
         var didRead = true
-        if let cached = cache.reusable(for: database.path, mtime: mtime, size: size) {
+        // A cache cooked before each session became its own ledger source
+        // (`devinParserVersion` 1) is not replayed: its events carry no
+        // `sourceKey`, and their rows would land on the database's key.
+        if cache.parserVersion == devinParserVersion,
+           let cached = cache.reusable(for: database.path, mtime: mtime, size: size) {
             events = retainedEvents(cached, cutoff: cutoff)
             if events.count != cached.count {
                 cache.store(events, for: database.path, mtime: mtime, size: size)
@@ -1455,6 +1464,7 @@ public enum CostUsageScanner {
         } else if let parsed = parseDevinDatabase(database, cutoff: cutoff) {
             events = parsed
             cache.store(parsed, for: database.path, mtime: mtime, size: size)
+            cache.parserVersion = devinParserVersion
         } else {
             // A locked or unreadable database is a skipped pass, not an
             // empty history: nothing is stored or emitted.
@@ -1572,6 +1582,10 @@ public enum CostUsageScanner {
             return events
         }
     }
+
+    /// Version of the Devin projection, in `CostUsageScanCache.parserVersion`.
+    /// v1 gives each event its session's `sourceKey`.
+    static let devinParserVersion = 1
 
     static func devinSourceKey(sessionID: String) -> String {
         PrivacyPreservingHash.fileComponent(prefix: "devin-session-v1", rawValue: sessionID)
@@ -2446,14 +2460,23 @@ public enum CostUsageScanner {
                                retainedSince: cutoff)
                     continue
                 }
-                if endpoints == nil && !serverUnavailable {
-                    do { endpoints = try await lsClient.connectedEndpoints() }
-                    catch { serverUnavailable = true }
+                let fetched: [AntigravityCascadeUsageFetcher.Turn]?
+                if let override = antigravityTurnFetcherForTesting {
+                    fetched = await override(cascade.id)
+                } else {
+                    if endpoints == nil && !serverUnavailable {
+                        do { endpoints = try await lsClient.connectedEndpoints() }
+                        catch { serverUnavailable = true }
+                    }
+                    if let endpoints, !serverUnavailable {
+                        fetched = try? await AntigravityCascadeUsageFetcher.fetchTurns(
+                            cascadeId: cascade.id, client: lsClient, endpoints: endpoints
+                        )
+                    } else {
+                        fetched = nil
+                    }
                 }
-                if let endpoints, !serverUnavailable,
-                   let turns = try? await AntigravityCascadeUsageFetcher.fetchTurns(
-                       cascadeId: cascade.id, client: lsClient, endpoints: endpoints
-                   ) {
+                if let turns = fetched {
                     let parsed = antigravityEvents(
                         fromRPC: turns,
                         sessionId: cascade.id,
@@ -2472,7 +2495,11 @@ public enum CostUsageScanner {
                 }
                 // 3. RPC unavailable / failed → reuse the last good fetch
                 //    (ignoring the fingerprint) so usage doesn't vanish
-                //    while Antigravity is closed.
+                //    while Antigravity is closed. The conversation was not
+                //    read as it stands, so the pass is incomplete: a
+                //    correction must not take another conversation's part
+                //    of a day for the whole of it.
+                allDatabasesRead = false
                 if let stale = cache.lastKnownEvents(for: pbFile.path) {
                     let priced = aggregateAntigravity(
                         retainedEvents(stale, cutoff: cutoff), labels: labels, pricing: pricing,

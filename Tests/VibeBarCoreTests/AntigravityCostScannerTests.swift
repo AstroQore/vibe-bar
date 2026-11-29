@@ -382,6 +382,32 @@ final class AntigravityCostScannerTests: XCTestCase {
         )
     }
 
+    /// A `.pb` conversation the language server could not be asked about
+    /// was not read: the pass is incomplete, so a readable conversation's
+    /// part of the day is never taken for the whole of it by a correction.
+    func testUnreachableLanguageServerMakesThePassIncomplete() async throws {
+        let home = try makeTempHome()
+        defer { cleanup(home) }
+        defer { CostUsageScanner.antigravityTurnFetcherForTesting = nil }
+        let convDir = home
+            .appendingPathComponent(".gemini/antigravity/conversations", isDirectory: true)
+        try FileManager.default.createDirectory(at: convDir, withIntermediateDirectories: true)
+        let now = Date(timeIntervalSince1970: 1_779_434_500)
+        let base = UInt64(now.addingTimeInterval(-600).timeIntervalSince1970)
+        try writeAntigravityDB(at: convDir.appendingPathComponent("readable.db"), turns: [
+            TurnSpec(idx: 0, blob: encodeTurnBlob(seconds: base, input: 10, output: 5, cumulativeCache: 0))
+        ])
+        try Data([0x00, 0x01, 0x02]).write(to: convDir.appendingPathComponent("opaque.pb"))
+
+        CostUsageScanner.antigravityTurnFetcherForTesting = { _ in nil }
+        let unreachable = await CostUsageScanner.scan(tool: .antigravity, homeDirectory: home.path, now: now)
+        XCTAssertEqual(unreachable?.scanCoverage?.isComplete, false)
+
+        CostUsageScanner.antigravityTurnFetcherForTesting = { _ in [] }
+        let reachable = await CostUsageScanner.scan(tool: .antigravity, homeDirectory: home.path, now: now)
+        XCTAssertEqual(reachable?.scanCoverage?.isComplete, true)
+    }
+
     func testScannerIgnoresUnrelatedExtensions() async throws {
         // Only `.db` and `.pb` conversation files are recognized; other
         // files in the conversations directory (transcripts, SQLite

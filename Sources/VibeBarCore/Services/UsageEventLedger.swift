@@ -1728,46 +1728,42 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// source's usage, and so must not be replaced by a rebuild from the
     /// tool's logs alone.
     ///
-    /// Only Grok has such a past. For one day in August 2026 Cursor's
-    /// dashboard events were ledgered under `tool = 'grok'`, and whatever of
-    /// them was folded into rollups then stayed there (`migrateCursorToolRows`);
-    /// folded before the harness dimension existed, those rows were
-    /// backfilled with Grok Build's harness, so neither tool nor harness
-    /// tells them apart. Two signals remain, and either makes a day
-    /// ambiguous: a model Grok Build never reports (anything not `grok…`) in
-    /// the day's own-harness rows; and, on a ledger that has Cursor usage at
-    /// all, a day before its first Cursor-tool day that holds Grok rollups —
-    /// every Cursor row folded under `grok` predates the first one ledgered
-    /// under `cursor`. A day with no old Grok rollups is never ambiguous: a
-    /// rebuild there only adds what the logs show.
+    /// Only Grok has such a past, and it is bounded. Cursor's dashboard
+    /// events were ledgered under `tool = 'grok'` by one development build
+    /// alone (v1.3.0-dev.30, 2026-08-17; dev.31 the same evening moved them
+    /// to `cursor` with `migrateCursorToolRows`), and whatever of them that
+    /// build folded into rollups stayed under `grok` — with Grok Build's
+    /// harness, since the harness dimension came a day later. A build folds
+    /// only days past its 30-day detail window, so such rows can only sit on
+    /// days up to `cursorUnderGrokLastFoldedDay` (which leaves two weeks for
+    /// an install that kept running that build). Two signals make a day
+    /// ambiguous: a day in that window that holds own-harness Grok rows, and
+    /// a day whose own-harness rows name a model Grok Build never reports
+    /// (anything not `grok…`). Every later day is Grok Build's alone.
     private func ambiguousRebuildDays(_ tool: ToolType, ownHarnesses: [String]) throws -> Set<String> {
         guard tool == .grok else { return [] }
-        let toolBinding = Binding.text(tool.rawValue)
+        let bindings: [Binding] = [.text(tool.rawValue), .text(ownHarnesses[0]), .text(ownHarnesses[1])]
         var days = try dayColumn(
             """
             SELECT DISTINCT day FROM usage_daily_rollups
              WHERE tool = ? AND harness IN (?, ?) AND model NOT LIKE 'grok%'
             """,
-            [toolBinding, .text(ownHarnesses[0]), .text(ownHarnesses[1])]
+            bindings
         )
-        let cursor = Binding.text(ToolType.cursor.rawValue)
-        let firstCursorDay = try scalarText(
+        days.formUnion(try dayColumn(
             """
-            SELECT MIN(day) FROM (
-                SELECT MIN(day) AS day FROM usage_daily_rollups WHERE tool = ?
-                UNION ALL SELECT MIN(day) FROM usage_events WHERE tool = ?
-            )
+            SELECT DISTINCT day FROM usage_daily_rollups
+             WHERE tool = ? AND harness IN (?, ?) AND day <= ?
             """,
-            [cursor, cursor]
-        )
-        if let firstCursorDay {
-            days.formUnion(try dayColumn(
-                "SELECT DISTINCT day FROM usage_daily_rollups WHERE tool = ? AND day < ?",
-                [toolBinding, .text(firstCursorDay)]
-            ))
-        }
+            bindings + [.text(Self.cursorUnderGrokLastFoldedDay)]
+        ))
         return days
     }
+
+    /// The last day a Cursor-under-Grok build could have folded into Grok's
+    /// rollups: 2026-08-31 (dev.30 shipped 2026-08-17, plus two weeks for a
+    /// late update) less the 30-day detail window. See `ambiguousRebuildDays`.
+    static let cursorUnderGrokLastFoldedDay = "2026-08-01"
 
     private func dayColumn(_ sql: String, _ bindings: [Binding]) throws -> Set<String> {
         let statement = try prepare(sql)
