@@ -87,7 +87,11 @@ public enum CostUsageScanner {
         // every file is re-read once. The old entries stay in place until
         // each file is re-stored, so the tier lookup below still sees them.
         let shouldReparseRollouts = cache.codexParserVersion != codexParserVersion
-        var completedRequiredReparses = true
+        // Whether every rollout was read this pass. It decides both the
+        // parser-version stamp and `CostScanCoverage.isComplete`, so the
+        // cost history's one-time correction waits on the same evidence.
+        var allRolloutsRead = true
+        var coverage = CodexScanCoverageRecorder(now: now)
 
         for file in files {
             if Task.isCancelled {
@@ -95,7 +99,9 @@ public enum CostUsageScanner {
                     cache, homeDirectory: homeDirectory, tool: .codex,
                     retentionDays: retentionDays, persist: false
                 )
-                return aggregator.snapshot(jsonlFilesFound: files.count)
+                var partial = aggregator.snapshot(jsonlFilesFound: files.count)
+                partial.scanCoverage = coverage.coverage(isComplete: false)
+                return partial
             }
             let (mtime, size) = fileFingerprint(file)
             // The cache identity is the rollout, not its current file name:
@@ -125,6 +131,7 @@ public enum CostUsageScanner {
                     }
                     return priced
                 }
+                coverage.record(file: file, lastWrite: mtime, eventDates: cached.lazy.map(\.date))
                 await emit(eventSink, tool: .codex, file: file, mtime: mtime, size: size, events: priced)
                 continue
             }
@@ -206,6 +213,7 @@ public enum CostUsageScanner {
                 // always guarded this; codex now does too.
                 if didRead {
                     cache.store(parsed, for: cacheKey, mtime: mtime, size: size)
+                    coverage.record(file: file, lastWrite: mtime, eventDates: raw.lazy.map(\.date))
                 }
                 return (priced, didRead)
             }
@@ -214,17 +222,79 @@ public enum CostUsageScanner {
             } else {
                 // Its old entry is still cached; stamping the version now
                 // would let the next pass replay it as current.
-                completedRequiredReparses = false
+                allRolloutsRead = false
             }
         }
         cache.prune(known: Set(files.map { CodexRolloutFile.canonicalPath($0.path) }))
-        if !shouldReparseRollouts || completedRequiredReparses {
+        if !shouldReparseRollouts || allRolloutsRead {
             cache.codexParserVersion = codexParserVersion
         }
         CostUsageScanCacheStore.shared.checkin(
             cache, homeDirectory: homeDirectory, tool: .codex, retentionDays: retentionDays
         )
-        return aggregator.snapshot(jsonlFilesFound: files.count)
+        var snapshot = aggregator.snapshot(jsonlFilesFound: files.count)
+        snapshot.scanCoverage = coverage.coverage(isComplete: allRolloutsRead)
+        return snapshot
+    }
+
+    /// Collects `CostScanCoverage.coveredDays` for one Codex pass.
+    ///
+    /// A rollout covers every local day from its start to its last write.
+    /// The start is the timestamp Codex puts in the file name
+    /// (`rollout-YYYY-MM-DDTHH-MM-SS-<id>`, local time), else the earliest
+    /// request the file reports, else its last write. Limits: a file whose
+    /// name carries no timestamp and that reports no request covers only
+    /// its last-write day; and a long-idle rollout re-written later (Codex's
+    /// `.zst` compression) also covers the days up to that write. Only days
+    /// within `trackedDays` of today are kept, so a months-long rollout
+    /// costs a bounded number of inserts.
+    struct CodexScanCoverageRecorder {
+        static let trackedDays = 40
+        private let calendar: Calendar
+        private let earliestTracked: Date
+        private let startOfToday: Date
+        private var days: Set<Date> = []
+
+        init(now: Date) {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.locale = Locale(identifier: "en_US_POSIX")
+            self.calendar = calendar
+            self.startOfToday = calendar.startOfDay(for: now)
+            self.earliestTracked = calendar.date(
+                byAdding: .day, value: -Self.trackedDays, to: startOfToday
+            ) ?? startOfToday
+        }
+
+        mutating func record<Dates: Sequence>(file: URL, lastWrite: Date, eventDates: Dates) where Dates.Element == Date {
+            let named = Self.rolloutStart(fileName: file.lastPathComponent, calendar: calendar)
+            let start = named ?? eventDates.min() ?? lastWrite
+            let end = max(start, lastWrite)
+            var day = max(calendar.startOfDay(for: start), earliestTracked)
+            let last = min(calendar.startOfDay(for: end), startOfToday)
+            while day <= last {
+                days.insert(day)
+                guard let next = calendar.date(byAdding: .day, value: 1, to: day) else { break }
+                day = next
+            }
+        }
+
+        func coverage(isComplete: Bool) -> CostScanCoverage {
+            CostScanCoverage(isComplete: isComplete, coveredDays: days)
+        }
+
+        static func rolloutStart(fileName: String, calendar: Calendar) -> Date? {
+            // rollout-2025-11-05T00-00-00-<id>.jsonl[.zst]
+            let prefix = "rollout-"
+            guard fileName.hasPrefix(prefix) else { return nil }
+            let stamp = fileName.dropFirst(prefix.count).prefix(19)
+            guard stamp.count == 19 else { return nil }
+            let parts = stamp.split(whereSeparator: { $0 == "-" || $0 == "T" }).compactMap { Int($0) }
+            guard parts.count == 6 else { return nil }
+            var components = DateComponents()
+            (components.year, components.month, components.day) = (parts[0], parts[1], parts[2])
+            (components.hour, components.minute, components.second) = (parts[3], parts[4], parts[5])
+            return calendar.date(from: components)
+        }
     }
 
     /// Version of the Codex rollout projection used to cook cached events.
@@ -264,6 +334,9 @@ public enum CostUsageScanner {
     ///   whole total: right for a fresh thread, an over-count for one
     ///   resumed from an earlier file — the one case only a cross-file
     ///   baseline could settle. Every rollout seen so far carries `last`.
+    /// - Every counted request moves the baseline the fallback grows from:
+    ///   to its total, or — for a snapshot that has only a `last` — by that
+    ///   `last`, so a later total-only snapshot does not count it again.
     /// - A snapshot copied from the parent thread is only a baseline.
     struct CodexUsageTracker {
         private struct Signature: Equatable {
@@ -285,8 +358,17 @@ public enum CostUsageScanner {
 
         mutating func delta(total: CodexTotals?, last: CodexTotals?, source: String?) -> CodexTotals {
             guard let total else {
-                // Only per-request usage: nothing to compare it against.
-                return last ?? Self.zero
+                // Only per-request usage: counted as is, and the counter
+                // baseline moves past it, so a later total-only snapshot's
+                // growth does not include this request a second time.
+                guard let last else { return Self.zero }
+                let base = previousTotal ?? Self.zero
+                previousTotal = CodexTotals(
+                    input: base.input + last.input,
+                    cached: base.cached + last.cached,
+                    output: base.output + last.output
+                )
+                return last
             }
             let signature = Signature(total: total, last: last)
             let previous = previousTotal

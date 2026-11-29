@@ -2490,7 +2490,12 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
   rows once (`codex_thread_counter_v1`); and `cost_history.json` —
   max-merged, so a re-scan can never lower it — replaces the recent
   Codex days on the first complete scan after
-  `historyCorrectionVersion` 3. Days already folded into ledger rollups
+  `historyCorrectionVersion` 3. "Complete" is explicit, never inferred:
+  the scan hands `CostSnapshot.scanCoverage` over, with `isComplete` set
+  by the same rule as the parser-version stamp and the days its rollouts
+  spanned; a covered day the scan found empty is removed, a day no read
+  rollout reaches keeps its value, and an incomplete pass leaves the
+  correction pending. Days already folded into ledger rollups
   or older than the window keep their old values: nothing is left to
   recompute them from.
 - **Avoid `TimelineView(.periodic(...))` in deep view trees** that may
