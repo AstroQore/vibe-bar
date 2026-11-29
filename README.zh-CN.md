@@ -279,6 +279,18 @@ Agent 能碰到的一切都是只读的，只有一个可选开启的「刷新�
 开启的 Skill 安装器例外；凭据从不暴露，邮箱会做掩码。socket 以 `0600` 权限创建
 在 `0700` 的 `~/.vibebar/` 里，从不绑定网络接口，Vibe Bar 退出时随之删除。
 
+## 共享记忆（Obsidian）
+
+Vibe Bar 可以把一个 Obsidian Vault 作为这台 Mac 上所有 Agent 的长期记忆。你在
+Workbench 的 **记忆** 页面选择一个 Obsidian 已登记的 Vault；Vibe Bar 在
+`~/.vibebar/memory/` 下为它建立索引，并通过同一个 MCP socket 提供
+`memory.context`、`memory.search`、`memory.read` 和 `memory.review`。打开
+**允许 agent 写入记忆**（默认关闭）后，`memory.save`、`verify`、`supersede` 与
+`forget` 会记录 Agent 学到的东西：含密钥的内容会被拒绝，已有的事实只追加证据而
+不重复建笔记，纠错用「取代」而不是删除，任何笔记都不会被删除。笔记始终是你在
+Obsidian 里读写的普通 Markdown，每条结果都带回到 Obsidian 的链接。格式规范见
+[docs/memory-engine.md](docs/memory-engine.md)。
+
 ## 远端机器
 
 独立的 [VibeBar Probe](https://github.com/AstroQore/vibebar-probe) 可以观察带
@@ -495,6 +507,7 @@ Vibe Bar 没有遥测管线，也没有托管的明文分析后端。本地与�
 ├── remote_usage.sqlite3
 ├── cost_history.json
 ├── eink_state.json
+├── memory/             （每个已绑定 Vault 的索引、命中计数与状态）
 ├── model_usage.json
 ├── quota_alert_state.json
 └── mcp.sock            （仅在应用运行时存在，权限 0600）
@@ -511,6 +524,12 @@ Vibe Bar 没有遥测管线，也没有托管的明文分析后端。本地与�
   完整命令后写入的 hook 条目，以及它自己在指令文件中的标记块，保留无关
   字段，并将仅当前用户可读的备份放在 `~/.vibebar/agent_library/`。读取清单不写入
   配置，也不启动 MCP 服务器；外链技能的源目录继续由原工具管理。
+- 共享记忆只读取你绑定的那个 Obsidian Vault（以及 Obsidian 的 Vault 列表，用于
+  让你选择）。它只写入这个 Vault：`notes/` 下的新笔记、工具调用点名的笔记的
+  front matter 字段、hub 的受管块、`_system/BRIEF.md` 与各隔离域自己的
+  `_BRIEF.md`、`_system/memory.json`，以及初始化空 Vault 时的视图文件——从不碰
+  `.obsidian/` 或任何点目录，从不经过符号链接；Agent 的写入只在你允许时发生。笔记
+  正文从不写入日志。
 - Vibe Bar 自己的 Cookie 与服务商密钥保存在一个带版本的 Keychain Vault 里，而不是
   每个密钥一条、各自弹窗的 Keychain 条目。
 - 墨水屏是唯一会把你的配额或用量数字发到别处的功能，而且只在你填入 key 并打开它
@@ -538,7 +557,7 @@ Vibe Bar 没有遥测管线，也没有托管的明文分析后端。本地与�
 
 Vibe Bar 有意**不启用 App Sandbox**：浏览器 Cookie 导入和本地 AntiGravity Language
 Server 探测需要沙盒禁止的能力。应用开源，只读取需要的服务商输入；写入范围限定在
-`~/.vibebar/`、Keychain Vault 和上面明确列出的 Skills 和资源库 allowlist；外发的内容就是上面
+`~/.vibebar/`、Keychain Vault 和上面明确列出的 Skills、资源库与共享记忆 allowlist；外发的内容就是上面
 那份逐条列出的清单。完整取舍见
 [AGENTS.md](AGENTS.md#6-home-directory-and-why-we-no-longer-sandbox)。
 
