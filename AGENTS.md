@@ -1527,10 +1527,15 @@ capture against § 8 before committing it — a screenshot is source content.
   provider). What carries over: user and assistant text, pasted images,
   the working directory and timestamps; shell calls become the target's own
   shell tool call with their output (Claude Code `Bash` ⇄ Codex
-  `exec_command`); every other tool call becomes a text summary marked
+  `exec_command`), a failed result staying failed (`is_error` ⇄ Codex's
+  `Exit code: N` / `Command failed` output); every other tool call — and a
+  user's own `!` shell command — becomes a text summary marked
   `[Converted tool call: …]`; thinking / reasoning blocks, signatures,
   encrypted content, developer instructions and injected harness context are
-  not carried. The result dialog states how many of each. The work runs off
+  not carried. Injected context is recognised by structure only: a known
+  wrapper that is the whole message (Codex) or a known block on its own lines
+  (Claude Code's `<system-reminder>`, `<task-notification>`), so a tag the
+  user merely types stays part of their message. The result dialog states how many of each. The work runs off
   the main actor.
 - **E-ink displays are one of the two paths that write off this Mac** (the
   other is the model layer, next bullet). Every other feature reads the

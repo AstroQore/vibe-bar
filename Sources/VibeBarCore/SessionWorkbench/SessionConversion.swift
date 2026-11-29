@@ -96,6 +96,8 @@ struct ConversationTranscript {
     var items: [ConversationItem] = []
     var cwd: String?
     var omitted = 0
+    /// `!` shell escapes seen so far, for pairing each with its output.
+    var userShellCount = 0
 
     /// Puts each result on its call; a result whose call is not in the log
     /// is dropped (it has nothing to answer in the target either).
@@ -139,7 +141,10 @@ enum SessionConversionLimits {
         return String(text.prefix(limit)) + cutSuffix
     }
 
-    static func summary(name: String, input: String, output: String?) -> String {
+    /// The tool name a user's own `!` shell command is summarized under.
+    static let userShellName = "user shell command (!)"
+
+    static func summary(name: String, input: String, output: String?, isError: Bool = false) -> String {
         var text = summaryMarker + name + "]"
         let trimmedInput = input.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedInput.isEmpty {
@@ -147,9 +152,25 @@ enum SessionConversionLimits {
         }
         if let output {
             let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
-            text += "\nOutput:\n" + (trimmed.isEmpty ? "(empty)" : cut(trimmed, to: resultCharacters))
+            text += (isError ? "\nOutput (failed):\n" : "\nOutput:\n")
+                + (trimmed.isEmpty ? "(empty)" : cut(trimmed, to: resultCharacters))
         }
         return text
+    }
+
+    /// A failed shell result in Codex's own shell-output form, which its
+    /// readers (and `CodexToolOutput`) classify as an error: the exit code
+    /// when Claude Code's text names one (`Exit code 2`), otherwise a
+    /// `Command failed` header.
+    static func codexFailedOutput(_ output: String) -> String {
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        let firstLine = trimmed.prefix { $0 != "\n" }
+        if firstLine.hasPrefix("Exit code"),
+           let code = Int(firstLine.dropFirst("Exit code".count).trimmingCharacters(in: CharacterSet(charactersIn: ": "))) {
+            let rest = trimmed.dropFirst(firstLine.count).trimmingCharacters(in: .whitespacesAndNewlines)
+            return "Exit code: \(code)\nOutput:\n" + rest
+        }
+        return "Command failed\nOutput:\n" + trimmed
     }
 }
 
@@ -243,8 +264,7 @@ enum ClaudeConversationReader {
 
     private static func readUser(_ content: Any?, timestamp: Date?, into transcript: inout ConversationTranscript) {
         if let text = content as? String {
-            guard !isEnvelope(text) else { transcript.omitted += 1; return }
-            transcript.items.append(.init(kind: .user(text: text, images: []), timestamp: timestamp))
+            readUserText(text, images: [], timestamp: timestamp, into: &transcript)
             return
         }
         guard let blocks = content as? [[String: Any]] else { return }
@@ -275,9 +295,78 @@ enum ClaudeConversationReader {
         }
         let text = texts.joined(separator: "\n")
         guard !text.isEmpty || !images.isEmpty else { return }
-        if images.isEmpty, isEnvelope(text) { transcript.omitted += 1; return }
-        transcript.items.append(.init(kind: .user(text: text, images: images), timestamp: timestamp))
+        readUserText(text, images: images, timestamp: timestamp, into: &transcript)
     }
+
+    /// What the person typed, by structure rather than by substring: a
+    /// message that *is* an envelope (a slash command, local-command output,
+    /// a `!` shell escape) is handled as one; known injected blocks
+    /// (`<system-reminder>`, `<task-notification>`, …) standing on their
+    /// own lines are cut out; everything else — including a tag name the
+    /// user merely mentions — is their words and is kept.
+    private static func readUserText(
+        _ text: String, images: [ConversationImage], timestamp: Date?,
+        into transcript: inout ConversationTranscript
+    ) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if images.isEmpty {
+            if let command = slashCommand(trimmed) {
+                // `/review the parser change` is a request; a bare `/model`
+                // is a local command, as the structure parser counts it.
+                if command.arguments.isEmpty {
+                    transcript.omitted += 1
+                } else {
+                    transcript.items.append(.init(
+                        kind: .user(text: command.name + " " + command.arguments, images: []), timestamp: timestamp
+                    ))
+                }
+                return
+            }
+            if let command = TaggedBlocks.wholeContent(of: trimmed, tag: "bash-input") {
+                // The user ran this with `!`: their action, not a question.
+                transcript.userShellCount += 1
+                transcript.items.append(.init(
+                    kind: .otherTool(name: SessionConversionLimits.userShellName, input: command),
+                    timestamp: timestamp,
+                    callID: "user-shell-\(transcript.userShellCount)"
+                ))
+                return
+            }
+            if TaggedBlocks.startsWithWhole(trimmed, tags: ["bash-stdout", "bash-stderr"]) {
+                let stdout = TaggedBlocks.content(of: trimmed, tag: "bash-stdout") ?? ""
+                let stderr = TaggedBlocks.content(of: trimmed, tag: "bash-stderr") ?? ""
+                let output = [stdout, stderr].filter { !$0.isEmpty }.joined(separator: "\n")
+                transcript.attachResult(
+                    callID: transcript.userShellCount > 0 ? "user-shell-\(transcript.userShellCount)" : nil,
+                    output: output, isError: !stderr.isEmpty
+                )
+                return
+            }
+            if isEnvelope(trimmed) { transcript.omitted += 1; return }
+        }
+        let (body, removed) = TaggedBlocks.strip(text, tags: injectedTags)
+        transcript.omitted += removed
+        let kept = removed > 0 ? body.trimmingCharacters(in: .whitespacesAndNewlines) : text
+        guard !kept.isEmpty || !images.isEmpty else { return }
+        transcript.items.append(.init(kind: .user(text: kept, images: images), timestamp: timestamp))
+    }
+
+    /// Claude Code's slash-command envelope, read the way the structure
+    /// parser reads it: the message must *be* the envelope.
+    static func slashCommand(_ trimmed: String) -> (name: String, arguments: String)? {
+        guard TaggedBlocks.startsWithWhole(trimmed, tags: ["command-name", "command-message"]),
+              TaggedBlocks.strip(trimmed, tags: commandTags).body
+                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+        return ClaudeSessionStructureParser.slashCommand(in: trimmed)
+    }
+
+    static let commandTags = ["command-name", "command-message", "command-args", "command-contents"]
+
+    /// Blocks Claude Code injects into a user turn. Read off local
+    /// transcripts (tag names only: `task-notification`, `system-reminder`)
+    /// plus the two the kit's `HumanPromptText` also names as machine-written.
+    static let injectedTags = ["system-reminder", "task-notification", "user-prompt-submit-hook", "cross-session-message"]
 
     private static func readAssistant(_ content: Any?, timestamp: Date?, into transcript: inout ConversationTranscript) {
         if let text = content as? String {
@@ -309,16 +398,108 @@ enum ClaudeConversationReader {
         }
     }
 
+    /// A whole message that is harness output: local-command output, the
+    /// local-command caveat, or a slash-command envelope. Structural — the
+    /// message must start with the envelope, not merely mention it.
     static func isEnvelope(_ text: String) -> Bool {
-        envelopeMarkers.contains { text.contains($0) }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("Caveat: The messages below were generated by the user while running local commands") {
+            return true
+        }
+        if slashCommand(trimmed) != nil { return true }
+        return TaggedBlocks.startsWithWhole(trimmed, tags: ["local-command-stdout", "local-command-stderr"])
+            && TaggedBlocks.strip(trimmed, tags: ["local-command-stdout", "local-command-stderr"]).body
+                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
+/// `<tag>…</tag>` blocks recognised by position, never by substring: a
+/// block counts only when its opening tag starts the text or a line and its
+/// closing tag ends the text or a line.
+enum TaggedBlocks {
+    /// The text with every such block of `tags` removed, and how many went.
+    static func strip(_ text: String, tags: [String]) -> (body: String, removed: Int) {
+        var body = text
+        var removed = 0
+        var searchFrom = body.startIndex
+        while let (tag, open) = nextOpening(in: body, from: searchFrom, tags: tags) {
+            let closeTag = "</\(tag)>"
+            guard let close = body.range(of: closeTag, range: open.upperBound..<body.endIndex),
+                  endsLine(body, at: close.upperBound)
+            else {
+                searchFrom = open.upperBound
+                continue
+            }
+            var end = close.upperBound
+            if end < body.endIndex, body[end] == "\n" { end = body.index(after: end) }
+            body.removeSubrange(open.lowerBound..<end)
+            removed += 1
+            searchFrom = open.lowerBound
+        }
+        return (body, removed)
     }
 
-    private static let envelopeMarkers = [
-        "<command-name>",
-        "<local-command-stdout>",
-        "<local-command-stderr>",
-        "Caveat: The messages below were generated by the user while running local commands"
-    ]
+    /// True when `text` begins with a complete block of one of `tags`.
+    static func startsWithWhole(_ text: String, tags: [String]) -> Bool {
+        tags.contains { tag in
+            text.hasPrefix("<\(tag)>") && text.range(of: "</\(tag)>") != nil
+        }
+    }
+
+    /// The inside of `text` when the whole of it is one `<tag>` block.
+    static func wholeContent(of text: String, tag: String) -> String? {
+        guard text.hasPrefix("<\(tag)>"), text.hasSuffix("</\(tag)>"),
+              text.count >= tag.count * 2 + 5
+        else { return nil }
+        let inner = text.dropFirst(tag.count + 2).dropLast(tag.count + 3)
+        guard !inner.contains("</\(tag)>") else { return nil }
+        return inner.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func content(of text: String, tag: String) -> String? {
+        guard let open = text.range(of: "<\(tag)>"),
+              let close = text.range(of: "</\(tag)>", range: open.upperBound..<text.endIndex)
+        else { return nil }
+        return text[open.upperBound..<close.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func nextOpening(
+        in text: String, from start: String.Index, tags: [String]
+    ) -> (String, Range<String.Index>)? {
+        var best: (String, Range<String.Index>)?
+        for tag in tags {
+            var cursor = start
+            while let found = text.range(of: "<\(tag)>", range: cursor..<text.endIndex) {
+                if startsLine(text, at: found.lowerBound) {
+                    if best == nil || found.lowerBound < best!.1.lowerBound { best = (tag, found) }
+                    break
+                }
+                cursor = found.upperBound
+            }
+        }
+        return best
+    }
+
+    private static func startsLine(_ text: String, at index: String.Index) -> Bool {
+        var cursor = index
+        while cursor > text.startIndex {
+            let previous = text.index(before: cursor)
+            if text[previous] == "\n" { return true }
+            guard text[previous] == " " || text[previous] == "\t" else { return false }
+            cursor = previous
+        }
+        return true
+    }
+
+    private static func endsLine(_ text: String, at index: String.Index) -> Bool {
+        var cursor = index
+        while cursor < text.endIndex {
+            if text[cursor] == "\n" { return true }
+            guard text[cursor] == " " || text[cursor] == "\t" else { return false }
+            cursor = text.index(after: cursor)
+        }
+        return true
+    }
 }
 
 // MARK: - Codex reader
@@ -382,10 +563,11 @@ enum CodexConversionReader {
                 callID: payload["call_id"] as? String
             ))
         case "function_call_output", "custom_tool_call_output", "local_shell_call_output":
+            let result = toolResult(payload["output"])
             transcript.attachResult(
                 callID: payload["call_id"] as? String,
-                output: outputText(payload["output"]),
-                isError: false
+                output: result.text,
+                isError: result.isError
             )
         case "web_search_call":
             let action = payload["action"] as? [String: Any]
@@ -409,7 +591,20 @@ enum CodexConversionReader {
                 switch block["type"] as? String {
                 case "input_text", "text":
                     guard let text = block["text"] as? String, !text.isEmpty else { continue }
-                    if isInjectedContext(text) { transcript.omitted += 1 } else { texts.append(text) }
+                    if let command = TaggedBlocks.wholeContent(
+                        of: text.trimmingCharacters(in: .whitespacesAndNewlines), tag: "user_shell_command"
+                    ) {
+                        // The user ran this with `!`: kept as what they did,
+                        // not as something they asked.
+                        transcript.items.append(.init(
+                            kind: .otherTool(name: SessionConversionLimits.userShellName, input: command),
+                            timestamp: timestamp
+                        ))
+                    } else if isInjectedContext(text) {
+                        transcript.omitted += 1
+                    } else {
+                        texts.append(text)
+                    }
                 case "input_image":
                     if let url = block["image_url"] as? String, let image = ConversationImage(dataURL: url) {
                         images.append(image)
@@ -434,32 +629,38 @@ enum CodexConversionReader {
     }
 
     /// Codex prepends context to the thread as user messages — the
-    /// environment block, AGENTS.md, a loaded skill. They are the harness
-    /// talking, and the target harness writes its own.
+    /// environment block, AGENTS.md, a loaded skill, notifications. They are
+    /// the harness talking, and the target harness writes its own.
     ///
-    /// Only the wrappers Codex is known to write count; anything else that
-    /// merely looks like XML (`<task>…</task>`) is the user's own words.
+    /// Only the wrappers Codex is known to write count, and only when one
+    /// wraps the whole message; anything else that merely looks like XML
+    /// (`<task>…</task>`) is the user's own words.
     static func isInjectedContext(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("# AGENTS.md instructions") { return true }
-        return codexContextTags.contains { tag in
-            trimmed.hasPrefix("<\(tag)>") && trimmed.hasSuffix("</\(tag)>")
-        }
+        guard trimmed.hasPrefix("<"), let close = trimmed.firstIndex(of: ">") else { return false }
+        let tag = String(trimmed[trimmed.index(after: trimmed.startIndex)..<close])
+        guard trimmed.hasSuffix("</\(tag)>") else { return false }
+        return codexContextTags.contains(tag) || codexContextTagPrefixes.contains { tag.hasPrefix($0) }
     }
 
-    /// Wrapper tags Codex writes into the user role on its own: read off the
-    /// key structure of local rollouts (tag names only), plus
-    /// `user_instructions`, the older name of the AGENTS.md block. A reply
-    /// the user typed (`send_user_message_question_reply`) is not here.
-    static let codexContextTags = [
-        "environment_context",
-        "user_instructions",
-        "turn_aborted",
-        "skill",
-        "guardian_tool_descriptions",
-        "recommended_plugins",
-        "external_codex_apps_open_page"
+    /// Wrapper tags Codex writes into the user role on its own. Each was
+    /// seen wrapping whole user messages in local rollouts (tag names and
+    /// counts only) or appears as a literal wrapper in the codex 0.172
+    /// binary; `user_instructions` is the older AGENTS.md block. Not here:
+    /// `send_user_message_question_reply` (the user's own answer) and
+    /// `user_shell_command` (the user's `!` command, carried as a summary).
+    static let codexContextTags: Set<String> = [
+        "environment_context", "user_instructions", "turn_aborted", "skill",
+        "heartbeat", "subagent_notification", "agent_message_board_notification",
+        "guardian_tool_descriptions", "guardian_context_omission", "guardian_sync_review",
+        "node_repl_review_evidence", "recommended_plugins", "external_codex_apps_open_page",
+        "collaboration_mode", "model_switch", "personality_spec", "realtime_conversation",
+        "permissions instructions", "apps_instructions", "skills_instructions", "plugins_instructions"
     ]
+
+    /// `external_codex_apps_selected_page_part_1_of_1` and its siblings.
+    static let codexContextTagPrefixes = ["external_codex_apps_selected_page"]
 
     static func shellKind(name: String, arguments: String) -> ConversationItem.Kind? {
         guard ["exec_command", "shell", "shell_command", "container.exec"].contains(name),
@@ -487,6 +688,21 @@ enum CodexConversionReader {
             return argv[2]
         }
         return argv.map(SessionResumeCommandBuilder.posixSingleQuoted).joined(separator: " ")
+    }
+
+    /// A tool output's text and whether it failed. The failure is read by
+    /// `CodexToolOutput.classify` from the raw form — the JSON wrapper's
+    /// `metadata.exit_code`, an `Exit code:` / `Process exited with code`
+    /// header, `Script failed` — and a non-zero exit code is kept in the
+    /// text when unwrapping would otherwise drop it.
+    static func toolResult(_ value: Any?) -> (text: String, isError: Bool) {
+        let raw = (value as? String) ?? ConversionJSON.text(value)
+        let classified = CodexToolOutput.classify(raw)
+        var text = outputText(value)
+        if let exit = classified.exitCode, exit != 0, !text.hasPrefix("Exit code") {
+            text = "Exit code: \(exit)\n" + text
+        }
+        return (text, classified.isError)
     }
 
     static func outputText(_ value: Any?) -> String {
@@ -595,14 +811,15 @@ enum CodexRolloutWriter {
                     "type": "function_call", "name": "exec_command",
                     "arguments": arguments, "call_id": callID
                 ], at: item.timestamp)
-                let output = item.result.map { SessionConversionLimits.cut($0, to: SessionConversionLimits.resultCharacters) }
+                var output = item.result.map { SessionConversionLimits.cut($0, to: SessionConversionLimits.resultCharacters) }
                     ?? SessionConversionLimits.missingOutput
+                if item.resultIsError { output = SessionConversionLimits.codexFailedOutput(output) }
                 try add("response_item", [
                     "type": "function_call_output", "call_id": callID, "output": output
                 ], at: item.timestamp)
                 stats.toolCallsKept += 1
             case let .otherTool(name, input):
-                try say(SessionConversionLimits.summary(name: name, input: input, output: item.result), at: item.timestamp)
+                try say(SessionConversionLimits.summary(name: name, input: input, output: item.result, isError: item.resultIsError), at: item.timestamp)
                 stats.toolCallsSummarized += 1
             }
         }
@@ -714,7 +931,7 @@ enum ClaudeTranscriptWriter {
             case let .otherTool(name, input):
                 try assistant([
                     "type": "text",
-                    "text": SessionConversionLimits.summary(name: name, input: input, output: item.result)
+                    "text": SessionConversionLimits.summary(name: name, input: input, output: item.result, isError: item.resultIsError)
                 ], stop: "end_turn", at: item.timestamp)
                 stats.toolCallsSummarized += 1
             }
@@ -727,10 +944,15 @@ enum ClaudeTranscriptWriter {
     /// longer than 200 characters in a way this does not reproduce, so
     /// those are refused rather than written where it would not look.
     static func projectFolderName(for cwd: String) -> String? {
-        let name = String(cwd.unicodeScalars.map { scalar -> Character in
-            (scalar.isASCII && (CharacterSet.alphanumerics.contains(scalar))) ? Character(scalar) : "-"
+        // `/[^a-zA-Z0-9]/g` without the `u` flag works on UTF-16 code units:
+        // an emoji outside the BMP is two units, so two dashes.
+        let units = Array(cwd.utf16)
+        guard !units.isEmpty, units.count <= 200 else { return nil }
+        let name = String(units.map { unit -> Character in
+            let isAlphanumeric = (0x30...0x39).contains(unit) || (0x41...0x5A).contains(unit) || (0x61...0x7A).contains(unit)
+            return isAlphanumeric ? Character(Unicode.Scalar(UInt8(unit))) : "-"
         })
-        guard !name.isEmpty, name.count <= 200, name != "-" else { return nil }
+        guard name != "-" else { return nil }
         return name
     }
 }
