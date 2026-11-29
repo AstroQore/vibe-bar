@@ -609,7 +609,13 @@ draws "Not started · starts on first use" where the countdown goes, has no
 pace and no forecast (`UsagePace` / `QuotaPaceForecast` return nil), is left
 out of Upcoming Resets, never triggers an alert, and carries
 `notStarted: true` in MCP `quota.get`. `resetAt` keeps what the provider
-reported. Vibe Bar never sends a request to start a window.
+reported; **every surface that draws a reset countdown or reset time reads
+`QuotaBucket.countdownResetAt`** (nil for a window not started) — the cards
+through `QuotaWindowStart.caption`, the mini window's layouts and canvas, the
+Resets page and the compact rows through the App's `QuotaCountdownText`
+(short "Not started"), menu-bar snapshots (reset fields and pace drop out),
+and e-ink rows. A new countdown call site reads that property, never
+`resetAt`. Vibe Bar never sends a request to start a window.
 
 ### Whole-window estimates
 
@@ -635,7 +641,11 @@ is an enum — under 5% used, at 100% (later calls may be paid from credits),
 without a window start, for a window not started, without attribution,
 when the ledger does not reach back to the window start (it began later, or
 the start falls in days already folded into daily rollups), with nothing
-attributed in the window, in privacy mode, or without a ledger.
+attributed in the window, when another account of the same provider had a
+window overlapping this one and was read during it (`multipleAccounts` — the
+ledger has no account dimension, so one Mac's usage would be counted against
+every account's window), in privacy mode, or without a ledger. With a single
+account in use the estimate is unaffected.
 
 The query (`UsageEventLedger.quotaWindowUsage`) is a range scan of
 `usage_events_tool_ts_idx` for one tool and one window plus two `MIN`

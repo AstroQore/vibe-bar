@@ -128,7 +128,7 @@ public struct MCPQuotaBucketDTO: Codable, Equatable, Sendable {
 /// (`localLedgerLowerBound`), and, when no figure is given, why
 /// (`unreliableReason`: `lowUsage`, `limitReached`, `windowStartUnknown`,
 /// `notStarted`, `attributionUnknown`, `ledgerCoverage`, `noAttributedUsage`,
-/// `privacyMode`, `ledgerUnavailable`).
+/// `multipleAccounts`, `privacyMode`, `ledgerUnavailable`).
 public struct MCPQuotaCapacityEstimateDTO: Codable, Equatable, Sendable {
     public let tokens: Int64?
     public let costUSD: Double?

@@ -51,6 +51,14 @@ public struct QuotaBucket: Codable, Identifiable, Hashable, Sendable {
     /// moment of the read — which is kept as reported but never drawn.
     public var notStarted: Bool
 
+    /// The reset a countdown may be drawn to: `resetAt`, except for a window
+    /// that has not started, where the provider's quote ("a whole window from
+    /// now", Codex) is no deadline at all. Every surface that formats a reset
+    /// countdown or a reset time reads this rather than `resetAt` — cards,
+    /// mini windows, menu-bar fields, the Resets page, e-ink rows — so a
+    /// not-started window cannot leak a countdown anywhere.
+    public var countdownResetAt: Date? { notStarted ? nil : resetAt }
+
     public var hasPercentage: Bool { quantity.map { $0.usedPercent != nil } ?? true }
     public var supportsForecast: Bool { hasPercentage }
 

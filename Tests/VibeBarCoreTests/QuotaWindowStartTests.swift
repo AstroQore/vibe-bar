@@ -161,4 +161,31 @@ final class QuotaWindowStartTests: XCTestCase {
         XCTAssertEqual(dto.capacityEstimate?.basis, "localLedgerLowerBound")
         XCTAssertTrue(try keys(dto).isSuperset(of: ["notStarted", "capacityEstimate"]))
     }
+
+    // MARK: - One countdown source
+
+    func testCountdownResetAtHidesTheQuotedResetOfANotStartedWindow() {
+        let reset = now.addingTimeInterval(18_000)
+        let unstarted = QuotaBucket(id: "five_hour", title: "5 Hours", shortLabel: "5h", usedPercent: 0,
+                                    resetAt: reset, rawWindowSeconds: 18_000, notStarted: true)
+        XCTAssertNil(unstarted.countdownResetAt)
+        XCTAssertEqual(unstarted.resetAt, reset, "the reported value is kept")
+        var running = unstarted
+        running.notStarted = false
+        XCTAssertEqual(running.countdownResetAt, reset)
+    }
+
+    func testMenuBarResetFieldsDropOutForANotStartedWindow() {
+        let unstarted = QuotaBucket(id: "five_hour", title: "5 Hours", shortLabel: "5h", usedPercent: 0,
+                                    resetAt: now.addingTimeInterval(18_000), rawWindowSeconds: 18_000, notStarted: true)
+        // As `MenuBarStripView` builds it.
+        let snapshot = MenuBarQuotaSnapshot(
+            fieldId: "codex.five_hour", tool: .codex, label: "5h", usedPercent: 0, displayPercent: 100,
+            resetAt: unstarted.countdownResetAt, rawWindowSeconds: unstarted.rawWindowSeconds
+        )
+        for metric in [MenuBarQuotaMetric.resetsIn, .resetAt, .pace] {
+            XCTAssertNil(MenuBarComposition.value(of: metric, in: snapshot, displayMode: .remaining,
+                                                  resetFormat: .default, now: now), "\(metric)")
+        }
+    }
 }

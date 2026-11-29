@@ -112,7 +112,7 @@ public enum QuotaWindowStart {
     /// shows a countdown, whatever reset the provider quoted for it.
     public static func caption(for bucket: QuotaBucket, now: Date) -> Caption {
         if bucket.notStarted { return .notStarted }
-        guard let status = ResetCountdownFormatter.resetStatus(resetAt: bucket.resetAt, now: now) else {
+        guard let status = ResetCountdownFormatter.resetStatus(resetAt: bucket.countdownResetAt, now: now) else {
             return .none
         }
         return .reset(status)

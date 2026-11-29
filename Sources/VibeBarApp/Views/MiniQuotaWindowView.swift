@@ -988,7 +988,7 @@ private struct MiniBranchRingCell: View {
     }
 
     private func resetText(now: Date) -> String {
-        ResetCountdownFormatter.string(from: cell.bucket.resetAt, now: now) ?? "—"
+        QuotaCountdownText.compact(for: cell.bucket, now: now) ?? "—"
     }
 
     private func paceLine(pace: UsagePace?, now: Date) -> String {
@@ -1095,11 +1095,7 @@ private struct MiniRingCell: View {
     }
 
     private func resetText(now: Date) -> String {
-        guard let bucket = cell.bucket else { return "—" }
-        if let s = ResetCountdownFormatter.string(from: bucket.resetAt, now: now) {
-            return s
-        }
-        return "—"
+        QuotaCountdownText.compact(for: cell.bucket, now: now) ?? "—"
     }
 
     /// Pace caption shown beneath the ring:
@@ -1510,8 +1506,7 @@ private struct MiniCompactBarCell: View {
     }
 
     private func resetText(now: Date) -> String {
-        guard let bucket = data.bucket else { return "—" }
-        return ResetCountdownFormatter.string(from: bucket.resetAt, now: now) ?? "—"
+        QuotaCountdownText.compact(for: data.bucket, now: now) ?? "—"
     }
 
     private func compactPaceLine(pace: UsagePace?, now: Date) -> String {

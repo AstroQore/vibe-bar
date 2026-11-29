@@ -13,6 +13,17 @@ import VibeBarCore
 /// with the `L10n` member it names and delete this file. It is deliberately
 /// not in `Scripts/lint_localization.py`'s manifest: every literal in it is
 /// already paired, and the call sites hold no literal.
+/// The compact countdown every tight surface draws for a bucket: the short
+/// "Not started" for a window that has not begun, otherwise the countdown to
+/// `QuotaBucket.countdownResetAt`. Nil when there is no reset to count to.
+enum QuotaCountdownText {
+    static func compact(for bucket: QuotaBucket?, now: Date) -> String? {
+        guard let bucket else { return nil }
+        if bucket.notStarted { return QuotaAlertStrings.notStartedShort }
+        return ResetCountdownFormatter.string(from: bucket.countdownResetAt, now: now)
+    }
+}
+
 enum QuotaAlertStrings {
     private static var isChinese: Bool { AppLocalization.resolvedLanguageCode == "zh-Hans" }
 
@@ -24,6 +35,9 @@ enum QuotaAlertStrings {
 
     /// quota.window.notStarted
     static var notStarted: String { pick("Not started · starts on first use", "未开始 · 首次使用后开始计时") }
+    /// quota.window.notStartedShort — the mini window's and other tight
+    /// surfaces' form of `notStarted`.
+    static var notStartedShort: String { pick("Not started", "未开始") }
     /// quota.window.notStartedHelp
     static var notStartedHelp: String {
         pick(

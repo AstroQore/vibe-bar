@@ -1577,12 +1577,25 @@ extension AppEnvironment {
         let revision = await ledger?.contentRevision() ?? 0
         var next: [SubscriptionHistoryKey: QuotaCapacityEstimate] = [:]
         var cache: [SubscriptionHistoryKey: CapacityUsageEntry] = [:]
-        for account in accountStore.accounts {
-            guard let quota = quotaService.cachedQuota(for: account.id) else { continue }
+        let quotas = accountStore.accounts.compactMap { quotaService.cachedQuota(for: $0.id) }
+        for quota in quotas {
             for bucket in quota.buckets
             where QuotaCapacityAttributionTable.attribution(tool: quota.tool, bucketId: bucket.id) != nil {
                 let key = SubscriptionHistoryKey(accountId: quota.accountId, bucketId: bucket.id)
-                switch QuotaCapacityEstimator.preflight(tool: quota.tool, bucket: bucket, privacyMode: privacy) {
+                // The ledger has no account dimension: with a second account
+                // of the same provider in use during this window, its usage
+                // would be counted against both.
+                let shared = QuotaCapacityEstimator.windowStart(for: bucket).flatMap { start in
+                    bucket.resetAt.map { end in
+                        QuotaCapacityEstimator.hasOverlappingAccount(
+                            accountId: quota.accountId, tool: quota.tool,
+                            windowStart: start, windowEnd: end, accounts: quotas
+                        )
+                    }
+                } ?? false
+                switch QuotaCapacityEstimator.preflight(
+                    tool: quota.tool, bucket: bucket, privacyMode: privacy, sharedWithOtherAccount: shared
+                ) {
                 case .settled(let estimate):
                     next[key] = estimate
                 case let .query(attribution, windowStart):
@@ -1600,7 +1613,8 @@ extension AppEnvironment {
                     }
                     cache[key] = entry
                     next[key] = QuotaCapacityEstimator.estimate(
-                        tool: quota.tool, bucket: bucket, usage: entry?.usage, privacyMode: privacy
+                        tool: quota.tool, bucket: bucket, usage: entry?.usage, privacyMode: privacy,
+                        sharedWithOtherAccount: shared
                     )
                 }
             }

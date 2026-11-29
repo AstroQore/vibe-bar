@@ -119,6 +119,11 @@ public struct QuotaCapacityEstimate: Sendable, Equatable {
         case ledgerCoverage
         /// Nothing attributed was used in the window on this Mac.
         case noAttributedUsage
+        /// Another account of the same provider had a window overlapping this
+        /// one and was read during it. The ledger has no account dimension,
+        /// so this Mac's usage cannot be split between them, and counting
+        /// all of it against each would overstate every window.
+        case multipleAccounts
         /// Privacy mode clears derived spend data.
         case privacyMode
         /// The ledger is not open or the query failed.
@@ -169,10 +174,35 @@ public enum QuotaCapacityEstimator {
         case settled(QuotaCapacityEstimate)
     }
 
+    /// Whether an account other than `accountId`, of the same quota tool, had
+    /// a running window overlapping `[windowStart, windowEnd)` and a reading
+    /// taken inside it — i.e. was in use alongside this one. An account with
+    /// no running window (none reported, or only windows not started) or
+    /// read only outside this window does not count.
+    public static func hasOverlappingAccount(
+        accountId: String,
+        tool: ToolType,
+        windowStart: Date,
+        windowEnd: Date,
+        accounts: [AccountQuota]
+    ) -> Bool {
+        accounts.contains { other in
+            guard other.accountId != accountId, other.tool == tool,
+                  other.queriedAt >= windowStart, other.queriedAt <= windowEnd
+            else { return false }
+            return other.buckets.contains { bucket in
+                guard !bucket.notStarted, let start = Self.windowStart(for: bucket), let end = bucket.resetAt
+                else { return false }
+                return start < windowEnd && end > windowStart
+            }
+        }
+    }
+
     public static func preflight(
         tool: ToolType,
         bucket: QuotaBucket,
-        privacyMode: Bool
+        privacyMode: Bool,
+        sharedWithOtherAccount: Bool = false
     ) -> Preflight {
         let used = bucket.usedPercent
         if privacyMode { return .settled(.unreliable(.privacyMode, usedPercent: used)) }
@@ -185,6 +215,9 @@ public enum QuotaCapacityEstimator {
         }
         if used < minimumUsedPercent { return .settled(.unreliable(.lowUsage, usedPercent: used, windowStart: start)) }
         if used >= 100 { return .settled(.unreliable(.limitReached, usedPercent: used, windowStart: start)) }
+        if sharedWithOtherAccount {
+            return .settled(.unreliable(.multipleAccounts, usedPercent: used, windowStart: start))
+        }
         return .query(attribution, windowStart: start)
     }
 
@@ -193,10 +226,12 @@ public enum QuotaCapacityEstimator {
         tool: ToolType,
         bucket: QuotaBucket,
         usage: QuotaWindowLedgerUsage?,
-        privacyMode: Bool
+        privacyMode: Bool,
+        sharedWithOtherAccount: Bool = false
     ) -> QuotaCapacityEstimate {
         let start: Date
-        switch preflight(tool: tool, bucket: bucket, privacyMode: privacyMode) {
+        switch preflight(tool: tool, bucket: bucket, privacyMode: privacyMode,
+                         sharedWithOtherAccount: sharedWithOtherAccount) {
         case .settled(let estimate): return estimate
         case .query(_, let windowStart): start = windowStart
         }

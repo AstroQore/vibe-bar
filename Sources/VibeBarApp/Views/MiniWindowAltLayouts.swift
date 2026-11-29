@@ -322,7 +322,7 @@ struct MiniLedgerLayout: View {
                 .font(.system(size: 10.5, weight: .bold, design: .rounded).monospacedDigit())
                 .foregroundStyle(color)
                 .frame(width: 34, alignment: .trailing)
-            Text(ResetCountdownFormatter.string(from: entry.bucket.resetAt, now: now) ?? "—")
+            Text(QuotaCountdownText.compact(for: entry.bucket, now: now) ?? "—")
                 .font(.system(size: 8.5, design: .rounded).monospacedDigit())
                 .foregroundStyle(.tertiary)
                 .lineLimit(1)
@@ -812,7 +812,8 @@ struct MiniFocusLayout: View {
     }
 
     private func resetLine(_ entry: MiniEntry, now: Date) -> String {
-        guard let countdown = ResetCountdownFormatter.string(from: entry.bucket.resetAt, now: now) else {
+        if entry.bucket.notStarted { return QuotaAlertStrings.notStartedShort }
+        guard let countdown = ResetCountdownFormatter.string(from: entry.bucket.countdownResetAt, now: now) else {
             return " "
         }
         return L10n.Quota.Mini.resets(countdown: countdown)
@@ -851,7 +852,7 @@ struct MiniRailLayout: View {
     /// folds accounts away, and the pair (tool, bucket) is unique here.
     private func events(now: Date) -> [UpcomingResetEvent] {
         entries.compactMap { entry -> UpcomingResetEvent? in
-            guard let resetAt = entry.bucket.resetAt,
+            guard let resetAt = entry.bucket.countdownResetAt,
                   resetAt > now,
                   resetAt.timeIntervalSince(now) <= MiniRailMetrics.horizonDays * 86_400,
                   entry.bucket.usedPercent >= 1

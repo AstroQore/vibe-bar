@@ -163,4 +163,56 @@ final class QuotaCapacityEstimatorTests: XCTestCase {
         XCTAssertEqual(otherTool.requests, 0)
         XCTAssertNil(otherTool.earliestUsageAt)
     }
+
+    // MARK: - Several accounts of one provider
+
+    private func account(_ id: String, tool: ToolType = .codex, buckets: [QuotaBucket], queriedAt: Date? = nil) -> AccountQuota {
+        AccountQuota(accountId: id, tool: tool, buckets: buckets, queriedAt: queriedAt ?? reset.addingTimeInterval(-3_600))
+    }
+
+    private func shared(_ id: String, among accounts: [AccountQuota], bucket b: QuotaBucket? = nil) -> Bool {
+        let target = b ?? bucket()
+        return QuotaCapacityEstimator.hasOverlappingAccount(
+            accountId: id, tool: .codex,
+            windowStart: QuotaCapacityEstimator.windowStart(for: target)!, windowEnd: target.resetAt!,
+            accounts: accounts
+        )
+    }
+
+    func testSingleAccountStillEstimates() {
+        let accounts = [account("a", buckets: [bucket()])]
+        let isShared = shared("a", among: accounts)
+        XCTAssertFalse(isShared)
+        XCTAssertTrue(QuotaCapacityEstimator.estimate(tool: .codex, bucket: bucket(), usage: usage(),
+                                                      privacyMode: false, sharedWithOtherAccount: isShared).isReliable)
+    }
+
+    func testTwoAccountsWithOverlappingWindowsBothGetNoEstimate() {
+        let other = bucket(resetAt: reset.addingTimeInterval(2 * 86_400))
+        let accounts = [account("a", buckets: [bucket()]), account("b", buckets: [other])]
+        XCTAssertTrue(shared("a", among: accounts))
+        XCTAssertTrue(shared("b", among: accounts, bucket: other))
+        let estimate = QuotaCapacityEstimator.estimate(tool: .codex, bucket: bucket(), usage: usage(),
+                                                       privacyMode: false, sharedWithOtherAccount: true)
+        XCTAssertEqual(estimate.unreliableReason, .multipleAccounts)
+        XCTAssertNil(estimate.tokens)
+    }
+
+    func testAnotherAccountWithoutARunningWindowDoesNotCount() {
+        let unstarted = QuotaBucket(id: "weekly", title: "Weekly", shortLabel: "w", usedPercent: 0,
+                                    resetAt: reset, rawWindowSeconds: 604_800, notStarted: true)
+        let noReset = QuotaBucket(id: "weekly", title: "Weekly", shortLabel: "w", usedPercent: 0,
+                                  rawWindowSeconds: 604_800)
+        let disjoint = bucket(resetAt: start.addingTimeInterval(-3_600))
+        XCTAssertFalse(shared("a", among: [account("a", buckets: [bucket()]), account("b", buckets: [unstarted])]))
+        XCTAssertFalse(shared("a", among: [account("a", buckets: [bucket()]), account("b", buckets: [noReset])]))
+        XCTAssertFalse(shared("a", among: [account("a", buckets: [bucket()]), account("b", buckets: [])]))
+        XCTAssertFalse(shared("a", among: [account("a", buckets: [bucket()]),
+                                           account("b", buckets: [disjoint], queriedAt: start.addingTimeInterval(-7_200))]))
+        // Read before this window began: not in use alongside it.
+        XCTAssertFalse(shared("a", among: [account("a", buckets: [bucket()]),
+                                           account("b", buckets: [bucket()], queriedAt: start.addingTimeInterval(-60))]))
+        // Another provider's account never counts.
+        XCTAssertFalse(shared("a", among: [account("a", buckets: [bucket()]), account("b", tool: .claude, buckets: [bucket()])]))
+    }
 }
