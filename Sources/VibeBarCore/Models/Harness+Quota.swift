@@ -17,7 +17,13 @@ extension Harness {
     /// The `ToolType` whose quota this harness consumes. Usage rows are still
     /// stored under this tool, so the harness dimension refines the existing
     /// per-tool ledger rather than replacing it.
-    public var quotaTool: ToolType {
+    ///
+    /// `nil` for a **session-only** harness: one Vibe Bar lists sessions for
+    /// but tracks no quota of. DeepSeek Harness, OpenCode, WorkBuddy and
+    /// CodeBuddy Code run whatever model or plan the user points them at, so
+    /// claiming one SubProvider's quota for them would be a guess. They have
+    /// a company (`companyName`) but no place on the quota axis.
+    public var quotaTool: ToolType? {
         switch self {
         case .codex, .chatgptWork:      .codex
         case .claudeCode, .claudeCowork: .claude
@@ -36,18 +42,34 @@ extension Harness {
         case .museAgent:                .museAgent
         case .devin:                    .devin
         case .mistralVibe:              .mistralVibe
+        case .deepSeekHarness, .openCode, .workBuddy, .codeBuddy:
+            nil
         }
     }
 
+    /// Whether Vibe Bar tracks a quota for this harness at all. A
+    /// session-only harness appears on the Sessions page and in the MCP
+    /// session tools, never on a quota, usage or cost surface.
+    public var isSessionOnly: Bool { quotaTool == nil }
+
     /// L1 company representative — the same one the quota chips filter by, so
     /// a harness row and a company chip always agree on the brand.
-    public var company: ToolType {
-        quotaTool.coreProviderRepresentative ?? quotaTool
+    /// `nil` for a session-only harness, whose company has no `ToolType`.
+    public var company: ToolType? {
+        quotaTool.map { $0.coreProviderRepresentative ?? $0 }
     }
 
-    /// L1 company name, e.g. "OpenAI" / "Google AI".
+    /// L1 company name, e.g. "OpenAI" / "Google AI". A session-only harness
+    /// still names its maker, spelled the way `ProviderHierarchyCatalog`
+    /// spells the same company where it has a quota entry (Tencent, OpenCode).
     public var companyName: String {
-        company.vendorName
+        if let company { return company.vendorName }
+        switch self {
+        case .deepSeekHarness:       return "DeepSeek"
+        case .openCode:              return ProviderHierarchyCatalog.openCodeGo.vendor
+        case .workBuddy, .codeBuddy: return ProviderHierarchyCatalog.tencentHunyuan.vendor
+        default:                     return displayName
+        }
     }
 
     /// The harness a tool's events belong to when nothing more specific was

@@ -461,13 +461,17 @@ private struct SessionConversationHeader: View {
     }
 
     private var kind: SessionStructureKind? {
-        let kind = conversation.stats?.kind ?? (ClaudeSubagentFiles.isSubagentSummary(summary) ? .subagent : nil)
+        let isKitChild = ClaudeSubagentFiles.isSubagentSummary(summary) || summary.parentSessionID != nil
+        let kind = conversation.stats?.kind ?? (isKitChild ? .subagent : nil)
         return kind == .interactive ? nil : kind
     }
 
     private var providerLine: String {
+        // A sub-agent's `subagent:<parent id>` variant is a link, not a
+        // flavour: the kind badge already says what the row is.
         guard let variant = summary.providerVariant, !variant.isEmpty,
-              !ClaudeSubagentFiles.isSubagentSummary(summary)
+              !ClaudeSubagentFiles.isSubagentSummary(summary),
+              summary.parentSessionID == nil
         else { return summary.effectiveHarness.displayName }
         return "\(summary.effectiveHarness.displayName) · \(variant)"
     }

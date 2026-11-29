@@ -2278,8 +2278,8 @@ public enum CostUsageScanner {
     //   - field 5: this request's own cache read (not a running pool)
     //   - field 9: the reasoning part of field 3
     //   - field 10: the visible part of field 3 (9 + 10 = 3)
-    // The reader's names for 5 and 10 (`cumulativeCacheReadTokens`,
-    // `toolTokens`) predate this reading; see `antigravityEvents(fromDB:)`.
+    // The reader names 5 and 10 `cacheReadTokens` and
+    // `visibleOutputTokens`; see `antigravityEvents(fromDB:)`.
     // Model id lives at path `1.19`, timestamp at `1.9.4` (sec + nanos).
     //
     // `.pb` is an encrypted / opaque container we can't decode offline
@@ -2593,11 +2593,11 @@ public enum CostUsageScanner {
     /// - field 2 (`inputTokens`) is the fresh prompt: the cache read is
     ///   already taken out of it, so it is `input` as it stands.
     /// - field 3 (`outputTokens`) is the whole output, thinking included;
-    ///   field 9 (`thoughtsTokens`) is its reasoning part and field 10
-    ///   (`toolTokens`, despite the name) its visible part, so 9 + 10 = 3.
+    ///   field 9 (`reasoningTokens`) is its reasoning part and field 10
+    ///   (`visibleOutputTokens`) its visible part, so 9 + 10 = 3.
     ///   They are a split of field 3, never added to it; only a record whose
     ///   field 3 is missing falls back to their sum.
-    /// - field 5 (`cumulativeCacheReadTokens`, despite the name) is this
+    /// - field 5 (`cacheReadTokens`) is this
     ///   request's own cache read — it falls back to 0 within a
     ///   conversation — so it is taken per request as it stands.
     ///
@@ -2611,7 +2611,7 @@ public enum CostUsageScanner {
         var parsed: [CostUsageScanCache.ParsedEvent] = []
         parsed.reserveCapacity(turns.count)
         for turn in turns {
-            let cacheReadThisTurn = max(0, turn.cumulativeCacheReadTokens)
+            let cacheReadThisTurn = max(0, turn.cacheReadTokens)
             let input = max(0, turn.inputTokens)
             let output = antigravityOutputTokens(turn)
             guard input > 0 || output > 0 || cacheReadThisTurn > 0 else { continue }
@@ -2641,7 +2641,7 @@ public enum CostUsageScanner {
     static func antigravityOutputTokens(_ turn: AntigravitySessionReader.Turn) -> Int {
         let total = max(0, turn.outputTokens)
         if total > 0 { return total }
-        return max(0, turn.thoughtsTokens) + max(0, turn.toolTokens)
+        return max(0, turn.reasoningTokens) + max(0, turn.visibleOutputTokens)
     }
 
     /// Convert RPC-fetched turns into cache events. The RPC exposes no

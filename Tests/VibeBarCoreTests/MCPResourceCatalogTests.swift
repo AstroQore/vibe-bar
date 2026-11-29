@@ -18,7 +18,13 @@ final class MCPResourceCatalogTests: XCTestCase {
                 "The naming spec never mentions the harness key '\(harness.rawValue)'."
             )
         }
-        XCTAssertEqual(Harness.allCases.count, 13, "A new harness needs a row in the evidence table.")
+        XCTAssertEqual(Harness.allCases.count, 17, "A new harness needs a row in the evidence table.")
+    }
+
+    func testSessionOnlyHarnessesAreCalledOut() {
+        XCTAssertTrue(spec.contains("**session-only**"))
+        XCTAssertTrue(spec.contains("agent-transcripts"), "Cursor's agent transcripts are local evidence too.")
+        XCTAssertTrue(spec.contains("logs/session/unified"), "Mistral Vibe's unified store is local evidence too.")
     }
 
     func testEveryL1CompanyAppears() {

@@ -105,8 +105,9 @@ enum UsageDashboardFormat {
 }
 
 extension Harness {
-    /// The harness's company colour: one table, `Theme.providerAccent`.
-    var usageTint: Color { Theme.providerAccent(for: company) }
+    /// The harness's company colour: one table, `Theme.providerAccent`
+    /// (by way of `Theme.harnessAccent` for a session-only harness).
+    var usageTint: Color { company.map(Theme.providerAccent(for:)) ?? Theme.harnessAccent(for: self) }
 }
 
 extension UsageToolCategory {

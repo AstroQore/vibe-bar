@@ -651,9 +651,9 @@ final class SessionListModel {
             let stats = input.listings[row.summary.sourcePath]?.stats
             return SessionThreadTree.Entry(
                 id: row.id,
-                sessionID: row.summary.sessionID,
-                kind: stats?.kind,
-                parentID: stats?.parentID
+                summary: row.summary,
+                structureKind: stats?.kind,
+                structureParentID: stats?.parentID
             )
         }
         let tree = SessionThreadTree(entries: entries, showing: input.showing)

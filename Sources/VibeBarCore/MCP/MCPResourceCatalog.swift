@@ -101,6 +101,11 @@ public enum MCPResourceCatalog {
             )
         }
         lines.append("")
+        lines.append("DeepSeek Harness, OpenCode, WorkBuddy and CodeBuddy Code are **session-only**")
+        lines.append("harnesses: `sessions.list`, `sessions.search` and `sessions.transcript` cover")
+        lines.append("them, but Vibe Bar tracks no quota, usage or cost for them, so they never")
+        lines.append("appear in `usage.*`, `cost.*` or `quota.*` answers.")
+        lines.append("")
         lines.append("Consequences worth stating out loud:")
         lines.append("")
         lines.append("- \"Gemini Web\" is a quota SubProvider with **no** local usage. The")
@@ -138,13 +143,19 @@ public enum MCPResourceCatalog {
         case .geminiCLI:    return "`~/.gemini/tmp/*/chats`, telemetry log"
         case .antigravity:  return "`~/.gemini/antigravity{,-cli,-ide}/conversations`"
         case .grokBuild:    return "`~/.grok/sessions/**/updates.jsonl`"
-        case .cursor:       return "`~/.cursor/chats/**/store.db`; cost from the dashboard"
+        case .cursor:       return "`~/.cursor/chats/**/store.db` and "
+            + "`~/.cursor/projects/*/agent-transcripts`; cost from the dashboard"
         case .grokBot:      return "`~/Library/Application Support/Grok Bot/"
             + "sand-client-persistence`; sessions only, no tokens"
         case .museCode:     return "`~/.local/share/muse/sessions/**/session.jsonl`; API-equivalent cost"
         case .devin:        return "`~/.local/share/devin/cli/sessions.db` (CLI and app share it); API-equivalent cost"
-        case .mistralVibe:  return "`~/.vibe/logs/session/*/meta.json` running totals; API-equivalent cost"
+        case .mistralVibe:  return "`~/.vibe/logs/session/*/meta.json` running totals; API-equivalent cost; "
+            + "Vibe 3.1's `~/.vibe/logs/session/unified` store is sessions only"
         case .museAgent:    return "`~/Library/Caches/ConversationCache/hatch-*.json` (Muse.app); sessions only, no tokens"
+        case .deepSeekHarness: return "`~/.dsh/sessions/<cwd>/<id>/session*.jsonl[.zstd]` (`dsh`); sessions only"
+        case .openCode:     return "`~/.local/share/opencode/opencode.db`; sessions only"
+        case .workBuddy:    return "WorkBuddy's `workbuddy.db` and `projects/**/<id>.jsonl` logs; sessions only"
+        case .codeBuddy:    return "`~/.codebuddy/projects/**/<id>.jsonl` (CodeBuddy Code); sessions only"
         }
     }
 

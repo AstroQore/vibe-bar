@@ -188,7 +188,11 @@ replies and tool calls, grouped by project, filtered by company, harness or
 time. Open one and the transcript is beside it, with a find bar and page
 controls that stay fast on transcripts with tens of thousands of lines;
 **Open** hands the session back to its own CLI (`claude --resume`,
-`codex resume`, `grok --resume`, `agy --conversation`).
+`codex resume`, `grok --resume`, `agy --conversation`, `opencode --session`).
+The list covers Codex, ChatGPT Work, Claude Code, Claude Cowork, Gemini CLI,
+AntiGravity, Grok Build, Cursor, Grok Bot, Muse Code, Muse, Devin, Mistral
+Vibe, DeepSeek Harness, OpenCode, WorkBuddy and CodeBuddy Code; a sub-agent
+session nests under the session that started it.
 
 A session its harness started outside any project — a Codex chat in its
 "Folder for chats outside projects", a Claude Desktop scratch workspace, an
@@ -423,11 +427,12 @@ the room costs more than the pixels it saves.
 | ChatGPT | Codex subscription windows, Spark, Image Generation, Deep Research and estimated Chat-model counts in one card; OpenAI status; [setup](docs/chatgpt-chat.md) | `~/.codex/sessions/**/*.jsonl`; saved cloud Chat history for message counts (Work excluded) |
 | Claude Code / Cowork | 5 Hours, Weekly, per-model weekly, Anthropic status | `~/.claude/projects/**/*.jsonl`, Claude.app's Cowork transcripts |
 | Gemini + AntiGravity | Gemini Web quotas, local AntiGravity language-server quotas | Local Gemini / AntiGravity usage records |
-| Grok + Cursor | Grok quota, Cursor Models and Other Models, Grok Bot weekly, SpaceXAI + Cursor status | Local Grok records, Cursor account usage events; Grok Bot is quota-only |
+| Grok + Cursor | Grok quota, Cursor Models and Other Models, Grok Bot weekly, SpaceXAI + Cursor status | Local Grok records, Cursor account usage events; Cursor sessions from `~/.cursor/chats` and the agent transcripts under `~/.cursor/projects/*/agent-transcripts`; Grok Bot is quota-only |
 | Devin | Cognition's Daily and Weekly windows from the `devin` CLI's plan cache; Devin status | `~/.local/share/devin/cli/sessions.db` (CLI and Devin app), costed by model |
-| Mistral Vibe | Mistral AI's Monthly window from a console.mistral.ai browser session; Mistral status | `~/.vibe/logs/session/*/meta.json`, costed at Mistral's API rates |
+| Mistral Vibe | Mistral AI's Monthly window from a console.mistral.ai browser session; Mistral status | `~/.vibe/logs/session/*/meta.json`, costed at Mistral's API rates; Vibe 3.1's unified store (`~/.vibe/logs/session/unified/`) as read-only sessions |
 | Muse Code | Meta AI's 5 Hours and Weekly windows, read with the `muse` CLI's login once macOS allows it; Meta Model API status | `~/.local/share/muse/sessions/**/session.jsonl` — tokens, costed at Meta's API rates (a subscription has no per-token bill) |
 | Muse | Meta AI's Weekly window and plan from a muse.ai browser session, through the web app's own subscription request (its per-deployment id is found in muse.ai's public scripts and cached); no public status page | Muse.app's cached main chat (`~/Library/Caches/ConversationCache/hatch-*.json`) as read-only sessions — no model or token counts, so no cost |
+| DeepSeek Harness, OpenCode, WorkBuddy, CodeBuddy Code | No quota tracked | Sessions only, read-only: `~/.dsh/sessions` (the `dsh` CLI and app), `~/.local/share/opencode/opencode.db`, `~/.workbuddy` / `~/.workbuddy-ai` / `~/.codebuddy` — no usage or cost yet |
 | Misc providers | Each provider's own coding- or token-plan endpoint | Quota-only unless an adapter exposes local usage |
 
 Provider contracts change without notice. Vibe Bar keeps refresh errors
