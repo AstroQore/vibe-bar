@@ -74,11 +74,16 @@ ignored. The full reasoning and grep recipes live in `AGENTS.md`.
    one-line entitlement edit. The flip side: unsandboxed *is not* a
    license for casual filesystem access — read only the credential /
    cookie / config files you actually need, never write outside
-   `~/.vibebar/`, never log raw secrets. There are exactly five
-   documented exceptions: whole-session deletion through
-   `SessionDeleter`, performed only at the user's explicit request and
-   on the containment / symlink / re-parsed-session-id terms
-   `AGENTS.md` § 5 sets out; the Skills manager, which may write to
+   `~/.vibebar/`, never log raw secrets. There are exactly six
+   documented exceptions: whole-session removal — to the Trash through
+   `SessionTrasher`, or for good through `SessionDeleter` only when the
+   Trash is unavailable and the user then chooses it — performed only at
+   the user's explicit request and on the containment / symlink /
+   re-parsed-session-id terms `AGENTS.md` § 5 sets out; session
+   conversion, which only creates a new Claude Code or Codex session
+   file through `SessionConverter`, strictly below that harness's
+   existing session root, with a new id, never through a symlink, and
+   never replacing an existing file (`RENAME_EXCL`); the Skills manager, which may write to
    `~/.agents/skills/` and the seven managed app skills directories
    and nowhere else, only through `SkillSyncEngine` / `SkillsService`;
    the E-ink displays feature, one of the two paths that write *off*
@@ -101,7 +106,7 @@ ignored. The full reasoning and grep recipes live in `AGENTS.md`.
    inside the resolved vault root, never through a symlink or into a
    dot-folder, never deleting or moving a note; its cache lives in
    `~/.vibebar/memory/`. See `AGENTS.md` § 7 for the full terms of
-   all five. Separately, an OAuth refresh may write the renewed tokens
+   all six. Separately, an OAuth refresh may write the renewed tokens
    back to the CLI's own credential file
    (`~/.codex/auth.json`, `~/.grok/auth.json`) — only through
    `CodexCredentialReader.saveOAuth` / `GrokCredentialsStore.writeRefreshed`
