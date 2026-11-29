@@ -38,9 +38,20 @@ enum UsageTrendMetric: String, CaseIterable, Identifiable {
         }
     }
 
-    /// Tokens and cost can be split by harness; the rest are counts of
-    /// things a harness split would double count (a session, an hour).
-    var canSplitByHarness: Bool { self == .tokens || self == .cost }
+    /// Tokens, cost and requests can be split by harness, model or project;
+    /// the rest are counts of things a split would double count (a session,
+    /// an hour) or one side of the token flow.
+    var canSplit: Bool { usageMetric != nil }
+
+    /// The amount a split reads, for the splittable metrics.
+    var usageMetric: UsageMetric? {
+        switch self {
+        case .tokens: .tokens
+        case .cost: .cost
+        case .requests: .requests
+        case .output, .sessions, .active: nil
+        }
+    }
 
     func format(_ value: Double) -> String {
         switch self {
@@ -51,17 +62,31 @@ enum UsageTrendMetric: String, CaseIterable, Identifiable {
     }
 }
 
-/// How the bars are split: input under output, or one band per harness.
+/// How the bars are split: input under output (one band for the metrics
+/// without a flow), or one band per harness, model or project.
 enum UsageTrendSplit: String, CaseIterable, Identifiable {
     case flow
     case harness
+    case model
+    case project
 
     var id: String { rawValue }
 
-    var title: String {
+    func title(for metric: UsageTrendMetric) -> String {
         switch self {
-        case .flow: L10n.Workbench.Usage.Trend.splitFlow
+        case .flow: metric == .tokens ? L10n.Workbench.Usage.Trend.splitFlow : UsagePageStrings.trendSplitNone
         case .harness: L10n.Usage.Table.Column.harness
+        case .model: L10n.Usage.Table.Column.model
+        case .project: L10n.Workbench.Usage.Filter.project
+        }
+    }
+
+    /// The split that needs an on-demand read.
+    var dimension: UsageTrendDimension? {
+        switch self {
+        case .flow, .harness: nil
+        case .model: .model
+        case .project: .project
         }
     }
 }
@@ -92,10 +117,29 @@ struct UsageTrendPlan: Equatable {
 
     init() {}
 
-    init(trend: UsageDashboardSnapshot.Trend, metric: UsageTrendMetric, split: UsageTrendSplit) {
+    /// Bands for a model or project split. A palette rather than brand
+    /// tints: these keys have no colour of their own.
+    static let seriesTints: [Color] = [WorkbenchPorcelain.accent, .teal, .orange, .purple, .pink, .green]
+
+    init(
+        trend: UsageDashboardSnapshot.Trend,
+        metric: UsageTrendMetric,
+        split: UsageTrendSplit,
+        breakdown: UsageTrendBreakdown? = nil,
+        current: UsageTrendBreakdown.Validity? = nil
+    ) {
         let points = trend.points
+        // A split is drawn only while its stacks add up to these bars under
+        // the same filters; otherwise the unsplit bars stand in until the
+        // re-read lands (`UsageTrendBreakdown.isDrawable`).
+        if let amount = metric.usageMetric, let dimension = split.dimension,
+           let breakdown, let current,
+           breakdown.isDrawable(over: trend, current: current, dimension: dimension, metric: amount) {
+            self = Self.split(trend: trend, metric: metric, breakdown: breakdown, amount: amount)
+            return
+        }
         starts = points.map(\.start)
-        let bySplit = split == .harness && metric.canSplitByHarness
+        let bySplit = split == .harness && metric.canSplit
         // The heaviest harnesses over the whole range keep their own band;
         // the rest fold into one, so a bar never stacks more than seven.
         var keep: [Harness] = []
@@ -103,7 +147,7 @@ struct UsageTrendPlan: Equatable {
             var totals: [Harness: Int64] = [:]
             for point in points {
                 for value in point.byHarness {
-                    totals[value.harness, default: 0] += metric == .cost ? value.costMicros : value.tokens
+                    totals[value.harness, default: 0] += Self.harnessAmount(value, metric)
                 }
             }
             keep = totals.filter { $0.value > 0 }
@@ -122,7 +166,7 @@ struct UsageTrendPlan: Equatable {
             if bySplit {
                 var other: Double = 0
                 for value in point.byHarness {
-                    let amount = Double(metric == .cost ? value.costMicros : value.tokens)
+                    let amount = Double(Self.harnessAmount(value, metric))
                     if let shade = shadeByHarness[value.harness] {
                         bar.append(UsageTrendSegment(
                             start: point.start, key: value.harness.rawValue, label: value.harness.displayName,
@@ -182,6 +226,73 @@ struct UsageTrendPlan: Equatable {
         case .active: subtitle = L10n.Workbench.Usage.Count.activeHours(count: points.reduce(0) { $0 + $1.activeHours })
         }
     }
+
+    private static func harnessAmount(_ value: UsageDashboardSnapshot.HarnessValue, _ metric: UsageTrendMetric) -> Int64 {
+        switch metric {
+        case .cost: value.costMicros
+        case .requests: Int64(value.requests)
+        default: value.tokens
+        }
+    }
+
+    /// One band per breakdown series, the remainder last in grey.
+    private static func split(
+        trend: UsageDashboardSnapshot.Trend,
+        metric: UsageTrendMetric,
+        breakdown: UsageTrendBreakdown,
+        amount: UsageMetric
+    ) -> UsageTrendPlan {
+        var plan = UsageTrendPlan()
+        plan.fillSplit(trend: trend, metric: metric, breakdown: breakdown, amount: amount)
+        return plan
+    }
+
+    private mutating func fillSplit(
+        trend: UsageDashboardSnapshot.Trend,
+        metric: UsageTrendMetric,
+        breakdown: UsageTrendBreakdown,
+        amount: UsageMetric
+    ) {
+        starts = breakdown.starts
+        let remainderLabel = breakdown.dimension == .project ? UsagePageStrings.trendOtherProjects : L10n.Usage.Mix.other
+        for (index, point) in trend.points.enumerated() {
+            var bar: [UsageTrendSegment] = []
+            for (rank, series) in breakdown.series.enumerated() where series.values.indices.contains(index) {
+                bar.append(UsageTrendSegment(
+                    start: point.start,
+                    key: series.id,
+                    label: series.isRemainder ? remainderLabel : series.title,
+                    value: series.values[index].amount(amount),
+                    tint: series.isRemainder
+                        ? .gray.opacity(0.55)
+                        : Self.seriesTints[rank % Self.seriesTints.count].opacity(0.85)
+                ))
+            }
+            parts.append(bar)
+            segments.append(contentsOf: bar.filter { $0.value > 0 })
+        }
+        isEmpty = segments.isEmpty
+        legend = breakdown.series.enumerated().compactMap { rank, series in
+            guard let first = trend.points.first else { return nil }
+            return UsageTrendSegment(
+                start: first.start,
+                key: series.id,
+                label: series.isRemainder ? remainderLabel : series.title,
+                value: 0,
+                tint: series.isRemainder ? .gray.opacity(0.55) : Self.seriesTints[rank % Self.seriesTints.count].opacity(0.85)
+            )
+        }
+        let total = trend.points.reduce(0.0) { sum, point in
+            switch amount {
+            case .tokens: sum + Double(point.totalTokens)
+            case .cost: sum + Double(point.costMicros)
+            case .requests: sum + Double(point.requests)
+            }
+        }
+        subtitle = amount == .requests
+            ? L10n.Usage.requestCount(count: AppLocale.number(Int(total)))
+            : metric.format(total)
+    }
 }
 
 /// The trend card: one metric at a time, hourly for Today, daily up to 120
@@ -195,6 +306,14 @@ struct UsageTrendPlan: Equatable {
 struct UsageTrendChartView: View, Equatable {
     let density: Theme.Density
     let trend: UsageDashboardSnapshot.Trend
+    /// The model or project split, once read; `nil` otherwise.
+    var breakdown: UsageTrendBreakdown?
+    /// What the bars on screen were read from; a breakdown is drawn only
+    /// when it was read from the same (`UsageTrendBreakdown.isCurrent`).
+    var breakdownValidity: UsageTrendBreakdown.Validity?
+    var isLoadingBreakdown = false
+    /// The split or metric changed: what to read on demand, if anything.
+    var onSplitChange: (UsageTrendDimension?, UsageMetric?) -> Void = { _, _ in }
 
     @State private var metric: UsageTrendMetric = .tokens
     @State private var split: UsageTrendSplit = .flow
@@ -202,6 +321,8 @@ struct UsageTrendChartView: View, Equatable {
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.density == rhs.density && lhs.trend == rhs.trend
+            && lhs.breakdown == rhs.breakdown && lhs.breakdownValidity == rhs.breakdownValidity
+            && lhs.isLoadingBreakdown == rhs.isLoadingBreakdown
     }
 
     private var title: String {
@@ -215,12 +336,17 @@ struct UsageTrendChartView: View, Equatable {
         CardShell(density: density, spacing: 12) {
             UsageCardHeader(density: density, title: title, subtitle: plan.subtitle) {
                 HStack(spacing: 8) {
-                    if metric.canSplitByHarness {
+                    if split.dimension != nil, isLoadingBreakdown {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .help(UsagePageStrings.trendSplitLoading)
+                    }
+                    if metric.canSplit {
                         UsagePillPicker(
                             options: UsageTrendSplit.allCases,
-                            title: \.title,
+                            title: { $0.title(for: metric) },
                             selection: $split,
-                            accessibilityLabel: L10n.Usage.Table.Column.harness
+                            accessibilityLabel: UsagePageStrings.trendSplitLabel
                         )
                     }
                     UsagePillPicker(
@@ -244,14 +370,30 @@ struct UsageTrendChartView: View, Equatable {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .onAppear { rebuild() }
+        .onAppear {
+            rebuild()
+            announceSplit()
+        }
         .onChange(of: trend) { _, _ in rebuild() }
-        .onChange(of: metric) { _, _ in rebuild() }
-        .onChange(of: split) { _, _ in rebuild() }
+        .onChange(of: breakdown) { _, _ in rebuild() }
+        .onChange(of: breakdownValidity) { _, _ in rebuild() }
+        .onChange(of: metric) { _, value in
+            if !value.canSplit, split != .flow { split = .flow }
+            rebuild()
+            announceSplit()
+        }
+        .onChange(of: split) { _, _ in
+            rebuild()
+            announceSplit()
+        }
     }
 
     private func rebuild() {
-        plan = UsageTrendPlan(trend: trend, metric: metric, split: split)
+        plan = UsageTrendPlan(trend: trend, metric: metric, split: split, breakdown: breakdown, current: breakdownValidity)
+    }
+
+    private func announceSplit() {
+        onSplitChange(metric.canSplit ? split.dimension : nil, metric.usageMetric)
     }
 
     private var legend: some View {
