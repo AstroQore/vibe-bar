@@ -233,7 +233,9 @@ enum AgentResourceFormatter {
         case .codexRole:
             definition = try parseCodexRole(text, name: name)
         }
-        definition.nativeTarget = definition.nativeFields.isEmpty ? nil : target
+        // Always the agent the file came from: positional placeholders are
+        // tied to it even when no other native field is.
+        definition.nativeTarget = target
         return definition
     }
 

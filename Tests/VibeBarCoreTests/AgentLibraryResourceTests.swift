@@ -393,6 +393,32 @@ final class AgentLibraryResourceTests: XCTestCase {
         XCTAssertEqual(group.states[.cursor], .unavailable(code: AgentLibraryError.unsupportedConversion.code))
     }
 
+    func testAdoptedPositionalCommandWithoutNativeFieldsKeepsItsSourceAgent() async throws {
+        try write(".claude/commands/fix.md", "Fix $0 and then $1\n")
+        let found = await inventory().unmanaged
+        let file = try XCTUnwrap(found.first)
+        XCTAssertEqual(file.parsed?.nativeFields, [])
+        XCTAssertEqual(file.parsed?.nativeTarget, .claude)
+        _ = try await service.adoptResource(kind: .command, target: .claude, name: "fix", expectedRevision: file.revision,
+                                            storeRevision: await inventory().storeRevision)
+        let group = try await group("command:fix")
+        XCTAssertEqual(group.definition.nativeTarget, .claude)
+        XCTAssertEqual(group.states[.claude], .shared(managed: true))
+        XCTAssertEqual(group.states[.cursor], .unavailable(code: AgentLibraryError.unsupportedConversion.code))
+        let share = try await service.shareResource(id: group.id, storeRevision: await inventory().storeRevision,
+                                                    targets: [.cursor: "missing"])
+        XCTAssertEqual(share.problems.map(\.code), [AgentLibraryError.unsupportedConversion.code])
+        XCTAssertFalse(exists(".cursor/commands/fix.md"))
+        // Editing keeps the source agent, so the rule still holds afterwards.
+        var edited = group.definition
+        edited.body = "Fix $0 again"
+        _ = try await service.saveResource(edited, expectedStoreRevision: await inventory().storeRevision, isNew: false)
+        let after = try await self.group("command:fix")
+        XCTAssertEqual(after.definition.nativeTarget, .claude)
+        XCTAssertEqual(try text(".claude/commands/fix.md"), "Fix $0 again\n")
+        XCTAssertEqual(after.states[.cursor], .unavailable(code: AgentLibraryError.unsupportedConversion.code))
+    }
+
     func testFrontmatterScalarShapes() throws {
         let text = """
         ---
@@ -443,6 +469,32 @@ final class AgentLibraryResourceTests: XCTestCase {
         let files = try AgentLibraryFiles(homeDirectory: home)
         for (_, path) in AgentLibraryService.hookSources { XCTAssertFalse(files.isAllowed(path)) }
         XCTAssertLessThanOrEqual(AgentLibraryService.redactHookText(String(repeating: "word ", count: 100)).count, 200)
+    }
+
+    func testHookRedactionMasksQuotedValuesWithSpacesWhole() {
+        let words = ["alpha-word", "bravo-word", "charlie-word"]
+        let phrase = words.joined(separator: " ")
+        let cases = [
+            "TOKEN=\"" + phrase + "\" ./notify.sh",
+            "API_KEY='" + phrase + "' ./notify.sh",
+            "MY_SECRET = \"" + phrase + "\" ./notify.sh",
+            "./notify.sh --password \"" + phrase + "\" --verbose",
+            "./notify.sh --password '" + phrase + "' --verbose",
+            "./notify.sh --token=\"" + phrase + "\" --verbose",
+            "./notify.sh --token='" + phrase + "' --verbose",
+            "./notify.sh --token \"" + phrase + "\" --verbose",
+            "./notify.sh --token=alpha-word bravo-plain",
+            "./notify.sh --token alpha-word",
+            "TOKEN=\"" + phrase,
+        ]
+        for command in cases {
+            let summary = AgentLibraryService.redactHookText(command)
+            for word in words { XCTAssertFalse(summary.contains(word), command + " -> " + summary) }
+            XCTAssertTrue(summary.contains(VisibleSecretRedactor.placeholder), summary)
+            XCTAssertTrue(summary.contains("notify.sh") || command.hasPrefix("TOKEN=\"" + phrase), summary)
+        }
+        // Text that is not a credential stays readable.
+        XCTAssertTrue(AgentLibraryService.redactHookText("./notify.sh --verbose").contains("--verbose"))
     }
 
     func testHookInventoryOfMissingFilesIsEmpty() async throws {

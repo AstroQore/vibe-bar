@@ -89,20 +89,26 @@ extension AgentLibraryService {
     }
 
     /// Credential-shaped text (keys, bearer tokens, JWTs, `*_TOKEN=` style
-    /// assignments, long token-like runs) is masked, whitespace collapsed
-    /// and the result cut to 200 characters.
+    /// assignments, `--token`-style flags, long token-like runs) is masked,
+    /// whitespace collapsed and the result cut to 200 characters. The
+    /// quote-aware assignment and flag rules run first, so a quoted value
+    /// with spaces is masked whole before the generic redactor (which stops
+    /// at the first space) can split it.
     public static func redactHookText(_ raw: String) -> String {
-        var text = VisibleSecretRedactor.redact(raw) ?? ""
+        var text = raw
+        // A quoted value runs to its closing quote, or to the end when unclosed.
+        let value = #"("[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s&;'"]+)"#
         if let assignment = try? NSRegularExpression(
-            pattern: #"(?i)\b([A-Za-z0-9_]*(?:key|token|secret|passw(?:or)?d|auth|cookie|credential)[A-Za-z0-9_]*)\s*=\s*("[^"]*"|'[^']*'|[^\s&;'"]+)"#) {
+            pattern: #"(?i)\b([A-Za-z0-9_]*(?:key|token|secret|passw(?:or)?d|auth|cookie|credential)[A-Za-z0-9_]*)\s*=\s*"# + value) {
             text = assignment.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text),
                                                        withTemplate: "$1=" + VisibleSecretRedactor.placeholder)
         }
         if let flag = try? NSRegularExpression(
-            pattern: #"(?i)(--?(?:api[-_]?key|token|secret|password|auth)(?:=|\s+))("[^"]*"|'[^']*'|\S+)"#) {
+            pattern: #"(?i)(--?(?:api[-_]?key|token|secret|password|auth)(?:=|\s+))"# + value) {
             text = flag.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text),
                                                  withTemplate: "$1" + VisibleSecretRedactor.placeholder)
         }
+        text = VisibleSecretRedactor.redact(text) ?? ""
         text = SafeLog.sanitize(text).replacingOccurrences(of: "\t", with: " ")
         return text.count > 200 ? String(text.prefix(199)) + "…" : text
     }
