@@ -36,7 +36,9 @@ struct LibraryInstructionsPage: View {
     private func instruction(_ row: AgentInstructionSummary) -> some View {
         CardShell(density: density) {
             HStack(alignment: .center, spacing: 8) {
-                Text(row.isCanonical ? L10n.Workbench.Library.canonical : row.target?.libraryDisplayName ?? row.id)
+                // One file, every agent that reads it: Antigravity reads Gemini CLI's.
+                Text(row.isCanonical ? L10n.Workbench.Library.canonical
+                     : row.target.map { $0.instructionReaders.map(\.libraryDisplayName).joined(separator: " · ") } ?? row.id)
                     .font(.system(size: density.titleFontSize, weight: .semibold))
                 Spacer(minLength: 8)
                 if row.isCanonical { shareToggles }
@@ -68,9 +70,15 @@ struct LibraryInstructionsPage: View {
             failedToggle: model.failedToggle,
             isBusy: model.isBusy,
             detail: { target in
-                guard let row = rows.first(where: { $0.target == target }), row.isSymlink,
-                      let resolved = row.resolvedPath else { return nil }
-                return L10n.Workbench.Library.linkedSource + ": " + resolved
+                var lines: [String] = []
+                let readers = target.instructionReaders
+                if readers.count > 1 {
+                    lines.append(L10n.Workbench.Library.availableTo(agents: readers.map(\.libraryDisplayName).joined(separator: ", ")))
+                }
+                if let row = rows.first(where: { $0.target == target }), row.isSymlink, let resolved = row.resolvedPath {
+                    lines.append(L10n.Workbench.Library.linkedSource + ": " + resolved)
+                }
+                return lines.isEmpty ? nil : lines.joined(separator: "\n")
             },
             action: { model.toggleInstruction($0) },
             menu: { _ in EmptyView() }

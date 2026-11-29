@@ -86,11 +86,15 @@ final class MCPResourceCatalogTests: XCTestCase {
         for snippet in [
             MCPClientConfig.codexTOML(executablePath: path),
             MCPClientConfig.cursorJSON(executablePath: path),
+            MCPClientConfig.geminiJSON(executablePath: path),
+            MCPClientConfig.antigravityJSON(executablePath: path),
             MCPClientConfig.genericJSON(executablePath: path)
         ] {
             XCTAssertTrue(snippet.contains(path), snippet)
             XCTAssertTrue(snippet.contains("--mcp-stdio"), snippet)
             XCTAssertTrue(snippet.contains("vibebar"), snippet)
         }
+        XCTAssertEqual(MCPClientConfig.antigravityConfigPath, "~/.gemini/config/mcp_config.json")
+        XCTAssertEqual(MCPClientConfig.geminiConfigPath, "~/.gemini/settings.json")
     }
 }

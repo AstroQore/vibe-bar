@@ -1074,10 +1074,18 @@ capture against § 8 before committing it — a screenshot is source content.
 - **The resource Library manages selected MCP entries and global instruction
   files through `AgentLibraryService`.** Its MCP write targets are
   `~/.codex/config.toml`, `~/.claude.json`, `~/.cursor/mcp.json`,
-  `~/.gemini/settings.json`, and `~/.grok/config.toml`. Instruction targets
-  are `~/.agents/AGENTS.md`, `~/.codex/AGENTS.md`,
-  `~/.claude/CLAUDE.md`, and `~/.gemini/GEMINI.md`; Codex's override is
-  inspected to explain precedence. The Library inventories these locations
+  `~/.gemini/settings.json`, `~/.grok/config.toml`, and Antigravity's
+  `~/.gemini/config/mcp_config.json` (shared by the app and the `agy` CLI;
+  the legacy `~/.gemini/antigravity/mcp_config.json` is neither read nor
+  written). Instruction targets are `~/.agents/AGENTS.md`,
+  `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md`, and `~/.gemini/GEMINI.md`,
+  which Gemini CLI and Antigravity both read — one file, one row, one
+  receipt; Codex's override is inspected to explain precedence. Every write
+  of `~/.claude.json` (edit, share, withdraw, backup restore) takes Claude
+  Code's own config lock — the `~/.claude.json.lock` directory, see
+  `ClaudeConfigLock` — and does its final re-read, revision check and rename
+  while holding it; a lock held past five seconds fails the write as
+  `targetBusy` rather than writing anyway. The Library inventories these locations
   without writing them. Explicit edits and selected-target sharing re-read
   revisions, preserve unrelated configuration, and make private backups under
   `~/.vibebar/agent_library/`. MCP discovery and sharing do not start servers
