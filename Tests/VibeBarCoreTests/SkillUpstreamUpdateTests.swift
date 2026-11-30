@@ -415,6 +415,57 @@ final class SkillUpstreamUpdateTests: XCTestCase {
         XCTAssertEqual(home.contents(of: sharedRef), "edited after update")
     }
 
+    func testUpdateAllTakesOnlyTheRowsItReserved() async throws {
+        let home = try SkillTestHome()
+        let fetcher = UpstreamFakeFetcher()
+        fetcher.setRepo("acme/one", branch: "main", commit: Self.shaA, skills: [
+            "skills/alpha": ["SKILL.md": Self.frontmatter("Alpha"), "ref.md": "v1"],
+            "skills/beta": ["SKILL.md": Self.frontmatter("Beta"), "ref.md": "v1"],
+        ])
+        let service = SkillsService(homeDirectory: home.path, fetcher: fetcher)
+        let installed = try await Self.installAll(from: "acme/one", service: service)
+        fetcher.setFile("acme/one", path: "skills/alpha", name: "ref.md", contents: "v2")
+        fetcher.setFile("acme/one", path: "skills/beta", name: "ref.md", contents: "v2")
+        fetcher.setCommit("acme/one", Self.shaB)
+        _ = await service.checkForUpdates()
+
+        let candidates = await service.safeUpdateCandidateIDs()
+        XCTAssertEqual(Set(candidates), Set(installed.map(\.id)))
+
+        // Beta is busy with a per-row action, so the page reserves only Alpha.
+        let alpha = try XCTUnwrap(installed.first { $0.directory == "alpha" })
+        let bulk = await service.updateAllWithoutLocalChanges(only: [alpha.id])
+
+        XCTAssertEqual(bulk.updated, [alpha.id])
+        XCTAssertEqual(home.contents(of: home.ssot.appendingPathComponent("alpha/ref.md")), "v2")
+        XCTAssertEqual(home.contents(of: home.ssot.appendingPathComponent("beta/ref.md")), "v1", "Not reserved, not touched")
+        let remaining = await service.safeUpdateCandidateIDs()
+        XCTAssertEqual(remaining.map(\.directory), ["beta"])
+    }
+
+    func testBaselineUnknownIsNeverSummarisedAsUpToDate() {
+        func state(_ status: SkillUpdateStatus) -> SkillUpdateState {
+            SkillUpdateState(id: .repo(owner: "acme", repo: "one", directory: "x"), name: "X", localHash: nil, remoteHash: nil, status: status)
+        }
+        XCTAssertEqual(
+            SkillUpdateCheckSummary(states: [state(.upToDate), state(.baselineUnknown)]),
+            .inconclusive(unavailable: 0, baselineUnknown: 1)
+        )
+        XCTAssertEqual(
+            SkillUpdateCheckSummary(states: [state(.baselineUnknown), state(.unavailable(.network))]),
+            .inconclusive(unavailable: 1, baselineUnknown: 1)
+        )
+        XCTAssertEqual(SkillUpdateCheckSummary(states: [state(.upToDate), state(.locallyModified)]), .allUpToDate)
+        XCTAssertEqual(
+            SkillUpdateCheckSummary(states: [state(.baselineUnknown), state(.updateAvailable)]),
+            .updatesAvailable(1)
+        )
+        XCTAssertEqual(
+            SkillUpdateCheckSummary(states: [state(.unavailable(.rateLimited(retryAfter: nil))), state(.updateAvailable)]),
+            .rateLimited
+        )
+    }
+
     func testLinkedAndSourcelessSkillsTakeNoPart() async throws {
         let home = try SkillTestHome()
         let fetcher = UpstreamFakeFetcher()

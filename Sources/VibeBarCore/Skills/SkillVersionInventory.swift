@@ -69,6 +69,15 @@ public struct SkillVersion: Sendable, Hashable, Identifiable {
 
     public var id: String { url.standardizedFileURL.path }
     public var isReadable: Bool { readableURL != nil }
+
+    /// Whether this version may feed the shared copy (replace or merge into
+    /// it). An agent's own built-in skill never does: it is shown, never
+    /// copied into the shared library (`SkillError.builtInReadOnly`).
+    public var canFeedSharedCopy: Bool {
+        guard let copy, kind != .shared, isReadable else { return false }
+        if case .builtIn = kind { return false }
+        return !copy.location.isBuiltIn
+    }
 }
 
 /// Every version of one installed skill, with the shared copy first.

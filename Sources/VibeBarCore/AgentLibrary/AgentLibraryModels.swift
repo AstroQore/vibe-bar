@@ -245,6 +245,9 @@ public enum AgentLibraryError: String, Error, LocalizedError, Sendable {
     case confirmationMismatch
     /// Block markers are broken, duplicated or nested; nothing is written.
     case corruptMarkers
+    /// The file a definition renders to is larger than the Library reads
+    /// back (`AgentLibraryFiles.maximumResourceBytes`); nothing is written.
+    case renderedTooLarge
     public var code: String { rawValue }
     public var errorDescription: String? { code }
 }

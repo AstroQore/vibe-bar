@@ -1369,13 +1369,22 @@ final class SessionManagerModel: ObservableObject {
     /// Every listed session's log, by harness — the rows the harness column
     /// counts (`SessionVisibleRows`, Auto Reviews excluded). Paged off the
     /// main actor; read once per index refresh by the harness column.
-    func listedSourcePathsByHarness() async -> [Harness: Set<String>] {
-        guard let service else { return [:] }
-        var out: [Harness: Set<String>] = [:]
+    ///
+    /// Also returns the listed rows the session kit marks as children
+    /// (`parentSessionID`), which the list nests but the structure sidecar
+    /// never counts as threads.
+    func listedSourcePathsByHarness() async -> SessionListedPaths {
+        guard let service else { return SessionListedPaths() }
+        var out = SessionListedPaths()
         var offset = 0
         while !Task.isCancelled {
             guard let page = try? await SessionVisibleRows.page(service, offset: offset, limit: 2_000) else { break }
-            for summary in page.summaries { out[summary.effectiveHarness, default: []].insert(summary.sourcePath) }
+            for summary in page.summaries {
+                out.paths[summary.effectiveHarness, default: []].insert(summary.sourcePath)
+                if summary.parentSessionID != nil {
+                    out.kitThreads[summary.effectiveHarness, default: []].insert(summary.sourcePath)
+                }
+            }
             offset += page.summaries.count
             if page.summaries.isEmpty || offset >= page.totalCount { break }
         }
@@ -1923,4 +1932,11 @@ struct SessionConversionReport: Identifiable {
     let id = UUID()
     let result: SessionConversionResult
     let canResume: Bool
+}
+
+/// The listed sessions' logs by harness, and among them the rows the session
+/// kit marks as children — what the harness column counts threads within.
+struct SessionListedPaths: Sendable, Equatable {
+    var paths: [Harness: Set<String>] = [:]
+    var kitThreads: [Harness: Set<String>] = [:]
 }

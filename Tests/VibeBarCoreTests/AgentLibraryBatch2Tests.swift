@@ -217,6 +217,35 @@ final class AgentLibraryBatch2Tests: XCTestCase {
         XCTAssertTrue(value209)
     }
 
+    func testAnUpdateMatchingAUserEntryReusesItAndRemovesTheLibrarysOwn() async throws {
+        try await addHook(Self.notify)
+        _ = try await service.applyHookPlan(service.planHookShare(id: "hook:notify", targets: [.claude]))
+        XCTAssertEqual(try eventList(".claude/settings.json", "Stop").count, 1)
+        // The user already has the same command before every tool call.
+        var settings = try json(".claude/settings.json")
+        var hooks = settings["hooks"]?.object ?? [:]
+        let entry = #"{"hooks":[{"command":"say done && echo 'synthetic-value'","timeout":30,"type":"command"}]}"#
+        hooks["PreToolUse"] = .array([try JSONDecoder().decode(AgentLibraryValue.self, from: Data(entry.utf8))])
+        settings["hooks"] = .object(hooks)
+        try write(".claude/settings.json", String(decoding: try JSONEncoder().encode(settings), as: UTF8.self))
+        // The definition moves to that event.
+        var moved = Self.notify; moved.event = .portable(.beforeTool)
+        _ = try await service.saveHook(moved, expectedStoreRevision: storeRevision(), isNew: false)
+
+        let plan = try await service.planHookShare(id: "hook:notify", targets: [.claude])
+        XCTAssertEqual(plan.items.first?.action, .reuseRemovingOwn)
+        let result = try await service.applyHookPlan(plan)
+        XCTAssertEqual(result.changed, [.claude])
+
+        XCTAssertEqual(try eventList(".claude/settings.json", "Stop").count, 0, "The Library's old entry is gone")
+        XCTAssertEqual(try eventList(".claude/settings.json", "PreToolUse").count, 1, "Runs once, not twice")
+        let share = try await group("notify").targets[.claude]?.share
+        XCTAssertEqual(share, .shared(managed: false), "Reused, never claimed")
+        // With no receipt left, the definition can be deleted and the user's entry stays.
+        _ = try await service.deleteHook(id: "hook:notify", storeRevision: storeRevision())
+        XCTAssertEqual(try eventList(".claude/settings.json", "PreToolUse").count, 1)
+    }
+
     func testCursorFileIsFlatVersionedAndAnUnversionedFileIsNotRepaired() async throws {
         try await addHook(.init(name: "shell", event: .native(.cursor, "beforeShellExecution"), matcher: "rm", command: "./guard.sh"))
         _ = try await service.applyHookPlan(service.planHookShare(id: "hook:shell", targets: [.cursor]))
@@ -271,6 +300,43 @@ final class AgentLibraryBatch2Tests: XCTestCase {
         XCTAssertEqual(result.problems.first?.code, AgentLibraryError.targetBusy.code)
         XCTAssertEqual(try text(".claude/settings.json"), before)
         rmdir(lockPath)
+        // The failed write kept the entry the Library's: the retry updates it
+        // in place rather than adding a second command beside it.
+        let retry = try await service.planHookShare(id: "hook:notify", targets: [.claude])
+        XCTAssertEqual(retry.items.first?.action, .update)
+        _ = try await service.applyHookPlan(retry)
+        XCTAssertEqual(try eventList(".claude/settings.json", "Stop").count, 1)
+    }
+
+    /// A reuse that fails to write keeps the Library's old entry the
+    /// Library's, so the retry still removes it rather than leaving it beside
+    /// the user's identical entry to run twice.
+    func testAFailedReuseKeepsTheReceiptSoTheRetryStillRemovesTheOldEntry() async throws {
+        let lockPath = home.resolvingSymlinksInPath().appendingPathComponent(".claude/settings.json.lock").path
+        service = try AgentLibraryService(homeDirectory: home, claudeLock: ClaudeConfigLock(timeout: 0.3, poll: 0.02))
+        try write(".claude/settings.json", "{}")
+        try await addHook(Self.notify)
+        _ = try await service.applyHookPlan(service.planHookShare(id: "hook:notify", targets: [.claude]))
+        var settings = try json(".claude/settings.json")
+        var hooks = settings["hooks"]?.object ?? [:]
+        let entry = #"{"hooks":[{"command":"say done && echo 'synthetic-value'","timeout":30,"type":"command"}]}"#
+        hooks["PreToolUse"] = .array([try JSONDecoder().decode(AgentLibraryValue.self, from: Data(entry.utf8))])
+        settings["hooks"] = .object(hooks)
+        try write(".claude/settings.json", String(decoding: try JSONEncoder().encode(settings), as: UTF8.self))
+        var moved = Self.notify; moved.event = .portable(.beforeTool)
+        _ = try await service.saveHook(moved, expectedStoreRevision: storeRevision(), isNew: false)
+
+        try FileManager.default.createDirectory(atPath: lockPath, withIntermediateDirectories: false)
+        let failed = try await service.applyHookPlan(service.planHookShare(id: "hook:notify", targets: [.claude]))
+        XCTAssertEqual(failed.problems.first?.code, AgentLibraryError.targetBusy.code)
+        XCTAssertEqual(try eventList(".claude/settings.json", "Stop").count, 1, "nothing was written")
+        rmdir(lockPath)
+
+        let retry = try await service.planHookShare(id: "hook:notify", targets: [.claude])
+        XCTAssertEqual(retry.items.first?.action, .reuseRemovingOwn, "still the Library's entry to remove")
+        _ = try await service.applyHookPlan(retry)
+        XCTAssertEqual(try eventList(".claude/settings.json", "Stop").count, 0)
+        XCTAssertEqual(try eventList(".claude/settings.json", "PreToolUse").count, 1, "runs once")
     }
 
     func testHookFilesAreAllowlistedOnlyAsThemselvesAndALinkIsRefused() async throws {
@@ -410,13 +476,40 @@ final class AgentLibraryBatch2Tests: XCTestCase {
         let present: Set<AgentInstructionFile> = [.canonical, .agent(.claude), .agent(.codex)]
         // Unticking the shared row while the linked Claude row stays ticked keeps the block.
         let keep = AgentManagedBlockChange.plan(files: files, selected: [.agent(.claude)], present: present)
-        XCTAssertEqual(keep, [.init(file: .agent(.claude), upsert: true), .init(file: .agent(.codex), upsert: false)])
+        XCTAssertEqual(keep.map(\.file), [.agent(.claude), .agent(.codex)])
+        XCTAssertEqual(keep.map(\.upsert), [true, false])
         let either = AgentManagedBlockChange.plan(files: files, selected: [.canonical], present: present)
         XCTAssertEqual(either.filter(\.upsert).map(\.file), [.canonical])
         // Only when every row reading the file is unticked is it removed, once.
         let none = AgentManagedBlockChange.plan(files: files, selected: [], present: present)
-        XCTAssertEqual(none, [.init(file: .canonical, upsert: false), .init(file: .agent(.codex), upsert: false)])
+        XCTAssertEqual(none.map(\.file), [.canonical, .agent(.codex)])
+        XCTAssertEqual(none.map(\.upsert), [false, false])
         XCTAssertEqual(AgentManagedBlockChange.plan(files: files, selected: [], present: []), [])
+    }
+
+    func testABlockSaveUsesTheRevisionsTheEditorOpenedWith() async throws {
+        try write(".codex/AGENTS.md", "codex\n")
+        try write(".agents/AGENTS.md", "shared\n")
+        // The editor opens: these are the revisions it read.
+        let opened = await service.managedBlockInventory()
+        let changes = AgentManagedBlockChange.plan(files: opened, selected: [.agent(.codex), .canonical], present: [])
+        let codexRevision = try XCTUnwrap(opened.first { $0.file == .agent(.codex) }?.revision)
+        XCTAssertEqual(changes.first { $0.file == .agent(.codex) }?.expectedRevision, codexRevision)
+        // While it is open, the Codex file changes on disk.
+        try write(".codex/AGENTS.md", "codex, edited elsewhere\n")
+        for change in changes {
+            if change.file == .agent(.codex) {
+                await expect(.staleRevision) {
+                    _ = try await self.service.upsertManagedBlock(file: change.file, id: "memory", content: "draft",
+                                                                  expectedRevision: change.expectedRevision)
+                }
+            } else {
+                _ = try await service.upsertManagedBlock(file: change.file, id: "memory", content: "draft",
+                                                         expectedRevision: change.expectedRevision)
+            }
+        }
+        XCTAssertEqual(try text(".codex/AGENTS.md"), "codex, edited elsewhere\n", "Refused, not overwritten")
+        XCTAssertTrue(try text(".agents/AGENTS.md").contains("draft"), "An unchanged file still takes the save")
     }
 
     func testAHookWhoseEventNoLongerFitsAnAgentCanStillBeWithdrawnAndDeleted() async throws {

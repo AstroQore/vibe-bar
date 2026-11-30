@@ -461,8 +461,7 @@ private struct SessionConversationHeader: View {
     }
 
     private var kind: SessionStructureKind? {
-        let isKitChild = ClaudeSubagentFiles.isSubagentSummary(summary) || summary.parentSessionID != nil
-        let kind = conversation.stats?.kind ?? (isKitChild ? .subagent : nil)
+        let kind = conversation.stats?.kind ?? SessionThreadTree.fallbackKind(for: summary)
         return kind == .interactive ? nil : kind
     }
 
@@ -697,7 +696,7 @@ private struct SessionMetaStrip: View {
     var body: some View {
         let stats = conversation.stats
         MenuBarChipFlow(spacing: 6, lineSpacing: 5) {
-            let bucket = SessionManagerModel.projectBucket(for: summary)
+            let bucket = controller.mastheadProject(for: summary)
             if let project = summary.projectDir {
                 let folder = bucket.title
                 Button {
