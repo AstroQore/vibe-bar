@@ -485,6 +485,9 @@ public actor AgentLibraryService {
             fields["command"] = .string(definition.command!)
             fields["args"] = .array(definition.args.map(AgentLibraryValue.string))
             if !encoded.environment.isEmpty { fields["env"] = .object(encoded.environment.mapValues(AgentLibraryValue.string)) }
+            // Gemini CLI: `type` is one of its own keys, so an in-place save
+            // keeps a user's explicit `type = "stdio"`.
+            if target == .gemini, existing?["type"]?.string == "stdio" { fields["type"] = .string("stdio") }
         } else {
             // Gemini CLI: keep a user's `url` + `type = "http"` spelling;
             // otherwise Streamable HTTP is `httpUrl` and SSE is `url`.
