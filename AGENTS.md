@@ -1274,7 +1274,11 @@ capture against § 8 before committing it — a screenshot is source content.
   another skill on the Mac still answers to), and backs up the link's
   target string only. Vibe Bar reads `~/.agents/.skill-lock.json` for
   provenance and never writes it, and pre-uninstall snapshots stay under
-  `~/.vibebar/skill_backups/`. The harness built-in folders listed in
+  `~/.vibebar/skill_backups/`. Uninstall backs the shared folder up first,
+  except when that folder is already gone (`Skill.sharedDirectoryMissing`):
+  there is nothing to snapshot, so the row's leftover links into the shared
+  root, Vibe Bar's unchanged copies and its registry record are removed
+  without one (`UninstallResult.backupURL` is `nil`). The harness built-in folders listed in
   `SkillAppCatalog.builtInRelativePaths` (Codex `~/.codex/skills/.system`,
   Grok `~/.grok/bundled/skills`, Cursor `~/.cursor/skills-cursor`,
   Antigravity's two `builtin/skills` folders) are read by `SkillCopyScanner`

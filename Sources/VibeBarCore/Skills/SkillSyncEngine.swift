@@ -13,14 +13,46 @@ enum SkillFileKind: Equatable {
 }
 
 enum SkillFileSystem {
-    static func kind(of url: URL) -> SkillFileKind {
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else {
-            return .missing
+    /// Whether a path definitely does not exist, as opposed to failing to
+    /// answer. `kind(of:)` folds every failed `lstat` into `.missing` — the
+    /// meaning it always had, and the right one for "is there something in
+    /// the way" checks — but a decision that *drops* state because a folder
+    /// is gone must not be made on a permission error or an I/O failure.
+    enum Presence: Equatable {
+        case present(SkillFileKind)
+        /// `ENOENT`, or `ENOTDIR` on a parent: nothing is there.
+        case absent
+        /// Any other failure (`EACCES`, `EIO`, `ELOOP`, `ENAMETOOLONG`…):
+        /// something may be there, but it cannot be read.
+        case unreadable(Int32)
+    }
+
+    static func presence(of url: URL) -> Presence {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else {
+            let code = errno
+            return code == ENOENT || code == ENOTDIR ? .absent : .unreadable(code)
         }
-        switch attributes[.type] as? FileAttributeType {
-        case .typeSymbolicLink: return .symlink
-        case .typeDirectory: return .directory
-        case .typeRegular: return .regularFile
+        switch info.st_mode & S_IFMT {
+        case S_IFLNK: return .present(.symlink)
+        case S_IFDIR: return .present(.directory)
+        case S_IFREG: return .present(.regularFile)
+        default: return .present(.other)
+        }
+    }
+
+    /// One `lstat`, never following a link. `FileManager.attributesOfItem`
+    /// answered the same question by building a whole attribute dictionary
+    /// (and an `NSError` for every missing path); the two-second Skills
+    /// reload asks it for every recorded projection of every skill, which
+    /// made it the largest single cost of the poll.
+    static func kind(of url: URL) -> SkillFileKind {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return .missing }
+        switch info.st_mode & S_IFMT {
+        case S_IFLNK: return .symlink
+        case S_IFDIR: return .directory
+        case S_IFREG: return .regularFile
         default: return .other
         }
     }
