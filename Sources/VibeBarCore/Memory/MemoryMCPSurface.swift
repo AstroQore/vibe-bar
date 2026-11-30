@@ -36,7 +36,7 @@ public final class MemoryMCPSurface: @unchecked Sendable {
     }
 
     public static let toolNames: Set<String> = Set(tools.map(\.name))
-    public static let writeToolNames: Set<String> = ["memory.save", "memory.verify", "memory.supersede", "memory.forget"]
+    public static let writeToolNames: Set<String> = ["memory.save", "memory.verify", "memory.supersede", "memory.forget", "memory.rehome"]
 
     public static func handles(_ name: String) -> Bool { toolNames.contains(name) }
 
@@ -141,7 +141,7 @@ public final class MemoryMCPSurface: @unchecked Sendable {
         description: """
             The maintenance queue: candidates, conflicts, stale volatile notes, oversized and non-conforming \
             notes, duplicate basenames and proposals. Cold folders (archive) are never reviewed. Read-only; \
-            act on entries with the write tools or in Obsidian.
+            a closing 'Next' line per category says which write tool settles it.
             """,
         inputSchema: MCPToolCatalog.object(properties: [
             "limit": MCPToolCatalog.integer("Maximum entries, 1–200. Default 50.", minimum: 1, maximum: 200),
@@ -157,8 +157,9 @@ public final class MemoryMCPSurface: @unchecked Sendable {
             Save one fact, decision, runbook or preference that will matter in a later session. Vibe Bar \
             refuses secrets, merges a fact it already has, and links updates; the answer says what it \
             did. Claiming source 'verified' or 'user-stated' needs evidence. kind 'hub' with 'project' \
-            creates that project's entry page hubs/<slug>.md ('text' is its lead paragraph); refused if \
-            the name exists. Needs the memory write setting in Vibe Bar.
+            creates hubs/<slug>.md ('text' is its lead paragraph; refused if the name exists); add \
+            replaceLead to rewrite an existing hub's lead instead, the old lead kept under ## History. \
+            Needs the memory write setting in Vibe Bar.
             """,
         inputSchema: MCPToolCatalog.object(
             properties: [
@@ -171,6 +172,7 @@ public final class MemoryMCPSurface: @unchecked Sendable {
                 "why": MCPToolCatalog.string("Why this matters later."),
                 "scope": MCPToolCatalog.string("A segregated domain ('company') or a note scope ('global', 'project:<slug>'). Default: from cwd."),
                 "cwd": MCPToolCatalog.string("Your working directory; picks the project and its domain."),
+                "replaceLead": MCPToolCatalog.boolean("With kind 'hub': replace the lead paragraph (between title and state block) of the existing hub 'project'."),
                 "format": format
             ],
             required: ["text"]
@@ -182,12 +184,18 @@ public final class MemoryMCPSurface: @unchecked Sendable {
         title: "Mark a memory verified",
         description: """
             You re-checked a note against reality and it holds: sets 'verified' to today and source to \
-            'verified', adding any evidence. A candidate with evidence (given now or already on it) is \
-            promoted to active; if it replaces a still-active note, that note is first marked superseded. \
-            The answer says what changed or what is missing. Needs the memory write setting.
+            'verified', adding any evidence. A candidate with evidence is promoted to active, first marking \
+            any still-active note it replaces superseded. 'volatility' resets that key; lowering it (e.g. \
+            'stable' for a record of what happened) needs evidence on the call. The answer says what changed. \
+            Needs the memory write setting.
             """,
         inputSchema: MCPToolCatalog.object(
-            properties: ["id": MCPToolCatalog.string("Note id."), "evidence": evidence, "format": format],
+            properties: [
+                "id": MCPToolCatalog.string("Note id."),
+                "evidence": evidence,
+                "volatility": MCPToolCatalog.string("New volatility; lowering it needs evidence.", enumValues: MemoryVolatility.allCases.map(\.rawValue)),
+                "format": format
+            ],
             required: ["id"]
         )
     )
@@ -196,18 +204,25 @@ public final class MemoryMCPSurface: @unchecked Sendable {
         name: "memory.supersede",
         title: "Correct a memory",
         description: """
-            A note is no longer true: writes the replacement text as a new note and links both. The old \
-            note stays, marked superseded. Needs the memory write setting.
+            Notes are no longer true or say one thing several times: writes the replacement as one new note \
+            and links them. Pass 'id', or 'ids' to merge several notes of one domain into it; each old note \
+            stays, marked superseded. If a step fails the answer says what is on disk and memory.verify on \
+            the replacement finishes it. Needs the memory write setting.
             """,
         inputSchema: MCPToolCatalog.object(
             properties: [
                 "id": MCPToolCatalog.string("Id of the note being replaced."),
+                "ids": .object([
+                    "type": .string("array"),
+                    "description": .string("Ids of several notes being replaced by this one (with or instead of 'id')."),
+                    "items": .object(["type": .string("string")])
+                ]),
                 "text": MCPToolCatalog.string("The corrected statement."),
                 "evidence": evidence,
                 "why": MCPToolCatalog.string("What changed."),
                 "format": format
             ],
-            required: ["id", "text", "why"]
+            required: ["text", "why"]
         )
     )
 
@@ -215,20 +230,40 @@ public final class MemoryMCPSurface: @unchecked Sendable {
         name: "memory.forget",
         title: "Forget a memory",
         description: """
-            Archive a note that should no longer surface. Only its status changes; nothing is deleted. \
+            Archive a note that should no longer surface. Its status becomes archived and 'why' is kept as \
+            archived_reason; 'mergedInto' records the current note its content moved to. Nothing is deleted. \
             Needs the memory write setting.
             """,
         inputSchema: MCPToolCatalog.object(
             properties: [
                 "id": MCPToolCatalog.string("Note id."),
-                "why": MCPToolCatalog.string("Why it should be forgotten."),
+                "why": MCPToolCatalog.string("Why it should be forgotten; kept on the note."),
+                "mergedInto": MCPToolCatalog.string("Id of the current note (same domain) that now holds its content."),
                 "format": format
             ],
             required: ["id", "why"]
         )
     )
 
-    public static let tools: [MCPTool] = [context, search, read, review, save, verify, supersede, forget]
+    public static let rehome = MCPTool(
+        name: "memory.rehome",
+        title: "Move a memory to another hub",
+        description: """
+            File a note under another existing hub: sets its scope to that hub's and its entities to link \
+            [[project]] instead of the old scope's hub. Only those front-matter keys change; the body and \
+            file stay. The hub must be current and in the note's domain. Needs the memory write setting.
+            """,
+        inputSchema: MCPToolCatalog.object(
+            properties: [
+                "id": MCPToolCatalog.string("Note id."),
+                "project": MCPToolCatalog.string("Slug of the hub to file it under (the hub's file name)."),
+                "format": format
+            ],
+            required: ["id", "project"]
+        )
+    )
+
+    public static let tools: [MCPTool] = [context, search, read, review, save, verify, supersede, forget, rehome]
 
     // MARK: Calls
 
@@ -308,18 +343,25 @@ public final class MemoryMCPSurface: @unchecked Sendable {
                 why: try arguments.optionalString("why"),
                 scope: try arguments.optionalString("scope"),
                 cwd: try arguments.optionalString("cwd"),
-                author: author
+                author: author,
+                replaceLead: try arguments.optionalBool("replaceLead") ?? false
             ))
             return try Self.write(result, json: json)
         case "memory.verify":
             let result = await engine.verify(
                 handle: try arguments.requiredString("id"),
-                evidence: try arguments.optionalStringList("evidence") ?? []
+                evidence: try arguments.optionalStringList("evidence") ?? [],
+                volatility: try arguments.optionalEnum("volatility", MemoryVolatility.self)
             )
             return try Self.write(result, json: json)
         case "memory.supersede":
+            let handles = (try arguments.optionalString("id")).map { [$0] } ?? []
+            let more = try arguments.optionalStringList("ids") ?? []
+            guard !(handles + more).isEmpty else {
+                throw MCPRPCError.invalidParams("Pass 'id' (the note being replaced) or 'ids' (several).")
+            }
             let result = await engine.supersede(
-                handle: try arguments.requiredString("id"),
+                handles: handles + more,
                 text: try arguments.requiredString("text"),
                 evidence: try arguments.optionalStringList("evidence") ?? [],
                 why: try arguments.requiredString("why"),
@@ -329,7 +371,14 @@ public final class MemoryMCPSurface: @unchecked Sendable {
         case "memory.forget":
             let result = await engine.forget(
                 handle: try arguments.requiredString("id"),
-                why: try arguments.requiredString("why")
+                why: try arguments.requiredString("why"),
+                mergedInto: try arguments.optionalString("mergedInto")
+            )
+            return try Self.write(result, json: json)
+        case "memory.rehome":
+            let result = await engine.rehome(
+                handle: try arguments.requiredString("id"),
+                project: try arguments.requiredString("project")
             )
             return try Self.write(result, json: json)
         default:

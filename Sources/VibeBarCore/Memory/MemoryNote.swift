@@ -211,11 +211,31 @@ public enum MemoryULID {
 public struct MemoryClock: Sendable {
     public let timeZone: TimeZone
     public let now: @Sendable () -> Date
+    /// Built once per clock: creating a calendar or formatter per call made
+    /// `memory.review` cost about half a millisecond per note (§ 6 trust
+    /// tags parse `verified` for every note), seconds on a large vault.
+    private let calendar: Calendar
 
     public init(timeZone: TimeZone = .current, now: @escaping @Sendable () -> Date = { Date() }) {
         self.timeZone = timeZone
         self.now = now
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        self.calendar = calendar
     }
+
+    /// ISO 8601 readers shared by every clock. They are only read after
+    /// creation, which `ISO8601DateFormatter` supports from any thread.
+    nonisolated(unsafe) private static let internetDateTime: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
+    }()
+    nonisolated(unsafe) private static let fractionalDateTime: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
 
     /// `2026-11-30T14:05:09+08:00`.
     public func timestamp(_ date: Date? = nil) -> String {
@@ -227,8 +247,6 @@ public struct MemoryClock: Sendable {
 
     /// `2026-11-30`.
     public func day(_ date: Date? = nil) -> String {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = timeZone
         let parts = calendar.dateComponents([.year, .month, .day], from: date ?? now())
         return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
     }
@@ -236,19 +254,29 @@ public struct MemoryClock: Sendable {
     public func year(_ date: Date? = nil) -> String { String(day(date).prefix(4)) }
 
     /// Reads a front-matter date or timestamp (`2026-11-30`, an ISO 8601
-    /// timestamp with or without fractional seconds).
+    /// timestamp with or without fractional seconds). A bare day is the
+    /// start of that day in the vault's timezone; a value that is neither
+    /// is read by its first ten characters as a day, or not at all.
     public func parse(_ raw: String?) -> Date? {
         guard let raw = raw?.trimmingCharacters(in: .whitespaces), !raw.isEmpty else { return nil }
-        let full = ISO8601DateFormatter()
-        full.formatOptions = [.withInternetDateTime]
-        if let date = full.date(from: raw) { return date }
-        full.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = full.date(from: raw) { return date }
-        let dayOnly = DateFormatter()
-        dayOnly.calendar = Calendar(identifier: .gregorian)
-        dayOnly.locale = Locale(identifier: "en_US_POSIX")
-        dayOnly.timeZone = timeZone
-        dayOnly.dateFormat = "yyyy-MM-dd"
-        return dayOnly.date(from: String(raw.prefix(10)))
+        if raw.count == 10, let date = dayStart(raw) { return date }
+        if let date = Self.internetDateTime.date(from: raw) { return date }
+        if let date = Self.fractionalDateTime.date(from: raw) { return date }
+        return dayStart(String(raw.prefix(10)))
+    }
+
+    /// `yyyy-MM-dd` → the start of that day in `timeZone`; `nil` for any
+    /// other shape or a day that does not exist (`2026-02-30`).
+    private func dayStart(_ text: String) -> Date? {
+        let parts = text.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[0].count == 4, parts[1].count == 2, parts[2].count == 2,
+              parts.allSatisfy({ $0.allSatisfy(\.isASCII) && $0.allSatisfy(\.isNumber) }),
+              let year = Int(parts[0]), let month = Int(parts[1]), let day = Int(parts[2]),
+              (1...12).contains(month), (1...31).contains(day),
+              let date = calendar.date(from: DateComponents(year: year, month: month, day: day))
+        else { return nil }
+        let check = calendar.dateComponents([.year, .month, .day], from: date)
+        guard check.year == year, check.month == month, check.day == day else { return nil }
+        return date
     }
 }

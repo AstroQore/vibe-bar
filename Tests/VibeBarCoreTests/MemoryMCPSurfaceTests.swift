@@ -23,7 +23,7 @@ final class MemoryMCPSurfaceTests: XCTestCase {
         for tool in MemoryMCPSurface.tools {
             XCTAssertLessThanOrEqual(tool.description.count, 500, tool.name)
         }
-        XCTAssertEqual(MemoryMCPSurface.toolNames.count, 8)
+        XCTAssertEqual(MemoryMCPSurface.toolNames.count, 9)
         XCTAssertTrue(MemoryMCPSurface.toolNames.isDisjoint(with: Set(MCPToolCatalog.all.map(\.name))))
     }
 

@@ -110,8 +110,9 @@ ignored. The full reasoning and grep recipes live in `AGENTS.md`.
    and the memory engine, which writes
    into the one Obsidian vault the user bound and nowhere else, only
    through `MemoryVaultFiles` (new notes under `notes/` or
-   `<domain>/notes/`, a new hub under `hubs/` or `<domain>/hubs/`,
-   named front-matter keys of a note a tool call
+   `<domain>/notes/`, a new hub under `hubs/` or `<domain>/hubs/`, the
+   lead paragraph of an existing hub there (previous lead kept under its
+   `## History`), named front-matter keys of a note a tool call
    named, a hub's marked block, `_system/BRIEF.md` and `<domain>/_BRIEF.md`,
    `_system/memory.json`, and `_system/views/*.base` on initialise),
    inside the resolved vault root, never through a symlink or into a
