@@ -546,6 +546,9 @@ final class SourceReplacementTests: XCTestCase {
         XCTAssertEqual(sqlite3_open(directory.appendingPathComponent("usage_events.sqlite3").path, &db), SQLITE_OK)
         let handle = try XCTUnwrap(db)
         defer { sqlite3_close(handle) }
+        // The ledger's own connection may still hold the write lock for a
+        // moment after an awaited call returns; wait for it instead of failing.
+        sqlite3_busy_timeout(handle, 10_000)
         var statement: OpaquePointer?
         XCTAssertEqual(sqlite3_prepare_v2(handle, sql, -1, &statement, nil), SQLITE_OK, sql)
         let query = try XCTUnwrap(statement)
@@ -564,6 +567,9 @@ final class SourceReplacementTests: XCTestCase {
         XCTAssertEqual(sqlite3_open(directory.appendingPathComponent("usage_events.sqlite3").path, &db), SQLITE_OK)
         let handle = try XCTUnwrap(db)
         defer { sqlite3_close(handle) }
+        // The ledger's own connection may still hold the write lock for a
+        // moment after an awaited call returns; wait for it instead of failing.
+        sqlite3_busy_timeout(handle, 10_000)
         XCTAssertEqual(sqlite3_exec(handle, sql, nil, nil, nil), SQLITE_OK)
     }
 }
