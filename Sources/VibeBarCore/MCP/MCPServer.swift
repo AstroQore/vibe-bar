@@ -204,24 +204,28 @@ public final class MCPServer: @unchecked Sendable {
             // itself a protocol violation.
             return nil
         }
+        let style = MCPToolNaming.style(params: request.params)
         do {
-            return MCPResponse(id: id, result: try await result(for: request))
+            return MCPResponse(id: id, result: try await result(for: request, style: style))
         } catch let error as MCPRPCError {
-            return MCPResponse(id: id, error: error)
+            return MCPResponse(id: id, error: MCPToolNaming.respelling(error, style: style))
         } catch {
             return MCPResponse(id: id, error: .internalError(SafeLog.sanitize(error.localizedDescription)))
         }
     }
 
-    private func result(for request: MCPRequest) async throws -> MCPJSON {
+    /// `style` is the spelling this request asked for (`MCPToolNaming`):
+    /// it changes how tool names are *shown*, never which tool runs.
+    private func result(for request: MCPRequest, style: MCPToolNameStyle) async throws -> MCPJSON {
         switch request.method {
         case "initialize":
             recordClient(request.params)
-            return await initializeResult()
+            return await initializeResult(style: style)
         case "ping":
             return .object([:])
         case "tools/list":
-            return .object(["tools": .array((MCPToolCatalog.all + (memory == nil ? [] : MemoryMCPSurface.tools)).map(\.json))])
+            let tools = MCPToolCatalog.all + (memory == nil ? [] : MemoryMCPSurface.tools)
+            return .object(["tools": .array(tools.map { MCPToolNaming.listed($0, style: style).json })])
         case "resources/list":
             return .object(["resources": .array(MCPResourceCatalog.all.map(\.json))])
         case "resources/templates/list":
@@ -229,15 +233,15 @@ public final class MCPServer: @unchecked Sendable {
         case "prompts/list":
             return .object(["prompts": .array([])])
         case "resources/read":
-            return try readResource(request.params)
+            return try readResource(request.params, style: style)
         case "tools/call":
-            return try await callTool(request.params)
+            return MCPToolNaming.respellingErrorResult(try await callTool(request.params), style: style)
         default:
             throw MCPRPCError.methodNotFound(request.method)
         }
     }
 
-    private func initializeResult() async -> MCPJSON {
+    private func initializeResult(style: MCPToolNameStyle) async -> MCPJSON {
         let info = await dataSource.serverInfo()
         let memoryInstructions = await memory?.instructions().map { " " + $0 } ?? ""
         return .object([
@@ -250,21 +254,22 @@ public final class MCPServer: @unchecked Sendable {
                 "name": .string(info.name),
                 "version": .string(info.version)
             ]),
-            "instructions": .string(
+            "instructions": .string(MCPToolNaming.respell(
                 "Vibe Bar reports this Mac's AI subscription quota, token usage, spend and local "
                     + "agent sessions. Read the vibebar://naming-spec resource before comparing "
                     + "providers: quota answers use company / SubProvider names, usage answers use "
                     + "harness names, and the two must never be mixed in one list. To read another "
                     + "agent's session: sessions.search, then sessions.transcript with 'find'; "
                     + "format \"text\" is the cheapest way to read either. vibebar://tools has the details."
-                    + memoryInstructions
-            )
+                    + memoryInstructions,
+                style: style
+            ))
         ])
     }
 
     // MARK: Resources
 
-    private func readResource(_ params: MCPJSON?) throws -> MCPJSON {
+    private func readResource(_ params: MCPJSON?, style: MCPToolNameStyle) throws -> MCPJSON {
         guard let uri = params?["uri"]?.stringValue, !uri.isEmpty else {
             throw MCPRPCError.invalidParams("resources/read needs a string 'uri'.")
         }
@@ -276,7 +281,7 @@ public final class MCPServer: @unchecked Sendable {
                 .object([
                     "uri": .string(uri),
                     "mimeType": .string(contents.mimeType),
-                    "text": .string(contents.text)
+                    "text": .string(MCPToolNaming.respell(contents.text, style: style))
                 ])
             ])
         ])
@@ -285,9 +290,12 @@ public final class MCPServer: @unchecked Sendable {
     // MARK: Tools
 
     private func callTool(_ params: MCPJSON?) async throws -> MCPJSON {
-        guard let name = params?["name"]?.stringValue, !name.isEmpty else {
+        guard let requested = params?["name"]?.stringValue, !requested.isEmpty else {
             throw MCPRPCError.invalidParams("tools/call needs a string 'name'.")
         }
+        // Either spelling reaches the same tool; everything below speaks the
+        // dotted name, and the caller's spelling is restored on the way out.
+        let name = MCPToolNaming.canonicalName(for: requested) ?? requested
         if let memory, MemoryMCPSurface.handles(name) {
             return try await memory.call(name: name, rawArguments: params?["arguments"], clientName: memoryClientName())
         }

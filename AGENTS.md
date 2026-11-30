@@ -776,7 +776,9 @@ start; `AppDelegate.applicationShouldTerminate` removes the live one, so
 the socket exists exactly while the app does.
 
 **The bridge.** The same binary run as `VibeBar --mcp-stdio` is a plain
-stdio MCP server that pumps bytes between stdin/stdout and that socket.
+stdio MCP server that pumps bytes between stdin/stdout and that socket
+(through `MCPToolNameBridge`, which only re-encodes a strict client's requests
+— see the two spellings below).
 `AppDelegate.applicationDidFinishLaunching` handles the flag *before* any
 UI exists — no status item, no `AppEnvironment`, no window — and the
 process exits with the pump. Missing socket ⇒ exit 1 with
@@ -802,6 +804,33 @@ spec teaches a model a label that no longer exists. `MCPResourceCatalogTests`
 enforces that every harness, company and provider key appears, and that
 `vibebar://tools` routes every tool in the catalog — a new tool that nobody
 can find is a new tool nobody will call.
+
+**Every tool has two spellings, and the dotted one is the default.**
+Antigravity (the app and the `agy` CLI run one language server) names an MCP
+tool `mcp_<server>_<tool>` and requires that whole name to match
+`^[a-zA-Z0-9_-]{1,64}$` (`shared.ValidateToolName` in its `language_server`);
+a tool that fails is listed struck through and can never be enabled. The MCP
+specification allows a dot, so nothing else changes for other clients:
+`MCPToolNaming` (`Sources/VibeBarCore/MCP/MCPToolNaming.swift`) maps every
+catalogued and memory tool to an underscore spelling (`quota.get` ↔
+`quota_get`, injective, `MCPToolNamingTests`). `tools/call` accepts either
+spelling from anyone, always — permission rules, the skill, the xiaoq Node's
+`memory.search` / `memory.read` / `memory.save` keep working. Which spelling a
+client is *shown* is decided per request by `params._meta["vibebar/toolNames"]`
+(`underscore`, otherwise dotted): it respells `tools/list` names and
+descriptions, the `initialize` instructions, both `vibebar://` resources, and
+JSON-RPC and `isError` messages, never a successful tool answer (that is data
+— a transcript may quote `quota.get`). The socket server cannot tell
+connections apart, so the tag travels in each request: `MCPToolNameBridge`
+(what `--mcp-stdio` runs, in front of the package's `MCPStdioBridge`) watches
+the client's `initialize` and tags every later request of a client in
+`MCPToolNaming.strictClientNames` (`antigravity-client`, the `clientInfo.name`
+Antigravity's MCP client sends). Every other client's lines pass byte for byte.
+`--tool-names=underscore` beside `--mcp-stdio` forces the underscore spelling
+for a strict client the bridge does not recognise (`--tool-names=dotted`
+forces the default); the Library and the setup snippets never write it, so no
+user config entry changes. A new tool must keep `mcp_vibebar_<underscore
+name>` within 64 characters — the test checks it.
 
 **The memory tools are their own surface.** `memory.context`,
 `memory.search`, `memory.read`, `memory.review` (read) and `memory.save`,

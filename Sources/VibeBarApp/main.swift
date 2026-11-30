@@ -17,7 +17,10 @@ signal(SIGPIPE, SIG_IGN)
 // pump stdin/stdout to the running app's socket. Decide that here, before
 // SwiftUI's `App.main()` brings up NSApplication, the Dock, or any window.
 if MCPStdioBridge.isRequested() {
-    exit(MCPStdioBridge.run(socketPath: MCPStdioBridge.socketPath()))
+    // `MCPToolNameBridge` is the package's bridge with a tagger in front, so
+    // a client that refuses dotted tool names (Antigravity) is shown
+    // `quota_get` instead of `quota.get`. Every other client is unchanged.
+    exit(MCPToolNameBridge.run(socketPath: MCPStdioBridge.socketPath()))
 }
 
 // Demo mode redirects the home directory for the whole process, so it has to
