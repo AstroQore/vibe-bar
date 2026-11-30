@@ -373,20 +373,145 @@ public struct SessionAttentionBoard: Equatable, Sendable {
 }
 
 /// Which listed sessions a work-category pass has to look at: ones with
-/// stats it has not judged yet, or whose log changed since. Lets the pass
-/// re-run whenever the list's stats fill in without judging anything twice.
+/// stats it has not judged yet, or whose log changed since — and, whenever
+/// the model can be asked, ones it so far only estimated by rule (the model
+/// was off, cooling down or over its cap). Lets the pass re-run whenever the
+/// list's stats fill in or the model becomes available, without judging
+/// anything twice.
 public struct WorkCategoryCoverage: Equatable, Sendable {
-    private var fingerprints: [String: String] = [:]
+    private struct Seen: Equatable, Sendable {
+        var fingerprint: String
+        var modelChecked: Bool
+    }
+
+    private var seen: [String: Seen] = [:]
 
     public init() {}
 
-    /// Keys of `items` that are new or changed since the last `record`.
-    public func pending(_ items: [SessionWorkMetadata]) -> [String] {
-        items.filter { fingerprints[$0.key] != $0.fingerprint }.map(\.key)
+    /// Keys of `items` that need a pass. `modelAvailable` adds the ones
+    /// recorded as rule-only estimates.
+    public func pending(_ items: [SessionWorkMetadata], modelAvailable: Bool) -> [String] {
+        items.filter { item in
+            guard let entry = seen[item.key], entry.fingerprint == item.fingerprint else { return true }
+            return modelAvailable && !entry.modelChecked
+        }.map(\.key)
     }
 
-    public mutating func record(_ items: [SessionWorkMetadata]) {
-        for item in items { fingerprints[item.key] = item.fingerprint }
+    /// Records what a pass produced; `verdicts` says which the model saw.
+    public mutating func record(_ items: [SessionWorkMetadata], verdicts: [String: SessionWorkCategoryVerdict]) {
+        for item in items {
+            seen[item.key] = Seen(fingerprint: item.fingerprint, modelChecked: verdicts[item.key]?.modelChecked ?? false)
+        }
+    }
+}
+
+/// Turn-end announcements, committed only while notifications are on: a
+/// pass that started with the switch on and finished after it was turned
+/// off records nothing and announces nothing.
+public enum SessionTurnAnnouncements {
+    public struct Observation: Equatable, Sendable {
+        public var key: String
+        public var verdict: SessionAttentionVerdict
+        public var isBeingViewed: Bool
+
+        public init(key: String, verdict: SessionAttentionVerdict, isBeingViewed: Bool) {
+            self.key = key
+            self.verdict = verdict
+            self.isBeingViewed = isBeingViewed
+        }
+    }
+
+    /// Indices of `observations` to deliver. With `notificationsEnabled`
+    /// false the gate is left untouched.
+    public static func commit(
+        _ observations: [Observation],
+        gate: inout SessionTurnNotificationGate,
+        notificationsEnabled: Bool,
+        now: Date
+    ) -> [Int] {
+        guard notificationsEnabled else { return [] }
+        var deliver: [Int] = []
+        for (index, observation) in observations.enumerated() {
+            let decision = gate.observe(key: observation.key, verdict: observation.verdict, isBeingViewed: observation.isBeingViewed, now: now)
+            if decision == .notify { deliver.append(index) }
+        }
+        gate.prune(olderThan: 2 * 86_400, now: now)
+        return deliver
+    }
+}
+
+/// Which background pass may still publish. Each kind of pass (status,
+/// categories, suggestions) holds one: `begin` hands out a ticket,
+/// `invalidate` (a cleared result, a user's decision, a switch turned off)
+/// makes every earlier ticket stale, and a pass publishes only while its
+/// ticket is current.
+public struct InsightPassTicket: Equatable, Sendable {
+    private var generation: UInt64 = 0
+
+    public init() {}
+
+    public mutating func begin() -> UInt64 {
+        generation &+= 1
+        return generation
+    }
+
+    public mutating func invalidate() {
+        generation &+= 1
+    }
+
+    public func isCurrent(_ ticket: UInt64) -> Bool {
+        ticket == generation
+    }
+}
+
+/// The status filter applied to one thread tree, row by row: every row whose
+/// own status matches is shown, with its ancestors as context (marked, so
+/// the list does not pretend they match); rows that do not match and lead
+/// to no match are left out. A filtered tree is shown unfolded, so the list
+/// holds exactly the rows the counts count.
+public enum SessionStatusFilterProjection {
+    public struct Row: Equatable, Sendable {
+        public var id: String
+        public var depth: Int
+        /// Shown only as an ancestor of a matching row.
+        public var isContext: Bool
+
+        public init(id: String, depth: Int, isContext: Bool) {
+            self.id = id
+            self.depth = depth
+            self.isContext = isContext
+        }
+    }
+
+    /// `descendants` in the tree's depth-first order, with their depths.
+    public static func rows(
+        root: String,
+        descendants: [(id: String, depth: Int)],
+        allowed: Set<String>
+    ) -> [Row] {
+        var keep = Set<Int>()
+        var context = Set<Int>()
+        // Ancestors of position i: the nearest earlier positions at each
+        // smaller depth (index -1 is the root).
+        for (index, entry) in descendants.enumerated() where allowed.contains(entry.id) {
+            keep.insert(index)
+            var depth = entry.depth
+            var cursor = index - 1
+            while depth > 1, cursor >= 0 {
+                if descendants[cursor].depth == depth - 1 {
+                    if !allowed.contains(descendants[cursor].id) { context.insert(cursor) }
+                    depth -= 1
+                }
+                cursor -= 1
+            }
+        }
+        let rootMatches = allowed.contains(root)
+        guard rootMatches || !keep.isEmpty else { return [] }
+        var out = [Row(id: root, depth: 0, isContext: !rootMatches)]
+        for (index, entry) in descendants.enumerated() where keep.contains(index) || context.contains(index) {
+            out.append(Row(id: entry.id, depth: entry.depth, isContext: !keep.contains(index)))
+        }
+        return out
     }
 }
 

@@ -325,11 +325,11 @@ final class SessionStatusPublicationTests: XCTestCase {
         }
         var coverage = WorkCategoryCoverage()
         let first = [item("a", "1"), item("b", "1")]
-        XCTAssertEqual(coverage.pending(first), ["a", "b"])
-        coverage.record(first)
+        XCTAssertEqual(coverage.pending(first, modelAvailable: false), ["a", "b"])
+        coverage.record(first, verdicts: [:])
         // The list's worker filled in stats for one more row, and one log grew.
         let later = [item("a", "1"), item("b", "2"), item("c", "1")]
-        XCTAssertEqual(coverage.pending(later), ["b", "c"])
+        XCTAssertEqual(coverage.pending(later, modelAvailable: false), ["b", "c"])
 
         let gateway = FakeInsightGateway.choosing(SessionWorkCategory.feature.rawValue, probability: 0.9)
         let evaluator = SessionWorkCategoryEvaluator(client: reviewClient(gateway), store: SessionInsightStore(url: nil))

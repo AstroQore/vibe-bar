@@ -41,7 +41,8 @@ final class SessionInsightsController: ObservableObject {
     enum SkillScan: Equatable {
         case idle
         case running
-        case done(scanned: Int, windowDays: Int)
+        /// `coveredSince` is set when the scan stopped short of the window.
+        case done(scanned: Int, windowDays: Int, coveredSince: Date?)
     }
 
     @Published private(set) var settings: ModelInsightSettings
@@ -91,12 +92,19 @@ final class SessionInsightsController: ObservableObject {
     private let evidenceCache = ProjectEvidenceCache()
     private var categoryCoverageState = WorkCategoryCoverage()
     private var categoryRowSignature: [String] = []
+    private var categoryRetry: Task<Void, Never>?
+    /// Which pass of each kind may still publish (`InsightPassTicket`).
+    private var statusTicket = InsightPassTicket()
+    private var categoryTicket = InsightPassTicket()
+    private var suggestionTicket = InsightPassTicket()
 
     static let statusInterval: Duration = .seconds(15)
     static let indexRefreshInterval: TimeInterval = 120
     static let categoryRowLimit = 2_000
     nonisolated static let suggestionSessionLimit = 20
     static let skillWindowDays = 30
+    static let skillPageSize = 1_000
+    static let skillScanCeiling = 20_000
 
     init(
         settingsStore: SettingsStore,
@@ -134,7 +142,28 @@ final class SessionInsightsController: ObservableObject {
                 Task { @MainActor in self?.apply(insights) }
             }
             .store(in: &cancellables)
+        // The model's availability for categories moved (master switch,
+        // data class, route, endpoint, privacy): sessions so far only
+        // estimated by rule are worth another pass.
+        settingsStore.$settings
+            .map { settings -> ModelGatewayEnvironment in
+                var endpoints = settings.modelEndpoints
+                endpoints.insights = .default
+                return ModelGatewayEnvironment(settings: endpoints, privacyModeEnabled: settings.costData.privacyModeEnabled)
+            }
+            .removeDuplicates()
+            .dropFirst()
+            .debounce(for: .seconds(1), scheduler: RunLoop.main)
+            .sink { [weak self] _ in self?.scheduleCategories() }
+            .store(in: &cancellables)
         Task { [weak self] in await self?.loadAssignments() }
+    }
+
+    /// Stops a pass and makes anything it had not published yet stale.
+    private static func clear(_ pass: inout Task<Void, Never>?, _ ticket: inout InsightPassTicket) {
+        pass?.cancel()
+        pass = nil
+        ticket.invalidate()
     }
 
     // MARK: Settings
@@ -158,6 +187,13 @@ final class SessionInsightsController: ObservableObject {
         if insights.turnEndNotificationsEnabled, !previous.turnEndNotificationsEnabled {
             notifier.requestAuthorizationIfNeeded()
         }
+        if !insights.turnEndNotificationsEnabled, previous.turnEndNotificationsEnabled {
+            // A pass already parsing or waiting on the model must not
+            // announce (or record) anything once the switch is off.
+            Self.clear(&statusPass, &statusTicket)
+        }
+        if !insights.workCategoriesEnabled { Self.clear(&categoryPass, &categoryTicket) }
+        if !insights.projectAttributionEnabled { Self.clear(&suggestionPass, &suggestionTicket) }
         updateIndexDiscovery()
         updateStatusLoop()
         if insights.workCategoriesEnabled, !previous.workCategoriesEnabled { scheduleCategories() }
@@ -209,6 +245,11 @@ final class SessionInsightsController: ObservableObject {
     /// went away — a page switch inside the Workbench, or the window closing.
     func sessionsPage(shown: Bool) {
         sessionsPageShown = shown
+        guard shown else { return }
+        // Seen at once, so a turn that ends in the next few seconds was
+        // observed running first.
+        updateStatusLoop()
+        scheduleStatusPass()
     }
 
     /// With notifications on, the shared index keeps discovering new
@@ -249,13 +290,15 @@ final class SessionInsightsController: ObservableObject {
 
     private func scheduleStatusPass() {
         guard statusWanted, statusPass == nil else { return }
+        let ticket = statusTicket.begin()
         statusPass = Task { [weak self] in
-            await self?.runStatusPass()
-            self?.statusPass = nil
+            await self?.runStatusPass(ticket: ticket)
+            guard let self, self.statusTicket.isCurrent(ticket) else { return }
+            self.statusPass = nil
         }
     }
 
-    private func runStatusPass() async {
+    private func runStatusPass(ticket: UInt64) async {
         let now = Date()
         let tracked = settings.turnEndNotificationsEnabled ? await recentFromIndex(now: now) : []
         let plan = SessionStatusPassPlan.make(
@@ -270,9 +313,9 @@ final class SessionInsightsController: ObservableObject {
         // An empty page still publishes: an empty board clears what an
         // earlier filter left in the counts and the group.
         let verdicts = plan.evaluate.isEmpty ? [:] : await attentionEvaluator.evaluate(plan.evaluate, now: now)
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, statusTicket.isCurrent(ticket) else { return }
         if settings.sessionStatusEnabled, let board = plan.board(from: verdicts) { publish(board) }
-        if !plan.notify.isEmpty { await announceTurnEnds(verdicts, summaries: plan.notify, now: now) }
+        if !plan.notify.isEmpty { await announceTurnEnds(verdicts, summaries: plan.notify, now: now, ticket: ticket) }
     }
 
     /// Recent Claude Code and Codex sessions from the shared index, for
@@ -319,7 +362,7 @@ final class SessionInsightsController: ObservableObject {
         if list.statusFilterIDs != ids { list.statusFilterIDs = ids }
     }
 
-    private func announceTurnEnds(_ verdicts: [String: SessionAttentionVerdict], summaries: [SessionSummary], now: Date) async {
+    private func announceTurnEnds(_ verdicts: [String: SessionAttentionVerdict], summaries: [SessionSummary], now: Date, ticket: UInt64) async {
         let displayedID = page?.displayedID
         let appActive = NSApp.isActive
         let onScreen = workbenchOnScreen()
@@ -328,19 +371,19 @@ final class SessionInsightsController: ObservableObject {
             verdicts[summary.id].map { (SessionInsightKey.of(summary), summary, $0) }
         }
         let inputs = observations.map { key, summary, verdict in
-            (key, verdict, SessionViewing.isViewing(
+            SessionTurnAnnouncements.Observation(key: key, verdict: verdict, isBeingViewed: SessionViewing.isViewing(
                 sessionID: summary.id, displayedID: displayedID,
                 appActive: appActive, windowOnScreen: onScreen, sessionsPageShown: shown
             ))
         }
-        let decisions = store.update { state -> [SessionTurnNotificationGate.Decision] in
-            let result = inputs.map { key, verdict, viewed in
-                state.notifications.observe(key: key, verdict: verdict, isBeingViewed: viewed, now: now)
-            }
-            state.notifications.prune(olderThan: 2 * 86_400, now: now)
-            return result
+        // Read the switch now, after the awaits: it may have been turned off
+        // while the pass parsed or waited on the model.
+        let enabled = settings.turnEndNotificationsEnabled && statusTicket.isCurrent(ticket)
+        let deliver = store.update { state in
+            SessionTurnAnnouncements.commit(inputs, gate: &state.notifications, notificationsEnabled: enabled, now: now)
         }
-        for (index, decision) in decisions.enumerated() where decision == .notify {
+        for index in deliver {
+            guard settings.turnEndNotificationsEnabled, statusTicket.isCurrent(ticket) else { return }
             let (key, summary, verdict) = observations[index]
             await notifier.deliverSessionWaiting(key: key, summary: summary, state: verdict.state)
         }
@@ -358,23 +401,35 @@ final class SessionInsightsController: ObservableObject {
     }
 
     private func scheduleCategories() {
-        guard settings.workCategoriesEnabled, let page, !pageRows.isEmpty else { return }
+        guard settings.workCategoriesEnabled, let page else { return }
+        guard !pageRows.isEmpty else {
+            // Nothing listed: an empty card, and no earlier pass may land.
+            Self.clear(&categoryPass, &categoryTicket)
+            let empty = SessionWorkCategoryReport.build([])
+            if categoryReport != empty { categoryReport = empty }
+            if categoryCoverage != (0, 0) { categoryCoverage = (0, 0) }
+            categoryRowSignature = []
+            return
+        }
         categoryPass?.cancel()
+        let ticket = categoryTicket.begin()
         let summaries = pageRows.prefix(Self.categoryRowLimit).map(\.summary)
         let structure = page.structure
         let evaluator = categoryEvaluator
+        let client = self.client
         categoryPass = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(1_500))
             guard !Task.isCancelled else { return }
             let gathered = await Self.categoryMetadata(summaries: summaries, structure: structure)
-            guard !Task.isCancelled, let self, self.settings.workCategoriesEnabled else { return }
+            let modelAvailable = await client.skipReason(for: .workCategory) == nil
+            guard !Task.isCancelled, let self, self.settings.workCategoriesEnabled, self.categoryTicket.isCurrent(ticket) else { return }
             let signature = summaries.map(\.id)
-            if self.categoryCoverageState.pending(gathered.metadata).isEmpty,
+            if self.categoryCoverageState.pending(gathered.metadata, modelAvailable: modelAvailable).isEmpty,
                signature == self.categoryRowSignature, self.categoryReport != nil {
                 return
             }
             let verdicts = await evaluator.categorize(gathered.metadata, now: Date())
-            guard !Task.isCancelled, self.settings.workCategoriesEnabled else { return }
+            guard !Task.isCancelled, self.settings.workCategoriesEnabled, self.categoryTicket.isCurrent(ticket) else { return }
             let report = SessionWorkCategoryReport.build(gathered.metadata.map { item in
                 let stat = gathered.stats[item.key]
                 return SessionWorkCategoryReport.Entry(
@@ -384,12 +439,26 @@ final class SessionInsightsController: ObservableObject {
                     hasUnpricedUsage: stat?.hasUnpricedUsage ?? false
                 )
             })
-            self.categoryCoverageState.record(gathered.metadata)
+            self.categoryCoverageState.record(gathered.metadata, verdicts: verdicts)
             self.categoryRowSignature = signature
             if self.categoryReport != report { self.categoryReport = report }
             if self.categoryCoverage != (gathered.metadata.count, summaries.count) {
                 self.categoryCoverage = (gathered.metadata.count, summaries.count)
             }
+            await self.scheduleCategoryRetryAfterCooldown()
+        }
+    }
+
+    /// A cool-down left rule-only estimates behind: look again once it
+    /// ends (still within the day's cap, which `InsightModelClient` keeps).
+    private func scheduleCategoryRetryAfterCooldown() async {
+        guard case let .coolingDown(until) = await client.skipReason(for: .workCategory) else { return }
+        categoryRetry?.cancel()
+        let wait = max(1, until.timeIntervalSinceNow + 1)
+        categoryRetry = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(wait))
+            guard !Task.isCancelled else { return }
+            self?.scheduleCategories()
         }
     }
 
@@ -424,8 +493,14 @@ final class SessionInsightsController: ObservableObject {
     // MARK: Project suggestions
 
     private func scheduleSuggestions() {
-        guard settings.projectAttributionEnabled, let page, !pageRows.isEmpty else { return }
+        guard settings.projectAttributionEnabled, let page else { return }
+        guard !pageRows.isEmpty else {
+            Self.clear(&suggestionPass, &suggestionTicket)
+            if !suggestions.isEmpty { suggestions = [] }
+            return
+        }
         suggestionPass?.cancel()
+        let ticket = suggestionTicket.begin()
         let rows = pageRows
         let structure = self.structure
         let client = self.client
@@ -443,8 +518,10 @@ final class SessionInsightsController: ObservableObject {
             let (evidence, candidates, byKey) = await Self.suggestionEvidence(input, structure: structure, cache: evidenceCache)
             guard !Task.isCancelled else { return }
             let found = await ProjectAttributionRunner.suggest(evidence, candidates: candidates, client: client, homeDirectory: RealHomeDirectory.path)
-            guard !Task.isCancelled, let self, self.settings.projectAttributionEnabled else { return }
-            let items = found.compactMap { suggestion in byKey[suggestion.key].map { SuggestionItem(summary: $0, suggestion: suggestion) } }
+            guard !Task.isCancelled, let self, self.settings.projectAttributionEnabled, self.suggestionTicket.isCurrent(ticket) else { return }
+            // Answers given while this pass ran are read again here.
+            let open = ProjectAttributionSuggestion.undecided(found, decided: store.snapshot().attributions)
+            let items = open.compactMap { suggestion in byKey[suggestion.key].map { SuggestionItem(summary: $0, suggestion: suggestion) } }
             if self.suggestions != items { self.suggestions = items }
         }
     }
@@ -519,14 +596,12 @@ final class SessionInsightsController: ObservableObject {
     }
 
     private func record(_ item: SuggestionItem, _ decision: ProjectAttributionDecision) {
+        // On disk before anything else happens; a pass already running
+        // cannot publish this suggestion again.
+        store.recordAttribution(decision, for: item.suggestion.key)
+        Self.clear(&suggestionPass, &suggestionTicket)
         suggestions.removeAll { $0.id == item.id }
-        let key = item.suggestion.key
-        Task { [weak self] in
-            guard let self else { return }
-            self.store.update { state in state.attributions[key] = decision }
-            self.store.flush()
-            await self.loadAssignments()
-        }
+        Task { [weak self] in await self?.loadAssignments() }
     }
 
     /// Accepted suggestions become `SessionProjectlessSignals.assignedProjects`,
@@ -557,19 +632,49 @@ final class SessionInsightsController: ObservableObject {
         skillPass = Task { [weak self] in
             var usage: SkillUsageFacts?
             if let indexService {
-                let since = Date().addingTimeInterval(-Double(days) * 86_400)
-                let page = try? await SessionVisibleRows.page(indexService, since: since, limit: 3_000)
-                let summaries = (page?.summaries ?? []).filter { SessionActivityScanner.supports($0.provider) }
-                if !summaries.isEmpty {
-                    let tallies = await SessionActivityStore().tallies(for: summaries)
-                    usage = SkillUsageFacts.from(Array(tallies.values), windowDays: days)
+                let now = Date()
+                let since = now.addingTimeInterval(-Double(days) * 86_400)
+                // Page through the whole window, up to a ceiling; a window
+                // with more sessions than that is reported as covering only
+                // back to the oldest session read.
+                var summaries: [SessionSummary] = []
+                var truncated = false
+                var offset = 0
+                while !Task.isCancelled {
+                    guard let page = try? await SessionVisibleRows.page(indexService, since: since, offset: offset, limit: Self.skillPageSize) else {
+                        truncated = offset > 0
+                        break
+                    }
+                    summaries += page.summaries
+                    offset += page.summaries.count
+                    if page.summaries.isEmpty || offset >= page.totalCount { break }
+                    if offset >= Self.skillScanCeiling {
+                        truncated = true
+                        break
+                    }
+                }
+                let readable = summaries.filter { SessionActivityScanner.supports($0.provider) }
+                if !readable.isEmpty {
+                    let covered = SkillUsageFacts.coveredDays(
+                        requestedDays: days, truncated: truncated,
+                        oldestScanned: summaries.compactMap(\.lastActiveAt).min(), now: now
+                    )
+                    let tallies = await SessionActivityStore().tallies(for: readable)
+                    usage = SkillUsageFacts.from(
+                        Array(tallies.values), windowDays: covered,
+                        since: now.addingTimeInterval(-Double(covered) * 86_400)
+                    )
                 }
             }
             guard !Task.isCancelled else { return }
             let findings = await SkillDiagnosticsRunner.run(skills: subjects, usage: usage, client: client, now: Date())
             guard !Task.isCancelled, let self, self.settings.skillDiagnosticsEnabled else { return }
             self.skillFindings = findings.sorted { ($0.skillName.lowercased(), $0.id) < ($1.skillName.lowercased(), $1.id) }
-            self.skillScan = .done(scanned: usage?.sessionsScanned ?? 0, windowDays: days)
+            self.skillScan = .done(
+                scanned: usage?.sessionsScanned ?? 0,
+                windowDays: usage?.windowDays ?? days,
+                coveredSince: usage.flatMap { $0.windowDays < days ? Date().addingTimeInterval(-Double($0.windowDays) * 86_400) : nil }
+            )
         }
     }
 
@@ -582,6 +687,7 @@ final class SessionInsightsController: ObservableObject {
         categoryPass?.cancel()
         suggestionPass?.cancel()
         skillPass?.cancel()
+        categoryRetry?.cancel()
         store.flush()
     }
 }

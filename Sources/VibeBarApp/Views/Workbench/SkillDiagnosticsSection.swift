@@ -58,10 +58,14 @@ struct SkillDiagnosticsSection: View {
                     ProgressView().controlSize(.small)
                     Text(SessionInsightStrings.skillsRunning).font(.caption).foregroundStyle(.secondary)
                 }
-            case let .done(scanned, days):
-                Text(scanned >= SkillDiagnostics.minimumSessionsForUsage
-                     ? SessionInsightStrings.skillsScanned(count: scanned, days: days)
-                     : SessionInsightStrings.skillsNoUsage)
+            case let .done(scanned, days, coveredSince):
+                Text(scanned < SkillDiagnostics.minimumSessionsForUsage
+                     ? SessionInsightStrings.skillsNoUsage
+                     : coveredSince.map {
+                         SessionInsightStrings.skillsScannedPartial(
+                             count: scanned, since: $0.formatted(.dateTime.year().month().day().locale(AppLocale.current))
+                         )
+                     } ?? SessionInsightStrings.skillsScanned(count: scanned, days: days))
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
                 if insights.skillFindings.isEmpty {

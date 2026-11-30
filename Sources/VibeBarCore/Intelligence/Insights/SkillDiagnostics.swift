@@ -37,20 +37,44 @@ public struct SkillUsageFacts: Equatable, Sendable {
         self.windowDays = windowDays
     }
 
-    /// The facts from per-session activity tallies.
-    public static func from(_ tallies: [SessionActivityTally], windowDays: Int, abandonWindow: TimeInterval = SkillDiagnostics.abandonWindow) -> SkillUsageFacts {
+    /// The facts from per-session activity tallies, counting only what
+    /// happened on or after `since` (a session resumed inside the window
+    /// still has its earlier days in its tally; those are not this window's
+    /// use). Day keys are the tallies' own local `yyyy-MM-dd`.
+    public static func from(
+        _ tallies: [SessionActivityTally],
+        windowDays: Int,
+        since: Date,
+        calendar: Calendar = UsageDashboardCalendar.local,
+        abandonWindow: TimeInterval = SkillDiagnostics.abandonWindow
+    ) -> SkillUsageFacts {
+        let parts = calendar.dateComponents([.year, .month, .day], from: since)
+        let sinceKey = String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
         var using: [String: Int] = [:]
         var abandoning: [String: Int] = [:]
         for tally in tallies {
             var names = Set<String>()
-            for day in tally.days.values { for name in day.skills.keys { names.insert(SkillDiagnostics.usageKey(name)) } }
+            for (key, day) in tally.days where key >= sinceKey {
+                for (name, count) in day.skills where count > 0 { names.insert(SkillDiagnostics.usageKey(name)) }
+            }
             for name in names { using[name, default: 0] += 1 }
             guard let end = tally.lastEventAt else { continue }
-            for (name, at) in tally.skillLastUsed where end.timeIntervalSince(at) <= abandonWindow {
+            for (name, at) in tally.skillLastUsed where at >= since && end.timeIntervalSince(at) <= abandonWindow {
                 abandoning[SkillDiagnostics.usageKey(name), default: 0] += 1
             }
         }
         return SkillUsageFacts(sessionsUsing: using, sessionsAbandoning: abandoning, sessionsScanned: tallies.count, windowDays: windowDays)
+    }
+
+    /// How many whole days a scan actually covers. A scan that read the
+    /// whole window covers `requestedDays`; one cut short covers only back to
+    /// the oldest session it read, and says so rather than claiming the
+    /// window.
+    public static func coveredDays(requestedDays: Int, truncated: Bool, oldestScanned: Date?, now: Date) -> Int {
+        guard truncated else { return requestedDays }
+        guard let oldestScanned else { return 0 }
+        let days = Int(max(0, now.timeIntervalSince(oldestScanned)) / 86_400)
+        return min(requestedDays, days)
     }
 }
 

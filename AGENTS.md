@@ -1792,7 +1792,22 @@ capture against § 8 before committing it — a screenshot is source content.
     publishes an empty board), while a shown Sessions page's recent rows
     also feed the notification gate. Work categories re-run, debounced, when
     the list's structure stats fill in, judging only new or changed sessions
-    (`WorkCategoryCoverage`).
+    (`WorkCategoryCoverage`) — plus, once the model is available again
+    (any model-layer change, or a cool-down ending), the ones it so far only
+    estimated by rule. Each pass kind holds an `InsightPassTicket`: an empty
+    result clears its card and outdates earlier passes, a user's answer to
+    a project suggestion is written synchronously and outdates the
+    suggestion pass, and turning notifications off outdates the status pass
+    so nothing is announced or recorded afterwards
+    (`SessionTurnAnnouncements`). The status filter applies to every row by
+    its own status, showing a match's ancestors dimmed as context
+    (`SessionStatusFilterProjection`). Skill usage counts only the
+    window's days (`SkillUsageFacts.from(_:windowDays:since:)`), pages
+    through the window up to a ceiling, and a scan cut short says how far
+    back it actually reached. `memory.judge` serves agents' MCP memory
+    calls (`memory.search`, `memory.context`, `memory.save`) too, under the
+    same daily cap, cool-down and gateway budgets; past them the rule judge
+    answers without an error.
   - *No MCP surface.* No MCP tool reaches the gateway. Widening what is sent
     (a new data class, a new caller, a new kind of content) widens the
     READMEs' privacy section in the same change.

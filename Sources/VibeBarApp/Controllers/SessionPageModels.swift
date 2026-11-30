@@ -429,6 +429,9 @@ final class SessionListModel {
         /// The session on the service that ran it, for a row with no local
         /// transcript.
         var cloudLink: URL? = nil
+        /// Shown under the status filter only as an ancestor of a matching
+        /// row (`SessionStatusFilterProjection`); drawn dimmed.
+        var isFilterContext = false
 
         var id: String { row.id }
         var summary: SessionSummary { row.summary }
@@ -715,7 +718,37 @@ final class SessionListModel {
         var hasThreads = false
         for node in tree.roots {
             guard let row = byID[node.id] else { continue }
-            if let allowed = input.allowed, !allowed.contains(node.id) { continue }
+            if let allowed = input.allowed {
+                // Filtered: every row by its own status, ancestors of a
+                // match as context, the tree unfolded.
+                let projected = SessionStatusFilterProjection.rows(
+                    root: node.id,
+                    descendants: node.descendants.map { ($0, tree.depth(of: $0)) },
+                    allowed: allowed
+                )
+                guard !projected.isEmpty else { continue }
+                var filtered: [DisplayRow] = []
+                for entry in projected {
+                    guard let source = byID[entry.id] else { continue }
+                    var display = DisplayRow(
+                        row: source,
+                        listing: input.listings[source.summary.sourcePath],
+                        depth: entry.depth,
+                        threadCount: entry.depth == 0 ? node.descendants.count : 0,
+                        isExpanded: entry.depth == 0 && projected.count > 1,
+                        isOrphanThread: entry.depth == 0 && node.isOrphanThread,
+                        isLoadingThreads: false,
+                        parentID: entry.depth == 0 ? nil : node.id
+                    )
+                    display.isFilterContext = entry.isContext
+                    if entry.depth > 0 { parents[entry.id] = row.summary }
+                    filtered.append(display)
+                }
+                if node.descendants.count > 0 { hasThreads = true }
+                rootsInOrder.append((filtered[0], Array(filtered.dropFirst())))
+                out.append(contentsOf: filtered)
+                continue
+            }
             let listing = input.listings[row.summary.sourcePath]
             let claudeKids = input.claudeChildren[node.id]
             var threadCount = node.descendants.count

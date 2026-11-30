@@ -47,6 +47,16 @@ public struct ProjectAttributionSuggestion: Equatable, Sendable, Identifiable {
 
     public var id: String { key }
     public var isUncertain: Bool { InsightConfidence.isUncertain(confidence) }
+
+    /// `suggestions` the user has not answered yet, read against the store
+    /// at publish time — a pass that started before an answer must not
+    /// bring the suggestion back.
+    public static func undecided(
+        _ suggestions: [ProjectAttributionSuggestion],
+        decided: [String: ProjectAttributionDecision]
+    ) -> [ProjectAttributionSuggestion] {
+        suggestions.filter { decided[$0.key] == nil }
+    }
 }
 
 /// The user's answer to a suggestion, kept in `session_insights.json`.

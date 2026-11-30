@@ -145,6 +145,11 @@ enum SessionInsightStrings {
     static func skillsScanned(count: Int, days: Int) -> String {
         pick("Usage from \(count) sessions in the last \(days) days.", "使用记录来自最近 \(days) 天的 \(count) 个会话。")
     }
+    /// workbench.skills.diagnostics.scannedPartial — "Usage from {count} sessions since {date}; the window held more"
+    static func skillsScannedPartial(count: Int, since: String) -> String {
+        pick("Usage from \(count) sessions since \(since) only; the window held more than one scan reads.",
+             "使用记录只来自 \(since) 以来的 \(count) 个会话；窗口内会话多于单次扫描上限。")
+    }
     /// workbench.skills.diagnostics.noUsage
     static var skillsNoUsage: String {
         pick("Too few scanned sessions to judge usage; open Usage Stats once to fill the activity cache.",
@@ -201,8 +206,8 @@ enum SessionInsightStrings {
             pick("May send a session's title, the paths it used and project folder paths (home shown as ~) — Metadata only.",
                  "可能发送会话标题、使用过的路径与项目文件夹路径（主目录显示为 ~）——仅元数据。")
         case .memoryJudge, .memoryEmbed:
-            pick("May send memory note text — Memory notes. Embeddings stay off: no configured protocol offers them.",
-                 "可能发送记忆笔记文本——记忆笔记。向量检索保持关闭：当前协议均无向量接口。")
+            pick("May send memory note text — Memory notes — including when agents use memory through MCP (memory.search, memory.context, memory.save), within the same daily cap. Embeddings stay off: no configured protocol offers them.",
+                 "可能发送记忆笔记文本——记忆笔记——包括 agent 通过 MCP 使用记忆时（memory.search、memory.context、memory.save），同样受每日上限约束。向量检索保持关闭：当前协议均无向量接口。")
         }
     }
     /// settings.modelEndpoints.insights.notifications

@@ -151,6 +151,13 @@ public final class SessionInsightStore: @unchecked Sendable {
         return result
     }
 
+    /// Records the user's answer to a project suggestion and writes it at
+    /// once: a choice the user just made must survive an immediate quit.
+    public func recordAttribution(_ decision: ProjectAttributionDecision, for key: String) {
+        update { $0.attributions[key] = decision }
+        flush()
+    }
+
     /// Writes now if anything is pending. Synchronous and cheap when clean.
     public func flush() {
         lock.withLock {
