@@ -333,28 +333,50 @@ public actor MemoryEngine {
 
     /// Every `.md` outside dot-folders and `_system/`, not through links.
     private func walk() -> [FileEntry] {
-        guard let rootPath = try? files.canonicalRoot() else { return [] }
+        var result: [FileEntry] = []
+        forEachMarkdownFile { relative, info in
+            let folderClass = vaultConfig.folderClass(ofRelativePath: relative)
+            guard folderClass != .system, !vaultConfig.isDomainBrief(relative) else { return }
+            let mtime = Int64(info.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(info.st_mtimespec.tv_nsec)
+            result.append(FileEntry(path: relative, mtimeNs: mtime, size: Int64(info.st_size), folderClass: folderClass))
+        }
+        return result
+    }
+
+    /// Every regular `.md` file under the vault root as it is on disk now,
+    /// `_system/` included, dot-folders and dot-files left out, never
+    /// through a symbolic link: its vault-relative path and `lstat`.
+    private func forEachMarkdownFile(_ visit: (String, stat) -> Void) {
+        guard let rootPath = try? files.canonicalRoot() else { return }
         let root = URL(fileURLWithPath: rootPath, isDirectory: true)
         guard let enumerator = FileManager.default.enumerator(
             at: root,
             includingPropertiesForKeys: [.isSymbolicLinkKey],
             options: [.skipsHiddenFiles, .skipsPackageDescendants]
-        ) else { return [] }
-        var result: [FileEntry] = []
+        ) else { return }
         let prefix = rootPath + "/"
         for case let url as URL in enumerator {
             let path = url.path
             guard path.hasPrefix(prefix), url.pathExtension.lowercased() == "md" else { continue }
             let relative = String(path.dropFirst(prefix.count))
             guard !MemoryVaultPaths.hasDotComponent(relative) else { continue }
-            let folderClass = vaultConfig.folderClass(ofRelativePath: relative)
-            guard folderClass != .system, !vaultConfig.isDomainBrief(relative) else { continue }
             var info = stat()
             guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { continue }
-            let mtime = Int64(info.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(info.st_mtimespec.tv_nsec)
-            result.append(FileEntry(path: relative, mtimeNs: mtime, size: Int64(info.st_size), folderClass: folderClass))
+            visit(relative, info)
         }
-        return result
+    }
+
+    /// The vault-relative paths of every `.md` on disk whose basename has
+    /// the link key `key` (case-insensitive, as `[[links]]` resolve), the
+    /// index notwithstanding: a file Obsidian or Sync wrote since the last
+    /// scan counts. A full walk, run on the engine's actor, never the main
+    /// one; only hub creation calls it.
+    func markdownFilesOnDisk(linkKey key: String) -> [String] {
+        var matches: [String] = []
+        forEachMarkdownFile { relative, _ in
+            if MemoryMarkdown.linkKey(relative) == key { matches.append(relative) }
+        }
+        return matches.sorted()
     }
 
     /// Re-reads one file right after the engine wrote it.

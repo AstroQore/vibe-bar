@@ -72,7 +72,11 @@ extension MemoryEngine {
         let text = request.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return refusal("'text' is empty; nothing to remember.") }
         // 1. Refuse secrets.
-        if let kind = MemorySecretScanner.finding(in: [text, request.title ?? "", request.why ?? ""] + request.evidence) {
+        // `project` too: it names a scope, and a hub without a title uses it
+        // as its title and H1.
+        if let kind = MemorySecretScanner.finding(
+            in: [text, request.title ?? "", request.why ?? "", request.project ?? ""] + request.evidence
+        ) {
             return refusal("The text looks like it contains a credential (\(kind)). Nothing was stored; save the fact without the secret.")
         }
         guard reloadVaultConfig() else { return refusal("The vault is not available (no format 2 _system/memory.json).") }
@@ -325,9 +329,16 @@ extension MemoryEngine {
         let domain = attribution.domain
         // Basenames are unique vault-wide (§ 3), so [[slug]] keeps resolving
         // to exactly this hub.
-        if let existing = index.records(basenameKey: MemoryMarkdown.linkKey(slug)).first {
+        let key = MemoryMarkdown.linkKey(slug)
+        if let existing = index.records(basenameKey: key).first {
             return refusal("A note named \(slug) already exists (\(existing.path), id \(existing.handle)); basenames are "
                 + "unique vault-wide, so no hub was written. Use that note, or choose another 'project' slug.")
+        }
+        // The index can lag the disk (a file Sync just wrote, a first index
+        // still running): look at the files themselves too.
+        if let onDisk = markdownFilesOnDisk(linkKey: key).first {
+            return refusal("A file named \(slug).md already exists (\(onDisk)); basenames are unique vault-wide, so no hub "
+                + "was written. Use that note, or choose another 'project' slug.")
         }
         let folder = domain.map { $0 + "/" + MemoryVaultPaths.hubsFolder } ?? MemoryVaultPaths.hubsFolder
         if let crossing = crossDomainLink(
@@ -666,11 +677,8 @@ extension MemoryEngine {
     }
 
     func writeReplacement(_ draft: NoteDraft, superseding old: MemoryNoteRecord) -> ReplacementOutcome {
-        do {
-            _ = try files.read(old.path)
-            _ = try files.resolveForWrite(old.path, target: .frontMatter, config: vaultConfig)
-        } catch {
-            return .stopped(refusal("\(old.handle) cannot be marked superseded (\(error.localizedDescription)); nothing was written."))
+        if let blocked = supersedeBlocker(old) {
+            return .stopped(refusal("\(old.handle) cannot be marked superseded (\(blocked)); nothing was written."))
         }
         var staged = draft
         staged.status = .candidate
@@ -680,32 +688,95 @@ extension MemoryEngine {
         } catch {
             return .stopped(refusal(error.localizedDescription))
         }
-        do {
-            try markSuperseded(old, by: created.handle)
-        } catch {
-            return .stopped(MemoryWriteResult(
-                action: .incomplete, id: created.handle, title: created.title, path: created.path,
-                link: link(created.path), related: [old.handle],
-                message: "Wrote the replacement \(created.handle) but could not mark \(old.handle) superseded "
-                    + "(\(error.localizedDescription)). \(old.handle) is unchanged and still current; the replacement is held "
-                    + "as a candidate with supersedes: [\(old.handle)], so the two are not both active. It is in memory.review; "
-                    + "call memory.supersede on \(old.handle) again, or finish the pair in Obsidian."
-            ))
-        }
-        guard draft.status != .candidate else { return .written(index.record(path: created.path) ?? created) }
-        do {
-            let current = index.record(path: created.path) ?? created
-            try updateFrontMatter(current, [("status", .string(draft.status.rawValue))])
-        } catch {
-            return .stopped(MemoryWriteResult(
-                action: .incomplete, id: created.handle, title: created.title, path: created.path,
-                link: link(created.path), related: [old.handle],
-                message: "Marked \(old.handle) superseded by \(created.handle), but could not set the replacement to "
-                    + "\(draft.status.rawValue) (\(error.localizedDescription)); it stays a candidate in memory.review. "
-                    + "Set its status in Obsidian or save it again."
+        let completion = completeReplacement(created, superseding: [old], status: draft.status)
+        guard case .completed = completion else {
+            return .stopped(replacementIncomplete(
+                created, completion, status: draft.status, lead: "Wrote the replacement \(created.handle)"
             ))
         }
         return .written(index.record(path: created.path) ?? created)
+    }
+
+    /// Why `old` cannot be marked superseded, or `nil` when it can: it must
+    /// be readable and a front-matter write target (§ 9: everything
+    /// checkable is checked before the first write).
+    func supersedeBlocker(_ old: MemoryNoteRecord) -> String? {
+        do {
+            _ = try files.read(old.path)
+            _ = try files.resolveForWrite(old.path, target: .frontMatter, config: vaultConfig)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    /// How the last steps of a replacement went.
+    enum ReplacementCompletion {
+        case completed
+        /// `old` could not be marked; `marked` were marked before it.
+        case markFailed(old: MemoryNoteRecord, error: String, marked: [String])
+        /// Every old note is marked; the replacement could not be promoted.
+        case promoteFailed(olds: [String], error: String)
+    }
+
+    /// The last steps of § 9's replacement order, for a replacement that is
+    /// already on disk as a `candidate` with `supersedes`: mark each old
+    /// note superseded, then give the replacement `status`. Stops at the
+    /// first failure; nothing is undone. `memory.supersede`, an update from
+    /// `memory.save`, and `memory.verify` finishing an interrupted pair all
+    /// run these same steps.
+    func completeReplacement(
+        _ replacement: MemoryNoteRecord, superseding olds: [MemoryNoteRecord], status: MemoryNoteStatus
+    ) -> ReplacementCompletion {
+        var marked: [String] = []
+        for old in olds {
+            do {
+                try markSuperseded(old, by: replacement.handle)
+                marked.append(old.handle)
+            } catch {
+                return .markFailed(old: old, error: error.localizedDescription, marked: marked)
+            }
+        }
+        guard status != .candidate else { return .completed }
+        do {
+            let current = index.record(path: replacement.path) ?? replacement
+            try updateFrontMatter(current, [("status", .string(status.rawValue))])
+        } catch {
+            return .promoteFailed(olds: marked, error: error.localizedDescription)
+        }
+        return .completed
+    }
+
+    /// The `incomplete` answer for a replacement that stopped part-way: what
+    /// is on disk, and a way to finish it that never writes another
+    /// replacement (`memory.verify` on the replacement finishes the pair).
+    func replacementIncomplete(
+        _ replacement: MemoryNoteRecord, _ completion: ReplacementCompletion, status: MemoryNoteStatus, lead: String
+    ) -> MemoryWriteResult {
+        let new = replacement.handle
+        let message: String
+        let related: [String]
+        switch completion {
+        case .completed:
+            message = lead + "."
+            related = []
+        case let .markFailed(old, error, marked):
+            let done = marked.isEmpty ? "" : " \(marked.joined(separator: ", ")) is marked superseded by \(new)."
+            message = "\(lead) but could not mark \(old.handle) superseded (\(error)).\(done) \(old.handle) is unchanged and "
+                + "still current; \(new) is held as a candidate with supersedes: [\(replacement.supersedes.joined(separator: ", "))], "
+                + "so the two are not both active. It is in memory.review. Once \(old.handle) can be written, call "
+                + "memory.verify on \(new) with evidence to finish the pair, or mark \(old.handle) superseded in Obsidian."
+            related = marked + [old.handle]
+        case let .promoteFailed(olds, error):
+            message = "\(lead); \(olds.joined(separator: ", ")) is marked superseded by \(new), but \(new) could not be set "
+                + "to \(status.rawValue) (\(error)); it stays a candidate in memory.review. Call memory.verify on \(new) "
+                + "with evidence, or set its status in Obsidian."
+            related = olds
+        }
+        return MemoryWriteResult(
+            action: .incomplete, id: new, title: replacement.title, path: replacement.path,
+            link: link(replacement.path), related: related, message: message
+        )
     }
 
     func markSuperseded(_ old: MemoryNoteRecord, by newHandle: String) throws {
@@ -758,28 +829,32 @@ extension MemoryEngine {
         if !added.isEmpty { updates.append(("evidence", .list(existing + added))) }
 
         // A candidate becomes active once it is verified with evidence
-        // (given now, or already on the note). Two guards keep § 9's rule
-        // that one fact never has two active notes, and keep a conflict in
-        // sight: a candidate whose `supersedes` note is still active stays a
-        // candidate (the replacement pair is unfinished), and a promoted
-        // candidate that `contradicts` a live note keeps that note in its
-        // `contradicts` key, so memory.review still lists the conflict.
+        // (given now, or already on the note), keeping § 9's rule that one
+        // fact never has two active notes. A candidate whose `supersedes`
+        // note is still active is an interrupted replacement: verify finishes
+        // it with the same steps (mark the old note superseded, then promote).
+        // A promoted candidate that `contradicts` a live note keeps that note
+        // in its `contradicts` key, so memory.review still lists the conflict.
         var promotion = MemoryVerifyPromotion.notCandidate
         var related: [String] = []
         if record.statusValue == .candidate {
             let hasEvidence = (existing + evidence).contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            let unfinished = record.supersedes.compactMap { self.record(handle: $0) }.filter { $0.statusValue == .active }
-            if !unfinished.isEmpty {
-                promotion = .replacesActive(unfinished.map(\.handle))
-                related = unfinished.map(\.handle)
-            } else if !hasEvidence {
-                promotion = .needsEvidence
-            } else {
+            let pending = record.supersedes.compactMap { self.record(handle: $0) }.filter { $0.statusValue == .active }
+            let blocker = pending.lazy.compactMap { old -> (String, String)? in
+                if old.domain != record.domain { return (old.handle, "it is in another domain, and supersede never crosses one") }
+                return self.supersedeBlocker(old).map { (old.handle, $0) }
+            }.first
+            if !hasEvidence {
+                promotion = .needsEvidence(finishing: pending.map(\.handle))
+                related = pending.map(\.handle)
+            } else if let blocker {
+                promotion = .blocked(old: blocker.0, reason: blocker.1)
+                related = pending.map(\.handle)
+            } else if pending.isEmpty {
                 updates.append(("status", .string(MemoryNoteStatus.active.rawValue)))
-                let live = record.contradicts.compactMap { self.record(handle: $0) }
-                    .filter { $0.statusValue == .active || $0.statusValue == .candidate }
-                promotion = .promoted(contradicting: live.map { "\($0.handle) (\"\($0.title)\")" })
-                related = live.map(\.handle)
+                promotion = .promoted
+            } else {
+                promotion = .finishPair(pending)
             }
         }
         do {
@@ -787,23 +862,41 @@ extension MemoryEngine {
         } catch {
             return refusal(error.localizedDescription)
         }
-        var message = "Marked verified on \(clock.day())" + (added.isEmpty ? "." : " with \(added.count) new evidence item(s).")
+        let day = clock.day()
+        var message = "Marked verified on \(day)" + (added.isEmpty ? "." : " with \(added.count) new evidence item(s).")
+        func contradictionNote() -> String {
+            let live = record.contradicts.compactMap { self.record(handle: $0) }
+                .filter { $0.statusValue == .active || $0.statusValue == .candidate }
+            related += live.map(\.handle)
+            guard !live.isEmpty else { return "" }
+            let names = live.map { "\($0.handle) (\"\($0.title)\")" }.joined(separator: ", ")
+            return " It contradicts \(names), still current: both stay listed as a conflict in memory.review until one "
+                + "is superseded or forgotten."
+        }
         switch promotion {
         case .notCandidate:
             break
-        case let .promoted(contradicting):
-            message += " Promoted from candidate to active."
-            if !contradicting.isEmpty {
-                message += " It contradicts \(contradicting.joined(separator: ", ")), still current: both stay listed as a "
-                    + "conflict in memory.review until one is superseded or forgotten."
+        case .promoted:
+            message += " Promoted from candidate to active." + contradictionNote()
+        case let .finishPair(olds):
+            let current = index.record(path: record.path) ?? record
+            let completion = completeReplacement(current, superseding: olds, status: .active)
+            guard case .completed = completion else {
+                return replacementIncomplete(current, completion, status: .active, lead: "Marked \(record.handle) verified on \(day)")
             }
-        case .needsEvidence:
+            let handles = olds.map(\.handle).joined(separator: ", ")
+            related = olds.map(\.handle)
+            message += " Finished the replacement: marked \(handles) superseded by \(record.handle), then promoted "
+                + "\(record.handle) from candidate to active." + contradictionNote()
+        case let .needsEvidence(finishing):
             message += " It is still a candidate: promoting it to active needs at least one evidence item. Call "
-                + "memory.verify again with 'evidence' (a session ref, command, path or URL that confirms it)."
-        case let .replacesActive(handles):
-            message += " It is still a candidate: it supersedes \(handles.joined(separator: ", ")), which is still active, "
-                + "so promoting it would leave two active notes for one fact. Finish the pair first (mark the old note "
-                + "superseded in Obsidian, or call memory.supersede on it)."
+                + "memory.verify again with 'evidence' (a session ref, command, path or URL that confirms it)"
+                + (finishing.isEmpty ? "." : "; that also marks \(finishing.joined(separator: ", ")), which it supersedes and "
+                    + "which is still active, superseded.")
+        case let .blocked(old, reason):
+            message += " It is still a candidate: it supersedes \(old), which is still active and cannot be marked "
+                + "superseded (\(reason)). Nothing else changed; \(old) stays current. Once \(old) can be written, call "
+                + "memory.verify on \(record.handle) again, or mark \(old) superseded in Obsidian."
         }
         return MemoryWriteResult(
             action: .verified, id: record.handle, title: record.title, path: record.path,
@@ -918,14 +1011,18 @@ extension MemoryNoteRecord {
     }
 }
 
-/// What `memory.verify` did to a note's status.
+/// What `memory.verify` does to a note's status.
 enum MemoryVerifyPromotion {
     /// The note was not a candidate; its status is unchanged.
     case notCandidate
-    /// Candidate → active; the live notes it contradicts, as `id ("title")`.
-    case promoted(contradicting: [String])
-    /// Still a candidate: no evidence on the call or the note.
-    case needsEvidence
-    /// Still a candidate: the notes it supersedes are still active.
-    case replacesActive([String])
+    /// Candidate → active.
+    case promoted
+    /// Candidate whose `supersedes` notes are still active: mark them
+    /// superseded, then promote it.
+    case finishPair([MemoryNoteRecord])
+    /// Still a candidate: no evidence on the call or the note. `finishing`
+    /// lists the still-active notes it supersedes.
+    case needsEvidence(finishing: [String])
+    /// Still a candidate: an old note it supersedes cannot be marked.
+    case blocked(old: String, reason: String)
 }

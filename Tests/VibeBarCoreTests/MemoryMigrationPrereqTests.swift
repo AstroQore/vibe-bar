@@ -281,18 +281,115 @@ final class MemoryMigrationPrereqTests: XCTestCase {
         XCTAssertFalse(quiet.message.contains("contradicts"), quiet.message)
     }
 
-    func testVerifyKeepsAnUnfinishedReplacementACandidate() async throws {
+    func testVerifyFinishesAnInterruptedReplacement() async throws {
         let vault = try V()
         try vault.write("notes/old.md", V.note(id: V.ulid(1), title: "Old", body: "old\n"))
         try vault.write("notes/new.md", V.note(
             id: V.ulid(2), title: "New", status: "candidate", extra: ["supersedes: [\(V.ulid(1))]"], body: "new\n"
         ))
         let engine = try await ready(vault)
-        let result = await engine.verify(handle: V.ulid(2), evidence: ["checked"])
-        XCTAssertEqual(result.action, .verified)
-        XCTAssertTrue(result.message.contains("still a candidate"), result.message)
-        XCTAssertTrue(result.message.contains(V.ulid(1)), result.message)
+
+        // Without evidence nothing about the pair changes.
+        let bare = await engine.verify(handle: V.ulid(2), evidence: [])
+        XCTAssertEqual(bare.action, .verified)
+        XCTAssertTrue(bare.message.contains("still a candidate"), bare.message)
+        XCTAssertTrue(bare.message.contains("needs at least one evidence item"), bare.message)
+        XCTAssertFalse(bare.message.contains("memory.supersede"), bare.message)
         XCTAssertEqual(status(vault, "notes/new.md"), "candidate")
         XCTAssertEqual(status(vault, "notes/old.md"), "active")
+
+        let result = await engine.verify(handle: V.ulid(2), evidence: ["checked"])
+        XCTAssertEqual(result.action, .verified, result.message)
+        XCTAssertTrue(result.message.contains("Finished the replacement: marked \(V.ulid(1)) superseded by \(V.ulid(2))"), result.message)
+        XCTAssertTrue(result.message.contains("promoted \(V.ulid(2)) from candidate to active"), result.message)
+        XCTAssertEqual(result.related, [V.ulid(1)])
+        XCTAssertEqual(status(vault, "notes/new.md"), "active")
+        XCTAssertEqual(status(vault, "notes/old.md"), "superseded")
+        XCTAssertTrue(vault.read("notes/old.md").contains("superseded_by: [\(V.ulid(2))]"))
+        XCTAssertEqual(vault.markdownFiles(), ["notes/new.md", "notes/old.md"], "no second replacement")
+        let search = await engine.search(MemorySearchRequest(query: "old"))
+        XCTAssertFalse(search.items.contains { $0.id == V.ulid(1) })
+    }
+
+    func testVerifyThatCannotMarkTheOldNoteSaysWhatIsOnDisk() async throws {
+        let vault = try V()
+        // The old note's folder refuses new files, so marking it fails
+        // after every check that can run first has passed.
+        try vault.write("notes/locked/old.md", V.note(id: V.ulid(1), title: "Old", body: "old\n"))
+        try vault.write("notes/new.md", V.note(
+            id: V.ulid(2), title: "New", status: "candidate", extra: ["supersedes: [\(V.ulid(1))]"], body: "new\n"
+        ))
+        let engine = try await ready(vault)
+        let locked = vault.url("notes/locked").path
+        XCTAssertEqual(chmod(locked, 0o555), 0)
+        defer { chmod(locked, 0o755) }
+        let result = await engine.verify(handle: V.ulid(2), evidence: ["checked"])
+        XCTAssertEqual(result.action, .incomplete, result.message)
+        XCTAssertTrue(result.message.contains("could not mark \(V.ulid(1)) superseded"), result.message)
+        XCTAssertTrue(result.message.contains("\(V.ulid(1)) is unchanged and still current"), result.message)
+        XCTAssertTrue(result.message.contains("call memory.verify on \(V.ulid(2))"), result.message)
+        XCTAssertFalse(result.message.contains("memory.supersede"), result.message)
+        XCTAssertEqual(status(vault, "notes/new.md"), "candidate")
+        XCTAssertTrue(vault.read("notes/new.md").contains("verified: 2026-11-30"))
+        XCTAssertEqual(status(vault, "notes/locked/old.md"), "active")
+        XCTAssertEqual(vault.markdownFiles(), ["notes/locked/old.md", "notes/new.md"])
+        let review = await engine.review()
+        XCTAssertTrue(review.entries.contains { $0.category == .candidate && $0.id == V.ulid(2) })
+
+        // Once the folder is writable again, verify finishes the pair.
+        XCTAssertEqual(chmod(locked, 0o755), 0)
+        let retry = await engine.verify(handle: V.ulid(2), evidence: [])
+        XCTAssertTrue(retry.message.contains("Finished the replacement"), retry.message)
+        XCTAssertEqual(status(vault, "notes/locked/old.md"), "superseded")
+        XCTAssertEqual(status(vault, "notes/new.md"), "active")
+    }
+
+    func testVerifyNeverMarksAColdNoteSuperseded() async throws {
+        let vault = try V()
+        try vault.write("archive/old.md", V.note(id: V.ulid(1), title: "Old", body: "old\n"))
+        try vault.write("notes/new.md", V.note(
+            id: V.ulid(2), title: "New", status: "candidate", extra: ["supersedes: [\(V.ulid(1))]"], body: "new\n"
+        ))
+        let engine = try await ready(vault)
+        let before = vault.read("archive/old.md")
+        let result = await engine.verify(handle: V.ulid(2), evidence: ["checked"])
+        XCTAssertEqual(result.action, .verified)
+        XCTAssertTrue(result.message.contains("cannot be marked superseded"), result.message)
+        XCTAssertFalse(result.message.contains("memory.supersede"), result.message)
+        XCTAssertEqual(status(vault, "notes/new.md"), "candidate")
+        XCTAssertEqual(vault.read("archive/old.md"), before)
+    }
+
+    // MARK: Review fixes
+
+    func testSaveScansProjectForCredentials() async throws {
+        let vault = try V()
+        let engine = try await ready(vault)
+        let secret = "ghp_" + String(repeating: "a", count: 36)
+        for kind: MemoryNoteKind in [.hub, .fact] {
+            let result = await engine.save(MemorySaveRequest(text: "Lead.", kind: kind, project: secret))
+            XCTAssertEqual(result.action, .refused, "\(kind)")
+            XCTAssertTrue(result.message.contains("credential"), result.message)
+            XCTAssertFalse(result.message.contains(secret))
+        }
+        XCTAssertTrue(vault.markdownFiles().isEmpty)
+    }
+
+    func testHubRefusesABasenameOnlyOnDisk() async throws {
+        let vault = try V()
+        let engine = try await ready(vault)
+        // Written after the last scan, so the index has not seen it.
+        try vault.write("notes/2026/Acme.md", "Written by Sync.\n")
+        try vault.write("_system/brief-notes.md", "system\n")
+        try vault.write(".obsidian/plugins/tools.md", "hidden\n")
+        let result = await engine.save(MemorySaveRequest(text: "Lead.", kind: .hub, project: "acme"))
+        XCTAssertEqual(result.action, .refused, result.message)
+        XCTAssertTrue(result.message.contains("notes/2026/Acme.md"), result.message)
+        XCTAssertFalse(vault.exists("hubs/acme.md"))
+        let system = await engine.save(MemorySaveRequest(text: "Lead.", kind: .hub, project: "brief-notes"))
+        XCTAssertEqual(system.action, .refused, system.message)
+        // A dot-folder is never looked at.
+        let hidden = await engine.save(MemorySaveRequest(text: "Lead.", kind: .hub, project: "tools"))
+        XCTAssertEqual(hidden.action, .created, hidden.message)
     }
 }

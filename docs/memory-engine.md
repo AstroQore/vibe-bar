@@ -157,7 +157,10 @@ project:<slug>`, `entities: ["[[<slug>]]"]`), an H1 with the title (the
 call's `title`, else its `project`), `text` as the lead paragraph, then the
 marked block with an empty list, and `why` under `## Why`. It is created
 exclusively and never replaces a file; any existing note with that basename,
-in any folder (cold included), refuses the call.
+in any folder (cold and `_system/` included, dot-folders excepted), refuses
+the call. Basenames compare case-insensitively, as links resolve, and the
+check looks at the files on disk as well as the index, so a file synced in
+since the last scan counts.
 
 The marked block is the only generated prose in the vault. Each sentence in it
 carries the id of the note that supports it; a sentence the verifier cannot
@@ -283,7 +286,7 @@ off by default.
 | `memory.search` | `{query, scope?, kind?, project?, includeCold?, limit?, maxChars?}` → ranked chunks with note id, title, trust tag and an `obsidian://` link. `scope` is a note scope, a domain (`company`) or an excluded domain (`-company`). |
 | `memory.read` | `{id, section?, maxChars?}` → one note or one of its sections. |
 | `memory.save` | `{text, title?, kind?, project?, evidence?, source?, why?, scope?, cwd?}` → runs the write pipeline (§ 9). Answers with what it did: created, merged into an existing note's evidence, recorded as superseding, or held as a candidate, and why. With `kind: "hub"` it creates a hub instead (§ 4): `project` is required, `scope` may only be a domain or `project:<slug>`, and an existing note with the hub's basename refuses it. |
-| `memory.verify` | `{id, evidence?}` → the caller re-checked this against reality; sets `verified` to today and `source: verified`. A `candidate` with at least one evidence item (in the call or already on the note) becomes `active`, and the answer says so; without evidence it stays a candidate and the answer says what is missing. A candidate whose `supersedes` note is still `active` stays a candidate (the replacement pair is unfinished). A promoted candidate keeps its `contradicts`; the answer names the contradicted notes still current, and `memory.review` keeps listing the conflict. |
+| `memory.verify` | `{id, evidence?}` → the caller re-checked this against reality; sets `verified` to today and `source: verified`. A `candidate` with at least one evidence item (in the call or already on the note) becomes `active`, and the answer says so; without evidence it stays a candidate and the answer says what is missing. A candidate whose `supersedes` note is still `active` is an interrupted replacement (§ 9): with evidence, verify finishes it with the same steps — the old note is marked `superseded` with `superseded_by`, then the candidate becomes `active` — and the answer says so; without evidence nothing about the pair changes. An old note that cannot be marked (in a cold folder, another domain, or unwritable) leaves the candidate a candidate, and the answer says what is on disk. A promoted candidate keeps its `contradicts`; the answer names the contradicted notes still current, and `memory.review` keeps listing the conflict. |
 | `memory.supersede` | `{id, text, evidence?, why}` → writes the replacement and links both notes. The old note stays, marked `superseded`. A note already superseded is refused with the id of its replacement. |
 | `memory.forget` | `{id, why}` → `status: archived`. |
 | `memory.review` | `{limit?, scope?}` → the queue a maintainer works through: candidates, conflicts, stale volatile notes, oversized and non-conforming notes, duplicate basenames, proposals and interrupted writes. Cold folders are left out (§ 2). |
@@ -300,8 +303,9 @@ rebind no call is answered from the previous vault.
 
 `memory.save` is the only way new knowledge enters the vault.
 
-1. **Refuse secrets.** Text matching credential patterns is rejected with the
-   reason; nothing is stored.
+1. **Refuse secrets.** `text`, `title`, `why`, `project` and `evidence` are
+   checked; one matching credential patterns is rejected with the reason;
+   nothing is stored.
 2. **Classify.** `kind`, `scope`, `volatility` and whether the text is worth
    keeping at all. With a decision model these are parallel judgments over the
    same state; without one, the caller's arguments are used and missing ones
@@ -328,7 +332,9 @@ rebind no call is answered from the previous vault.
    `superseded`, then the new one gets its intended status. If a step fails
    the answer is `incomplete` and says what is on disk: the new note stays a
    candidate (listed in `memory.review`) whose `supersedes` names the old
-   one, so the pair can be finished later. Nothing is deleted to undo it.
+   one. `memory.verify` on the new note with evidence finishes the pair with
+   the same remaining steps, writing no further replacement. Nothing is
+   deleted to undo it.
 
 ## 10. Lifecycle
 

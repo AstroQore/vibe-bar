@@ -182,7 +182,8 @@ public final class MemoryMCPSurface: @unchecked Sendable {
         description: """
             You re-checked a note against reality and it holds: sets 'verified' to today and source to \
             'verified', adding any evidence. A candidate with evidence (given now or already on it) is \
-            promoted to active; the answer says so, or what is still missing. Needs the memory write setting.
+            promoted to active; if it replaces a still-active note, that note is first marked superseded. \
+            The answer says what changed or what is missing. Needs the memory write setting.
             """,
         inputSchema: MCPToolCatalog.object(
             properties: ["id": MCPToolCatalog.string("Note id."), "evidence": evidence, "format": format],
