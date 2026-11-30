@@ -18,7 +18,9 @@ builds that directory from a maintainer's live ``~/.vibebar`` store:
 * Agent sessions and a library of skills are **fabricated**: a dozen
   sessions across Claude Code, Claude Cowork, Codex, ChatGPT Work, Grok
   Build, Muse Code, Devin and Mistral Vibe under ``/Users/example/Code``,
-  and two dozen public skills linked into every managed harness directory.
+  and two dozen public skills linked into every managed harness directory,
+  and a set of MCP servers in the agents' own config files (stdio and HTTP,
+  shared and differing, one unreadable file, one plugin-provided server).
 * Devin's and Mistral Vibe's quota caches, cost snapshots and cached
   status pages (and Muse Code's status, and Muse's quota) are fabricated when the source store
   has none yet, so their pages have something to show before the
@@ -781,6 +783,89 @@ class Builder:
         vibe_config.write_text('disabled_skills = ["pptx"]\n')
         self.report.append(f"skills: {len(registry)} across {len(app_dirs)} harness dirs")
 
+    # -- fabricated: MCP servers ---------------------------------------------------
+
+    def build_mcp(self) -> None:
+        """MCP servers in each agent's own config file, for the Library's MCP
+        page: stdio and HTTP, some defined identically in several agents (one
+        server, shared), one defined differently in one agent, one file the
+        Library cannot parse, and one server a Claude Code plugin brings."""
+        home = self.output_home
+        code = f"{EXAMPLE_HOME}/Code"
+        filesystem = {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", code]}
+        playwright = {"command": "npx", "args": ["-y", "@playwright/mcp@latest"]}
+        write_json(
+            home / ".claude.json",
+            {
+                "mcpServers": {
+                    "filesystem": {"type": "stdio", **filesystem},
+                    "playwright": {"type": "stdio", **playwright},
+                    "github": {"type": "http", "url": "https://api.githubcopilot.com/mcp/"},
+                    "sentry": {"type": "http", "url": "https://mcp.sentry.dev/mcp"},
+                    "postgres": {
+                        "type": "stdio",
+                        "command": "uvx",
+                        "args": ["postgres-mcp", "--access-mode=restricted"],
+                    },
+                }
+            },
+        )
+        codex_config = home / ".codex" / "config.toml"
+        with codex_config.open("a") as handle:
+            handle.write(
+                "\n[mcp_servers.filesystem]\n"
+                'command = "npx"\n'
+                f'args = ["-y", "@modelcontextprotocol/server-filesystem", "{code}"]\n'
+                "\n[mcp_servers.playwright]\n"
+                'command = "npx"\n'
+                'args = ["-y", "@playwright/mcp@latest"]\n'
+                "\n[mcp_servers.context7]\n"
+                'url = "https://mcp.context7.com/mcp"\n'
+            )
+        write_json(
+            home / ".cursor" / "mcp.json",
+            {
+                "mcpServers": {
+                    "filesystem": filesystem,
+                    "context7": {"url": "https://mcp.context7.com/mcp"},
+                    "linear": {"url": "https://mcp.linear.app/sse"},
+                }
+            },
+        )
+        gemini_settings = home / ".gemini" / "settings.json"
+        gemini = read_json(gemini_settings) if gemini_settings.is_file() else {}
+        gemini["mcpServers"] = {
+            "filesystem": filesystem,
+            # Same name, different arguments: drawn as "differs" in Gemini CLI.
+            "playwright": {"command": "npx", "args": ["-y", "@playwright/mcp@latest", "--headless"]},
+        }
+        write_json(gemini_settings, gemini)
+        with (home / ".grok" / "config.toml").open("a") as handle:
+            handle.write(
+                "\n[mcp_servers.memory]\n"
+                'command = "npx"\n'
+                'args = ["-y", "@modelcontextprotocol/server-memory"]\n'
+            )
+        # A file the Library cannot parse: its row reports the problem.
+        broken = home / ".gemini" / "config" / "mcp_config.json"
+        broken.parent.mkdir(parents=True, exist_ok=True)
+        broken.write_text('{\n  "mcpServers": {\n    "filesystem": {"command": "npx",\n')
+        # One server a Claude Code plugin brings with it: listed read-only.
+        plugin_id = "notion@claude-plugins-official"
+        plugin_dir = home / ".claude" / "plugins" / "cache" / "claude-plugins-official" / "notion" / "1.0.0"
+        (plugin_dir / ".claude-plugin").mkdir(parents=True, exist_ok=True)
+        write_json(plugin_dir / ".claude-plugin" / "plugin.json", {"name": "notion", "description": "Notion workspace tools"})
+        write_json(plugin_dir / ".mcp.json", {"mcpServers": {"notion": {"type": "http", "url": "https://mcp.notion.com/mcp"}}})
+        write_json(
+            home / ".claude" / "plugins" / "installed_plugins.json",
+            {"version": 2, "plugins": {plugin_id: [{"scope": "user", "installPath": str(plugin_dir), "version": "1.0.0"}]}},
+        )
+        claude_settings = home / ".claude" / "settings.json"
+        settings = read_json(claude_settings) if claude_settings.is_file() else {}
+        settings.setdefault("enabledPlugins", {})[plugin_id] = True
+        write_json(claude_settings, settings)
+        self.report.append("mcp: 9 servers across 5 agent files, 1 unreadable file, 1 plugin server")
+
     # -- driver ------------------------------------------------------------------
 
     def build(self) -> None:
@@ -796,6 +881,7 @@ class Builder:
         self.build_static_copies()
         self.build_sessions()
         self.build_skills()
+        self.build_mcp()
         (self.output_home / MARKER_FILE).write_text(
             "Vibe Bar demo home. Generated by Scripts/demo_home.py; safe to delete.\n"
             "Point the app at it with VIBEBAR_DEMO_HOME=<this directory>.\n"

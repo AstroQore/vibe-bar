@@ -14,7 +14,9 @@ import Foundation
 /// updates are all expressible against that one seam — and testable without it.
 public actor SkillsService {
     public struct UninstallResult: Sendable {
-        public let backupURL: URL
+        /// `nil` when there was nothing to back up: an owned row whose
+        /// shared folder was already gone.
+        public let backupURL: URL?
         /// Per app: whether the app-side entry was actually removed. `false`
         /// means something the user could have authored was left in place.
         public let removedByApp: [SkillAppTarget: Bool]
@@ -25,7 +27,7 @@ public actor SkillsService {
         public let retainedNativeApps: [SkillAppTarget]
 
         public init(
-            backupURL: URL,
+            backupURL: URL?,
             removedByApp: [SkillAppTarget: Bool],
             retainedNativeApps: [SkillAppTarget] = []
         ) {
@@ -152,6 +154,11 @@ public actor SkillsService {
             // registered. A link is not a shared copy and is never hashed.
             if !snapshot.isLinked,
                SkillPathValidator.isValid(snapshot.directory),
+               SkillFileSystem.kind(of: ssotDirectory(for: snapshot.directory)) == .missing {
+                reconciled.sharedDirectoryMissing = true
+            }
+            if !snapshot.isLinked,
+               SkillPathValidator.isValid(snapshot.directory),
                case let ssot = ssotDirectory(for: snapshot.directory),
                SkillFileSystem.kind(of: ssot) == .directory {
                 let key = ssot.standardizedFileURL.path
@@ -242,6 +249,7 @@ public actor SkillsService {
             enriched.nativeStateUnknownApps = derived.nativeStateUnknownApps
             enriched.localContentHash = derived.localContentHash
             enriched.linkCheck = derived.linkCheck
+            enriched.sharedDirectoryMissing = derived.sharedDirectoryMissing
             return enriched
         }
     }
@@ -572,7 +580,14 @@ public actor SkillsService {
         if let receipt = skill.linkReceipt {
             return try await unlinkLinkedSkill(skill, receipt: receipt)
         }
-        let backupURL = try backups.createBackup(of: skill.directory, skill: skill)
+        // A shared folder that is already gone has nothing to back up, and
+        // its absence is no reason to keep the row: what is left of it — the
+        // links into the shared root, Vibe Bar's unchanged copies, the
+        // registry record — is removed exactly as for a present folder.
+        try SkillPathValidator.validate(directoryName: skill.directory)
+        let backupURL: URL? = SkillFileSystem.kind(of: ssotDirectory(for: skill.directory)) == .missing
+            ? nil
+            : try backups.createBackup(of: skill.directory, skill: skill)
         var removedByApp: [SkillAppTarget: Bool] = [:]
         for app in SkillAppTarget.allCases where app.supportsProjection {
             removedByApp[app] = try engine.unmaterialize(

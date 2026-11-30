@@ -300,98 +300,81 @@ struct SkillAppToggleRow: View {
     }
 }
 
-/// One installed skill: what it is, where it came from, and which agent CLIs
-/// currently see it.
-struct SkillListRow: View {
+/// What a row can ask the page to do. Grouped so the row itself compares by
+/// its data alone (`Equatable`): a closure has no equality, and a row that
+/// could not be compared was re-rendered on every change anywhere on the
+/// page — a toast, a busy key, a keystroke.
+struct SkillRowActions {
+    var setActivation: (SkillAppTarget, SkillActivationAction) -> Void
+    var update: () -> Void
+    var acceptLocalChanges: () -> Void
+    var requestUninstall: () -> Void
+    var showCopies: () -> Void
+    var reconfirmSource: () -> Void
+    var requestConversion: () -> Void
+}
+
+/// One installed skill: a mark, its name and state tags, what it is for,
+/// and which agent CLIs see it.
+///
+/// The source repository is the group heading above the row, so the row
+/// no longer repeats it; a linked row names the folder it links to instead.
+struct SkillListRow: View, Equatable {
     let density: Theme.Density
     let skill: Skill
     let updateState: SkillUpdateState?
     let isBusy: Bool
-    let onSetActivation: (SkillAppTarget, SkillActivationAction) -> Void
-    let onUpdate: () -> Void
-    let onAcceptLocalChanges: () -> Void
-    let onUninstall: () -> Void
-    /// Opens the copies and differences sheet: every copy's path and kind,
-    /// and what differs between any two versions.
-    var onShowCopies: () -> Void = {}
-    /// Linked skills only: record where the link points now.
-    var onReconfirmSource: () -> Void = {}
-    /// Linked skills only: replace the link with a copy of its folder.
-    var onConvertToCopy: () -> Void = {}
+    let actions: SkillRowActions
 
-    @State private var confirmingUninstall = false
-    @State private var confirmingConversion = false
     @State private var isHovering = false
     @State private var showingWiring = false
 
+    static func == (lhs: SkillListRow, rhs: SkillListRow) -> Bool {
+        lhs.skill == rhs.skill
+            && lhs.updateState == rhs.updateState
+            && lhs.isBusy == rhs.isBusy
+            && lhs.density == rhs.density
+    }
+
+    private var isMissing: Bool { skill.sharedDirectoryMissing }
+
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
+        HStack(alignment: .top, spacing: 10) {
+            mark
             details
             Spacer(minLength: 8)
-            SkillAppToggleRow(
-                state: { skill.activationState(for: $0) },
-                isProjected: { skill.isProjected(for: $0) },
-                action: onSetActivation,
-                helpOverride: nil
-            )
-            .disabled(isBusy)
-            overflowMenu
-        }
-        .padding(.horizontal, 4)
-        .padding(.vertical, 11)
-        .opacity(isBusy ? 0.55 : 1)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(isHovering ? Color.primary.opacity(0.045) : .clear)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(
-                    isHovering ? Color.primary.opacity(0.12) : Color.clear,
-                    lineWidth: 0.7
+            HStack(alignment: .center, spacing: 10) {
+                SkillAppToggleRow(
+                    state: { skill.activationState(for: $0) },
+                    isProjected: { skill.isProjected(for: $0) },
+                    action: actions.setActivation,
+                    helpOverride: nil
                 )
-        )
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(Color.primary.opacity(0.06))
-                .frame(height: 0.5)
-                .padding(.horizontal, 2)
+                // Nothing is left to switch on a row whose folder is gone;
+                // the circles stay, dimmed, so the row still says where it was.
+                .disabled(isBusy || isMissing)
+                .opacity(isMissing ? 0.45 : 1)
+                overflowMenu
+            }
         }
+        .workbenchListRow(isHovering: isHovering)
+        .opacity(isBusy ? 0.55 : 1)
         .overlay(alignment: .trailing) {
             if isBusy {
                 ProgressView().controlSize(.small)
             }
         }
-        .contentShape(Rectangle())
         .onHover { isHovering = $0 }
-        .confirmationDialog(
-            skill.isLinked
-                ? L10n.Workbench.Skills.unlinkConfirmTitle(skill: skill.name)
-                : L10n.Workbench.Skills.uninstallConfirmTitle(skill: skill.name),
-            isPresented: $confirmingUninstall,
-            titleVisibility: .visible
-        ) {
-            Button(
-                skill.isLinked ? L10n.Workbench.Skills.unlink : L10n.Workbench.Skills.uninstall,
-                role: .destructive
-            ) { onUninstall() }
-            Button(L10n.Common.cancel, role: .cancel) {}
-        } message: {
-            Text(skill.isLinked
-                ? L10n.Workbench.Skills.unlinkConfirmMessage
-                : L10n.Workbench.Skills.uninstallConfirmMessage)
-        }
-        // The one action that reads the linked folder: a second, explicit
-        // confirmation after the menu pick.
-        .confirmationDialog(
-            L10n.Workbench.Skills.convertConfirmTitle(skill: skill.name),
-            isPresented: $confirmingConversion,
-            titleVisibility: .visible
-        ) {
-            Button(L10n.Workbench.Skills.convertToCopy) { onConvertToCopy() }
-            Button(L10n.Common.cancel, role: .cancel) {}
-        } message: {
-            Text(L10n.Workbench.Skills.convertConfirmMessage)
+    }
+
+    @ViewBuilder
+    private var mark: some View {
+        if isMissing {
+            WorkbenchListMark(systemImage: "exclamationmark.triangle", tint: .orange)
+        } else if skill.isLinked {
+            WorkbenchListMark(systemImage: "link", tint: .secondary)
+        } else {
+            WorkbenchListMark(systemImage: "puzzlepiece.extension", tint: .secondary)
         }
     }
 
@@ -400,27 +383,66 @@ struct SkillListRow: View {
             HStack(spacing: 6) {
                 Text(skill.name)
                     .font(.system(size: max(12, density.bucketTitleFontSize), weight: .semibold))
+                    .foregroundStyle(isMissing ? .secondary : .primary)
                     .lineLimit(1)
-                sourceBadge
-                nativeStateBadge
-                if skill.isLocallyModified {
-                    modifiedBadge
-                }
-                if let updateState {
-                    updateStatusBadge(updateState)
-                }
-                if !skill.otherCopies.isEmpty {
-                    copiesBadge
+                    .help(sourceHelp)
+                if isMissing {
+                    WorkbenchTag(title: L10n.Workbench.Library.missingSkillFile, tint: .orange, density: density)
+                        .help(missingLine)
+                } else {
+                    nativeStateBadge
+                    if skill.isLocallyModified {
+                        modifiedBadge
+                    }
+                    if let updateState {
+                        updateStatusBadge(updateState)
+                    }
+                    if !skill.otherCopies.isEmpty {
+                        copiesBadge
+                    }
                 }
             }
-            if let description = skill.description, !description.isEmpty {
-                Text(description)
+            if isMissing {
+                Text(missingLine)
                     .font(.system(size: max(10, density.subtitleFontSize)))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.orange)
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
+            } else if let description = skill.description, !description.isEmpty {
+                // One line per row keeps a long library scannable; the whole
+                // description is the tooltip.
+                Text(description)
+                    .font(.system(size: max(10, density.subtitleFontSize)))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(description)
+            }
+            if let receipt = skill.linkReceipt {
+                HStack(spacing: 5) {
+                    Text(L10n.Workbench.Library.linkedSource).foregroundStyle(.tertiary)
+                    Text(WorkbenchPath.abbreviated(receipt.target))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .font(.system(size: max(10, density.resetCountdownFontSize - 1)))
+                .help(L10n.Workbench.Skills.sourceLinkedHelp(target: receipt.target))
             }
         }
+    }
+
+    /// Where the shared folder was, spelled with `~`.
+    private var missingLine: String {
+        L10n.Workbench.Skills.Wiring.projectionMissing(
+            path: WorkbenchPath.abbreviated(SkillAppCatalog.ssotDirectory().appendingPathComponent(skill.directory).path)
+        )
+    }
+
+    private var sourceHelp: String {
+        if skill.isLinked { return L10n.Workbench.Skills.sourceLinked }
+        return skill.repoBranch.map { L10n.Workbench.Skills.sourceBranch(branch: $0) }
+            ?? L10n.Workbench.Skills.sourceInstalledLocally
     }
 
     @ViewBuilder
@@ -428,150 +450,74 @@ struct SkillListRow: View {
         let disabled = SkillAppTarget.managedHarnesses.filter {
             skill.activationState(for: $0) == .disabledInHarness
         }
-        let unknown = SkillAppTarget.managedHarnesses.filter {
-            skill.activationState(for: $0) == .unknown
-        }
         if !disabled.isEmpty {
-            let names = disabled
-                .map { L10n.Workbench.Skills.Badge.nativeOff(app: $0.displayName) }
-                .joined(separator: " · ")
-            Text(names)
-                .font(.system(size: max(9, density.resetCountdownFontSize - 2), weight: .semibold))
-                .foregroundStyle(.orange)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(Capsule().fill(Color.orange.opacity(0.12)))
-                .help(L10n.Workbench.Skills.Badge.nativeOffHelp)
-        } else if !unknown.isEmpty {
-            Text(L10n.Workbench.Skills.Badge.nativeUnknown)
-                .font(.system(size: max(9, density.resetCountdownFontSize - 2), weight: .semibold))
-                .foregroundStyle(.orange)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(Capsule().fill(Color.orange.opacity(0.12)))
+            WorkbenchTag(
+                title: disabled.map { L10n.Workbench.Skills.Badge.nativeOff(app: $0.displayName) }.joined(separator: " · "),
+                tint: .orange,
+                density: density
+            )
+            .help(L10n.Workbench.Skills.Badge.nativeOffHelp)
+        } else if SkillAppTarget.managedHarnesses.contains(where: { skill.activationState(for: $0) == .unknown }) {
+            WorkbenchTag(title: L10n.Workbench.Skills.Badge.nativeUnknown, tint: .orange, density: density)
                 .help(L10n.Workbench.Skills.Badge.nativeUnknownHelp)
         }
-        // `.coupled` deliberately gets no row capsule: it is the *normal*
-        // state for every skill Cursor sees, and a permanent orange
-        // "Cursor LINKED" on nearly every row read as a problem needing a
-        // click that then did nothing. The circle's small link badge and the
-        // wiring popover carry the information instead.
+        // `.coupled` deliberately gets no tag: it is the *normal* state for
+        // every skill Cursor sees. The circle's small link badge and the
+        // wiring popover carry it instead.
     }
 
-    @ViewBuilder
-    private var sourceBadge: some View {
-        if let receipt = skill.linkReceipt {
-            linkedBadge(receipt)
-        } else {
-            ownedSourceBadge
-        }
-    }
-
-    /// Same shape as the source capsule, with the link glyph: the row is
-    /// managed, but its files are the linked folder's.
-    private func linkedBadge(_ receipt: SkillLinkReceipt) -> some View {
-        Label(L10n.Workbench.Skills.sourceLinked, systemImage: "link")
-            .font(.system(size: max(10, density.resetCountdownFontSize - 1), design: .rounded))
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.primary.opacity(0.045))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(Color.primary.opacity(0.08), lineWidth: 0.6)
-            )
-            .help(L10n.Workbench.Skills.sourceLinkedHelp(target: receipt.target))
-    }
-
-    private var ownedSourceBadge: some View {
-        Group {
-            if let slug = skill.id.repositorySlug,
-               slug.range(of: "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", options: .regularExpression) != nil,
-               let url = URL(string: "https://github.com/" + slug) {
-                Link(slug, destination: url)
-            } else {
-                Text(skill.id.repositorySlug ?? L10n.Workbench.Skills.sourceLocal)
-            }
-        }
-            .font(.system(size: max(10, density.resetCountdownFontSize - 1), design: .rounded))
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.primary.opacity(0.045))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(Color.primary.opacity(0.08), lineWidth: 0.6)
-            )
-            .help(
-                skill.repoBranch.map { L10n.Workbench.Skills.sourceBranch(branch: $0) }
-                    ?? L10n.Workbench.Skills.sourceInstalledLocally
-            )
-    }
-
-    /// Orange like the native-off capsule: the row is fine to use, but what
-    /// is on disk is no longer what Vibe Bar installed.
-    /// A button: the sheet it opens shows what changed, and against the last
-    /// recorded version when a snapshot of it survives.
+    /// Orange like the native-off tag: the row is fine to use, but what is
+    /// on disk is no longer what Vibe Bar installed. A button: the sheet it
+    /// opens shows what changed.
     private var modifiedBadge: some View {
-        Button(action: onShowCopies) {
-            Text(L10n.Workbench.Skills.Badge.modified)
-                .font(.system(size: max(9, density.resetCountdownFontSize - 2), weight: .semibold))
-                .foregroundStyle(.orange)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(Capsule().fill(Color.orange.opacity(0.12)))
-                .contentShape(Capsule())
+        Button(action: actions.showCopies) {
+            WorkbenchTag(title: L10n.Workbench.Skills.Badge.modified, tint: .orange, density: density)
         }
         .buttonStyle(.vibeBar)
         .help(L10n.Workbench.Skills.Badge.modifiedHelp)
     }
 
-    /// The last update check's verdict. Everything here reads the state the
-    /// model already holds — no hashing, no IO. "Locally modified" with no
-    /// upstream change is left to the MODIFIED capsule beside it, and "up to
-    /// date" draws nothing: a row with no capsule is the quiet case.
+    /// The last update check's verdict, read from state the model already
+    /// holds — no hashing, no IO. "Up to date" draws nothing.
     @ViewBuilder
     private func updateStatusBadge(_ state: SkillUpdateState) -> some View {
         switch state.status {
         case .updateAvailable:
-            // A button: the page decides whether it may run straight away.
-            Button(action: onUpdate) { updateCapsule(L10n.Workbench.Skills.Badge.update, tint: .accentColor) }
-                .buttonStyle(.vibeBar)
-                .help(L10n.Workbench.Skills.Badge.updateAvailableHelp)
+            Button(action: actions.update) {
+                WorkbenchTag(title: L10n.Workbench.Skills.Badge.update, tint: .accentColor,
+                             systemImage: "arrow.down", density: density)
+            }
+            .buttonStyle(.vibeBar)
+            .help(L10n.Workbench.Skills.Badge.updateAvailableHelp)
         case .locallyModifiedWithUpdate:
-            // Updating replaces the shared copy wholesale; when that copy
-            // carries edits, say so before the click rather than after.
-            Button(action: onUpdate) { updateCapsule(L10n.Workbench.Skills.Badge.update, tint: .orange) }
-                .buttonStyle(.vibeBar)
-                .help(L10n.Workbench.Skills.Badge.updateWithLocalChangesHelp)
+            Button(action: actions.update) {
+                WorkbenchTag(title: L10n.Workbench.Skills.Badge.update, tint: .orange,
+                             systemImage: "arrow.down", density: density)
+            }
+            .buttonStyle(.vibeBar)
+            .help(L10n.Workbench.Skills.Badge.updateWithLocalChangesHelp)
         case .baselineUnknown:
-            Button(action: onUpdate) { updateCapsule(L10n.Workbench.Skills.Badge.differsFromUpstream, tint: .orange) }
-                .buttonStyle(.vibeBar)
-                .help(L10n.Workbench.Skills.Badge.differsFromUpstreamHelp)
+            Button(action: actions.update) {
+                WorkbenchTag(title: L10n.Workbench.Skills.Badge.differsFromUpstream, tint: .orange, density: density)
+            }
+            .buttonStyle(.vibeBar)
+            .help(L10n.Workbench.Skills.Badge.differsFromUpstreamHelp)
         case .upstreamRemoved:
-            updateCapsule(L10n.Workbench.Skills.Badge.upstreamRemoved, tint: .secondary)
+            WorkbenchTag(title: L10n.Workbench.Skills.Badge.upstreamRemoved, density: density)
                 .help(L10n.Workbench.Skills.Badge.upstreamRemovedHelp)
         case let .unavailable(reason):
             if case .rateLimited = reason {
-                updateCapsule(L10n.Workbench.Skills.Badge.tryLater, tint: .secondary)
+                WorkbenchTag(title: L10n.Workbench.Skills.Badge.tryLater, density: density)
                     .help(SkillUpdateLabels.unavailableHelp(reason))
             } else {
-                updateCapsule(L10n.Workbench.Skills.Badge.checkFailed, tint: .secondary)
+                WorkbenchTag(title: L10n.Workbench.Skills.Badge.checkFailed, density: density)
                     .help(SkillUpdateLabels.unavailableHelp(reason))
             }
         case .locallyModified:
             if !skill.isLocallyModified {
                 // Edited relative to upstream, but the edit was accepted as
                 // the local baseline, so MODIFIED is not showing.
-                updateCapsule(L10n.Workbench.Skills.Badge.modified, tint: .orange)
+                WorkbenchTag(title: L10n.Workbench.Skills.Badge.modified, tint: .orange, density: density)
                     .help(L10n.Workbench.Skills.Badge.locallyModifiedUpstreamHelp)
             }
         case .upToDate:
@@ -579,30 +525,10 @@ struct SkillListRow: View {
         }
     }
 
-    private func updateCapsule(_ title: String, tint: Color) -> some View {
-        Text(title)
-            .font(.system(size: max(10, density.resetCountdownFontSize - 2), weight: .semibold))
-            .tracking(0.4)
-            .foregroundStyle(tint)
-            .lineLimit(1)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 1)
-            .background(Capsule().fill(tint.opacity(0.14)))
-            .overlay(Capsule().stroke(tint.opacity(0.45), lineWidth: 0.7))
-            .contentShape(Capsule())
-    }
-
     private var copiesBadge: some View {
-        Button(action: onShowCopies) {
-            Text(L10n.Workbench.Skills.Badge.copies(count: skill.otherCopies.count))
-                .font(.system(size: max(10, density.resetCountdownFontSize - 2), weight: .semibold))
-                .tracking(0.4)
-                .foregroundStyle(Color.accentColor)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 1)
-                .background(Capsule().fill(Color.accentColor.opacity(0.14)))
-                .overlay(Capsule().stroke(Color.accentColor.opacity(0.45), lineWidth: 0.7))
-                .contentShape(Capsule())
+        Button(action: actions.showCopies) {
+            WorkbenchTag(title: L10n.Workbench.Skills.Badge.copies(count: skill.otherCopies.count),
+                         tint: .accentColor, density: density)
         }
         .buttonStyle(.vibeBar)
         .help(L10n.Workbench.Skills.Badge.copiesHelp)
@@ -616,48 +542,57 @@ struct SkillListRow: View {
             ) {
                 showingWiring = true
             }
-            Button(L10n.Workbench.Skills.menuCopiesAndDiff, systemImage: "doc.on.doc") {
-                onShowCopies()
-            }
-            Button(L10n.Workbench.Skills.menuRevealInFinder, systemImage: "folder") {
-                NSWorkspace.shared.activateFileViewerSelecting([
-                    SkillAppCatalog.ssotDirectory()
-                        .appendingPathComponent(skill.directory, isDirectory: true)
-                ])
-            }
-            if let receipt = skill.linkReceipt {
-                Button(L10n.Workbench.Skills.menuRevealSource, systemImage: "arrow.up.forward.square") {
-                    NSWorkspace.shared.activateFileViewerSelecting([receipt.resolvedURL])
-                }
-                Divider()
-                Button(L10n.Workbench.Skills.menuReconfirmSource, systemImage: "checkmark.seal") {
-                    onReconfirmSource()
-                }
-                Button(L10n.Workbench.Skills.menuConvertToCopy, systemImage: "doc.on.doc") {
-                    confirmingConversion = true
-                }
-                Divider()
-                Button(L10n.Workbench.Skills.menuUnlink, systemImage: "scissors", role: .destructive) {
-                    confirmingUninstall = true
-                }
-            } else {
-                Divider()
-                Button(
-                    L10n.Workbench.Skills.menuUpdateFromRepository,
-                    systemImage: "arrow.down.circle"
-                ) { onUpdate() }
-                    .disabled(skill.upstreamEligibility != .tracked)
-                    .help(skill.upstreamEligibility == .tracked
-                        ? L10n.Workbench.Skills.Update.checkHelp
-                        : SkillUpdateLabels.notApplicableHelp(skill.upstreamEligibility))
-                Button(
-                    L10n.Workbench.Skills.menuAcceptLocalChanges,
-                    systemImage: "checkmark.seal"
-                ) { onAcceptLocalChanges() }
-                    .disabled(!skill.isLocallyModified)
+            if isMissing {
+                // Only removal applies: there is no folder to reveal,
+                // compare, update or accept.
                 Divider()
                 Button(L10n.Workbench.Skills.menuUninstall, systemImage: "trash", role: .destructive) {
-                    confirmingUninstall = true
+                    actions.requestUninstall()
+                }
+            } else {
+                Button(L10n.Workbench.Skills.menuCopiesAndDiff, systemImage: "doc.on.doc") {
+                    actions.showCopies()
+                }
+                Button(L10n.Workbench.Skills.menuRevealInFinder, systemImage: "folder") {
+                    NSWorkspace.shared.activateFileViewerSelecting([
+                        SkillAppCatalog.ssotDirectory()
+                            .appendingPathComponent(skill.directory, isDirectory: true)
+                    ])
+                }
+                if let receipt = skill.linkReceipt {
+                    Button(L10n.Workbench.Skills.menuRevealSource, systemImage: "arrow.up.forward.square") {
+                        NSWorkspace.shared.activateFileViewerSelecting([receipt.resolvedURL])
+                    }
+                    Divider()
+                    Button(L10n.Workbench.Skills.menuReconfirmSource, systemImage: "checkmark.seal") {
+                        actions.reconfirmSource()
+                    }
+                    Button(L10n.Workbench.Skills.menuConvertToCopy, systemImage: "doc.on.doc") {
+                        actions.requestConversion()
+                    }
+                    Divider()
+                    Button(L10n.Workbench.Skills.menuUnlink, systemImage: "scissors", role: .destructive) {
+                        actions.requestUninstall()
+                    }
+                } else {
+                    Divider()
+                    Button(
+                        L10n.Workbench.Skills.menuUpdateFromRepository,
+                        systemImage: "arrow.down.circle"
+                    ) { actions.update() }
+                        .disabled(skill.upstreamEligibility != .tracked)
+                        .help(skill.upstreamEligibility == .tracked
+                            ? L10n.Workbench.Skills.Update.checkHelp
+                            : SkillUpdateLabels.notApplicableHelp(skill.upstreamEligibility))
+                    Button(
+                        L10n.Workbench.Skills.menuAcceptLocalChanges,
+                        systemImage: "checkmark.seal"
+                    ) { actions.acceptLocalChanges() }
+                        .disabled(!skill.isLocallyModified)
+                    Divider()
+                    Button(L10n.Workbench.Skills.menuUninstall, systemImage: "trash", role: .destructive) {
+                        actions.requestUninstall()
+                    }
                 }
             }
         } label: {

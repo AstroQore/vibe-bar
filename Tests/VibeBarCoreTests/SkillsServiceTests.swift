@@ -257,13 +257,14 @@ final class SkillsServiceTests: XCTestCase {
         let remaining = await service.installedSkills()
         XCTAssertTrue(remaining.isEmpty)
 
+        let backupURL = try XCTUnwrap(result.backupURL)
         XCTAssertEqual(
-            home.contents(of: result.backupURL.appendingPathComponent("skill/ref.md")),
+            home.contents(of: backupURL.appendingPathComponent("skill/ref.md")),
             "payload"
         )
         XCTAssertEqual(service.listBackups().count, 1)
 
-        let restored = try await service.restoreBackup(result.backupURL)
+        let restored = try await service.restoreBackup(backupURL)
         XCTAssertEqual(restored.directory, "alpha")
         XCTAssertTrue(home.exists(home.ssot.appendingPathComponent("alpha/SKILL.md")))
         let afterRestore = await service.installedSkills()
@@ -284,6 +285,60 @@ final class SkillsServiceTests: XCTestCase {
         XCTAssertEqual(result.retainedApps, [.hermes])
         XCTAssertEqual(home.contents(of: foreign.appendingPathComponent("ref.md")), "hand written")
         XCTAssertFalse(home.exists(home.ssot.appendingPathComponent("alpha")))
+    }
+
+    func testUninstallRemovesAManagedSkillWhoseSharedFolderIsGone() async throws {
+        let home = try SkillTestHome()
+        let staging = try home.makeSkillDirectory(at: home.url.appendingPathComponent("Downloads/alpha"))
+        let service = SkillsService(homeDirectory: home.path)
+        let skill = try await service.installLocal(from: staging, name: "alpha")
+        try FileManager.default.removeItem(at: home.ssot.appendingPathComponent("alpha"))
+
+        // The reload marks the row so the page can say what happened.
+        let live = await service.installedSkills()
+        XCTAssertEqual(live.map(\.sharedDirectoryMissing), [true])
+
+        let result = try await service.uninstall(skill.id)
+
+        XCTAssertNil(result.backupURL, "nothing was left to back up")
+        XCTAssertTrue(result.retainedApps.isEmpty)
+        XCTAssertTrue(service.listBackups().isEmpty)
+        let remaining = await service.installedSkills()
+        XCTAssertTrue(remaining.isEmpty)
+        let persisted = await SkillsStore(homeDirectory: home.path).all()
+        XCTAssertTrue(persisted.isEmpty)
+    }
+
+    func testUninstallOfAMissingSkillRemovesItsLeftoverLinksAndCopies() async throws {
+        let home = try SkillTestHome()
+        let staging = try home.makeSkillDirectory(
+            at: home.url.appendingPathComponent("Downloads/alpha"),
+            extraFiles: ["ref.md": "payload"]
+        )
+        let service = SkillsService(homeDirectory: home.path)
+        let skill = try await service.installLocal(from: staging, name: "alpha")
+        _ = try await service.setEnabled(skill.id, app: .claude, enabled: true, method: .symlink)
+        _ = try await service.setEnabled(skill.id, app: .grok, enabled: true, method: .copy)
+        let foreign = home.appDirectory(.hermes).appendingPathComponent("alpha")
+        try home.makeSkillDirectory(at: foreign, extraFiles: ["ref.md": "hand written"])
+        try FileManager.default.removeItem(at: home.ssot.appendingPathComponent("alpha"))
+        let claudeLink = home.appDirectory(.claude).appendingPathComponent("alpha")
+        let grokCopy = home.appDirectory(.grok).appendingPathComponent("alpha")
+        // A reload in between drops the dangling link from the record; the
+        // link itself still points into the shared root and must go anyway.
+        let live = await service.installedSkills()
+        XCTAssertEqual(live.first?.sharedDirectoryMissing, true)
+        XCTAssertEqual(SkillFileSystem.kind(of: claudeLink), .symlink)
+
+        let result = try await service.uninstall(skill.id)
+
+        XCTAssertNil(result.backupURL)
+        XCTAssertEqual(SkillFileSystem.kind(of: claudeLink), .missing)
+        XCTAssertEqual(SkillFileSystem.kind(of: grokCopy), .missing, "Vibe Bar's unchanged copy goes with the row")
+        XCTAssertEqual(home.contents(of: foreign.appendingPathComponent("ref.md")), "hand written")
+        XCTAssertEqual(result.retainedApps, [.hermes])
+        let remaining = await service.installedSkills()
+        XCTAssertTrue(remaining.isEmpty)
     }
 
     func testImportAdoptedPersistsTheScannedLayout() async throws {

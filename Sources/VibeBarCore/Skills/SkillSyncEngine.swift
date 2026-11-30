@@ -13,14 +13,18 @@ enum SkillFileKind: Equatable {
 }
 
 enum SkillFileSystem {
+    /// One `lstat`, never following a link. `FileManager.attributesOfItem`
+    /// answered the same question by building a whole attribute dictionary
+    /// (and an `NSError` for every missing path); the two-second Skills
+    /// reload asks it for every recorded projection of every skill, which
+    /// made it the largest single cost of the poll.
     static func kind(of url: URL) -> SkillFileKind {
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else {
-            return .missing
-        }
-        switch attributes[.type] as? FileAttributeType {
-        case .typeSymbolicLink: return .symlink
-        case .typeDirectory: return .directory
-        case .typeRegular: return .regularFile
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return .missing }
+        switch info.st_mode & S_IFMT {
+        case S_IFLNK: return .symlink
+        case S_IFDIR: return .directory
+        case S_IFREG: return .regularFile
         default: return .other
         }
     }

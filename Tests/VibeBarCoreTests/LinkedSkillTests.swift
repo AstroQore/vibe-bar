@@ -650,14 +650,15 @@ final class LinkedSkillTests: XCTestCase {
         XCTAssertTrue(rows.isEmpty)
 
         // The backup is the pointer: no payload, the target string in meta.
-        XCTAssertEqual(SkillFileSystem.kind(of: result.backupURL.appendingPathComponent("skill")), .missing)
+        let backupURL = try XCTUnwrap(result.backupURL)
+        XCTAssertEqual(SkillFileSystem.kind(of: backupURL.appendingPathComponent("skill")), .missing)
         let metadata = try JSONDecoder().decode(
             SkillBackupManager.Metadata.self,
-            from: Data(contentsOf: result.backupURL.appendingPathComponent("meta.json"))
+            from: Data(contentsOf: backupURL.appendingPathComponent("meta.json"))
         )
         XCTAssertEqual(metadata.linkTarget, target)
         XCTAssertEqual(
-            try FileManager.default.contentsOfDirectory(atPath: result.backupURL.path),
+            try FileManager.default.contentsOfDirectory(atPath: backupURL.path),
             ["meta.json"]
         )
 
@@ -667,7 +668,7 @@ final class LinkedSkillTests: XCTestCase {
         XCTAssertEqual(root["theme"] as? String, "dark")
 
         // Restoring recreates the same link and a fresh receipt.
-        let restored = try await service.restoreBackup(result.backupURL)
+        let restored = try await service.restoreBackup(backupURL)
         XCTAssertEqual(try rawTarget(fixture.link), target)
         XCTAssertNotNil(restored.linkReceipt)
         let rowCandidates = await service.inventory().installed.first
