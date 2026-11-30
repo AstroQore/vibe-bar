@@ -32,6 +32,14 @@ public enum AgentLibraryTarget: String, Codable, CaseIterable, Identifiable, Sen
         case .cursor, .antigravity, .muse: nil
         }
     }
+    /// Further global rule files this agent reads besides its host's file:
+    /// Antigravity also reads `~/.gemini/config/GEMINI.md` and
+    /// `~/.gemini/config/AGENTS.md`. The Library only ever links them to the
+    /// shared source, so every location resolves to one file, which
+    /// Antigravity loads once. They are never a row of their own.
+    public var instructionAliasRelativePaths: [String] {
+        self == .antigravity ? [".gemini/config/GEMINI.md", ".gemini/config/AGENTS.md"] : []
+    }
     /// The agent whose global instruction file this agent reads instead of
     /// a file of its own. The file stays that agent's single row and receipt.
     public var instructionHost: AgentLibraryTarget? { self == .antigravity ? .gemini : nil }
@@ -120,13 +128,20 @@ public struct AgentMCPDefinition: Codable, Equatable, Sendable {
     public var headers: [String: String]
     public var rawFields: [String: AgentLibraryValue]
     public var sourceTarget: AgentLibraryTarget?
+    /// Header and environment values (`headers.<key>`, `env.<key>`) whose
+    /// text looks like a `${NAME}` reference but that the source agent sends
+    /// as written. Every other `${NAME}` in `headers` and `environment` is a
+    /// reference to the variable, in the Library's neutral spelling
+    /// (`AgentMCPReferences`).
+    public var literalValues: Set<String>
     public init(name: String, transport: AgentMCPTransport = .stdio, command: String? = nil,
                 args: [String] = [], environment: [String: String] = [:], url: String? = nil,
                 headers: [String: String] = [:], rawFields: [String: AgentLibraryValue] = [:],
-                sourceTarget: AgentLibraryTarget? = nil) {
+                sourceTarget: AgentLibraryTarget? = nil, literalValues: Set<String> = []) {
         self.name = name; self.transport = transport; self.command = command
         self.args = args; self.environment = environment; self.url = url
         self.headers = headers; self.rawFields = rawFields; self.sourceTarget = sourceTarget
+        self.literalValues = literalValues
     }
 }
 
@@ -194,17 +209,38 @@ public struct AgentInstructionSummary: Sendable, Identifiable {
     /// tell a regular file that already matches the canonical text from one
     /// that would conflict with it.
     public let contentDigest: String?
+    /// The extra rule files the agents reading this row also load
+    /// (`AgentLibraryTarget.instructionAliasRelativePaths`), each with
+    /// whether it leads to the shared file. Empty for every other row.
+    public let aliases: [AgentInstructionAlias]
 
     public init(id: String, target: AgentLibraryTarget?, path: String, resolvedPath: String?, revision: String,
                 status: AgentLibraryFileStatus, isSymlink: Bool, isCanonical: Bool, overridePath: String?,
                 projectionOwned: Bool, errorCode: String?, linkDestination: String?, sharesCanonical: Bool,
-                contentDigest: String? = nil) {
+                contentDigest: String? = nil, aliases: [AgentInstructionAlias] = []) {
         self.id = id; self.target = target; self.path = path; self.resolvedPath = resolvedPath
         self.revision = revision; self.status = status; self.isSymlink = isSymlink; self.isCanonical = isCanonical
         self.overridePath = overridePath; self.projectionOwned = projectionOwned; self.errorCode = errorCode
         self.linkDestination = linkDestination; self.sharesCanonical = sharesCanonical
         self.contentDigest = contentDigest
+        self.aliases = aliases
     }
+}
+/// One extra rule file an agent reads beside its host's instruction file.
+public struct AgentInstructionAlias: Sendable, Identifiable, Equatable {
+    /// The agent that reads it.
+    public let target: AgentLibraryTarget
+    public let path: String
+    /// Missing, ready (a file or a link that can be read), or why not.
+    public let status: AgentLibraryFileStatus
+    /// Its link chain ends at the shared file.
+    public let sharesCanonical: Bool
+    /// A Library receipt covers the link and it is still as written.
+    public let projectionOwned: Bool
+    /// Holds something other than the shared file (a regular file with other
+    /// text, or a link elsewhere): the Library leaves it and reports it.
+    public let conflict: Bool
+    public var id: String { path }
 }
 public struct AgentInstructionDocument: Sendable {
     public let id: String
@@ -214,7 +250,12 @@ public struct AgentInstructionDocument: Sendable {
 public struct AgentLibraryProblem: Sendable {
     public let target: AgentLibraryTarget?
     public let code: String
-    public init(target: AgentLibraryTarget?, code: String) { self.target = target; self.code = code }
+    /// The MCP server (real name; redact before showing) a problem is about,
+    /// when one operation covers several servers.
+    public let name: String?
+    public init(target: AgentLibraryTarget?, code: String, name: String? = nil) {
+        self.target = target; self.code = code; self.name = name
+    }
 }
 public struct AgentLibraryBackup: Codable, Sendable, Identifiable {
     public let id: String
@@ -248,6 +289,10 @@ public enum AgentLibraryError: String, Error, LocalizedError, Sendable {
     /// The file a definition renders to is larger than the Library reads
     /// back (`AgentLibraryFiles.maximumResourceBytes`); nothing is written.
     case renderedTooLarge
+    /// The definition's headers or environment reference a variable in a way
+    /// the target cannot read (it expands none, or not in that shape), or
+    /// hold `${…}` text the target would expand; nothing is written.
+    case unsupportedReference
     public var code: String { rawValue }
     public var errorDescription: String? { code }
 }

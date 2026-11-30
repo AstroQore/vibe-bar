@@ -25,7 +25,7 @@ when to read a real home and expose a mutation to the user.
 | Cursor | `.cursor/mcp.json`, `mcpServers` | No verified file; unsupported |
 | Gemini CLI | `.gemini/settings.json`, `mcpServers` | `.gemini/GEMINI.md` |
 | Grok Build | `.grok/config.toml`, `mcp_servers` tables | `.grok/AGENTS.md` (also reads `.claude/CLAUDE.md` while `compat.claude.agents` is on) |
-| Antigravity | `.gemini/config/mcp_config.json`, `mcpServers` | Reads Gemini CLI's `.gemini/GEMINI.md`; no separate file |
+| Antigravity | `.gemini/config/mcp_config.json`, `mcpServers` | Reads Gemini CLI's `.gemini/GEMINI.md`, plus `.gemini/config/GEMINI.md` and `.gemini/config/AGENTS.md`, written only as links to the shared file (below) |
 | Mistral Vibe | `.vibe/config.toml`, `[[mcp_servers]]` array tables | `.vibe/AGENTS.md` |
 | Muse Code | `.config/muse/settings.json`, `mcpServers` | No own user rules file could be confirmed; unsupported |
 
@@ -34,7 +34,33 @@ legacy `.gemini/antigravity/mcp_config.json` is outside the allowlist: it is
 neither read nor written, and a link to it is refused. `.gemini/GEMINI.md`
 stays a single Gemini CLI row with a single receipt;
 `AgentLibraryTarget.instructionHost` / `instructionReaders` let the UI say
-that Antigravity reads it too, without a second path, write or receipt.
+that Antigravity reads it too.
+
+### Antigravity's own rule files
+
+Antigravity also loads `.gemini/AGENTS.md`, `.gemini/config/GEMINI.md` and
+`.gemini/config/AGENTS.md`, and de-duplicates locations that are symlinks to
+one file (agy changelog: "Fixed global rules being added to the agent's
+context more than once when … symlinks to the same file"). Separate regular
+files with the same text are *not* de-duplicated, so the Library never
+writes a copy. `AgentLibraryTarget.instructionAliasRelativePaths` names the
+two `config/` locations; they are in the allowlist and the instruction
+link set, are never a row of their own, and are delivered by link only:
+
+| Gemini CLI row (`.gemini/GEMINI.md`) | `config/GEMINI.md`, `config/AGENTS.md` |
+| --- | --- |
+| Link to the shared file (Vibe Bar's or the user's) | Missing → link to `.agents/AGENTS.md` (only if `.gemini/config/` exists; never created). Regular file with exactly the shared text → backup, then the link. Already leads to the shared file → left. Other text or a link elsewhere → left, `sameNameConflict` for Antigravity. |
+| Regular file, missing, or a managed-block destination | Not touched. Edits and managed blocks land in `GEMINI.md` only, so nothing loads twice. |
+| Withdrawn, or no longer leading to the shared file | Vibe Bar's links removed (backup restored) while still exactly the receipt's link; a changed one is left (`projectionModified`). |
+
+Every location then resolves to one physical file. Receipts live in
+`.vibebar/agent_library/instruction_aliases.json` (path, link text, backup
+id), separate from `projections.json`; restoring a location from a backup
+revokes its receipt. `linkCanonicalInstructions` delivers them after the
+Gemini CLI row, `removeInstructionProjection` withdraws them, and
+`reconcileDeliveries()` brings an existing installation (or one where
+Antigravity was installed later) in line without sharing again. The
+inventory reports them on the Gemini CLI row as `aliases`.
 
 The canonical shared instruction file is `.agents/AGENTS.md`.
 Codex's non-empty `.codex/AGENTS.override.md` is reported as a higher
@@ -95,6 +121,8 @@ Public operations:
 - `saveInstruction(id:text:expectedRevision:)`
 - `linkCanonicalInstructions(targets:)`
 - `removeInstructionProjection(target:expectedRevision:)`
+- `reconcileDeliveries()` (called by the host when the user opens the Library;
+  changes only what receipts say Vibe Bar owns)
 - `restoreBackup(id:expectedRevision:)`
 
 Revisions identify current file content and any leaf symlink chain.
@@ -133,13 +161,48 @@ under `.vibebar/agent_library/mcp_projections.json`; they contain no command,
 environment or header payload. Conversion uses native fields: Codex
 `http_headers`, Grok/Claude/Cursor/Antigravity `headers`, Gemini HTTP
 `httpUrl`, Gemini SSE `url`, and explicit `type = "sse"` for Grok. Codex SSE is
-refused. Antigravity has no `type` field and no SSE: its remote `url` is
+refused. Gemini CLI reads a `url` with `type = "http"` as Streamable HTTP and
+with `type = "sse"` or no `type` as SSE; any other `type` is unknown and
+read-only. An in-place edit keeps a user's `url` + `type` spelling; other
+writes emit `httpUrl` for HTTP and `url` for SSE. Antigravity has no `type` field and no SSE: its remote `url` is
 Streamable HTTP. The legacy `serverUrl` is read as the same URL (both keys
 with different values are ambiguous and read-only), a write always emits
 `url` and drops `serverUrl`, and an SSE definition is refused as
 `unsupportedTransport` — reported up front in `unsupportedTargets` — rather
 than written as HTTP. Grok's confirmed server-name rules apply to new definitions and
 sharing; invalid existing rows remain readable and deletable.
+
+### Environment-variable references
+
+A server's headers (remote) and `env` (command) may name environment
+variables instead of holding secrets. The Library reads each agent's
+spelling into one neutral form, `${NAME}` or `${NAME:-default}`, and writes
+it out in the target's spelling (`AgentMCPReferences`); `command`, `args`
+and `url` are copied as written. Only names move: no variable's value is
+read, written, logged or shown.
+
+| Target | Reads | Written as | Refused |
+| --- | --- | --- | --- |
+| Claude Code, Grok Build, Gemini CLI, Muse Code | `${NAME}`, `${NAME:-default}` anywhere in a value | as is | — |
+| Cursor | `${env:NAME}` (a `${NAME}` the user wrote is kept) | `${env:NAME}` anywhere in a value | a default form |
+| Codex | `bearer_token_env_var`, `env_http_headers`, `env_vars` (names or `{ name, source = "local" }`) | `Authorization: Bearer ${NAME}` → `bearer_token_env_var`; a header that is one whole `${NAME}` → `env_http_headers`; `NAME: ${NAME}` → `env_vars`; other values to `http_headers` / `env` | embedded or renamed references, defaults |
+| Antigravity, Mistral Vibe | nothing (sent as written) | — | any reference |
+
+A refused share fails as `unsupportedReference` (also listed up front in
+`unsupportedTargets`); the literal `${…}` is never written. `${…}` text in a
+place the target sends as written (Codex `http_headers` / `env`,
+Antigravity, Vibe) is a literal: the decoded definition records it in
+`literalValues`, an in-place edit keeps it, and it is not the same
+definition as a real reference. A Codex entry with both a written-out
+`Authorization` and `bearer_token_env_var`, a header named in both places,
+or an `env_vars` source other than `local` is read-only (`unknown`).
+Writes keep the target's own spelling wherever the neutral meaning is
+unchanged (a Cursor `${NAME}`, Codex `env_vars` tables), so sharing
+Claude → Cursor → Claude returns the original bytes and a second share is
+a no-op. `reconcileDeliveries()` re-shares, converted, a copy an earlier
+version wrote verbatim where the MCP receipt still owns it, and reports
+every other entry holding such a literal (`unsupportedReference`, with the
+server name) without touching it.
 
 Mistral Vibe 3.1.4 (`vibe/core/config/models.py`) keeps a list of servers:
 each `[[mcp_servers]]` element has `name`, a required `transport`
@@ -475,7 +538,20 @@ Native contracts checked on 2026-09-30:
 - Antigravity 2.36.0 and the `agy` CLI 1.5.20, checked locally on
   2026-11-30: one `.gemini/config/mcp_config.json` for both, `url` as
   Streamable HTTP with `serverUrl` still accepted, no SSE, and
-  `.gemini/GEMINI.md` as the global rules file.
+  `.gemini/GEMINI.md` as the global rules file; the bundled changelog lists
+  `.gemini/AGENTS.md` and both `.gemini/config/` counterparts and the
+  symlink de-duplication.
+- Environment references, checked locally on 2026-11-30: codex-cli 0.172.0
+  (`mcp add --help`: `--bearer-token-env-var`; binary: `env_http_headers`,
+  `env_vars` with `source`), cursor-agent 2026.09.18 (bundle: `${env:NAME}`,
+  also `${NAME}` / `${NAME:-default}`), Grok Build's user guide
+  (`${VAR}`, `${VAR:-default}` in `url`, `command`, `args`, `env`,
+  `headers`), Muse Code 1.4.25 (bundled import guide: `${VAR}`,
+  `${VAR:-default}` in `env` and headers), Mistral Vibe 3.1.4 (no expansion;
+  `api_key_env` unused here). Gemini CLI's expansion and Antigravity's lack
+  of it are taken from Magpie's notes (Gemini CLI 0.62.0 settings loader;
+  agy 1.2.16), not run here. Magpie's `internal/library/envref.go` is the
+  reference design for this conversion.
 - Subagent, command and hook locations, checked locally on 2026-11-30
   against Claude Code 2.1.332 (binary strings: user `.claude/agents` and
   `.claude/commands`, agent frontmatter schema), Codex CLI 0.172.0 (agent

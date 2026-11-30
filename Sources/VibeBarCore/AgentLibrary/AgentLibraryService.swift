@@ -6,6 +6,7 @@ public actor AgentLibraryService {
     let files: AgentLibraryFiles
     var mcpReceiptRevision: String?
     var instructionReceiptRevision: String?
+    var aliasReceiptRevision: String?
     var resourceReceiptRevision: String?
     var hookReceiptRevision: String?
     var blockReceiptRevision: String?
@@ -197,6 +198,9 @@ public actor AgentLibraryService {
             // instruction edit through a link that only updates its source.
             var receipts = try instructionReceipts()
             if receipts.removeValue(forKey: target.rawValue) != nil { try saveInstructionReceipts(receipts) }
+        } else if AgentLibraryTarget.allCases.contains(where: { $0.instructionAliasRelativePaths.contains(record.relativePath) }) {
+            // A restored alias location is the user's again.
+            try revokeAliasReceipt(relative: record.relativePath)
         }
         if files.instructionPaths.contains(record.relativePath) {
             // A restored instruction file's blocks are no longer as the Library wrote them.
@@ -207,6 +211,7 @@ public actor AgentLibraryService {
             $0.mcpRelativePath == record.relativePath || $0.instructionRelativePath == record.relativePath
         } ?? AgentResourceFormatter.parse(relativePath: record.relativePath)?.target
             ?? AgentHookFormat.writable.first { $0.relativePath == record.relativePath }?.target
+            ?? AgentLibraryTarget.allCases.first { $0.instructionAliasRelativePaths.contains(record.relativePath) }
         return .init(changed: target.map { [$0] } ?? [], backups: [backup])
     }
 
@@ -255,8 +260,11 @@ public actor AgentLibraryService {
     static func nativeKeys(_ target: AgentLibraryTarget) -> Set<String> {
         let base: Set<String> = ["command", "args", "env"]
         switch target {
-        case .codex: return base.union(["url", "http_headers", "type"])
-        case .gemini: return base.union(["url", "httpUrl", "headers"])
+        // Codex's variable-naming keys are written from the headers and
+        // environment (`AgentMCPReferences`).
+        case .codex: return base.union(["url", "http_headers", "type", "bearer_token_env_var", "env_http_headers", "env_vars"])
+        // `type` (`http` / `sse`) beside `url` is Gemini CLI's own transport name.
+        case .gemini: return base.union(["url", "httpUrl", "headers", "type"])
         // No `type`: Antigravity's `url` (or legacy `serverUrl`) is always Streamable HTTP.
         case .antigravity: return base.union(["url", "serverUrl", "headers"])
         case .claude, .cursor, .grok: return base.union(["type", "url", "headers"])
@@ -291,7 +299,16 @@ public actor AgentLibraryService {
             }
             url = remote
         } else if target == .gemini, let http = fields["httpUrl"]?.string { transport = .http; url = http }
-        else if let remote = fields["url"]?.string {
+        else if target == .gemini, let remote = fields["url"]?.string {
+            // Gemini CLI reads `url` as SSE unless `type` says `http`
+            // (Streamable HTTP); any other explicit value is not guessed.
+            switch explicit {
+            case nil, "sse": transport = .sse
+            case "http": transport = .http
+            default: transport = .unknown
+            }
+            url = remote
+        } else if let remote = fields["url"]?.string {
             transport = (target == .gemini || explicit == "sse") ? .sse : (explicit == nil || explicit == "http" ? .http : .unknown)
             url = remote
         } else { transport = explicit == nil || explicit == "stdio" ? .stdio : .unknown; url = nil }
@@ -311,6 +328,7 @@ public actor AgentLibraryService {
         if target == .antigravity, let serverURL = fields["serverUrl"], let url = fields["url"], serverURL != url {
             definition.transport = .unknown
         }
+        if definition.transport != .unknown { AgentMCPReferences.decode(&definition, fields: fields, target: target) }
         return definition
     }
     static func validationError(_ definition: AgentMCPDefinition, target: AgentLibraryTarget) -> AgentLibraryError? {
@@ -377,15 +395,22 @@ public actor AgentLibraryService {
             // Vibe refuses top-level headers beside an `[auth]` block.
             throw AgentLibraryError.unsupportedConversion
         }
+        let encoded = try AgentMCPReferences.encode(definition, target: target, existing: existing)
         var fields = (existing ?? [:]).filter { !nativeKeys(target).contains($0.key) }
         fields.merge(extras) { _, new in new }
+        fields.merge(encoded.extra) { _, new in new }
         if definition.transport == .stdio {
             fields["command"] = .string(definition.command!)
             fields["args"] = .array(definition.args.map(AgentLibraryValue.string))
-            if !definition.environment.isEmpty { fields["env"] = .object(definition.environment.mapValues(AgentLibraryValue.string)) }
+            if !encoded.environment.isEmpty { fields["env"] = .object(encoded.environment.mapValues(AgentLibraryValue.string)) }
         } else {
-            fields[target == .gemini && definition.transport == .http ? "httpUrl" : "url"] = .string(definition.url!)
-            if !definition.headers.isEmpty { fields[target.headerKey] = .object(definition.headers.mapValues(AgentLibraryValue.string)) }
+            // Gemini CLI: keep a user's `url` + `type = "http"` spelling;
+            // otherwise Streamable HTTP is `httpUrl` and SSE is `url`.
+            let keepGeminiType = target == .gemini && existing?["type"]?.string == definition.transport.rawValue
+                && existing?["url"] != nil && [.http, .sse].contains(definition.transport)
+            fields[target == .gemini && definition.transport == .http && !keepGeminiType ? "httpUrl" : "url"] = .string(definition.url!)
+            if keepGeminiType { fields["type"] = .string(definition.transport.rawValue) }
+            if !encoded.headers.isEmpty { fields[target.headerKey] = .object(encoded.headers.mapValues(AgentLibraryValue.string)) }
         }
         if target == .claude || ((target == .cursor || target == .grok) && definition.transport == .sse) {
             fields["type"] = .string(definition.transport.rawValue)
@@ -404,6 +429,7 @@ public actor AgentLibraryService {
     static func same(_ left: AgentMCPDefinition, _ right: AgentMCPDefinition) -> Bool {
         left.transport == right.transport && left.command == right.command && left.args == right.args
             && left.environment == right.environment && left.url == right.url && left.headers == right.headers
+            && left.literalValues == right.literalValues
             && comparableExtras(left) == comparableExtras(right)
     }
     static func comparableExtras(_ definition: AgentMCPDefinition) -> [String: AgentLibraryValue] {

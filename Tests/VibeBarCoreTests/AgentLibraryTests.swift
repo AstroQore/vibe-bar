@@ -1048,10 +1048,14 @@ extension AgentLibraryTests {
         let files = try AgentLibraryFiles(homeDirectory: home)
         XCTAssertTrue(files.allowed.contains(".gemini/config/mcp_config.json"))
         XCTAssertFalse(files.allowed.contains(".gemini/antigravity/mcp_config.json"))
-        XCTAssertFalse(files.allowed.contains(".gemini/config/GEMINI.md"))
+        // Antigravity's own rule locations, only ever written as links.
+        XCTAssertTrue(files.allowed.contains(".gemini/config/GEMINI.md"))
+        XCTAssertTrue(files.allowed.contains(".gemini/config/AGENTS.md"))
+        XCTAssertFalse(files.allowed.contains(".gemini/AGENTS.md"))
         XCTAssertEqual(files.allowed.count, 2 + AgentLibraryTarget.allCases.count
-            + AgentLibraryTarget.allCases.compactMap(\.instructionRelativePath).count + AgentHookFormat.writable.count)
-        XCTAssertEqual(files.allowed.count, 18)
+            + AgentLibraryTarget.allCases.compactMap(\.instructionRelativePath).count
+            + AgentLibraryTarget.allCases.flatMap(\.instructionAliasRelativePaths).count + AgentHookFormat.writable.count)
+        XCTAssertEqual(files.allowed.count, 20)
         XCTAssertThrowsError(try files.url(".gemini/antigravity/mcp_config.json"))
         // The legacy file is neither read nor followed.
         try write(".gemini/antigravity/mcp_config.json", #"{"mcpServers":{"legacy":{"command":"synthetic"}}}"#)

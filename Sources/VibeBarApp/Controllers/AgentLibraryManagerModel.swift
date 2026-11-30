@@ -93,7 +93,19 @@ final class AgentLibraryManagerModel: ObservableObject {
         serviceResult = Result { try AgentLibraryService(homeDirectory: homeDirectory) }
     }
 
+    /// Whether this window already brought earlier deliveries up to date.
+    private var reconciled = false
+
     func refresh(_ kind: LibraryResourceKind) async {
+        if !reconciled, kind == .mcp || kind == .instructions {
+            // Once per Library window, on the user opening it: only what
+            // Vibe Bar's receipts say it owns is changed, with a backup.
+            reconciled = true
+            if let result = try? await service.reconcileDeliveries(),
+               !result.changed.isEmpty || !result.problems.isEmpty {
+                report(result)
+            }
+        }
         do {
             switch kind {
             case .mcp: mcp = try await service.mcpInventory()
@@ -265,7 +277,9 @@ final class AgentLibraryManagerModel: ObservableObject {
         }
         parts += result.problems.map {
             let reason = Self.message(code: $0.code)
-            return $0.target.map { $0.libraryDisplayName + ": " + reason } ?? reason
+            // A server name is shown redacted, as in the inventory.
+            let name = $0.name.map { " · " + (VisibleSecretRedactor.redact($0) ?? "<redacted>") } ?? ""
+            return $0.target.map { $0.libraryDisplayName + name + ": " + reason } ?? reason
         }
         message = parts.isEmpty ? L10n.Workbench.Library.saveResult : parts.joined(separator: "\n")
     }
@@ -343,6 +357,8 @@ final class AgentLibraryManagerModel: ObservableObject {
         case .confirmationMismatch: L10n.Workbench.Library.Error.confirmationMismatch
         case .corruptMarkers: L10n.Workbench.Library.Error.corruptMarkers
         case .renderedTooLarge: L10n.Workbench.Library.Error.renderedTooLarge
+        // Closest existing copy until a dedicated string lands.
+        case .unsupportedReference: L10n.Workbench.Library.Error.unsupportedConversion
         }
     }
 }

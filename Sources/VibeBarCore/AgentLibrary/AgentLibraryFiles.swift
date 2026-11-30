@@ -65,13 +65,15 @@ struct AgentLibraryFiles: Sendable {
     var allowed: Set<String> {
         Set([Self.canonical, Self.codexOverride] + AgentLibraryTarget.allCases.map(\.mcpRelativePath)
             + AgentLibraryTarget.allCases.compactMap(\.instructionRelativePath)
+            + AgentLibraryTarget.allCases.flatMap(\.instructionAliasRelativePaths)
             + AgentHookFormat.writable.map(\.relativePath))
     }
     /// The hook files written entry by entry; each is its own only allowed
     /// destination, so a link standing in for one is never followed.
     var hookPaths: Set<String> { Set(AgentHookFormat.writable.map(\.relativePath)) }
     var instructionPaths: Set<String> {
-        Set([Self.canonical, Self.codexOverride] + AgentLibraryTarget.allCases.compactMap(\.instructionRelativePath))
+        Set([Self.canonical, Self.codexOverride] + AgentLibraryTarget.allCases.compactMap(\.instructionRelativePath)
+            + AgentLibraryTarget.allCases.flatMap(\.instructionAliasRelativePaths))
     }
     /// The fixed catalog, or one file directly inside a verified subagent or
     /// command folder whose name passes `AgentResourceFormatter.validName`

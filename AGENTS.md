@@ -1382,7 +1382,26 @@ capture against § 8 before committing it — a screenshot is source content.
   `~/.agents/AGENTS.md`, `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md`,
   `~/.grok/AGENTS.md`, `~/.vibe/AGENTS.md` and `~/.gemini/GEMINI.md`,
   which Gemini CLI and Antigravity both read — one file, one row, one
-  receipt; Codex's override is inspected to explain precedence. Grok Build
+  receipt; Codex's override is inspected to explain precedence.
+  Antigravity also reads `~/.gemini/config/GEMINI.md` and
+  `~/.gemini/config/AGENTS.md` (and loads locations that resolve to one
+  file once). The Library writes those two only as **links to the shared
+  `~/.agents/AGENTS.md`**, and only while the Gemini CLI row itself leads
+  there (a link Vibe Bar or the user made): never a copy, so the rules
+  cannot load twice. A missing location becomes that link only when
+  `~/.gemini/config/` already exists (the folder is never created); a
+  regular file holding exactly the shared text becomes the link after a
+  backup; a regular file with other text or a link elsewhere is left and
+  reported (`sameNameConflict`). Ownership is kept per location in
+  `~/.vibebar/agent_library/instruction_aliases.json`, apart from
+  `projections.json`; a link is removed (restoring its backup) only while it
+  is still exactly the link the receipt names, when the Gemini CLI row is
+  withdrawn or no longer leads to the shared file. While `GEMINI.md` is a
+  regular file, managed blocks and edits stay in that one file and the two
+  locations are not touched. `reconcileDeliveries()` — called by the
+  Workbench once per Library window, when the user opens it — adds the
+  links for an installation that already shares instructions and removes
+  Vibe Bar's own once the host stops sharing. Grok Build
   also reads `~/.claude/CLAUDE.md` while its `compat.claude.agents` is on
   (the default); the page says so and never changes that switch. Every
   write of Vibe's `config.toml` takes Vibe's own `flock` on
@@ -1400,7 +1419,24 @@ capture against § 8 before committing it — a screenshot is source content.
   or make network requests. Inventory excludes credential values; only an
   explicit single-server edit reads the editable definition into the form.
   A shared MCP target is updated only while its content still matches the
-  Library's ownership receipt. Instruction links are removed only with a
+  Library's ownership receipt. Sharing changes as little as the target
+  needs: references to environment variables in headers (remote) and `env`
+  (command) are carried in each agent's own spelling
+  (`AgentMCPReferences`) — `${NAME}` / `${NAME:-default}` for Claude Code,
+  Grok Build, Gemini CLI and Muse Code, `${env:NAME}` for Cursor, and for
+  Codex `bearer_token_env_var` (`Authorization: Bearer ${NAME}`),
+  `env_http_headers` (a header that is one whole `${NAME}`) and `env_vars`
+  (`NAME: ${NAME}`). A reference a target cannot read (Antigravity and
+  Mistral Vibe expand none; Codex takes only those three shapes; Cursor has
+  no default form) refuses that share as `unsupportedReference`: the
+  literal `${…}` is never written there and no variable's value is ever
+  read or written — only names move. A value whose meaning the target
+  already holds keeps the target's own spelling, and `${…}` text that a
+  target sends as written (Codex `http_headers`/`env`, Antigravity, Vibe)
+  is a literal, not a reference, so a copy an earlier version wrote
+  verbatim is not the same definition; `reconcileDeliveries()` shares such
+  a copy again, converted, where the receipt says Vibe Bar owns it, and
+  only reports it (with the server's name) where it does not. Instruction links are removed only with a
   matching receipt, restoring the previous file. Foreign links and conflicting
   definitions remain under their existing owner: an instruction link the user
   made is recognised and shown as shared (`sharesCanonical`, by path identity,

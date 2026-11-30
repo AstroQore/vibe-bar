@@ -1,0 +1,486 @@
+import XCTest
+@testable import VibeBarCore
+
+/// Antigravity's extra rule files, Gemini CLI's explicit transport, and
+/// environment-variable references carried between agents. Temporary homes
+/// and synthetic names only; no variable's value is ever involved.
+final class AgentLibraryDeliveryTests: XCTestCase {
+    var home: URL!
+    var service: AgentLibraryService!
+    override func setUpWithError() throws {
+        home = FileManager.default.temporaryDirectory.appendingPathComponent("VibeBarAgentDelivery-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        service = try AgentLibraryService(homeDirectory: home)
+    }
+    override func tearDownWithError() throws { try FileManager.default.removeItem(at: home) }
+    func write(_ path: String, _ text: String) throws {
+        let url = home.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(text.utf8).write(to: url)
+    }
+    func text(_ path: String) throws -> String { try String(contentsOf: home.appendingPathComponent(path), encoding: .utf8) }
+    func exists(_ path: String) -> Bool {
+        (try? FileManager.default.attributesOfItem(atPath: home.appendingPathComponent(path).path)) != nil
+    }
+    func destination(_ path: String) -> String? {
+        try? FileManager.default.destinationOfSymbolicLink(atPath: home.appendingPathComponent(path).path)
+    }
+    func link(_ path: String, to destination: String) throws {
+        let url = home.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: url.path, withDestinationPath: destination)
+    }
+    func mkdir(_ path: String) throws {
+        try FileManager.default.createDirectory(at: home.appendingPathComponent(path), withIntermediateDirectories: true)
+    }
+    func revision(_ target: AgentLibraryTarget) async throws -> String {
+        let files = await service.mcpInventory().files
+        return try XCTUnwrap(files.first { $0.target == target }?.revision)
+    }
+    func gemini() async throws -> AgentInstructionSummary {
+        let rows = await service.instructionInventory()
+        return try XCTUnwrap(rows.first { $0.id == "gemini" })
+    }
+    func server(_ path: String, _ name: String) throws -> [String: AgentLibraryValue] {
+        let root = try JSONDecoder().decode([String: AgentLibraryValue].self, from: Data(text(path).utf8))
+        return try XCTUnwrap(root["mcpServers"]?.object?[name]?.object)
+    }
+    func definition(_ target: AgentLibraryTarget, _ name: String) async throws -> AgentMCPDefinition {
+        try await service.readMCPDefinition(target: target, name: name, expectedRevision: revision(target)).definition
+    }
+
+    static let aliases = [".gemini/config/GEMINI.md", ".gemini/config/AGENTS.md"]
+    var canonicalPath: String { home.standardizedFileURL.resolvingSymlinksInPath().appendingPathComponent(".agents/AGENTS.md").path }
+
+    // MARK: - 1. Antigravity's rule files
+
+    func testSharingGeminiAlsoLinksAntigravitysOwnRuleFilesToTheSameFile() async throws {
+        try write(".agents/AGENTS.md", "shared rules\n")
+        try mkdir(".gemini/config")
+        let result = try await service.linkCanonicalInstructions(targets: [.gemini: "missing"])
+        XCTAssertTrue(result.problems.isEmpty, "\(result.problems.map(\.code))")
+        XCTAssertEqual(Set(result.changed), [.gemini, .antigravity])
+        // Three locations, one physical file: every one is a link to it.
+        for path in [".gemini/GEMINI.md"] + Self.aliases {
+            XCTAssertEqual(destination(path), canonicalPath, path)
+            XCTAssertEqual(try text(path), "shared rules\n")
+        }
+        let row = try await gemini()
+        XCTAssertEqual(row.aliases.map(\.target), [.antigravity, .antigravity])
+        XCTAssertTrue(row.aliases.allSatisfy { $0.sharesCanonical && $0.projectionOwned && !$0.conflict })
+        // Still one instruction row and switch for both agents.
+        let states = AgentLibraryShareState.instructionStates(await service.instructionInventory())
+        XCTAssertNil(states[.antigravity])
+        XCTAssertEqual(states[.gemini], .shared(managed: true))
+
+        // Withdrawing removes exactly what Vibe Bar created.
+        _ = try await service.removeInstructionProjection(target: .gemini, expectedRevision: row.revision)
+        for path in [".gemini/GEMINI.md"] + Self.aliases { XCTAssertFalse(exists(path), path) }
+        XCTAssertTrue(exists(".gemini/config"))
+        XCTAssertEqual(try text(".agents/AGENTS.md"), "shared rules\n")
+    }
+
+    func testMissingConfigFolderIsNotCreated() async throws {
+        try write(".agents/AGENTS.md", "rules")
+        let result = try await service.linkCanonicalInstructions(targets: [.gemini: "missing"])
+        XCTAssertEqual(result.changed, [.gemini])
+        XCTAssertTrue(result.problems.isEmpty)
+        XCTAssertFalse(exists(".gemini/config"))
+        // Installing Antigravity later: the next reconcile adds the links.
+        try mkdir(".gemini/config")
+        let reconciled = await service.reconcileDeliveries()
+        XCTAssertEqual(reconciled.changed, [.antigravity])
+        for path in Self.aliases { XCTAssertEqual(destination(path), canonicalPath) }
+        let again = await service.reconcileDeliveries()
+        XCTAssertTrue(again.changed.isEmpty && again.problems.isEmpty && again.backups.isEmpty)
+    }
+
+    func testUsersOwnFilesAndLinksAreLeftAndReported() async throws {
+        try write(".agents/AGENTS.md", "rules")
+        try write(".gemini/config/GEMINI.md", "my own antigravity rules")
+        try write("elsewhere.md", "other")
+        try link(".gemini/config/AGENTS.md", to: "../../.claude/CLAUDE.md")
+        try write(".claude/CLAUDE.md", "claude rules")
+        let result = try await service.linkCanonicalInstructions(targets: [.gemini: "missing"])
+        XCTAssertEqual(result.changed, [.gemini])
+        XCTAssertEqual(result.problems.map(\.target), [.antigravity, .antigravity])
+        XCTAssertEqual(Set(result.problems.map(\.code)), [AgentLibraryError.sameNameConflict.code])
+        XCTAssertEqual(try text(".gemini/config/GEMINI.md"), "my own antigravity rules")
+        XCTAssertEqual(destination(".gemini/config/AGENTS.md"), "../../.claude/CLAUDE.md")
+        let row = try await gemini()
+        XCTAssertTrue(row.aliases.allSatisfy { $0.conflict && !$0.projectionOwned })
+        // Withdrawing the host never touches them.
+        _ = try await service.removeInstructionProjection(target: .gemini, expectedRevision: row.revision)
+        XCTAssertEqual(try text(".gemini/config/GEMINI.md"), "my own antigravity rules")
+        XCTAssertEqual(destination(".gemini/config/AGENTS.md"), "../../.claude/CLAUDE.md")
+    }
+
+    func testARegularCopyOfTheSharedTextBecomesALinkAndComesBackOnWithdrawal() async throws {
+        try write(".agents/AGENTS.md", "rules")
+        try write(".gemini/config/AGENTS.md", "rules")
+        let result = try await service.linkCanonicalInstructions(targets: [.gemini: "missing"])
+        XCTAssertTrue(result.problems.isEmpty)
+        XCTAssertEqual(destination(".gemini/config/AGENTS.md"), canonicalPath)
+        let row = try await gemini()
+        _ = try await service.removeInstructionProjection(target: .gemini, expectedRevision: row.revision)
+        XCTAssertNil(destination(".gemini/config/AGENTS.md"))
+        XCTAssertEqual(try text(".gemini/config/AGENTS.md"), "rules")
+        XCTAssertFalse(exists(".gemini/config/GEMINI.md"))
+    }
+
+    func testExistingUserLinkedGeminiGetsAliasesWithoutSharingAgainAndTheyFollowIt() async throws {
+        // As on a Mac where `~/.gemini/GEMINI.md` already links to the shared file.
+        try write(".agents/AGENTS.md", "rules")
+        try link(".gemini/GEMINI.md", to: "../.agents/AGENTS.md")
+        try mkdir(".gemini/config")
+        let result = await service.reconcileDeliveries()
+        XCTAssertEqual(result.changed, [.antigravity])
+        XCTAssertTrue(result.problems.isEmpty)
+        for path in Self.aliases { XCTAssertEqual(try text(path), "rules") }
+        // The user's own host link is untouched and still theirs.
+        XCTAssertEqual(destination(".gemini/GEMINI.md"), "../.agents/AGENTS.md")
+        let row = try await gemini()
+        XCTAssertFalse(row.projectionOwned)
+        XCTAssertTrue(row.aliases.allSatisfy(\.projectionOwned))
+        // The user removes their host link: Vibe Bar's aliases go with it.
+        try FileManager.default.removeItem(at: home.appendingPathComponent(".gemini/GEMINI.md"))
+        let withdrawn = await service.reconcileDeliveries()
+        XCTAssertEqual(withdrawn.changed, [.antigravity])
+        for path in Self.aliases { XCTAssertFalse(exists(path)) }
+    }
+
+    func testAModifiedAliasIsNeverRemovedAndARestoredOneIsTheUsers() async throws {
+        try write(".agents/AGENTS.md", "rules")
+        try mkdir(".gemini/config")
+        let linked = try await service.linkCanonicalInstructions(targets: [.gemini: "missing"])
+        let aliasBackup = try XCTUnwrap(linked.backups.first { $0.relativePath == ".gemini/config/AGENTS.md" })
+        // The user re-points one link.
+        try write("mine.md", "mine")
+        try FileManager.default.removeItem(at: home.appendingPathComponent(".gemini/config/GEMINI.md"))
+        try link(".gemini/config/GEMINI.md", to: "../../mine.md")
+        let row = try await gemini()
+        let removed = try await service.removeInstructionProjection(target: .gemini, expectedRevision: row.revision)
+        XCTAssertEqual(removed.problems.map(\.code), [AgentLibraryError.projectionModified.code])
+        XCTAssertEqual(destination(".gemini/config/GEMINI.md"), "../../mine.md")
+        XCTAssertFalse(exists(".gemini/config/AGENTS.md"))
+        // Restoring an alias from its backup hands that location back.
+        _ = try await service.linkCanonicalInstructions(targets: [.gemini: "missing"])
+        let revision = try XCTUnwrap(try AgentLibraryFiles(homeDirectory: home).snapshot(".gemini/config/AGENTS.md").revision)
+        let restored = try await service.restoreBackup(id: aliasBackup.id, expectedRevision: revision)
+        XCTAssertEqual(restored.changed, [.antigravity])
+        let after = try await gemini()
+        XCTAssertFalse(after.aliases.first { $0.path.hasSuffix("config/AGENTS.md") }?.projectionOwned ?? true)
+    }
+
+    func testManagedBlocksNeverReachTheAliases() async throws {
+        // A regular `GEMINI.md`: the aliases are not touched, so a block
+        // written there is loaded once.
+        try write(".agents/AGENTS.md", "rules")
+        try write(".gemini/GEMINI.md", "gemini only")
+        try mkdir(".gemini/config")
+        let rev = try await gemini().revision
+        _ = try await service.upsertManagedBlock(file: .agent(.gemini), id: "note", content: "hello", expectedRevision: rev)
+        _ = await service.reconcileDeliveries()
+        for path in Self.aliases { XCTAssertFalse(exists(path)) }
+        XCTAssertFalse(AgentInstructionFile.all.contains { $0.id == "antigravity" })
+    }
+
+    // MARK: - 2. Gemini CLI's explicit transport
+
+    func testGeminiURLWithExplicitHTTPTypeIsStreamableHTTP() async throws {
+        try write(".gemini/settings.json", #"""
+        {"mcpServers":{
+          "h":{"url":"https://example.invalid/h","type":"http"},
+          "s":{"url":"https://example.invalid/s","type":"sse"},
+          "plain":{"url":"https://example.invalid/p"},
+          "odd":{"url":"https://example.invalid/o","type":"websocket"}}}
+        """#)
+        let rows = await service.mcpInventory().definitions
+        func transport(_ name: String) -> AgentMCPTransport? { rows.first { $0.name == name }?.transport }
+        XCTAssertEqual(transport("h"), .http)
+        XCTAssertEqual(transport("s"), .sse)
+        XCTAssertEqual(transport("plain"), .sse)
+        XCTAssertEqual(transport("odd"), .unknown)
+        // Shared out as HTTP, not SSE: Codex and Antigravity accept it.
+        let shared = try await service.shareMCPDefinition(source: .gemini, name: "h", sourceRevision: revision(.gemini),
+                                                          targets: [.codex: "missing", .claude: "missing", .antigravity: "missing"])
+        XCTAssertTrue(shared.problems.isEmpty, "\(shared.problems.map(\.code))")
+        XCTAssertEqual(try server(".claude.json", "h")["type"], .string("http"))
+        XCTAssertTrue(try text(".codex/config.toml").contains("https://example.invalid/h"))
+        // Edited in place, the user's `url` + `type` spelling stays.
+        var edit = try await definition(.gemini, "h")
+        edit.headers = ["X-Team": "synthetic"]
+        _ = try await service.saveMCPDefinition(target: .gemini, definition: edit, expectedRevision: revision(.gemini),
+                                                replaceExisting: true)
+        let saved = try server(".gemini/settings.json", "h")
+        XCTAssertEqual(saved["type"], .string("http"))
+        XCTAssertEqual(saved["url"], .string("https://example.invalid/h"))
+        XCTAssertNil(saved["httpUrl"])
+        // A Claude HTTP server is still written to Gemini CLI as `httpUrl`.
+        try write(".claude.json", #"{"mcpServers":{"c":{"type":"http","url":"https://example.invalid/c"}}}"#)
+        _ = try await service.shareMCPDefinition(source: .claude, name: "c", sourceRevision: revision(.claude),
+                                                 targets: [.gemini: revision(.gemini)])
+        XCTAssertEqual(try server(".gemini/settings.json", "c")["httpUrl"], .string("https://example.invalid/c"))
+    }
+
+    // MARK: - 3. Environment-variable references
+
+    static let claudeServers = #"""
+    {"mcpServers":{
+      "web":{"type":"http","url":"https://example.invalid/mcp",
+             "headers":{"Authorization":"Bearer ${MY_TOKEN}","X-Static":"literal"}},
+      "fs":{"command":"npx","args":["-y","fs"],"env":{"MY_TOKEN":"${MY_TOKEN}","PLAIN":"x"}}}}
+    """#
+
+    func shareFromClaude(_ name: String, to target: AgentLibraryTarget) async throws -> AgentLibraryMutationResult {
+        try await service.shareMCPDefinition(source: .claude, name: name, sourceRevision: revision(.claude),
+                                             targets: [target: revision(target)])
+    }
+
+    /// magpie TestEnvRefsPerAgent: each agent gets its own spelling, reads
+    /// back as the neutral one, and is seen as the same definition.
+    func testReferencesAreWrittenInEachAgentsOwnSpellingAndReadBackTheSame() async throws {
+        try write(".claude.json", Self.claudeServers)
+        for target in [AgentLibraryTarget.codex, .gemini, .cursor, .grok, .muse] {
+            for name in ["web", "fs"] {
+                let result = try await shareFromClaude(name, to: target)
+                XCTAssertTrue(result.problems.isEmpty, "\(target) \(name): \(result.problems.map(\.code))")
+            }
+        }
+        let codex = try text(".codex/config.toml")
+        XCTAssertTrue(codex.contains(#""bearer_token_env_var" = "MY_TOKEN""#), codex)
+        XCTAssertTrue(codex.contains(#""env_vars" = ["MY_TOKEN"]"#), codex)
+        XCTAssertTrue(codex.contains("literal") && codex.contains(#""PLAIN" = "x""#), codex)
+        XCTAssertFalse(codex.contains("${"), codex)
+        for path in [".gemini/settings.json", ".config/muse/settings.json"] {
+            XCTAssertEqual(try server(path, "fs")["env"]?.object?["MY_TOKEN"], .string("${MY_TOKEN}"), path)
+        }
+        XCTAssertEqual(try server(".gemini/settings.json", "web")["headers"]?.object?["Authorization"], .string("Bearer ${MY_TOKEN}"))
+        let cursor = try text(".cursor/mcp.json")
+        XCTAssertTrue(cursor.contains("Bearer ${env:MY_TOKEN}") && cursor.contains(#""MY_TOKEN" : "${env:MY_TOKEN}""#), cursor)
+        XCTAssertFalse(cursor.contains("${MY_TOKEN}"), cursor)
+        XCTAssertTrue(try text(".grok/config.toml").contains("Bearer ${MY_TOKEN}"))
+        // Read back, every copy is the same definition as Claude's.
+        let rows = await service.mcpInventory().definitions
+        for name in ["web", "fs"] {
+            let claude = try XCTUnwrap(rows.first { $0.target == .claude && $0.name == name })
+            XCTAssertEqual(Set(claude.matchingTargets), [.codex, .gemini, .cursor, .grok, .muse], name)
+        }
+        let back = try await definition(.codex, "web")
+        XCTAssertEqual(back.headers, ["Authorization": "Bearer ${MY_TOKEN}", "X-Static": "literal"])
+        XCTAssertTrue(back.literalValues.isEmpty)
+        // Sharing again changes nothing anywhere.
+        let before = try [".codex/config.toml", ".cursor/mcp.json", ".gemini/settings.json"].map(text)
+        for target in [AgentLibraryTarget.codex, .gemini, .cursor] {
+            let again = try await shareFromClaude("web", to: target)
+            XCTAssertEqual(again.unchanged, [target])
+        }
+        XCTAssertEqual(try [".codex/config.toml", ".cursor/mcp.json", ".gemini/settings.json"].map(text), before)
+    }
+
+    /// magpie TestEnvRefsLeftOut: agents that read no reference are refused
+    /// with the reason; a server without one is shared as before.
+    func testAgentsThatReadNoReferenceAreRefusedAndPlainServersAreNot() async throws {
+        try write(".claude.json", #"""
+        {"mcpServers":{
+          "web":{"type":"http","url":"https://example.invalid/mcp","headers":{"Authorization":"Bearer ${MY_TOKEN}"}},
+          "fs":{"command":"npx","args":[],"env":{"MY_TOKEN":"${MY_TOKEN}"}},
+          "lit":{"command":"npx","args":[],"env":{"K":"V"}}}}
+        """#)
+        for target in [AgentLibraryTarget.antigravity, .mistralVibe] {
+            for name in ["web", "fs"] {
+                let result = try await shareFromClaude(name, to: target)
+                XCTAssertEqual(result.problems.map(\.code), [AgentLibraryError.unsupportedReference.code], "\(target) \(name)")
+            }
+            let plain = try await shareFromClaude("lit", to: target)
+            XCTAssertTrue(plain.problems.isEmpty, "\(target)")
+        }
+        XCTAssertFalse(try text(".gemini/config/mcp_config.json").contains("${"))
+        XCTAssertFalse(try text(".vibe/config.toml").contains("${"))
+        // The share switch shows it before anything is tried.
+        let definitions = await service.mcpInventory().definitions
+        let web = try XCTUnwrap(definitions.first { $0.target == .claude && $0.name == "web" })
+        XCTAssertEqual(web.unsupportedTargets[.antigravity], AgentLibraryError.unsupportedReference.code)
+        XCTAssertNil(web.unsupportedTargets[.codex])
+    }
+
+    func testShapesCodexAndCursorCannotCarryAreRefused() async throws {
+        try write(".claude.json", #"""
+        {"mcpServers":{
+          "team":{"type":"http","url":"https://example.invalid/a","headers":{"X-Team":"team-${TEAM}"}},
+          "other":{"command":"c","args":[],"env":{"TOKEN":"${OTHER}"}},
+          "mixed":{"command":"c","args":[],"env":{"TOKEN":"x${TOKEN}"}},
+          "whole":{"type":"http","url":"https://example.invalid/b","headers":{"X-Key":"${KEY}"}},
+          "fallback":{"command":"c","args":[],"env":{"TOKEN":"${TOKEN:-none}"}}}}
+        """#)
+        for name in ["team", "other", "mixed", "fallback"] {
+            let result = try await shareFromClaude(name, to: .codex)
+            XCTAssertEqual(result.problems.map(\.code), [AgentLibraryError.unsupportedReference.code], name)
+        }
+        let whole = try await shareFromClaude("whole", to: .codex)
+        XCTAssertTrue(whole.problems.isEmpty)
+        XCTAssertTrue(try text(".codex/config.toml").contains(#""env_http_headers" = {"X-Key" = "KEY"}"#))
+        // Embedded text is fine where the agent expands anywhere in a value.
+        let embedded = try await shareFromClaude("team", to: .cursor)
+        XCTAssertTrue(embedded.problems.isEmpty)
+        XCTAssertEqual(try server(".cursor/mcp.json", "team")["headers"]?.object?["X-Team"], .string("team-${env:TEAM}"))
+        // Cursor's spelling has no default; Grok's and Gemini CLI's do.
+        let fallback = try await shareFromClaude("fallback", to: .cursor)
+        XCTAssertEqual(fallback.problems.map(\.code), [AgentLibraryError.unsupportedReference.code])
+        let grok = try await shareFromClaude("fallback", to: .grok)
+        XCTAssertTrue(grok.problems.isEmpty)
+        XCTAssertTrue(try text(".grok/config.toml").contains("${TOKEN:-none}"))
+    }
+
+    func testClaudeToCursorToClaudeReturnsTheOriginalSpelling() async throws {
+        try write(".claude.json", Self.claudeServers)
+        let original = try server(".claude.json", "web")
+        _ = try await shareFromClaude("web", to: .cursor)
+        _ = try await service.deleteMCPDefinition(target: .claude, name: "web", expectedRevision: revision(.claude))
+        let back = try await service.shareMCPDefinition(source: .cursor, name: "web", sourceRevision: revision(.cursor),
+                                                        targets: [.claude: revision(.claude)])
+        XCTAssertTrue(back.problems.isEmpty)
+        XCTAssertEqual(try server(".claude.json", "web"), original)
+    }
+
+    func testAgentsOwnSpellingSurvivesAnEditInPlace() async throws {
+        // A Cursor entry the user wrote with `${NAME}` (cursor-agent reads it)
+        // keeps that spelling when another field is edited.
+        try write(".cursor/mcp.json", #"{"mcpServers":{"w":{"url":"https://example.invalid/w","headers":{"A":"${TOKEN}","B":"${env:OTHER}"}}}}"#)
+        var edit = try await definition(.cursor, "w")
+        XCTAssertEqual(edit.headers, ["A": "${TOKEN}", "B": "${OTHER}"])
+        edit.headers["C"] = "plain"
+        _ = try await service.saveMCPDefinition(target: .cursor, definition: edit, expectedRevision: revision(.cursor),
+                                                replaceExisting: true)
+        XCTAssertEqual(try server(".cursor/mcp.json", "w")["headers"],
+                       .object(["A": .string("${TOKEN}"), "B": .string("${env:OTHER}"), "C": .string("plain")]))
+    }
+
+    /// magpie TestEnvRefsKeepTheUsers, as it applies here.
+    func testCodexsOwnKeysAreReadAndTheUsersTablesKept() async throws {
+        try write(".codex/config.toml", #"""
+        [mcp_servers.ref]
+        command = "npx"
+        args = []
+        env_vars = [{ name = "MY_TOKEN", source = "local" }]
+
+        [mcp_servers.both]
+        url = "https://example.invalid/b"
+        http_headers = { Authorization = "Bearer mine" }
+        bearer_token_env_var = "T"
+
+        [mcp_servers.remote]
+        command = "npx"
+        args = []
+        env_vars = [{ name = "R", source = "remote" }]
+        """#)
+        let ref = try await definition(.codex, "ref")
+        XCTAssertEqual(ref.environment, ["MY_TOKEN": "${MY_TOKEN}"])
+        // Written-out Authorization beside the variable: not guessed.
+        let both = try await definition(.codex, "both")
+        XCTAssertEqual(both.transport, .unknown)
+        // A variable from somewhere other than this machine is not a local reference.
+        let remote = try await definition(.codex, "remote")
+        XCTAssertEqual(remote.transport, .unknown)
+        // Shared out, it is the neutral reference; written back unchanged,
+        // the user's table and timeout stay exactly as written.
+        let before = try text(".codex/config.toml")
+        let shared = try await service.shareMCPDefinition(source: .codex, name: "ref", sourceRevision: revision(.codex),
+                                                          targets: [.claude: "missing"])
+        XCTAssertTrue(shared.problems.isEmpty, "\(shared.problems.map(\.code))")
+        XCTAssertEqual(try server(".claude.json", "ref")["env"], .object(["MY_TOKEN": .string("${MY_TOKEN}")]))
+        _ = try await service.saveMCPDefinition(target: .codex, definition: ref, expectedRevision: revision(.codex),
+                                                replaceExisting: true)
+        XCTAssertEqual(try text(".codex/config.toml"), before)
+        // Back from Claude into a fresh Codex entry, the plain name list.
+        try write(".claude.json", #"{"mcpServers":{"fresh":{"command":"npx","args":[],"env":{"MY_TOKEN":"${MY_TOKEN}"}}}}"#)
+        _ = try await shareFromClaude("fresh", to: .codex)
+        XCTAssertTrue(try text(".codex/config.toml").contains(#""env_vars" = ["MY_TOKEN"]"#))
+    }
+
+    func testALiteralThatOnlyLooksLikeAReferenceIsNotTheSameDefinition() async throws {
+        try write(".claude.json", Self.claudeServers)
+        try write(".codex/config.toml", #"""
+        [mcp_servers.web]
+        url = "https://example.invalid/mcp"
+        http_headers = { Authorization = "Bearer ${MY_TOKEN}", X-Static = "literal" }
+        """#)
+        let codex = try await definition(.codex, "web")
+        XCTAssertEqual(codex.literalValues, ["headers.Authorization"])
+        let rows = await service.mcpInventory().definitions
+        XCTAssertFalse(try XCTUnwrap(rows.first { $0.target == .claude && $0.name == "web" }).matchingTargets.contains(.codex))
+        // Edited in place it stays the literal the user wrote.
+        var edit = codex
+        edit.headers["X-New"] = "n"
+        _ = try await service.saveMCPDefinition(target: .codex, definition: edit, expectedRevision: revision(.codex),
+                                                replaceExisting: true)
+        let after = try text(".codex/config.toml")
+        XCTAssertTrue(after.contains("Bearer ${MY_TOKEN}") && !after.contains("bearer_token_env_var"), after)
+        // Not Vibe Bar's: reconciling reports it and leaves it.
+        let reconciled = await service.reconcileDeliveries()
+        XCTAssertTrue(reconciled.changed.isEmpty)
+        XCTAssertEqual(reconciled.problems.map(\.code), [AgentLibraryError.unsupportedReference.code])
+        XCTAssertEqual(reconciled.problems.first?.name, "web")
+        XCTAssertEqual(try text(".codex/config.toml"), after)
+    }
+
+    /// An earlier version copied `${NAME}` verbatim. Where the receipt says
+    /// Vibe Bar owns the copy, the next reconcile writes it converted.
+    func testVerbatimCopiesFromAnEarlierVersionAreConvertedWhereOwned() async throws {
+        try write(".claude.json", Self.claudeServers)
+        try write(".codex/config.toml", #"""
+        [mcp_servers.web]
+        url = "https://example.invalid/mcp"
+        http_headers = { Authorization = "Bearer ${MY_TOKEN}", X-Static = "literal" }
+        startup_timeout_sec = 30
+
+        [mcp_servers.fs]
+        command = "npx"
+        args = ["-y", "fs"]
+        env = { MY_TOKEN = "${MY_TOKEN}", PLAIN = "x" }
+        """#)
+        try write(".gemini/config/mcp_config.json", #"{"mcpServers":{"fs":{"command":"npx","args":["-y","fs"],"env":{"MY_TOKEN":"${MY_TOKEN}","PLAIN":"x"}}}}"#)
+        // Receipts as the earlier version left them.
+        let codexEntries = try await service.mcpFile(.codex).entries
+        let agyEntries = try await service.mcpFile(.antigravity).entries
+        var receipts = try await service.mcpReceipts()
+        for (target, name, fields) in [(AgentLibraryTarget.codex, "web", codexEntries["web"]!),
+                                       (.codex, "fs", codexEntries["fs"]!), (.antigravity, "fs", agyEntries["fs"]!)] {
+            receipts[AgentLibraryService.operationToken(target: target, name: name)] =
+                .init(source: .claude, target: target, name: name, fingerprint: AgentLibraryService.definitionFingerprint(fields))
+        }
+        try await service.saveMCPReceipts(receipts)
+
+        let result = await service.reconcileDeliveries()
+        XCTAssertEqual(result.changed, [.codex])
+        // Antigravity cannot carry it: reported with the server's name, left for the user to switch off.
+        XCTAssertEqual(result.problems.map(\.target), [.antigravity])
+        XCTAssertEqual(result.problems.first?.code, AgentLibraryError.unsupportedReference.code)
+        XCTAssertEqual(result.problems.first?.name, "fs")
+        let codex = try text(".codex/config.toml")
+        XCTAssertTrue(codex.contains(#""bearer_token_env_var" = "MY_TOKEN""#), codex)
+        XCTAssertTrue(codex.contains(#""env_vars" = ["MY_TOKEN"]"#), codex)
+        XCTAssertTrue(codex.contains("startup_timeout_sec = 30"), codex)
+        XCTAssertFalse(codex.contains("${"), codex)
+        let rows = await service.mcpInventory().definitions
+        XCTAssertTrue(rows.filter { $0.target == .codex }.allSatisfy(\.projectionOwned))
+        // Nothing left to do the second time.
+        let again = await service.reconcileDeliveries()
+        XCTAssertTrue(again.changed.isEmpty)
+        XCTAssertEqual(again.problems.map(\.target), [.antigravity])
+    }
+
+    func testNoVariableValueIsEverWritten() async throws {
+        setenv("VIBEBAR_SYNTHETIC_REFERENCE", "synthetic-value-never-written", 1)
+        defer { unsetenv("VIBEBAR_SYNTHETIC_REFERENCE") }
+        try write(".claude.json", #"{"mcpServers":{"w":{"type":"http","url":"https://example.invalid/w","headers":{"Authorization":"Bearer ${VIBEBAR_SYNTHETIC_REFERENCE}"}}}}"#)
+        for target in AgentLibraryTarget.allCases where target != .claude {
+            _ = try await shareFromClaude("w", to: target)
+        }
+        for path in [".codex/config.toml", ".cursor/mcp.json", ".gemini/settings.json", ".grok/config.toml",
+                     ".config/muse/settings.json"] {
+            XCTAssertFalse(try text(path).contains("synthetic-value-never-written"), path)
+        }
+        XCTAssertFalse(exists(".gemini/config/mcp_config.json"))
+    }
+}
