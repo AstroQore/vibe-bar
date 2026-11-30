@@ -102,6 +102,8 @@ only that key's lines; every other byte stays as it was.
 | `confidence` | yes | `high`, `medium`, `low` |
 | `source` | yes | `verified`, `user-stated`, `inferred`, `unverified` |
 | `supersedes`, `superseded_by` | no | note handles: the id, or the basename of a note without one; resolved by id first, then by basename |
+| `archived_reason` | no | why the note was archived; written by `memory.forget` from its `why` |
+| `merged_into` | no | on an archived note, the handle of the current note its content now lives in (`memory.forget` with `mergedInto`). Distinct from `superseded_by`: the note was retired as redundant, not replaced as wrong, and the supersede chain is left alone |
 | `contradicts` | no | note handles, as above; set by `memory.save` on a candidate that contradicts them (§ 9) |
 | `evidence` | no | list of strings: session refs, commands, paths, URLs |
 | `pinned` | no | boolean |
@@ -163,6 +165,24 @@ the call, and so does a link into another domain in `text`, `title`, `why`,
 check looks at the files on disk as well as the index, so a file synced in
 since the last scan counts.
 
+`memory.save` with `kind: "hub"` and `replaceLead: true` instead replaces the
+**lead paragraph** of the existing hub named by `project`: the lines strictly
+between its H1 and the line that opens its marked block. It is a separate flag
+rather than the meaning of a repeated hub save, so an agent that means to
+create a hub never rewrites an existing one by accident. Only a hub directly
+under `hubs/` or `<domain>/hubs/` qualifies (write target `hubLead`), and only
+when it is `active`, its first heading is the H1, no heading sits between the
+H1 and the block, and the opening marker starts its line; otherwise the call
+is refused and the lead stays for Obsidian. `text` must contain no heading and
+no marker text; secrets are refused and a link into another domain is refused
+as for any save (§ 7). The previous lead is appended to a closing
+`## History` section (created when the last `##` section is not already
+`History`), as `### Lead until <day>`, the old text verbatim, and a line
+naming the caller and its `why`, so nothing is lost and the history reads in
+Obsidian. The front matter gains only a new `updated`; `title`, `evidence` and
+`source` of the call are not used. A lead that already reads exactly so
+answers `already-known` and writes nothing. The answer action is `updated`.
+
 The marked block is the only generated prose in the vault. Each sentence in it
 carries the id of the note that supports it; a sentence the verifier cannot
 tie to a note is dropped before the block is written.
@@ -214,6 +234,15 @@ flagged).
 Ranking then applies: `pinned` up, `status: candidate` down, `volatile` notes
 whose `verified` is older than 30 days down and flagged. Results are trimmed
 to the caller's character budget, never mid-chunk.
+
+`memory.context` with a `cwd` that maps to a project hub always shows that
+hub's state block: a block longer than the section's share (a quarter of
+`maxChars`) is cut at a line with a pointer to the hub rather than left out.
+In its task section, notes of that project (the hub, a note scoped to it, or
+one linking it in `entities`) are scored up (×2), and notes or hubs of other
+projects down (×0.5), so a lexical hit in another project's title — a task
+that says "bug" meeting a hub called "Debug Agent", since trigram matching is
+substring matching — never outranks the cwd's own project.
 
 Every result line carries a trust tag the agent can act on:
 `[verified 2026-11-20]`, `[unverified]`, `[volatile · verified 2026-09-01 ·
@@ -287,10 +316,11 @@ off by default.
 | `memory.search` | `{query, scope?, kind?, project?, includeCold?, limit?, maxChars?}` → ranked chunks with note id, title, trust tag and an `obsidian://` link. `scope` is a note scope, a domain (`company`) or an excluded domain (`-company`). |
 | `memory.read` | `{id, section?, maxChars?}` → one note or one of its sections. |
 | `memory.save` | `{text, title?, kind?, project?, evidence?, source?, why?, scope?, cwd?}` → runs the write pipeline (§ 9). Answers with what it did: created, merged into an existing note's evidence, recorded as superseding, or held as a candidate, and why. With `kind: "hub"` it creates a hub instead (§ 4): `project` is required, `scope` may only be a domain or `project:<slug>`, and an existing note with the hub's basename refuses it. |
-| `memory.verify` | `{id, evidence?}` → the caller re-checked this against reality; sets `verified` to today and `source: verified`. A `candidate` with at least one evidence item (in the call or already on the note) becomes `active`, and the answer says so; without evidence it stays a candidate and the answer says what is missing. A candidate whose `supersedes` note is still `active` is an interrupted replacement (§ 9): with evidence, verify finishes it with the same steps — the old note is marked `superseded` with `superseded_by`, then the candidate becomes `active` — and the answer says so; without evidence nothing about the pair changes. An old note that cannot be marked (in a cold folder, another domain, or unwritable) leaves the candidate a candidate, and the answer says what is on disk. A candidate is also not promoted while a note it supersedes that is already `superseded` names another note in `superseded_by`: that other note is the current replacement, and the answer names it and offers to supersede it with this statement or forget the candidate. A promoted candidate keeps its `contradicts`; the answer names the contradicted notes still current, and `memory.review` keeps listing the conflict. |
-| `memory.supersede` | `{id, text, evidence?, why}` → writes the replacement and links both notes. The old note stays, marked `superseded`. A note already superseded is refused with the id of its replacement. |
-| `memory.forget` | `{id, why}` → `status: archived`. |
-| `memory.review` | `{limit?, scope?}` → the queue a maintainer works through: candidates, conflicts, stale volatile notes, oversized and non-conforming notes, duplicate basenames, proposals and interrupted writes. Cold folders are left out (§ 2). |
+| `memory.verify` | `{id, evidence?, volatility?}` → the caller re-checked this against reality; sets `verified` to today and `source: verified`. `volatility` (`stable`, `slow`, `volatile`) rewrites that key in the same byte-preserving edit, and the answer says "Volatility changed from X to Y" (or "stays"). Lowering it (towards `stable`; a missing value counts as `volatile`) needs at least one evidence item on this call, or the whole call is refused and nothing changes, so a note never leaves the stale queue without a reason on record; raising it needs none. Staleness (§ 6, § 10) follows the new value at once: a historical record ("what happened on a date") verified with `volatility: stable` leaves the stale queue for good. A `candidate` with at least one evidence item (in the call or already on the note) becomes `active`, and the answer says so; without evidence it stays a candidate and the answer says what is missing. A candidate whose `supersedes` note is still `active` is an interrupted replacement (§ 9): with evidence, verify finishes it with the same steps — the old note is marked `superseded` with `superseded_by`, then the candidate becomes `active` — and the answer says so; without evidence nothing about the pair changes. An old note that cannot be marked (in a cold folder, another domain, or unwritable) leaves the candidate a candidate, and the answer says what is on disk. A candidate is also not promoted while a note it supersedes that is already `superseded` names another note in `superseded_by`: that other note is the current replacement, and the answer names it and offers to supersede it with this statement or forget the candidate. A promoted candidate keeps its `contradicts`; the answer names the contradicted notes still current, and `memory.review` keeps listing the conflict. |
+| `memory.supersede` | `{id?, ids?, text, evidence?, why}` → writes the replacement and links it with the notes it replaces. `id` names one note, `ids` several (both may be given; at least one is required, at most 50, a note named twice counts once). Every old note is checked before anything is written: each must exist outside a cold folder, none may be `superseded` already (refused with its replacement's id), all must be in one domain (outside every domain, or the same one), and a hub is replaced only on its own. The replacement takes the first note's kind, scope and volatility and the union of their in-domain `entities`; its `supersedes` lists every old note, and each old note gets `status: superseded` and `superseded_by` (§ 9's staged order). The old notes stay. If marking one fails, the answer is `incomplete` and names which old notes are already marked, which are unchanged and still current, and that the replacement is a candidate; `memory.verify` on it with evidence marks the rest and promotes it. |
+| `memory.forget` | `{id, why, mergedInto?}` → `status: archived`, with `why` kept as `archived_reason`; `mergedInto` (an `active` or `candidate` note of the same domain, not the note itself) is kept as `merged_into`. Nothing else changes and nothing is deleted. Forgetting an archived note again only records the reason and pointer. `memory.read` shows both ("archived because: …", "merged into …"). |
+| `memory.rehome` | `{id, project}` → files the note under another existing hub: `scope` becomes the hub's own scope (`project:<slug>`, or e.g. `host:<slug>` for a hub scoped so), `entities` drops the link to the old scope's hub and gains `[[<slug>]]`, and `updated` is set. Other entities, the body (its links included) and the file's place are unchanged. Refused for a hub, a cold note, an unknown, ambiguous or retired hub, and a hub in another domain. A note already filed there answers `rehomed` with "Nothing changed". Both hubs' blocks follow on the next daily pass. |
+| `memory.review` | `{limit?, scope?}` → the queue a maintainer works through: candidates, conflicts, stale volatile notes, oversized and non-conforming notes, duplicate basenames, proposals and interrupted writes. Cold folders are left out (§ 2). The text answer closes with `Next:` and one line per category present, naming the tool call that settles it (JSON: `next`, category → line). Splitting an oversized note's body is not a tool call: a maintenance script does it, and the line says so. |
 
 Server instructions tell an agent to call `memory.context` once when it starts
 a task, `memory.search` before asking the user something they may have said
@@ -359,7 +389,9 @@ rebind no call is answered from the previous vault.
   queue, stale notes, by project. They are plain files the user may edit.
 - The engine writes only: new files under `notes/` (or `<domain>/notes/`), a
   new hub `hubs/<slug>.md` (or `<domain>/hubs/<slug>.md`) through
-  `memory.save` with `kind: "hub"`, front-matter fields of notes named in a tool call, the marked block of a hub,
+  `memory.save` with `kind: "hub"`, the lead paragraph of such a hub through
+  `memory.save` with `replaceLead` (the previous lead kept under its
+  `## History`), front-matter fields of notes named in a tool call, the marked block of a hub,
   `_system/BRIEF.md` and each `<domain>/_BRIEF.md`, `_system/memory.json`
   (on initialise and when this Mac takes the `generator` role), and the views
   on initialise.

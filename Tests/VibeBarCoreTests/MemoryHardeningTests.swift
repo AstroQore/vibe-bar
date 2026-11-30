@@ -247,7 +247,8 @@ final class MemoryHardeningTests: XCTestCase {
         XCTAssertEqual(result.action, .archived, result.message)
         XCTAssertEqual(
             Array(vault.read("notes/checklist.md").utf8),
-            Array(note.replacingOccurrences(of: "status: active", with: "status: archived").utf8)
+            // The reason (`why`) is kept as archived_reason, appended after the last key.
+            Array(note.replacingOccurrences(of: "status: active", with: "status: archived\narchived_reason: done").utf8)
         )
     }
 

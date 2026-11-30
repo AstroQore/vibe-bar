@@ -297,6 +297,15 @@ final class MemoryIndexDatabase {
         records("SELECT record FROM notes ORDER BY path")
     }
 
+    /// Records of the given folder classes only, filtered in SQL so the
+    /// others are never decoded (review skips the cold half of a vault).
+    func records(classes: Set<MemoryFolderClass>) -> [MemoryNoteRecord] {
+        guard !classes.isEmpty else { return [] }
+        // Enum raw values only, never caller text, so they are safe inline.
+        let list = classes.map { "'\($0.rawValue)'" }.sorted().joined(separator: ",")
+        return records("SELECT record FROM notes WHERE folder_class IN (\(list)) ORDER BY path")
+    }
+
     func record(path: String) -> MemoryNoteRecord? {
         records("SELECT record FROM notes WHERE path = ?") { self.db.bindText($0, 1, path) }.first
     }

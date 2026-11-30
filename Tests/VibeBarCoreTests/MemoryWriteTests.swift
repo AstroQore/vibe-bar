@@ -109,8 +109,12 @@ final class MemoryWriteTests: XCTestCase {
         let forgot = await engine.forget(handle: V.ulid(1), why: "obsolete")
         XCTAssertEqual(forgot.action, .archived)
         let after = vault.read("notes/keep.md")
-        let diff = zip(original.components(separatedBy: "\n"), after.components(separatedBy: "\n")).filter { $0 != $1 }
-        XCTAssertEqual(diff.map(\.1), ["status: archived"])
+        // Only the status changes, and the reason is kept beside it (§ 8).
+        let originalLines = original.components(separatedBy: "\n")
+        let afterLines = after.components(separatedBy: "\n")
+        XCTAssertEqual(afterLines.filter { !originalLines.contains($0) }, ["status: archived", "archived_reason: obsolete"])
+        XCTAssertEqual(originalLines.filter { !afterLines.contains($0) }, ["status: active"])
+        XCTAssertTrue(after.hasSuffix("---\nBody stays.\n"))
         let hidden = await engine.search(MemorySearchRequest(query: "Body stays"))
         XCTAssertTrue(hidden.items.isEmpty)
 

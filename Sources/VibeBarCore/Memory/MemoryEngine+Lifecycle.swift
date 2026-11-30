@@ -50,7 +50,8 @@ extension MemoryEngine {
         let usageCounts = usageCounts()
         let now = configuration.now()
         let filter = MemoryScopeFilter.parse(scope, domains: vaultConfig.restricted)
-        let visible = records().filter {
+        // Cold and system records are left out in SQL, before decoding.
+        let visible = index.records(classes: [.normal, .segregated]).filter {
             $0.folderClass != .system && $0.folderClass != .cold && filter.admits($0)
         }
         var entries: [MemoryReviewEntry] = []
@@ -132,7 +133,9 @@ extension MemoryEngine {
             (order.firstIndex(of: $0.category) ?? 0, $0.path) < (order.firstIndex(of: $1.category) ?? 0, $1.path)
         }
         let kept = Array(sorted.prefix(max(1, limit)))
-        return MemoryReviewResult(entries: kept, counts: counts, omitted: sorted.count - kept.count)
+        var next: [String: String] = [:]
+        for entry in kept { next[entry.category.rawValue] = entry.category.nextAction }
+        return MemoryReviewResult(entries: kept, counts: counts, omitted: sorted.count - kept.count, next: next)
     }
 
     // MARK: Lifecycle
