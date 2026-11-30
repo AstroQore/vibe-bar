@@ -170,6 +170,8 @@ final class MemoryMigrationPrereqTests: XCTestCase {
         await refused(MemorySaveRequest(text: "See [[company/hubs/acme]].", kind: .hub, project: "fresh"), "segregated domain 'company'")
         await refused(MemorySaveRequest(text: "token ghp_" + String(repeating: "a", count: 36), kind: .hub, project: "fresh"), "credential")
         await refused(MemorySaveRequest(text: "x \(MemoryMarkdown.managedBlockBegin)", kind: .hub, project: "fresh"), "state-block markers")
+        await refused(MemorySaveRequest(text: "x", title: "T \(MemoryMarkdown.managedBlockBegin)", kind: .hub, project: "fresh"), "state-block markers")
+        await refused(MemorySaveRequest(text: "x", kind: .hub, project: "fresh \(MemoryMarkdown.managedBlockEnd)"), "state-block markers")
         XCTAssertEqual(vault.markdownFiles(), before)
         let state = await engine.currentState()
         XCTAssertTrue(state.pendingWrites.isEmpty)

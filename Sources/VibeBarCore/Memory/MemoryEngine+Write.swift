@@ -317,7 +317,8 @@ extension MemoryEngine {
         // The engine places the one marked block itself; markers in the
         // caller's text would move it.
         let markers = [MemoryMarkdown.managedBlockBegin, MemoryMarkdown.managedBlockEnd]
-        if [text, request.why ?? ""].contains(where: { part in markers.contains { part.contains($0) } }) {
+        // The title (or the project standing in for it) becomes the H1 above the block.
+        if [text, request.why ?? "", request.title ?? "", project].contains(where: { part in markers.contains { part.contains($0) } }) {
             return refusal("The text contains the hub's state-block markers, which the engine places itself. Nothing was written; "
                 + "send the lead paragraph without them.")
         }
