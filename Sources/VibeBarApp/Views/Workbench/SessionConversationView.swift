@@ -735,15 +735,19 @@ private struct SessionMetaStrip: View {
                     .help(range.help)
             }
             if let stats {
-                SessionMetaChip(systemImage: "text.bubble", text: L10n.Workbench.Sessions.Meta.prompts(count: stats.promptCount))
-                SessionMetaChip(
-                    systemImage: "wrench.and.screwdriver",
-                    text: SessionMetaText.toolCalls(stats),
-                    tint: stats.failedToolCount > 0 ? .red : nil
-                )
-                ForEach(stats.models, id: \.self) { model in
-                    SessionMetaChip(systemImage: nil, text: model)
-                        .help(L10n.Workbench.Sessions.Meta.modelsHelp)
+                if stats.hasStepCounts {
+                    SessionMetaChip(systemImage: "text.bubble", text: L10n.Workbench.Sessions.Meta.prompts(count: stats.promptCount))
+                    SessionMetaChip(
+                        systemImage: "wrench.and.screwdriver",
+                        text: SessionMetaText.toolCalls(stats),
+                        tint: stats.failedToolCount > 0 ? .red : nil
+                    )
+                }
+                // The canonical id on the chip, as every usage surface shows
+                // it; the provider's own label stays in the tooltip.
+                ForEach(SessionMetaText.models(stats), id: \.raw) { model in
+                    SessionMetaChip(systemImage: nil, text: model.display)
+                        .help(model.display == model.raw ? L10n.Workbench.Sessions.Meta.modelsHelp : model.raw)
                 }
                 if let tokens = SessionMetaText.tokens(stats) {
                     SessionMetaChip(systemImage: "sum", text: tokens.text)
@@ -842,6 +846,12 @@ enum SessionMetaText {
             end: AppLocale.string(end, dateStyle: .medium, timeStyle: .short)
         )
         return ("\(startText) – \(endText) · \(duration)", help)
+    }
+
+    /// The model chips: display names through
+    /// `UsageModelNaming.canonicalDisplayName`, one chip per distinct name.
+    static func models(_ stats: SessionStats) -> [(raw: String, display: String)] {
+        SessionModelChips.entries(stats.models)
     }
 
     static func toolCalls(_ stats: SessionStats) -> String {

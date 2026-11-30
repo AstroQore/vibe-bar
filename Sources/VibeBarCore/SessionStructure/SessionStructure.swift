@@ -666,6 +666,15 @@ public struct SessionStats: Codable, Sendable, Hashable {
     /// Claude only: usage that came from inline sidechain lines (already
     /// included in `totalUsage`).
     public var sidechainUsage: SessionStructure.TokenUsage
+    /// `true` when the prompt and tool counts were not read — an
+    /// AntiGravity conversation whose database could not be opened while
+    /// the ledger still had its usage (`SessionDetailStatsService`). The
+    /// counts are then 0 by default, not by measurement, and must not be
+    /// shown. Optional so a sidecar row written before it decodes as known.
+    public var stepCountsUnavailable: Bool?
+
+    /// Whether `promptCount` / `toolCallCount` are measured values.
+    public var hasStepCounts: Bool { stepCountsUnavailable != true }
 
     public init(
         promptCount: Int = 0,

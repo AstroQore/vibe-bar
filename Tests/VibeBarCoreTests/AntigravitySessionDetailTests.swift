@@ -286,6 +286,86 @@ final class AntigravitySessionDetailTests: XCTestCase {
         XCTAssertNil(unsupported)
     }
 
+    // MARK: - Review fixes
+
+    func testModelChipsShowTheCanonicalIDAndKeepTheRawLabel() throws {
+        let ledger = [
+            UsageLedgerSessionModelUsage(
+                model: "Gemini 3.5 Flash (High)", requests: 1, firstAt: t0, lastAt: t0,
+                tokens: UsageTokenSplit(input: 10, output: 5), costMicros: 1_000, unpriced: 0
+            ),
+        ]
+        let stats = try XCTUnwrap(SessionDetailStatsService.antigravityStats(summary: summary(), facts: AntigravitySessionFacts(), ledger: ledger))
+        XCTAssertEqual(stats.models, ["Gemini 3.5 Flash (High)"], "stats keep the provider's label")
+
+        let chips = SessionModelChips.entries(["Gemini 3.5 Flash (High)", "gemini-3.5-flash-high", "claude-sonnet-4-5", "MODEL_PLACEHOLDER_M1"])
+        XCTAssertEqual(chips.map(\.display), ["gemini-3.5-flash-high", "claude-sonnet-4-5", "Unlabelled model"])
+        XCTAssertEqual(chips.map(\.raw), ["Gemini 3.5 Flash (High)", "claude-sonnet-4-5", "MODEL_PLACEHOLDER_M1"])
+    }
+
+    func testAnUnreadableDatabaseIsRetriedNotRemembered() async throws {
+        let reads = Counter()
+        let readable = Counter()
+        let facts = AntigravitySessionFacts(promptCount: 2, toolCallCount: 1)
+        let row = UsageLedgerSessionModelUsage(
+            model: "gemini-example", requests: 1, firstAt: t0, lastAt: t0,
+            tokens: UsageTokenSplit(input: 10), costMicros: 0, unpriced: 1
+        )
+        let service = SessionDetailStatsService(
+            ledgerUsage: { _, _ in [row] },
+            ledgerRevision: { 0 },
+            readFacts: { _ in
+                reads.increment()
+                return readable.value > 0 ? facts : nil
+            }
+        )
+        let db = summary(sourcePath: "/Users/example/.gemini/antigravity/conversations/\(sessionID).db")
+        let missed = await service.stats(for: db)
+        XCTAssertEqual(missed?.hasStepCounts, false)
+        readable.increment()
+        let retried = await service.stats(for: db)
+        XCTAssertEqual(reads.value, 2, "the miss was not cached")
+        XCTAssertEqual(retried?.promptCount, 2)
+        XCTAssertEqual(retried?.hasStepCounts, true)
+        _ = await service.stats(for: db)
+        XCTAssertEqual(reads.value, 2, "a successful read is cached")
+
+        // A `.pb` snapshot has nothing to read; its answer is kept.
+        let pb = summary(sourcePath: "/Users/example/.gemini/antigravity/conversations/\(sessionID).pb")
+        let pbReads = Counter()
+        let pbService = SessionDetailStatsService(
+            ledgerUsage: { _, _ in [row] },
+            ledgerRevision: { 0 },
+            readFacts: { _ in pbReads.increment(); return nil }
+        )
+        _ = await pbService.stats(for: pb)
+        _ = await pbService.stats(for: pb)
+        XCTAssertEqual(pbReads.value, 1)
+    }
+
+    func testUnknownCountsAreAbsentNotZero() throws {
+        let ledger = [
+            UsageLedgerSessionModelUsage(
+                model: "gemini-example", requests: 1, firstAt: t0, lastAt: t0,
+                tokens: UsageTokenSplit(input: 100, output: 20), costMicros: 5_000, unpriced: 0
+            ),
+        ]
+        let unknown = try XCTUnwrap(SessionDetailStatsService.antigravityStats(summary: summary(), facts: nil, ledger: ledger))
+        XCTAssertFalse(unknown.hasStepCounts)
+        XCTAssertEqual(unknown.stepCountsUnavailable, true)
+        XCTAssertEqual(unknown.totalTokens, 120, "the usage still shows")
+
+        let known = try XCTUnwrap(SessionDetailStatsService.antigravityStats(summary: summary(), facts: AntigravitySessionFacts(), ledger: ledger))
+        XCTAssertTrue(known.hasStepCounts, "a measured zero is a zero")
+
+        // A stats row written before the field existed decodes as known.
+        var legacy = try JSONSerialization.jsonObject(with: JSONEncoder().encode(SessionStats(promptCount: 4))) as! [String: Any]
+        legacy.removeValue(forKey: "stepCountsUnavailable")
+        let decoded = try JSONDecoder().decode(SessionStats.self, from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertTrue(decoded.hasStepCounts)
+        XCTAssertEqual(decoded.promptCount, 4)
+    }
+
     private final class Counter: @unchecked Sendable {
         private let lock = NSLock()
         private var count = 0

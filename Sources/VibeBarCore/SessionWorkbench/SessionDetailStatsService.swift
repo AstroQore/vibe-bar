@@ -115,8 +115,24 @@ public actor SessionDetailStatsService {
         let stats = Self.antigravityStats(
             summary: summary, facts: facts, ledger: ledgerRows, resolveModel: resolveModel
         )
-        remember(path, key: key, stats: stats)
+        // A database that would not open (a busy lock, a WAL race) is
+        // retried on the next selection rather than remembered as empty.
+        // A `.pb` snapshot has no database to read, so its answer stands.
+        if facts != nil || !Self.hasDatabase(path) {
+            remember(path, key: key, stats: stats)
+        } else {
+            forget(path)
+        }
         return stats
+    }
+
+    static func hasDatabase(_ path: String) -> Bool {
+        URL(fileURLWithPath: path).pathExtension == "db"
+    }
+
+    private func forget(_ path: String) {
+        guard cache.removeValue(forKey: path) != nil else { return }
+        order.removeAll { $0 == path }
     }
 
     private func remember(_ path: String, key: Key, stats: SessionStats?) {
@@ -146,6 +162,9 @@ public actor SessionDetailStatsService {
             stats.toolCallCount = facts.toolCallCount
             stats.commandCount = facts.commandCount
             stats.failedToolCount = facts.failedToolCount
+        } else {
+            // Unknown, not zero: the strip leaves the chips out.
+            stats.stepCountsUnavailable = true
         }
 
         if !ledger.isEmpty {
@@ -199,5 +218,23 @@ public actor SessionDetailStatsService {
             stats.durationMs = Int(end.timeIntervalSince(start) * 1000)
         }
         return stats
+    }
+}
+
+/// The masthead's model chips. Stats keep the provider's own labels — the
+/// ledger and pricing match on them — and only the shown name is made
+/// canonical (`UsageModelNaming.canonicalDisplayName`), so a learned
+/// AntiGravity label reads `gemini-3.5-flash-high` here as on every other
+/// usage surface. Two labels that canonicalize alike make one chip.
+public enum SessionModelChips {
+    public static func entries(_ models: [String]) -> [(raw: String, display: String)] {
+        var seen: Set<String> = []
+        var out: [(raw: String, display: String)] = []
+        for raw in models {
+            let display = UsageModelNaming.canonicalDisplayName(raw)
+            guard seen.insert(display).inserted else { continue }
+            out.append((raw, display))
+        }
+        return out
     }
 }
