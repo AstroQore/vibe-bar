@@ -173,6 +173,27 @@ final class DevinMistralVibeCostScannerTests: XCTestCase {
         XCTAssertEqual(Double(main.costMicros ?? 0) / 1_000_000, 0.030435, accuracy: 1e-6)
     }
 
+    /// A `meta.json` that is valid JSON but has nothing countable yet (no
+    /// `stats`) says nothing about the session's usage: its ledger row
+    /// stays, rather than being replaced by an empty batch.
+    func testUnusableMetaLeavesTheSessionsRowsAlone() async throws {
+        let directory = "session_20260917_072450_90a50b6c"
+        try writeMeta(directory, id: "90a50b6c-0000", prompt: 1_000, cached: 0, completion: 10)
+        let (ledger, ledgerDirectory) = try UsageLedgerFixtures.makeLedger("VibeUnusable")
+        defer { try? FileManager.default.removeItem(at: ledgerDirectory) }
+        _ = await CostUsageScanner.scan(tool: .mistralVibe, homeDirectory: home.path, now: now, eventSink: ledger)
+
+        let meta = home.appendingPathComponent(".vibe/logs/session/\(directory)/meta.json")
+        try JSONSerialization.data(withJSONObject: [
+            "session_id": "90a50b6c-0000", "start_time": "2026-09-17T07:24:50.688793+00:00"
+        ]).write(to: meta)
+        let scanned = await CostUsageScanner.scan(tool: .mistralVibe, homeDirectory: home.path, now: now, eventSink: ledger)
+        XCTAssertEqual(scanned?.scanCoverage?.isComplete, true)
+        let summary = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: now))
+        XCTAssertEqual(summary.requests, 1)
+        XCTAssertEqual(summary.realTotalTokens, 1_010)
+    }
+
     /// A list of `{alias, name}` entries resolves to the served model too,
     /// never to the alias.
     func testAListedModelTableResolvesTheAlias() async throws {

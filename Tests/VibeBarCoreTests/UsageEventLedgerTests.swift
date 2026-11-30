@@ -485,40 +485,39 @@ final class UsageEventLedgerTests: XCTestCase {
         }
     }
 
-    /// Claude only guarantees message/request ids inside one session. Two
-    /// sessions that reuse those ids are two billable requests and must stay
-    /// separate, matching `CostUsageScanner`'s source aggregation.
-    func testClaudeDedupeKeepsMatchingMessageIDsFromDifferentSessions() async throws {
-        let (ledger, directory) = try UsageLedgerFixtures.makeLedger("LedgerSessionScopedDedupe")
-        defer { try? FileManager.default.removeItem(at: directory) }
-
-        for (session, input, path) in [
-            ("session-a", 111, "/Users/example/.claude/projects/demo/a.jsonl"),
-            ("session-b", 222, "/Users/example/.claude/projects/demo/b.jsonl")
-        ] {
-            let event = UsageLedgerFixtures.event(
-                date: now,
-                model: "claude-sonnet-4-5",
-                input: input,
-                output: 10,
-                sessionId: session,
-                messageId: "msg-reused",
-                requestId: "req-reused",
-                isSidechain: false,
-                pathRole: .parent,
-                sourceKey: "path-v1-\(session)"
-            )
-            try await ledger.ingest(UsageLedgerFixtures.batch(
-                tool: .claude,
-                path: path,
-                events: [UsageLedgerFixtures.priced(event)]
-            ))
+    /// One API response copied into another session (a resume, fork or
+    /// compaction repeats the messages it carries over) is one request: the
+    /// copies share a key, and the preferred copy — here the smaller source
+    /// key — stays, whichever file is read first.
+    func testClaudeCopiesOfOneResponseAcrossSessionsCountOnce() async throws {
+        for order in [["session-a", "session-b"], ["session-b", "session-a"]] {
+            let (ledger, directory) = try UsageLedgerFixtures.makeLedger("LedgerCrossSessionDedupe")
+            defer { try? FileManager.default.removeItem(at: directory) }
+            for session in order {
+                let event = UsageLedgerFixtures.event(
+                    date: now,
+                    model: "claude-sonnet-4-5",
+                    input: 111,
+                    output: 10,
+                    sessionId: session,
+                    messageId: "msg-reused",
+                    requestId: "req-reused",
+                    isSidechain: false,
+                    pathRole: .parent,
+                    sourceKey: "path-v1-\(session)"
+                )
+                try await ledger.ingest(UsageLedgerFixtures.batch(
+                    tool: .claude,
+                    path: "/Users/example/.claude/projects/demo/\(session).jsonl",
+                    events: [UsageLedgerFixtures.priced(event)]
+                ))
+            }
+            let summary = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: now))
+            XCTAssertEqual(summary.requests, 1)
+            XCTAssertEqual(summary.freshInput, 111)
+            let page = try await ledger.requestPage(UsageLedgerFixtures.wideFilter(around: now), pageSize: 5)
+            XCTAssertEqual(page.rows.map(\.sessionId), ["session-a"], "\(order)")
         }
-
-        let summary = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: now))
-        XCTAssertEqual(summary.requests, 2)
-        XCTAssertEqual(summary.freshInput, 333)
-        XCTAssertEqual(summary.output, 20)
     }
 
     /// The persisted dedupe key must include the fields after the session id.

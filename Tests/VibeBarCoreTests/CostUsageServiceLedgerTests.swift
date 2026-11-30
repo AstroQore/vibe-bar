@@ -85,34 +85,31 @@ final class CostUsageServiceLedgerTests: XCTestCase {
     }
 
     /// The scan cache is keyed on the rollout, not on its file name: a
-    /// rollout scanned as `.jsonl` under one configured tier and rescanned
-    /// as `.jsonl.zst` after the tier changed keeps the tier it was first
-    /// assigned, instead of repricing its history at today's config.
-    func testCompressedRolloutKeepsTheTierItWasFirstAssigned() async throws {
+    /// rollout rescanned as `.jsonl.zst` keeps one cache entry, and its
+    /// requests keep the tier the rollout itself names — whatever today's
+    /// config says.
+    func testCompressedRolloutKeepsTheTierItsThreadRanOn() async throws {
         let now = Date(timeIntervalSince1970: 1_762_339_200)
         let home = try makeCodexHome(now: now)
         defer { try? FileManager.default.removeItem(at: home) }
+        let rollout = home.appendingPathComponent(".codex/sessions/session.jsonl")
+        let settings = #"{"timestamp":"2025-11-05T10:00:00.000Z","type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"t","thread_settings":{"service_tier":"fast"}}}"#
+        try (settings + "\n" + String(contentsOf: rollout, encoding: .utf8)).write(to: rollout, atomically: true, encoding: .utf8)
         let config = home.appendingPathComponent(".codex/config.toml")
-        try #"service_tier = "fast""#.write(to: config, atomically: true, encoding: .utf8)
-        let fastScan = await CostUsageScanner.scan(tool: .codex, homeDirectory: home.path, now: now)
-        let fast = try XCTUnwrap(fastScan)
-
         try #"service_tier = "standard""#.write(to: config, atomically: true, encoding: .utf8)
-        try ZstdRawFrame.compressInPlace(home.appendingPathComponent(".codex/sessions/session.jsonl"))
+        let firstScan = await CostUsageScanner.scan(tool: .codex, homeDirectory: home.path, now: now)
+        let first = try XCTUnwrap(firstScan)
+
+        try ZstdRawFrame.compressInPlace(rollout)
         let rescan = await CostUsageScanner.scan(tool: .codex, homeDirectory: home.path, now: now)
         let rescanned = try XCTUnwrap(rescan)
         XCTAssertEqual(rescanned.jsonlFilesFound, 1)
-        // The tier is asserted on the cached events below rather than
-        // through prices: whether the fast tier costs more depends on the
-        // pricing catalog the machine has cached, which CI does not.
-        XCTAssertEqual(rescanned.allTimeCostUSD, fast.allTimeCostUSD, accuracy: 0.000_01)
+        XCTAssertEqual(rescanned.allTimeCostUSD, first.allTimeCostUSD, accuracy: 0.000_01)
 
         let cache = CostUsageScanCacheStore.shared.checkout(homeDirectory: home.path, tool: .codex, retentionDays: nil)
         defer {
             CostUsageScanCacheStore.shared.checkin(cache, homeDirectory: home.path, tool: .codex, retentionDays: nil, persist: false)
         }
-        // One entry: the rollout under its canonical identity, the plain
-        // path's entry pruned rather than kept beside it.
         XCTAssertEqual(cache.entries.count, 1)
         let events = try XCTUnwrap(cache.entries.values.first?.events)
         XCTAssertEqual(events.count, 3)

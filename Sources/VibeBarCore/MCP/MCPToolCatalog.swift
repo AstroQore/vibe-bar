@@ -121,6 +121,13 @@ public enum MCPToolCatalog {
             ),
             "tools": toolFilter,
             "harnesses": harnessFilter,
+            "statuses": stringEnumList(
+                UsageRequestStatusFilter.allCases.map(\.rawValue),
+                description: "Request outcomes to keep: 'succeeded', 'failed' (the harness logged the request "
+                    + "as failed; it has no tokens or cost), 'unknown' (the log does not say). Omit for every "
+                    + "request that did not fail; ['failed'] lists only failed requests. Individual failed requests "
+                    + "exist only in the ~30-day detail window; usage.summary's failedRequests also counts older days."
+            ),
             "models": .object([
                 "type": .string("array"),
                 "description": .string(

@@ -82,8 +82,13 @@ public enum CostUsagePricing {
             }
             return pricing.thresholdTokens == nil
         case .antigravity:
-            let models = dataSet.providers.antigravity.models
-            return models[normalizeAntigravityModel(model, models: models)] != nil
+            // Priced through the Gemini or Claude row it names, whose
+            // long-context tier needs request boundaries.
+            switch antigravityPricing(for: model, dataSet: dataSet) {
+            case .gemini(let entry): return entry.thresholdTokens == nil
+            case .claude(let entry): return entry.thresholdTokens == nil && (entry.fastMultiplier ?? 1.0) == 1.0
+            case nil: return false
+            }
         case .muse:
             let models = dataSet.providers.muse.models
             guard let pricing = models[normalizeMuseModel(model, models: models)] else {
@@ -110,19 +115,6 @@ public enum CostUsagePricing {
              .kilo, .kiro, .ollama, .openRouter, .warp:
             return false
         }
-    }
-
-    private static func tieredCost(
-        tokens: Int,
-        base: Double,
-        above: Double?,
-        threshold: Int?
-    ) -> Double {
-        let tokens = max(0, tokens)
-        guard let threshold, let above else { return Double(tokens) * base }
-        let below = min(tokens, threshold)
-        let over = max(tokens - threshold, 0)
-        return Double(below) * base + Double(over) * above
     }
 
     // MARK: - Model-suffix patterns
@@ -320,7 +312,8 @@ public enum CostUsagePricing {
         cacheReadInputTokens: Int,
         cacheCreationInputTokens: Int,
         outputTokens: Int,
-        isFast: Bool = false
+        isFast: Bool = false,
+        cacheCreation1hInputTokens: Int = 0
     ) -> Double? {
         let claude = PricingResolver.active.providers.claude.models
         guard let pricing = claude[normalizeClaudeModel(model, models: claude)] else { return nil }
@@ -330,46 +323,54 @@ public enum CostUsagePricing {
             cacheReadInputTokens: cacheReadInputTokens,
             cacheCreationInputTokens: cacheCreationInputTokens,
             outputTokens: outputTokens,
-            isFast: isFast
+            isFast: isFast,
+            cacheCreation1hInputTokens: cacheCreation1hInputTokens
         )
     }
 
+    /// Anthropic prices a one-hour cache write at twice the input rate (a
+    /// five-minute write, the table's `cacheCreation`, at 1.25×): the
+    /// published multiplier, applied to whichever input rate the request is
+    /// billed at. https://platform.claude.com/docs/en/about-claude/pricing
+    static let claudeOneHourCacheWriteMultiplier = 2.0
+
+    /// `cacheCreationInputTokens` is every cache write;
+    /// `cacheCreation1hInputTokens` the one-hour part of it (the rest are
+    /// five-minute writes). A request whose whole prompt — fresh input,
+    /// cache reads and writes — passes the long-context threshold is billed
+    /// entirely at the long-context rates, not only its excess.
     static func claudeCostUSD(
         pricing: PricingDataSet.ClaudeEntry,
         inputTokens: Int,
         cacheReadInputTokens: Int,
         cacheCreationInputTokens: Int,
         outputTokens: Int,
-        isFast: Bool
+        isFast: Bool,
+        cacheCreation1hInputTokens: Int = 0
     ) -> Double {
-        func tiered(_ tokens: Int, base: Double, above: Double?, threshold: Int?) -> Double {
-            guard let threshold, let above else { return Double(tokens) * base }
-            let below = min(tokens, threshold)
-            let over = max(tokens - threshold, 0)
-            return Double(below) * base + Double(over) * above
-        }
-
-        let base = tiered(
-            max(0, inputTokens),
-            base: pricing.input,
-            above: pricing.inputAboveThreshold,
-            threshold: pricing.thresholdTokens)
-            + tiered(
-                max(0, cacheReadInputTokens),
-                base: pricing.cacheRead,
-                above: pricing.cacheReadAboveThreshold,
-                threshold: pricing.thresholdTokens)
-            + tiered(
-                max(0, cacheCreationInputTokens),
-                base: pricing.cacheCreation,
-                above: pricing.cacheCreationAboveThreshold,
-                threshold: pricing.thresholdTokens)
-            + tiered(
-                max(0, outputTokens),
-                base: pricing.output,
-                above: pricing.outputAboveThreshold,
-                threshold: pricing.thresholdTokens)
+        let input = max(0, inputTokens)
+        let cacheRead = max(0, cacheReadInputTokens)
+        let cacheWrite = max(0, cacheCreationInputTokens)
+        let oneHour = min(max(0, cacheCreation1hInputTokens), cacheWrite)
+        let fiveMinute = cacheWrite - oneHour
+        let long = isLongContext(input + cacheRead + cacheWrite, threshold: pricing.thresholdTokens)
+        func rate(_ base: Double, _ above: Double?) -> Double { long ? (above ?? base) : base }
+        let inputRate = rate(pricing.input, pricing.inputAboveThreshold)
+        let base = Double(input) * inputRate
+            + Double(cacheRead) * rate(pricing.cacheRead, pricing.cacheReadAboveThreshold)
+            + Double(fiveMinute) * rate(pricing.cacheCreation, pricing.cacheCreationAboveThreshold)
+            + Double(oneHour) * inputRate * claudeOneHourCacheWriteMultiplier
+            + Double(max(0, outputTokens)) * rate(pricing.output, pricing.outputAboveThreshold)
         return base * fastFactor(isFast, pricing.fastMultiplier)
+    }
+
+    /// Whether a request is billed at its model's long-context tier: its
+    /// whole prompt (`promptTokens`, cached parts included) is over the
+    /// threshold. Anthropic, Google and xAI all bill such a request at the
+    /// higher rates in full, not just the tokens past the threshold.
+    static func isLongContext(_ promptTokens: Int, threshold: Int?) -> Bool {
+        guard let threshold else { return false }
+        return promptTokens > threshold
     }
 
     // MARK: - Gemini
@@ -433,28 +434,15 @@ public enum CostUsagePricing {
         let cached = min(max(0, cacheReadInputTokens), max(0, inputTokens))
         let nonCached = max(0, inputTokens - cached)
         let output = max(0, outputTokens)
-
-        func tier(_ tokens: Int, base: Double, above: Double?, threshold: Int?) -> Double {
-            guard let threshold, let above else { return Double(tokens) * base }
-            let below = min(tokens, threshold)
-            let over = max(tokens - threshold, 0)
-            return Double(below) * base + Double(over) * above
-        }
-
+        // The whole request moves to the long-context rates once its prompt
+        // (cached part included) is over the threshold.
+        let long = isLongContext(max(0, inputTokens), threshold: pricing.thresholdTokens)
+        func rate(_ base: Double, _ above: Double?) -> Double { long ? (above ?? base) : base }
         let cachedRate = pricing.cacheRead ?? pricing.input
         let cachedRateAbove = pricing.cacheReadAboveThreshold ?? pricing.inputAboveThreshold
-        return tier(nonCached,
-                    base: pricing.input,
-                    above: pricing.inputAboveThreshold,
-                    threshold: pricing.thresholdTokens)
-            + tier(cached,
-                   base: cachedRate,
-                   above: cachedRateAbove,
-                   threshold: pricing.thresholdTokens)
-            + tier(output,
-                   base: pricing.output,
-                   above: pricing.outputAboveThreshold,
-                   threshold: pricing.thresholdTokens)
+        return Double(nonCached) * rate(pricing.input, pricing.inputAboveThreshold)
+            + Double(cached) * rate(cachedRate, cachedRateAbove)
+            + Double(output) * rate(pricing.output, pricing.outputAboveThreshold)
     }
 
     // MARK: - Grok
@@ -514,22 +502,12 @@ public enum CostUsagePricing {
         let cached = min(max(0, cachedInputTokens), max(0, inputTokens))
         let nonCached = max(0, inputTokens - cached)
         let cachedRate = pricing.cacheRead ?? pricing.input
-        return tieredCost(
-            tokens: nonCached,
-            base: pricing.input,
-            above: pricing.inputAboveThreshold,
-            threshold: pricing.thresholdTokens
-        ) + tieredCost(
-            tokens: cached,
-            base: cachedRate,
-            above: pricing.cacheReadAboveThreshold ?? pricing.inputAboveThreshold,
-            threshold: pricing.thresholdTokens
-        ) + tieredCost(
-            tokens: outputTokens,
-            base: pricing.output,
-            above: pricing.outputAboveThreshold,
-            threshold: pricing.thresholdTokens
-        )
+        // Whole-request long-context billing, as for Claude and Gemini.
+        let long = isLongContext(max(0, inputTokens), threshold: pricing.thresholdTokens)
+        func rate(_ base: Double, _ above: Double?) -> Double { long ? (above ?? base) : base }
+        return Double(nonCached) * rate(pricing.input, pricing.inputAboveThreshold)
+            + Double(cached) * rate(cachedRate, pricing.cacheReadAboveThreshold ?? pricing.inputAboveThreshold)
+            + Double(max(0, outputTokens)) * rate(pricing.output, pricing.outputAboveThreshold)
     }
 
     // MARK: - Muse Code
@@ -713,24 +691,72 @@ public enum CostUsagePricing {
         return antigravity[normalizeAntigravityModel(model, models: antigravity)]?.displayLabel
     }
 
+    /// The real price list an AntiGravity request is billed against: the
+    /// Gemini or Claude row of the model it ran, never the flat
+    /// `antigravity-*` shadow rates (which priced every Gemini model alike).
+    enum AntigravityPricing {
+        case gemini(PricingDataSet.GeminiEntry)
+        case claude(PricingDataSet.ClaudeEntry)
+    }
+
+    /// AntiGravity names a model by its label — `Gemini 3.8 Flash (High)`,
+    /// `Gemini 4 Carbon (Medium)`, `Claude Sonnet 4.6 (Thinking)` — or, for
+    /// older turns, by an id (`gemini-3-flash-…`). The effort suffix is not
+    /// part of the model; the rest names a Gemini or Claude price row
+    /// (`gemini-3.8-flash`, `gemini-4-carbon`). A model the price lists do
+    /// not know — or an unresolved placeholder id — stays unpriced, and the
+    /// ledger counts it as such, rather than taking a stand-in rate.
+    static func antigravityPricing(
+        for raw: String,
+        dataSet: PricingDataSet = PricingResolver.active
+    ) -> AntigravityPricing? {
+        var name = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let paren = name.firstIndex(of: "(") {
+            name = String(name[..<paren]).trimmingCharacters(in: .whitespaces)
+        }
+        name = name.split(whereSeparator: { $0 == " " || $0 == "_" }).joined(separator: "-")
+        if name.hasPrefix("gemini") {
+            let models = dataSet.providers.gemini.models
+            return models[normalizeGeminiModel(name, models: models)].map(AntigravityPricing.gemini)
+        }
+        if name.hasPrefix("claude") {
+            let models = dataSet.providers.claude.models
+            if let entry = models[normalizeClaudeModel(name, models: models)] { return .claude(entry) }
+            let dashed = name.replacingOccurrences(of: ".", with: "-")
+            return models[normalizeClaudeModel(dashed, models: models)].map(AntigravityPricing.claude)
+        }
+        return nil
+    }
+
+    /// `inputTokens` is the fresh prompt (no cache reads in it).
     static func antigravityCostUSD(
         model: String,
         inputTokens: Int,
         cacheReadInputTokens: Int,
         cacheCreationInputTokens: Int,
-        outputTokens: Int
+        outputTokens: Int,
+        dataSet: PricingDataSet = PricingResolver.active
     ) -> Double? {
-        let antigravity = PricingResolver.active.providers.antigravity.models
-        guard let pricing = antigravity[
-            normalizeAntigravityModel(model, models: antigravity)
-        ] else { return nil }
-        return antigravityCostUSD(
-            pricing: pricing,
-            inputTokens: inputTokens,
-            cacheReadInputTokens: cacheReadInputTokens,
-            cacheCreationInputTokens: cacheCreationInputTokens,
-            outputTokens: outputTokens
-        )
+        switch antigravityPricing(for: model, dataSet: dataSet) {
+        case .gemini(let entry):
+            return geminiCostUSD(
+                pricing: entry,
+                inputTokens: max(0, inputTokens) + max(0, cacheReadInputTokens) + max(0, cacheCreationInputTokens),
+                cacheReadInputTokens: max(0, cacheReadInputTokens),
+                outputTokens: outputTokens
+            )
+        case .claude(let entry):
+            return claudeCostUSD(
+                pricing: entry,
+                inputTokens: inputTokens,
+                cacheReadInputTokens: cacheReadInputTokens,
+                cacheCreationInputTokens: cacheCreationInputTokens,
+                outputTokens: outputTokens,
+                isFast: false
+            )
+        case nil:
+            return nil
+        }
     }
 
     static func antigravityCostUSD(

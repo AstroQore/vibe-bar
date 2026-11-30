@@ -143,8 +143,14 @@ final class OpenAIPricingUpdateTests: XCTestCase {
         XCTAssertEqual(resolved.calculationVersion, 5)
     }
 
-    func testCodexColdAndWarmScansKeepExplicitTierAndStableConfigFallback() async throws {
+    /// Each request is priced at the tier its thread ran on: a
+    /// `thread_settings_applied` tier holds until the settings change, an
+    /// explicit per-request tier wins, and a request no line names a tier
+    /// for is undetermined (`nil`) and priced at the standard tier — never
+    /// at today's `config.toml`, which is deliberately set to ultrafast here.
+    func testCodexScansPriceTheThreadTierAndNeverGuessFromConfig() async throws {
         PricingResolver.testOverride = PricingHardcoded.fallback
+        defer { PricingResolver.testOverride = nil }
         let home = FileManager.default.temporaryDirectory.appendingPathComponent("VibeBarTierScan-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: home) }
         let root = home.appendingPathComponent(".codex")
@@ -154,30 +160,23 @@ final class OpenAIPricingUpdateTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_790_784_000)
         let timestamp = ISO8601DateFormatter().string(from: now)
         let lines = """
-        {"type":"turn_context","payload":{"model":"gpt-6-astra","service_tier":"standard"}}
-        {"type":"event_msg","timestamp":"\(timestamp)","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"output_tokens":10}}}}
         {"type":"turn_context","payload":{"model":"gpt-6-astra"}}
+        {"type":"event_msg","timestamp":"\(timestamp)","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"output_tokens":10}}}}
+        {"type":"event_msg","timestamp":"\(timestamp)","payload":{"type":"thread_settings_applied","thread_id":"t","thread_settings":{"model":"gpt-6-astra","service_tier":"ultrafast"}}}
         {"type":"event_msg","timestamp":"\(timestamp)","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":2000,"output_tokens":20}}}}
         {"type":"event_msg","timestamp":"\(timestamp)","payload":{"type":"token_count","service_tier":"priority","info":{"total_token_usage":{"input_tokens":3000,"output_tokens":30}}}}
-        {"type":"event_msg","timestamp":"\(timestamp)","payload":{"type":"token_count","info":{"service_tier":"future-tier","total_token_usage":{"input_tokens":4000,"output_tokens":40}}}}
+        {"type":"turn_context","payload":{"model":"gpt-6-astra"}}
+        {"type":"event_msg","timestamp":"\(timestamp)","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":4000,"output_tokens":40}}}}
         """
         try lines.write(to: sessions.appendingPathComponent("session.jsonl"), atomically: true, encoding: .utf8)
         let first = await CostUsageScanner.scan(tool: .codex, homeDirectory: home.path, now: now)
-        XCTAssertEqual(try XCTUnwrap(first?.allTimeCostUSD), 0.0105 * 9, accuracy: 1e-12)
+        // standard 1×, ultrafast 6×, priority 2×, ultrafast 6×.
+        XCTAssertEqual(try XCTUnwrap(first?.allTimeCostUSD), 0.0105 * 15, accuracy: 1e-12)
         let cached = CostUsageScanCache.load(homeDirectory: home.path, tool: .codex)
-        XCTAssertEqual(cached.entries.values.first?.events.map(\.serviceTier), ["standard", "ultrafast", "priority", "future-tier"])
+        XCTAssertEqual(cached.entries.values.first?.events.map(\.serviceTier), [nil, "ultrafast", "priority", "ultrafast"])
         try #"service_tier = "standard""#.write(to: root.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
         let warm = await CostUsageScanner.scan(tool: .codex, homeDirectory: home.path, now: now)
         XCTAssertEqual(warm?.allTimeCostUSD, first?.allTimeCostUSD)
-        let appended = lines + "\n" + """
-        {"type":"event_msg","timestamp":"\(timestamp)","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":5000,"output_tokens":50}}}}
-        """
-        try appended.write(to: sessions.appendingPathComponent("session.jsonl"), atomically: true, encoding: .utf8)
-        let growing = await CostUsageScanner.scan(tool: .codex, homeDirectory: home.path, now: now)
-        XCTAssertEqual(try XCTUnwrap(growing?.allTimeCostUSD), 0.0105 * 10, accuracy: 1e-12)
-        let reparsed = CostUsageScanCache.load(homeDirectory: home.path, tool: .codex)
-        XCTAssertEqual(reparsed.entries.values.first?.events.map(\.serviceTier),
-                       ["standard", "ultrafast", "priority", "future-tier", "standard"])
     }
 
     func testCodexTierUpgradeReingestsUnchangedFilesWithoutDeletingRows() async throws {

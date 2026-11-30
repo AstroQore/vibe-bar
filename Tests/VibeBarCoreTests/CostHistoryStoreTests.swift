@@ -872,22 +872,22 @@ final class CostHistoryStoreTests: XCTestCase {
     func testPendingCodexCorrectionWaitsForACodexScan() async throws {
         let fixture = try codexCorrectionFixture("CodexCorrectionOther", correctionVersion: 2, entries: [
             ("codex", 2, 900, 9_000_000),
-            ("claude", 2, 12, 120_000)
+            ("muse", 2, 12, 120_000)
         ])
         defer { try? FileManager.default.removeItem(at: fixture.directory) }
         let today = fixture.today
         let store = CostHistoryStore(fileURL: fixture.url)
 
         var claudeScan = snapshot(
-            tool: .claude,
+            tool: .muse,
             dailyHistory: [DailyCostPoint(date: day(today, 2), costUSD: 1, totalTokens: 10_000)],
             dailyModels: [:],
             now: Date()
         )
         claudeScan.scanCoverage = CostScanCoverage(isComplete: true, coveredDays: [day(today, 2)])
         _ = await store.mergeAndAugment(claudeScan, retentionDays: 30)
-        let claude = await store.history(for: .claude, days: nil, retentionDays: 30).days
-        XCTAssertEqual(claude.map(\.totalTokens), [120_000], "claude still max-merges")
+        let claude = await store.history(for: .muse, days: nil, retentionDays: 30).days
+        XCTAssertEqual(claude.map(\.totalTokens), [120_000], "a tool with no correction still max-merges")
 
         _ = await store.mergeAndAugment(
             codexScan([DailyCostPoint(date: day(today, 2), costUSD: 2, totalTokens: 20_000)]),
@@ -900,7 +900,7 @@ final class CostHistoryStoreTests: XCTestCase {
     /// A file already past the correction — or a fresh one — never
     /// replaces anything.
     func testCorrectedOrFreshHistoryOnlyMaxMerges() async throws {
-        let fixture = try codexCorrectionFixture("CodexCorrectionDone", correctionVersion: 3, entries: [
+        let fixture = try codexCorrectionFixture("CodexCorrectionDone", correctionVersion: 5, entries: [
             ("codex", 2, 900, 9_000_000)
         ])
         defer { try? FileManager.default.removeItem(at: fixture.directory) }
