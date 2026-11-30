@@ -44,7 +44,8 @@ public final class MemoryMCPSurface: @unchecked Sendable {
     public static let instructions = """
         Shared memory: call memory.context once when you start a task (pass cwd and the task). \
         Call memory.search before asking the user something they may have told an agent before. \
-        Call memory.save when you learn something that will matter in a later session; never save secrets.
+        Call memory.save when you learn something that will matter in a later session; never save secrets. \
+        If a memory write is refused, incomplete or fails, tell the user what was not saved and why; never let it pass silently.
         """
 
     public func instructions() async -> String? {

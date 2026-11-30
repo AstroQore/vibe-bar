@@ -12,7 +12,7 @@ public struct MemoryVaultBindingSettings: Codable, Equatable, Sendable {
 }
 
 /// `AppSettings.memory`. Off until a vault is bound (§ 1 principle 6); the
-/// write tools are off until the user turns them on.
+/// write tools are on unless the user turns them off.
 public struct MemorySettings: Codable, Equatable, Sendable {
     public static let `default` = MemorySettings()
 
@@ -24,7 +24,7 @@ public struct MemorySettings: Codable, Equatable, Sendable {
 
     public init(
         binding: MemoryVaultBindingSettings? = nil,
-        allowWriteTools: Bool = false,
+        allowWriteTools: Bool = true,
         dailyBrief: Bool = true
     ) {
         self.binding = binding
@@ -39,7 +39,7 @@ public struct MemorySettings: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         binding = try? c.decodeIfPresent(MemoryVaultBindingSettings.self, forKey: .binding)
-        allowWriteTools = (try? c.decodeIfPresent(Bool.self, forKey: .allowWriteTools)) ?? false
+        allowWriteTools = (try? c.decodeIfPresent(Bool.self, forKey: .allowWriteTools)) ?? true
         dailyBrief = (try? c.decodeIfPresent(Bool.self, forKey: .dailyBrief)) ?? true
     }
 

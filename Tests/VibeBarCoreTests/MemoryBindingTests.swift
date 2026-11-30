@@ -147,7 +147,7 @@ final class MemoryBindingTests: XCTestCase {
     func testSettingsDecodeDefaultsAndRoundTrip() throws {
         let decoded = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"displayMode":"remaining"}"#.utf8))
         XCTAssertNil(decoded.memory.binding)
-        XCTAssertFalse(decoded.memory.allowWriteTools)
+        XCTAssertTrue(decoded.memory.allowWriteTools)
         XCTAssertTrue(decoded.memory.dailyBrief)
         var settings = AppSettings.default
         settings.memory = MemorySettings(binding: MemoryVaultBindingSettings(vaultID: "abc", path: "/Users/example/V"), allowWriteTools: true)

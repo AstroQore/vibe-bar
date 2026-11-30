@@ -26,10 +26,23 @@ struct LibraryEditorDraft: Identifiable {
 @MainActor
 final class AgentLibraryManagerModel: ObservableObject {
     @Published private(set) var mcp: AgentMCPInventory? {
-        didSet { mcpGroups = mcp.map(AgentMCPGroup.groups) ?? [] }
+        didSet {
+            let groups = mcp.map(AgentMCPGroup.groups) ?? []
+            mcpGroups = groups
+            var counts: [AgentLibraryTarget: Int] = [:]
+            for group in groups {
+                for (target, state) in group.states where state.isOn { counts[target, default: 0] += 1 }
+            }
+            mcpCounts = counts
+            mcpSearchText = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0.name.lowercased()) })
+        }
     }
     /// Derived once per inventory change, never in a view body.
     @Published private(set) var mcpGroups: [AgentMCPGroup] = []
+    /// Per agent, how many servers it has — the MCP toolbar's pills.
+    @Published private(set) var mcpCounts: [AgentLibraryTarget: Int] = [:]
+    /// Each group's lower-cased name, for the page's filter.
+    private(set) var mcpSearchText: [String: String] = [:]
     @Published private(set) var instructions: [AgentInstructionSummary] = [] {
         didSet { instructionStates = AgentLibraryShareState.instructionStates(instructions) }
     }

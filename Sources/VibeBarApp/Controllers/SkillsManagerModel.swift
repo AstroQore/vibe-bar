@@ -47,7 +47,15 @@ final class SkillsManagerModel: ObservableObject {
     /// Mirrors `AppSettings.skillsShowBuiltIn` so the page re-renders on a
     /// flip; written back only from the toolbar toggle, never per reload.
     @Published private(set) var showsBuiltIn: Bool
-    @Published var searchText = ""
+    /// What the filter field shows, updated on every keystroke. The list
+    /// follows it through `appliedQuery` after a short pause, so typing a
+    /// word re-derives the list once rather than once per letter.
+    @Published var searchText = "" {
+        didSet { scheduleQuery() }
+    }
+    /// The list as drawn: grouped, filtered and sorted once per inventory or
+    /// filter change (`SkillListIndex`), never in a view body.
+    @Published private(set) var list = SkillListSections.empty
     @Published private(set) var updateStates: [SkillID: SkillUpdateState] = [:] {
         didSet { recountUpdates() }
     }
@@ -64,6 +72,11 @@ final class SkillsManagerModel: ObservableObject {
     /// The skill whose update is waiting on "Update Anyway" because its
     /// shared copy has local changes, or an unknown baseline.
     @Published var pendingUpdateConfirmation: Skill?
+    /// The row whose Uninstall / Unlink, or Convert to Copy, waits on its
+    /// confirmation. Held here, with one dialog on the page, rather than two
+    /// dialogs attached to every row.
+    @Published var pendingUninstall: Skill?
+    @Published var pendingConversion: Skill?
     @Published private(set) var busy: Set<String> = []
     /// Rows whose shared copy was edited outside Vibe Bar. Kept alongside
     /// `skills` and recomputed only when that list changes, so the header
@@ -110,6 +123,14 @@ final class SkillsManagerModel: ObservableObject {
     /// here that can legitimately run for a minute.
     private var discoverTask: Task<Void, Never>?
     private var hasActivated = false
+    private var listIndex = SkillListIndex.empty
+    /// The query the published list was last built with; it trails
+    /// `searchText` by the debounce, and changes together with the list.
+    @Published private(set) var appliedQuery = ""
+    private var queryTask: Task<Void, Never>?
+    /// Debounce for the filter field. Short enough to read as live, long
+    /// enough that a word typed at speed is one derivation.
+    static let queryDebounce: Duration = .milliseconds(140)
 
     init(
         settingsStore: SettingsStore,
@@ -125,47 +146,55 @@ final class SkillsManagerModel: ObservableObject {
 
     // MARK: - Derived
 
-    /// Case-insensitive match on name, description, and the serialized id, so
-    /// `owner/repo` narrows to one repository's skills.
-    var filteredSkills: [Skill] {
-        let needle = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !needle.isEmpty else { return skills }
-        return skills.filter { skill in
-            skill.name.localizedCaseInsensitiveContains(needle)
-                || (skill.description?.localizedCaseInsensitiveContains(needle) ?? false)
-                || skill.id.rawValue.localizedCaseInsensitiveContains(needle)
-        }
-    }
-
-    var filteredSharedDiscoveries: [SharedSkillDiscovery] {
-        let needle = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !needle.isEmpty else { return discoveredShared }
-        return discoveredShared.filter {
-            $0.name.localizedCaseInsensitiveContains(needle)
-                || ($0.description?.localizedCaseInsensitiveContains(needle) ?? false)
-                || $0.logicalURL.path.localizedCaseInsensitiveContains(needle)
-                || ($0.resolvedURL?.path.localizedCaseInsensitiveContains(needle) ?? false)
-        }
-    }
-
+    /// Installed rows the filter keeps, in display order.
+    var filteredSkills: [Skill] { list.installed }
+    var filteredSharedDiscoveries: [SharedSkillDiscovery] { list.discovered }
     /// Built-in rows under the current search; empty while the toggle hides
-    /// them. Matches name, description, and the harness name, so "codex"
-    /// narrows to Codex's bundled skills.
-    var filteredBuiltIns: [SkillCopy] {
-        guard showsBuiltIn else { return [] }
-        let needle = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !needle.isEmpty else { return builtIns }
-        return builtIns.filter { copy in
-            copy.name.localizedCaseInsensitiveContains(needle)
-                || (copy.description?.localizedCaseInsensitiveContains(needle) ?? false)
-                || (copy.location.app?.displayName.localizedCaseInsensitiveContains(needle) ?? false)
+    /// them.
+    var filteredBuiltIns: [SkillCopy] { list.builtIns }
+
+    /// The filter matches name, description and the serialized id — so
+    /// `owner/repo` narrows to one repository — for installed rows; paths for
+    /// discoveries; the harness name for built-ins (see `SkillListIndex`).
+    private func scheduleQuery() {
+        queryTask?.cancel()
+        let query = searchText
+        // Clearing the field is answered at once: there is nothing to wait
+        // for, and the full list coming back late reads as a stall.
+        if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            applyQuery(query)
+            return
         }
+        queryTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.queryDebounce)
+            guard !Task.isCancelled else { return }
+            self?.applyQuery(query)
+        }
+    }
+
+    private func applyQuery(_ query: String) {
+        guard query != appliedQuery else { return }
+        appliedQuery = query
+        rebuildList()
+    }
+
+    private func rebuildList() {
+        let next = listIndex.sections(query: appliedQuery, includeBuiltIns: showsBuiltIn)
+        if next != list { list = next }
+    }
+
+    /// The rows the page draws were derived from these; rebuilt only when
+    /// one of them changed.
+    private func reindex() {
+        listIndex = SkillListIndex(skills: skills, discovered: discoveredShared, builtIns: builtIns)
+        rebuildList()
     }
 
     func setShowsBuiltIn(_ shows: Bool) {
         guard shows != showsBuiltIn else { return }
         showsBuiltIn = shows
         settingsStore.settings.skillsShowBuiltIn = shows
+        rebuildList()
     }
 
     func installedCount(for app: SkillAppTarget) -> Int {
@@ -321,7 +350,13 @@ final class SkillsManagerModel: ObservableObject {
     /// What switching `app` toward `direction` would do to the rows the
     /// current filter shows. Computed on a menu pick, not in `body`.
     func bulkPlan(app: SkillAppTarget, direction: SkillBulkDirection) -> SkillBulkPlan {
-        SkillBulkPlan(app: app, direction: direction, skills: filteredSkills)
+        bulkPlan(app: app, direction: direction, skills: filteredSkills)
+    }
+
+    /// The same plan for one source group's rows. A row whose shared folder
+    /// is gone has nothing to switch and is left out.
+    func bulkPlan(app: SkillAppTarget, direction: SkillBulkDirection, skills: [Skill]) -> SkillBulkPlan {
+        SkillBulkPlan(app: app, direction: direction, skills: skills.filter { !$0.sharedDirectoryMissing })
     }
 
     func startBulk(_ plan: SkillBulkPlan) {
@@ -447,8 +482,14 @@ final class SkillsManagerModel: ObservableObject {
         name: String,
         linked: Bool,
         result: SkillsService.UninstallResult
-    ) -> String {
+    ) -> String? {
         let kept = result.retainedApps.map(\.displayName).joined(separator: ", ")
+        // A row whose shared folder was already gone had nothing to back
+        // up, so "a backup was saved" would be untrue; the row leaving the
+        // list says it was removed.
+        if !linked, result.backupURL == nil {
+            return kept.isEmpty ? nil : L10n.Workbench.Skills.Toast.uninstalledLeftInPlace(skill: name, apps: kept)
+        }
         switch (linked, kept.isEmpty) {
         case (true, true):
             return L10n.Workbench.Skills.Toast.unlinked(skill: name)
@@ -966,10 +1007,15 @@ final class SkillsManagerModel: ObservableObject {
         let latest = await service.inventory()
         let counts = Dictionary(uniqueKeysWithValues: SkillAppTarget.managedHarnesses.map { ($0, latest.counts(for: $0)) })
         if counts != inventoryCounts { inventoryCounts = counts }
-        if latest.builtIns != builtIns { builtIns = latest.builtIns }
-        if latest.discoveredShared != discoveredShared { discoveredShared = latest.discoveredShared }
-        guard latest.installed != skills else { return }
+        var listChanged = false
+        if latest.builtIns != builtIns { builtIns = latest.builtIns; listChanged = true }
+        if latest.discoveredShared != discoveredShared { discoveredShared = latest.discoveredShared; listChanged = true }
+        guard latest.installed != skills else {
+            if listChanged { reindex() }
+            return
+        }
         skills = latest.installed
+        reindex()
         // Reproducible screenshot entry point, gated by the synthetic home.
         if DemoMode.isEnabled, !didPresentDemoCopies,
            let name = ProcessInfo.processInfo.environment["VIBEBAR_DEMO_SKILL_COPIES"],

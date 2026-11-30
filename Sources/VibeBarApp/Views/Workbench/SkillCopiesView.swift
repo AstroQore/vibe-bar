@@ -48,30 +48,29 @@ struct SkillBuiltInRow: View {
     @State private var isHovering = false
 
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
+        HStack(alignment: .top, spacing: 10) {
+            if let app = copy.location.app {
+                SkillAppGlyph(app: app, size: 14)
+                    .frame(width: 28, height: 28)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8.4, style: .continuous)
+                            .fill(Color.primary.opacity(0.04))
+                    )
+                    .opacity(0.8)
+            } else {
+                WorkbenchListMark(systemImage: "shippingbox", tint: .secondary)
+            }
             details
             Spacer(minLength: 8)
             overflowMenu
         }
-        .padding(.horizontal, 4)
-        .padding(.vertical, 11)
+        .workbenchListRow(isHovering: isHovering)
         .opacity(isBusy ? 0.55 : 1)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(isHovering ? Color.primary.opacity(0.045) : .clear)
-        )
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(Color.primary.opacity(0.06))
-                .frame(height: 0.5)
-                .padding(.horizontal, 2)
-        }
         .overlay(alignment: .trailing) {
             if isBusy {
                 ProgressView().controlSize(.small)
             }
         }
-        .contentShape(Rectangle())
         .onHover { isHovering = $0 }
     }
 
