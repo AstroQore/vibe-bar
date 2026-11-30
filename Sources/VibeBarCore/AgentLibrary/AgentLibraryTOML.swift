@@ -203,10 +203,7 @@ struct AgentLibraryTOML {
                     if value != assignment.value {
                         if case .opaqueTOML = value { throw AgentLibraryError.unsupportedTOML }
                         if case .opaqueTOML = assignment.value { throw AgentLibraryError.unsupportedTOML }
-                        let text = assignment.prefix
-                            + (try Self.render(value, multilineArrays: multilineArrays, indent: assignment.indent))
-                            + assignment.suffix
-                        edits.replace(assignment.range, with: text.components(separatedBy: "\n"))
+                        edits.replace(assignment.range, with: try replacement(assignment, value, multilineArrays: multilineArrays))
                     }
                 } else { edits.replace(assignment.range, with: []) }
             }
@@ -232,6 +229,102 @@ struct AgentLibraryTOML {
         if !trailing.isEmpty { edits.insert(groupEnd, trailing) }
         if !removed.isEmpty { edits.remove(removal(of: removed)) }
         return output(edits.applied(to: lines))
+    }
+
+    /// The lines of `assignment` holding `value` instead. A value on one
+    /// line is replaced inside it. An array written one element per line
+    /// keeps its bracket lines and every surviving element's line as they
+    /// are (with their comments); a replaced element keeps its line's
+    /// comment, new elements get lines of their own. Any other value
+    /// spanning lines is rewritten, and the comments its lines held stay as
+    /// comment lines above it, so none is lost.
+    func replacement(_ assignment: Assignment, _ value: AgentLibraryValue, multilineArrays: Bool) throws -> [String] {
+        let old = Array(lines[assignment.range])
+        if old.count > 1, case .array(let wanted) = value, case .array(let had) = assignment.value,
+           let edited = Self.elementLines(old, prefix: assignment.prefix, had: had, wanted: wanted) {
+            return edited
+        }
+        let rendered = assignment.prefix
+            + (try Self.render(value, multilineArrays: multilineArrays, indent: assignment.indent)) + assignment.suffix
+        let comments = old.dropLast().compactMap { line -> String? in
+            let comment = line.dropFirst(Self.withoutComment(line).count).trimmingCharacters(in: Self.blank)
+            return comment.isEmpty ? nil : assignment.indent + comment
+        }
+        return comments + rendered.components(separatedBy: "\n")
+    }
+
+    /// `args = [` … one element per line … `]`, edited line by line; nil
+    /// for any other layout.
+    static func elementLines(_ old: [String], prefix: String, had: [AgentLibraryValue],
+                             wanted: [AgentLibraryValue]) -> [String]? {
+        func code(_ line: String) -> String { withoutComment(line).trimmingCharacters(in: blank) }
+        guard old[0].hasPrefix(prefix), code(String(old[0].dropFirst(prefix.count))) == "[",
+              code(old[old.count - 1]) == "]" else { return nil }
+        // Interior lines: an element (with or without its comma) or nothing but a comment.
+        var body: [(line: String, value: AgentLibraryValue?)] = []
+        for line in old.dropFirst().dropLast() {
+            var text = code(line)
+            if text.isEmpty { body.append((line, nil)); continue }
+            if text.hasSuffix(",") { text.removeLast(); text = text.trimmingCharacters(in: blank) }
+            guard !text.isEmpty, separator(",", in: text).isEmpty, let element = parse(text) else { return nil }
+            if case .array = element { return nil }
+            if case .object = element { return nil }
+            body.append((line, element))
+        }
+        let elements = body.indices.filter { body[$0].value != nil }
+        guard elements.map({ body[$0].value! }) == had else { return nil }
+        let indent = elements.first.map { String(body[$0].line.prefix { $0 == " " || $0 == "\t" }) }
+            ?? String(old[0].prefix { $0 == " " || $0 == "\t" }) + "    "
+        let trailingComma = elements.last.map { code(body[$0].line).hasSuffix(",") } ?? true
+        func line(_ value: AgentLibraryValue, keeping original: String?) -> String? {
+            guard let rendered = try? render(value, multilineArrays: false, indent: indent) else { return nil }
+            let comment = original.map { String($0.dropFirst(withoutComment($0).count)) } ?? ""
+            let spacing = comment.isEmpty ? "" : " "
+            return indent + rendered + "," + spacing + comment.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+        }
+        var front = 0
+        while front < min(had.count, wanted.count), had[front] == wanted[front] { front += 1 }
+        var back = 0
+        while back < min(had.count, wanted.count) - front, had[had.count - 1 - back] == wanted[wanted.count - 1 - back] { back += 1 }
+        let oldMiddle = front..<(had.count - back)
+        let newMiddle = front..<(wanted.count - back)
+        // Lines of the elements that go, in body positions; replacements reuse them in order.
+        var result: [(line: String, isElement: Bool)] = []
+        var elementIndex = 0
+        var pending = Array(wanted[newMiddle])
+        for (position, entry) in body.enumerated() {
+            guard entry.value != nil else { result.append((entry.line, false)); continue }
+            defer { elementIndex += 1 }
+            if !oldMiddle.contains(elementIndex) {
+                // New elements go where the changed ones were, or before the
+                // first kept element after them.
+                if elementIndex == oldMiddle.upperBound, !pending.isEmpty {
+                    for value in pending { guard let text = line(value, keeping: nil) else { return nil }; result.append((text, true)) }
+                    pending = []
+                }
+                result.append((entry.line, true))
+                continue
+            }
+            _ = position
+            if !pending.isEmpty {
+                guard let text = line(pending.removeFirst(), keeping: entry.line) else { return nil }
+                result.append((text, true))
+            }
+        }
+        for value in pending { guard let text = line(value, keeping: nil) else { return nil }; result.append((text, true)) }
+        // Every element but the last carries a comma; the last follows the array's own style.
+        let last = result.lastIndex { $0.isElement }
+        for index in result.indices where result[index].isElement {
+            let text = result[index].line
+            let body = withoutComment(text)
+            var kept = body.count
+            for character in body.reversed() { guard character == " " || character == "\t" || character == "\r" else { break }; kept -= 1 }
+            let valueText = String(text.prefix(kept)), rest = String(text.dropFirst(kept))
+            let hasComma = valueText.hasSuffix(",")
+            if index != last, !hasComma { result[index].line = valueText + "," + rest }
+            if index == last, hasComma, !trailingComma { result[index].line = String(valueText.dropLast()) + rest }
+        }
+        return [old[0]] + result.map(\.line) + [old[old.count - 1]]
     }
 
     /// A new server: its header, plain keys, then each map as a sub-table.

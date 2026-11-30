@@ -535,8 +535,19 @@ struct AgentLibraryJSONText {
                     }
                     return [open] + (try render(base)) + [close]
                 }
-                // Only comments inside: the item goes first, the comments stay after it.
-                out.insert(contentsOf: style.newline + child + (try render(child)), at: 1)
+                // Only comments inside: they stay where they are and the item
+                // gets a line of its own after them, with the closing bracket
+                // on the next line, so no comment shares a line with either
+                // (a `//` comment would run on into the bracket, and removing
+                // the item would take a comment on its line with it).
+                let close = out.count - 1
+                var lineEnd = close
+                while lineEnd > 1, Self.isBlank(out[lineEnd - 1]) { lineEnd -= 1 }
+                if out[lineEnd - 1] == 0x0A {
+                    out.insert(contentsOf: child + (try render(child)) + style.newline, at: lineEnd)
+                } else {
+                    out.replaceSubrange(lineEnd..<close, with: style.newline + child + (try render(child)) + style.newline + base)
+                }
                 return out
             }
             let multiline = interior.contains(0x0A)

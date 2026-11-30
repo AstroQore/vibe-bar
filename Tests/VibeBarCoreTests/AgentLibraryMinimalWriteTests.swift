@@ -329,6 +329,68 @@ final class AgentLibraryMinimalWriteTests: XCTestCase {
         XCTAssertEqual(try entry(.muse, "s")["transport"], .string("stdio"))
     }
 
+    // MARK: Comments inside a changed value
+
+    /// A multi-line array keeps its bracket lines, every surviving element's
+    /// line and every comment; a layout it cannot edit line by line still
+    /// keeps its comments.
+    func testAMultilineTOMLArrayKeepsItsComments() async throws {
+        let file = "[mcp_servers.x]\ncommand = \"npx\"\nargs = [  # note\n  \"-y\",  # flag\n  \"pkg\",\n]  # end\n"
+        func edit(_ args: [String]) async throws -> String {
+            try write(".codex/config.toml", Data(file.utf8))
+            var form = try await service.readMCPDefinitionForEditing(target: .codex, name: "x",
+                                                                    expectedRevision: try await revision(.codex)).definition
+            form.args = args
+            _ = try await service.saveMCPDefinition(target: .codex, definition: form,
+                                                    expectedRevision: try await revision(.codex), replaceExisting: true)
+            let text = String(decoding: try bytes(".codex/config.toml"), as: UTF8.self)
+            let read = try await service.readMCPDefinition(target: .codex, name: "x", expectedRevision: try await revision(.codex))
+            XCTAssertEqual(read.definition.args, args, text)
+            return text
+        }
+        var text = try await edit(["-y", "pkg", "--verbose"])
+        XCTAssertEqual(text, file.replacingOccurrences(of: "  \"pkg\",\n", with: "  \"pkg\",\n  \"--verbose\",\n"))
+        text = try await edit(["pkg"])
+        XCTAssertEqual(text, file.replacingOccurrences(of: "  \"-y\",  # flag\n", with: ""))
+        text = try await edit(["-x", "pkg"])
+        XCTAssertEqual(text, file.replacingOccurrences(of: "  \"-y\",  # flag", with: "  \"-x\", # flag"))
+        text = try await edit(["--only"])
+        XCTAssertTrue(text.contains("args = [  # note\n  \"--only\", # flag\n]  # end\n"), text)
+        // Two elements on a line: rewritten, but no comment is dropped.
+        let packed = "[mcp_servers.x]\ncommand = \"npx\"\nargs = [ # note\n  \"a\", \"b\", # pair\n]\n"
+        try write(".codex/config.toml", Data(packed.utf8))
+        var form = try await service.readMCPDefinitionForEditing(target: .codex, name: "x",
+                                                                expectedRevision: try await revision(.codex)).definition
+        form.args = ["c"]
+        _ = try await service.saveMCPDefinition(target: .codex, definition: form,
+                                                expectedRevision: try await revision(.codex), replaceExisting: true)
+        let after = String(decoding: try bytes(".codex/config.toml"), as: UTF8.self)
+        XCTAssertTrue(after.contains("# note") && after.contains("# pair") && after.contains(#"args = ["c"]"#), after)
+        let reread = try await service.readMCPDefinition(target: .codex, name: "x", expectedRevision: try await revision(.codex))
+        XCTAssertEqual(reread.definition.args, ["c"])
+    }
+
+    /// An empty object holding only a comment takes its first member without
+    /// the comment running on into the closing brace.
+    func testAnEmptyJSONCObjectWithOnlyACommentTakesItsFirstMember() async throws {
+        for text in ["{\n  \"mcpServers\": { // none yet\n  }\n}\n", "{\n  \"mcpServers\": { /* none yet */ }\n}\n",
+                     "{\"mcpServers\": { /* none */ }}"] {
+            try write(".gemini/settings.json", Data(text.utf8))
+            let result = try await service.saveMCPDefinition(target: .gemini, definition: .init(name: "a", command: "uvx"),
+                                                             expectedRevision: try await revision(.gemini))
+            XCTAssertEqual(result.changed, [.gemini], text)
+            let after = String(decoding: try bytes(".gemini/settings.json"), as: UTF8.self)
+            XCTAssertTrue(after.contains("none"), after)
+            let read = try await service.readMCPDefinition(target: .gemini, name: "a", expectedRevision: try await revision(.gemini))
+            XCTAssertEqual(read.definition.command, "uvx", after)
+            _ = try await service.deleteMCPDefinition(target: .gemini, name: "a", expectedRevision: try await revision(.gemini))
+            let removed = String(decoding: try bytes(".gemini/settings.json"), as: UTF8.self)
+            XCTAssertTrue(removed.contains("none"), removed)
+            // The comment had a line of its own: the original bytes come back.
+            if text.contains("//") { XCTAssertEqual(removed, text) }
+        }
+    }
+
     // MARK: Refusals
 
     func testTextThatIsNotJSONOrHasCommentsTheAgentRejectsIsRefused() async throws {
@@ -401,6 +463,49 @@ final class AgentLibraryMinimalWriteTests: XCTestCase {
             _ = try await service.applyHookPlan(withdrawal)
             let afterWithdrawal = try bytes(path)
             XCTAssertEqual(afterWithdrawal, Data(text.utf8), "\(target):\n\(String(decoding: afterWithdrawal, as: UTF8.self))")
+        }
+    }
+
+    /// Damaged text is refused with an error, never a trap: every fixture
+    /// with bytes cut, doubled or replaced, read and written through both
+    /// editors.
+    func testDamagedFilesAreRefusedNeverTrapped() throws {
+        var generator = Generator(state: 0xBAD)
+        let alphabet = Array("{}[]\",:/*\\\n\r =#'.a1-".utf8)
+        let entry: [String: AgentLibraryValue] = ["command": .string("uvx"), "args": .array([.string("a")]),
+                                                  "env": .object(["K": .string("v")])]
+        for _ in 0..<1500 {
+            let (target, fixture) = Self.fixtures[generator.next(Self.fixtures.count)]
+            var bytes = [UInt8](fixture.utf8)
+            for _ in 0..<(1 + generator.next(3)) where !bytes.isEmpty {
+                let at = generator.next(bytes.count)
+                switch generator.next(3) {
+                case 0: bytes.remove(at: at)
+                case 1: bytes.insert(alphabet[generator.next(alphabet.count)], at: at)
+                default: bytes[at] = alphabet[generator.next(alphabet.count)]
+                }
+            }
+            let data = Data(bytes)
+            if target.isTOML {
+                guard let toml = try? AgentLibraryTOML(data, arrayTables: target.tomlArrayTables) else { continue }
+                for name in Array(toml.entries.keys) + ["added"] {
+                    _ = try? toml.replacing(name, fields: entry, multilineArrays: target == .grok)
+                    _ = try? toml.replacing(name, fields: nil)
+                    if var fields = toml.entries[name] {
+                        fields["args"] = .array([.string("b"), .string("c")])
+                        _ = try? toml.replacing(name, fields: fields)
+                    }
+                }
+            } else {
+                guard let json = try? AgentLibraryJSONText(data, allowComments: target.allowsJSONComments) else { continue }
+                var root = json.value
+                var servers = root["mcpServers"]?.object ?? [:]
+                servers["added"] = .object(entry)
+                root["mcpServers"] = .object(servers)
+                _ = try? json.patched(root)
+                root.removeValue(forKey: root.keys.sorted().first ?? "")
+                _ = try? json.patched(root)
+            }
         }
     }
 
