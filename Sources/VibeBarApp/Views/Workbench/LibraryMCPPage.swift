@@ -14,6 +14,12 @@ struct LibraryMCPPage: View {
 
     @State private var query = ""
     @State private var showsFiles = false
+    @State private var newName = ""
+
+    /// The server a confirmation is about, by its redacted display name.
+    private func planName(_ plan: AgentMCPAlignmentPlan) -> String {
+        model.mcp?.definitions.first { $0.operationName == plan.operationName && $0.target == plan.source }?.name ?? ""
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: density.interSectionSpacing) {
@@ -25,6 +31,30 @@ struct LibraryMCPPage: View {
         .padding(.horizontal, density.popoverPaddingH).padding(.vertical, density.popoverPaddingV)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .libraryResourceChrome(model: model)
+        .alert(
+            model.alignmentPlan.map { L10n.Workbench.Skills.Copies.replaceConfirmTitle(skill: planName($0)) } ?? "",
+            isPresented: Binding(get: { model.alignmentPlan != nil }, set: { if !$0 { model.alignmentPlan = nil } }),
+            presenting: model.alignmentPlan
+        ) { plan in
+            Button(L10n.Common.cancel, role: .cancel) { model.alignmentPlan = nil }
+            Button(L10n.Workbench.Library.Hook.confirmWrite) { model.applyAlignment(plan) }
+                .disabled(!plan.items.contains { $0.action == .replace })
+        } message: { plan in
+            Text(LibraryMCPIdentityText.alignmentPreview(plan))
+        }
+        .alert(
+            L10n.Settings.Misc.rename,
+            isPresented: Binding(get: { model.pendingRename != nil }, set: { if !$0 { model.pendingRename = nil } }),
+            presenting: model.pendingRename
+        ) { row in
+            TextField(L10n.Common.name, text: $newName)
+            Button(L10n.Common.cancel, role: .cancel) { model.pendingRename = nil }
+            Button(L10n.Common.save) { model.rename(row, to: newName) }
+                .disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        } message: { row in
+            Text(row.target.libraryDisplayName + " · " + row.name)
+        }
+        .onChange(of: model.pendingRename?.id) { _, _ in newName = model.pendingRename?.name ?? "" }
         .task {
             model.message = nil
             await model.reconcileOnAppear()
@@ -251,11 +281,110 @@ private struct MCPServerRow: View {
     @ObservedObject var model: AgentLibraryManagerModel
 
     @State private var isHovering = false
+    @State private var showsDetail = false
 
     var body: some View {
+        let notes = model.mcpNotes[group.id]
+        VStack(alignment: .leading, spacing: 6) {
+            mainLine(notes: notes)
+            if showsDetail, let notes, !notes.lines.isEmpty {
+                detail(notes.lines)
+            }
+        }
+        .workbenchListRow(isHovering: isHovering)
+        .onHover { isHovering = $0 }
+    }
+
+    /// The row's relation tags: same server with different settings, a
+    /// different server under this name, the same server under another name.
+    @ViewBuilder
+    private func identityTags(hasDetail: Bool) -> some View {
+        switch group.identity {
+        case .differentSettings:
+            detailToggle(title: L10n.Workbench.Skills.Copies.Diff.Change.modified, tint: .orange, enabled: hasDetail)
+        case .nameClash:
+            WorkbenchTag(title: L10n.Workbench.Memory.Review.Category.conflict, tint: .red,
+                         systemImage: "exclamationmark.triangle.fill", density: density)
+                .help(L10n.Workbench.Library.Error.sameNameConflict)
+            if let label = group.endpointLabel {
+                WorkbenchTag(title: label, density: density).help(label)
+            }
+        case .single, .inSync:
+            EmptyView()
+        }
+        if !group.sameServerNames.isEmpty {
+            WorkbenchTag(title: L10n.Workbench.Memory.Review.Category.duplicate, tint: .accentColor, density: density)
+                .help(group.sameServerNames.joined(separator: ", "))
+        }
+        if group.identity != .differentSettings, hasDetail {
+            // Quiet: most servers cannot go everywhere; the reasons are one click away.
+            Button {
+                showsDetail.toggle()
+            } label: {
+                Image(systemName: showsDetail ? "info.circle.fill" : "info.circle")
+                    .font(.system(size: max(10, density.resetCountdownFontSize - 1)))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help(L10n.Workbench.Library.notAvailableFor(agents: blockedAgents))
+            .accessibilityLabel(L10n.Workbench.Library.notAvailableFor(agents: blockedAgents))
+        }
+    }
+
+    private var blockedAgents: String {
+        AgentLibraryTarget.allCases.filter { group.blockers[$0] != nil && group.rows[$0] == nil && group.states[$0]?.isOn != true }
+            .map(\.libraryDisplayName).joined(separator: ", ")
+    }
+
+    private func detailToggle(title: String, tint: Color, enabled: Bool) -> some View {
+        Button {
+            showsDetail.toggle()
+        } label: {
+            HStack(spacing: 3) {
+                if enabled {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 8, weight: .bold))
+                        .rotationEffect(.degrees(showsDetail ? 90 : 0))
+                }
+                WorkbenchTag(title: title, tint: tint, density: density)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .accessibilityAddTraits(showsDetail ? [.isSelected] : [])
+    }
+
+    /// One line per agent: which settings differ from this row's source, or
+    /// which settings keep it from being shared there. Names only.
+    private func detail(_ lines: [LibraryMCPIdentityText.Line]) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(lines) { line in
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    SkillAppGlyph(app: line.target.skillApp, size: 11)
+                        .frame(width: 14)
+                    Text(line.target.libraryDisplayName)
+                        .fontWeight(.medium)
+                        .frame(minWidth: 84, alignment: .leading)
+                    if line.affectsAuthentication {
+                        Image(systemName: "key.fill").foregroundStyle(.orange)
+                            .accessibilityHidden(true)
+                    }
+                    Text(line.text)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+            }
+        }
+        .font(.system(size: max(10, density.resetCountdownFontSize - 1)))
+        .padding(.leading, 38)
+    }
+
+    private func mainLine(notes: LibraryMCPIdentityText.Notes?) -> some View {
         let primary = group.primary
         let managed = group.rows.values.first { $0.projectionOwned }
-        HStack(alignment: .center, spacing: 10) {
+        return HStack(alignment: .center, spacing: 10) {
             WorkbenchListMark(
                 systemImage: primary.transport == .stdio ? "terminal" : "globe",
                 tint: primary.status == .ready ? .secondary : .orange
@@ -276,6 +405,7 @@ private struct MCPServerRow: View {
                     if primary.status != .ready {
                         LibraryStatusTag(status: primary.status, errorCode: primary.errorCode, density: density)
                     }
+                    identityTags(hasDetail: !(notes?.lines.isEmpty ?? true))
                 }
                 Text(availableLine)
                     .font(.system(size: max(10, density.subtitleFontSize)))
@@ -302,18 +432,20 @@ private struct MCPServerRow: View {
                 activeToggle: model.activeToggle,
                 failedToggle: model.failedToggle,
                 isBusy: model.isBusy,
+                detail: { notes?.chipDetail[$0] },
                 action: { model.toggleMCP(group, target: $0) },
                 menu: { target in
                     if let row = group.rows[target] {
                         Button(L10n.Workbench.Library.edit) { model.editMCP(row) }
+                        if group.identity == .nameClash {
+                            Button(L10n.Settings.Misc.rename) { model.pendingRename = row }
+                        }
                         Button(L10n.Common.delete, role: .destructive) { model.pendingDelete = row }
                     }
                 }
             )
             overflowMenu(primary: primary)
         }
-        .workbenchListRow(isHovering: isHovering)
-        .onHover { isHovering = $0 }
     }
 
     /// The agents whose circle is lit, in the circles' order.
@@ -329,6 +461,22 @@ private struct MCPServerRow: View {
             Button(L10n.Workbench.Library.edit, systemImage: "pencil") { model.editMCP(primary) }
             Button(L10n.Workbench.Skills.menuRevealInFinder, systemImage: "folder") {
                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: primary.path)])
+            }
+            if group.identity == .differentSettings {
+                // An explicit choice per row: one agent's version replaces the
+                // others' after a preview of what changes where. Never automatic.
+                Menu(L10n.Workbench.Skills.Copies.replaceShared) {
+                    ForEach(AgentLibraryTarget.allCases.filter { group.rows[$0] != nil }) { target in
+                        Button(target.libraryDisplayName) { model.planAlignment(group, source: target) }
+                    }
+                }
+            }
+            if group.identity == .nameClash {
+                Menu(L10n.Settings.Misc.rename) {
+                    ForEach(AgentLibraryTarget.allCases.filter { group.rows[$0] != nil }) { target in
+                        Button(target.libraryDisplayName) { model.pendingRename = group.rows[target] }
+                    }
+                }
             }
             Divider()
             // One entry per agent that has it: deleting takes it out of that

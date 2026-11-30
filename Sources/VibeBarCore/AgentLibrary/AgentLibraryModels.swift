@@ -134,14 +134,21 @@ public struct AgentMCPDefinition: Codable, Equatable, Sendable {
     /// reference to the variable, in the Library's neutral spelling
     /// (`AgentMCPReferences`).
     public var literalValues: Set<String>
+    /// A remote server's header helper: a shell command the agent runs to get
+    /// request headers (`AgentLibraryTarget.headerHelperKey` names each
+    /// agent's key). The command is shown and moved as written; it is never
+    /// run, and its output never exists here.
+    public var headersHelper: String?
     public init(name: String, transport: AgentMCPTransport = .stdio, command: String? = nil,
                 args: [String] = [], environment: [String: String] = [:], url: String? = nil,
                 headers: [String: String] = [:], rawFields: [String: AgentLibraryValue] = [:],
-                sourceTarget: AgentLibraryTarget? = nil, literalValues: Set<String> = []) {
+                sourceTarget: AgentLibraryTarget? = nil, literalValues: Set<String> = [],
+                headersHelper: String? = nil) {
         self.name = name; self.transport = transport; self.command = command
         self.args = args; self.environment = environment; self.url = url
         self.headers = headers; self.rawFields = rawFields; self.sourceTarget = sourceTarget
         self.literalValues = literalValues
+        self.headersHelper = headersHelper
     }
 }
 
@@ -176,6 +183,41 @@ public struct AgentMCPDefinitionSummary: Sendable, Identifiable {
     /// Targets this definition cannot be shared into, with the error code the
     /// share would fail with (transport, name rules, unportable fields).
     public let unsupportedTargets: [AgentLibraryTarget: String]
+    /// The same refusals, itemised: which setting, why the target cannot
+    /// carry it, and whether leaving it out would break authentication.
+    /// Key names only; no value is ever part of a blocker.
+    public let shareBlockers: [AgentLibraryTarget: [AgentMCPShareBlocker]]
+    /// What the server is, whatever it is called (`AgentMCPEndpoint`):
+    /// a digest of the normalised URL or command, nil when unknown.
+    public let endpointID: String?
+    /// The endpoint's host, or its command and package, redacted; nil when
+    /// the endpoint is unknown. Never a full URL or argument list.
+    public let endpointLabel: String?
+    /// For every other agent with this name and the same endpoint whose
+    /// definition is not equal: which settings differ (names, never values).
+    public let differences: [AgentLibraryTarget: [AgentMCPSettingDifference]]
+    /// Other server names (redacted) that reach the same endpoint, in any agent.
+    public let sameEndpointNames: [String]
+
+    public init(id: String, name: String, operationName: String, target: AgentLibraryTarget, path: String,
+                revision: String, transport: AgentMCPTransport, redactedDescription: String,
+                sharedWith: [AgentLibraryTarget], matchingTargets: [AgentLibraryTarget],
+                status: AgentLibraryFileStatus, errorCode: String?, projectionOwned: Bool,
+                sharedSourceTarget: AgentLibraryTarget?, groupID: String,
+                unsupportedTargets: [AgentLibraryTarget: String],
+                shareBlockers: [AgentLibraryTarget: [AgentMCPShareBlocker]] = [:],
+                endpointID: String? = nil, endpointLabel: String? = nil,
+                differences: [AgentLibraryTarget: [AgentMCPSettingDifference]] = [:],
+                sameEndpointNames: [String] = []) {
+        self.id = id; self.name = name; self.operationName = operationName; self.target = target
+        self.path = path; self.revision = revision; self.transport = transport
+        self.redactedDescription = redactedDescription; self.sharedWith = sharedWith
+        self.matchingTargets = matchingTargets; self.status = status; self.errorCode = errorCode
+        self.projectionOwned = projectionOwned; self.sharedSourceTarget = sharedSourceTarget
+        self.groupID = groupID; self.unsupportedTargets = unsupportedTargets
+        self.shareBlockers = shareBlockers; self.endpointID = endpointID; self.endpointLabel = endpointLabel
+        self.differences = differences; self.sameEndpointNames = sameEndpointNames
+    }
 }
 
 public struct AgentMCPInventory: Sendable {
@@ -253,8 +295,11 @@ public struct AgentLibraryProblem: Sendable {
     /// The MCP server (real name; redact before showing) a problem is about,
     /// when one operation covers several servers.
     public let name: String?
-    public init(target: AgentLibraryTarget?, code: String, name: String? = nil) {
-        self.target = target; self.code = code; self.name = name
+    /// For a refused share: what exactly the target cannot carry.
+    public let blockers: [AgentMCPShareBlocker]
+    public init(target: AgentLibraryTarget?, code: String, name: String? = nil,
+                blockers: [AgentMCPShareBlocker] = []) {
+        self.target = target; self.code = code; self.name = name; self.blockers = blockers
     }
 }
 public struct AgentLibraryBackup: Codable, Sendable, Identifiable {
