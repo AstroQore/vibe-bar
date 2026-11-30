@@ -36,7 +36,9 @@ public struct SessionStructure: Codable, Sendable, Hashable {
     /// `SessionUsageSource.responseRecords`).
     /// v9: a turn read from `token_count` drops catch-up growth for replies
     /// already counted from an earlier turn's records.
-    public static let parserVersion = 9
+    /// v10: a Codex rollout's first `token_count` only sets the baseline (a
+    /// resumed thread's inherited counter is not its first turn's usage).
+    public static let parserVersion = 10
 
     /// How much of each turn was materialized.
     public enum Detail: String, Codable, Sendable, Hashable {

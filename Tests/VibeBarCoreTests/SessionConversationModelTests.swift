@@ -305,6 +305,11 @@ final class SessionConversationModelTests: XCTestCase {
         XCTAssertEqual(SessionRowClick.route(rowID: "p", selectedID: "p", shownID: "p"), .select)
         XCTAssertEqual(SessionRowClick.route(rowID: "q", selectedID: "p", shownID: "child"), .select)
         XCTAssertEqual(SessionRowClick.route(rowID: "p", selectedID: nil, shownID: nil), .select)
+        // A full-text hit in the session already open is applied by the click,
+        // since the selection publisher drops the repeat.
+        XCTAssertTrue(SessionRowClick.refreshesSearchFocusDirectly(rowID: "p", selectedID: "p"))
+        XCTAssertFalse(SessionRowClick.refreshesSearchFocusDirectly(rowID: "q", selectedID: "p"))
+        XCTAssertFalse(SessionRowClick.refreshesSearchFocusDirectly(rowID: "p", selectedID: nil))
 
         let source = FakeSource(turns: 2)
         source.children["child-1"] = summary("child")

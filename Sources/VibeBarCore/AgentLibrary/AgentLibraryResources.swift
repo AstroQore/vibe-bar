@@ -210,6 +210,10 @@ enum AgentResourceFormatter {
                 + ["developer_instructions = \"\"\"\n" + multilineBasic(body) + "\n\"\"\""]).joined(separator: "\n") + "\n"
         }
         let data = Data(text.utf8)
+        // Escaping can grow a body that passed `validate` (every backslash
+        // doubles in a Codex TOML role). A file larger than the Library reads
+        // back would be one it could never edit or withdraw again.
+        guard data.count <= AgentLibraryFiles.maximumResourceBytes else { throw AgentLibraryError.renderedTooLarge }
         // Honest conversion: what the agent will read back must be what the
         // Library meant, or nothing is written.
         guard let back = try? parse(data, kind: definition.kind, target: target, name: definition.name),
@@ -361,16 +365,18 @@ enum AgentResourceFormatter {
             let start = index
             if value.hasPrefix("\"\"\"") || value.hasPrefix("'''") {
                 let delimiter = String(value.prefix(3))
-                var source = String(value.dropFirst(3))
-                var closed: (String, String)?
-                while true {
-                    if let found = try closeMultiline(source, delimiter: delimiter) { closed = found; break }
-                    index += 1
-                    guard index < lines.count else { throw AgentLibraryError.unsupportedTOML }
-                    source += "\n" + lines[index]
+                // One scan from the opening delimiter through the rest of the
+                // file: the decoder stops at the closing delimiter, and the
+                // line it closed on is counted from what it left over.
+                // Re-decoding the growing prefix once per line was quadratic.
+                let source = ([String(value.dropFirst(3))] + lines[(index + 1)...]).joined(separator: "\n")
+                guard let (decoded, rest) = try closeMultiline(source, delimiter: delimiter) else {
+                    throw AgentLibraryError.unsupportedTOML
                 }
-                guard let (decoded, tail) = closed,
-                      AgentLibraryTOML.withoutComment(tail).trimmingCharacters(in: .whitespaces).isEmpty else {
+                let restLines = rest.split(separator: "\n", omittingEmptySubsequences: false)
+                index = lines.count - restLines.count
+                let tail = String(restLines[0])
+                guard AgentLibraryTOML.withoutComment(tail).trimmingCharacters(in: .whitespaces).isEmpty else {
                     throw AgentLibraryError.unsupportedTOML
                 }
                 if reservedKeys.contains(key) { strings[key] = decoded }

@@ -513,11 +513,21 @@ extension SkillsService {
         public let failed: [SkillID]
     }
 
+    /// The rows `updateAllWithoutLocalChanges()` would take, in order. The
+    /// page reserves exactly these rows before it starts so no per-row action
+    /// can run on one of them while the bulk update is downloading.
+    public func safeUpdateCandidateIDs() -> [SkillID] {
+        lastUpdateStates.filter { $0.status.updatesWithoutConfirmation }.map(\.id)
+    }
+
     /// Updates every skill the last check found `updateAvailable` — upstream
     /// moved, no local edits — one at a time. A skill edited since the check
-    /// is refused by `update(_:)` and reported, never overwritten.
-    public func updateAllWithoutLocalChanges() async -> BulkUpdateResult {
-        let ids = lastUpdateStates.filter { $0.status.updatesWithoutConfirmation }.map(\.id)
+    /// is refused by `update(_:)` and reported, never overwritten. With
+    /// `only`, rows outside that reservation are left alone, so a row a
+    /// per-row action was already working on when the page reserved the rest
+    /// is not updated underneath it.
+    public func updateAllWithoutLocalChanges(only reserved: Set<SkillID>? = nil) async -> BulkUpdateResult {
+        let ids = safeUpdateCandidateIDs().filter { reserved?.contains($0) ?? true }
         var updated: [SkillID] = []
         var skipped: [SkillID] = []
         var failed: [SkillID] = []

@@ -250,15 +250,26 @@ public actor SessionStructureService {
     /// hides, is not part of any count the page shows. Sessions not parsed
     /// yet are not known to be threads, so this is exact for what has been
     /// read and grows as the list's stats fill in.
-    public func threadCounts(visiblePaths: [Harness: Set<String>]) async -> [Harness: Int] {
-        guard let store else { return [:] }
-        let threads = await store.threadPaths()
-        guard !threads.isEmpty else { return [:] }
+    ///
+    /// `kitThreadPaths` are rows the session kit marks as children
+    /// (`parentSessionID`: DeepSeek Harness, OpenCode, Mistral Vibe). The
+    /// structure sidecar never parses those, but the list nests them all the
+    /// same, so they are threads here too — otherwise the column's total
+    /// would not match the roots the list shows.
+    public func threadCounts(
+        visiblePaths: [Harness: Set<String>],
+        kitThreadPaths: [Harness: Set<String>] = [:]
+    ) async -> [Harness: Int] {
+        let threads = await store?.threadPaths() ?? [:]
+        guard !threads.isEmpty || kitThreadPaths.values.contains(where: { !$0.isEmpty }) else { return [:] }
         var out: [Harness: Int] = [:]
         for (harness, paths) in visiblePaths {
-            let count = paths.count < threads.count
+            var count = threads.isEmpty ? 0 : paths.count < threads.count
                 ? paths.count(where: { threads[$0] != nil })
                 : threads.keys.count(where: { paths.contains($0) })
+            if let kit = kitThreadPaths[harness] {
+                count += kit.count(where: { paths.contains($0) && threads[$0] == nil })
+            }
             if count > 0 { out[harness] = count }
         }
         return out

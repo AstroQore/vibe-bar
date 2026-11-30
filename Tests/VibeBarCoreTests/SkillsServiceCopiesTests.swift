@@ -292,6 +292,19 @@ final class SkillsServiceCopiesTests: XCTestCase {
             _ = try await service.replaceSharedCopy(skill.id, with: alphaBuiltIn)
             XCTFail("a built-in must not replace the shared copy")
         } catch { XCTAssertEqual(error as? SkillError, .builtInReadOnly("alpha")) }
+        do {
+            _ = try await service.adoptCopy(skill.id, copy: alphaBuiltIn, replaceShared: true)
+            XCTFail("a built-in must not be adopted over the shared copy")
+        } catch { XCTAssertEqual(error as? SkillError, .builtInReadOnly("alpha")) }
+        do {
+            _ = try await service.mergeIntoShared(skill.id, from: alphaBuiltIn, resolutions: ["ref.md": .compared])
+            XCTFail("a built-in must not be merged into the shared copy")
+        } catch { XCTAssertEqual(error as? SkillError, .builtInReadOnly("alpha")) }
+        // The copies sheet offers no replace or merge entry for it either.
+        let versions = service.versionInventory(for: try XCTUnwrap(installedNow.first))
+        let builtInVersion = try XCTUnwrap(versions.versions.first { if case .builtIn = $0.kind { true } else { false } })
+        XCTAssertFalse(builtInVersion.canFeedSharedCopy)
+        XCTAssertEqual(versions.versions.filter(\.canFeedSharedCopy).count, 0)
         XCTAssertFalse(FileManager.default.fileExists(atPath: home.ssot.appendingPathComponent("imagegen").path))
         XCTAssertEqual(try SkillDirectoryHasher.hash(directory: home.ssot.appendingPathComponent("alpha")), sharedBefore)
         XCTAssertEqual(home.lstatSnapshot().filter { $0.key.contains("/.system") }, builtInBefore)

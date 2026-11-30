@@ -419,6 +419,53 @@ final class AgentLibraryResourceTests: XCTestCase {
         }
     }
 
+    func testARenderedFileOverTheReadLimitIsNeverWritten() async throws {
+        // Valid as a definition (at the body limit), but every backslash
+        // doubles in a Codex TOML role, past what the Library reads back.
+        let definition = AgentResourceDefinition(kind: .subagent, name: "slashes", description: "d",
+                                                 body: String(repeating: "\\", count: AgentResourceFormatter.maximumBodyBytes))
+        XCTAssertThrowsError(try AgentResourceFormatter.render(definition, for: .codex)) {
+            XCTAssertEqual($0 as? AgentLibraryError, .renderedTooLarge)
+        }
+        // Markdown keeps it as is, so Claude still takes it.
+        XCTAssertLessThanOrEqual(try AgentResourceFormatter.render(definition, for: .claude).count,
+                                 AgentLibraryFiles.maximumResourceBytes)
+        let store = try await create(definition)
+        let result = try await service.shareResource(id: definition.id, storeRevision: store,
+                                                     targets: [.codex: "missing", .claude: "missing"])
+        XCTAssertEqual(result.changed, [.claude])
+        XCTAssertEqual(result.problems.map(\.code), [AgentLibraryError.renderedTooLarge.code])
+        XCTAssertFalse(exists(".codex/agents/slashes.toml"))
+        // What was written for Claude reads back and stays manageable.
+        let group = try await group(definition.id)
+        XCTAssertEqual(group.states[.claude], .shared(managed: true))
+    }
+
+    func testMultilineTOMLParsesInLinearTime() throws {
+        func role(lines: Int) -> Data {
+            let body = (0..<lines).map { "Line \($0) with \"quotes\" and a \\\\ backslash." }.joined(separator: "\n")
+            return Data(("name = \"x\"\ndescription = \"d\"\ndeveloper_instructions = \"\"\"\n" + body
+                + "\n\"\"\"\nmodel = \"m\"\n").utf8)
+        }
+        func measure(_ data: Data) throws -> TimeInterval {
+            var best = TimeInterval.infinity
+            for _ in 0..<3 {
+                let start = Date()
+                let parsed = try AgentResourceFormatter.parse(data, kind: .subagent, target: .codex, name: "x")
+                best = min(best, Date().timeIntervalSince(start))
+                XCTAssertEqual(parsed.nativeFields.map(\.key), ["model"])
+            }
+            return best
+        }
+        let small = try measure(role(lines: 400))
+        let large = try measure(role(lines: 4_000))
+        let parsed = try AgentResourceFormatter.parse(role(lines: 4_000), kind: .subagent, target: .codex, name: "x")
+        XCTAssertEqual(parsed.body.components(separatedBy: "\n").count, 4_000)
+        XCTAssertTrue(parsed.body.hasPrefix("Line 0 with \"quotes\" and a \\ backslash."))
+        // Linear work grows ~10×; allow generous noise, refuse quadratic growth.
+        XCTAssertLessThan(large, max(small * 30, 0.5), "400: \(small)s, 4000: \(large)s")
+    }
+
     func testCommandConversionDropsOnlyWhatTheTargetCannotHold() async throws {
         let ship = AgentResourceDefinition(kind: .command, name: "ship", description: "Ship it", body: "Ship $ARGUMENTS now")
         XCTAssertEqual(try AgentResourceFormatter.conversion(ship, to: .cursor).get(), ["description"])

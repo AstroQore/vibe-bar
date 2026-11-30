@@ -27,6 +27,9 @@ public final class FileChangeWatcher {
     private var stopped = false
     /// Whether the last attempt to open the path found nothing there.
     private var awaitingFile = false
+    /// Test seam: runs on the watcher's queue just before a re-arm after a
+    /// replace opens the path — the moment a write can land unseen.
+    var beforeRearm: (@Sendable () -> Void)?
 
     public init(
         url: URL,
@@ -69,11 +72,12 @@ public final class FileChangeWatcher {
     /// first write, and a rename can be observed in the instant between the
     /// unlink and the link. Retry on the same timer the debounce uses, so a
     /// file that appears later is picked up without spinning.
-    private func arm() {
+    private func arm(afterReplace: Bool = false) {
         lock.lock()
         let stopped = self.stopped
         lock.unlock()
         guard !stopped else { return }
+        if afterReplace { beforeRearm?() }
 
         let descriptor = open(url.path, O_EVTONLY)
         guard descriptor >= 0 else {
@@ -88,11 +92,17 @@ public final class FileChangeWatcher {
         // Opening what was missing a moment ago *is* the change: the write
         // that created the file happened before there was a descriptor to
         // watch, so no event will ever arrive for it.
+        //
+        // The same holds after a replace: between the old source going away
+        // and this one being resumed, another atomic write can put a new
+        // inode at the path, and nothing reports it — the change made just
+        // before was read already, this one would wait for the next write.
+        // So a re-arm always looks once more, after the debounce.
         lock.lock()
         let appeared = awaitingFile
         awaitingFile = false
         lock.unlock()
-        if appeared { schedule() }
+        if appeared || afterReplace { schedule() }
 
         let source = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: descriptor,
@@ -108,7 +118,7 @@ public final class FileChangeWatcher {
             if !events.intersection([.delete, .rename, .revoke]).isEmpty {
                 source.cancel()
                 self.queue.asyncAfter(deadline: .now() + self.debounce) { [weak self] in
-                    self?.arm()
+                    self?.arm(afterReplace: true)
                 }
             }
         }

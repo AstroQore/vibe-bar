@@ -307,6 +307,25 @@ final class CodexSessionStructureParserTests: XCTestCase {
         XCTAssertEqual(structure.stats.modelUsage.first?.usage.total, 3_400)
     }
 
+    /// A thread resumed in a new rollout file: its first `token_count`
+    /// carries the whole earlier thread in `total_token_usage`. Only that
+    /// request's own `last_token_usage` belongs to the first turn.
+    func testFirstSnapshotOfAResumedThreadOnlySetsTheBaseline() throws {
+        let builder = CodexRolloutBuilder()
+            .meta()
+            .taskStarted("t1").turnContext(model: "gpt-5").prompt("Resume", turnID: "t1")
+            .tokenCount(input: 100, cached: 0, output: 10, catchUp: (900_000, 0, 90_000))
+            .assistant("One").taskComplete("t1")
+            .taskStarted("t2").turnContext(model: "gpt-5").prompt("Next", turnID: "t2")
+            .tokenCount(input: 200, cached: 0, output: 20)
+            .assistant("Two").taskComplete("t2")
+        let structure = try parse(builder)
+        XCTAssertEqual(structure.turns.map(\.usage.total), [110, 220])
+        XCTAssertEqual(structure.stats.totalTokens, 330)
+        XCTAssertEqual(structure.stats.usageSource, .ownCounterDeltas)
+        XCTAssertEqual(structure.stats.cumulativeTokensIncludingInherited, 990_330, "the thread counter is still reported as written")
+    }
+
     func testCounterResetSumsEpochsInsteadOfKeepingTheLastValue() throws {
         let builder = CodexRolloutBuilder()
             .meta()

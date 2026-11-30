@@ -134,6 +134,8 @@ enum LibraryResourceCopy {
         case .unchanged: pick("Already up to date", "已是最新")
         case .reuse: pick("Already there (yours); nothing written", "已存在（属于你），不写入")
         case .release: pick("Stop managing it", "不再管理")
+        case .reuseRemovingOwn:
+            pick("Yours already matches; remove the entry Vibe Bar wrote", "你已有相同条目；移除 Vibe Bar 写入的条目")
         }
     }
     /// workbench.library.hook.file
@@ -267,5 +269,11 @@ enum LibraryResourceCopy {
     /// workbench.library.error.corruptMarkers
     static var errorCorruptMarkers: String {
         pick("Block markers are broken, repeated or nested; nothing was written.", "块标记损坏、重复或嵌套，未写入任何内容。")
+    }
+    static var errorRenderedTooLarge: String {
+        pick(
+            "Written out for this agent, the file would be larger than the Library can read back (512 KB), so nothing was written. Shorten the prompt.",
+            "按该智能体的格式写出后，文件会超过资源库能读回的上限（512 KB），因此未写入任何内容。请缩短提示词。"
+        )
     }
 }
