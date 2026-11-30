@@ -59,6 +59,12 @@ final class AppEnvironment: ObservableObject {
     /// The ledger answers the estimates were computed from, keyed by account
     /// and bucket and stamped with the window start and ledger revision.
     private var capacityUsageCache: [SubscriptionHistoryKey: CapacityUsageEntry] = [:]
+    /// What this Mac logged, in the current window, for each product of a
+    /// shared pool that is exactly one local harness
+    /// (`QuotaProductHarnessTable`). Computed in the same pass as the
+    /// estimates, under the same gates; absent means "say nothing".
+    @Published private(set) var productLocalUsage: [QuotaProductUsageKey: QuotaProductLocalUsage] = [:]
+    private var productUsageCache: [QuotaProductUsageKey: CapacityUsageEntry] = [:]
     private var capacityTask: Task<Void, Never>?
     private var capacityPending = false
     /// The opt-in daily skill update check. Built outside demo mode only;
@@ -1651,10 +1657,20 @@ extension AppEnvironment {
         let revision = await ledger?.contentRevision() ?? 0
         var next: [SubscriptionHistoryKey: QuotaCapacityEstimate] = [:]
         var cache: [SubscriptionHistoryKey: CapacityUsageEntry] = [:]
+        var nextProducts: [QuotaProductUsageKey: QuotaProductLocalUsage] = [:]
+        var productCache: [QuotaProductUsageKey: CapacityUsageEntry] = [:]
         let quotas = accountStore.accounts.compactMap { quotaService.cachedQuota(for: $0.id) }
         for quota in quotas {
-            for bucket in quota.buckets
-            where QuotaCapacityAttributionTable.attribution(tool: quota.tool, bucketId: bucket.id) != nil {
+            for bucket in quota.buckets {
+                let products = QuotaProductHarnessTable.matches(tool: quota.tool, bucket: bucket)
+                if !products.isEmpty {
+                    await recomputeProductUsage(
+                        quota: quota, bucket: bucket, products: products, quotas: quotas,
+                        privacy: privacy, revision: revision, into: &nextProducts, cache: &productCache
+                    )
+                }
+                guard QuotaCapacityAttributionTable.attribution(tool: quota.tool, bucketId: bucket.id) != nil
+                else { continue }
                 let key = SubscriptionHistoryKey(accountId: quota.accountId, bucketId: bucket.id)
                 // The ledger has no account dimension: with a second account
                 // of the same provider in use during this window, its usage
@@ -1719,6 +1735,65 @@ extension AppEnvironment {
             }
         }
         capacityUsageCache = cache
+        productUsageCache = productCache
         if next != capacityEstimates { capacityEstimates = next }
+        if nextProducts != productLocalUsage { productLocalUsage = nextProducts }
+    }
+
+    /// One bucket's per-product local figures: the window is counted exactly
+    /// as the estimate counts it (refills, other accounts, privacy), and the
+    /// ledger is asked once per product harness, re-asked only when the
+    /// counting start, the reading or the ledger moved.
+    private func recomputeProductUsage(
+        quota: AccountQuota,
+        bucket: QuotaBucket,
+        products: [(product: String, harness: Harness)],
+        quotas: [AccountQuota],
+        privacy: Bool,
+        revision: UInt64,
+        into next: inout [QuotaProductUsageKey: QuotaProductLocalUsage],
+        cache: inout [QuotaProductUsageKey: CapacityUsageEntry]
+    ) async {
+        guard !privacy, let ledger = usageLedger,
+              let windowStart = QuotaCapacityEstimator.windowStart(for: bucket),
+              let windowEnd = bucket.resetAt
+        else { return }
+        let shared = QuotaCapacityEstimator.hasOverlappingAccount(
+            accountId: quota.accountId, tool: quota.tool,
+            windowStart: windowStart, windowEnd: windowEnd, accounts: quotas
+        )
+        let historyKey = SubscriptionHistoryKey(accountId: quota.accountId, bucketId: bucket.id)
+        let counting = QuotaCapacityEstimator.countingStart(
+            bucketId: bucket.id,
+            windowStart: windowStart,
+            now: Date(),
+            observations: quotaService.observationsByAccountBucket[historyKey] ?? [],
+            cycles: quotaService.historyByAccountBucket[historyKey] ?? [],
+            redemptions: quotaService.resetRedemptions
+                .filter { $0.accountId == quota.accountId }
+                .map(\.credit)
+        )
+        guard let from = QuotaProductLocalUsage.countingFrom(
+            bucket: bucket, privacyMode: privacy, sharedWithOtherAccount: shared, countingStart: counting
+        ) else { return }
+        let cutoff = QuotaCapacityEstimator.usageQueryEnd(bucket: bucket, readingAt: quota.queriedAt, countingFrom: from)
+        for (product, harness) in products {
+            let key = QuotaProductUsageKey(accountId: quota.accountId, bucketId: bucket.id, product: product)
+            var entry = productUsageCache[key]
+            if entry?.windowStart != from || entry?.cutoff != cutoff || entry?.revision != revision {
+                let usage = try? await ledger.quotaWindowUsage(
+                    tool: harness.ledgerTool,
+                    harnesses: [harness],
+                    modelSubstrings: nil,
+                    from: from,
+                    to: cutoff
+                )
+                entry = CapacityUsageEntry(windowStart: from, cutoff: cutoff, revision: revision, usage: usage)
+            }
+            cache[key] = entry
+            if let local = QuotaProductLocalUsage.make(usage: entry?.usage, countingFrom: from) {
+                next[key] = local
+            }
+        }
     }
 }
