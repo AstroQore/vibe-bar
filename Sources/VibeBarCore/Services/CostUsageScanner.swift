@@ -1863,6 +1863,7 @@ public enum CostUsageScanner {
             }
             var events: [CostUsageScanCache.ParsedEvent]
             var emitBatch = true
+            var sessionSourceKey: String?
             var fingerprint: (mtime: Date, size: Int64)?
             if let print = adapter.changeFingerprint(fileURL: file) {
                 fingerprint = (Date(timeIntervalSince1970: TimeInterval(print.mtimeNanos) / 1_000_000_000), print.size)
@@ -1873,9 +1874,10 @@ public enum CostUsageScanner {
                 if events.count != cached.count {
                     cache.store(events, for: file.path, mtime: fingerprint.mtime, size: fingerprint.size)
                 }
-            } else if let fingerprint, let parsed = parseNoQuotaHarnessSession(adapter: adapter, file: file, cutoff: cutoff) {
-                events = parsed
-                cache.store(parsed, for: file.path, mtime: fingerprint.mtime, size: fingerprint.size)
+            } else if let fingerprint, let parsed = parseNoQuotaHarnessSessionKeyed(adapter: adapter, file: file, cutoff: cutoff) {
+                events = parsed.events
+                sessionSourceKey = parsed.sourceKey
+                cache.store(parsed.events, for: file.path, mtime: fingerprint.mtime, size: fingerprint.size)
             } else {
                 // Unreadable, locked or gone: never cache an empty result and
                 // never tell the ledger the session is empty.
@@ -1896,9 +1898,14 @@ public enum CostUsageScanner {
                                output: event.output, cache: event.cache, costUSD: optionalCost ?? 0)
             }
             if emitBatch, let fingerprint {
+                // The batch always names its session, even when the session
+                // has nothing left to count: a batch under the file's own key
+                // would never reach the rows stored under the session's.
+                let sourceKey = events.first?.sourceKey ?? sessionSourceKey
+                    ?? noQuotaHarnessSourceKey(adapter: adapter, file: file)
                 await emit(eventSink, tool: .noQuotaHarness, file: file, mtime: fingerprint.mtime,
                            size: fingerprint.size, events: priced,
-                           sourceKey: events.first?.sourceKey, retainedSince: cutoff)
+                           sourceKey: sourceKey, retainedSince: cutoff)
             }
         }
         if discovery.isComplete { cache.prune(known: Set(files.map(\.url.path))) }
@@ -1941,13 +1948,40 @@ public enum CostUsageScanner {
         file: URL,
         cutoff: Date?
     ) -> [CostUsageScanCache.ParsedEvent]? {
-        parseKitUsageSession(
+        parseNoQuotaHarnessSessionKeyed(adapter: adapter, file: file, cutoff: cutoff)?.events
+    }
+
+    static func parseNoQuotaHarnessSessionKeyed(
+        adapter: any SessionUsageReporting,
+        file: URL,
+        cutoff: Date?
+    ) -> KitUsageSession? {
+        parseKitUsageSessionKeyed(
             adapter: adapter, file: file, cutoff: cutoff,
             sourceKey: noQuotaHarnessSourceKey(harness:sessionID:),
             modelLabel: { record, harness in
                 noQuotaHarnessModelLabel(provider: record.modelProvider, model: record.model, harness: harness)
             }
         )
+    }
+
+    /// A session's ledger source from its own identity, for a batch with no
+    /// event to carry it; `nil` when the session cannot be read.
+    static func noQuotaHarnessSourceKey(adapter: any SessionUsageReporting, file: URL) -> String? {
+        guard let summary = try? adapter.extractMetadata(fileURL: file) else { return nil }
+        return noQuotaHarnessSourceKey(harness: summary.effectiveHarness, sessionID: summary.sessionID)
+    }
+
+    /// One read session: its events and its ledger source, which a session
+    /// with nothing left to count still has.
+    struct KitUsageSession {
+        let events: [CostUsageScanCache.ParsedEvent]
+        let sourceKey: String
+        /// Records the kit returned, counted ones or not. The kit answers
+        /// `[]` both for a session with no usage and for one whose usage it
+        /// could not read; a store that always records a total (Mistral
+        /// Vibe's unified snapshot) treats `0` as not read.
+        var recordCount = 0
     }
 
     /// One kit session's usage records as scanner events, each stamped with
@@ -1960,6 +1994,18 @@ public enum CostUsageScanner {
         sourceKey makeSourceKey: (Harness, String) -> String,
         modelLabel: (SessionTokenUsage, Harness) -> String
     ) -> [CostUsageScanCache.ParsedEvent]? {
+        parseKitUsageSessionKeyed(
+            adapter: adapter, file: file, cutoff: cutoff, sourceKey: makeSourceKey, modelLabel: modelLabel
+        )?.events
+    }
+
+    static func parseKitUsageSessionKeyed(
+        adapter: any SessionUsageReporting,
+        file: URL,
+        cutoff: Date?,
+        sourceKey makeSourceKey: (Harness, String) -> String,
+        modelLabel: (SessionTokenUsage, Harness) -> String
+    ) -> KitUsageSession? {
         guard let summary = try? adapter.extractMetadata(fileURL: file),
               let records = try? adapter.tokenUsage(fileURL: file)
         else { return nil }
@@ -2011,7 +2057,7 @@ public enum CostUsageScanner {
                 projectPath: summary.projectDir.flatMap { $0.isEmpty ? nil : $0 }
             ))
         }
-        return events
+        return KitUsageSession(events: events, sourceKey: sourceKey, recordCount: records.count)
     }
 
     /// The ledger identity of one session of a harness without a quota.
@@ -2156,9 +2202,6 @@ public enum CostUsageScanner {
         noteRootsReadable([unifiedRoot], discovery: &discovery)
         let unifiedFiles = unifiedAdapter.discoverSessionFiles(homeDirectory: homeDirectory)
             .filter { $0.lastPathComponent == mistralVibeUnifiedCurrentFileName }
-        // A session Vibe carried over to the unified store is counted from
-        // there: its legacy `meta.json` may still be on disk.
-        let unifiedSessionIDs = Set(unifiedFiles.map { $0.deletingLastPathComponent().lastPathComponent.lowercased() })
         var aggregator = CostAggregator(tool: .mistralVibe, now: now)
         var cache = CostUsageScanCacheStore.shared.checkout(
             homeDirectory: homeDirectory, tool: .mistralVibe, retentionDays: retentionDays
@@ -2168,6 +2211,78 @@ public enum CostUsageScanner {
         var allSessionsRead = discovery.isComplete
         var coverage = ScanCoverageRecorder(now: now, trackedDays: nil)
 
+        // The unified copies first: a legacy session counts as moved only
+        // once its unified copy was actually read this pass.
+        var readUnifiedIDs: Set<String> = []
+        var unreadUnified: [String: [CostUsageScanCache.ParsedEvent]] = [:]
+        for file in unifiedFiles {
+            let sessionID = file.deletingLastPathComponent().lastPathComponent.lowercased()
+            if Task.isCancelled {
+                CostUsageScanCacheStore.shared.checkin(
+                    cache, homeDirectory: homeDirectory, tool: .mistralVibe,
+                    retentionDays: retentionDays, persist: false
+                )
+                var partial = aggregator.snapshot(jsonlFilesFound: files.count + unifiedFiles.count)
+                partial.scanCoverage = coverage.coverage(isComplete: false)
+                return partial
+            }
+            guard let print = unifiedAdapter.changeFingerprint(fileURL: file) else {
+                allSessionsRead = false
+                unreadUnified[sessionID] = shouldReparse
+                    ? [] : retainedEvents(cache.lastKnownEvents(for: file.path) ?? [], cutoff: cutoff)
+                continue
+            }
+            let mtime = Date(timeIntervalSince1970: TimeInterval(print.mtimeNanos) / 1_000_000_000)
+            var events: [CostUsageScanCache.ParsedEvent]
+            var emitBatch = true
+            if !shouldReparse, let cached = cache.reusable(for: file.path, mtime: mtime, size: print.size) {
+                events = retainedEvents(cached, cutoff: cutoff)
+                if events.count != cached.count {
+                    cache.store(events, for: file.path, mtime: mtime, size: print.size)
+                }
+            } else if let parsed = parseKitUsageSessionKeyed(
+                adapter: unifiedAdapter, file: file, cutoff: cutoff,
+                sourceKey: { _, sessionID in mistralVibeUnifiedSourceKey(sessionID: sessionID) },
+                modelLabel: { record, _ in
+                    // The store keeps an alias, not a model id, unless a
+                    // `meta.json` names one; an alias is never priced.
+                    record.model.flatMap { $0.isEmpty ? nil : $0 } ?? "mistral-vibe-unknown"
+                }
+            ), parsed.recordCount > 0 {
+                // A unified snapshot always carries the session's running
+                // total; none at all means its projection was not read.
+                events = parsed.events
+                cache.store(parsed.events, for: file.path, mtime: mtime, size: print.size)
+            } else {
+                // Not readable this pass: the legacy copy, if any, keeps
+                // standing in for it (below), and the pass is incomplete.
+                allSessionsRead = false
+                unreadUnified[sessionID] = shouldReparse
+                    ? [] : retainedEvents(cache.lastKnownEvents(for: file.path) ?? [], cutoff: cutoff)
+                emitBatch = false
+                continue
+            }
+            readUnifiedIDs.insert(sessionID)
+            if emitBatch, let first = events.lazy.map(\.date).min() {
+                coverage.record(start: first, lastWrite: mtime)
+            }
+            var priced: [PricedUsageEvent] = []
+            priced.reserveCapacity(eventSink == nil ? 0 : events.count)
+            for event in events {
+                let optionalCost = costUSDIfPriceable(tool: .mistralVibe, event: event, pricing: pricing)
+                if eventSink != nil {
+                    priced.append(PricedUsageEvent(event: event, costUSD: optionalCost))
+                }
+                aggregator.add(at: event.date, model: event.model, input: event.input,
+                               output: event.output, cache: event.cache, costUSD: optionalCost ?? 0)
+            }
+            if emitBatch {
+                await emit(eventSink, tool: .mistralVibe, file: file, mtime: mtime, size: print.size,
+                           events: priced, sourceKey: mistralVibeUnifiedSourceKey(sessionID: sessionID),
+                           retainedSince: cutoff)
+            }
+        }
+        var legacyCountedIDs: Set<String> = []
         for file in files {
             if Task.isCancelled {
                 CostUsageScanCacheStore.shared.checkin(
@@ -2210,7 +2325,8 @@ public enum CostUsageScanner {
                     emitBatch = false
                 }
             }
-            if let sessionID = events.first?.sessionId?.lowercased(), unifiedSessionIDs.contains(sessionID) {
+            let legacyID = events.first?.sessionId?.lowercased()
+            if let legacyID, readUnifiedIDs.contains(legacyID) {
                 // Superseded by its unified-store copy. An empty batch under a
                 // fixed fingerprint clears the rows this source wrote before
                 // the move, once; the unified source carries the session now.
@@ -2220,6 +2336,7 @@ public enum CostUsageScanner {
                            sourceKey: mistralVibeSourceKey(for: file), retainedSince: cutoff)
                 continue
             }
+            if let legacyID { legacyCountedIDs.insert(legacyID) }
             // A session covers its start day (where its event is dated)
             // through its last save — the days the old end-dated rule could
             // have put it on.
@@ -2241,60 +2358,13 @@ public enum CostUsageScanner {
                            sourceKey: mistralVibeSourceKey(for: file), retainedSince: cutoff)
             }
         }
-        for file in unifiedFiles {
-            if Task.isCancelled {
-                CostUsageScanCacheStore.shared.checkin(
-                    cache, homeDirectory: homeDirectory, tool: .mistralVibe,
-                    retentionDays: retentionDays, persist: false
-                )
-                var partial = aggregator.snapshot(jsonlFilesFound: files.count + unifiedFiles.count)
-                partial.scanCoverage = coverage.coverage(isComplete: false)
-                return partial
-            }
-            guard let print = unifiedAdapter.changeFingerprint(fileURL: file) else {
-                allSessionsRead = false
-                continue
-            }
-            let mtime = Date(timeIntervalSince1970: TimeInterval(print.mtimeNanos) / 1_000_000_000)
-            var events: [CostUsageScanCache.ParsedEvent]
-            var emitBatch = true
-            if !shouldReparse, let cached = cache.reusable(for: file.path, mtime: mtime, size: print.size) {
-                events = retainedEvents(cached, cutoff: cutoff)
-                if events.count != cached.count {
-                    cache.store(events, for: file.path, mtime: mtime, size: print.size)
-                }
-            } else if let parsed = parseKitUsageSession(
-                adapter: unifiedAdapter, file: file, cutoff: cutoff,
-                sourceKey: { _, sessionID in mistralVibeUnifiedSourceKey(sessionID: sessionID) },
-                modelLabel: { record, _ in
-                    // The store keeps an alias, not a model id, unless a
-                    // `meta.json` names one; an alias is never priced.
-                    record.model.flatMap { $0.isEmpty ? nil : $0 } ?? "mistral-vibe-unknown"
-                }
-            ) {
-                events = parsed
-                cache.store(parsed, for: file.path, mtime: mtime, size: print.size)
-            } else {
-                allSessionsRead = false
-                events = shouldReparse ? [] : retainedEvents(cache.lastKnownEvents(for: file.path) ?? [], cutoff: cutoff)
-                emitBatch = false
-            }
-            if emitBatch, let first = events.lazy.map(\.date).min() {
-                coverage.record(start: first, lastWrite: mtime)
-            }
-            var priced: [PricedUsageEvent] = []
-            priced.reserveCapacity(eventSink == nil ? 0 : events.count)
+        // A unified session that could not be read keeps its last known
+        // usage in the total — unless its legacy copy already stood in.
+        for (sessionID, events) in unreadUnified where !legacyCountedIDs.contains(sessionID) {
             for event in events {
                 let optionalCost = costUSDIfPriceable(tool: .mistralVibe, event: event, pricing: pricing)
-                if eventSink != nil {
-                    priced.append(PricedUsageEvent(event: event, costUSD: optionalCost))
-                }
                 aggregator.add(at: event.date, model: event.model, input: event.input,
                                output: event.output, cache: event.cache, costUSD: optionalCost ?? 0)
-            }
-            if emitBatch {
-                await emit(eventSink, tool: .mistralVibe, file: file, mtime: mtime, size: print.size,
-                           events: priced, sourceKey: events.first?.sourceKey, retainedSince: cutoff)
             }
         }
         if discovery.isComplete { cache.prune(known: Set((files + unifiedFiles).map(\.path))) }

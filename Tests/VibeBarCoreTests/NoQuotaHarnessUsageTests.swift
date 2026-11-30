@@ -197,6 +197,30 @@ final class NoQuotaHarnessUsageTests: XCTestCase {
         XCTAssertEqual(summary.freshInput, 400)
     }
 
+    /// A session re-read with nothing left to count — its replies removed,
+    /// or every one now implausible — empties its rows: the empty batch
+    /// still names the session's source.
+    func testSessionWithNothingLeftToCountEmptiesItsRows() async throws {
+        let session = "2c0debdd-0000-4000-8000-00000000c0de"
+        let start = scanNow.timeIntervalSince1970 - 3_600
+        let log = try codeBuddyLog(id: session, lines: [
+            reply("m1", at: start, input: 100, output: 10, sessionID: session)
+        ])
+        let (ledger, directory) = try UsageLedgerFixtures.makeLedger("NoQuotaEmptied")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        _ = await CostUsageScanner.scan(tool: .noQuotaHarness, homeDirectory: home.path, now: scanNow, eventSink: ledger)
+        var summary = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: scanNow))
+        XCTAssertEqual(summary.requests, 1)
+
+        try ([reply("m1", at: start, input: 10, output: 1, cached: 50, sessionID: session)]
+            .joined(separator: "\n") + "\n").write(to: log, atomically: true, encoding: .utf8)
+        let snapshot = await CostUsageScanner.scan(tool: .noQuotaHarness, homeDirectory: home.path, now: scanNow, eventSink: ledger)
+        XCTAssertEqual(snapshot?.scanCoverage?.isComplete, true)
+        summary = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: scanNow))
+        XCTAssertEqual(summary.requests, 0, "the stale reply is replaced by nothing")
+        XCTAssertEqual(summary.realTotalTokens, 0)
+    }
+
     // MARK: - Mistral Vibe unified store
 
     private var vibeRoot: URL { home.appendingPathComponent(".vibe/logs/session", isDirectory: true) }
@@ -307,6 +331,65 @@ final class NoQuotaHarnessUsageTests: XCTestCase {
         XCTAssertEqual(summary.requests, 2)
         XCTAssertEqual(summary.freshInput, 4_600 + 2_000)
         XCTAssertEqual(summary.output, 500 + 20)
+    }
+
+    /// A unified session whose usage is gone on a re-read empties its row:
+    /// the empty batch names the session by its directory.
+    func testUnifiedSessionWithNoUsageLeftEmptiesItsRow() async throws {
+        let id = "7e57ab1e-0000-4000-8000-0000000000aa"
+        let created = scanNow.timeIntervalSince1970 - 86_400
+        let current = try unifiedSession(id: id, input: 1_000, cached: 0, output: 10, createdAt: created, updatedAt: created + 60)
+        let (ledger, directory) = try UsageLedgerFixtures.makeLedger("VibeUnifiedEmptied")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        _ = await CostUsageScanner.scan(tool: .mistralVibe, homeDirectory: home.path, now: scanNow, eventSink: ledger)
+        var summary = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: scanNow))
+        XCTAssertEqual(summary.requests, 1)
+
+        try unifiedSession(id: id, input: 0, cached: 0, output: 0, createdAt: created, updatedAt: created + 600)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(180)], ofItemAtPath: current.path)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(180)],
+            ofItemAtPath: current.deletingLastPathComponent()
+                .appendingPathComponent("generations/0000000000000020/projection-state.json").path
+        )
+        _ = await CostUsageScanner.scan(tool: .mistralVibe, homeDirectory: home.path, now: scanNow, eventSink: ledger)
+        summary = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: scanNow))
+        XCTAssertEqual(summary.requests, 0)
+    }
+
+    /// A moved session whose unified copy is found but cannot be read keeps
+    /// its legacy rows and its usage, and the pass is incomplete; once the
+    /// copy reads, it takes over.
+    func testUnreadableUnifiedCopyLeavesTheLegacySessionCounted() async throws {
+        pinPricing()
+        let id = "cccc3333-0000-4000-8000-000000000003"
+        let created = scanNow.timeIntervalSince1970 - 86_400
+        let startISO = ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: created))
+        try legacySession(directoryName: "session_20260528_000000_cccc3333", sessionID: id, prompt: 3_000, start: startISO)
+        let (ledger, directory) = try UsageLedgerFixtures.makeLedger("VibeUnreadableUnified")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        _ = await CostUsageScanner.scan(tool: .mistralVibe, homeDirectory: home.path, now: scanNow, eventSink: ledger)
+
+        // The unified copy appears, but its projection is not readable yet.
+        let current = try unifiedSession(id: id, input: 3_500, cached: 0, output: 15, createdAt: created, updatedAt: created + 60)
+        let projection = current.deletingLastPathComponent()
+            .appendingPathComponent("generations/0000000000000020/projection-state.json")
+        try Data("{torn".utf8).write(to: projection)
+        let snapshot = await CostUsageScanner.scan(tool: .mistralVibe, homeDirectory: home.path, now: scanNow, eventSink: ledger)
+        XCTAssertEqual(snapshot?.scanCoverage?.isComplete, false)
+        XCTAssertEqual(snapshot?.allTimeRequests, 1, "the legacy copy still counts")
+        var summary = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: scanNow))
+        XCTAssertEqual(summary.requests, 1)
+        XCTAssertEqual(summary.freshInput, 3_000)
+
+        // Readable now: the unified copy replaces the legacy one.
+        try unifiedSession(id: id, input: 3_500, cached: 0, output: 15, createdAt: created, updatedAt: created + 60)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(180)], ofItemAtPath: projection.path)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(180)], ofItemAtPath: current.path)
+        _ = await CostUsageScanner.scan(tool: .mistralVibe, homeDirectory: home.path, now: scanNow, eventSink: ledger)
+        summary = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: scanNow))
+        XCTAssertEqual(summary.requests, 1)
+        XCTAssertEqual(summary.freshInput, 3_500)
     }
 
     /// A legacy session Vibe carried into the unified store is counted from

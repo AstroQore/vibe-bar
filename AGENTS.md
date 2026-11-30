@@ -3052,9 +3052,15 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
   `codexParserVersion` 3) and the `usage_daily_rollups.cache_creation_1h`
   column (added with the other columns after every table rebuild), which
   keeps a folded Claude day's one-hour writes for a later repricing. Scan
-  cache: `noQuotaHarnessParserVersion` 1. A Mistral Vibe legacy session
-  whose id has a `unified/<id>` directory is skipped, and its old rows are
-  cleared once by an empty batch under `mistralVibeSupersededFingerprint`.
+  cache: `noQuotaHarnessParserVersion` 1. A session read with nothing
+  left to count still sends its batch under the session's own source
+  (`noQuotaHarnessSourceKey`, `mistralVibeUnifiedSourceKey`), so its old
+  rows are replaced by nothing. A Mistral Vibe legacy session is skipped
+  only once its `unified/<id>` copy was read this pass (the unified
+  sessions are read first); its old rows are then cleared once by an empty
+  batch under `mistralVibeSupersededFingerprint`. A unified copy that is
+  found but not read — no fingerprint, or no running total in its
+  snapshot — leaves the legacy copy counted and the pass incomplete.
   Remote: an AntiGravity fact's `output` (field 3) already includes its
   `reasoning` and `tool` parts, so `RemoteUsageLedger` counts it once.
 - **Corrections of this release, and their markers.** Scan cache:
