@@ -96,6 +96,10 @@ final class MemoryIndexDatabase {
     private let db: TimelineSQLite
     private let decoder = JSONDecoder()
     private let encoder = JSONEncoder()
+    /// Moves on every change to `notes` through this handle, so a reader's
+    /// cache (the Workbench's browse catalog) knows when it is stale. In
+    /// memory only; nothing about it is stored.
+    private(set) var revision: UInt64 = 0
 
     init?(url: URL) {
         try? FileManager.default.createDirectory(
@@ -187,6 +191,7 @@ final class MemoryIndexDatabase {
     /// The domain follows, being derived from the class and the path.
     func updateFolderClass(path: String, to folderClass: MemoryFolderClass) {
         guard var record = record(path: path) else { return }
+        revision &+= 1
         record.folderClass = folderClass
         guard let recordJSON = try? encoder.encode(record),
               let statement = db.prepare("UPDATE notes SET folder_class = ?, record = ? WHERE path = ?")
@@ -257,6 +262,7 @@ final class MemoryIndexDatabase {
     }
 
     func delete(path: String) {
+        revision &+= 1
         if let statement = db.prepare("SELECT rowid FROM chunks WHERE path = ?") {
             db.bindText(statement, 1, path)
             var rowids: [Int64] = []
@@ -325,6 +331,16 @@ final class MemoryIndexDatabase {
 
     func noteCount() -> Int {
         guard let statement = db.prepare("SELECT COUNT(*) FROM notes") else { return 0 }
+        defer { sqlite3_finalize(statement) }
+        return sqlite3_step(statement) == SQLITE_ROW ? Int(sqlite3_column_int64(statement, 0)) : 0
+    }
+
+    /// Notes of the given folder classes, counted without decoding them.
+    func noteCount(classes: Set<MemoryFolderClass>) -> Int {
+        guard !classes.isEmpty else { return 0 }
+        // Enum raw values only, never caller text, so they are safe inline.
+        let list = classes.map { "'\($0.rawValue)'" }.sorted().joined(separator: ",")
+        guard let statement = db.prepare("SELECT COUNT(*) FROM notes WHERE folder_class IN (\(list))") else { return 0 }
         defer { sqlite3_finalize(statement) }
         return sqlite3_step(statement) == SQLITE_ROW ? Int(sqlite3_column_int64(statement, 0)) : 0
     }

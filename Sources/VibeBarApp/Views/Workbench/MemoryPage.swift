@@ -17,18 +17,42 @@ struct MemoryPage: View {
     @State private var selectedID: String?
     @State private var chosenVaultID: String?
     @State private var confirmTakeOver = false
+    /// Overview (the vault, search, pinned, recent and the review queue) or
+    /// Browse (every note, grouped by hub). Per window, never persisted.
+    @State private var mode: Mode = .overview
+
+    enum Mode: Hashable, CaseIterable {
+        case overview, browse
+
+        var title: String {
+            switch self {
+            case .overview: L10n.Popover.Tab.overview
+            case .browse: L10n.Common.all
+            }
+        }
+    }
 
     var body: some View {
         HStack(alignment: .top, spacing: density.interSectionSpacing) {
             VStack(alignment: .leading, spacing: density.interSectionSpacing) {
-                bindingCard
                 if controller.state.isReady {
-                    searchField
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: density.interSectionSpacing) {
-                            lists
+                    modePicker
+                }
+                if !controller.state.isReady || mode == .overview {
+                    bindingCard
+                }
+                if controller.state.isReady {
+                    switch mode {
+                    case .overview:
+                        searchField
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: density.interSectionSpacing) {
+                                lists
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    case .browse:
+                        MemoryBrowseView(density: density, controller: controller, selectedID: $selectedID)
                     }
                 } else {
                     Spacer(minLength: 0)
@@ -44,10 +68,40 @@ struct MemoryPage: View {
         .padding(.horizontal, density.popoverPaddingH)
         .padding(.vertical, density.popoverPaddingV)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .onAppear { controller.evaluate() }
+        .onAppear {
+            controller.evaluate()
+            if controller.demoBrowseRequested { mode = .browse }
+        }
+        .onChange(of: controller.demoBrowseRequested) { _, requested in
+            if requested { mode = .browse }
+        }
+        .onChange(of: controller.demoSelection) { _, id in
+            if let id { selectedID = id }
+        }
         .onChange(of: query) { _, newValue in controller.search(newValue) }
         .confirmationDialog(L10n.Workbench.Memory.Binding.Generator.confirm, isPresented: $confirmTakeOver) {
             Button(L10n.Workbench.Memory.Binding.Generator.takeOver) { controller.takeOverGenerator() }
+        }
+    }
+
+    // MARK: Mode
+
+    private var modePicker: some View {
+        HStack(spacing: 8) {
+            Picker(L10n.Workbench.Memory.title, selection: $mode) {
+                ForEach(Mode.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+            Spacer(minLength: 8)
+            // Browse hides the vault card; its name stays in view.
+            if mode == .browse, case let .ready(candidate, _) = controller.state {
+                Label(candidate.name, systemImage: "books.vertical")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
         }
     }
 
