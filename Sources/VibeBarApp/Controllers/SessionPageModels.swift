@@ -88,7 +88,10 @@ final class SessionsPageController {
             return self.viewMode == .raw || !SessionStructureService.supports(summary.provider)
         }
         conversation.onShow = { [weak self] _ in self?.transcriptFollowsPane() }
-        list.onListingsChanged = { [weak self] in self?.navigation.scheduleThreadCountRefresh() }
+        list.onListingsChanged = { [weak self] in
+            self?.navigation.scheduleThreadCountRefresh()
+            self?.insights?.listingsChanged()
+        }
         list.onRowsChanged = { [weak self] rows in self?.selectFirstRowInDemo(rows) }
         list.onRebuilt = { [weak self] given, shown, firstID in
             self?.continuePaging(given: given, shown: shown, firstID: firstID)

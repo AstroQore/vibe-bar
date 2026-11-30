@@ -47,23 +47,59 @@ public enum InsightText {
         }
     }
 
-    /// The user's home → `~`, only where the home path ends at a path
-    /// boundary (`/Users/alice2` is not `/Users/alice`); then any other
-    /// `/Users/<name>` or `/home/<name>` → `/Users/<user>`.
+    /// The user's home → `~`, in every spelling it reaches text in: as
+    /// given, symlink-resolved, and under the `/System/Volumes/Data`
+    /// firmlink (and `/private` for a home under `/var` or `/tmp`). Only at a
+    /// path boundary: `/Users/alice2` is not `/Users/alice`. Then every
+    /// other `Users/<name>` or `home/<name>` path component, whatever
+    /// directories come before it, → `Users/<user>`.
     public static func redactingHomePaths(_ text: String, home: String = RealHomeDirectory.path) -> String {
         var out = text
-        let clean = "/" + home.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        if clean.count > 1,
-           let own = try? NSRegularExpression(pattern: "(?<![A-Za-z0-9._~-])" + NSRegularExpression.escapedPattern(for: clean) + "(?=/|$|[^A-Za-z0-9._@+-])") {
+        for variant in homeVariants(home) {
+            guard let own = try? NSRegularExpression(
+                pattern: "(?<![A-Za-z0-9._~-])" + NSRegularExpression.escapedPattern(for: variant) + "(?=/|$|[^A-Za-z0-9._@+-])"
+            ) else { continue }
             out = own.stringByReplacingMatches(in: out, range: NSRange(out.startIndex..., in: out), withTemplate: "~")
         }
-        if let others = try? NSRegularExpression(pattern: "(?<![A-Za-z0-9._~-])/(Users|home)/(?!Shared(?:/|$))[^/\\s\"'`:;,)\\]}<>]+") {
-            out = others.stringByReplacingMatches(
-                in: out, range: NSRange(out.startIndex..., in: out),
-                withTemplate: "/$1/" + NSRegularExpression.escapedTemplate(for: otherUserPlaceholder)
-            )
-        }
+        out = otherHomes.stringByReplacingMatches(
+            in: out, range: NSRange(out.startIndex..., in: out),
+            withTemplate: "/$1/" + NSRegularExpression.escapedTemplate(for: otherUserPlaceholder)
+        )
         return out
+    }
+
+    /// `/Users/<name>` or `/home/<name>` as path components, anywhere in a
+    /// path (`/System/Volumes/Data/Users/<name>` included). `Shared` is not
+    /// a person.
+    private static let otherHomes = try! NSRegularExpression(
+        pattern: "/(Users|home)/(?!Shared(?:/|$|[^A-Za-z0-9._@+-]))[^/\\s\"'`:;,)\\]}<>]+"
+    )
+
+    private static let variantLock = NSLock()
+    private nonisolated(unsafe) static var variantCache: [String: [String]] = [:]
+
+    /// Every spelling of `home`, longest first, so a prefixed form is
+    /// replaced whole before its shorter suffix could match inside it.
+    static func homeVariants(_ home: String) -> [String] {
+        variantLock.lock()
+        defer { variantLock.unlock() }
+        if let cached = variantCache[home] { return cached }
+        let trimmed = home.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !trimmed.isEmpty else { return [] }
+        let clean = "/" + trimmed
+        let resolved = URL(fileURLWithPath: clean).resolvingSymlinksInPath().path
+        var forms = [clean, resolved]
+        for form in [clean, resolved] {
+            let base = form.hasPrefix("/System/Volumes/Data/") ? String(form.dropFirst("/System/Volumes/Data".count)) : form
+            forms.append(base)
+            forms.append("/System/Volumes/Data" + base)
+            if base.hasPrefix("/var/") || base.hasPrefix("/tmp/") { forms.append("/private" + base) }
+            if base.hasPrefix("/private/") { forms.append(String(base.dropFirst("/private".count))) }
+        }
+        var seen = Set<String>()
+        let variants = forms.filter { $0.count > 1 && seen.insert($0).inserted }.sorted { $0.count > $1.count }
+        variantCache[home] = variants
+        return variants
     }
 
     /// A last pass over a whole request, at the one place every application

@@ -1755,8 +1755,10 @@ capture against § 8 before committing it — a screenshot is source content.
     (`VisibleSecretRedactor`, `EmailMasker`, `SafeLog.sanitize`, home as
     `~`, cut to a fixed length) — and `InsightModelClient` rewrites every
     string of every request once more with `InsightText.redactingHomePaths`
-    (the real home, at path boundaries only, becomes `~`; any other
-    `/Users/<name>` or `/home/<name>` becomes `<user>`), so no caller can
+    (the real home in every spelling — as given, symlink-resolved, under
+    `/System/Volumes/Data` or `/private` — becomes `~` at path boundaries
+    only; any other `Users/<name>` or `home/<name>` path component, under
+    whatever prefix, becomes `<user>`), so no caller can
     send a home path by forgetting a parameter — and nothing a request carried or a model
     answered is written down: `~/.vibebar/session_insights.json`
     (`SessionInsightStore`, through `VibeBarLocalStore`) holds per-purpose
@@ -1786,7 +1788,11 @@ capture against § 8 before committing it — a screenshot is source content.
     tracked set (≤ 40 recent Claude Code / Codex sessions) is stat-ed every
     15 s and parsed only when a log goes idle with new content. The Sessions
     page's counts and *Waiting for me* group cover the page's rows only
-    (`SessionStatusPassPlan`).
+    (`SessionStatusPassPlan`, `SessionAttentionBoard`; an empty result
+    publishes an empty board), while a shown Sessions page's recent rows
+    also feed the notification gate. Work categories re-run, debounced, when
+    the list's structure stats fill in, judging only new or changed sessions
+    (`WorkCategoryCoverage`).
   - *No MCP surface.* No MCP tool reaches the gateway. Widening what is sent
     (a new data class, a new caller, a new kind of content) widens the
     READMEs' privacy section in the same change.

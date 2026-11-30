@@ -89,6 +89,8 @@ final class SessionInsightsController: ObservableObject {
     private var suggestionPass: Task<Void, Never>?
     private var skillPass: Task<Void, Never>?
     private let evidenceCache = ProjectEvidenceCache()
+    private var categoryCoverageState = WorkCategoryCoverage()
+    private var categoryRowSignature: [String] = []
 
     static let statusInterval: Duration = .seconds(15)
     static let indexRefreshInterval: TimeInterval = 120
@@ -261,15 +263,15 @@ final class SessionInsightsController: ObservableObject {
             pageVisible: pageVisible,
             statusEnabled: settings.sessionStatusEnabled,
             tracked: tracked,
-            notificationsEnabled: settings.turnEndNotificationsEnabled
+            notificationsEnabled: settings.turnEndNotificationsEnabled,
+            sessionsPageShown: sessionsPageShown,
+            now: now
         )
-        guard !plan.evaluate.isEmpty else { return }
-        let verdicts = await attentionEvaluator.evaluate(plan.evaluate, now: now)
+        // An empty page still publishes: an empty board clears what an
+        // earlier filter left in the counts and the group.
+        let verdicts = plan.evaluate.isEmpty ? [:] : await attentionEvaluator.evaluate(plan.evaluate, now: now)
         guard !Task.isCancelled else { return }
-        if let publish = plan.publish, settings.sessionStatusEnabled {
-            let ids = Set(publish.map(\.id))
-            publishAttention(verdicts.filter { ids.contains($0.key) }, summaries: publish)
-        }
+        if settings.sessionStatusEnabled, let board = plan.board(from: verdicts) { publish(board) }
         if !plan.notify.isEmpty { await announceTurnEnds(verdicts, summaries: plan.notify, now: now) }
     }
 
@@ -287,23 +289,15 @@ final class SessionInsightsController: ObservableObject {
         return trackedFromIndex
     }
 
-    private func publishAttention(_ verdicts: [String: SessionAttentionVerdict], summaries: [SessionSummary]) {
-        if attention != verdicts { attention = verdicts }
+    private func publish(_ board: SessionAttentionBoard) {
+        if attention != board.verdicts { attention = board.verdicts }
         var counts: [StatusFilter: Int] = [:]
-        var waitingNow: [WaitingItem] = []
-        for summary in summaries {
-            guard let verdict = verdicts[summary.id] else { continue }
-            if verdict.isUncertain {
-                counts[.uncertain, default: 0] += 1
-                continue
-            }
-            counts[.state(verdict.state), default: 0] += 1
-            if verdict.state.needsUser {
-                counts[.needsMe, default: 0] += 1
-                waitingNow.append(WaitingItem(summary: summary, verdict: verdict))
-            }
+        for (state, count) in board.counts { counts[.state(state)] = count }
+        if board.needsUser > 0 { counts[.needsMe] = board.needsUser }
+        if board.uncertain > 0 { counts[.uncertain] = board.uncertain }
+        let waitingNow = board.waiting.compactMap { summary in
+            board.verdicts[summary.id].map { WaitingItem(summary: summary, verdict: $0) }
         }
-        waitingNow.sort { ($0.summary.lastActiveAt ?? .distantPast) > ($1.summary.lastActiveAt ?? .distantPast) }
         if waiting != waitingNow { waiting = waitingNow }
         if statusCounts != counts { statusCounts = counts }
         applyStatusFilter()
@@ -354,6 +348,15 @@ final class SessionInsightsController: ObservableObject {
 
     // MARK: Work categories
 
+    /// The list's structure stats filled in for more rows (its background
+    /// worker parses what the sidecar lacked): re-run the category pass,
+    /// debounced; only sessions new or changed since the last pass are
+    /// judged (`WorkCategoryCoverage`, plus the evaluator's fingerprint
+    /// cache).
+    func listingsChanged() {
+        scheduleCategories()
+    }
+
     private func scheduleCategories() {
         guard settings.workCategoriesEnabled, let page, !pageRows.isEmpty else { return }
         categoryPass?.cancel()
@@ -361,24 +364,43 @@ final class SessionInsightsController: ObservableObject {
         let structure = page.structure
         let evaluator = categoryEvaluator
         categoryPass = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(1))
+            try? await Task.sleep(for: .milliseconds(1_500))
             guard !Task.isCancelled else { return }
-            let result = await Self.categoryReport(summaries: summaries, structure: structure, evaluator: evaluator)
+            let gathered = await Self.categoryMetadata(summaries: summaries, structure: structure)
             guard !Task.isCancelled, let self, self.settings.workCategoriesEnabled else { return }
-            if self.categoryReport != result.report { self.categoryReport = result.report }
-            if self.categoryCoverage != (result.judged, summaries.count) { self.categoryCoverage = (result.judged, summaries.count) }
+            let signature = summaries.map(\.id)
+            if self.categoryCoverageState.pending(gathered.metadata).isEmpty,
+               signature == self.categoryRowSignature, self.categoryReport != nil {
+                return
+            }
+            let verdicts = await evaluator.categorize(gathered.metadata, now: Date())
+            guard !Task.isCancelled, self.settings.workCategoriesEnabled else { return }
+            let report = SessionWorkCategoryReport.build(gathered.metadata.map { item in
+                let stat = gathered.stats[item.key]
+                return SessionWorkCategoryReport.Entry(
+                    verdict: verdicts[item.key],
+                    costUSD: stat?.estimatedCostUSD,
+                    tokens: stat?.totalTokens ?? 0,
+                    hasUnpricedUsage: stat?.hasUnpricedUsage ?? false
+                )
+            })
+            self.categoryCoverageState.record(gathered.metadata)
+            self.categoryRowSignature = signature
+            if self.categoryReport != report { self.categoryReport = report }
+            if self.categoryCoverage != (gathered.metadata.count, summaries.count) {
+                self.categoryCoverage = (gathered.metadata.count, summaries.count)
+            }
         }
     }
 
-    /// Stats from the structure sidecar (no parse), fingerprints, rules and
-    /// the model — all off the main actor.
-    private nonisolated static func categoryReport(
+    /// Stats from the structure sidecar (no parse) and log fingerprints, off
+    /// the main actor.
+    private nonisolated static func categoryMetadata(
         summaries: [SessionSummary],
-        structure: SessionStructureService,
-        evaluator: SessionWorkCategoryEvaluator
-    ) async -> (report: SessionWorkCategoryReport, judged: Int) {
+        structure: SessionStructureService
+    ) async -> (metadata: [SessionWorkMetadata], stats: [String: SessionStats]) {
         let listings = await structure.listings(for: summaries)
-        let (metadata, stats) = await Task.detached(priority: .utility) { () -> ([SessionWorkMetadata], [String: SessionStats]) in
+        return await Task.detached(priority: .utility) { () -> ([SessionWorkMetadata], [String: SessionStats]) in
             var metadata: [SessionWorkMetadata] = []
             var stats: [String: SessionStats] = [:]
             for summary in summaries {
@@ -397,17 +419,6 @@ final class SessionInsightsController: ObservableObject {
             }
             return (metadata, stats)
         }.value
-        let verdicts = await evaluator.categorize(metadata, now: Date())
-        let report = SessionWorkCategoryReport.build(metadata.map { item in
-            let stat = stats[item.key]
-            return SessionWorkCategoryReport.Entry(
-                verdict: verdicts[item.key],
-                costUSD: stat?.estimatedCostUSD,
-                tokens: stat?.totalTokens ?? 0,
-                hasUnpricedUsage: stat?.hasUnpricedUsage ?? false
-            )
-        })
-        return (report, metadata.count)
     }
 
     // MARK: Project suggestions

@@ -52,7 +52,7 @@ final class InsightHomeRedactionTests: XCTestCase {
         XCTAssertEqual(InsightText.redactingHomePaths("/Users/alices-projects/y", home: home), "/Users/<user>/y")
         XCTAssertEqual(InsightText.redactingHomePaths("(/Users/bob/w) and /home/carol/z", home: home), "(/Users/<user>/w) and /home/<user>/z")
         XCTAssertEqual(InsightText.redactingHomePaths("/Users/Shared/tmp", home: home), "/Users/Shared/tmp")
-        XCTAssertEqual(InsightText.redactingHomePaths("/opt/Users/alice/x", home: home), "/opt/Users/alice/x")
+        XCTAssertEqual(InsightText.redactingHomePaths("/opt/Users/alice/x", home: home), "/opt/Users/<user>/x", "a Users/<name> component is masked under any prefix")
         let once = InsightText.redactingHomePaths("/Users/bob/a ~/b", home: home)
         XCTAssertEqual(InsightText.redactingHomePaths(once, home: home), once, "idempotent")
     }
@@ -79,9 +79,8 @@ final class InsightHomeRedactionTests: XCTestCase {
         XCTAssertTrue(sent.contains("~/code/app/report.md"))
     }
 
-    func testNoPurposeSendsTheHomePath() async throws {
-        let home = "/Users/alice"
-        let path = "\(home)/code/vibe/src/app.swift"
+    private func sentByEveryPurpose(home: String, spelled prefix: String) async throws -> [String] {
+        let path = "\(prefix)/code/vibe/src/app.swift"
         var sent: [String] = []
 
         // Session status, built by hand with the raw path in the state.
@@ -103,8 +102,8 @@ final class InsightHomeRedactionTests: XCTestCase {
         // Skill descriptions that mention a path.
         let skills = FakeInsightGateway.noul(0.9)
         _ = await SkillDiagnosticsRunner.run(skills: [
-            SkillDiagnosticSubject(id: "1", name: "deploy-web", description: "Use when shipping the website from \(home)/sites: build static pages and upload them."),
-            SkillDiagnosticSubject(id: "2", name: "publish-site", description: "Use when the user wants the website live: build pages, upload to hosting, purge cache."),
+            SkillDiagnosticSubject(id: "1", name: "deploy-web", description: "Use when shipping the website from \(prefix)/sites: build static pages and upload them."),
+            SkillDiagnosticSubject(id: "2", name: "publish-site", description: "Use when the user wants the website live from \(prefix)/sites: build pages, upload to hosting, purge cache."),
         ], usage: nil, client: reviewClient(skills, home: home), now: reviewNow)
         XCTAssertFalse(skills.requests.isEmpty)
         sent += skills.requests.map { allText($0.0) }
@@ -113,8 +112,8 @@ final class InsightHomeRedactionTests: XCTestCase {
         // the client's own pass still catches it.
         let project = FakeInsightGateway.choosing("none_of_these", probability: 0.9)
         _ = await ProjectAttributionRunner.suggest(
-            [ProjectAttributionEvidence(key: "k", title: "look at \(home)/scratch/draft.txt", mentionedPaths: ["/elsewhere/x"], texts: [])],
-            candidates: [ProjectCandidate(path: "\(home)/code/vibe"), ProjectCandidate(path: "\(home)/code/notes")],
+            [ProjectAttributionEvidence(key: "k", title: "look at \(prefix)/scratch/draft.txt", mentionedPaths: ["/elsewhere/x"], texts: [])],
+            candidates: [ProjectCandidate(path: "\(prefix)/code/vibe"), ProjectCandidate(path: "\(prefix)/code/notes")],
             client: reviewClient(project, home: home), homeDirectory: "/nowhere"
         )
         XCTAssertFalse(project.requests.isEmpty)
@@ -124,12 +123,45 @@ final class InsightHomeRedactionTests: XCTestCase {
         let memory = FakeInsightGateway.choosing(MemoryRelation.update.rawValue, probability: 0.9)
         let judge = ModelGatewayMemoryJudge(client: reviewClient(memory, home: home)) { true }
         _ = try await judge.relate("Config lives in \(path)", to: [
-            MemoryJudgeCandidate(handle: "h", title: "\(home)/notes", kind: nil, scope: "global", text: "See \(home)/x"),
+            MemoryJudgeCandidate(handle: "h", title: "\(prefix)/notes", kind: nil, scope: "global", text: "See \(prefix)/x"),
         ])
         sent += memory.requests.map { allText($0.0) }
 
         XCTAssertEqual(sent.count, 5)
-        for text in sent { XCTAssertFalse(text.contains(home), text) }
+        return sent
+    }
+
+    func testNoPurposeSendsTheHomePath() async throws {
+        let home = "/Users/alice"
+        // Every spelling a home reaches text in, and another user's home
+        // under a prefix: no user name may leave in any purpose's request.
+        for prefix in [home, "/System/Volumes/Data" + home, "/Volumes/Backup/Users/alice", "/System/Volumes/Data/Users/bob"] {
+            for text in try await sentByEveryPurpose(home: home, spelled: prefix) {
+                XCTAssertFalse(text.contains("alice"), "\(prefix): \(text)")
+                XCTAssertFalse(text.contains("bob"), "\(prefix): \(text)")
+            }
+        }
+    }
+
+    func testFirmlinkResolvedAndPrefixedHomesAreRedacted() throws {
+        let home = "/Users/alice"
+        XCTAssertEqual(InsightText.redactingHomePaths("/System/Volumes/Data/Users/alice/code/app", home: home), "~/code/app")
+        XCTAssertEqual(InsightText.redactingHomePaths("/System/Volumes/Data/Users/alice", home: home), "~")
+        XCTAssertEqual(InsightText.redactingHomePaths("/System/Volumes/Data/Users/bob/x", home: home), "/System/Volumes/Data/Users/<user>/x")
+        XCTAssertEqual(InsightText.redactingHomePaths("/System/Volumes/Data/Users/alice2/x", home: home), "/System/Volumes/Data/Users/<user>/x")
+        XCTAssertEqual(InsightText.redactingHomePaths("/Volumes/Backup/Users/alice/x", home: home), "/Volumes/Backup/Users/<user>/x")
+        XCTAssertEqual(InsightText.redactingHomePaths("/private/var/home/carol/f", home: "/var/home/carol"), "~/f")
+        XCTAssertEqual(InsightText.redactingHomePaths("/Users/alice2/x and /Users/alice/y", home: home), "/Users/<user>/x and ~/y")
+
+        // A home reached through a symlink is also caught in its resolved form.
+        let root = try makeTemporaryModelHome()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let real = root.appendingPathComponent("realhome", isDirectory: true)
+        try FileManager.default.createDirectory(at: real, withIntermediateDirectories: true)
+        let link = root.appendingPathComponent("linkhome")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
+        let resolved = real.resolvingSymlinksInPath().path
+        XCTAssertEqual(InsightText.redactingHomePaths("\(resolved)/notes.md", home: link.path), "~/notes.md")
     }
 }
 
@@ -227,13 +259,84 @@ final class SessionTurnNotificationReviewTests: XCTestCase {
         let both = SessionStatusPassPlan.make(pageRows: page, pageVisible: true, statusEnabled: true, tracked: tracked, notificationsEnabled: true)
         XCTAssertEqual(both.evaluate.map(\.sessionID), ["p1", "shared", "t1"])
         XCTAssertEqual(both.publish?.map(\.sessionID), ["p1", "shared"])
-        XCTAssertEqual(both.notify.map(\.sessionID), ["shared", "t1"])
+        XCTAssertEqual(both.notify.map(\.sessionID), ["shared", "t1", "p1"], "a visible page's rows feed the gate too")
         let hidden = SessionStatusPassPlan.make(pageRows: page, pageVisible: false, statusEnabled: true, tracked: tracked, notificationsEnabled: true)
         XCTAssertNil(hidden.publish, "an off-screen page keeps what it last showed")
         XCTAssertEqual(hidden.evaluate.map(\.sessionID), ["shared", "t1"])
         let statusOnly = SessionStatusPassPlan.make(pageRows: page, pageVisible: true, statusEnabled: true, tracked: tracked, notificationsEnabled: false)
         XCTAssertTrue(statusOnly.notify.isEmpty)
         XCTAssertEqual(statusOnly.evaluate.map(\.sessionID), ["p1", "shared"])
+    }
+}
+
+final class SessionStatusPublicationTests: XCTestCase {
+    private func summary(_ id: String, active: Date?) -> SessionSummary {
+        SessionSummary(
+            provider: .claude, sessionID: id, providerVariant: nil, harness: nil, model: nil, title: nil, summary: nil,
+            projectDir: nil, createdAt: nil, lastActiveAt: active, sourcePath: "/tmp/\(id).jsonl", sizeBytes: 0, messageCount: -1
+        )
+    }
+
+    func testShownPageRowsFeedTheNotificationGate() {
+        let recent = summary("on-screen", active: reviewNow.addingTimeInterval(-60))
+        let old = summary("old", active: reviewNow.addingTimeInterval(-3 * 86_400))
+        let tracked = [summary("tracked", active: reviewNow)]
+        let plan = SessionStatusPassPlan.make(
+            pageRows: [recent, old], pageVisible: true, statusEnabled: true,
+            tracked: tracked, notificationsEnabled: true, sessionsPageShown: true, now: reviewNow
+        )
+        XCTAssertEqual(Set(plan.notify.map(\.sessionID)), ["tracked", "on-screen"])
+        // With status off the strip is hidden, but a shown page still counts.
+        let statusOff = SessionStatusPassPlan.make(
+            pageRows: [recent], pageVisible: false, statusEnabled: false,
+            tracked: [], notificationsEnabled: true, sessionsPageShown: true, now: reviewNow
+        )
+        XCTAssertEqual(statusOff.notify.map(\.sessionID), ["on-screen"])
+        XCTAssertNil(statusOff.publish)
+
+        // The on-screen session is seen running, so its turn end notifies
+        // (the viewing rule decides suppression separately).
+        var gate = SessionTurnNotificationGate()
+        let key = SessionInsightKey.of(recent)
+        _ = gate.observe(key: key, verdict: .init(state: .running, confidence: 0.9, source: .rule, turnIndex: 1), isBeingViewed: false, now: reviewNow)
+        XCTAssertEqual(gate.observe(key: key, verdict: .init(state: .waitingReply, confidence: 0.85, source: .rule, turnIndex: 1), isBeingViewed: false, now: reviewNow), .notify)
+    }
+
+    func testEmptyPagePublishesAnEmptyBoard() {
+        let stale = summary("stale", active: reviewNow)
+        let verdict = SessionAttentionVerdict(state: .waitingReply, confidence: 0.9, source: .rule, turnIndex: 1)
+        let empty = SessionStatusPassPlan.make(pageRows: [], pageVisible: true, statusEnabled: true, tracked: [], notificationsEnabled: false)
+        XCTAssertTrue(empty.evaluate.isEmpty)
+        let board = empty.board(from: [:])
+        XCTAssertNotNil(board, "an empty result must still clear the page")
+        XCTAssertEqual(board?.waiting, [])
+        XCTAssertEqual(board?.needsUser, 0)
+        // Verdicts for rows no longer listed never reach the board.
+        let filtered = SessionStatusPassPlan.make(pageRows: [summary("now", active: reviewNow)], pageVisible: true, statusEnabled: true, tracked: [], notificationsEnabled: false)
+            .board(from: [stale.id: verdict])
+        XCTAssertEqual(filtered?.verdicts.isEmpty, true)
+        XCTAssertNil(SessionStatusPassPlan.make(pageRows: [], pageVisible: false, statusEnabled: true, tracked: [], notificationsEnabled: false).board(from: [:]))
+    }
+
+    func testWorkCategoryCoverageAsksOnlyForNewOrChangedSessions() async {
+        func item(_ key: String, _ print: String) -> SessionWorkMetadata {
+            SessionWorkMetadata(key: key, fingerprint: print, title: "Session \(key)", project: "app", gitBranch: nil,
+                                prompts: 1, toolCalls: 2, commands: 0, mcpCalls: 0, subagents: 0, failedActions: 0, durationMinutes: 3)
+        }
+        var coverage = WorkCategoryCoverage()
+        let first = [item("a", "1"), item("b", "1")]
+        XCTAssertEqual(coverage.pending(first), ["a", "b"])
+        coverage.record(first)
+        // The list's worker filled in stats for one more row, and one log grew.
+        let later = [item("a", "1"), item("b", "2"), item("c", "1")]
+        XCTAssertEqual(coverage.pending(later), ["b", "c"])
+
+        let gateway = FakeInsightGateway.choosing(SessionWorkCategory.feature.rawValue, probability: 0.9)
+        let evaluator = SessionWorkCategoryEvaluator(client: reviewClient(gateway), store: SessionInsightStore(url: nil))
+        _ = await evaluator.categorize(first, now: reviewNow)
+        _ = await evaluator.categorize(later, now: reviewNow)
+        XCTAssertEqual(gateway.requests.count, 2)
+        XCTAssertEqual(gateway.requests.last?.0.questions.count, 2, "only the new and the changed session")
     }
 }
 

@@ -284,12 +284,15 @@ public struct SessionTurnNotificationGate: Codable, Equatable, Sendable {
 /// and what it hands to turn-end notifications. The page's statuses cover
 /// exactly the page's rows; the sessions tracked for notifications are
 /// evaluated with them but never shown in the page's counts or group.
+/// While the Sessions page is shown, its recent rows also feed the
+/// notification gate, so a session on screen is seen running before it
+/// starts waiting (whether that notifies is still the viewing rule's call).
 public struct SessionStatusPassPlan: Equatable, Sendable {
     /// Evaluated once, page rows first, without duplicates.
     public var evaluate: [SessionSummary]
-    /// The page's rows to publish statuses for; `nil` leaves the page's
-    /// published statuses as they are (the page is not on screen, or status
-    /// is off).
+    /// The page's rows to publish statuses for — possibly none, which
+    /// publishes an empty state; `nil` leaves the page's published statuses
+    /// as they are (the page is not on screen, or status is off).
     public var publish: [SessionSummary]?
     /// Sessions whose verdicts feed the notification gate.
     public var notify: [SessionSummary]
@@ -299,16 +302,91 @@ public struct SessionStatusPassPlan: Equatable, Sendable {
         pageVisible: Bool,
         statusEnabled: Bool,
         tracked: [SessionSummary],
-        notificationsEnabled: Bool
+        notificationsEnabled: Bool,
+        sessionsPageShown: Bool = false,
+        now: Date = Date()
     ) -> SessionStatusPassPlan {
         let publish = statusEnabled && pageVisible ? pageRows : nil
-        let notify = notificationsEnabled ? tracked : []
+        var notify: [SessionSummary] = []
+        if notificationsEnabled {
+            var seen = Set<String>()
+            // Only rows recent enough to still be in a turn; the gate
+            // remembers what it saw, and old rows would only grow it.
+            let cutoff = now.addingTimeInterval(-SessionAttentionRules.endedAfter)
+            let fromPage = (pageVisible || sessionsPageShown)
+                ? pageRows.filter { ($0.lastActiveAt ?? now) >= cutoff }
+                : []
+            for summary in tracked + fromPage where seen.insert(summary.id).inserted { notify.append(summary) }
+        }
         var seen = Set<String>()
         var evaluate: [SessionSummary] = []
         for summary in (publish ?? []) + notify where seen.insert(summary.id).inserted {
             evaluate.append(summary)
         }
         return SessionStatusPassPlan(evaluate: evaluate, publish: publish, notify: notify)
+    }
+
+    /// What the page shows for `verdicts`, or `nil` when the page is left
+    /// alone. An empty page publishes an empty board, so sessions from an
+    /// earlier filter never linger in the counts or the group.
+    public func board(from verdicts: [String: SessionAttentionVerdict]) -> SessionAttentionBoard? {
+        publish.map { SessionAttentionBoard(verdicts: verdicts, rows: $0) }
+    }
+}
+
+/// The Sessions page's status state for one set of rows: verdicts limited
+/// to those rows, counts per state, and the "Waiting for me" group, newest
+/// first.
+public struct SessionAttentionBoard: Equatable, Sendable {
+    public var verdicts: [String: SessionAttentionVerdict]
+    public var counts: [SessionAttentionState: Int]
+    public var needsUser: Int
+    public var uncertain: Int
+    public var waiting: [SessionSummary]
+
+    public init(verdicts all: [String: SessionAttentionVerdict], rows: [SessionSummary]) {
+        var verdicts: [String: SessionAttentionVerdict] = [:]
+        var counts: [SessionAttentionState: Int] = [:]
+        var needsUser = 0
+        var uncertain = 0
+        var waiting: [SessionSummary] = []
+        for row in rows {
+            guard let verdict = all[row.id] else { continue }
+            verdicts[row.id] = verdict
+            if verdict.isUncertain {
+                uncertain += 1
+                continue
+            }
+            counts[verdict.state, default: 0] += 1
+            if verdict.state.needsUser {
+                needsUser += 1
+                waiting.append(row)
+            }
+        }
+        waiting.sort { ($0.lastActiveAt ?? .distantPast) > ($1.lastActiveAt ?? .distantPast) }
+        self.verdicts = verdicts
+        self.counts = counts
+        self.needsUser = needsUser
+        self.uncertain = uncertain
+        self.waiting = waiting
+    }
+}
+
+/// Which listed sessions a work-category pass has to look at: ones with
+/// stats it has not judged yet, or whose log changed since. Lets the pass
+/// re-run whenever the list's stats fill in without judging anything twice.
+public struct WorkCategoryCoverage: Equatable, Sendable {
+    private var fingerprints: [String: String] = [:]
+
+    public init() {}
+
+    /// Keys of `items` that are new or changed since the last `record`.
+    public func pending(_ items: [SessionWorkMetadata]) -> [String] {
+        items.filter { fingerprints[$0.key] != $0.fingerprint }.map(\.key)
+    }
+
+    public mutating func record(_ items: [SessionWorkMetadata]) {
+        for item in items { fingerprints[item.key] = item.fingerprint }
     }
 }
 
