@@ -93,9 +93,7 @@ struct LibraryMCPPage: View {
     }
 
     private var shownProvided: [AgentProvidedItem] {
-        let needle = needle
-        guard !needle.isEmpty else { return model.providedServers }
-        return model.providedServers.filter { $0.name.lowercased().contains(needle) }
+        ProvidedSkillRows.matching(model.providedServers, query: query)
     }
 
     private var list: some View {
@@ -104,18 +102,23 @@ struct LibraryMCPPage: View {
         return LazyScrollContainer {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    WorkbenchListSectionHeader(
-                        title: L10n.Workbench.Library.mcp,
-                        detail: model.mcp == nil ? nil : AppLocale.number(groups.count),
-                        density: density
-                    )
+                    // Only agent-provided servers to show (none managed, or
+                    // none matching the filter): their own section is the
+                    // content, with no empty heading or "none found" above it.
+                    if model.mcp == nil || !groups.isEmpty || provided.isEmpty {
+                        WorkbenchListSectionHeader(
+                            title: L10n.Workbench.Library.mcp,
+                            detail: model.mcp == nil ? nil : AppLocale.number(groups.count),
+                            density: density
+                        )
+                    }
                     if model.mcp == nil {
                         ProgressView().controlSize(.small)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 24)
-                    } else if model.mcpGroups.isEmpty {
+                    } else if model.mcpGroups.isEmpty, model.providedServers.isEmpty {
                         emptyState
-                    } else if groups.isEmpty {
+                    } else if groups.isEmpty, provided.isEmpty {
                         Text(L10n.Workbench.Library.emptyMCP)
                             .font(.system(size: density.subtitleFontSize))
                             .foregroundStyle(.secondary)

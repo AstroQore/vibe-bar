@@ -42,6 +42,32 @@ final class SkillListIndexTests: XCTestCase {
         XCTAssertEqual(sections.installed.map(\.name), ["docx", "pdf", "wrangler", "alpha", "zeta"])
     }
 
+    func testRepositorySlugsDifferingOnlyInCaseAreOneGroup() {
+        let index = SkillListIndex(skills: [
+            skill("pdf", repo: "Anthropics/skills"),
+            skill("docx", repo: "anthropics/skills"),
+            skill("xlsx", repo: "anthropics/skills"),
+            skill("wrangler", repo: "cloudflare/skills"),
+        ], discovered: [], builtIns: [])
+
+        let groups = index.sections(query: "", includeBuiltIns: false).groups
+
+        XCTAssertEqual(groups.count, 2)
+        // The most common spelling names the group; identity is case-free.
+        XCTAssertEqual(groups[0].kind, .repository("anthropics/skills"))
+        XCTAssertEqual(groups[0].id, "repo:anthropics/skills")
+        XCTAssertEqual(groups[0].skills.map(\.name), ["docx", "pdf", "xlsx"])
+        XCTAssertEqual(groups[0].totalCount, 3)
+        XCTAssertEqual(Set(groups.map(\.id)).count, groups.count, "group identities stay unique")
+
+        // A tie keeps the spelling seen first.
+        let tie = SkillListIndex(skills: [
+            skill("a", repo: "Owner/Pack"),
+            skill("b", repo: "owner/pack"),
+        ], discovered: [], builtIns: [])
+        XCTAssertEqual(tie.sections(query: "", includeBuiltIns: false).groups.map(\.kind), [.repository("Owner/Pack")])
+    }
+
     func testFilterMatchesNameDescriptionAndRepositoryCaseInsensitively() {
         let index = SkillListIndex(skills: [
             skill("pdf", repo: "anthropics/skills", description: "Read PDF forms"),

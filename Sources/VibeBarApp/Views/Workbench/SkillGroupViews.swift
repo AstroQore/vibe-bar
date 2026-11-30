@@ -148,11 +148,10 @@ struct SkillGroupHeader: View {
 /// rows Vibe Bar manages.
 struct ProvidedSkillRows: View {
     let density: Theme.Density
-    @ObservedObject var library: AgentLibraryManagerModel
-    let query: String
+    /// Already narrowed by the page's filter (`matching`).
+    let items: [AgentProvidedItem]
 
     var body: some View {
-        let items = shown
         if !items.isEmpty {
             WorkbenchListSectionHeader(
                 title: L10n.Workbench.Library.Provided.section,
@@ -170,12 +169,24 @@ struct ProvidedSkillRows: View {
         }
     }
 
-    /// A handful of rows at most; filtered by name like the rest of the list.
-    private var shown: [AgentProvidedItem] {
+    /// A handful of rows at most; filtered by name like the rest of the
+    /// list. Shared by both pages so their empty states count the same rows
+    /// they draw.
+    static func matching(_ items: [AgentProvidedItem], query: String) -> [AgentProvidedItem] {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !needle.isEmpty else { return library.providedSkills }
-        return library.providedSkills.filter { $0.name.lowercased().contains(needle) }
+        guard !needle.isEmpty else { return items }
+        return items.filter { $0.name.lowercased().contains(needle) }
     }
+}
+
+/// Hands its content the Library's agent-provided inventory, observed, so
+/// a page that does not itself observe the Library still redraws when that
+/// inventory arrives after the page's own data.
+struct LibraryProvidedReader<Content: View>: View {
+    @ObservedObject var library: AgentLibraryManagerModel
+    @ViewBuilder let content: (_ skills: [AgentProvidedItem]) -> Content
+
+    var body: some View { content(library.providedSkills) }
 }
 
 /// One read-only skill or MCP server an agent brings itself.

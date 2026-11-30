@@ -522,10 +522,24 @@ struct SkillsManagerPage: View {
     /// than a pane of its own.
     @ViewBuilder
     private var skillList: some View {
+        // The empty card and the no-match line both depend on the Library's
+        // agent-provided skills, which load on their own schedule: read
+        // through an observing child so their arrival redraws the decision.
+        if let library {
+            LibraryProvidedReader(library: library) { provided in
+                skillList(provided: provided)
+            }
+        } else {
+            skillList(provided: [])
+        }
+    }
+
+    @ViewBuilder
+    private func skillList(provided: [AgentProvidedItem]) -> some View {
         let list = model.list
-        let hasProvided = !(library?.providedSkills.isEmpty ?? true)
+        let shownProvided = ProvidedSkillRows.matching(provided, query: model.searchText)
         if model.skills.isEmpty && model.discoveredShared.isEmpty
-            && (!model.showsBuiltIn || model.builtIns.isEmpty) && !hasProvided {
+            && (!model.showsBuiltIn || model.builtIns.isEmpty) && provided.isEmpty {
             emptyCard
         } else {
             // The container answers the scroll view's size question itself,
@@ -533,7 +547,7 @@ struct SkillsManagerPage: View {
             LazyScrollContainer {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        if list.isEmpty, !model.searchText.isEmpty {
+                        if list.isEmpty, shownProvided.isEmpty, !model.searchText.isEmpty {
                             Text(L10n.Workbench.Skills.noMatch(query: model.searchText))
                                 .font(.system(size: density.subtitleFontSize))
                                 .foregroundStyle(.secondary)
@@ -577,9 +591,7 @@ struct SkillsManagerPage: View {
                                 )
                             }
                         }
-                        if let library {
-                            ProvidedSkillRows(density: density, library: library, query: model.searchText)
-                        }
+                        ProvidedSkillRows(density: density, items: shownProvided)
                     }
                     .padding(.horizontal, 14)
                     .padding(.bottom, 10)

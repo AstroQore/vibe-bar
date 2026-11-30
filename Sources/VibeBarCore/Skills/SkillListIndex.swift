@@ -79,33 +79,62 @@ public struct SkillListIndex: Sendable {
     public static let empty = SkillListIndex(skills: [], discovered: [], builtIns: [])
 
     public init(skills: [Skill], discovered: [SharedSkillDiscovery], builtIns: [SkillCopy]) {
-        var byKind: [SkillListGroupKind: [Entry<Skill>]] = [:]
+        // Grouped by a normalized key: GitHub slugs are case-insensitive,
+        // so `Anthropics/skills` and `anthropics/skills` are one source, and
+        // the group's identity (`SkillListGroup.id`) is that same key.
+        enum Key: Hashable { case repository(String), linked, local }
+        var entriesByKey: [Key: [Entry<Skill>]] = [:]
+        // Per repository key, each spelling seen and how often, in first-seen
+        // order; the heading shows the most common one.
+        var spellings: [String: [(slug: String, count: Int)]] = [:]
         for skill in skills {
-            let kind: SkillListGroupKind
+            let key: Key
             if skill.isLinked {
-                kind = .linked
+                key = .linked
             } else if let slug = skill.id.repositorySlug {
-                kind = .repository(slug)
+                let normalized = slug.lowercased()
+                key = .repository(normalized)
+                var seen = spellings[normalized, default: []]
+                if let index = seen.firstIndex(where: { $0.slug == slug }) {
+                    seen[index].count += 1
+                } else {
+                    seen.append((slug, 1))
+                }
+                spellings[normalized] = seen
             } else {
-                kind = .local
+                key = .local
             }
             let haystack = [skill.name, skill.description ?? "", skill.id.rawValue]
                 .joined(separator: "\n")
                 .lowercased()
-            byKind[kind, default: []].append(Entry(item: skill, haystack: haystack))
+            entriesByKey[key, default: []].append(Entry(item: skill, haystack: haystack))
         }
         // Repositories first, by slug; then links; then this Mac's own.
-        let order: (SkillListGroupKind) -> (Int, String) = { kind in
-            switch kind {
-            case let .repository(slug): (0, slug.lowercased())
+        let order: (Key) -> (Int, String) = { key in
+            switch key {
+            case let .repository(normalized): (0, normalized)
             case .linked: (1, "")
             case .local: (2, "")
             }
         }
-        groups = byKind.keys
+        groups = entriesByKey.keys
             .sorted { order($0) < order($1) }
-            .map { kind in
-                let entries = byKind[kind, default: []].sorted {
+            .map { key in
+                let kind: SkillListGroupKind
+                switch key {
+                case let .repository(normalized):
+                    // Most common spelling; ties keep the first seen.
+                    let seen = spellings[normalized, default: []]
+                    let display = seen.enumerated().max { lhs, rhs in
+                        lhs.element.count != rhs.element.count
+                            ? lhs.element.count < rhs.element.count
+                            : lhs.offset > rhs.offset
+                    }?.element.slug ?? normalized
+                    kind = .repository(display)
+                case .linked: kind = .linked
+                case .local: kind = .local
+                }
+                let entries = entriesByKey[key, default: []].sorted {
                     $0.item.name.localizedStandardCompare($1.item.name) == .orderedAscending
                 }
                 return Group(kind: kind, webURL: Self.webURL(for: kind), entries: entries)
