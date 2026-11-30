@@ -26,6 +26,7 @@ final class WorkbenchServices: ObservableObject {
     /// value: building it opens `session_index.sqlite3`, and only the
     /// Sessions page should be able to cause that.
     private let sessionIndex: () -> SharedSessionIndex
+    private let insights: SessionInsightsController
 
     private var usageStatsStorage: UsageStatsViewModel?
     private var sessionsStorage: SessionManagerModel?
@@ -38,13 +39,15 @@ final class WorkbenchServices: ObservableObject {
         costService: CostUsageService,
         settingsStore: SettingsStore,
         skillsService: SkillsService,
-        sessionIndex: @escaping () -> SharedSessionIndex
+        sessionIndex: @escaping () -> SharedSessionIndex,
+        insights: SessionInsightsController
     ) {
         self.usageLedger = usageLedger
         self.costService = costService
         self.settingsStore = settingsStore
         self.skillsService = skillsService
         self.sessionIndex = sessionIndex
+        self.insights = insights
     }
 
     var usageStats: UsageStatsViewModel {
@@ -68,6 +71,8 @@ final class WorkbenchServices: ObservableObject {
     var sessionsPage: SessionsPageController {
         if let sessionsPageStorage { return sessionsPageStorage }
         let controller = SessionsPageController(manager: sessions, structure: SessionStructureService.live())
+        controller.insights = insights
+        insights.attach(page: controller)
         sessionsPageStorage = controller
         return controller
     }

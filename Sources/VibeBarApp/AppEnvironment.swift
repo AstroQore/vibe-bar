@@ -48,6 +48,10 @@ final class AppEnvironment: ObservableObject {
     /// refresh (the `$lastSuccessByAccount` sink); asks for permission only
     /// when the user turns alerts on in Settings.
     let quotaAlerts = QuotaAlertNotifier()
+    /// Session status, turn-end notifications, work categories, project
+    /// suggestions and skill diagnostics (`ModelInsightSettings`). Built in
+    /// `start()`; every feature is off until its switch is on.
+    private(set) var sessionInsights: SessionInsightsController!
     /// Whole-window size estimates per (account, bucket), computed off the
     /// main actor after a refresh and published only when one changes. Views
     /// read this dictionary; nothing queries the ledger while drawing.
@@ -458,7 +462,24 @@ final class AppEnvironment: ObservableObject {
         // environment. Demo mode keeps the server: its socket lives inside
         // the demo home and answers from the demo store, and the Settings
         // pane that documents it is one of the screenshots.
-        memory = MemoryController(settingsStore: settings)
+        let insights = SessionInsightsController(
+            settingsStore: settings,
+            gateway: modelGateway,
+            environmentBox: modelGatewayEnvironment,
+            notifier: quotaAlerts,
+            sessionIndex: { [unowned self] in self.sessionIndex },
+            workbenchOnScreen: { [unowned self] in self.workbenchWindowController.isWindowOnScreen }
+        )
+        sessionInsights = insights
+        let memoryBox = modelGatewayEnvironment
+        memory = MemoryController(
+            settingsStore: settings,
+            judge: ModelGatewayMemoryJudge(client: insights.client) {
+                memoryBox.value.allowsDecision(for: .memoryJudge)
+            },
+            embedder: ModelGatewayMemoryEmbedder.isSupported(settings.settings.modelEndpoints)
+                ? ModelGatewayMemoryEmbedder() : nil
+        )
         let mcp = MCPController(environment: self)
         self.mcp = mcp
         mcp.start(settingsStore: settings)
@@ -1023,7 +1044,8 @@ final class AppEnvironment: ObservableObject {
             costService: costService,
             settingsStore: settingsStore,
             skillsService: skillsService,
-            sessionIndex: { [unowned self] in self.sessionIndex }
+            sessionIndex: { [unowned self] in self.sessionIndex },
+            insights: sessionInsights
         )
         workbenchServicesStorage = services
         return services

@@ -107,8 +107,11 @@ struct SessionManagerPage: View {
                 .padding(.bottom, density.popoverPaddingV / 2)
             WorkbenchColumnDivider(axis: .horizontal)
             HStack(spacing: 0) {
-                SessionListView(density: density, controller: controller, list: controller.list)
-                    .frame(width: layout.listWidth)
+                VStack(spacing: 0) {
+                    if let insights = controller.insights { SessionInsightBar(density: density, insights: insights) }
+                    SessionListView(density: density, controller: controller, list: controller.list)
+                }
+                .frame(width: layout.listWidth)
                 WorkbenchColumnDivider()
                 SessionConversationView(density: density, controller: controller, conversation: controller.conversation)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -123,6 +126,8 @@ struct SessionManagerPage: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear { controller.insights?.sessionsPage(shown: true) }
+        .onDisappear { controller.insights?.sessionsPage(shown: false) }
         .overlay(alignment: .bottom) { toastBanner }
         .confirmationDialog(
             deletionTitle,

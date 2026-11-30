@@ -25,6 +25,9 @@ final class SessionsPageController {
 
     @ObservationIgnored let manager: SessionManagerModel
     @ObservationIgnored let structure: SessionStructureService
+    /// Session status, work categories and project suggestions
+    /// (`SessionInsightsController`); set when the page is built.
+    @ObservationIgnored var insights: SessionInsightsController?
     let navigation: SessionNavigationModel
     let list: SessionListModel
     let conversation: SessionConversationModel
@@ -85,7 +88,10 @@ final class SessionsPageController {
             return self.viewMode == .raw || !SessionStructureService.supports(summary.provider)
         }
         conversation.onShow = { [weak self] _ in self?.transcriptFollowsPane() }
-        list.onListingsChanged = { [weak self] in self?.navigation.scheduleThreadCountRefresh() }
+        list.onListingsChanged = { [weak self] in
+            self?.navigation.scheduleThreadCountRefresh()
+            self?.insights?.listingsChanged()
+        }
         list.onRowsChanged = { [weak self] rows in self?.selectFirstRowInDemo(rows) }
         list.onRebuilt = { [weak self] given, shown, firstID in
             self?.continuePaging(given: given, shown: shown, firstID: firstID)
@@ -423,6 +429,9 @@ final class SessionListModel {
         /// The session on the service that ran it, for a row with no local
         /// transcript.
         var cloudLink: URL? = nil
+        /// Shown under the status filter only as an ancestor of a matching
+        /// row (`SessionStatusFilterProjection`); drawn dimmed.
+        var isFilterContext = false
 
         var id: String { row.id }
         var summary: SessionSummary { row.summary }
@@ -450,6 +459,11 @@ final class SessionListModel {
     }
     var showsAutomation = false {
         didSet { if showsAutomation != oldValue { rebuild() } }
+    }
+    /// Row ids the session status filter keeps (`SessionInsightsController`);
+    /// `nil` shows every row.
+    var statusFilterIDs: Set<String>? {
+        didSet { if statusFilterIDs != oldValue { rebuild() } }
     }
     /// While a search is on, headless and automated runs are listed with
     /// everything else. The Threads switches tidy the browsing list; a
@@ -641,6 +655,7 @@ final class SessionListModel {
         let expanded: Set<String>
         let showing: Set<SessionStructureKind>
         let grouped: Bool
+        let allowed: Set<String>?
     }
 
     private struct BuildOutput: Sendable {
@@ -662,7 +677,8 @@ final class SessionListModel {
             loadingChildren: loadingChildren,
             expanded: expanded,
             showing: showing,
-            grouped: isGrouped
+            grouped: isGrouped,
+            allowed: statusFilterIDs
         )
         rebuildTask?.cancel()
         rebuildTask = Task { [weak self] in
@@ -702,6 +718,37 @@ final class SessionListModel {
         var hasThreads = false
         for node in tree.roots {
             guard let row = byID[node.id] else { continue }
+            if let allowed = input.allowed {
+                // Filtered: every row by its own status, ancestors of a
+                // match as context, the tree unfolded.
+                let projected = SessionStatusFilterProjection.rows(
+                    root: node.id,
+                    descendants: node.descendants.map { ($0, tree.depth(of: $0)) },
+                    allowed: allowed
+                )
+                guard !projected.isEmpty else { continue }
+                var filtered: [DisplayRow] = []
+                for entry in projected {
+                    guard let source = byID[entry.id] else { continue }
+                    var display = DisplayRow(
+                        row: source,
+                        listing: input.listings[source.summary.sourcePath],
+                        depth: entry.depth,
+                        threadCount: entry.depth == 0 ? node.descendants.count : 0,
+                        isExpanded: entry.depth == 0 && projected.count > 1,
+                        isOrphanThread: entry.depth == 0 && node.isOrphanThread,
+                        isLoadingThreads: false,
+                        parentID: entry.depth == 0 ? nil : node.id
+                    )
+                    display.isFilterContext = entry.isContext
+                    if entry.depth > 0 { parents[entry.id] = row.summary }
+                    filtered.append(display)
+                }
+                if node.descendants.count > 0 { hasThreads = true }
+                rootsInOrder.append((filtered[0], Array(filtered.dropFirst())))
+                out.append(contentsOf: filtered)
+                continue
+            }
             let listing = input.listings[row.summary.sourcePath]
             let claudeKids = input.claudeChildren[node.id]
             var threadCount = node.descendants.count

@@ -16,6 +16,12 @@ final class WorkbenchWindowController: NSObject {
     private weak var environment: AppEnvironment?
     private let navigation = WorkbenchNavigation()
 
+    /// The window is shown, not in the Dock and not fully covered.
+    var isWindowOnScreen: Bool {
+        guard let window else { return false }
+        return window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible)
+    }
+
     func show(environment: AppEnvironment, page: WorkbenchPage? = nil, settingsDestination: SettingsDestination? = nil) {
         self.environment = environment
         if let settingsDestination {

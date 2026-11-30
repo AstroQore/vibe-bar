@@ -218,6 +218,18 @@ Deleting a session from here is the one change Vibe Bar ever makes to a
 harness's session files, and only at your explicit request — see
 [Privacy and local data](#privacy-and-local-data).
 
+**Session intelligence** (Settings › Models, each switch off by default) adds
+a strip above the list: a status filter and a *Waiting for me* group (waiting
+for your reply, waiting for approval, running, ended, error — read from each
+session's structure, with an optional notification when a turn ends),
+**Work mix** (spend and tokens by kind of work: new feature, bug fix,
+refactor, research, ops, writing, other), and **Projects** (a suggested
+project for sessions started outside any project, to accept or ignore — an
+accepted one only regroups the session inside Vibe Bar). Every feature works
+from rules on this Mac; when Models is on and allows the feature's kind of
+data, the decision model is asked only about the cases the rules could not
+settle, and anything it is unsure of is shown as *uncertain*.
+
 ### Skills
 
 One shared library at `~/.agents/skills/`, reconciled across Codex, Claude
@@ -244,6 +256,12 @@ stays yours, and skills and MCP servers that agents load from their own
 plugins are listed read-only. Changes use revision checks, ownership checks,
 and local backups.
 See [Agent Library](docs/agent-library.md) for the supported operations.
+
+With **Skill diagnostics** on (Settings › Models), a read-only section on the
+Skills page lists skills never triggered in the last 30 days, skills whose
+descriptions overlap, descriptions that are too long or never say when to use
+them, and skills that sessions often end right after. It never changes a
+skill.
 
 ![Skills: one row per skill, a toggle per harness, and the install, import and discover actions](docs/screenshots/workbench-skills-light.png)
 
@@ -603,6 +621,7 @@ audit metadata only. Derived state stays under:
 ├── eink_state.json
 ├── memory/             (index, usage counts and state per bound vault)
 ├── model_usage.json
+├── session_insights.json
 ├── quota_alert_state.json
 └── mcp.sock            (only while the app runs, mode 0600)
 ```
@@ -648,8 +667,16 @@ audit metadata only. Derived state stays under:
   from the Keychain Vault. Privacy Mode and demo mode stop every request. No
   request or response body is written to disk or to the log;
   `model_usage.json` holds only today's request and token counts and the last
-  error's category. No feature in this release sends anything through it yet
-  beyond **Test Connection**, which sends one fixed sentence.
+  error's category. **Test Connection** sends one fixed sentence. The
+  session intelligence features each have their own switch (off by default)
+  and a daily request cap, and send only: the end of an agent's last message
+  (at most 600 characters, secrets and email addresses masked) for session
+  status — *session excerpts*; titles, project folder names, branch names and
+  action counts for work categories, skill names and descriptions for skill
+  diagnostics, and a session's title and the paths it used (home written as
+  `~`) for project suggestions — *metadata only*; and memory note text for
+  the memory engine — *memory notes*. `session_insights.json` keeps counts,
+  verdicts and your accepted or ignored suggestions, never what was sent.
 - The other things Vibe Bar sends out are narrow and each is yours to start:
   a Skills search sends your query to `skills.sh`; Check Updates (or the
   opt-in, off-by-default daily check) asks `api.github.com` and `github.com`
