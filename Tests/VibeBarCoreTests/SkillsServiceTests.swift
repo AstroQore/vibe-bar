@@ -341,6 +341,52 @@ final class SkillsServiceTests: XCTestCase {
         XCTAssertTrue(remaining.isEmpty)
     }
 
+    func testAnUnreadableSharedFolderIsNotMissingAndUninstallRefuses() async throws {
+        let home = try SkillTestHome()
+        let staging = try home.makeSkillDirectory(at: home.url.appendingPathComponent("Downloads/alpha"))
+        let service = SkillsService(homeDirectory: home.path)
+        let skill = try await service.installLocal(from: staging, name: "alpha")
+        _ = try await service.setEnabled(skill.id, app: .claude, enabled: true, method: .symlink)
+        let claudeLink = home.appDirectory(.claude).appendingPathComponent("alpha")
+        // A parent the user cannot search: `lstat` on the skill folder fails
+        // with EACCES, which says nothing about whether it exists.
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: home.ssot.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: home.ssot.path) }
+        XCTAssertEqual(SkillFileSystem.presence(of: home.ssot.appendingPathComponent("alpha")), .unreadable(EACCES))
+
+        let live = await service.installedSkills()
+        XCTAssertEqual(live.first?.sharedDirectoryMissing, false)
+        XCTAssertEqual(live.first?.sharedDirectoryUnreadable, true)
+
+        do {
+            _ = try await service.uninstall(skill.id)
+            XCTFail("an unreadable folder cannot be backed up, so uninstall must refuse")
+        } catch {
+            XCTAssertNotNil(error as? SkillError)
+        }
+        XCTAssertEqual(SkillFileSystem.kind(of: claudeLink), .symlink, "no link removed")
+        let persisted = await SkillsStore(homeDirectory: home.path).all()
+        XCTAssertEqual(persisted.map(\.directory), ["alpha"], "the record stays")
+        XCTAssertTrue(service.listBackups().isEmpty)
+
+        // Readable again, the folder is simply there.
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: home.ssot.path)
+        let again = await service.installedSkills()
+        XCTAssertEqual(again.first?.sharedDirectoryUnreadable, false)
+        XCTAssertEqual(again.first?.sharedDirectoryMissing, false)
+    }
+
+    func testPresenceTellsAbsentFromUnreadable() throws {
+        let home = try SkillTestHome()
+        let file = home.url.appendingPathComponent("file.txt")
+        try home.write("x", to: file)
+        XCTAssertEqual(SkillFileSystem.presence(of: home.url.appendingPathComponent("nope")), .absent)
+        // ENOTDIR on a parent is still "nothing there".
+        XCTAssertEqual(SkillFileSystem.presence(of: file.appendingPathComponent("child")), .absent)
+        XCTAssertEqual(SkillFileSystem.presence(of: file), .present(.regularFile))
+        XCTAssertEqual(SkillFileSystem.presence(of: home.url), .present(.directory))
+    }
+
     func testImportAdoptedPersistsTheScannedLayout() async throws {
         let home = try SkillTestHome()
         try home.makeSSOTSkill("alpha", name: "alpha-skill")

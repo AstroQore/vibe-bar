@@ -154,8 +154,12 @@ public actor SkillsService {
             // registered. A link is not a shared copy and is never hashed.
             if !snapshot.isLinked,
                SkillPathValidator.isValid(snapshot.directory),
-               SkillFileSystem.kind(of: ssotDirectory(for: snapshot.directory)) == .missing {
-                reconciled.sharedDirectoryMissing = true
+               case let presence = SkillFileSystem.presence(of: ssotDirectory(for: snapshot.directory)) {
+                switch presence {
+                case .absent: reconciled.sharedDirectoryMissing = true
+                case .unreadable: reconciled.sharedDirectoryUnreadable = true
+                case .present: break
+                }
             }
             if !snapshot.isLinked,
                SkillPathValidator.isValid(snapshot.directory),
@@ -250,6 +254,7 @@ public actor SkillsService {
             enriched.localContentHash = derived.localContentHash
             enriched.linkCheck = derived.linkCheck
             enriched.sharedDirectoryMissing = derived.sharedDirectoryMissing
+            enriched.sharedDirectoryUnreadable = derived.sharedDirectoryUnreadable
             return enriched
         }
     }
@@ -585,7 +590,10 @@ public actor SkillsService {
         // links into the shared root, Vibe Bar's unchanged copies, the
         // registry record — is removed exactly as for a present folder.
         try SkillPathValidator.validate(directoryName: skill.directory)
-        let backupURL: URL? = SkillFileSystem.kind(of: ssotDirectory(for: skill.directory)) == .missing
+        // Only a folder that definitely does not exist skips the backup; one
+        // that cannot be read goes through `createBackup`, which refuses, so
+        // nothing below runs and the row stays as it was.
+        let backupURL: URL? = SkillFileSystem.presence(of: ssotDirectory(for: skill.directory)) == .absent
             ? nil
             : try backups.createBackup(of: skill.directory, skill: skill)
         var removedByApp: [SkillAppTarget: Bool] = [:]

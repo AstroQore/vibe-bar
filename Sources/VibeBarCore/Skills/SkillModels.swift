@@ -420,6 +420,11 @@ public struct Skill: Codable, Hashable, Sendable, Identifiable {
     /// reload and omitted from `skills.json`; such a row can only be removed —
     /// there is nothing left to switch on, update, compare, or back up.
     public var sharedDirectoryMissing = false
+    /// An owned row whose folder in the shared root could not be looked at
+    /// (a permission or I/O error). Not "missing": it may well be there, so
+    /// every action keeps its usual rules — uninstall still backs up first
+    /// and refuses when it cannot. Derived on reload, never persisted.
+    public var sharedDirectoryUnreadable = false
 
     /// The shared copy's files no longer match what Vibe Bar recorded at
     /// install, adoption, update, or the last accept. Both hashes have to be

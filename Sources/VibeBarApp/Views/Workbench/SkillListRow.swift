@@ -390,6 +390,14 @@ struct SkillListRow: View, Equatable {
                     WorkbenchTag(title: L10n.Workbench.Library.missingSkillFile, tint: .orange, density: density)
                         .help(missingLine)
                 } else {
+                    if skill.sharedDirectoryUnreadable {
+                        // Not "missing": the folder may be there, so every
+                        // action keeps its rules and uninstall still backs up
+                        // first (and refuses when it cannot).
+                        WorkbenchTag(title: L10n.Workbench.Library.unreadable, tint: .orange,
+                                     systemImage: "exclamationmark.triangle.fill", density: density)
+                            .help(L10n.Workbench.Library.Error.ioFailure)
+                    }
                     nativeStateBadge
                     if skill.isLocallyModified {
                         modifiedBadge
