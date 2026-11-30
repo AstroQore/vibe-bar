@@ -16,6 +16,14 @@ public struct MemorySearchItem: Hashable, Sendable, Encodable {
     /// `pinned`, `hub`, `graph` (added by graph expansion).
     public let flags: [String]
     public let score: Double
+
+    /// The same item with another score.
+    func rescored(_ score: Double) -> MemorySearchItem {
+        MemorySearchItem(
+            id: id, title: title, path: path, kind: kind, scope: scope, status: status, heading: heading,
+            text: text, trust: trust, link: link, flags: flags, score: score
+        )
+    }
 }
 
 public struct MemorySearchResult: Sendable, Encodable {
@@ -39,6 +47,11 @@ public struct MemoryReadResult: Sendable, Encodable {
     public let truncated: Bool
     public let totalCharacters: Int
     public let supersededBy: [String]
+    /// Why the note was archived (`archived_reason`), when `memory.forget`
+    /// recorded one.
+    public var archivedReason: String? = nil
+    /// The note an archived note's content now lives in (`merged_into`).
+    public var mergedInto: String? = nil
 }
 
 public struct MemoryContextSection: Sendable, Encodable {
@@ -70,6 +83,34 @@ public struct MemoryReviewResult: Sendable, Encodable {
     public let entries: [MemoryReviewEntry]
     public let counts: [String: Int]
     public let omitted: Int
+    /// One line per category present in `entries`: the next action an agent
+    /// can take on it with the tools (`MemoryReviewEntry.Category.nextAction`).
+    public var next: [String: String] = [:]
+}
+
+extension MemoryReviewEntry.Category {
+    /// The next step for an entry of this category, in one short line. A
+    /// gardener agent acts on it without asking the owner.
+    public var nextAction: String {
+        switch self {
+        case .candidate:
+            "memory.verify with evidence promotes it; memory.forget with 'why' drops it."
+        case .conflict:
+            "keep the true side: memory.supersede the wrong one (several ids allowed) or memory.forget it."
+        case .stale:
+            "re-check, then memory.verify with evidence; pass volatility 'stable' for a record of what happened."
+        case .oversized:
+            "no tool splits a body (a maintenance script does); memory.rehome or memory.supersede if it is misfiled or outdated."
+        case .nonconforming:
+            "fix the named keys in Obsidian; memory.rehome sets scope and hub, memory.verify sets volatility."
+        case .duplicate:
+            "memory.supersede the copies with one current note (ids: [...]), or memory.forget with mergedInto."
+        case .proposal:
+            "optional: act on the suggestion or leave it."
+        case .pending:
+            "open the file in Obsidian; a candidate replacement is finished by memory.verify with evidence."
+        }
+    }
 }
 
 /// What a write tool did (§ 8: "answers with what it did … and why").
@@ -87,6 +128,11 @@ public struct MemoryWriteResult: Sendable, Encodable, Equatable {
         case incomplete
         case verified
         case archived
+        /// `memory.rehome` moved the note to another hub.
+        case rehomed
+        /// `memory.save` with kind `hub` and `replaceLead` replaced a hub's
+        /// lead paragraph.
+        case updated
     }
 
     public let action: Action
@@ -184,6 +230,8 @@ public enum MemoryFormatting {
     public static func text(_ result: MemoryReadResult) -> String {
         var header = "\(result.title) · \(result.kind ?? "note") · \(result.scope) · \(result.status) \(result.trust)"
         if !result.supersededBy.isEmpty { header += "\nsuperseded by \(result.supersededBy.joined(separator: ", "))" }
+        if let reason = result.archivedReason { header += "\narchived because: \(reason)" }
+        if let merged = result.mergedInto { header += "\nmerged into \(merged)" }
         var out = header + "\nid \(result.id) · \(result.link)"
         if let section = result.section { out += "\n§ " + section }
         out += "\n\n" + result.text
@@ -204,6 +252,11 @@ public enum MemoryFormatting {
             lines.append("- [\(entry.category.rawValue)] \(entry.title) (id \(entry.id)): \(entry.reason)\n  \(entry.link)")
         }
         if result.omitted > 0 { lines.append("-- \(result.omitted) more entr(ies) beyond 'limit'.") }
+        let shown = MemoryReviewEntry.Category.allCases.filter { category in result.entries.contains { $0.category == category } }
+        if !shown.isEmpty {
+            lines.append("Next:")
+            lines += shown.map { "  \($0.rawValue): \($0.nextAction)" }
+        }
         return lines.joined(separator: "\n")
     }
 

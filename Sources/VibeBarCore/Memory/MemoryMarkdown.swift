@@ -295,6 +295,52 @@ public enum MemoryMarkdown {
         return nil
     }
 
+    /// Whether any line of `text` opens or closes a fenced code block
+    /// (``` or ~~~, any length, any indentation). A hub lead is a short
+    /// paragraph, so `replaceLead` refuses such a line outright.
+    public static func containsFenceLine(_ text: String) -> Bool {
+        lines(text).contains(where: isFence)
+    }
+
+    /// Where a hub's lead paragraph sits: the lines strictly between its H1
+    /// (`h1Line`) and the line that opens its marked block (`beginLine`).
+    public struct HubLeadLocation: Equatable, Sendable {
+        public let h1Line: Int
+        public let beginLine: Int
+    }
+
+    /// The lead region of a hub body, or why it has none a tool may replace:
+    /// the first heading outside code must be the H1, the marked block must
+    /// follow it with its opening marker first on its line, and no heading
+    /// may sit between them (a region with sections is not a lead paragraph).
+    public static func hubLead(in body: String) -> Result<HubLeadLocation, MemoryVaultWriteError> {
+        let raw = body.components(separatedBy: "\n")
+        guard let location = locateManagedBlock(raw) else {
+            return .failure(MemoryVaultWriteError("the hub has no marked state block"))
+        }
+        let cleaned = lines(body)
+        var inFence = false
+        var h1: Int?
+        for index in 0..<location.beginLine {
+            let line = cleaned[index]
+            if isFence(line) { inFence.toggle(); continue }
+            guard !inFence, let parsed = heading(line) else { continue }
+            if h1 == nil, parsed.level == 1 {
+                h1 = index
+            } else {
+                return .failure(MemoryVaultWriteError(h1 == nil
+                    ? "the hub does not start with an H1 title"
+                    : "the text above the state block has its own headings, so it is not one lead paragraph"))
+            }
+        }
+        guard let h1 else { return .failure(MemoryVaultWriteError("the hub has no H1 title above its state block")) }
+        let beforeMarker = String(cleaned[location.beginLine].prefix(location.beginEnd - managedBlockBegin.count))
+        guard beforeMarker.trimmingCharacters(in: .whitespaces).isEmpty else {
+            return .failure(MemoryVaultWriteError("text shares a line with the state block's opening marker"))
+        }
+        return .success(HubLeadLocation(h1Line: h1, beginLine: location.beginLine))
+    }
+
     /// The text between the hub markers, when both are present in order
     /// outside code.
     public static func managedBlock(in body: String) -> String? {

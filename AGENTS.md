@@ -834,7 +834,7 @@ name>` within 64 characters — the test checks it.
 
 **The memory tools are their own surface.** `memory.context`,
 `memory.search`, `memory.read`, `memory.review` (read) and `memory.save`,
-`memory.verify`, `memory.supersede`, `memory.forget` (write) live in
+`memory.verify`, `memory.supersede`, `memory.forget`, `memory.rehome` (write) live in
 `Sources/VibeBarCore/Memory/MemoryMCPSurface.swift`, not in
 `MCPToolCatalog`: `MCPServer.memory` is set by `MCPController` when the app
 has a `MemoryController`, `tools/list` appends them, and `tools/call`
@@ -1335,7 +1335,13 @@ capture against § 8 before committing it — a screenshot is source content.
   `<domain>/notes/<yyyy>/<file>.md`, or a new hub `hubs/<slug>.md` or
   `<domain>/hubs/<slug>.md` (`memory.save` with kind `hub`, refused when any
   note already has that basename), each created with
-  `renamex_np(RENAME_EXCL)` so it can never replace a file; front-matter keys of an existing note a tool
+  `renamex_np(RENAME_EXCL)` so it can never replace a file; the lead
+  paragraph of an existing hub directly under `hubs/` or `<domain>/hubs/`
+  (`memory.save` with kind `hub` and `replaceLead`: only the text between its
+  H1 and its marked block is replaced, the previous lead is appended under a
+  closing `## History` section so nothing is lost, `updated` is the one
+  front-matter key touched, and the same secret, marker and cross-domain
+  guards as a save apply); front-matter keys of an existing note a tool
   call named (never in a cold folder or `_system/`), rewritten by changing
   only the named keys of the copy read just before the write; the marked
   block of a hub under `hubs/`, `<domain>/hubs/` or `user/preferences.md`,
@@ -1366,7 +1372,8 @@ capture against § 8 before committing it — a screenshot is source content.
   `why` or `evidence`) follow the same boundary: `memory.save`,
   `memory.supersede` and `memory.verify` refuse, naming the link, when one
   points into a domain the note is not in (`MemoryWriteSafetyTests`). A
-  replacement is created as `candidate`, the old note marked `superseded`,
+  replacement is created as `candidate`, the old note (each old note, when
+  `memory.supersede` merges several of one domain) marked `superseded`,
   then the replacement promoted, so a failed step never leaves two active
   notes; the answer is then `incomplete` and says what is on disk.
 

@@ -58,6 +58,13 @@ public enum MemoryRetrievalOptions {
     static let contextDomainTopRanks = 3
     /// Score multiplier for the cwd's own domain in `memory.context`.
     static let contextDomainPreference = 1.5
+    /// `memory.context` with a cwd project: a note of that project (its
+    /// scope, an `entities` link to its hub, or the hub itself) is lifted,
+    /// and a note or hub of another project lowered, so a lexical hit in
+    /// another project's title (a task saying "bug" meeting a hub called
+    /// "Debug Agent") never outranks the cwd's own project.
+    static let contextProjectPreference = 2.0
+    static let contextOtherProjectPenalty = 0.5
 }
 
 extension MemoryEngine {
@@ -410,9 +417,13 @@ extension MemoryEngine {
         }
         addSection("Preferences", preferences, share: 0.35)
 
-        // The project hub's state block.
+        // The project hub's state block. A block longer than the section's
+        // share is cut at a line with a pointer to the hub, never dropped:
+        // dropping it left the task section, led by other projects' hits,
+        // as the only project context.
         if let hub {
-            addSection("Project", [item(record: hub, chunk: hubChunk(hub), score: 1)], share: 0.25)
+            let cap = min(remaining, max(0, Int(Double(maxChars) * 0.25)))
+            addSection("Project", [fittedHubItem(hub, maxChars: cap)], share: 0.25)
         }
 
         // Open workstreams, from the project's own domain only.
@@ -436,9 +447,11 @@ extension MemoryEngine {
             // Each item's domain comes from its own record, so a note missing
             // from any precomputed set can never pass as "no domain".
             var domains: [String: String?] = [:]
+            var rankedRecords: [String: MemoryNoteRecord] = [:]
             for item in ranked where domains[item.path] == nil {
                 guard let record = index.record(path: item.path) else { continue }
                 domains[item.path] = .some(record.domain)
+                rankedRecords[item.path] = record
             }
             ranked = ranked.enumerated().compactMap { position, item -> MemorySearchItem? in
                 // Not in the index any more: nothing to attribute, drop it.
@@ -450,11 +463,22 @@ extension MemoryEngine {
             if let projectDomain {
                 ranked = ranked.map { item in
                     guard (domains[item.path] ?? nil) == projectDomain else { return item }
-                    return MemorySearchItem(
-                        id: item.id, title: item.title, path: item.path, kind: item.kind, scope: item.scope,
-                        status: item.status, heading: item.heading, text: item.text, trust: item.trust,
-                        link: item.link, flags: item.flags, score: item.score * MemoryRetrievalOptions.contextDomainPreference
-                    )
+                    return item.rescored(item.score * MemoryRetrievalOptions.contextDomainPreference)
+                }
+                .sorted { $0.score > $1.score }
+            }
+            if let hub, let slug {
+                ranked = ranked.map { item in
+                    guard let record = rankedRecords[item.path] else { return item }
+                    let factor: Double
+                    if Self.belongs(record, toProject: slug, hub: hub) {
+                        factor = MemoryRetrievalOptions.contextProjectPreference
+                    } else if record.isHub || (record.scopeValue.prefix == .project && record.scopeValue.slug != nil) {
+                        factor = MemoryRetrievalOptions.contextOtherProjectPenalty
+                    } else {
+                        return item
+                    }
+                    return item.rescored(item.score * factor)
                 }
                 .sorted { $0.score > $1.score }
             }
@@ -465,6 +489,40 @@ extension MemoryEngine {
         return MemoryContextResult(project: hub?.basename, sections: sections, omitted: omitted, notice: nil)
     }
 
+    /// A note of the project whose hub is `hub` (slug `slug`): the hub
+    /// itself, a note scoped to it, or one linking it in `entities`.
+    static func belongs(_ record: MemoryNoteRecord, toProject slug: String, hub: MemoryNoteRecord) -> Bool {
+        let key = MemoryMarkdown.linkKey(slug)
+        return record.path == hub.path || record.scopeValue.slug.map(MemoryMarkdown.linkKey) == key
+            || record.entityKeys.contains(key)
+    }
+
+    /// The hub's context item within `maxChars`: the whole state block when
+    /// it fits, otherwise the block cut at a line boundary with a pointer to
+    /// the hub. Only a budget too small for the item's header leaves it out.
+    func fittedHubItem(_ hub: MemoryNoteRecord, maxChars: Int) -> MemorySearchItem {
+        let chunk = hubChunk(hub)
+        let whole = item(record: hub, chunk: chunk, score: 1)
+        guard MemoryFormatting.text(whole).count + 2 > maxChars else { return whole }
+        let pointer = continuation(hub)
+        let overhead = MemoryFormatting.text(item(record: hub, chunk: MemoryChunk(ordinal: chunk.ordinal, heading: chunk.heading, text: ""), score: 1)).count + 2
+        let room = maxChars - overhead - pointer.count
+        var kept: [String] = []
+        var used = 0
+        for line in chunk.text.components(separatedBy: "\n") {
+            let cost = line.count + (kept.isEmpty ? 0 : 1)
+            guard used + cost <= room || kept.isEmpty else { break }
+            kept.append(line)
+            used += cost
+        }
+        if used > room, let first = kept.first {
+            kept = [String(first.prefix(max(0, room - 1))) + "…"]
+        }
+        while let last = kept.last, last.trimmingCharacters(in: .whitespaces).isEmpty { kept.removeLast() }
+        let text = kept.joined(separator: "\n") + pointer
+        return item(record: hub, chunk: MemoryChunk(ordinal: chunk.ordinal, heading: chunk.heading, text: text), score: 1)
+    }
+
     // MARK: memory.read
 
     public static let defaultReadMaxChars = 12_000
@@ -473,7 +531,11 @@ extension MemoryEngine {
         guard let record = record(handle: handle),
               let text = try? files.read(record.path)
         else { return nil }
-        let body = MemoryNoteDocument(text: text).body
+        let document = MemoryNoteDocument(text: text)
+        let body = document.body
+        // What memory.forget recorded about an archived note (§ 8).
+        let archivedReason = document.string(MemoryEngine.archivedReasonKey).flatMap { $0.isEmpty ? nil : $0 }
+        let mergedInto = document.string(MemoryEngine.mergedIntoKey).flatMap { $0.isEmpty ? nil : $0 }
         var content = body.trimmingCharacters(in: .whitespacesAndNewlines)
         var sectionName: String?
         if let section, !section.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -485,7 +547,8 @@ extension MemoryEngine {
                     trust: MemoryFormatting.trust(for: record, clock: clock).tag,
                     link: link(record.path), section: section,
                     text: "No section named '\(section)'. Sections: " + (headings.isEmpty ? "none" : headings.joined(separator: ", ")),
-                    truncated: false, totalCharacters: 0, supersededBy: record.supersededBy
+                    truncated: false, totalCharacters: 0, supersededBy: record.supersededBy,
+                    archivedReason: archivedReason, mergedInto: mergedInto
                 )
             }
             content = found
@@ -507,7 +570,8 @@ extension MemoryEngine {
             scope: record.scope, status: record.status,
             trust: MemoryFormatting.trust(for: record, clock: clock).tag,
             link: link(record.path), section: sectionName, text: content,
-            truncated: truncated, totalCharacters: total, supersededBy: record.supersededBy
+            truncated: truncated, totalCharacters: total, supersededBy: record.supersededBy,
+            archivedReason: archivedReason, mergedInto: mergedInto
         )
     }
 }
