@@ -338,10 +338,11 @@ final class AgentLibraryManagerModel: ObservableObject {
         case .unsupportedTOML: L10n.Workbench.Library.Error.unsupportedTOML
         case .ambiguousDefinition: L10n.Workbench.Library.Error.ambiguousDefinition
         case .invalidReceipt: L10n.Workbench.Library.Error.invalidReceipt
-        case .targetBusy: LibraryResourceCopy.errorTargetBusy
-        case .stillShared: LibraryResourceCopy.errorStillShared
-        case .confirmationMismatch: LibraryResourceCopy.errorConfirmationMismatch
-        case .corruptMarkers: LibraryResourceCopy.errorCorruptMarkers
+        case .targetBusy: L10n.Workbench.Library.Error.targetBusy
+        case .stillShared: L10n.Workbench.Library.Error.stillShared
+        case .confirmationMismatch: L10n.Workbench.Library.Error.confirmationMismatch
+        case .corruptMarkers: L10n.Workbench.Library.Error.corruptMarkers
+        case .renderedTooLarge: L10n.Workbench.Library.Error.renderedTooLarge
         }
     }
 }

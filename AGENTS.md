@@ -432,6 +432,7 @@ Vibe Bar persists derived data under the user's **real** home directory:
 │   ├── device_id     (random per-Mac id for the § 12 generator rule)
 │   └── <vault id>/   (index.sqlite3, usage.sqlite3, state.json)
 ├── model_usage.json            (model layer's daily counts and last error category, § 7)
+├── session_insights.json       (session intelligence: per-purpose daily counts, work-category verdicts, accepted/ignored project suggestions, announced turns, § 7)
 └── mcp.sock          (socket, 0600, only while the app runs — see § 5.1)
 ```
 
@@ -1434,9 +1435,8 @@ capture against § 8 before committing it — a screenshot is source content.
   subagent folders, Gemini CLI's commands and Antigravity are not written:
   they could not be confirmed against the installed agents. Codex's retired
   `~/.codex/prompts/` is listed read-only. In the Workbench these share one
-  sidebar row, *Agents & commands* (`LibraryResourcesPage`); its strings wait
-  in `LibraryResourceCopy` (English and Simplified Chinese) until the
-  catalogue ships their keys.
+  sidebar row, *Agents & commands* (`LibraryResourcesPage`); its strings are
+  the catalogue's `workbench.library.*` keys.
 
   **Hooks** run shell commands an agent starts on its own, so their write
   path is the narrowest in the Library. The only files are
@@ -1726,6 +1726,87 @@ capture against § 8 before committing it — a screenshot is source content.
     `DecisionModelAdapter` extension point and nothing more. The generative
     fallback approximates the three decision primitives and always reports
     `calibrated == false`.
+  - *Applications (session intelligence).* Code owns every flow; the model
+    gives only small, narrow judgements the rules could not settle, and
+    every application works — sending nothing — while the model layer is
+    off or its data class is not permitted. Each has one `InsightPurpose`
+    (the `ModelCallPurpose.purpose` the gateway counts and logs), a data
+    class fixed in code, and its own switch in `ModelInsightSettings`
+    (`modelEndpoints.insights`, all off by default, shown under Settings →
+    Models):
+
+    | Purpose | Feature | Data class | Model question | Without the model |
+    | --- | --- | --- | --- | --- |
+    | `insights.sessionStatus` | "Waiting for me" status (Sessions page) and turn-end notifications | `sessionExcerpt` | One Choice per session — waiting for the user or finished — over the last ≤ 600 characters of the agent's last message, asked only when the structure cannot tell | Structural rules (write age, last turn status, pending calls, last failed action, a trailing question mark); an undecided turn shows as "uncertain" |
+    | `insights.workCategory` | Work category per session and spend by category (Sessions page, "Work mix") | `metadataOnly` | One Choice over a fixed set of seven categories, from title, project folder name, branch and action counts, batched | Title / branch keywords and action shape, marked "estimated" |
+    | `insights.skillOverlap` | Skill diagnostics (Skills page, read-only) | `metadataOnly` | One Noul per skill pair whose descriptions share words — "could an agent confuse these" | Usage counts from `session_activity.sqlite3`, description length, trigger wording, word overlap |
+    | `insights.projectAttribution` | Project suggestions for sessions outside projects | `metadataOnly` | One Choice among ≤ 8 candidate project folders plus "none", from title and paths used (home written `~`) | Paths inside a known project, project name in the title or first prompt |
+    | `memory.judge` | `MemoryJudge` for the memory engine (`ModelGatewayMemoryJudge`) | `memoryNote` | classify, relate, rerank, domain check | `MemoryRuleJudge` |
+    | `memory.embed` | `MemoryEmbedder` | `memoryNote` | — no configured protocol offers embeddings, so `ModelGatewayMemoryEmbedder` reports unsupported and is not installed; it never fabricates a vector | lexical and graph stages |
+
+    Every application asks through `InsightModelClient`, which checks, before
+    the gateway sees anything: the application's switch, a per-purpose daily
+    cap (`dailyRequestLimitPerPurpose`, default 40, on top of the gateway's
+    budgets), a ten-minute cool-down after a failure (a rate limit's
+    `retryAfter` when longer) — never a retry — and the gateway's own
+    `availability`, which sends nothing. Requests are batched (8–10
+    sessions per request), excerpts go through `InsightText.excerpt`
+    (`VisibleSecretRedactor`, `EmailMasker`, `SafeLog.sanitize`, home as
+    `~`, cut to a fixed length) — and `InsightModelClient` rewrites every
+    string of every request once more with `InsightText.redactingHomePaths`
+    (the real home in every spelling — as given, symlink-resolved, under
+    `/System/Volumes/Data` or `/private` — becomes `~` at path boundaries
+    only; any other `Users/<name>` or `home/<name>` path component, under
+    whatever prefix, becomes `<user>`), so no caller can
+    send a home path by forgetting a parameter — and nothing a request carried or a model
+    answered is written down: `~/.vibebar/session_insights.json`
+    (`SessionInsightStore`, through `VibeBarLocalStore`) holds per-purpose
+    counts, category verdicts keyed by provider and session id with the log
+    fingerprint they were made for (a session is judged again only when its
+    log changes), the user's accepted or ignored project suggestions, and
+    which turn of which session was already announced. It goes through
+    `LastGoodStateFile` (`.bak`, `.bad-<UTC>`; a file that is there but
+    unreadable is unknown and never written over) and is flushed
+    synchronously on quit. An accepted
+    suggestion only changes how Vibe Bar groups the session
+    (`SessionProjectlessSignals.assignedProjects`); no agent file is ever
+    touched. Every threshold is in `InsightConfidence`: a model answer
+    below `modelAnswer` keeps the rule's result, and anything under
+    `display` is shown as "uncertain", never as a conclusion. Judgements run
+    in Core actors (`SessionAttentionEvaluator`, `SessionWorkCategoryEvaluator`,
+    `ProjectAttributionRunner`, `SkillDiagnosticsRunner`) driven by
+    `SessionInsightsController`; a view only reads published results. Turn-end
+    notifications (own switch, off by default) reuse quota alerts'
+    notification permission, fire once per turn on a move from running to
+    waiting, and are suppressed only while the app is active, the Workbench
+    window is on screen, its Sessions page is shown and shows that session
+    (`SessionViewing`). With notifications on, the shared session index joins
+    the coordinator's existing budgeted background passes as the
+    `notifications` consumer (a bounded recent pass every two minutes,
+    discovery every ten), so new sessions are found without a page open; the
+    tracked set (≤ 40 recent Claude Code / Codex sessions) is stat-ed every
+    15 s and parsed only when a log goes idle with new content. The Sessions
+    page's counts and *Waiting for me* group cover the page's rows only
+    (`SessionStatusPassPlan`, `SessionAttentionBoard`; an empty result
+    publishes an empty board), while a shown Sessions page's recent rows
+    also feed the notification gate. Work categories re-run, debounced, when
+    the list's structure stats fill in, judging only new or changed sessions
+    (`WorkCategoryCoverage`) — plus, once the model is available again
+    (any model-layer change, or a cool-down ending), the ones it so far only
+    estimated by rule. Each pass kind holds an `InsightPassTicket`: an empty
+    result clears its card and outdates earlier passes, a user's answer to
+    a project suggestion is written synchronously and outdates the
+    suggestion pass, and turning notifications off outdates the status pass
+    so nothing is announced or recorded afterwards
+    (`SessionTurnAnnouncements`). The status filter applies to every row by
+    its own status, showing a match's ancestors dimmed as context
+    (`SessionStatusFilterProjection`). Skill usage counts only the
+    window's days (`SkillUsageFacts.from(_:windowDays:since:)`), pages
+    through the window up to a ceiling, and a scan cut short says how far
+    back it actually reached. `memory.judge` serves agents' MCP memory
+    calls (`memory.search`, `memory.context`, `memory.save`) too, under the
+    same daily cap, cool-down and gateway budgets; past them the rule judge
+    answers without an error.
   - *No MCP surface.* No MCP tool reaches the gateway. Widening what is sent
     (a new data class, a new caller, a new kind of content) widens the
     READMEs' privacy section in the same change.
@@ -1967,10 +2048,10 @@ display names). The mapping from a harness onto the quota axis —
 | Muse          | Meta AI    | `~/Library/Caches/ConversationCache/hatch-*.json` (Muse.app) — sessions only; the UUID-named files beside them are Meta AI.app's |
 | Devin         | Cognition  | `~/.local/share/devin/cli/sessions.db` — one database for every session of the `devin` CLI and the Devin app |
 | Mistral Vibe  | Mistral AI | `~/.vibe/logs/session/session_<utc>_<id8>/{meta.json,messages.jsonl}`, sub-agents under `agents/`; Vibe 3.1's unified store `~/.vibe/logs/session/unified/<id>/` (sessions only — the cost scan still reads the legacy `meta.json` totals) |
-| DeepSeek Harness | DeepSeek (session-only) | `~/.dsh/sessions/<cwd>/<id>/session[.v<N>].jsonl[.zstd]` (`dsh` CLI and app) |
-| OpenCode      | OpenCode (session-only) | `~/.local/share/opencode/opencode.db`, one row per session |
-| WorkBuddy     | Tencent (session-only) | `~/.workbuddy{,-ai}/workbuddy.db` rows and `projects/**/<id>.jsonl` logs |
-| CodeBuddy Code | Tencent (session-only) | `~/.codebuddy/projects/**/<id>.jsonl` (same `WorkBuddySessionAdapter`) |
+| DeepSeek Harness | DeepSeek (no tracked quota) | `~/.dsh/sessions/<cwd>/<id>/session[.v<N>].jsonl[.zstd]` (`dsh` CLI and app) |
+| OpenCode      | OpenCode (no tracked quota) | `~/.local/share/opencode/opencode.db`, one row per session |
+| WorkBuddy     | Tencent (no tracked quota) | `~/.workbuddy{,-ai}/workbuddy.db` rows and `projects/**/<id>.jsonl` logs |
+| CodeBuddy Code | Tencent (no tracked quota) | `~/.codebuddy/projects/**/<id>.jsonl` (same `WorkBuddySessionAdapter`) |
 
 Consequences worth stating out loud:
 
@@ -2008,18 +2089,37 @@ Sessions page; "Delete" is § 5's read-only rule.
 | Muse Code     | ✅ `model_completed.model`         | ✅ local logs, API rates  | ✅ `MuseSessionAdapter`, read-only | ❌ the CLI indexes and locks it |
 | Muse          | ❌ never recorded locally          | ❌ no tokens in the cache | ✅ `MuseAgentSessionAdapter`, read-only | ❌ the app's own cache |
 | Devin         | ✅ `metadata.generation_model`     | ✅ per response, by model | ✅ `DevinSessionAdapter`, read-only | ❌ rows in another app's live database |
-| Mistral Vibe  | ⚠️ the session's last model only   | ⚠️ per session (no per-turn usage in the log), dated at its start, API rates; unified-store sessions not costed yet | ✅ `MistralVibeSessionAdapter` (legacy + unified), read-only | ❌ |
-| DeepSeek Harness | ✅ the reply's own response     | ❌ not scanned (kit reports per-reply tokens) | ✅ `DeepSeekHarnessSessionAdapter`, read-only | ❌ a running `dsh` holds `session.lock` |
-| OpenCode      | ✅ per message                     | ❌ not scanned (kit reports per-message tokens) | ✅ `OpenCodeSessionAdapter`, read-only | ❌ rows in a live database |
-| WorkBuddy / CodeBuddy Code | ⚠️ logs only, mapping unverified | ❌ not scanned (kit reports log tokens) | ✅ `WorkBuddySessionAdapter`, read-only | ❌ |
+| Mistral Vibe  | ⚠️ the session's last model only   | ⚠️ per session (no per-turn usage in the log), dated at its start, API rates; a unified-store session (`unified/<id>`) is its own source, replacing its legacy copy, and stays unpriced without a model id | ✅ `MistralVibeSessionAdapter` (legacy + unified), read-only | ❌ |
+| DeepSeek Harness | ✅ the reply's own response     | ✅ per reply (kit `tokenUsage`), priced by model | ✅ `DeepSeekHarnessSessionAdapter`, read-only | ❌ a running `dsh` holds `session.lock` |
+| OpenCode      | ✅ per message                     | ✅ per message, priced by provider + model | ✅ `OpenCodeSessionAdapter`, read-only | ❌ rows in a live database |
+| WorkBuddy / CodeBuddy Code | ⚠️ logs only, mapping unverified | ⚠️ per reply from the logs, **not verified against real data**; implausible shapes skipped | ✅ `WorkBuddySessionAdapter`, read-only | ❌ |
 
-**Session-only harnesses.** DeepSeek Harness, OpenCode, WorkBuddy and
-CodeBuddy Code (agent-session-kit 0.14) have sessions and a maker but no
-`ToolType`: they run whatever model or plan the user points them at, so
-`Harness.quotaTool` is `nil` for them (`isSessionOnly`) and `company` with
-it. `companyName` still names the maker (DeepSeek, OpenCode, Tencent). They
-appear on the Sessions page and in `sessions.*`, never on a quota, usage or
-cost surface; the ledger's harness filter narrows them to no tool. Their mark
+**Harnesses without a tracked quota.** DeepSeek Harness, OpenCode, WorkBuddy
+and CodeBuddy Code (agent-session-kit 0.14) have sessions and a maker but no
+quota `ToolType`: they run whatever model or plan the user points them at, so
+`Harness.quotaTool` is `nil` for them (`hasQuota == false`) and `company`
+with it. `companyName` still names the maker (DeepSeek, OpenCode, Tencent).
+Their usage lives in the ledger under `ToolType.noQuotaHarness`
+(`Harness.ledgerTool`), which is **not a provider**: `isQuotaProvider` is
+false, so it is off `quotaProviderCases`, the Misc page, the dedicated
+cards, `costAwareProviders` (cost cards and `cost.*`), status pages, the
+MCP `tools` enum and `UsageProviderStat.mergedByCompany` (`groupBy:
+provider`, the company mix). Every usage surface — the Usage page, its
+filters, trend splits and rankings, `usage.*` — shows the rows under their
+harness names. `CostUsageScanner.scanNoQuotaHarnesses` reads them through
+the kit's `SessionUsageReporting.tokenUsage`, one ledger source per session
+(`noQuotaHarnessSourceKey`), with `scanCoverage`, `DiscoveryOutcome` (each
+existing root must list) and `noQuotaHarnessParserVersion`. A row's model is
+`<provider>/<model>` as the store recorded them
+(`noQuotaHarnessModelLabel`) and is priced by
+`CostUsagePricing.noQuotaHarnessPricing`: a first-party provider with a
+table is looked up there only, a first party without one (DeepSeek,
+MiniMax, Qwen, …) stays unpriced, a gateway prefix is peeled down to the
+model id's family; nothing else is priced. WorkBuddy's token mapping is
+unverified (no real session on the development machine): a reply whose raw
+`providerData.usage` does not add up (`workBuddyUsageIsPlausible`) is not
+counted. Cursor's agent transcripts carry no tokens and stay without usage.
+Their mark
 is OpenCode's own (`ProviderIcon-opencodego`) for OpenCode and an SF Symbol
 placeholder for the rest (`Harness.placeholderSystemImage`), tinted by
 `Theme.harnessAccent`. A child row the kit marks `subagent:<parent id>`
@@ -2326,7 +2426,7 @@ AstroQore/vibe-bar-i18n                 ← the only place a string is written
   implementations/swift/                ← VibeBarLocalization: L10n + .lproj, generated, committed
           │  pinned by tag
           ▼
-Package.swift  .package(url: ".../vibe-bar-i18n.git", exact: "0.31.0")
+Package.swift  .package(url: ".../vibe-bar-i18n.git", exact: "0.32.0")
 Sources/VibeBarCore  imports and re-exports VibeBarLocalization (AppLocalization.swift)
 Scripts/build_app.sh copies vibe-bar-i18n_VibeBarLocalization.bundle into Vibe Bar.app
 ```
@@ -2864,6 +2964,104 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
   the one date that does not move as the session grows. Dated at its
   last save, a session that crossed midnight moved days and the cost
   history's max-merge kept both.
+- **A folded Mistral Vibe day keeps moving.** A session is one event
+  dated at its start that grows while it runs, so the ledger keeps each
+  session's share of a folded day (`usage_source_rollups`, for
+  `UsageEventLedger.foldedSourceTools`) and moves the rollup by the
+  difference on every re-read. A `meta.json` that is valid but has no
+  totals yet, no date, or a start before the retention cutoff is
+  `.unusable`: nothing is emitted, so the session's rows stay.
+- **Codex counts `token_usage_record`, priced at the thread's tier.** A
+  response with a usage record is counted from it, one per `response_id`
+  (a response whose record has no `token_count` after it — a turn that
+  ended, a compaction — was missed); a `token_count` no record reports
+  (same input / cached / output) still counts, so rollouts that record
+  only some turns lose nothing (`codexMergeUsage`). In a rollout that
+  records usage, a `token_count` written before the file's first
+  `task_started` is the state a resumed thread carried in and is dropped
+  before any pairing, so it can never take a later response's record. The tier is the thread's own:
+  `thread_settings_applied.thread_settings.service_tier`, then
+  `turn_context`, then a per-request field. A request no line names a
+  tier for is stored with no tier (undetermined) and priced at the
+  standard tier — `config.toml` is never consulted for history.
+- **Claude.** Cache writes are split by lifetime
+  (`usage.cache_creation.ephemeral_5m_input_tokens` /
+  `ephemeral_1h_input_tokens`); a one-hour write is billed at twice the
+  input rate, a five-minute one at the table's `cacheCreation`; a log
+  with only the total is all five-minute. One response is one
+  (message id, request id) across sessions — a resumed, forked or
+  compacted session repeats the messages it carried over — so the ledger
+  key has no session in it (`claudeDedupeKey`, preference order unchanged)
+  and old rows were re-keyed in place (`claude_message_key_v1`).
+- **Long-context tiers bill the whole request.** Claude, Gemini and
+  Grok rows with a `thresholdTokens` move every component to the
+  above-threshold rates once the request's whole prompt (fresh input,
+  cache reads and writes) is over it (`CostUsagePricing.isLongContext`),
+  as Codex already did — not only the tokens past it.
+- **AntiGravity is priced from the real lists.** Its label (`Gemini 3.8
+  Flash (High)`) names a Gemini or Claude row once the effort suffix is
+  dropped (`antigravityPricing(for:)`); a model no list knows stays
+  unpriced. Its databases are read through `LiveSQLiteReader` (read-only,
+  replaying but never checkpointing the `-wal`) and fingerprinted with
+  their `-wal`, so turns not yet checkpointed count.
+- **Gemini CLI's two sources.** Chat files are authoritative; a telemetry
+  request whose `session.id` a chat file holds is dropped, and the set of
+  covered sessions is folded into the telemetry batch's fingerprint
+  (`geminiTelemetryFingerprint`), so a chat file that appears later
+  re-ingests the unchanged log. The covered set is kept in Gemini's scan
+  cache (`coveredSessions`) and only grows: a chat file that is deleted
+  keeps its ledger rows, so its sessions' telemetry is not counted again.
+  Gemini reports `scanCoverage` too, and its chat discovery feeds
+  `DiscoveryOutcome`.
+- **Request status.** `usage_events.status` is `succeeded` / `failed` /
+  NULL (unknown), set only where the log says: Grok's
+  `turn_completed` with `stop_reason: "error"` (failed, no usage) and its
+  counted turns; Claude's `isApiErrorMessage` (failed) and its counted
+  responses. Codex logs no request failure (`turn_aborted` is a user
+  interruption), so it and the rest stay unknown. A failed request has
+  no tokens and costs 0; it is left out of every total and request
+  count, reported as `UsageSummaryMetrics.failedRequests` (detail rows
+  plus the rollups' `failed` column, so folding keeps the count), and
+  listed with `UsageQueryFilter.statuses` (`statuses` on the MCP usage
+  tools) — individually only inside the detail window. `statuses` narrows
+  only the listed rows (`requestPage`, the export) and `failedRequests`
+  (0 when it leaves `failed` out); every total, breakdown and trend counts
+  the requests that did not fail whatever it says. The Usage page's "Failed
+  only" switch lists them, marked in red, and says how many more sit on
+  folded days (`UsageLedgerDashboardFacts.failed`, `Hero.failedRequests`). A pricing
+  revision that prices a folded Mistral Vibe share moves its rollup by
+  the same amount, so a later re-read subtracts what the rollup holds.
+  `VIBEBAR_TEST_IGNORE_PRICING_CACHE=1` (debug builds) runs the tests as
+  a machine without a refreshed pricing cache does — the way CI runs;
+  a test that needs a model the bundled `pricing.json` lacks pins its
+  rates with `PricingResolver.testOverride`.
+- **Second-batch markers.** Ledger: `mistral_vibe_folded_share_v1`
+  (rebuilds Mistral rollups to learn the shares), `devin_session_key_v1`,
+  `gemini_dual_source_v1`, `codex_usage_record_v1`,
+  `request_status_v1:grok`, `claude_message_key_v1`, and
+  `pricing_rules_v2` (forgets the pricing revision so every row is
+  repriced once). Scan cache: `codexParserVersion` 2, `grokParserVersion`
+  2, `claudeParserVersion` 1. `cost_history.json`
+  `historyCorrectionVersion` 5 queues Codex, Claude, AntiGravity and
+  Gemini CLI for a recent-day replacement on their first complete scan
+  (Claude and Gemini now report `scanCoverage`; Claude's projects
+  discovery feeds `DiscoveryOutcome` like the others).
+- **Third-batch markers.** Ledger: `codex_record_tier_v1` (a usage
+  record takes the tier its paired `token_count` named;
+  `codexParserVersion` 3) and the `usage_daily_rollups.cache_creation_1h`
+  column (added with the other columns after every table rebuild), which
+  keeps a folded Claude day's one-hour writes for a later repricing. Scan
+  cache: `noQuotaHarnessParserVersion` 1. A session read with nothing
+  left to count still sends its batch under the session's own source
+  (`noQuotaHarnessSourceKey`, `mistralVibeUnifiedSourceKey`), so its old
+  rows are replaced by nothing. A Mistral Vibe legacy session is skipped
+  only once its `unified/<id>` copy was read this pass (the unified
+  sessions are read first); its old rows are then cleared once by an empty
+  batch under `mistralVibeSupersededFingerprint`. A unified copy that is
+  found but not read — no fingerprint, or no running total in its
+  snapshot — leaves the legacy copy counted and the pass incomplete.
+  Remote: an AntiGravity fact's `output` (field 3) already includes its
+  `reasoning` and `tool` parts, so `RemoteUsageLedger` counts it once.
 - **Corrections of this release, and their markers.** Scan cache:
   `grokParserVersion` and `mistralVibeParserVersion` (both in the
   per-tool `parserVersion` slot) and `antigravityDBParserVersion` 4

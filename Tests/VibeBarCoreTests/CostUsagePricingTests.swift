@@ -72,8 +72,9 @@ final class CostUsagePricingTests: XCTestCase {
     }
 
     func testClaudeSonnet4TieredPricing() {
-        // claude-sonnet-4-20250514: input $3/MTok up to 200k threshold, $6/MTok above
-        // 300k input → 200k * 3e-6 + 100k * 6e-6 = 0.6 + 0.6 = 1.2
+        // claude-sonnet-4-20250514: input $3/MTok, $6/MTok once the prompt is
+        // over 200k. Anthropic bills such a request whole at the higher rate:
+        // 300k input → 300k * 6e-6 = 1.8
         let cost = CostUsagePricing.claudeCostUSD(
             model: "claude-sonnet-4-20250514",
             inputTokens: 300_000,
@@ -81,7 +82,7 @@ final class CostUsagePricingTests: XCTestCase {
             cacheCreationInputTokens: 0,
             outputTokens: 0
         )
-        XCTAssertEqual(cost ?? -1, 1.2, accuracy: 0.01)
+        XCTAssertEqual(cost ?? -1, 1.8, accuracy: 0.01)
     }
 
     func testClaudeSonnet46UsesStandardPricingAcrossLongContext() {

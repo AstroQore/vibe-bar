@@ -351,11 +351,13 @@ public struct MCPUsageFiltersDTO: Codable, Equatable, Sendable {
     public let tools: [String]?
     public let harnesses: [String]?
     public let models: [String]?
+    public let statuses: [String]?
 
-    public init(tools: [String]?, harnesses: [String]?, models: [String]?) {
+    public init(tools: [String]?, harnesses: [String]?, models: [String]?, statuses: [String]? = nil) {
         self.tools = tools
         self.harnesses = harnesses
         self.models = models
+        self.statuses = statuses
     }
 }
 
@@ -390,6 +392,10 @@ public struct MCPUsageSummaryDTO: Codable, Equatable, Sendable {
     /// Requests whose model had no usable price. They add `0` to the cost, so
     /// a non-zero count here means the total is a floor, not a total.
     public let unpricedRequests: Int
+    /// Requests the harness logged as failed. Never part of `requests` or
+    /// of any token or cost figure; filter by `statuses: ['failed']` to list
+    /// them.
+    public let failedRequests: Int
     public let costMicros: Int64?
     public let costUSD: Double?
     public let freshInputTokens: Int64
@@ -414,6 +420,7 @@ public struct MCPUsageSummaryDTO: Codable, Equatable, Sendable {
         self.filters = filters
         self.requests = metrics.requests
         self.unpricedRequests = metrics.unpricedRequests
+        self.failedRequests = metrics.failedRequests
         self.costMicros = metrics.costMicros
         self.costUSD = metrics.costMicros.map(MCPMoney.usd)
         self.freshInputTokens = metrics.freshInput
@@ -503,8 +510,12 @@ public struct MCPUsageRequestRowDTO: Codable, Equatable, Sendable {
     public let firstTokenMs: Int64?
     /// `outputTokens / durationMs`, absent below 500 ms or without output.
     public let outputTokensPerSecond: Double?
+    /// `succeeded` / `failed` when the harness's log says how the request
+    /// ended; absent when it does not.
+    public let status: String?
 
     public init(row: UsageRequestRow) {
+        self.status = row.status?.rawValue
         self.id = row.id
         self.date = row.date
         self.tool = row.tool.rawValue

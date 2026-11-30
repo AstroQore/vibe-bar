@@ -7,7 +7,7 @@ extension SessionProvider {
     /// is also a tool Vibe Bar tracks usage for takes its brand badge,
     /// accent, and name from that one table rather than a second one here.
     ///
-    /// `nil` for a session-only provider (DeepSeek Harness, OpenCode,
+    /// `nil` for a provider without a tracked quota (DeepSeek Harness, OpenCode,
     /// WorkBuddy): Vibe Bar tracks no quota for it, so its tint comes from
     /// `Theme.harnessAccent` instead.
     var tool: ToolType? {
@@ -107,8 +107,11 @@ struct SessionManagerPage: View {
                 .padding(.bottom, density.popoverPaddingV / 2)
             WorkbenchColumnDivider(axis: .horizontal)
             HStack(spacing: 0) {
-                SessionListView(density: density, controller: controller, list: controller.list)
-                    .frame(width: layout.listWidth)
+                VStack(spacing: 0) {
+                    if let insights = controller.insights { SessionInsightBar(density: density, insights: insights) }
+                    SessionListView(density: density, controller: controller, list: controller.list)
+                }
+                .frame(width: layout.listWidth)
                 WorkbenchColumnDivider()
                 SessionConversationView(density: density, controller: controller, conversation: controller.conversation)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -123,39 +126,41 @@ struct SessionManagerPage: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear { controller.insights?.sessionsPage(shown: true) }
+        .onDisappear { controller.insights?.sessionsPage(shown: false) }
         .overlay(alignment: .bottom) { toastBanner }
         .confirmationDialog(
             deletionTitle,
             isPresented: deletionBinding,
             titleVisibility: .visible
         ) {
-            Button(SessionPageStrings.trashButton, role: .destructive) { model.confirmDelete() }
+            Button(L10n.Workbench.Sessions.Trash.button, role: .destructive) { model.confirmDelete() }
             Button(L10n.Common.cancel, role: .cancel) { model.cancelDelete() }
         } message: {
             Text(deletionMessage)
         }
         .confirmationDialog(
-            SessionPageStrings.trashUnavailableTitle(count: model.pendingPermanentDeletion?.count ?? 0),
+            L10n.Workbench.Sessions.Trash.unavailableTitle(count: model.pendingPermanentDeletion?.count ?? 0),
             isPresented: permanentDeletionBinding,
             titleVisibility: .visible
         ) {
-            Button(SessionPageStrings.deletePermanently, role: .destructive) { model.confirmPermanentDelete() }
-            Button(SessionPageStrings.keepSessions, role: .cancel) { model.cancelPermanentDelete() }
+            Button(L10n.Workbench.Sessions.Trash.deletePermanently, role: .destructive) { model.confirmPermanentDelete() }
+            Button(L10n.Workbench.Sessions.Trash.keep, role: .cancel) { model.cancelPermanentDelete() }
         } message: {
-            Text(SessionPageStrings.trashUnavailableMessage)
+            Text(L10n.Workbench.Sessions.Trash.unavailableMessage)
         }
         .confirmationDialog(
-            conversionTarget.map(SessionPageStrings.convertConfirm) ?? "",
+            conversionTarget.map { L10n.Workbench.Sessions.Convert.confirm(harness: $0.harnessName) } ?? "",
             isPresented: conversionBinding,
             titleVisibility: .visible
         ) {
-            Button(SessionPageStrings.convertButton) { model.confirmConvert() }
+            Button(L10n.Workbench.Sessions.Convert.button) { model.confirmConvert() }
             Button(L10n.Common.cancel, role: .cancel) { model.cancelConvert() }
         } message: {
-            Text(conversionTarget.map(SessionPageStrings.convertMessage) ?? "")
+            Text(conversionTarget.map { L10n.Workbench.Sessions.Convert.message(harness: $0.harnessName) } ?? "")
         }
         .alert(
-            model.conversionReport.map { SessionPageStrings.convertDoneTitle($0.result.target) } ?? "",
+            model.conversionReport.map { L10n.Workbench.Sessions.Convert.doneTitle(harness: $0.result.target.harnessName) } ?? "",
             isPresented: conversionReportBinding,
             presenting: model.conversionReport
         ) { report in
@@ -169,7 +174,12 @@ struct SessionManagerPage: View {
             }
             Button(L10n.Common.done, role: .cancel) {}
         } message: { report in
-            Text(SessionPageStrings.convertDoneMessage(report.result.stats))
+            Text(L10n.Workbench.Sessions.Convert.doneMessage(
+                messages: report.result.stats.messages,
+                kept: report.result.stats.toolCallsKept,
+                summarized: report.result.stats.toolCallsSummarized,
+                omitted: report.result.stats.omitted
+            ))
         }
     }
 
@@ -208,7 +218,7 @@ struct SessionManagerPage: View {
     /// Counts every log that goes, Auto Reviews included: they are removed
     /// from disk with the session they belong to.
     private var deletionTitle: String {
-        SessionPageStrings.trashConfirm(count: model.pendingDeletion?.count ?? 0)
+        L10n.Workbench.Sessions.Trash.confirm(count: model.pendingDeletion?.count ?? 0)
     }
 
     /// The usual warning, plus — when the selection takes Auto Reviews with
@@ -216,9 +226,9 @@ struct SessionManagerPage: View {
     /// once, so this is string assembly, not a pass over the reviews.
     private var deletionMessage: String {
         guard let plan = model.pendingDeletion, !plan.reviews.isEmpty else {
-            return SessionPageStrings.trashMessage
+            return L10n.Workbench.Sessions.Trash.message
         }
-        return SessionPageStrings.trashMessage
+        return L10n.Workbench.Sessions.Trash.message
             + "\n"
             + L10n.Workbench.Sessions.Row.autoReviewsMerged(count: plan.reviews.count)
             + " · "
@@ -228,7 +238,7 @@ struct SessionManagerPage: View {
     @ViewBuilder
     private var toastBanner: some View {
         if model.isConverting {
-            Text(SessionPageStrings.convertProgress)
+            Text(L10n.Workbench.Sessions.Convert.progress)
                 .font(.system(size: density.subtitleFontSize))
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 14)
@@ -674,8 +684,8 @@ struct SessionFiltersBar: View {
                 model.requestDelete(model.checkedSummaries)
             } label: {
                 Text(model.checkedIDs.isEmpty
-                    ? SessionPageStrings.trashButton
-                    : SessionPageStrings.trashCountButton(count: model.checkedIDs.count))
+                    ? L10n.Workbench.Sessions.Trash.button
+                    : L10n.Workbench.Sessions.Trash.countButton(count: model.checkedIDs.count))
                     .font(.system(size: density.segmentedFontSize - 1, weight: .semibold))
             }
             .buttonStyle(WorkbenchPillButtonStyle(prominent: true, tint: .red))

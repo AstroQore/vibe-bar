@@ -72,6 +72,8 @@ public enum CostUsageScanner {
             return await scanDevin(homeDirectory: homeDirectory, now: now, retentionDays: retentionDays, pricing: pricing, eventSink: eventSink)
         case .mistralVibe:
             return await scanMistralVibe(homeDirectory: homeDirectory, now: now, retentionDays: retentionDays, pricing: pricing, eventSink: eventSink)
+        case .noQuotaHarness:
+            return await scanNoQuotaHarnesses(homeDirectory: homeDirectory, now: now, retentionDays: retentionDays, pricing: pricing, eventSink: eventSink)
         case .chatgptChat, .museAgent, .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi, .cursor, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .kilo, .kiro, .ollama, .openRouter, .warp:
             // Misc providers don't expose token-level cost data through
             // any documented public protocol. The cost-history pipeline
@@ -101,9 +103,6 @@ public enum CostUsageScanner {
         let files = preferringPlainRollouts(roots.flatMap {
             collectJSONL(under: $0, includingCompressed: true, discovery: &discovery)
         })
-        // Older rollouts omit the tier. The current config is an estimate
-        // for those requests; explicit per-request/turn metadata wins.
-        let configuredTier = codexServiceTier(homeDirectory: homeDirectory)
         var aggregator = CostAggregator(tool: .codex, now: now)
         var cache = CostUsageScanCacheStore.shared.checkout(
             homeDirectory: homeDirectory, tool: .codex, retentionDays: retentionDays
@@ -166,24 +165,6 @@ public enum CostUsageScanner {
             let outcome: (priced: [PricedUsageEvent], didRead: Bool) = autoreleasepool {
                 let (raw, originator, projectPath, didRead) = parseCodexFile(file: file)
                 let harness = codexHarness(originator: originator)
-                // An active rollout is reparsed whenever it grows. Keep the
-                // previously assigned costing tier for matching requests;
-                // changing today's config must not rewrite that history.
-                var oldTiers: [CodexCostingKey: [String?]] = [:]
-                // Fallback for a request whose token split this parser
-                // reads differently from the one that cached it (the
-                // resumed-thread first request): same instant, same model.
-                var oldTiersByRequest: [CodexRequestKey: String] = [:]
-                for event in cache.entries[CostUsageScanCache.entryKey(for: cacheKey)]?.events ?? [] {
-                    oldTiers[CodexCostingKey(date: event.date, model: event.model,
-                                            input: event.input, output: event.output, cache: event.cache), default: []]
-                        .append(event.serviceTier)
-                    if let tier = event.serviceTier {
-                        let requestKey = CodexRequestKey(date: event.date, model: event.model)
-                        if oldTiersByRequest[requestKey] == nil { oldTiersByRequest[requestKey] = tier }
-                    }
-                }
-                var oldTierOffsets: [CodexCostingKey: Int] = [:]
                 // Each event already carries the tokens of the one request it
                 // reports (`CodexUsageTracker`); duplicates are empty.
                 var parsed: [CostUsageScanCache.ParsedEvent] = []
@@ -192,21 +173,19 @@ public enum CostUsageScanner {
                 for event in raw {
                     let delta = event.delta
                     if delta.isEmpty { continue }
-                    let key = CodexCostingKey(date: event.date, model: event.model,
-                                             input: max(0, delta.input - delta.cached),
-                                             output: delta.output, cache: delta.cached)
-                    let offset = oldTierOffsets[key, default: 0]
-                    let oldTier = oldTiers[key].flatMap { offset < $0.count ? $0[offset] : nil }
-                        ?? oldTiersByRequest[CodexRequestKey(date: event.date, model: event.model)]
-                    oldTierOffsets[key] = offset + 1
-                    let serviceTier = event.serviceTier ?? oldTier ?? configuredTier ?? "default"
-                    let optionalCost = pricing.codexEntry(for: event.model, serviceTier: serviceTier).flatMap {
+                    // The tier the thread actually ran on; `nil` when the
+                    // rollout never says (it is then priced at the standard
+                    // tier and stored as undetermined, never guessed from
+                    // today's config).
+                    let serviceTier = event.serviceTier
+                    let costingTier = serviceTier ?? "default"
+                    let optionalCost = pricing.codexEntry(for: event.model, serviceTier: costingTier).flatMap {
                         CostUsagePricing.codexCostUSD(
                             pricing: $0,
                             inputTokens: delta.input,
                             cachedInputTokens: delta.cached,
                             outputTokens: delta.output,
-                            serviceTier: serviceTier
+                            serviceTier: costingTier
                         )
                     }
                     let cost = optionalCost ?? 0
@@ -383,7 +362,19 @@ public enum CostUsageScanner {
     /// a thread-spawned subagent's copied parent history
     /// (`subagent_history_start_ordinal`) is never counted.
     /// Internal (not private) so tests assert against the constant.
-    static let codexParserVersion = 1
+    ///
+    /// v2 counts each response from its `token_usage_record` — one per
+    /// `response_id` — and a `token_count` only where no record reports the
+    /// same response (`codexMergeUsage`); the `token_count` reading alone
+    /// missed a response whose record came with no snapshot after it (a
+    /// turn that ended, a compaction). It also prices each request at
+    /// the tier its thread ran on (`thread_settings_applied.thread_settings
+    /// .service_tier`) instead of today's config, leaving the tier
+    /// undetermined (standard price) when the rollout never names one.
+    ///
+    /// v3 gives a usage record the tier its paired `token_count` named
+    /// itself, where the record alone only knew the thread's current tier.
+    static let codexParserVersion = 3
 
     typealias CodexTotals = CodexEvent.Totals
 
@@ -474,19 +465,6 @@ public enum CostUsageScanner {
         }
     }
 
-    private struct CodexCostingKey: Hashable {
-        let date: Date
-        let model: String
-        let input: Int
-        let output: Int
-        let cache: Int
-    }
-
-    private struct CodexRequestKey: Hashable {
-        let date: Date
-        let model: String
-    }
-
     struct CodexEvent {
         struct Totals: Equatable {
             let input: Int
@@ -499,13 +477,19 @@ public enum CostUsageScanner {
         /// The tokens of the one request this snapshot reports; empty for a
         /// re-sent snapshot (see `CodexUsageTracker`).
         let delta: Totals
-        let serviceTier: String?
+        var serviceTier: String?
+        /// The tier a `token_count` named itself (`info.service_tier` and
+        /// the like), as opposed to the thread's current one. `nil` for a
+        /// usage record and for a snapshot that names none.
+        var explicitServiceTier: String? = nil
         /// See `CodexRequestTimingTracker`: the request this `token_count`
         /// reports, which finished at its last model item or usage record —
         /// not at the `token_count`, which may follow a tool's execution.
         var requestStartedAt: Date? = nil
         var firstBlockAt: Date? = nil
         var completedAt: Date? = nil
+        /// A `token_count` written before any turn started in its file.
+        var beforeFirstTurn = false
     }
 
     /// Returns the file's token events plus its `session_meta` originator,
@@ -527,6 +511,18 @@ public enum CostUsageScanner {
         /// rule `CodexSessionStructureParser` applies.
         var inheritedBelowOrdinal: Int?
         var timing = CodexRequestTimingTracker()
+        // Whether a turn has started in this file. A `token_count` before
+        // the first one is the state a resumed or forked thread carried in,
+        // not a request of this rollout.
+        var sawTurn = false
+        // `token_usage_record` is the usage of one response, by its
+        // `response_id`. A rollout that has them is counted from them alone
+        // (below); its `token_count`s are the fallback for rollouts written
+        // before Codex recorded them. The records are timed by their own
+        // tracker so the two readings never close each other's requests.
+        var records: [CodexEvent] = []
+        var recordIDs: Set<String> = []
+        var recordTiming = CodexRequestTimingTracker()
         let didRead = forEachJSONLLine(in: file) { lineData in
             // Every line allocates a `JSONSerialization` object graph of
             // autoreleased Foundation values. Without a pool per line they
@@ -538,8 +534,13 @@ public enum CostUsageScanner {
                 // skips (prompts, tool outputs, response items, usage
                 // records); read their tag and timestamp from the first bytes.
                 let probe = CodexRequestTimingTracker.classify(lineData)
-                if let date = probe.date { timing.observe(probe.kind, at: date) }
+                if let date = probe.date {
+                    timing.observe(probe.kind, at: date)
+                    recordTiming.observe(probe.kind, at: date)
+                }
+                if !sawTurn, lineData.contains(asciiSequence: "\"task_started\"") { sawTurn = true }
                 guard lineData.contains(asciiSequence: "token_count") ||
+                        lineData.contains(asciiSequence: "token_usage_record") ||
                         lineData.contains(asciiSequence: "session_meta") ||
                         lineData.contains(asciiSequence: "model") ||
                         lineData.contains(asciiSequence: "service_tier") ||
@@ -555,8 +556,16 @@ public enum CostUsageScanner {
                     inheritedBelowOrdinal = codexInheritedHistoryCut(meta: payload)
                 }
                 if let payload = obj["payload"] as? [String: Any] {
-                    if obj["type"] as? String == "turn_context" {
-                        currentTier = CostUsagePricing.normalizedCodexServiceTier(payload["service_tier"] as? String)
+                    if obj["type"] as? String == "turn_context",
+                       let tier = CostUsagePricing.normalizedCodexServiceTier(payload["service_tier"] as? String) {
+                        currentTier = tier
+                    }
+                    // The thread's service tier as Codex applied it; it holds
+                    // from here until the thread's settings change again.
+                    if payload["type"] as? String == "thread_settings_applied",
+                       let settings = payload["thread_settings"] as? [String: Any],
+                       let tier = CostUsagePricing.normalizedCodexServiceTier(settings["service_tier"] as? String) {
+                        currentTier = tier
                     }
                     if let m = payload["model"] as? String { currentModel = m }
                     if let info = payload["info"] as? [String: Any],
@@ -565,6 +574,34 @@ public enum CostUsageScanner {
                     }
                 }
                 if let m = obj["model"] as? String { currentModel = m }
+
+                if obj["type"] as? String == "token_usage_record",
+                   let payload = obj["payload"] as? [String: Any],
+                   let recorded = payload["usage"] as? [String: Any] {
+                    if let cut = inheritedBelowOrdinal,
+                       let ordinal = codexOrdinal(obj["ordinal"]), ordinal < cut {
+                        _ = recordTiming.close()
+                        return
+                    }
+                    if let responseID = normalizedNonEmpty(payload["response_id"] as? String),
+                       !recordIDs.insert(responseID).inserted {
+                        return
+                    }
+                    let totals = CodexEvent.Totals(
+                        input: max(0, anyInt(recorded["input_tokens"])),
+                        cached: max(0, anyInt(recorded["cached_input_tokens"] ?? recorded["cache_read_input_tokens"])),
+                        output: max(0, anyInt(recorded["output_tokens"]))
+                    )
+                    let closed = recordTiming.close()
+                    guard !totals.isEmpty else { return }
+                    let timestamp = (obj["timestamp"] as? String).flatMap(parseISO) ?? fileMTime(file) ?? Date()
+                    var event = CodexEvent(date: timestamp, model: currentModel, delta: totals, serviceTier: currentTier)
+                    event.requestStartedAt = closed.start
+                    event.firstBlockAt = closed.firstBlock
+                    event.completedAt = closed.completed
+                    records.append(event)
+                    return
+                }
 
                 guard obj["type"] as? String == "event_msg",
                       let payload = obj["payload"] as? [String: Any],
@@ -602,10 +639,13 @@ public enum CostUsageScanner {
                 // keeps its start for the `token_count` that does record it.
                 guard !delta.isEmpty else { return }
                 let timestamp = (obj["timestamp"] as? String).flatMap(parseISO) ?? fileMTime(file) ?? Date()
-                let tier = CostUsagePricing.normalizedCodexServiceTier(
+                let explicitTier = CostUsagePricing.normalizedCodexServiceTier(
                     info["service_tier"] as? String ?? payload["service_tier"] as? String ?? obj["service_tier"] as? String
-                ) ?? currentTier
-                var event = CodexEvent(date: timestamp, model: currentModel, delta: delta, serviceTier: tier)
+                )
+                var event = CodexEvent(date: timestamp, model: currentModel, delta: delta,
+                                       serviceTier: explicitTier ?? currentTier)
+                event.explicitServiceTier = explicitTier
+                event.beforeFirstTurn = !sawTurn
                 let closed = timing.close()
                 event.requestStartedAt = closed.start
                 event.firstBlockAt = closed.firstBlock
@@ -613,7 +653,53 @@ public enum CostUsageScanner {
                 events.append(event)
             }
         }
-        return didRead ? (events, originator, projectPath, true) : ([], originator, projectPath, false)
+        let counted = codexMergeUsage(records: records, snapshots: events)
+        return didRead ? (counted, originator, projectPath, true) : ([], originator, projectPath, false)
+    }
+
+    /// One rollout's requests from its two readings. A response with a
+    /// `token_usage_record` is counted from the record; the `token_count`
+    /// that reports the same response (the same input / cached / output)
+    /// is that response again and is dropped. A `token_count` no record
+    /// matches — a turn written before Codex recorded usage, or a response
+    /// whose record is missing — still counts, unless it was written before
+    /// any turn of the file started: in a rollout that records usage, that
+    /// snapshot is the state a resumed or forked thread carried in (every
+    /// such snapshot on this machine was), and counting it would bill the
+    /// parent's last request again. Each record covers one snapshot at
+    /// most, so two equal responses stay two.
+    ///
+    /// A record carries only the thread's current tier. When the
+    /// `token_count` it pairs with named the response's tier itself, that
+    /// tier is the response's and moves to the record.
+    static func codexMergeUsage(records: [CodexEvent], snapshots: [CodexEvent]) -> [CodexEvent] {
+        guard !records.isEmpty else { return snapshots }
+        struct Key: Hashable { let input: Int; let cached: Int; let output: Int }
+        // Each key's records not yet paired, oldest first.
+        var unmatched: [Key: [Int]] = [:]
+        for (index, record) in records.enumerated() {
+            unmatched[Key(input: record.delta.input, cached: record.delta.cached, output: record.delta.output), default: []]
+                .append(index)
+        }
+        var merged = records.enumerated().map { (index: $0.offset, event: $0.element) }
+        // The carried-in snapshots go first, before any pairing: one that
+        // happens to equal a later response would otherwise take that
+        // response's record, and the response's own `token_count` would
+        // then be counted as extra usage.
+        for snapshot in snapshots where !snapshot.beforeFirstTurn {
+            let key = Key(input: snapshot.delta.input, cached: snapshot.delta.cached, output: snapshot.delta.output)
+            if var left = unmatched[key], !left.isEmpty {
+                let paired = left.removeFirst()
+                unmatched[key] = left
+                if let tier = snapshot.explicitServiceTier {
+                    merged[paired].event.serviceTier = tier
+                }
+                continue
+            }
+            merged.append((index: merged.count, event: snapshot))
+        }
+        // In time order; ties keep the order read, so the result is stable.
+        return merged.sorted { ($0.event.date, $0.index) < ($1.event.date, $1.index) }.map(\.event)
     }
 
     /// The ordinal below which a rollout's lines are its parent's history,
@@ -652,8 +738,12 @@ public enum CostUsageScanner {
         let projectsRoot = URL(fileURLWithPath: homeDirectory).appendingPathComponent(".claude/projects")
         let altRoot = URL(fileURLWithPath: homeDirectory).appendingPathComponent(".config/claude/projects")
         let coworkRoot = claudeCoworkRoot(homeDirectory: homeDirectory)
-        let files = collectJSONL(under: projectsRoot)
-            + collectJSONL(under: altRoot)
+        // A projects directory that exists but cannot be listed hides
+        // transcripts this pass then never reads: the pass is incomplete,
+        // as for every scanner whose history a correction replaces.
+        var discovery = DiscoveryOutcome()
+        let files = collectJSONL(under: projectsRoot, includingCompressed: false, discovery: &discovery)
+            + collectJSONL(under: altRoot, includingCompressed: false, discovery: &discovery)
             + collectClaudeCoworkJSONL(under: coworkRoot)
         var aggregator = CostAggregator(tool: .claude, now: now)
         var cache = CostUsageScanCacheStore.shared.checkout(
@@ -661,6 +751,11 @@ public enum CostUsageScanner {
         )
         let cutoff = retentionCutoff(now: now, retentionDays: retentionDays)
         var allEvents: [CostUsageScanCache.ParsedEvent] = []
+        let shouldReparse = cache.parserVersion != claudeParserVersion
+        // Same completeness record as the other corrected scanners: the
+        // history correction for Claude waits on it.
+        var allFilesRead = discovery.isComplete
+        var coverage = ScanCoverageRecorder(now: now)
 
         for file in files {
             if Task.isCancelled {
@@ -668,10 +763,13 @@ public enum CostUsageScanner {
                     cache, homeDirectory: homeDirectory, tool: .claude,
                     retentionDays: retentionDays, persist: false
                 )
-                return aggregator.snapshot(jsonlFilesFound: files.count)
+                var partial = aggregator.snapshot(jsonlFilesFound: files.count)
+                partial.scanCoverage = coverage.coverage(isComplete: false)
+                return partial
             }
             let (mtime, size) = fileFingerprint(file)
-            if let cached = cache.reusable(for: file.path, mtime: mtime, size: size) {
+            if !shouldReparse, let cached = cache.reusable(for: file.path, mtime: mtime, size: size) {
+                coverage.record(eventDates: cached.lazy.map(\.date), lastWrite: mtime)
                 let retained: [CostUsageScanCache.ParsedEvent] = autoreleasepool {
                     let retained = retainedEvents(cached, cutoff: cutoff)
                     if retained.count != cached.count {
@@ -736,7 +834,16 @@ public enum CostUsageScanner {
                         let cacheRead = anyInt(usage["cache_read_input_tokens"])
                         let cacheCreation = anyInt(usage["cache_creation_input_tokens"])
                         let output = anyInt(usage["output_tokens"])
-                        if input == 0, cacheRead == 0, cacheCreation == 0, output == 0 { return }
+                        // The write split by lifetime, when the log has it;
+                        // without it every write is a five-minute one.
+                        let oneHourWrites = (usage["cache_creation"] as? [String: Any])
+                            .map { min(cacheCreation, max(0, anyInt($0["ephemeral_1h_input_tokens"]))) }
+                        // A request the API refused: Claude Code records it
+                        // as an assistant message flagged
+                        // `isApiErrorMessage`, with no usage. It is a failed
+                        // request of no tokens.
+                        let failed = anyBool(obj["isApiErrorMessage"]) == true
+                        if input == 0, cacheRead == 0, cacheCreation == 0, output == 0, !failed { return }
                         // Per-message billing tier. Claude Code writes
                         // `usage.speed` ("standard"/"fast"); `service_tier` is a
                         // fallback. A fast/priority value applies the model's
@@ -762,10 +869,14 @@ public enum CostUsageScanner {
                             sourceKey: sourceKey,
                             serviceTier: serviceTier,
                             harness: harness,
-                            projectPath: UsageProjectIdentity.normalizedPath(obj["cwd"] as? String)
+                            projectPath: UsageProjectIdentity.normalizedPath(obj["cwd"] as? String),
+                            cacheCreation1h: (oneHourWrites ?? 0) > 0 ? oneHourWrites : nil,
+                            requestStatus: failed ? .failed : .succeeded
                         )
                         guard isRetained(parsedEvent.date, cutoff: cutoff) else { return }
-                        if let messageId, let requestId {
+                        if failed {
+                            unkeyedRows.append(parsedEvent)
+                        } else if let messageId, let requestId {
                             keyedRows["\(messageId)\u{0}\(requestId)"] = parsedEvent
                         } else {
                             unkeyedRows.append(parsedEvent)
@@ -776,6 +887,9 @@ public enum CostUsageScanner {
                 // be cached as empty against its live fingerprint, or the
                 // next pass replays the empty result forever.
                 guard didRead else { return ([], false) }
+                coverage.record(
+                    eventDates: (keyedRows.values.map(\.date) + unkeyedRows.map(\.date)), lastWrite: mtime
+                )
                 let parsed = keyedRows.keys.sorted().compactMap { key -> CostUsageScanCache.ParsedEvent? in
                     guard let row = keyedRows[key] else { return nil }
                     let measured = timing.timing(for: key)
@@ -794,14 +908,19 @@ public enum CostUsageScanner {
                     eventSink, file: file, mtime: mtime, size: size,
                     events: outcome.parsed, pricing: pricing
                 )
+            } else {
+                allFilesRead = false
             }
         }
-        cache.prune(known: Set(files.map(\.path)))
+        if discovery.isComplete { cache.prune(known: Set(files.map(\.path))) }
+        if !shouldReparse || allFilesRead {
+            cache.parserVersion = claudeParserVersion
+        }
         CostUsageScanCacheStore.shared.checkin(
             cache, homeDirectory: homeDirectory, tool: .claude, retentionDays: retentionDays
         )
         let deduped = deduplicateClaudeEvents(allEvents)
-        for event in deduped {
+        for event in deduped where event.requestStatus != .failed {
             let cost = costUSD(tool: .claude, event: event, pricing: pricing)
             aggregator.add(
                 at: event.date,
@@ -812,8 +931,17 @@ public enum CostUsageScanner {
                 costUSD: cost
             )
         }
-        return aggregator.snapshot(jsonlFilesFound: files.count)
+        var snapshot = aggregator.snapshot(jsonlFilesFound: files.count)
+        snapshot.scanCoverage = coverage.coverage(isComplete: allFilesRead)
+        return snapshot
     }
+
+    /// Version of the Claude transcript projection, in
+    /// `CostUsageScanCache.parserVersion`. v1 keeps the one-hour part of
+    /// each cache write (`usage.cache_creation.ephemeral_1h_input_tokens`),
+    /// priced above a five-minute write, and records refused requests
+    /// (`isApiErrorMessage`) as failed.
+    static let claudeParserVersion = 1
 
     // MARK: - Gemini CLI (OpenTelemetry log file)
     //
@@ -850,15 +978,33 @@ public enum CostUsageScanner {
         eventSink: (any CostUsageEventSink)? = nil
     ) async -> CostSnapshot {
         let telemetryCandidates = geminiTelemetryFileCandidates(homeDirectory: homeDirectory)
-        let chatCandidates = geminiChatFileCandidates(homeDirectory: homeDirectory)
+        var discovery = DiscoveryOutcome()
+        let chatCandidates = geminiChatFileCandidates(homeDirectory: homeDirectory, discovery: &discovery)
         let telemetryFiles = telemetryCandidates.filter { FileManager.default.fileExists(atPath: $0.path) }
         let chatFiles = chatCandidates // chat enumerator only returns existing files
-        let allFiles = telemetryFiles + chatFiles
+        // Chat files first: a request recorded in both a chat file and the
+        // telemetry log is counted from the chat file, which every Gemini CLI
+        // writes (telemetry is opt-in) and which keeps the thinking and tool
+        // tokens. The telemetry log then only adds sessions no chat file
+        // holds.
+        let allFiles = chatFiles + telemetryFiles
         var aggregator = CostAggregator(tool: .gemini, now: now)
         var cache = CostUsageScanCacheStore.shared.checkout(
             homeDirectory: homeDirectory, tool: .gemini, retentionDays: retentionDays
         )
         let cutoff = retentionCutoff(now: now, retentionDays: retentionDays)
+        // Every session a chat file has ever held, kept in the scan cache.
+        // A session a chat file covered stays covered after the file is
+        // gone: its chat rows stay in the ledger (a source that is gone
+        // keeps its rows), so letting the telemetry log count it again
+        // would count it twice. The set only grows.
+        let previouslyCovered = Set(cache.coveredSessions ?? [])
+        var chatSessions = previouslyCovered
+        // The same completeness record as the other corrected scanners: the
+        // recent-day correction for Gemini waits on it. A chat directory
+        // that exists but cannot be listed hides sessions, so it counts.
+        var allFilesRead = discovery.isComplete
+        var coverage = ScanCoverageRecorder(now: now)
 
         for file in allFiles {
             if Task.isCancelled {
@@ -866,60 +1012,92 @@ public enum CostUsageScanner {
                     cache, homeDirectory: homeDirectory, tool: .gemini,
                     retentionDays: retentionDays, persist: false
                 )
-                return aggregator.snapshot(jsonlFilesFound: allFiles.count)
+                var partial = aggregator.snapshot(jsonlFilesFound: allFiles.count)
+                partial.scanCoverage = coverage.coverage(isComplete: false)
+                return partial
             }
+            let isChatFile = file.path.contains("/chats/")
             let (mtime, size) = fileFingerprint(file)
+            let events: [CostUsageScanCache.ParsedEvent]
             if let cached = cache.reusable(for: file.path, mtime: mtime, size: size) {
-                let priced: [PricedUsageEvent] = autoreleasepool {
-                    let retained = retainedEvents(cached, cutoff: cutoff)
-                    if retained.count != cached.count {
-                        cache.store(retained, for: file.path, mtime: mtime, size: size)
-                    }
-                    var priced: [PricedUsageEvent] = []
-                    priced.reserveCapacity(eventSink == nil ? 0 : retained.count)
-                    for event in retained {
-                        let optionalCost = costUSDIfPriceable(tool: .gemini, event: event, pricing: pricing)
-                        if eventSink != nil {
-                            priced.append(PricedUsageEvent(event: event, costUSD: optionalCost))
-                        }
-                        aggregator.add(at: event.date, model: event.model, input: event.input,
-                                       output: event.output, cache: event.cache, costUSD: optionalCost ?? 0)
-                    }
-                    return priced
+                events = retainedEvents(cached, cutoff: cutoff)
+                if events.count != cached.count {
+                    cache.store(events, for: file.path, mtime: mtime, size: size)
                 }
-                await emit(eventSink, tool: .gemini, file: file, mtime: mtime, size: size, events: priced,
-                           retainedSince: cutoff)
-                continue
-            }
-
-            let outcome: ([PricedUsageEvent], Bool) = autoreleasepool {
-                let isChatFile = file.path.contains("/chats/")
-                let priced: [PricedUsageEvent]
-                let didRead: Bool
-                if isChatFile {
-                    (priced, didRead) = parseGeminiChatFile(
-                        file: file, cutoff: cutoff, pricing: pricing, aggregator: &aggregator
-                    )
-                } else {
-                    (priced, didRead) = parseGeminiTelemetryFile(
-                        file: file, now: now, cutoff: cutoff, pricing: pricing, aggregator: &aggregator
+            } else {
+                let outcome: ([PricedUsageEvent], Bool) = autoreleasepool {
+                    // The parsers' own running totals are not used: the
+                    // events are counted below, once the two sources are
+                    // reconciled.
+                    var scratch = CostAggregator(tool: .gemini, now: now)
+                    if isChatFile {
+                        return parseGeminiChatFile(file: file, cutoff: cutoff, pricing: pricing, aggregator: &scratch)
+                    }
+                    return parseGeminiTelemetryFile(
+                        file: file, now: now, cutoff: cutoff, pricing: pricing, aggregator: &scratch
                     )
                 }
-                if didRead {
-                    cache.store(priced.map(\.event), for: file.path, mtime: mtime, size: size)
+                guard outcome.1 else {
+                    allFilesRead = false
+                    continue
                 }
-                return (priced, didRead)
+                events = outcome.0.map(\.event)
+                cache.store(events, for: file.path, mtime: mtime, size: size)
             }
-            if outcome.1 {
-                await emit(eventSink, tool: .gemini, file: file, mtime: mtime, size: size, events: outcome.0,
-                           retainedSince: cutoff)
+            let counted: [CostUsageScanCache.ParsedEvent]
+            // The telemetry batch depends on which of its sessions the chat
+            // files cover, not only on the log's own bytes: a chat file that
+            // appears later must make the unchanged log re-ingest, or its
+            // stored rows would stay beside the chat rows. That set is
+            // folded into the batch's fingerprint.
+            var batchSize = size
+            if isChatFile {
+                chatSessions.formUnion(events.compactMap(\.sessionId))
+                counted = events
+            } else {
+                counted = events.filter { event in
+                    guard let session = event.sessionId else { return true }
+                    return !chatSessions.contains(session)
+                }
+                let covered = Set(events.compactMap(\.sessionId)).intersection(chatSessions)
+                batchSize = geminiTelemetryFingerprint(size: size, coveredSessions: covered)
             }
+            coverage.record(eventDates: counted.lazy.map(\.date), lastWrite: mtime)
+            var priced: [PricedUsageEvent] = []
+            priced.reserveCapacity(eventSink == nil ? 0 : counted.count)
+            for event in counted {
+                let optionalCost = costUSDIfPriceable(tool: .gemini, event: event, pricing: pricing)
+                if eventSink != nil {
+                    priced.append(PricedUsageEvent(event: event, costUSD: optionalCost))
+                }
+                aggregator.add(at: event.date, model: event.model, input: event.input,
+                               output: event.output, cache: event.cache, costUSD: optionalCost ?? 0)
+            }
+            await emit(eventSink, tool: .gemini, file: file, mtime: mtime, size: batchSize, events: priced,
+                       retainedSince: cutoff)
         }
-        cache.prune(known: Set(allFiles.map(\.path)))
+        if discovery.isComplete { cache.prune(known: Set(allFiles.map(\.path))) }
+        if chatSessions != previouslyCovered {
+            cache.coveredSessions = chatSessions.sorted()
+        }
         CostUsageScanCacheStore.shared.checkin(
             cache, homeDirectory: homeDirectory, tool: .gemini, retentionDays: retentionDays
         )
-        return aggregator.snapshot(jsonlFilesFound: allFiles.count)
+        var snapshot = aggregator.snapshot(jsonlFilesFound: allFiles.count)
+        snapshot.scanCoverage = coverage.coverage(isComplete: allFilesRead)
+        return snapshot
+    }
+
+    /// The telemetry log's ingest fingerprint size: its byte size, mixed
+    /// with the set of its sessions the chat files cover. Unchanged when no
+    /// session is covered; never negative (`staleFallbackSize`).
+    static func geminiTelemetryFingerprint(size: Int64, coveredSessions: Set<String>) -> Int64 {
+        guard !coveredSessions.isEmpty else { return size }
+        let digest = PrivacyPreservingHash.fileComponent(
+            prefix: "gemini-covered-v1", rawValue: coveredSessions.sorted().joined(separator: "\u{0}")
+        )
+        let mix = Int64(bitPattern: UInt64(digest.suffix(12), radix: 16) ?? 1)
+        return (size ^ (mix << 20)) & Int64.max
     }
 
     /// Parse the original Gemini CLI OpenTelemetry telemetry-log
@@ -1064,23 +1242,42 @@ public enum CostUsageScanner {
     /// Gather all `~/.gemini/tmp/<project>/chats/session-*.jsonl`
     /// files. Each chat file is one conversation; an installation
     /// can have hundreds across multiple project hashes.
-    private static func geminiChatFileCandidates(homeDirectory: String) -> [URL] {
+    private static func geminiChatFileCandidates(
+        homeDirectory: String, discovery: inout DiscoveryOutcome
+    ) -> [URL] {
         let tmp = URL(fileURLWithPath: homeDirectory)
             .appendingPathComponent(".gemini/tmp")
-        guard let projects = try? FileManager.default.contentsOfDirectory(atPath: tmp.path) else {
+        guard FileManager.default.fileExists(atPath: tmp.path) else { return [] }
+        let projects: [URL]
+        do {
+            projects = try FileManager.default.contentsOfDirectory(
+                at: tmp, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles]
+            )
+        } catch {
+            discovery.note(error)
             return []
         }
         var out: [URL] = []
         for project in projects {
-            let chats = tmp.appendingPathComponent(project).appendingPathComponent("chats")
-            guard let entries = try? FileManager.default.contentsOfDirectory(
-                at: chats,
-                includingPropertiesForKeys: [
-                    .isRegularFileKey, .isSymbolicLinkKey,
-                    .contentModificationDateKey, .fileSizeKey
-                ],
-                options: [.skipsHiddenFiles]
-            ) else { continue }
+            let values = try? project.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            guard values?.isDirectory == true, values?.isSymbolicLink != true else { continue }
+            let chats = project.appendingPathComponent("chats")
+            // A project with no chats directory is a project without chats.
+            guard FileManager.default.fileExists(atPath: chats.path) else { continue }
+            let entries: [URL]
+            do {
+                entries = try FileManager.default.contentsOfDirectory(
+                    at: chats,
+                    includingPropertiesForKeys: [
+                        .isRegularFileKey, .isSymbolicLinkKey,
+                        .contentModificationDateKey, .fileSizeKey
+                    ],
+                    options: [.skipsHiddenFiles]
+                )
+            } catch {
+                discovery.note(error)
+                continue
+            }
             for url in entries
             where url.pathExtension == "jsonl" && url.lastPathComponent.hasPrefix("session-")
             {
@@ -1206,7 +1403,9 @@ public enum CostUsageScanner {
     /// events, stored in `CostUsageScanCache.parserVersion`. v1 reads
     /// `turn_completed.usage` instead of differencing `_meta.totalTokens`.
     /// Internal (not private) so tests assert against the constant.
-    static let grokParserVersion = 1
+    /// v2 records a turn that ended in an error (`stop_reason: "error"`,
+    /// no usage) as a failed request, and a counted turn as succeeded.
+    static let grokParserVersion = 2
 
     private static func scanGrok(
         homeDirectory: String,
@@ -1282,6 +1481,7 @@ public enum CostUsageScanner {
                 if eventSink != nil {
                     priced.append(PricedUsageEvent(event: event, costUSD: optionalCost))
                 }
+                guard event.requestStatus != .failed else { continue }
                 aggregator.add(at: event.date, model: event.model, input: event.input,
                                output: event.output, cache: event.cache, costUSD: optionalCost ?? 0)
             }
@@ -1448,7 +1648,7 @@ public enum CostUsageScanner {
             homeDirectory: homeDirectory, tool: .devin, retentionDays: retentionDays
         )
         let cutoff = retentionCutoff(now: now, retentionDays: retentionDays)
-        let (mtime, size) = devinDatabaseFingerprint(database)
+        let (mtime, size) = sqliteDatabaseFingerprint(database)
 
         let events: [CostUsageScanCache.ParsedEvent]
         var didRead = true
@@ -1500,7 +1700,7 @@ public enum CostUsageScanner {
 
     /// The database and its `-wal` together: a response lands in the WAL
     /// long before a checkpoint touches the main file.
-    private static func devinDatabaseFingerprint(_ database: URL) -> (Date, Int64) {
+    private static func sqliteDatabaseFingerprint(_ database: URL) -> (Date, Int64) {
         let (mainTime, mainSize) = fileFingerprint(database)
         let wal = database.deletingLastPathComponent().appendingPathComponent(database.lastPathComponent + "-wal")
         guard FileManager.default.fileExists(atPath: wal.path) else { return (mainTime, mainSize) }
@@ -1595,6 +1795,372 @@ public enum CostUsageScanner {
     /// pathological, and the pass stays bounded.
     static let devinMaxRows = 2_000_000
 
+    // MARK: - Harnesses without a quota
+
+    /// DeepSeek Harness, OpenCode, WorkBuddy and CodeBuddy Code draw on no
+    /// quota Vibe Bar tracks (`Harness.quotaTool == nil`); their rows live
+    /// under `ToolType.noQuotaHarness` and each names its harness. The token
+    /// counts are agent-session-kit's (`SessionUsageReporting.tokenUsage`),
+    /// read from the same session files the Sessions page lists:
+    ///
+    /// - DeepSeek Harness: one record per `assistant/message` the session
+    ///   produced itself (a fork's inherited prefix is its source's).
+    /// - OpenCode: one record per assistant message in `opencode.db`.
+    /// - WorkBuddy / CodeBuddy Code: one record per reply from a log's
+    ///   `providerData.usage`. **Not verified against real data** — no local
+    ///   WorkBuddy session existed when this was written — so a reply whose
+    ///   raw usage does not add up (`workBuddyImplausibleReplies`) is not
+    ///   counted at all rather than counted wrong.
+    ///
+    /// Each session is a ledger source (`noQuotaHarnessSourceKey`), replaced
+    /// as a set whenever its file changes. Records carry no cost; each is
+    /// priced by its `<provider>/<model>` label
+    /// (`CostUsagePricing.noQuotaHarnessPricing`), and a model no price table
+    /// knows stays unpriced.
+    ///
+    /// `noQuotaHarnessParserVersion` is stored in
+    /// `CostUsageScanCache.parserVersion`; v1 is the first projection.
+    static let noQuotaHarnessParserVersion = 1
+
+    /// The kit adapters whose sessions make up `.noQuotaHarness`.
+    /// `WorkBuddySessionAdapter` covers CodeBuddy Code too (`~/.codebuddy`).
+    static func noQuotaHarnessAdapters() -> [any SessionUsageReporting] {
+        [DeepSeekHarnessSessionAdapter(), OpenCodeSessionAdapter(), WorkBuddySessionAdapter()]
+    }
+
+    static func scanNoQuotaHarnesses(
+        homeDirectory: String,
+        now: Date,
+        retentionDays: Int?,
+        pricing: CostPricingContext,
+        eventSink: (any CostUsageEventSink)? = nil,
+        adapters: [any SessionUsageReporting] = noQuotaHarnessAdapters()
+    ) async -> CostSnapshot {
+        var discovery = DiscoveryOutcome()
+        var files: [(adapter: any SessionUsageReporting, url: URL)] = []
+        for adapter in adapters {
+            noteRootsReadable(adapter.roots(homeDirectory: homeDirectory), discovery: &discovery)
+            files += adapter.discoverSessionFiles(homeDirectory: homeDirectory).map { (adapter, $0) }
+        }
+        var aggregator = CostAggregator(tool: .noQuotaHarness, now: now)
+        var cache = CostUsageScanCacheStore.shared.checkout(
+            homeDirectory: homeDirectory, tool: .noQuotaHarness, retentionDays: retentionDays
+        )
+        let cutoff = retentionCutoff(now: now, retentionDays: retentionDays)
+        let shouldReparse = cache.parserVersion != noQuotaHarnessParserVersion
+        var allSessionsRead = discovery.isComplete
+        var coverage = ScanCoverageRecorder(now: now, trackedDays: nil)
+
+        for (adapter, file) in files {
+            if Task.isCancelled {
+                CostUsageScanCacheStore.shared.checkin(
+                    cache, homeDirectory: homeDirectory, tool: .noQuotaHarness,
+                    retentionDays: retentionDays, persist: false
+                )
+                var partial = aggregator.snapshot(jsonlFilesFound: files.count)
+                partial.scanCoverage = coverage.coverage(isComplete: false)
+                return partial
+            }
+            var events: [CostUsageScanCache.ParsedEvent]
+            var emitBatch = true
+            var sessionSourceKey: String?
+            var fingerprint: (mtime: Date, size: Int64)?
+            if let print = adapter.changeFingerprint(fileURL: file) {
+                fingerprint = (Date(timeIntervalSince1970: TimeInterval(print.mtimeNanos) / 1_000_000_000), print.size)
+            }
+            if let fingerprint, !shouldReparse,
+               let cached = cache.reusable(for: file.path, mtime: fingerprint.mtime, size: fingerprint.size) {
+                events = retainedEvents(cached, cutoff: cutoff)
+                if events.count != cached.count {
+                    cache.store(events, for: file.path, mtime: fingerprint.mtime, size: fingerprint.size)
+                }
+            } else if let fingerprint, let parsed = parseNoQuotaHarnessSessionKeyed(adapter: adapter, file: file, cutoff: cutoff) {
+                events = parsed.events
+                sessionSourceKey = parsed.sourceKey
+                cache.store(parsed.events, for: file.path, mtime: fingerprint.mtime, size: fingerprint.size)
+            } else {
+                // Unreadable, locked or gone: never cache an empty result and
+                // never tell the ledger the session is empty.
+                allSessionsRead = false
+                events = shouldReparse ? [] : retainedEvents(cache.lastKnownEvents(for: file.path) ?? [], cutoff: cutoff)
+                emitBatch = false
+            }
+            let lastWrite = fingerprint?.mtime ?? now
+            if emitBatch { coverage.record(eventDates: events.lazy.map(\.date), lastWrite: lastWrite) }
+            var priced: [PricedUsageEvent] = []
+            priced.reserveCapacity(eventSink == nil ? 0 : events.count)
+            for event in events {
+                let optionalCost = costUSDIfPriceable(tool: .noQuotaHarness, event: event, pricing: pricing)
+                if eventSink != nil {
+                    priced.append(PricedUsageEvent(event: event, costUSD: optionalCost))
+                }
+                aggregator.add(at: event.date, model: event.model, input: event.input,
+                               output: event.output, cache: event.cache, costUSD: optionalCost ?? 0)
+            }
+            if emitBatch, let fingerprint {
+                // The batch always names its session, even when the session
+                // has nothing left to count: a batch under the file's own key
+                // would never reach the rows stored under the session's.
+                let sourceKey = events.first?.sourceKey ?? sessionSourceKey
+                    ?? noQuotaHarnessSourceKey(adapter: adapter, file: file)
+                await emit(eventSink, tool: .noQuotaHarness, file: file, mtime: fingerprint.mtime,
+                           size: fingerprint.size, events: priced,
+                           sourceKey: sourceKey, retainedSince: cutoff)
+            }
+        }
+        if discovery.isComplete { cache.prune(known: Set(files.map(\.url.path))) }
+        if !shouldReparse || allSessionsRead {
+            cache.parserVersion = noQuotaHarnessParserVersion
+        }
+        CostUsageScanCacheStore.shared.checkin(
+            cache, homeDirectory: homeDirectory, tool: .noQuotaHarness, retentionDays: retentionDays
+        )
+        var snapshot = aggregator.snapshot(jsonlFilesFound: files.count)
+        snapshot.scanCoverage = coverage.coverage(isComplete: allSessionsRead)
+        return snapshot
+    }
+
+    /// The kit's discovery says nothing about directories it could not
+    /// list, so each existing root is listed once here: a root that exists
+    /// but cannot be read makes the pass incomplete. A missing root is a
+    /// harness that is not installed.
+    static func noteRootsReadable(_ roots: [URL], discovery: inout DiscoveryOutcome) {
+        for root in roots {
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory) else { continue }
+            if isDirectory.boolValue {
+                do {
+                    _ = try FileManager.default.contentsOfDirectory(atPath: root.path)
+                } catch {
+                    discovery.note(error)
+                }
+            } else if !FileManager.default.isReadableFile(atPath: root.path) {
+                discovery.isComplete = false
+            }
+        }
+    }
+
+    /// One session's events, or `nil` when it could not be read. A session
+    /// with no usage yet is `[]`, which empties its rows like any source
+    /// read empty.
+    static func parseNoQuotaHarnessSession(
+        adapter: any SessionUsageReporting,
+        file: URL,
+        cutoff: Date?
+    ) -> [CostUsageScanCache.ParsedEvent]? {
+        parseNoQuotaHarnessSessionKeyed(adapter: adapter, file: file, cutoff: cutoff)?.events
+    }
+
+    static func parseNoQuotaHarnessSessionKeyed(
+        adapter: any SessionUsageReporting,
+        file: URL,
+        cutoff: Date?
+    ) -> KitUsageSession? {
+        parseKitUsageSessionKeyed(
+            adapter: adapter, file: file, cutoff: cutoff,
+            sourceKey: noQuotaHarnessSourceKey(harness:sessionID:),
+            modelLabel: { record, harness in
+                noQuotaHarnessModelLabel(provider: record.modelProvider, model: record.model, harness: harness)
+            }
+        )
+    }
+
+    /// A session's ledger source from its own identity, for a batch with no
+    /// event to carry it; `nil` when the session cannot be read.
+    static func noQuotaHarnessSourceKey(adapter: any SessionUsageReporting, file: URL) -> String? {
+        guard let summary = try? adapter.extractMetadata(fileURL: file) else { return nil }
+        return noQuotaHarnessSourceKey(harness: summary.effectiveHarness, sessionID: summary.sessionID)
+    }
+
+    /// One read session: its events and its ledger source, which a session
+    /// with nothing left to count still has.
+    struct KitUsageSession {
+        let events: [CostUsageScanCache.ParsedEvent]
+        let sourceKey: String
+        /// Records the kit returned, counted ones or not. The kit answers
+        /// `[]` both for a session with no usage and for one whose usage it
+        /// could not read; a store that always records a total (Mistral
+        /// Vibe's unified snapshot) treats `0` as not read.
+        var recordCount = 0
+    }
+
+    /// One kit session's usage records as scanner events, each stamped with
+    /// the session's source and project. `nil` when the session could not be
+    /// read.
+    static func parseKitUsageSession(
+        adapter: any SessionUsageReporting,
+        file: URL,
+        cutoff: Date?,
+        sourceKey makeSourceKey: (Harness, String) -> String,
+        modelLabel: (SessionTokenUsage, Harness) -> String
+    ) -> [CostUsageScanCache.ParsedEvent]? {
+        parseKitUsageSessionKeyed(
+            adapter: adapter, file: file, cutoff: cutoff, sourceKey: makeSourceKey, modelLabel: modelLabel
+        )?.events
+    }
+
+    static func parseKitUsageSessionKeyed(
+        adapter: any SessionUsageReporting,
+        file: URL,
+        cutoff: Date?,
+        sourceKey makeSourceKey: (Harness, String) -> String,
+        modelLabel: (SessionTokenUsage, Harness) -> String
+    ) -> KitUsageSession? {
+        guard let summary = try? adapter.extractMetadata(fileURL: file),
+              let records = try? adapter.tokenUsage(fileURL: file)
+        else { return nil }
+        let harness = summary.effectiveHarness
+        let sourceKey = makeSourceKey(harness, summary.sessionID)
+        // A reply with no id cannot be matched to its raw line; when any such
+        // line of the log is implausible (`""`), every id-less reply is
+        // dropped too.
+        let implausible: Set<String>
+        if adapter.provider == .workBuddy, file.pathExtension == "jsonl" {
+            guard let replies = workBuddyImplausibleReplies(in: file) else { return nil }
+            implausible = replies
+        } else {
+            implausible = []
+        }
+        var events: [CostUsageScanCache.ParsedEvent] = []
+        for (index, record) in records.enumerated() {
+            if !implausible.isEmpty {
+                if let id = record.requestID {
+                    if implausible.contains(id) { continue }
+                } else if implausible.contains("") {
+                    continue
+                }
+            }
+            let fresh = record.inputTokens
+            let output = record.outputTokens + record.reasoningTokens
+            let cache = record.cacheReadTokens + record.cacheWriteTokens
+            guard fresh > 0 || output > 0 || cache > 0 else { continue }
+            // A running session total is dated at the session's start, the
+            // one date that does not move as the session grows.
+            let stamped = record.isSessionTotal
+                ? (summary.createdAt ?? record.timestamp)
+                : (record.timestamp ?? summary.lastActiveAt ?? summary.createdAt)
+            guard let date = stamped else { continue }
+            if let cutoff, date < cutoff { continue }
+            let requestID = record.requestID ?? (record.isSessionTotal ? summary.sessionID : "record-\(index)")
+            events.append(CostUsageScanCache.ParsedEvent(
+                date: date,
+                model: modelLabel(record, harness),
+                input: fresh,
+                output: output,
+                cache: cache,
+                cacheCreation: record.cacheWriteTokens > 0 ? record.cacheWriteTokens : nil,
+                sessionId: summary.sessionID,
+                messageId: requestID,
+                requestId: record.requestID,
+                sourceKey: sourceKey,
+                harness: harness,
+                projectPath: summary.projectDir.flatMap { $0.isEmpty ? nil : $0 }
+            ))
+        }
+        return KitUsageSession(events: events, sourceKey: sourceKey, recordCount: records.count)
+    }
+
+    /// The ledger identity of one session of a harness without a quota.
+    static func noQuotaHarnessSourceKey(harness: Harness, sessionID: String) -> String {
+        PrivacyPreservingHash.fileComponent(
+            prefix: "no-quota-harness-session-v1", rawValue: "\(harness.rawValue)|\(sessionID)"
+        )
+    }
+
+    /// `<provider>/<model>` as the store recorded them, the label a row is
+    /// shown and priced by (`CostUsagePricing.noQuotaHarnessPricing`). A
+    /// model id that already leads with its provider is not prefixed twice;
+    /// a record without a model is `<harness>-unknown`, never priced.
+    static func noQuotaHarnessModelLabel(provider: String?, model: String?, harness: Harness) -> String {
+        let trimmedModel = model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmedModel.isEmpty else { return "\(harness.rawValue)-unknown" }
+        let trimmedProvider = provider?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmedProvider.isEmpty,
+              !trimmedModel.lowercased().hasPrefix(trimmedProvider.lowercased() + "/")
+        else { return trimmedModel }
+        return "\(trimmedProvider)/\(trimmedModel)"
+    }
+
+    /// Ceiling on one WorkBuddy log read for the plausibility check.
+    static let workBuddyMaxLogBytes: Int64 = 512 * 1_048_576
+
+    /// The `providerData.messageId`s of WorkBuddy replies whose raw usage
+    /// does not add up, or `nil` when the log could not be read. The kit's
+    /// token mapping for WorkBuddy is unverified, so a shape that cannot be
+    /// a real bill is left out rather than priced: cached plus written input
+    /// above the whole input, a `totalTokens` that matches neither
+    /// `input + output` nor the parts summed, or a negative count. A
+    /// reply without an id that is implausible is reported under `""`.
+    static func workBuddyImplausibleReplies(in file: URL) -> Set<String>? {
+        guard let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.int64Value,
+              size <= workBuddyMaxLogBytes
+        else { return nil }
+        // The kit keeps the last usage line of a reply, so that line is the
+        // one judged.
+        var lastPlausible: [String: Bool] = [:]
+        var implausibleWithoutID = false
+        let completed = forEachJSONLLine(in: file) { line in
+            guard let object = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
+                  let providerData = object["providerData"] as? [String: Any],
+                  let usage = providerData["usage"] as? [String: Any]
+            else { return }
+            let plausible = workBuddyUsageIsPlausible(usage)
+            if let id = providerData["messageId"] as? String, !id.isEmpty {
+                lastPlausible[id] = plausible
+            } else if !plausible {
+                implausibleWithoutID = true
+            }
+        }
+        guard completed else { return nil }
+        var implausible = Set(lastPlausible.filter { !$0.value }.keys)
+        if implausibleWithoutID { implausible.insert("") }
+        return implausible
+    }
+
+    static func workBuddyUsageIsPlausible(_ usage: [String: Any]) -> Bool {
+        func count(_ keys: String...) -> Int? {
+            for key in keys {
+                if let value = usage[key] { return anyIntOrNil(value) }
+            }
+            return nil
+        }
+        func detail(_ key: String) -> Int {
+            var total = 0
+            for container in ["inputTokensDetails", "input_tokens_details"] {
+                if let one = usage[container] as? [String: Any] {
+                    total += anyIntOrNil(one[key]) ?? 0
+                } else if let list = usage[container] as? [[String: Any]] {
+                    total += list.reduce(0) { $0 + (anyIntOrNil($1[key]) ?? 0) }
+                }
+            }
+            return total
+        }
+        let input = count("inputTokens", "input_tokens") ?? 0
+        let output = count("outputTokens", "output_tokens") ?? 0
+        let cached = detail("cached_tokens")
+        let written = count("cacheCreationTokens", "cache_creation_input_tokens") ?? 0
+        guard input >= 0, output >= 0, cached >= 0, written >= 0 else { return false }
+        guard cached + written <= input else { return false }
+        if let total = count("totalTokens", "total_tokens") {
+            guard total == input + output || total == input + output + written else { return false }
+        }
+        return true
+    }
+
+    private static func anyIntOrNil(_ value: Any?) -> Int? {
+        switch value {
+        case let number as NSNumber:
+            guard CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+            let double = number.doubleValue
+            guard double.isFinite, double.rounded() == double, abs(double) < 1e15 else { return nil }
+            return Int(double)
+        case let string as String:
+            return Int(string)
+        default:
+            return nil
+        }
+    }
+
     // MARK: - Mistral Vibe
 
     /// Mistral Vibe: each session is a directory
@@ -1631,6 +2197,11 @@ public enum CostUsageScanner {
             .appendingPathComponent(".vibe/logs/session", isDirectory: true)
         var discovery = DiscoveryOutcome()
         let files = collectMistralVibeMetaFiles(under: root, discovery: &discovery)
+        let unifiedAdapter = MistralVibeSessionAdapter()
+        let unifiedRoot = root.appendingPathComponent(mistralVibeUnifiedDirectoryName, isDirectory: true)
+        noteRootsReadable([unifiedRoot], discovery: &discovery)
+        let unifiedFiles = unifiedAdapter.discoverSessionFiles(homeDirectory: homeDirectory)
+            .filter { $0.lastPathComponent == mistralVibeUnifiedCurrentFileName }
         var aggregator = CostAggregator(tool: .mistralVibe, now: now)
         var cache = CostUsageScanCacheStore.shared.checkout(
             homeDirectory: homeDirectory, tool: .mistralVibe, retentionDays: retentionDays
@@ -1640,6 +2211,78 @@ public enum CostUsageScanner {
         var allSessionsRead = discovery.isComplete
         var coverage = ScanCoverageRecorder(now: now, trackedDays: nil)
 
+        // The unified copies first: a legacy session counts as moved only
+        // once its unified copy was actually read this pass.
+        var readUnifiedIDs: Set<String> = []
+        var unreadUnified: [String: [CostUsageScanCache.ParsedEvent]] = [:]
+        for file in unifiedFiles {
+            let sessionID = file.deletingLastPathComponent().lastPathComponent.lowercased()
+            if Task.isCancelled {
+                CostUsageScanCacheStore.shared.checkin(
+                    cache, homeDirectory: homeDirectory, tool: .mistralVibe,
+                    retentionDays: retentionDays, persist: false
+                )
+                var partial = aggregator.snapshot(jsonlFilesFound: files.count + unifiedFiles.count)
+                partial.scanCoverage = coverage.coverage(isComplete: false)
+                return partial
+            }
+            guard let print = unifiedAdapter.changeFingerprint(fileURL: file) else {
+                allSessionsRead = false
+                unreadUnified[sessionID] = shouldReparse
+                    ? [] : retainedEvents(cache.lastKnownEvents(for: file.path) ?? [], cutoff: cutoff)
+                continue
+            }
+            let mtime = Date(timeIntervalSince1970: TimeInterval(print.mtimeNanos) / 1_000_000_000)
+            var events: [CostUsageScanCache.ParsedEvent]
+            var emitBatch = true
+            if !shouldReparse, let cached = cache.reusable(for: file.path, mtime: mtime, size: print.size) {
+                events = retainedEvents(cached, cutoff: cutoff)
+                if events.count != cached.count {
+                    cache.store(events, for: file.path, mtime: mtime, size: print.size)
+                }
+            } else if let parsed = parseKitUsageSessionKeyed(
+                adapter: unifiedAdapter, file: file, cutoff: cutoff,
+                sourceKey: { _, sessionID in mistralVibeUnifiedSourceKey(sessionID: sessionID) },
+                modelLabel: { record, _ in
+                    // The store keeps an alias, not a model id, unless a
+                    // `meta.json` names one; an alias is never priced.
+                    record.model.flatMap { $0.isEmpty ? nil : $0 } ?? "mistral-vibe-unknown"
+                }
+            ), parsed.recordCount > 0 {
+                // A unified snapshot always carries the session's running
+                // total; none at all means its projection was not read.
+                events = parsed.events
+                cache.store(parsed.events, for: file.path, mtime: mtime, size: print.size)
+            } else {
+                // Not readable this pass: the legacy copy, if any, keeps
+                // standing in for it (below), and the pass is incomplete.
+                allSessionsRead = false
+                unreadUnified[sessionID] = shouldReparse
+                    ? [] : retainedEvents(cache.lastKnownEvents(for: file.path) ?? [], cutoff: cutoff)
+                emitBatch = false
+                continue
+            }
+            readUnifiedIDs.insert(sessionID)
+            if emitBatch, let first = events.lazy.map(\.date).min() {
+                coverage.record(start: first, lastWrite: mtime)
+            }
+            var priced: [PricedUsageEvent] = []
+            priced.reserveCapacity(eventSink == nil ? 0 : events.count)
+            for event in events {
+                let optionalCost = costUSDIfPriceable(tool: .mistralVibe, event: event, pricing: pricing)
+                if eventSink != nil {
+                    priced.append(PricedUsageEvent(event: event, costUSD: optionalCost))
+                }
+                aggregator.add(at: event.date, model: event.model, input: event.input,
+                               output: event.output, cache: event.cache, costUSD: optionalCost ?? 0)
+            }
+            if emitBatch {
+                await emit(eventSink, tool: .mistralVibe, file: file, mtime: mtime, size: print.size,
+                           events: priced, sourceKey: mistralVibeUnifiedSourceKey(sessionID: sessionID),
+                           retainedSince: cutoff)
+            }
+        }
+        var legacyCountedIDs: Set<String> = []
         for file in files {
             if Task.isCancelled {
                 CostUsageScanCacheStore.shared.checkin(
@@ -1658,18 +2301,42 @@ public enum CostUsageScanner {
                 if events.count != cached.count {
                     cache.store(events, for: file.path, mtime: mtime, size: size)
                 }
-            } else if let parsed = parseMistralVibeMeta(file: file, cutoff: cutoff) {
-                events = parsed
-                cache.store(parsed, for: file.path, mtime: mtime, size: size)
             } else {
-                // A `meta.json` caught mid-write, locked or gone: the same
-                // rule as every other scanner — never cache an empty result
-                // against the live fingerprint, never tell the ledger the
-                // session is empty.
-                allSessionsRead = false
-                events = shouldReparse ? [] : retainedEvents(cache.lastKnownEvents(for: file.path) ?? [], cutoff: cutoff)
-                emitBatch = false
+                switch parseMistralVibeMeta(file: file, cutoff: cutoff) {
+                case .session(let parsed):
+                    events = parsed
+                    cache.store(parsed, for: file.path, mtime: mtime, size: size)
+                case .unreadable:
+                    // A `meta.json` caught mid-write, locked or gone: the
+                    // same rule as every other scanner — never cache an
+                    // empty result against the live fingerprint, never tell
+                    // the ledger the session is empty.
+                    allSessionsRead = false
+                    events = shouldReparse ? [] : retainedEvents(cache.lastKnownEvents(for: file.path) ?? [], cutoff: cutoff)
+                    emitBatch = false
+                case .unusable:
+                    // Read, but nothing this parser can count: a session
+                    // that has not saved its totals yet, one with no date,
+                    // or one that began before the retention cutoff. That
+                    // is not "the session is now empty", so the ledger is
+                    // not told anything and its rows stay; the pass is still
+                    // complete, since there is nothing more to read.
+                    events = shouldReparse ? [] : retainedEvents(cache.lastKnownEvents(for: file.path) ?? [], cutoff: cutoff)
+                    emitBatch = false
+                }
             }
+            let legacyID = events.first?.sessionId?.lowercased()
+            if let legacyID, readUnifiedIDs.contains(legacyID) {
+                // Superseded by its unified-store copy. An empty batch under a
+                // fixed fingerprint clears the rows this source wrote before
+                // the move, once; the unified source carries the session now.
+                await emit(eventSink, tool: .mistralVibe, file: file,
+                           mtime: Self.mistralVibeSupersededFingerprint.mtime,
+                           size: Self.mistralVibeSupersededFingerprint.size, events: [],
+                           sourceKey: mistralVibeSourceKey(for: file), retainedSince: cutoff)
+                continue
+            }
+            if let legacyID { legacyCountedIDs.insert(legacyID) }
             // A session covers its start day (where its event is dated)
             // through its last save — the days the old end-dated rule could
             // have put it on.
@@ -1691,16 +2358,39 @@ public enum CostUsageScanner {
                            sourceKey: mistralVibeSourceKey(for: file), retainedSince: cutoff)
             }
         }
-        if discovery.isComplete { cache.prune(known: Set(files.map(\.path))) }
+        // A unified session that could not be read keeps its last known
+        // usage in the total — unless its legacy copy already stood in.
+        for (sessionID, events) in unreadUnified where !legacyCountedIDs.contains(sessionID) {
+            for event in events {
+                let optionalCost = costUSDIfPriceable(tool: .mistralVibe, event: event, pricing: pricing)
+                aggregator.add(at: event.date, model: event.model, input: event.input,
+                               output: event.output, cache: event.cache, costUSD: optionalCost ?? 0)
+            }
+        }
+        if discovery.isComplete { cache.prune(known: Set((files + unifiedFiles).map(\.path))) }
         if !shouldReparse || allSessionsRead {
             cache.parserVersion = mistralVibeParserVersion
         }
         CostUsageScanCacheStore.shared.checkin(
             cache, homeDirectory: homeDirectory, tool: .mistralVibe, retentionDays: retentionDays
         )
-        var snapshot = aggregator.snapshot(jsonlFilesFound: files.count)
+        var snapshot = aggregator.snapshot(jsonlFilesFound: files.count + unifiedFiles.count)
         snapshot.scanCoverage = coverage.coverage(isComplete: allSessionsRead)
         return snapshot
+    }
+
+    static let mistralVibeUnifiedDirectoryName = "unified"
+    static let mistralVibeUnifiedCurrentFileName = "CURRENT"
+
+    /// The fingerprint a superseded legacy session is re-ingested under. No
+    /// real file has it, so the empty batch reaches the ledger once and every
+    /// later pass is a no-op.
+    static let mistralVibeSupersededFingerprint = (mtime: Date(timeIntervalSince1970: 0), size: Int64(-1))
+
+    /// The ledger identity of a unified-store session (`unified/<id>/`):
+    /// its session id, which is also its directory's name.
+    static func mistralVibeUnifiedSourceKey(sessionID: String) -> String {
+        PrivacyPreservingHash.fileComponent(prefix: "mistral-vibe-unified-v1", rawValue: sessionID.lowercased())
     }
 
     /// The ledger identity of a Vibe session: its directory's name
@@ -1749,29 +2439,40 @@ public enum CostUsageScanner {
 
     static let mistralVibeMaxMetaBytes = 16 * 1_048_576
 
-    /// The session's one event, `[]` when it has nothing to count, or `nil`
-    /// when `meta.json` could not be read as JSON — empty, oversized,
-    /// unreadable, or caught half-written.
-    static func parseMistralVibeMeta(file: URL, cutoff: Date?) -> [CostUsageScanCache.ParsedEvent]? {
+    /// What one `meta.json` says.
+    enum MistralVibeMeta {
+        /// The session's one event — `[]` for a session whose saved totals
+        /// are genuinely zero, which empties its rows like any source read
+        /// empty.
+        case session([CostUsageScanCache.ParsedEvent])
+        /// Not readable as JSON: empty, oversized, locked, half-written.
+        case unreadable
+        /// Read, but nothing to count and nothing said about the session's
+        /// rows: no `session_id` / `stats` yet, no date, or a session that
+        /// began before the retention cutoff.
+        case unusable
+    }
+
+    static func parseMistralVibeMeta(file: URL, cutoff: Date?) -> MistralVibeMeta {
         guard let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.intValue,
               size > 0, size <= mistralVibeMaxMetaBytes,
               let data = try? Data(contentsOf: file),
               let meta = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        else { return nil }
+        else { return .unreadable }
         guard let sessionID = (meta["session_id"] as? String).flatMap({ $0.isEmpty ? nil : $0 }),
               let stats = meta["stats"] as? [String: Any]
-        else { return [] }
-        let prompt = max(0, anyInt(stats["session_prompt_tokens"]))
-        let cached = min(prompt, max(0, anyInt(stats["session_cached_tokens"])))
-        let completion = max(0, anyInt(stats["session_completion_tokens"]))
-        guard prompt > 0 || completion > 0 else { return [] }
+        else { return .unusable }
         // `start_time` first: it is the one date that does not move as the
         // session grows (see `scanMistralVibe`).
         guard let date = [meta["start_time"], meta["end_time"]]
             .compactMap({ ($0 as? String).flatMap(SessionParsing.date) })
             .first
-        else { return [] }
-        if let cutoff, date < cutoff { return [] }
+        else { return .unusable }
+        if let cutoff, date < cutoff { return .unusable }
+        let prompt = max(0, anyInt(stats["session_prompt_tokens"]))
+        let cached = min(prompt, max(0, anyInt(stats["session_cached_tokens"])))
+        let completion = max(0, anyInt(stats["session_completion_tokens"]))
+        guard prompt > 0 || completion > 0 else { return .session([]) }
 
         let config = meta["config"] as? [String: Any]
         let alias = (config?["active_model"] as? String) ?? ""
@@ -1787,7 +2488,7 @@ public enum CostUsageScanner {
         }
         let resolved = (entry?["name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let environment = meta["environment"] as? [String: Any]
-        return [CostUsageScanCache.ParsedEvent(
+        return .session([CostUsageScanCache.ParsedEvent(
             date: date,
             model: resolved ?? (alias.isEmpty ? "mistral-vibe-unknown" : alias),
             input: prompt - cached,
@@ -1797,7 +2498,7 @@ public enum CostUsageScanner {
             messageId: sessionID,
             harness: .mistralVibe,
             projectPath: (environment?["working_directory"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-        )]
+        )])
     }
 
     static let museSubagentDirectoryName = "subagent"
@@ -2054,12 +2755,10 @@ public enum CostUsageScanner {
             autoreleasepool {
                 guard !lineData.isEmpty,
                       lineData.contains(asciiSequence: "turn_completed"),
-                      lineData.contains(asciiSequence: "usage"),
                       let obj = (try? JSONSerialization.jsonObject(with: lineData)) as? [String: Any],
                       let params = obj["params"] as? [String: Any],
                       let update = params["update"] as? [String: Any],
-                      update["sessionUpdate"] as? String == "turn_completed",
-                      let usage = update["usage"] as? [String: Any]
+                      update["sessionUpdate"] as? String == "turn_completed"
                 else { return }
                 let meta = params["_meta"] as? [String: Any]
                 guard let date = grokLineDate(meta: meta, line: obj) else { return }
@@ -2067,6 +2766,19 @@ public enum CostUsageScanner {
                 guard isRetained(date, cutoff: cutoff) else { return }
                 let eventId = normalizedNonEmpty(meta?["eventId"] as? String)
                 let sessionId = firstNonEmptyString(params["sessionId"]) ?? fallbackSessionId
+                guard let usage = update["usage"] as? [String: Any] else {
+                    // A turn that ended in an error carries no usage: one
+                    // failed request of no tokens, under the session's model.
+                    guard update["stop_reason"] as? String == "error" else { return }
+                    let model = fallbackModel()
+                    if let eventId, !seen.insert("\(eventId)\u{0}\(model)").inserted { return }
+                    events.append(CostUsageScanCache.ParsedEvent(
+                        date: date, model: model, input: 0, output: 0, cache: 0,
+                        sessionId: sessionId, messageId: eventId, harness: .grokBuild,
+                        projectPath: projectPath, requestStatus: .failed
+                    ))
+                    return
+                }
                 let rows: [(String, [String: Any])]
                 if let perModel = usage["modelUsage"] as? [String: Any], !perModel.isEmpty {
                     rows = perModel.keys.sorted().compactMap { name in
@@ -2118,7 +2830,8 @@ public enum CostUsageScanner {
             messageId: eventId,
             harness: .grokBuild,
             projectPath: projectPath,
-            reportedCostUSD: ticks > 0 ? Double(ticks) / grokCostTicksPerUSD : nil
+            reportedCostUSD: ticks > 0 ? Double(ticks) / grokCostTicksPerUSD : nil,
+            requestStatus: .succeeded
         )
     }
 
@@ -2371,7 +3084,9 @@ public enum CostUsageScanner {
             for dbFile in cascade.dbFiles {
                 fileCount += 1
                 knownPaths.insert(dbFile.path)
-                let (mtime, size) = fileFingerprint(dbFile)
+                // A turn lands in the conversation's `-wal` long before a
+                // checkpoint touches the main file.
+                let (mtime, size) = sqliteDatabaseFingerprint(dbFile)
                 let cached = cache.reusable(for: dbFile.path, mtime: mtime, size: size)
                 if let cached, !shouldReparseDatabases {
                     let retained = retainedEvents(cached, cutoff: cutoff)
@@ -2388,7 +3103,7 @@ public enum CostUsageScanner {
                     if !cached.isEmpty { handledByDB = true }
                     continue
                 }
-                let readResult = AntigravitySessionReader.readGenMetadataResult(at: dbFile)
+                let readResult = AntigravityLiveDatabaseReader.readTurns(at: dbFile)
                 if case let .success(turns) = readResult, !turns.isEmpty {
                     let parsed = antigravityEvents(fromDB: turns, sessionId: cascade.id, cutoff: cutoff)
                     cache.store(parsed, for: dbFile.path, mtime: mtime, size: size)
@@ -2814,18 +3529,21 @@ public enum CostUsageScanner {
         event: CostUsageScanCache.ParsedEvent,
         pricing: CostPricingContext
     ) -> Double? {
+        // A request that failed was not billed.
+        if event.requestStatus == .failed { return 0 }
         // A cost the harness reported itself is the bill; the price table is
         // only an estimate for events that carry none.
         if let reported = event.reportedCostUSD { return reported }
         switch tool {
         case .codex:
-            guard let entry = pricing.codexEntry(for: event.model, serviceTier: event.serviceTier) else { return nil }
+            let tier = event.serviceTier ?? "default"
+            guard let entry = pricing.codexEntry(for: event.model, serviceTier: tier) else { return nil }
             return CostUsagePricing.codexCostUSD(
                 pricing: entry,
                 inputTokens: event.input + event.cache,
                 cachedInputTokens: event.cache,
                 outputTokens: event.output,
-                serviceTier: event.serviceTier
+                serviceTier: tier
             )
         case .claude:
             guard let entry = pricing.claudeEntry(for: event.model) else { return nil }
@@ -2837,7 +3555,8 @@ public enum CostUsageScanner {
                 cacheReadInputTokens: cacheRead,
                 cacheCreationInputTokens: cacheCreation,
                 outputTokens: event.output,
-                isFast: eventIsFast(event)
+                isFast: eventIsFast(event),
+                cacheCreation1hInputTokens: event.cacheCreation1h ?? 0
             )
         case .gemini:
             guard let entry = pricing.geminiEntry(for: event.model) else { return nil }
@@ -2857,15 +3576,15 @@ public enum CostUsageScanner {
                 outputTokens: event.output
             )
         case .antigravity:
-            guard let entry = pricing.antigravityEntry(for: event.model) else { return nil }
             let cacheCreation = max(0, event.cacheCreation ?? 0)
             let cacheRead = max(0, event.cache - cacheCreation)
             return CostUsagePricing.antigravityCostUSD(
-                pricing: entry,
+                model: event.model,
                 inputTokens: event.input,
                 cacheReadInputTokens: cacheRead,
                 cacheCreationInputTokens: cacheCreation,
-                outputTokens: event.output
+                outputTokens: event.output,
+                dataSet: pricing.dataSet
             )
         case .muse:
             guard let entry = pricing.museEntry(for: event.model) else { return nil }
@@ -2890,6 +3609,16 @@ public enum CostUsageScanner {
                 inputTokens: event.input,
                 cacheTokens: event.cache,
                 cacheCreationTokens: event.cacheCreation ?? 0,
+                outputTokens: event.output
+            )
+        case .noQuotaHarness:
+            let cacheWrite = min(max(0, event.cacheCreation ?? 0), max(0, event.cache))
+            return CostUsagePricing.noQuotaHarnessCostUSD(
+                dataSet: pricing.dataSet,
+                model: event.model,
+                inputTokens: event.input,
+                cacheReadTokens: max(0, event.cache - cacheWrite),
+                cacheWriteTokens: cacheWrite,
                 outputTokens: event.output
             )
         case .chatgptChat, .museAgent, .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi, .cursor, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .kilo, .kiro, .ollama, .openRouter, .warp:
@@ -2968,14 +3697,17 @@ public enum CostUsageScanner {
         var unkeyed: [CostUsageScanCache.ParsedEvent] = []
 
         for event in events {
-            guard let sessionId = event.sessionId,
-                  let messageId = event.messageId,
+            // One API response is one (message id, request id) wherever it
+            // was copied — a resumed, forked or compacted session repeats
+            // the messages it carries over. Both ids are minted by the API,
+            // so two different responses never share them.
+            guard let messageId = event.messageId,
                   let requestId = event.requestId
             else {
                 unkeyed.append(event)
                 continue
             }
-            let key = "\(sessionId)\u{0}\(messageId)\u{0}\(requestId)"
+            let key = "\(messageId)\u{0}\(requestId)"
             if let existing = keyed[key] {
                 if claudeEventWins(candidate: event, existing: existing) {
                     keyed[key] = event

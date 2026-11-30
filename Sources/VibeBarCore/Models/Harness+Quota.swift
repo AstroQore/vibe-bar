@@ -14,15 +14,16 @@ import Foundation
 /// library that reads session stores has no business knowing what anything
 /// costs, and `ToolType` is Vibe Bar's own vocabulary.
 extension Harness {
-    /// The `ToolType` whose quota this harness consumes. Usage rows are still
-    /// stored under this tool, so the harness dimension refines the existing
-    /// per-tool ledger rather than replacing it.
+    /// The `ToolType` whose quota this harness consumes. Usage rows are
+    /// stored under this tool (`ledgerTool`), so the harness dimension refines
+    /// the existing per-tool ledger rather than replacing it.
     ///
-    /// `nil` for a **session-only** harness: one Vibe Bar lists sessions for
-    /// but tracks no quota of. DeepSeek Harness, OpenCode, WorkBuddy and
-    /// CodeBuddy Code run whatever model or plan the user points them at, so
-    /// claiming one SubProvider's quota for them would be a guess. They have
-    /// a company (`companyName`) but no place on the quota axis.
+    /// `nil` for a harness that draws on **no tracked quota**. DeepSeek
+    /// Harness, OpenCode, WorkBuddy and CodeBuddy Code run whatever model or
+    /// plan the user points them at, so claiming one SubProvider's quota for
+    /// them would be a guess. They have a company (`companyName`) but no
+    /// place on the quota axis; their usage is still scanned and stored
+    /// under `ToolType.noQuotaHarness`.
     public var quotaTool: ToolType? {
         switch self {
         case .codex, .chatgptWork:      .codex
@@ -47,19 +48,25 @@ extension Harness {
         }
     }
 
-    /// Whether Vibe Bar tracks a quota for this harness at all. A
-    /// session-only harness appears on the Sessions page and in the MCP
-    /// session tools, never on a quota, usage or cost surface.
-    public var isSessionOnly: Bool { quotaTool == nil }
+    /// Whether Vibe Bar tracks a quota for this harness at all. A harness
+    /// without one appears on the Sessions page and on every usage surface
+    /// (`usage.*`, the Usage page), under its harness name, and never on a
+    /// quota or company surface.
+    public var hasQuota: Bool { quotaTool != nil }
+
+    /// The ledger's `tool` for this harness's rows: its quota tool, or
+    /// `ToolType.noQuotaHarness` for a harness that draws on no tracked
+    /// quota. A usage filter naming harnesses narrows the ledger with this.
+    public var ledgerTool: ToolType { quotaTool ?? .noQuotaHarness }
 
     /// L1 company representative — the same one the quota chips filter by, so
     /// a harness row and a company chip always agree on the brand.
-    /// `nil` for a session-only harness, whose company has no `ToolType`.
+    /// `nil` for a harness without a quota, whose company has no `ToolType`.
     public var company: ToolType? {
         quotaTool.map { $0.coreProviderRepresentative ?? $0 }
     }
 
-    /// L1 company name, e.g. "OpenAI" / "Google AI". A session-only harness
+    /// L1 company name, e.g. "OpenAI" / "Google AI". A harness without a quota
     /// still names its maker, spelled the way `ProviderHierarchyCatalog`
     /// spells the same company where it has a quota entry (Tencent, OpenCode).
     public var companyName: String {
@@ -95,7 +102,9 @@ extension Harness {
         case .chatgptChat, .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi,
              .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine,
              .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .kilo, .kiro,
-             .ollama, .openRouter, .warp:
+             .ollama, .openRouter, .warp, .noQuotaHarness:
+            // `.noQuotaHarness` rows always carry their harness; there is no
+            // single one to assume.
             nil
         }
     }

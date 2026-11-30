@@ -54,6 +54,10 @@ def hierarchy() -> dict:
     for case, entry in re.findall(
         r"case \.(\w+):\s*return ProviderHierarchyCatalog\.(\w+)", table
     ):
+        # `noQuotaHarness` is the usage ledger's identity for harnesses that
+        # draw on no tracked quota; it has no place on the quota axis.
+        if case == "noQuotaHarness":
+            continue
         if entry not in catalog:
             raise SystemExit(f"{case} points at unknown catalog entry {entry}")
         out[case] = catalog[entry]

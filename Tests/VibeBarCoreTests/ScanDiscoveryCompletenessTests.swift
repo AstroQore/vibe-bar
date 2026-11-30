@@ -44,7 +44,7 @@ final class ScanDiscoveryCompletenessTests: XCTestCase {
     }
 
     func testMissingRootsAreComplete() async throws {
-        for tool in [ToolType.codex, .grok, .mistralVibe, .antigravity] {
+        for tool in [ToolType.codex, .grok, .mistralVibe, .antigravity, .claude, .gemini] {
             let snapshot = try await scan(tool)
             XCTAssertEqual(snapshot.scanCoverage?.isComplete, true, "\(tool)")
         }
@@ -118,6 +118,28 @@ final class ScanDiscoveryCompletenessTests: XCTestCase {
             CostUsageScanCache.load(homeDirectory: home.path, tool: .antigravity).antigravityDBParserVersion,
             CostUsageScanner.antigravityDBParserVersion
         )
+    }
+
+    func testUnreadableGeminiChatsDirectoryMakesThePassIncomplete() async throws {
+        let chats = try directory(".gemini/tmp/project-hash/chats")
+        try Data("{}\n".utf8).write(to: chats.appendingPathComponent("session-1.jsonl"))
+        try lock(chats)
+        let blocked = try await scan(.gemini)
+        XCTAssertEqual(blocked.scanCoverage?.isComplete, false)
+        unlock(chats)
+        let readable = try await scan(.gemini)
+        XCTAssertEqual(readable.scanCoverage?.isComplete, true)
+    }
+
+    func testUnreadableClaudeProjectDirectoryMakesThePassIncomplete() async throws {
+        let project = try directory(".claude/projects/-Users-example-project")
+        try Data("{}\n".utf8).write(to: project.appendingPathComponent("s.jsonl"))
+        try lock(project)
+        let blocked = try await scan(.claude)
+        XCTAssertEqual(blocked.scanCoverage?.isComplete, false)
+        unlock(project)
+        let readable = try await scan(.claude)
+        XCTAssertEqual(readable.scanCoverage?.isComplete, true)
     }
 
     /// End to end: a pending history correction is not consumed by a pass

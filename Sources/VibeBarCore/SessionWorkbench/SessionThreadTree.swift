@@ -65,6 +65,14 @@ public struct SessionThreadTree: Sendable, Hashable {
     }
 
     public static let nestedKinds: Set<SessionStructureKind> = [.subagent, .fork, .agentCreated, .guardian]
+
+    /// The kind a row shows when no structure parse says otherwise: a
+    /// Claude subagent transcript, or a row the session kit marks as a child
+    /// (`parentSessionID`), is a subagent — the same rule `Entry` nests by,
+    /// so the list row's chip and the conversation masthead agree.
+    public static func fallbackKind(for summary: SessionSummary) -> SessionStructureKind? {
+        ClaudeSubagentFiles.isSubagentSummary(summary) || summary.parentSessionID != nil ? .subagent : nil
+    }
     public static let filteredKinds: Set<SessionStructureKind> = [.exec, .automation]
 
     /// Roots in input order.

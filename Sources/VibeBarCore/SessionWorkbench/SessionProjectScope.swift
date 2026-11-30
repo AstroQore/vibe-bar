@@ -33,6 +33,10 @@ public struct SessionProjectlessSignals: Hashable, Sendable {
     /// Thread ids Codex Desktop itself lists as chats outside projects
     /// (`projectless-thread-ids` in its global state).
     public var codexProjectlessThreadIDs: Set<String>
+    /// Projects the user assigned to sessions started outside any project
+    /// (accepted project suggestions), by `SessionInsightKey`. Vibe Bar's
+    /// own state — the session files are never touched.
+    public var assignedProjects: [String: String] = [:]
 
     public init(
         homeDirectory: String,
@@ -99,6 +103,10 @@ public enum SessionProjectScope {
         for summary: SessionSummary,
         signals: SessionProjectlessSignals
     ) -> SessionProjectPlacement {
+        if !signals.assignedProjects.isEmpty,
+           let assigned = signals.assignedProjects[SessionInsightKey.of(summary)] {
+            return .project(assigned)
+        }
         let directory = summary.projectDir.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .flatMap { $0.isEmpty ? nil : $0 }
 
@@ -381,6 +389,7 @@ public final class SessionProjectlessSignalsCache: @unchecked Sendable {
     private let lock = NSLock()
     private let homeDirectory: String
     private var signals: SessionProjectlessSignals
+    private var assignments: [String: String] = [:]
     private var stamps: [Stamp?]?
 
     public init(homeDirectory: String) {
@@ -390,7 +399,21 @@ public final class SessionProjectlessSignalsCache: @unchecked Sendable {
 
     /// The latest snapshot (the defaults until the first refresh lands).
     public var current: SessionProjectlessSignals {
-        lock.withLock { signals }
+        lock.withLock {
+            var merged = signals
+            merged.assignedProjects = assignments
+            return merged
+        }
+    }
+
+    /// Replaces the user's project assignments. Returns whether they moved.
+    @discardableResult
+    public func setAssignments(_ assigned: [String: String]) -> Bool {
+        lock.withLock {
+            guard assigned != assignments else { return false }
+            assignments = assigned
+            return true
+        }
     }
 
     /// Re-read the settings when they changed. Returns whether the snapshot

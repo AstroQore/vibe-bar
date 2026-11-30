@@ -109,6 +109,7 @@ struct SessionListView: View {
             )
         )
         .equatable()
+        .opacity(row.isFilterContext ? 0.5 : 1)
         .onAppear {
             if isLast { model.loadMoreSummaries() }
         }
@@ -128,11 +129,11 @@ struct SessionListView: View {
         .disabled(!canResume)
         Button(L10n.Workbench.Skills.menuRevealInFinder) { model.revealInFinder(row.summary) }
         if let target = SessionConversionTarget.target(for: row.summary.provider) {
-            Button(SessionPageStrings.convertMenu(target)) { model.requestConvert(row.summary) }
+            Button(L10n.Workbench.Sessions.Convert.menu(harness: target.harnessName)) { model.requestConvert(row.summary) }
                 .disabled(!SessionManagerModel.isConvertible(row.summary) || model.isConverting)
         }
         Divider()
-        Button(SessionPageStrings.trashMenu, role: .destructive) {
+        Button(L10n.Workbench.Sessions.Trash.menu, role: .destructive) {
             model.requestDelete([row.summary])
         }
             .disabled(!SessionManagerModel.isDeletable(row.summary))
@@ -179,7 +180,7 @@ struct SessionListView: View {
     /// its two passes; say so when it stopped there, the way the browsing
     /// list says it stopped at its ceiling.
     private var searchCapNotice: some View {
-        Text(SessionPageStrings.searchCapNotice(count: AppLocale.number(SessionManagerModel.searchResultLimit)))
+        Text(L10n.Workbench.Sessions.List.searchCapNotice(count: AppLocale.number(SessionManagerModel.searchResultLimit)))
             .font(.system(size: max(10, density.resetCountdownFontSize)))
             .foregroundStyle(.tertiary)
             .multilineTextAlignment(.center)
@@ -272,7 +273,7 @@ struct SessionListView: View {
         // The index has sessions; the date range or the folder filters left
         // none of them. "No session logs on this Mac" would be wrong.
         if model.indexHasSessions {
-            return SessionPageStrings.filtersNoMatchDetail
+            return L10n.Workbench.Sessions.Empty.filtersNoMatchDetail
         }
         return L10n.Workbench.Sessions.Empty.noLogsDetail(count: Harness.allCases.count)
     }
@@ -482,7 +483,7 @@ struct SessionRow: View, Equatable {
     /// The chip that says what kind of thread a row is: always on a folded
     /// child, and on a top-level row only when its parent is not listed.
     private var kindChip: SessionStructureKind? {
-        guard let kind = row.kind ?? (ClaudeSubagentFiles.isSubagentSummary(summary) ? .subagent : nil),
+        guard let kind = row.kind ?? SessionThreadTree.fallbackKind(for: summary),
               kind != .interactive
         else { return nil }
         return isThread || row.isOrphanThread || SessionThreadTree.filteredKinds.contains(kind) ? kind : nil

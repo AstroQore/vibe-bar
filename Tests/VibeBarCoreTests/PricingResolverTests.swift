@@ -292,4 +292,16 @@ final class PricingResolverTests: XCTestCase {
         PricingResolver.testOverride = nil
         XCTAssertNotEqual(PricingResolver.active.updatedAt, "2099-01-03")
     }
+    /// A test that sets no override gets the built-in table, never this
+    /// Mac's `~/.vibebar/pricing_cache.json`.
+    func testTestsNeverReadTheRealHomePriceCache() {
+        PricingResolver.testOverride = nil
+        PricingResolver.forgetCachedStateForTests()
+        defer { PricingResolver.forgetCachedStateForTests() }
+        XCTAssertTrue(PricingResolver.ignoresRealHomeCache)
+        XCTAssertEqual(PricingResolver.active, PricingResolver.builtIn)
+        XCTAssertEqual(PricingResolver.resolveForProcess(homeDirectory: RealHomeDirectory.path), PricingResolver.builtIn)
+        XCTAssertFalse(PricingResolver.reloadIfChanged(), "the built-in table again, not the cache")
+        XCTAssertEqual(PricingResolver.active, PricingResolver.builtIn)
+    }
 }

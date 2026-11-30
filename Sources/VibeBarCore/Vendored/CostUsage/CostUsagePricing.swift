@@ -82,8 +82,13 @@ public enum CostUsagePricing {
             }
             return pricing.thresholdTokens == nil
         case .antigravity:
-            let models = dataSet.providers.antigravity.models
-            return models[normalizeAntigravityModel(model, models: models)] != nil
+            // Priced through the Gemini or Claude row it names, whose
+            // long-context tier needs request boundaries.
+            switch antigravityPricing(for: model, dataSet: dataSet) {
+            case .gemini(let entry): return entry.thresholdTokens == nil
+            case .claude(let entry): return entry.thresholdTokens == nil && (entry.fastMultiplier ?? 1.0) == 1.0
+            case nil: return false
+            }
         case .muse:
             let models = dataSet.providers.muse.models
             guard let pricing = models[normalizeMuseModel(model, models: models)] else {
@@ -104,25 +109,23 @@ public enum CostUsagePricing {
                 return false
             }
             return pricing.thresholdTokens == nil
+        case .noQuotaHarness:
+            // A Claude row may also carry a fast multiplier; only plain
+            // single-tier rows reprice from a sum.
+            switch noQuotaHarnessPricing(for: model, dataSet: dataSet) {
+            case .claude(let entry): return entry.thresholdTokens == nil && (entry.fastMultiplier ?? 1.0) == 1.0
+            case .codex(let entry):
+                return entry.thresholdTokens == nil && (entry.fastMultiplier ?? 1.0) == 1.0 && entry.ultrafast == nil
+            case .gemini(let entry): return entry.thresholdTokens == nil
+            case .grok(let entry): return entry.thresholdTokens == nil
+            case nil: return false
+            }
         case .chatgptChat, .museAgent, .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi,
              .cursor, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan,
              .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo,
-             .kilo, .kiro, .ollama, .openRouter, .warp:
+             .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
             return false
         }
-    }
-
-    private static func tieredCost(
-        tokens: Int,
-        base: Double,
-        above: Double?,
-        threshold: Int?
-    ) -> Double {
-        let tokens = max(0, tokens)
-        guard let threshold, let above else { return Double(tokens) * base }
-        let below = min(tokens, threshold)
-        let over = max(tokens - threshold, 0)
-        return Double(below) * base + Double(over) * above
     }
 
     // MARK: - Model-suffix patterns
@@ -320,7 +323,8 @@ public enum CostUsagePricing {
         cacheReadInputTokens: Int,
         cacheCreationInputTokens: Int,
         outputTokens: Int,
-        isFast: Bool = false
+        isFast: Bool = false,
+        cacheCreation1hInputTokens: Int = 0
     ) -> Double? {
         let claude = PricingResolver.active.providers.claude.models
         guard let pricing = claude[normalizeClaudeModel(model, models: claude)] else { return nil }
@@ -330,46 +334,54 @@ public enum CostUsagePricing {
             cacheReadInputTokens: cacheReadInputTokens,
             cacheCreationInputTokens: cacheCreationInputTokens,
             outputTokens: outputTokens,
-            isFast: isFast
+            isFast: isFast,
+            cacheCreation1hInputTokens: cacheCreation1hInputTokens
         )
     }
 
+    /// Anthropic prices a one-hour cache write at twice the input rate (a
+    /// five-minute write, the table's `cacheCreation`, at 1.25×): the
+    /// published multiplier, applied to whichever input rate the request is
+    /// billed at. https://platform.claude.com/docs/en/about-claude/pricing
+    static let claudeOneHourCacheWriteMultiplier = 2.0
+
+    /// `cacheCreationInputTokens` is every cache write;
+    /// `cacheCreation1hInputTokens` the one-hour part of it (the rest are
+    /// five-minute writes). A request whose whole prompt — fresh input,
+    /// cache reads and writes — passes the long-context threshold is billed
+    /// entirely at the long-context rates, not only its excess.
     static func claudeCostUSD(
         pricing: PricingDataSet.ClaudeEntry,
         inputTokens: Int,
         cacheReadInputTokens: Int,
         cacheCreationInputTokens: Int,
         outputTokens: Int,
-        isFast: Bool
+        isFast: Bool,
+        cacheCreation1hInputTokens: Int = 0
     ) -> Double {
-        func tiered(_ tokens: Int, base: Double, above: Double?, threshold: Int?) -> Double {
-            guard let threshold, let above else { return Double(tokens) * base }
-            let below = min(tokens, threshold)
-            let over = max(tokens - threshold, 0)
-            return Double(below) * base + Double(over) * above
-        }
-
-        let base = tiered(
-            max(0, inputTokens),
-            base: pricing.input,
-            above: pricing.inputAboveThreshold,
-            threshold: pricing.thresholdTokens)
-            + tiered(
-                max(0, cacheReadInputTokens),
-                base: pricing.cacheRead,
-                above: pricing.cacheReadAboveThreshold,
-                threshold: pricing.thresholdTokens)
-            + tiered(
-                max(0, cacheCreationInputTokens),
-                base: pricing.cacheCreation,
-                above: pricing.cacheCreationAboveThreshold,
-                threshold: pricing.thresholdTokens)
-            + tiered(
-                max(0, outputTokens),
-                base: pricing.output,
-                above: pricing.outputAboveThreshold,
-                threshold: pricing.thresholdTokens)
+        let input = max(0, inputTokens)
+        let cacheRead = max(0, cacheReadInputTokens)
+        let cacheWrite = max(0, cacheCreationInputTokens)
+        let oneHour = min(max(0, cacheCreation1hInputTokens), cacheWrite)
+        let fiveMinute = cacheWrite - oneHour
+        let long = isLongContext(input + cacheRead + cacheWrite, threshold: pricing.thresholdTokens)
+        func rate(_ base: Double, _ above: Double?) -> Double { long ? (above ?? base) : base }
+        let inputRate = rate(pricing.input, pricing.inputAboveThreshold)
+        let base = Double(input) * inputRate
+            + Double(cacheRead) * rate(pricing.cacheRead, pricing.cacheReadAboveThreshold)
+            + Double(fiveMinute) * rate(pricing.cacheCreation, pricing.cacheCreationAboveThreshold)
+            + Double(oneHour) * inputRate * claudeOneHourCacheWriteMultiplier
+            + Double(max(0, outputTokens)) * rate(pricing.output, pricing.outputAboveThreshold)
         return base * fastFactor(isFast, pricing.fastMultiplier)
+    }
+
+    /// Whether a request is billed at its model's long-context tier: its
+    /// whole prompt (`promptTokens`, cached parts included) is over the
+    /// threshold. Anthropic, Google and xAI all bill such a request at the
+    /// higher rates in full, not just the tokens past the threshold.
+    static func isLongContext(_ promptTokens: Int, threshold: Int?) -> Bool {
+        guard let threshold else { return false }
+        return promptTokens > threshold
     }
 
     // MARK: - Gemini
@@ -433,28 +445,15 @@ public enum CostUsagePricing {
         let cached = min(max(0, cacheReadInputTokens), max(0, inputTokens))
         let nonCached = max(0, inputTokens - cached)
         let output = max(0, outputTokens)
-
-        func tier(_ tokens: Int, base: Double, above: Double?, threshold: Int?) -> Double {
-            guard let threshold, let above else { return Double(tokens) * base }
-            let below = min(tokens, threshold)
-            let over = max(tokens - threshold, 0)
-            return Double(below) * base + Double(over) * above
-        }
-
+        // The whole request moves to the long-context rates once its prompt
+        // (cached part included) is over the threshold.
+        let long = isLongContext(max(0, inputTokens), threshold: pricing.thresholdTokens)
+        func rate(_ base: Double, _ above: Double?) -> Double { long ? (above ?? base) : base }
         let cachedRate = pricing.cacheRead ?? pricing.input
         let cachedRateAbove = pricing.cacheReadAboveThreshold ?? pricing.inputAboveThreshold
-        return tier(nonCached,
-                    base: pricing.input,
-                    above: pricing.inputAboveThreshold,
-                    threshold: pricing.thresholdTokens)
-            + tier(cached,
-                   base: cachedRate,
-                   above: cachedRateAbove,
-                   threshold: pricing.thresholdTokens)
-            + tier(output,
-                   base: pricing.output,
-                   above: pricing.outputAboveThreshold,
-                   threshold: pricing.thresholdTokens)
+        return Double(nonCached) * rate(pricing.input, pricing.inputAboveThreshold)
+            + Double(cached) * rate(cachedRate, cachedRateAbove)
+            + Double(output) * rate(pricing.output, pricing.outputAboveThreshold)
     }
 
     // MARK: - Grok
@@ -514,22 +513,12 @@ public enum CostUsagePricing {
         let cached = min(max(0, cachedInputTokens), max(0, inputTokens))
         let nonCached = max(0, inputTokens - cached)
         let cachedRate = pricing.cacheRead ?? pricing.input
-        return tieredCost(
-            tokens: nonCached,
-            base: pricing.input,
-            above: pricing.inputAboveThreshold,
-            threshold: pricing.thresholdTokens
-        ) + tieredCost(
-            tokens: cached,
-            base: cachedRate,
-            above: pricing.cacheReadAboveThreshold ?? pricing.inputAboveThreshold,
-            threshold: pricing.thresholdTokens
-        ) + tieredCost(
-            tokens: outputTokens,
-            base: pricing.output,
-            above: pricing.outputAboveThreshold,
-            threshold: pricing.thresholdTokens
-        )
+        // Whole-request long-context billing, as for Claude and Gemini.
+        let long = isLongContext(max(0, inputTokens), threshold: pricing.thresholdTokens)
+        func rate(_ base: Double, _ above: Double?) -> Double { long ? (above ?? base) : base }
+        return Double(nonCached) * rate(pricing.input, pricing.inputAboveThreshold)
+            + Double(cached) * rate(cachedRate, pricing.cacheReadAboveThreshold ?? pricing.inputAboveThreshold)
+            + Double(max(0, outputTokens)) * rate(pricing.output, pricing.outputAboveThreshold)
     }
 
     // MARK: - Muse Code
@@ -650,6 +639,156 @@ public enum CostUsagePricing {
         return nil
     }
 
+    // MARK: - Harnesses without a quota
+
+    /// The price-table row a `ToolType.noQuotaHarness` model label resolves
+    /// to. Those harnesses (DeepSeek Harness, OpenCode, WorkBuddy, CodeBuddy
+    /// Code) run whatever model the user configures, so the label is
+    /// `<provider>/<model>` as the store recorded it
+    /// (`CostUsageScanner.noQuotaHarnessModelLabel`), and resolution is a
+    /// lookup, never a guess:
+    ///
+    /// - a provider with its own price table (`anthropic`, `openai`,
+    ///   `google`, `xai`, `mistral`, `meta`) is looked up in that table only;
+    /// - a first-party provider Vibe Bar has no table for (DeepSeek, MiniMax,
+    ///   Moonshot, Zhipu, Qwen, …) stays unpriced;
+    /// - any other leading component (a gateway such as `openrouter`, a
+    ///   user's own proxy, `ollama`) is peeled off and the rest resolved the
+    ///   same way, ending at the model id's own family (`claude-…`,
+    ///   `gpt-…`, `gemini-…`, `grok-…`, Mistral's ids).
+    ///
+    /// Anything else is `nil`: the request is stored unpriced and counted in
+    /// `unpricedRequests` until a table knows the model.
+    enum NoQuotaHarnessPricing {
+        case claude(PricingDataSet.ClaudeEntry)
+        case codex(PricingDataSet.CodexEntry)
+        case gemini(PricingDataSet.GeminiEntry)
+        case grok(PricingDataSet.GrokEntry)
+
+        var thresholdTokens: Int? {
+            switch self {
+            case .claude(let entry): entry.thresholdTokens
+            case .codex(let entry): entry.thresholdTokens
+            case .gemini(let entry): entry.thresholdTokens
+            case .grok(let entry): entry.thresholdTokens
+            }
+        }
+    }
+
+    private enum PriceFamily { case claude, codex, gemini, grok, mistral, muse }
+
+    /// First-party providers and the table that prices them.
+    private static let familyByProvider: [String: PriceFamily] = [
+        "anthropic": .claude, "claude": .claude,
+        "openai": .codex,
+        "google": .gemini, "gemini": .gemini, "google-vertex": .gemini, "vertex": .gemini,
+        "vertexai": .gemini, "google-ai-studio": .gemini,
+        "xai": .grok, "x-ai": .grok, "grok": .grok,
+        "mistral": .mistral, "mistralai": .mistral,
+        "meta": .muse, "meta-llama": .muse,
+    ]
+
+    /// First-party providers with no price table here. Their models stay
+    /// unpriced rather than borrowing another family's rates.
+    private static let unpricedProviders: Set<String> = [
+        "deepseek", "minimax", "moonshot", "moonshotai", "kimi", "zhipu", "zhipuai", "zai", "z-ai",
+        "qwen", "alibaba", "dashscope", "bailian", "xiaomi", "mimo", "tencent", "hunyuan",
+        "volcengine", "doubao", "bytedance", "baidu", "qianfan", "iflytek",
+    ]
+
+    private static func family(forModelID model: String) -> PriceFamily? {
+        if model.hasPrefix("claude") { return .claude }
+        if model.hasPrefix("gpt") || model.hasPrefix("o3") || model.hasPrefix("o4")
+            || model.hasPrefix("codex") { return .codex }
+        if model.hasPrefix("gemini") { return .gemini }
+        if model.hasPrefix("grok") { return .grok }
+        if model.hasPrefix("mistral") || model.hasPrefix("devstral") || model.hasPrefix("codestral")
+            || model.hasPrefix("magistral") || model.hasPrefix("ministral") { return .mistral }
+        return nil
+    }
+
+    static func noQuotaHarnessPricing(
+        for label: String,
+        dataSet: PricingDataSet = PricingResolver.active
+    ) -> NoQuotaHarnessPricing? {
+        var remainder = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var resolved: PriceFamily?
+        // At most a few gateway hops; a label is never deeper than that.
+        for _ in 0..<4 {
+            guard let slash = remainder.firstIndex(of: "/") else {
+                resolved = family(forModelID: remainder)
+                break
+            }
+            let provider = String(remainder[..<slash])
+            let rest = String(remainder[remainder.index(after: slash)...])
+            if let known = familyByProvider[provider] {
+                resolved = known
+                remainder = rest
+                break
+            }
+            if unpricedProviders.contains(provider) { return nil }
+            remainder = rest
+        }
+        guard let resolved, !remainder.isEmpty else { return nil }
+        let providers = dataSet.providers
+        switch resolved {
+        case .claude:
+            return providers.claude.models[normalizeClaudeModel(remainder, models: providers.claude.models)].map { .claude($0) }
+        case .codex:
+            return providers.codex.models[normalizeCodexModel(remainder, models: providers.codex.models)].map { .codex($0) }
+        case .gemini:
+            return providers.gemini.models[normalizeGeminiModel(remainder, models: providers.gemini.models)].map { .gemini($0) }
+        case .grok:
+            return providers.grok.models[normalizeGrokModel(remainder, models: providers.grok.models)].map { .grok($0) }
+        case .mistral:
+            return providers.mistral.models[normalizeMistralModel(remainder, models: providers.mistral.models)].map { .grok($0) }
+        case .muse:
+            return providers.muse.models[normalizeMuseModel(remainder, models: providers.muse.models)].map { .grok($0) }
+        }
+    }
+
+    /// One request of a `ToolType.noQuotaHarness` row. `inputTokens` is the
+    /// uncached input; `outputTokens` already includes reasoning. A cache
+    /// write is billed as one where the family has the rate (Claude) and as
+    /// uncached input everywhere else.
+    static func noQuotaHarnessCostUSD(
+        dataSet: PricingDataSet = PricingResolver.active,
+        model: String,
+        inputTokens: Int,
+        cacheReadTokens: Int,
+        cacheWriteTokens: Int,
+        outputTokens: Int
+    ) -> Double? {
+        let fresh = max(0, inputTokens)
+        let read = max(0, cacheReadTokens)
+        let write = max(0, cacheWriteTokens)
+        let output = max(0, outputTokens)
+        switch noQuotaHarnessPricing(for: model, dataSet: dataSet) {
+        case .claude(let entry):
+            return claudeCostUSD(
+                pricing: entry, inputTokens: fresh, cacheReadInputTokens: read,
+                cacheCreationInputTokens: write, outputTokens: output, isFast: false
+            )
+        case .codex(let entry):
+            return codexCostUSD(
+                pricing: entry, inputTokens: fresh + write + read, cachedInputTokens: read,
+                outputTokens: output, serviceTier: nil
+            )
+        case .gemini(let entry):
+            return geminiCostUSD(
+                pricing: entry, inputTokens: fresh + write + read, cacheReadInputTokens: read,
+                outputTokens: output
+            )
+        case .grok(let entry):
+            return grokCostUSD(
+                pricing: entry, inputTokens: fresh + write + read, cachedInputTokens: read,
+                outputTokens: output
+            )
+        case nil:
+            return nil
+        }
+    }
+
     // MARK: - Mistral Vibe
 
     /// Mistral Vibe logs the La Plateforme id its alias resolves to
@@ -713,24 +852,72 @@ public enum CostUsagePricing {
         return antigravity[normalizeAntigravityModel(model, models: antigravity)]?.displayLabel
     }
 
+    /// The real price list an AntiGravity request is billed against: the
+    /// Gemini or Claude row of the model it ran, never the flat
+    /// `antigravity-*` shadow rates (which priced every Gemini model alike).
+    enum AntigravityPricing {
+        case gemini(PricingDataSet.GeminiEntry)
+        case claude(PricingDataSet.ClaudeEntry)
+    }
+
+    /// AntiGravity names a model by its label — `Gemini 3.8 Flash (High)`,
+    /// `Gemini 4 Carbon (Medium)`, `Claude Sonnet 4.6 (Thinking)` — or, for
+    /// older turns, by an id (`gemini-3-flash-…`). The effort suffix is not
+    /// part of the model; the rest names a Gemini or Claude price row
+    /// (`gemini-3.8-flash`, `gemini-4-carbon`). A model the price lists do
+    /// not know — or an unresolved placeholder id — stays unpriced, and the
+    /// ledger counts it as such, rather than taking a stand-in rate.
+    static func antigravityPricing(
+        for raw: String,
+        dataSet: PricingDataSet = PricingResolver.active
+    ) -> AntigravityPricing? {
+        var name = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let paren = name.firstIndex(of: "(") {
+            name = String(name[..<paren]).trimmingCharacters(in: .whitespaces)
+        }
+        name = name.split(whereSeparator: { $0 == " " || $0 == "_" }).joined(separator: "-")
+        if name.hasPrefix("gemini") {
+            let models = dataSet.providers.gemini.models
+            return models[normalizeGeminiModel(name, models: models)].map(AntigravityPricing.gemini)
+        }
+        if name.hasPrefix("claude") {
+            let models = dataSet.providers.claude.models
+            if let entry = models[normalizeClaudeModel(name, models: models)] { return .claude(entry) }
+            let dashed = name.replacingOccurrences(of: ".", with: "-")
+            return models[normalizeClaudeModel(dashed, models: models)].map(AntigravityPricing.claude)
+        }
+        return nil
+    }
+
+    /// `inputTokens` is the fresh prompt (no cache reads in it).
     static func antigravityCostUSD(
         model: String,
         inputTokens: Int,
         cacheReadInputTokens: Int,
         cacheCreationInputTokens: Int,
-        outputTokens: Int
+        outputTokens: Int,
+        dataSet: PricingDataSet = PricingResolver.active
     ) -> Double? {
-        let antigravity = PricingResolver.active.providers.antigravity.models
-        guard let pricing = antigravity[
-            normalizeAntigravityModel(model, models: antigravity)
-        ] else { return nil }
-        return antigravityCostUSD(
-            pricing: pricing,
-            inputTokens: inputTokens,
-            cacheReadInputTokens: cacheReadInputTokens,
-            cacheCreationInputTokens: cacheCreationInputTokens,
-            outputTokens: outputTokens
-        )
+        switch antigravityPricing(for: model, dataSet: dataSet) {
+        case .gemini(let entry):
+            return geminiCostUSD(
+                pricing: entry,
+                inputTokens: max(0, inputTokens) + max(0, cacheReadInputTokens) + max(0, cacheCreationInputTokens),
+                cacheReadInputTokens: max(0, cacheReadInputTokens),
+                outputTokens: outputTokens
+            )
+        case .claude(let entry):
+            return claudeCostUSD(
+                pricing: entry,
+                inputTokens: inputTokens,
+                cacheReadInputTokens: cacheReadInputTokens,
+                cacheCreationInputTokens: cacheCreationInputTokens,
+                outputTokens: outputTokens,
+                isFast: false
+            )
+        case nil:
+            return nil
+        }
     }
 
     static func antigravityCostUSD(

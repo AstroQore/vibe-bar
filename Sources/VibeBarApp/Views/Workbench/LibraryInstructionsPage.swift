@@ -52,7 +52,7 @@ struct LibraryInstructionsPage: View {
             }
             LibraryStatusLabel(status: row.status, errorCode: row.errorCode)
             if let target = row.target, !target.instructionCompatReaders.isEmpty {
-                Text(LibraryResourceCopy.compatReaders(agents: target.instructionCompatReaders.map(\.libraryDisplayName)
+                Text(L10n.Workbench.Library.Instructions.compatReaders(agents: target.instructionCompatReaders.map(\.libraryDisplayName)
                     .joined(separator: ", "))).font(.caption).foregroundStyle(.secondary)
             }
             if let override = row.overridePath {

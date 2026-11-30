@@ -132,6 +132,45 @@ public enum SkillUpdateStatus: Sendable, Hashable {
     }
 }
 
+/// What one finished update check says as a whole. "Up to date" is claimed
+/// only when every row proved it: a row that could not be checked and a row
+/// whose baseline is unknown both make the pass inconclusive.
+public enum SkillUpdateCheckSummary: Sendable, Equatable {
+    case rateLimited
+    case updatesAvailable(Int)
+    case inconclusive(unavailable: Int, baselineUnknown: Int)
+    case allUpToDate
+
+    public init(states: [SkillUpdateState]) {
+        var available = 0
+        var unavailable = 0
+        var baselineUnknown = 0
+        var rateLimited = false
+        for state in states {
+            switch state.status {
+            case .updateAvailable, .locallyModifiedWithUpdate:
+                available += 1
+            case let .unavailable(reason):
+                unavailable += 1
+                if case .rateLimited = reason { rateLimited = true }
+            case .baselineUnknown:
+                baselineUnknown += 1
+            case .upToDate, .locallyModified, .upstreamRemoved:
+                break
+            }
+        }
+        if rateLimited {
+            self = .rateLimited
+        } else if available > 0 {
+            self = .updatesAvailable(available)
+        } else if unavailable > 0 || baselineUnknown > 0 {
+            self = .inconclusive(unavailable: unavailable, baselineUnknown: baselineUnknown)
+        } else {
+            self = .allUpToDate
+        }
+    }
+}
+
 /// What an update check found for one installed, repository-backed skill.
 public struct SkillUpdateState: Sendable, Hashable, Identifiable {
     public let id: SkillID

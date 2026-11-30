@@ -21,7 +21,7 @@ struct QuotaBucketView: View {
             QuotaBarShape(percent: percent, mode: mode, height: 12)
             HStack {
                 if bucket.notStarted {
-                    Text(QuotaAlertStrings.notStarted)
+                    Text(L10n.Quota.Window.notStarted)
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 } else if let s = ResetCountdownFormatter.stringWithAbsoluteTime(from: bucket.countdownResetAt, now: now) {

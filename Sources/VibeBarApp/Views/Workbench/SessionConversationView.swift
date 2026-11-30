@@ -461,8 +461,7 @@ private struct SessionConversationHeader: View {
     }
 
     private var kind: SessionStructureKind? {
-        let isKitChild = ClaudeSubagentFiles.isSubagentSummary(summary) || summary.parentSessionID != nil
-        let kind = conversation.stats?.kind ?? (isKitChild ? .subagent : nil)
+        let kind = conversation.stats?.kind ?? SessionThreadTree.fallbackKind(for: summary)
         return kind == .interactive ? nil : kind
     }
 
@@ -501,11 +500,11 @@ private struct SessionConversationHeader: View {
                     }
                 }
                 Divider()
-                Button(SessionPageStrings.exportMenu) {
+                Button(L10n.Workbench.Sessions.Export.menu) {
                     controller.exporter.exportToFile(summary, title: title, stats: conversation.stats)
                 }
                 .disabled(controller.exporter.running != nil)
-                Button(SessionPageStrings.exportCopy) {
+                Button(L10n.Workbench.Sessions.Export.copy) {
                     controller.exporter.copyToClipboard(summary, title: title, stats: conversation.stats)
                 }
                 .disabled(controller.exporter.running != nil)
@@ -514,11 +513,11 @@ private struct SessionConversationHeader: View {
                     Text(L10n.Workbench.Sessions.antigravityNotice)
                 }
                 if let target = SessionConversionTarget.target(for: summary.provider) {
-                    Button(SessionPageStrings.convertMenu(target)) { manager.requestConvert(summary) }
+                    Button(L10n.Workbench.Sessions.Convert.menu(harness: target.harnessName)) { manager.requestConvert(summary) }
                         .disabled(!SessionManagerModel.isConvertible(summary) || manager.isConverting)
                 }
                 Divider()
-                Button(SessionPageStrings.trashMenu, role: .destructive) {
+                Button(L10n.Workbench.Sessions.Trash.menu, role: .destructive) {
                     manager.requestDelete([summary])
                 }
                 .disabled(!SessionManagerModel.isDeletable(summary))
@@ -697,7 +696,7 @@ private struct SessionMetaStrip: View {
     var body: some View {
         let stats = conversation.stats
         MenuBarChipFlow(spacing: 6, lineSpacing: 5) {
-            let bucket = SessionManagerModel.projectBucket(for: summary)
+            let bucket = controller.mastheadProject(for: summary)
             if let project = summary.projectDir {
                 let folder = bucket.title
                 Button {
@@ -882,7 +881,7 @@ private struct SessionExportProgress: View {
         if exporter.running != nil {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
-                Text(SessionPageStrings.exportProgress)
+                Text(L10n.Workbench.Sessions.Export.progress)
                     .font(.system(size: density.subtitleFontSize - 0.5))
                     .foregroundStyle(.secondary)
                 Button(L10n.Common.cancel) { exporter.cancel() }

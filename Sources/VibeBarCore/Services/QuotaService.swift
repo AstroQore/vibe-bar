@@ -58,6 +58,12 @@ public final class QuotaService: ObservableObject {
     /// power personal pace forecasts; completed-cycle summaries remain in
     /// `historyByAccountBucket` for Fill History and reset outcomes.
     @Published public private(set) var observationsByAccountBucket: [SubscriptionHistoryKey: [FillTimelinePoint]] = [:]
+    /// Moves once a refresh's evidence — observations, completed cycles,
+    /// reset credits — has all been published after its quota, at launch once
+    /// the stored evidence is loaded, and when an account is cleared. The
+    /// window-capacity estimate recomputes on this, never on the quota alone,
+    /// so a refill that only the new evidence shows is never missed.
+    @Published public private(set) var capacityEvidenceRevision: UInt64 = 0
     /// Catalog-external quota buckets seen on this Mac, loaded from and
     /// persisted to `VibeBarLocalStore.quotaFieldRegistryURL`. The mini-window
     /// field picker and layouts merge this with the static catalog, which is
@@ -135,6 +141,7 @@ public final class QuotaService: ObservableObject {
             self?.applyInitialSubscriptionHistory(samples)
             await self?.reloadResetCredits()
             self?.featureResetHistory = await SubscriptionHistoryStore.shared.allFeatureResets()
+            self?.capacityEvidenceRevision &+= 1
         }
     }
 
@@ -297,6 +304,7 @@ public final class QuotaService: ObservableObject {
         lastErrorByAccount.removeValue(forKey: accountId)
         lastUpdatedByAccount.removeValue(forKey: accountId)
         lastAttemptedByAccount.removeValue(forKey: accountId)
+        capacityEvidenceRevision &+= 1
         // Through the writer so a coalesced write for this account cannot land
         // after the delete and resurrect the file.
         Task { await QuotaCacheWriter.shared.delete(accountId: accountId) }
@@ -530,6 +538,7 @@ public final class QuotaService: ObservableObject {
             await SubscriptionHistoryStore.shared.observe(quota, retentionDays: retention)
             await self?.refreshObservations(for: quota)
             await self?.refreshSubscriptionHistory(for: quota)
+            self?.capacityEvidenceRevision &+= 1
             // Runs last so the forecast sees the observation this very refresh
             // just recorded. Refresh-time only — the history chart must never
             // pay for a forecast at render time.

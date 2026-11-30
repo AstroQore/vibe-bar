@@ -16,6 +16,30 @@ import Foundation
 /// `range` is half-open: `start` inclusive, `end` exclusive.
 /// A `nil` list means "no restriction"; an *empty* list means "nothing
 /// matches" and every query returns an empty result for it.
+/// Whether a request succeeded, where the harness's log says so. A
+/// request the log says nothing about is `nil` (unknown), never guessed.
+public enum UsageRequestStatus: String, Codable, Sendable, CaseIterable {
+    case succeeded
+    case failed
+}
+
+/// A request status to filter by. `unknown` is a request whose harness's
+/// log does not say how it ended.
+public enum UsageRequestStatusFilter: String, Codable, Sendable, CaseIterable {
+    case succeeded
+    case failed
+    case unknown
+
+    /// The `status` column's value; an unknown status is stored as NULL.
+    var storedValue: String {
+        switch self {
+        case .succeeded: UsageRequestStatus.succeeded.rawValue
+        case .failed: UsageRequestStatus.failed.rawValue
+        case .unknown: ""
+        }
+    }
+}
+
 public struct UsageQueryFilter: Sendable, Equatable {
     public var range: DateInterval
     public var tools: [ToolType]?
@@ -23,17 +47,27 @@ public struct UsageQueryFilter: Sendable, Equatable {
     /// the quota-side tool, this narrows the CLI / app the events came from.
     public var harnesses: [Harness]?
     public var models: [String]?
+    /// Request statuses to keep. `nil` — the default every total uses — is
+    /// every request that did not fail: a failed request carries no tokens
+    /// and no bill, and is counted only in
+    /// `UsageSummaryMetrics.failedRequests` or under an explicit filter
+    /// (`[.failed]` for "only failed requests"). Individual failed
+    /// requests exist only within the ledger's detail window (about 30
+    /// days); older days keep how many failed, not which ones.
+    public var statuses: [UsageRequestStatusFilter]?
 
     public init(
         range: DateInterval,
         tools: [ToolType]? = nil,
         harnesses: [Harness]? = nil,
-        models: [String]? = nil
+        models: [String]? = nil,
+        statuses: [UsageRequestStatusFilter]? = nil
     ) {
         self.range = range
         self.tools = tools
         self.harnesses = harnesses
         self.models = models
+        self.statuses = statuses
     }
 }
 
@@ -194,6 +228,11 @@ public struct UsageSummaryMetrics: Sendable, Equatable {
     public let output: Int64
     public let cacheRead: Int64
     public let cacheCreation: Int64
+    /// Requests the harness logged as failed, in range and matching the
+    /// filter's other dimensions — counted from detail rows and, for days
+    /// already folded into daily rollups, from their failed count. Never
+    /// part of `requests` or of any token or cost total.
+    public let failedRequests: Int
 
     public init(
         requests: Int,
@@ -202,8 +241,10 @@ public struct UsageSummaryMetrics: Sendable, Equatable {
         freshInput: Int64,
         output: Int64,
         cacheRead: Int64,
-        cacheCreation: Int64
+        cacheCreation: Int64,
+        failedRequests: Int = 0
     ) {
+        self.failedRequests = failedRequests
         self.requests = requests
         self.unpricedRequests = unpricedRequests
         self.costMicros = costMicros
@@ -393,6 +434,8 @@ public struct UsageRequestRow: Sendable, Equatable, Identifiable {
     /// Request sent to first content block written — an upper bound on the
     /// time to first token.
     public let firstTokenMs: Int64?
+    /// How the request ended, when the harness says; `nil` = unknown.
+    public let status: UsageRequestStatus?
 
     public init(
         id: Int64,
@@ -409,8 +452,10 @@ public struct UsageRequestRow: Sendable, Equatable, Identifiable {
         sessionId: String?,
         sourceKey: String?,
         durationMs: Int64? = nil,
-        firstTokenMs: Int64? = nil
+        firstTokenMs: Int64? = nil,
+        status: UsageRequestStatus? = nil
     ) {
+        self.status = status
         self.id = id
         self.date = date
         self.tool = tool
@@ -597,9 +642,13 @@ public struct UsageProviderStat: Sendable, Equatable, Identifiable {
     /// Collapse tool/SubProvider rows into the L1 company/brand totals used by
     /// Provider Mix and the Providers table. Filters and request rows remain
     /// at L2 so users can still narrow individual SubProviders.
+    ///
+    /// Rows of harnesses that draw on no tracked quota (`.noQuotaHarness`)
+    /// have no company on the quota axis and are left out; they are reported
+    /// per harness and per model instead.
     public static func mergedByCompany(_ rows: [UsageProviderStat]) -> [UsageProviderStat] {
         var totals: [ToolType: (requests: Int, tokens: Int64, cost: Int64)] = [:]
-        for row in rows {
+        for row in rows where row.tool.isQuotaProvider {
             let representative = row.tool.coreProviderRepresentative ?? row.tool
             totals[representative, default: (0, 0, 0)].requests += row.requests
             totals[representative, default: (0, 0, 0)].tokens += row.totalTokens

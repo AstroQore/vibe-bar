@@ -118,7 +118,7 @@ public struct SessionConverter: Sendable {
         }
         if transcript.cwd == nil { transcript.cwd = summary.projectDir }
         guard let cwd = transcript.cwd, cwd.hasPrefix("/") else { throw SessionConversionError.noWorkingDirectory }
-        guard transcript.hasUserText else { throw SessionConversionError.nothingToConvert }
+        guard transcript.hasUserContent else { throw SessionConversionError.nothingToConvert }
 
         var stats = SessionConversionStats(omitted: transcript.omitted)
         let sessionID: String

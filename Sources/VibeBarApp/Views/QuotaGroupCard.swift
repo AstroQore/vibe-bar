@@ -558,13 +558,13 @@ struct QuotaGroupCard: View {
                         .layoutPriority(1)
                         .help(resetStatus.label)
                 } else if caption == .notStarted {
-                    Text(QuotaAlertStrings.notStarted)
+                    Text(L10n.Quota.Window.notStarted)
                         .font(.system(size: density.resetCountdownFontSize))
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.9)
                         .layoutPriority(1)
-                        .help(QuotaAlertStrings.notStartedHelp)
+                        .help(L10n.Quota.Window.notStartedHelp)
                 }
                 Spacer(minLength: 6)
                 if bucket.hasPercentage {
@@ -616,7 +616,7 @@ struct QuotaGroupCard: View {
                     .font(.system(size: max(9, density.subtitleFontSize - 1)))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                    .help(QuotaAlertStrings.capacityHelp)
+                    .help(L10n.Quota.Capacity.help)
             }
             if let forecast {
                 QuotaForecastRow(
@@ -721,9 +721,9 @@ struct QuotaGroupCard: View {
         else { return nil }
         let tokenText = UsageFormatting.compactTokens(tokens)
         guard let cost = estimate.costUSD else {
-            return QuotaAlertStrings.capacityEstimateTokensOnly(tokens: tokenText)
+            return L10n.Quota.Capacity.estimateTokensOnly(tokens: tokenText)
         }
-        return QuotaAlertStrings.capacityEstimate(
+        return L10n.Quota.Capacity.estimate(
             tokens: tokenText,
             cost: UsageFormatting.compactUSD(Int64((cost * 1_000_000).rounded()))
         )

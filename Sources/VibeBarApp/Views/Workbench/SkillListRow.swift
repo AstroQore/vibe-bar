@@ -545,34 +545,34 @@ struct SkillListRow: View {
             // A button: the page decides whether it may run straight away.
             Button(action: onUpdate) { updateCapsule(L10n.Workbench.Skills.Badge.update, tint: .accentColor) }
                 .buttonStyle(.vibeBar)
-                .help(SkillUpdateStrings.updateAvailableHelp)
+                .help(L10n.Workbench.Skills.Badge.updateAvailableHelp)
         case .locallyModifiedWithUpdate:
             // Updating replaces the shared copy wholesale; when that copy
             // carries edits, say so before the click rather than after.
             Button(action: onUpdate) { updateCapsule(L10n.Workbench.Skills.Badge.update, tint: .orange) }
                 .buttonStyle(.vibeBar)
-                .help(SkillUpdateStrings.updateWithLocalChangesHelp)
+                .help(L10n.Workbench.Skills.Badge.updateWithLocalChangesHelp)
         case .baselineUnknown:
-            Button(action: onUpdate) { updateCapsule(SkillUpdateStrings.badgeDiffersFromUpstream, tint: .orange) }
+            Button(action: onUpdate) { updateCapsule(L10n.Workbench.Skills.Badge.differsFromUpstream, tint: .orange) }
                 .buttonStyle(.vibeBar)
-                .help(SkillUpdateStrings.differsFromUpstreamHelp)
+                .help(L10n.Workbench.Skills.Badge.differsFromUpstreamHelp)
         case .upstreamRemoved:
-            updateCapsule(SkillUpdateStrings.badgeUpstreamRemoved, tint: .secondary)
-                .help(SkillUpdateStrings.upstreamRemovedHelp)
+            updateCapsule(L10n.Workbench.Skills.Badge.upstreamRemoved, tint: .secondary)
+                .help(L10n.Workbench.Skills.Badge.upstreamRemovedHelp)
         case let .unavailable(reason):
             if case .rateLimited = reason {
-                updateCapsule(SkillUpdateStrings.badgeTryLater, tint: .secondary)
-                    .help(SkillUpdateStrings.unavailableHelp(reason))
+                updateCapsule(L10n.Workbench.Skills.Badge.tryLater, tint: .secondary)
+                    .help(SkillUpdateLabels.unavailableHelp(reason))
             } else {
-                updateCapsule(SkillUpdateStrings.badgeCheckFailed, tint: .secondary)
-                    .help(SkillUpdateStrings.unavailableHelp(reason))
+                updateCapsule(L10n.Workbench.Skills.Badge.checkFailed, tint: .secondary)
+                    .help(SkillUpdateLabels.unavailableHelp(reason))
             }
         case .locallyModified:
             if !skill.isLocallyModified {
                 // Edited relative to upstream, but the edit was accepted as
                 // the local baseline, so MODIFIED is not showing.
                 updateCapsule(L10n.Workbench.Skills.Badge.modified, tint: .orange)
-                    .help(SkillUpdateStrings.locallyModifiedHelp)
+                    .help(L10n.Workbench.Skills.Badge.locallyModifiedUpstreamHelp)
             }
         case .upToDate:
             EmptyView()
@@ -648,8 +648,8 @@ struct SkillListRow: View {
                 ) { onUpdate() }
                     .disabled(skill.upstreamEligibility != .tracked)
                     .help(skill.upstreamEligibility == .tracked
-                        ? SkillUpdateStrings.checkHelp
-                        : SkillUpdateStrings.notApplicableHelp(skill.upstreamEligibility))
+                        ? L10n.Workbench.Skills.Update.checkHelp
+                        : SkillUpdateLabels.notApplicableHelp(skill.upstreamEligibility))
                 Button(
                     L10n.Workbench.Skills.menuAcceptLocalChanges,
                     systemImage: "checkmark.seal"

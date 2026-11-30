@@ -228,6 +228,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         environment?.mcp?.stop()
         environment?.stopSessionIndexMaintenance()
         environment?.settingsStore.flush()
+        // Today's per-purpose counts, category verdicts and announced turns
+        // are written on a short delay; quit writes them now.
+        environment?.sessionInsights?.stop()
         environment?.scheduler.stop()
         environment?.serviceStatus.stop()
         environment?.remoteProbeService.stop()

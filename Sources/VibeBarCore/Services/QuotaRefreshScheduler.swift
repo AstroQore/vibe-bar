@@ -254,6 +254,14 @@ public final class QuotaRefreshScheduler {
         return true
     }
 
+    /// Returns once the drain loop has emptied the queue — including any
+    /// walk a trigger started while it waited. Tests await this instead of
+    /// yielding a guessed number of times: how many main-actor turns a walk
+    /// takes depends on how busy the machine is.
+    func waitUntilIdle() async {
+        while let task = refreshTask { await task.value }
+    }
+
     private func drain() {
         guard refreshTask == nil, !queue.isEmpty else { return }
         refreshTask = Task { @MainActor [weak self] in

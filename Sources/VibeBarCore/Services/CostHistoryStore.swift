@@ -164,7 +164,15 @@ public actor CostHistoryStore {
     /// its per-request cache read; it keeps only a few days of
     /// conversations, so its recent days are replaced the way v3 replaces
     /// Codex's. The v1/v2 AntiGravity drop is not repeated.
-    private static let currentHistoryCorrectionVersion = 4
+    /// v5: Codex counted from its per-response usage records and priced at
+    /// the tier each thread ran on (not today's config), Claude priced with
+    /// one-hour cache writes and counted once per response across copied
+    /// sessions, AntiGravity priced at its Gemini / Claude list prices, and
+    /// every long-context request billed whole; Gemini CLI counted once for
+    /// a request both its chat files and its telemetry log recorded (the
+    /// stored days hold the sum of both). Their recent days are
+    /// replaced by the first complete scan, as v3 did for Codex.
+    private static let currentHistoryCorrectionVersion = 5
 
     /// How far back a pending recent-day replacement reaches, counting
     /// today: the request ledger's detail window, so the cost cards and the
@@ -726,6 +734,13 @@ public actor CostHistoryStore {
             var recent = storage.pendingRecentDayReplacements ?? []
             if !recent.contains(ToolType.antigravity.rawValue) {
                 recent.append(ToolType.antigravity.rawValue)
+            }
+            storage.pendingRecentDayReplacements = recent
+        }
+        if applied < 5 {
+            var recent = storage.pendingRecentDayReplacements ?? []
+            for tool in [ToolType.codex, .claude, .antigravity, .gemini] where !recent.contains(tool.rawValue) {
+                recent.append(tool.rawValue)
             }
             storage.pendingRecentDayReplacements = recent
         }

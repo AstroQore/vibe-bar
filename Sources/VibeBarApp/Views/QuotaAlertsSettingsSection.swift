@@ -17,65 +17,65 @@ struct QuotaAlertsSettingsSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: density.interSectionSpacing) {
-            SettingsSectionCard(title: QuotaAlertStrings.sectionTitle, density: density) {
-                Text(QuotaAlertStrings.intro)
+            SettingsSectionCard(title: L10n.Settings.Section.quotaAlerts, density: density) {
+                Text(L10n.Settings.QuotaAlerts.intro)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
-                Toggle(QuotaAlertStrings.enable, isOn: enabledBinding)
+                Toggle(L10n.Settings.QuotaAlerts.enable, isOn: enabledBinding)
                     .toggleStyle(.switch)
                     .controlSize(.small)
                     .disabled(DemoMode.isEnabled)
 
                 permissionRow
 
-                Text(QuotaAlertStrings.firstLook)
+                Text(L10n.Settings.QuotaAlerts.firstLook)
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
                 if DemoMode.isEnabled {
-                    Text(QuotaAlertStrings.demoMode)
+                    Text(L10n.Settings.QuotaAlerts.demoMode)
                         .font(.caption2)
                         .foregroundStyle(.orange)
                 }
                 if settingsStore.settings.costData.privacyModeEnabled {
-                    Text(QuotaAlertStrings.privacyMode)
+                    Text(L10n.Settings.QuotaAlerts.privacyMode)
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                 }
             }
 
-            SettingsSectionCard(title: QuotaAlertStrings.usageThreshold, density: density) {
-                Toggle(QuotaAlertStrings.notify, isOn: binding(\.usageThresholdsEnabled))
+            SettingsSectionCard(title: L10n.Settings.QuotaAlerts.usageThreshold, density: density) {
+                Toggle(L10n.Settings.QuotaAlerts.notify, isOn: binding(\.usageThresholdsEnabled))
                     .toggleStyle(.switch)
                     .controlSize(.small)
                 HStack(spacing: 8) {
-                    Text(QuotaAlertStrings.thresholds)
+                    Text(L10n.Settings.QuotaAlerts.thresholds)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     DebouncedSettingsTextField(prompt: "80, 95", value: thresholdsBinding)
                         .frame(maxWidth: 160)
                 }
                 .disabled(!alerts.usageThresholdsEnabled)
-                Text(QuotaAlertStrings.thresholdsDetail)
+                Text(L10n.Settings.QuotaAlerts.thresholdsDetail)
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
             .disabled(!alerts.enabled)
 
-            SettingsSectionCard(title: QuotaAlertStrings.unusedBeforeReset, density: density) {
-                Toggle(QuotaAlertStrings.notify, isOn: binding(\.unusedBeforeResetEnabled))
+            SettingsSectionCard(title: L10n.Settings.QuotaAlerts.unusedBeforeReset, density: density) {
+                Toggle(L10n.Settings.QuotaAlerts.notify, isOn: binding(\.unusedBeforeResetEnabled))
                     .toggleStyle(.switch)
                     .controlSize(.small)
                 Group {
                     Stepper(
-                        QuotaAlertStrings.hoursBeforeReset(alerts.unusedBeforeResetLeadHours),
+                        L10n.Settings.QuotaAlerts.hoursBeforeReset(hours: alerts.unusedBeforeResetLeadHours),
                         value: binding(\.unusedBeforeResetLeadHours),
                         in: QuotaAlertSettings.leadHoursRange,
                         step: 6
                     )
                     Stepper(
-                        QuotaAlertStrings.minimumUnused(alerts.unusedBeforeResetMinimumRemainingPercent),
+                        L10n.Settings.QuotaAlerts.minimumUnused(percent: alerts.unusedBeforeResetMinimumRemainingPercent),
                         value: binding(\.unusedBeforeResetMinimumRemainingPercent),
                         in: 10...95,
                         step: 5
@@ -87,12 +87,12 @@ struct QuotaAlertsSettingsSection: View {
             }
             .disabled(!alerts.enabled)
 
-            SettingsSectionCard(title: QuotaAlertStrings.resetCredits, density: density) {
-                Toggle(QuotaAlertStrings.notify, isOn: binding(\.resetCreditExpiryEnabled))
+            SettingsSectionCard(title: L10n.Settings.QuotaAlerts.resetCredits, density: density) {
+                Toggle(L10n.Settings.QuotaAlerts.notify, isOn: binding(\.resetCreditExpiryEnabled))
                     .toggleStyle(.switch)
                     .controlSize(.small)
                 Stepper(
-                    QuotaAlertStrings.hoursBeforeExpiry(alerts.resetCreditExpiryLeadHours),
+                    L10n.Settings.QuotaAlerts.hoursBeforeExpiry(hours: alerts.resetCreditExpiryLeadHours),
                     value: binding(\.resetCreditExpiryLeadHours),
                     in: QuotaAlertSettings.leadHoursRange,
                     step: 12
@@ -103,13 +103,13 @@ struct QuotaAlertsSettingsSection: View {
             }
             .disabled(!alerts.enabled)
 
-            SettingsSectionCard(title: QuotaAlertStrings.lowBalance, density: density) {
-                Toggle(QuotaAlertStrings.notify, isOn: binding(\.lowBalanceEnabled))
+            SettingsSectionCard(title: L10n.Settings.QuotaAlerts.lowBalance, density: density) {
+                Toggle(L10n.Settings.QuotaAlerts.notify, isOn: binding(\.lowBalanceEnabled))
                     .toggleStyle(.switch)
                     .controlSize(.small)
                 HStack(spacing: 8) {
-                    Text(QuotaAlertStrings.lowBalanceAmount(
-                        UsageFormatting.formatMicroUSD(Int64((alerts.lowBalanceThresholdUSD * 1_000_000).rounded()))
+                    Text(L10n.Settings.QuotaAlerts.lowBalanceAmount(
+                        amount: UsageFormatting.formatMicroUSD(Int64((alerts.lowBalanceThresholdUSD * 1_000_000).rounded()))
                     ))
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -117,14 +117,14 @@ struct QuotaAlertsSettingsSection: View {
                         .frame(maxWidth: 90)
                 }
                 .disabled(!alerts.lowBalanceEnabled)
-                Text(QuotaAlertStrings.lowBalanceDetail)
+                Text(L10n.Settings.QuotaAlerts.lowBalanceDetail)
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
             .disabled(!alerts.enabled)
 
-            SettingsSectionCard(title: QuotaAlertStrings.mute, density: density) {
-                Text(QuotaAlertStrings.muteDetail)
+            SettingsSectionCard(title: L10n.Settings.QuotaAlerts.mute, density: density) {
+                Text(L10n.Settings.QuotaAlerts.muteDetail)
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
                 ForEach(alertTools, id: \.self) { tool in
@@ -143,7 +143,7 @@ struct QuotaAlertsSettingsSection: View {
     @ViewBuilder
     private var permissionRow: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(QuotaAlertStrings.permission)
+            Text(L10n.Settings.QuotaAlerts.permission)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .frame(width: 128, alignment: .leading)
@@ -153,7 +153,7 @@ struct QuotaAlertsSettingsSection: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         if [.denied, .requestFailed].contains(notifier.authorization) {
-            Button(QuotaAlertStrings.openNotificationSettings) {
+            Button(L10n.Settings.QuotaAlerts.openNotificationSettings) {
                 notifier.openSystemNotificationSettings()
             }
             .controlSize(.small)
@@ -162,12 +162,12 @@ struct QuotaAlertsSettingsSection: View {
 
     private var permissionText: String {
         switch notifier.authorization {
-        case .checking: QuotaAlertStrings.permissionChecking
-        case .unavailable: QuotaAlertStrings.permissionUnavailable
-        case .notDetermined: QuotaAlertStrings.permissionNotAsked
-        case .denied: QuotaAlertStrings.permissionDenied
-        case .allowed: QuotaAlertStrings.permissionAllowed
-        case .requestFailed: QuotaAlertStrings.permissionRequestFailed
+        case .checking: L10n.Status.Overview.checking
+        case .unavailable: L10n.Settings.QuotaAlerts.permissionUnavailable
+        case .notDetermined: L10n.Settings.QuotaAlerts.permissionNotAsked
+        case .denied: L10n.Settings.QuotaAlerts.permissionDenied
+        case .allowed: L10n.Settings.QuotaAlerts.permissionAllowed
+        case .requestFailed: L10n.Settings.QuotaAlerts.permissionRequestFailed
         }
     }
 

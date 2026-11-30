@@ -255,7 +255,7 @@ enum ProviderBrandIcon {
         switch tool {
         case .codex, .chatgptChat:  return "sparkle.magnifyingglass"
         case .claude: return "sparkles"
-        case .alibaba, .alibabaTokenPlan, .gemini, .antigravity, .grok, .copilot, .zai, .minimax, .kimi, .cursor, .muse, .museAgent, .devin, .mistralVibe, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .kilo, .kiro, .ollama, .openRouter, .warp:
+        case .alibaba, .alibabaTokenPlan, .gemini, .antigravity, .grok, .copilot, .zai, .minimax, .kimi, .cursor, .muse, .museAgent, .devin, .mistralVibe, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
             return tool.miscFallbackSymbol
         }
     }
@@ -920,6 +920,8 @@ extension ToolType {
         case .ollama:      return "ProviderIcon-ollama"
         case .openRouter:  return "ProviderIcon-openrouter"
         case .warp:        return "ProviderIcon-warp"
+        // Not a provider and has no mark; rows draw their harness's own.
+        case .noQuotaHarness: return ""
         }
     }
 
@@ -951,7 +953,7 @@ extension ToolType {
         // no halo on either pair.
         case .codex, .chatgptChat, .claude, .gemini, .antigravity, .grok, .copilot, .cursor, .muse, .museAgent, .devin, .mistralVibe:
             return 1.25
-        case .alibaba, .alibabaTokenPlan, .minimax, .kimi, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .kilo, .kiro, .ollama, .openRouter, .warp:
+        case .alibaba, .alibabaTokenPlan, .minimax, .kimi, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
             return 1.36
         case .zai:
             return 1.5
@@ -993,6 +995,7 @@ extension ToolType {
         case .ollama:      return "cloud"
         case .openRouter:  return "point.3.connected.trianglepath.dotted"
         case .warp:        return "terminal.fill"
+        case .noQuotaHarness: return "terminal"
         }
     }
 }

@@ -46,64 +46,64 @@ struct MemoryPage: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onAppear { controller.evaluate() }
         .onChange(of: query) { _, newValue in controller.search(newValue) }
-        .confirmationDialog(MemoryStrings.takeOverConfirm, isPresented: $confirmTakeOver) {
-            Button(MemoryStrings.takeOver) { controller.takeOverGenerator() }
+        .confirmationDialog(L10n.Workbench.Memory.Binding.Generator.confirm, isPresented: $confirmTakeOver) {
+            Button(L10n.Workbench.Memory.Binding.Generator.takeOver) { controller.takeOverGenerator() }
         }
     }
 
     // MARK: Binding
 
     private var bindingCard: some View {
-        SettingsSectionCard(title: MemoryStrings.bindingTitle, density: density) {
-            Text(MemoryStrings.bindingIntro).font(.caption).foregroundStyle(.secondary)
+        SettingsSectionCard(title: L10n.Workbench.Memory.Binding.title, density: density) {
+            Text(L10n.Workbench.Memory.Binding.intro).font(.caption).foregroundStyle(.secondary)
             switch controller.state {
             case .unbound:
                 vaultPicker
             case let .ready(candidate, _):
                 HStack(spacing: 8) {
                     Label(candidate.name, systemImage: "books.vertical").font(.system(size: 12.5, weight: .semibold))
-                    Text(MemoryStrings.ready).font(.caption).foregroundStyle(.green)
+                    Text(L10n.Settings.ready).font(.caption).foregroundStyle(.green)
                     if controller.isIndexing {
                         ProgressView().controlSize(.small)
-                        Text(MemoryStrings.indexing).font(.caption).foregroundStyle(.secondary)
+                        Text(L10n.Workbench.Memory.Binding.indexing).font(.caption).foregroundStyle(.secondary)
                     } else if let overview = controller.overview {
-                        Text(MemoryStrings.noteCount(overview.noteCount)).font(.caption).foregroundStyle(.secondary)
+                        Text(L10n.Workbench.Memory.Status.notes(count: overview.noteCount)).font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button(MemoryStrings.rebuild) { controller.reindex(rebuild: true) }
+                    Button(L10n.Workbench.Memory.Binding.rebuild) { controller.reindex(rebuild: true) }
                         .buttonStyle(WorkbenchPillButtonStyle())
                         .disabled(controller.isIndexing)
-                    Button(MemoryStrings.unbind) { controller.unbind() }
+                    Button(L10n.Workbench.Memory.Binding.unbind) { controller.unbind() }
                         .buttonStyle(WorkbenchPillButtonStyle())
                 }
                 if let overview = controller.overview {
                     HStack(spacing: 8) {
-                        Text(overview.isGenerator ? MemoryStrings.generatorThis : MemoryStrings.generatorOther)
+                        Text(overview.isGenerator ? L10n.Workbench.Memory.Binding.Generator.this : L10n.Workbench.Memory.Binding.Generator.other)
                             .font(.caption).foregroundStyle(.secondary)
                         if !overview.isGenerator {
-                            Button(MemoryStrings.takeOver) { confirmTakeOver = true }
+                            Button(L10n.Workbench.Memory.Binding.Generator.takeOver) { confirmTakeOver = true }
                                 .buttonStyle(WorkbenchPillButtonStyle())
                         }
                     }
                 }
             case let .initialisable(candidate):
                 Label(candidate.name, systemImage: "books.vertical").font(.system(size: 12.5, weight: .semibold))
-                Text(MemoryStrings.initialiseDetail).font(.caption)
+                Text(L10n.Workbench.Memory.Binding.initialiseDetail).font(.caption)
                 HStack {
-                    Button(MemoryStrings.initialise) { controller.initialise() }
+                    Button(L10n.Workbench.Memory.Binding.initialise) { controller.initialise() }
                         .buttonStyle(WorkbenchPillButtonStyle(prominent: true))
-                    Button(MemoryStrings.unbind) { controller.unbind() }
+                    Button(L10n.Workbench.Memory.Binding.unbind) { controller.unbind() }
                         .buttonStyle(WorkbenchPillButtonStyle())
                 }
             case let .needsMigration(candidate, reason):
                 Label(candidate.name, systemImage: "books.vertical").font(.system(size: 12.5, weight: .semibold))
-                Text(MemoryStrings.needsMigration(reason)).font(.caption).foregroundStyle(.orange)
-                Button(MemoryStrings.unbind) { controller.unbind() }.buttonStyle(WorkbenchPillButtonStyle())
+                Text(L10n.Workbench.Memory.Binding.migration(reason: reason)).font(.caption).foregroundStyle(.orange)
+                Button(L10n.Workbench.Memory.Binding.unbind) { controller.unbind() }.buttonStyle(WorkbenchPillButtonStyle())
             case let .missing(_, _, reason):
                 Text(missingText(reason)).font(.caption).foregroundStyle(.orange)
                 HStack {
                     vaultPicker
-                    Button(MemoryStrings.unbind) { controller.unbind() }.buttonStyle(WorkbenchPillButtonStyle())
+                    Button(L10n.Workbench.Memory.Binding.unbind) { controller.unbind() }.buttonStyle(WorkbenchPillButtonStyle())
                 }
             }
             if let message = controller.message {
@@ -115,18 +115,18 @@ struct MemoryPage: View {
     @ViewBuilder
     private var vaultPicker: some View {
         if controller.candidates.isEmpty {
-            Text(MemoryStrings.noVaults).font(.caption).foregroundStyle(.secondary)
+            Text(L10n.Workbench.Memory.Binding.`none`).font(.caption).foregroundStyle(.secondary)
         } else {
             HStack(spacing: 8) {
-                Picker(MemoryStrings.choose, selection: $chosenVaultID) {
-                    Text(MemoryStrings.choose).tag(String?.none)
+                Picker(L10n.Workbench.Memory.Binding.choose, selection: $chosenVaultID) {
+                    Text(L10n.Workbench.Memory.Binding.choose).tag(String?.none)
                     ForEach(controller.candidates) { candidate in
                         Text(candidate.name).tag(Optional(candidate.id))
                     }
                 }
                 .labelsHidden()
                 .frame(maxWidth: 260)
-                Button(MemoryStrings.bind) {
+                Button(L10n.Workbench.Memory.Binding.bind) {
                     if let candidate = controller.candidates.first(where: { $0.id == chosenVaultID }) {
                         controller.bind(candidate)
                     }
@@ -139,17 +139,17 @@ struct MemoryPage: View {
 
     private func missingText(_ reason: MemoryBindingState.MissingReason) -> String {
         switch reason {
-        case .notInRegistry: MemoryStrings.missingRegistry
-        case .pathMissing: MemoryStrings.missingPath
-        case .pathChanged: MemoryStrings.missingMoved
-        case .outsideDemoHome: MemoryStrings.missingDemo
+        case .notInRegistry: L10n.Workbench.Memory.Binding.Missing.registry
+        case .pathMissing: L10n.Workbench.Memory.Binding.Missing.path
+        case .pathChanged: L10n.Workbench.Memory.Binding.Missing.moved
+        case .outsideDemoHome: L10n.Workbench.Memory.Binding.Missing.demo
         }
     }
 
     // MARK: Lists
 
     private var searchField: some View {
-        TextField(MemoryStrings.searchPlaceholder, text: $query)
+        TextField(L10n.Workbench.Memory.Search.placeholder, text: $query)
             .textFieldStyle(.roundedBorder)
             .vibeBarSystemControlFocus()
     }
@@ -157,12 +157,12 @@ struct MemoryPage: View {
     @ViewBuilder
     private var lists: some View {
         if let results = controller.searchResults, !query.isEmpty {
-            group(MemoryStrings.results, rows: results.map(MemoryRowModel.init(item:)))
+            group(L10n.Workbench.Memory.results, rows: results.map(MemoryRowModel.init(item:)))
         } else if let overview = controller.overview {
             if !overview.pinned.isEmpty {
-                group(MemoryStrings.pinned, rows: overview.pinned.map(MemoryRowModel.init(row:)))
+                group(L10n.Workbench.Memory.pinned, rows: overview.pinned.map(MemoryRowModel.init(row:)))
             }
-            group(MemoryStrings.recent, rows: overview.recent.map(MemoryRowModel.init(row:)))
+            group(L10n.Workbench.Memory.recent, rows: overview.recent.map(MemoryRowModel.init(row:)))
             reviewGroup(overview.review)
         }
     }
@@ -170,7 +170,7 @@ struct MemoryPage: View {
     private func group(_ title: String, rows: [MemoryRowModel]) -> some View {
         SettingsSectionCard(title: title, density: density) {
             if rows.isEmpty {
-                Text(MemoryStrings.empty).font(.caption).foregroundStyle(.secondary)
+                Text(L10n.Workbench.Memory.empty).font(.caption).foregroundStyle(.secondary)
             } else {
                 ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                     MemoryRowView(row: row, isSelected: row.id == selectedID) {
@@ -183,9 +183,9 @@ struct MemoryPage: View {
     }
 
     private func reviewGroup(_ entries: [MemoryReviewEntry]) -> some View {
-        SettingsSectionCard(title: MemoryStrings.review, density: density) {
+        SettingsSectionCard(title: L10n.Workbench.Memory.review, density: density) {
             if entries.isEmpty {
-                Text(MemoryStrings.reviewEmpty).font(.caption).foregroundStyle(.secondary)
+                Text(L10n.Workbench.Memory.reviewEmpty).font(.caption).foregroundStyle(.secondary)
             } else {
                 ForEach(Array(entries.prefix(100).enumerated()), id: \.offset) { _, entry in
                     MemoryRowView(
@@ -203,14 +203,14 @@ struct MemoryPage: View {
     // MARK: Preview
 
     private var previewColumn: some View {
-        SettingsSectionCard(title: controller.preview?.title ?? MemoryStrings.title, density: density) {
+        SettingsSectionCard(title: controller.preview?.title ?? L10n.Workbench.Memory.title, density: density) {
             if let preview = controller.preview, controller.previewID == selectedID {
                 HStack(spacing: 6) {
                     Text([preview.kind ?? "note", preview.scope, preview.status].joined(separator: " · "))
                     Text(preview.trust).foregroundStyle(.secondary)
                 }
                 .font(.caption)
-                Button(MemoryStrings.openInObsidian) { controller.openInObsidian(preview.link) }
+                Button(L10n.Workbench.Memory.openInObsidian) { controller.openInObsidian(preview.link) }
                     .buttonStyle(WorkbenchPillButtonStyle(prominent: true))
                 ScrollView {
                     Text(preview.text)
@@ -219,11 +219,11 @@ struct MemoryPage: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             } else if selectedID != nil, controller.previewID == selectedID, controller.previewMissing {
-                Text(MemoryStrings.previewMissing).font(.caption).foregroundStyle(.secondary)
+                Text(L10n.Workbench.Memory.Preview.missing).font(.caption).foregroundStyle(.secondary)
             } else if selectedID != nil {
-                Text(MemoryStrings.loading).font(.caption).foregroundStyle(.secondary)
+                Text(L10n.Status.Indicator.loading).font(.caption).foregroundStyle(.secondary)
             } else {
-                Text(MemoryStrings.empty).font(.caption).foregroundStyle(.secondary)
+                Text(L10n.Workbench.Memory.empty).font(.caption).foregroundStyle(.secondary)
             }
         }
     }
@@ -254,7 +254,7 @@ private struct MemoryRowModel: Hashable {
         id = entry.id
         title = entry.title
         detail = entry.reason
-        badge = MemoryStrings.category(entry.category)
+        badge = MemoryLabels.category(entry.category)
     }
 }
 

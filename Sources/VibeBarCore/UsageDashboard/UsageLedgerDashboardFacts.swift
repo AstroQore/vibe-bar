@@ -159,6 +159,23 @@ public struct UsageLedgerDashboardFacts: Sendable, Equatable {
     /// Request-level days (by each row's own `day` key) and, when read,
     /// rollup days. Detail and rollup days never overlap: a day is folded into
     /// rollups only after its detail rows are pruned.
+    /// Failed requests per harness. `listed` are detail rows the request
+    /// log can show one by one; `folded` are counts kept for days already
+    /// folded into rollups, which no longer exist as rows. Neither is in any
+    /// total above.
+    public struct FailedRow: Sendable, Equatable {
+        public var harness: Harness
+        public var listed: Int
+        public var folded: Int
+
+        public init(harness: Harness, listed: Int = 0, folded: Int = 0) {
+            self.harness = harness
+            self.listed = listed
+            self.folded = folded
+        }
+    }
+
+    public var failed: [FailedRow] = []
     public var days: [DayRow] = []
     public var slots: [SlotRow] = []
     public var projects: [GroupRow] = []

@@ -25,6 +25,9 @@ final class SessionsPageController {
 
     @ObservationIgnored let manager: SessionManagerModel
     @ObservationIgnored let structure: SessionStructureService
+    /// Session status, work categories and project suggestions
+    /// (`SessionInsightsController`); set when the page is built.
+    @ObservationIgnored var insights: SessionInsightsController?
     let navigation: SessionNavigationModel
     let list: SessionListModel
     let conversation: SessionConversationModel
@@ -48,6 +51,14 @@ final class SessionsPageController {
     /// from it.
     @ObservationIgnored var pageWidth: CGFloat = 0
 
+    /// Mirrors the manager's `projectScopeGeneration` as observable state so
+    /// the masthead's project chip re-renders when the projectless signals
+    /// change, as the list rows already do.
+    private(set) var projectScopeGeneration: UInt64 = 0
+    @ObservationIgnored private var mastheadProjectCache: (
+        id: String, projectDir: String?, generation: UInt64, bucket: SessionManagerModel.ProjectBucket
+    )?
+
     @ObservationIgnored private var cancellables: Set<AnyCancellable> = []
     @ObservationIgnored private var paging = SessionListAutoPaging()
     @ObservationIgnored private var needsConversationResume = false
@@ -56,7 +67,7 @@ final class SessionsPageController {
         self.manager = manager
         self.structure = structure
         self.navigation = SessionNavigationModel(structure: structure) { [weak manager] in
-            await manager?.listedSourcePathsByHarness() ?? [:]
+            await manager?.listedSourcePathsByHarness() ?? SessionListedPaths()
         }
         self.list = SessionListModel(structure: structure)
         self.exporter = SessionMarkdownExporter(manager: manager, structure: structure)
@@ -77,7 +88,10 @@ final class SessionsPageController {
             return self.viewMode == .raw || !SessionStructureService.supports(summary.provider)
         }
         conversation.onShow = { [weak self] _ in self?.transcriptFollowsPane() }
-        list.onListingsChanged = { [weak self] in self?.navigation.scheduleThreadCountRefresh() }
+        list.onListingsChanged = { [weak self] in
+            self?.navigation.scheduleThreadCountRefresh()
+            self?.insights?.listingsChanged()
+        }
         list.onRowsChanged = { [weak self] rows in self?.selectFirstRowInDemo(rows) }
         list.onRebuilt = { [weak self] given, shown, firstID in
             self?.continuePaging(given: given, shown: shown, firstID: firstID)
@@ -143,7 +157,10 @@ final class SessionsPageController {
         manager.$projectScopeGeneration
             .removeDuplicates()
             .dropFirst()
-            .sink { [weak self] _ in self?.list.invalidateProjectScope() }
+            .sink { [weak self] generation in
+                self?.list.invalidateProjectScope()
+                self?.projectScopeGeneration = generation
+            }
             .store(in: &cancellables)
     }
 
@@ -187,6 +204,20 @@ final class SessionsPageController {
     /// The session the conversation pane shows — the list highlights it.
     var displayedID: String? { conversation.summary?.id }
 
+    /// The project the masthead shows for `summary`. Reading the generation
+    /// subscribes the caller to signal refreshes; the placement itself is
+    /// decided once per session and generation, not on every render.
+    func mastheadProject(for summary: SessionSummary) -> SessionManagerModel.ProjectBucket {
+        let generation = projectScopeGeneration
+        if let cached = mastheadProjectCache, cached.id == summary.id,
+           cached.projectDir == summary.projectDir, cached.generation == generation {
+            return cached.bucket
+        }
+        let bucket = SessionManagerModel.projectBucket(for: summary)
+        mastheadProjectCache = (summary.id, summary.projectDir, generation, bucket)
+        return bucket
+    }
+
     /// The Raw view reads the session the pane shows, which is not the
     /// selection while a thread opened from it is on screen: reading the
     /// selection put the parent's log under the thread's masthead.
@@ -198,6 +229,9 @@ final class SessionsPageController {
 
     func select(_ row: SessionListModel.DisplayRow) {
         guard ClaudeSubagentFiles.isSubagentSummary(row.summary) else {
+            let sameSession = SessionRowClick.refreshesSearchFocusDirectly(
+                rowID: row.id, selectedID: manager.selection?.id
+            )
             switch SessionRowClick.route(rowID: row.id, selectedID: manager.selection?.id, shownID: displayedID) {
             case .select:
                 manager.select(row.row)
@@ -205,6 +239,12 @@ final class SessionsPageController {
                 // The pane shows a thread opened from this session; the
                 // selection is already this row, so it will not fire again.
                 conversation.open(manager.selection ?? row.summary)
+            }
+            // Reselecting the open session never reaches the selection
+            // publisher; apply the focus this row carries here instead (a
+            // full-text hit's term, or none for a plain row).
+            if sameSession {
+                conversation.focusSearch(row.row.matchedSeq != nil ? manager.searchText : nil)
             }
             return
         }
@@ -268,13 +308,13 @@ final class SessionNavigationModel {
     @ObservationIgnored private let structure: SessionStructureService
     /// The index's listed logs by harness, the set thread counts are taken
     /// within. Read once per index generation.
-    @ObservationIgnored private let listedPaths: @Sendable () async -> [Harness: Set<String>]
-    @ObservationIgnored private var listedPathsCache: [Harness: Set<String>]?
+    @ObservationIgnored private let listedPaths: @Sendable () async -> SessionListedPaths
+    @ObservationIgnored private var listedPathsCache: SessionListedPaths?
     @ObservationIgnored private var counts: [Harness: Int] = [:]
     @ObservationIgnored private var threadCounts: [Harness: Int] = [:]
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
 
-    init(structure: SessionStructureService, listedPaths: @escaping @Sendable () async -> [Harness: Set<String>]) {
+    init(structure: SessionStructureService, listedPaths: @escaping @Sendable () async -> SessionListedPaths) {
         self.structure = structure
         self.listedPaths = listedPaths
     }
@@ -311,7 +351,7 @@ final class SessionNavigationModel {
         refreshTask = Task { [weak self, structure, listedPaths] in
             try? await Task.sleep(for: .seconds(2))
             guard !Task.isCancelled, let self else { return }
-            let listed: [Harness: Set<String>]
+            let listed: SessionListedPaths
             if let cached = self.listedPathsCache {
                 listed = cached
             } else {
@@ -319,7 +359,7 @@ final class SessionNavigationModel {
                 guard !Task.isCancelled else { return }
                 self.listedPathsCache = listed
             }
-            let threads = await structure.threadCounts(visiblePaths: listed)
+            let threads = await structure.threadCounts(visiblePaths: listed.paths, kitThreadPaths: listed.kitThreads)
             guard !Task.isCancelled else { return }
             self.refreshTask = nil
             guard threads != self.threadCounts else { return }
@@ -389,6 +429,9 @@ final class SessionListModel {
         /// The session on the service that ran it, for a row with no local
         /// transcript.
         var cloudLink: URL? = nil
+        /// Shown under the status filter only as an ancestor of a matching
+        /// row (`SessionStatusFilterProjection`); drawn dimmed.
+        var isFilterContext = false
 
         var id: String { row.id }
         var summary: SessionSummary { row.summary }
@@ -416,6 +459,11 @@ final class SessionListModel {
     }
     var showsAutomation = false {
         didSet { if showsAutomation != oldValue { rebuild() } }
+    }
+    /// Row ids the session status filter keeps (`SessionInsightsController`);
+    /// `nil` shows every row.
+    var statusFilterIDs: Set<String>? {
+        didSet { if statusFilterIDs != oldValue { rebuild() } }
     }
     /// While a search is on, headless and automated runs are listed with
     /// everything else. The Threads switches tidy the browsing list; a
@@ -607,6 +655,7 @@ final class SessionListModel {
         let expanded: Set<String>
         let showing: Set<SessionStructureKind>
         let grouped: Bool
+        let allowed: Set<String>?
     }
 
     private struct BuildOutput: Sendable {
@@ -628,7 +677,8 @@ final class SessionListModel {
             loadingChildren: loadingChildren,
             expanded: expanded,
             showing: showing,
-            grouped: isGrouped
+            grouped: isGrouped,
+            allowed: statusFilterIDs
         )
         rebuildTask?.cancel()
         rebuildTask = Task { [weak self] in
@@ -668,6 +718,37 @@ final class SessionListModel {
         var hasThreads = false
         for node in tree.roots {
             guard let row = byID[node.id] else { continue }
+            if let allowed = input.allowed {
+                // Filtered: every row by its own status, ancestors of a
+                // match as context, the tree unfolded.
+                let projected = SessionStatusFilterProjection.rows(
+                    root: node.id,
+                    descendants: node.descendants.map { ($0, tree.depth(of: $0)) },
+                    allowed: allowed
+                )
+                guard !projected.isEmpty else { continue }
+                var filtered: [DisplayRow] = []
+                for entry in projected {
+                    guard let source = byID[entry.id] else { continue }
+                    var display = DisplayRow(
+                        row: source,
+                        listing: input.listings[source.summary.sourcePath],
+                        depth: entry.depth,
+                        threadCount: entry.depth == 0 ? node.descendants.count : 0,
+                        isExpanded: entry.depth == 0 && projected.count > 1,
+                        isOrphanThread: entry.depth == 0 && node.isOrphanThread,
+                        isLoadingThreads: false,
+                        parentID: entry.depth == 0 ? nil : node.id
+                    )
+                    display.isFilterContext = entry.isContext
+                    if entry.depth > 0 { parents[entry.id] = row.summary }
+                    filtered.append(display)
+                }
+                if node.descendants.count > 0 { hasThreads = true }
+                rootsInOrder.append((filtered[0], Array(filtered.dropFirst())))
+                out.append(contentsOf: filtered)
+                continue
+            }
             let listing = input.listings[row.summary.sourcePath]
             let claudeKids = input.claudeChildren[node.id]
             var threadCount = node.descendants.count

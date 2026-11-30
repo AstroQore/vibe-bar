@@ -49,8 +49,8 @@ enum SettingsSectionID: String {
         case .privacy: L10n.Settings.Section.privacy
         case .remote: L10n.Settings.Section.remoteProbes
         case .mcp: L10n.Settings.Mcp.title
-        case .models: ModelEndpointStrings.sectionTitle
-        case .quotaAlerts: QuotaAlertStrings.sectionTitle
+        case .models: L10n.Settings.Section.models
+        case .quotaAlerts: L10n.Settings.Section.quotaAlerts
         }
     }
 
@@ -863,6 +863,7 @@ struct SettingsView: View {
                     if selectedSection == .models {
                     ModelEndpointsSettingsSection(density: density, gateway: environment.modelGateway)
                         .id(SettingsSectionID.models.id)
+                    SessionInsightSettingsSection(density: density, insights: environment.sessionInsights)
                     }
 
                     if selectedSection == .quotaAlerts {

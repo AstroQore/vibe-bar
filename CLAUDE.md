@@ -74,7 +74,7 @@ ignored. The full reasoning and grep recipes live in `AGENTS.md`.
    one-line entitlement edit. The flip side: unsandboxed *is not* a
    license for casual filesystem access — read only the credential /
    cookie / config files you actually need, never write outside
-   `~/.vibebar/`, never log raw secrets. There are exactly six
+   `~/.vibebar/`, never log raw secrets. There are exactly seven
    documented exceptions: whole-session removal — to the Trash through
    `SessionTrasher`, or for good through `SessionDeleter` only when the
    Trash is unavailable and the user then chooses it — performed only at
@@ -86,6 +86,14 @@ ignored. The full reasoning and grep recipes live in `AGENTS.md`.
    never replacing an existing file (`RENAME_EXCL`); the Skills manager, which may write to
    `~/.agents/skills/` and the seven managed app skills directories
    and nowhere else, only through `SkillSyncEngine` / `SkillsService`;
+   the Agent Library, which may write the MCP configuration files,
+   global instruction files, subagent and slash-command folders and
+   hook files `AGENTS.md` § 7 lists and nowhere else, only through
+   `AgentLibraryService` (allowlisted by `AgentLibraryFiles`), re-reading
+   revisions, preserving unrelated configuration, backing up under
+   `~/.vibebar/agent_library/` first, never through a link, and changing
+   or removing only what its ownership receipts say it wrote — a hook
+   only through a plan the user confirmed (`applyHookPlan`);
    the E-ink displays feature, one of the two paths that write *off*
    this Mac — `EInkSyncService` through `DotDeviceClient` and nothing
    else reaches a panel, the API key stays in the vault behind
@@ -96,8 +104,10 @@ ignored. The full reasoning and grep recipes live in `AGENTS.md`.
    endpoint, only to the base URL the user configured (`https`, or
    `http` to loopback only), off by default and gated per data class,
    keys in the vault behind `ModelEndpointCredentialStore`, no request
-   or response body on disk or in a log, and the only new file is
-   `~/.vibebar/model_usage.json`; and the memory engine, which writes
+   or response body on disk or in a log, and the only new files are
+   `~/.vibebar/model_usage.json` and its applications'
+   `~/.vibebar/session_insights.json` (counts and verdicts, no content);
+   and the memory engine, which writes
    into the one Obsidian vault the user bound and nowhere else, only
    through `MemoryVaultFiles` (new notes under `notes/` or
    `<domain>/notes/`, named front-matter keys of a note a tool call
@@ -106,7 +116,7 @@ ignored. The full reasoning and grep recipes live in `AGENTS.md`.
    inside the resolved vault root, never through a symlink or into a
    dot-folder, never deleting or moving a note; its cache lives in
    `~/.vibebar/memory/`. See `AGENTS.md` § 7 for the full terms of
-   all six. Separately, an OAuth refresh may write the renewed tokens
+   all seven. Separately, an OAuth refresh may write the renewed tokens
    back to the CLI's own credential file
    (`~/.codex/auth.json`, `~/.grok/auth.json`) — only through
    `CodexCredentialReader.saveOAuth` / `GrokCredentialsStore.writeRefreshed`

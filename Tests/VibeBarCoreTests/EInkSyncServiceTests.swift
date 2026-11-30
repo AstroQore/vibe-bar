@@ -37,6 +37,10 @@ private final class FakeDotClient: DotDeviceClienting, @unchecked Sendable {
     var statusError: DotDeviceError?
     /// Held open so a test can change something while the write is on the wire.
     var sendDelay: Duration = .zero
+    /// Holds every send on the wire until the test releases it, and lets the
+    /// test wait until one is there — a race named in a test is staged with
+    /// this, not with wall-clock sleeps on either side.
+    var sendGate: EInkSendGate?
 
     var pushes: [Push] {
         lock.lock(); defer { lock.unlock() }
@@ -104,13 +108,45 @@ private final class FakeDotClient: DotDeviceClienting, @unchecked Sendable {
             )
         )
         let delay = sendDelay
+        let gate = sendGate
         lock.unlock()
+        if let gate { await gate.hold() }
         if delay > .zero { try? await Task.sleep(for: delay) }
         if let error { throw error }
         return "ok"
     }
 
     func fetchRenderImage(url: URL) async throws -> Data { Data() }
+}
+
+/// A send the test holds open: `waitUntilHeld` returns once a send is on
+/// the wire, and `release` lets every held send finish.
+actor EInkSendGate {
+    private var held = false
+    private var released = false
+    private var heldWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func hold() async {
+        held = true
+        let waiters = heldWaiters
+        heldWaiters = []
+        for waiter in waiters { waiter.resume() }
+        guard !released else { return }
+        await withCheckedContinuation { releaseWaiters.append($0) }
+    }
+
+    func waitUntilHeld() async {
+        if held { return }
+        await withCheckedContinuation { heldWaiters.append($0) }
+    }
+
+    func release() {
+        released = true
+        let waiters = releaseWaiters
+        releaseWaiters = []
+        for waiter in waiters { waiter.resume() }
+    }
 }
 
 /// Hands out scripted Vault answers, repeating the last one.
@@ -1693,11 +1729,15 @@ final class EInkSyncServiceTests: XCTestCase {
             device: device(slides: [slide("a")], taskKeys: ["k1"], playback: .single(slideID: "a"))
         )
         // The user pastes a new key while the failing write is on the wire.
-        client.sendDelay = .milliseconds(250)
+        // The write is held open until the key has changed, so the 401 can
+        // only land after it, however slow the machine running this is.
+        let gate = EInkSendGate()
+        client.sendGate = gate
         async let failing: Void = { _ = await sync.refresh(deviceID: "panel-1") }()
-        try? await Task.sleep(for: .milliseconds(60))
+        await gate.waitUntilHeld()
         XCTAssertEqual(client.pushes.count, 1, "the write must be in flight for this to be the race it names")
         sync.credentialDidChange()
+        await gate.release()
         _ = await failing
         XCTAssertFalse(
             sync.credentialInvalid,

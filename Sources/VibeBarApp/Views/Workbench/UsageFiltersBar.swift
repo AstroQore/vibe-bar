@@ -305,14 +305,14 @@ private struct UsageCustomRangeEditor: View {
                 }
             }
             .font(.system(size: 12))
-            Text(UsagePageStrings.rangeCustomDays(count: picked.dayCount()))
+            Text(L10n.Workbench.Usage.Range.customHelp(count: picked.dayCount()))
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
             HStack {
                 Spacer()
                 Button(L10n.Common.cancel, action: cancel)
                     .keyboardShortcut(.cancelAction)
-                Button(UsagePageStrings.rangeApply) { apply(picked) }
+                Button(L10n.Workbench.Skills.Bulk.apply) { apply(picked) }
                     .keyboardShortcut(.defaultAction)
             }
         }

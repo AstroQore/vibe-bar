@@ -134,8 +134,8 @@ final class SessionManagerModel: ObservableObject {
         var title: String {
             switch self {
             case let .named(name): name
-            case .noProject:       SessionPageStrings.projectNone
-            case .projectless:     SessionPageStrings.projectOutside
+            case .noProject:       L10n.Workbench.Sessions.Project.noFolder
+            case .projectless:     L10n.Workbench.Sessions.Project.outside
             }
         }
 
@@ -573,6 +573,12 @@ final class SessionManagerModel: ObservableObject {
             self.projectScopeGeneration &+= 1
             self.refreshRows()
         }
+    }
+
+    /// The user accepted a project suggestion: group headings follow.
+    func projectAssignmentsChanged() {
+        projectScopeGeneration &+= 1
+        refreshRows()
     }
 
     // MARK: - Index
@@ -1363,13 +1369,22 @@ final class SessionManagerModel: ObservableObject {
     /// Every listed session's log, by harness — the rows the harness column
     /// counts (`SessionVisibleRows`, Auto Reviews excluded). Paged off the
     /// main actor; read once per index refresh by the harness column.
-    func listedSourcePathsByHarness() async -> [Harness: Set<String>] {
-        guard let service else { return [:] }
-        var out: [Harness: Set<String>] = [:]
+    ///
+    /// Also returns the listed rows the session kit marks as children
+    /// (`parentSessionID`), which the list nests but the structure sidecar
+    /// never counts as threads.
+    func listedSourcePathsByHarness() async -> SessionListedPaths {
+        guard let service else { return SessionListedPaths() }
+        var out = SessionListedPaths()
         var offset = 0
         while !Task.isCancelled {
             guard let page = try? await SessionVisibleRows.page(service, offset: offset, limit: 2_000) else { break }
-            for summary in page.summaries { out[summary.effectiveHarness, default: []].insert(summary.sourcePath) }
+            for summary in page.summaries {
+                out.paths[summary.effectiveHarness, default: []].insert(summary.sourcePath)
+                if summary.parentSessionID != nil {
+                    out.kitThreads[summary.effectiveHarness, default: []].insert(summary.sourcePath)
+                }
+            }
             offset += page.summaries.count
             if page.summaries.isEmpty || offset >= page.totalCount { break }
         }
@@ -1769,13 +1784,13 @@ final class SessionManagerModel: ObservableObject {
         let failures = outcomes.filter { !$0.success }
         if failures.isEmpty {
             show(toast: trashed
-                ? SessionPageStrings.trashedToast(count: removed.count)
+                ? L10n.Workbench.Sessions.Toast.trashed(count: removed.count)
                 : L10n.Workbench.Sessions.Toast.deleted(count: removed.count))
         } else if let first = failures.first?.failureReason {
             show(toast: removed.isEmpty
                 ? first.message
                 : trashed
-                ? SessionPageStrings.trashedPartialToast(
+                ? L10n.Workbench.Sessions.Toast.trashedPartial(
                     trashed: removed.count,
                     kept: failures.count,
                     reason: first.message
@@ -1827,7 +1842,7 @@ final class SessionManagerModel: ObservableObject {
                 )
                 self.refreshIndex()
             case let .failure(error):
-                self.show(toast: SessionPageStrings.convertFailed(reason: SessionPageStrings.convertError(error)))
+                self.show(toast: L10n.Workbench.Sessions.Convert.failed(reason: SessionPageLabels.convertError(error)))
             }
         }
     }
@@ -1917,4 +1932,11 @@ struct SessionConversionReport: Identifiable {
     let id = UUID()
     let result: SessionConversionResult
     let canResume: Bool
+}
+
+/// The listed sessions' logs by harness, and among them the rows the session
+/// kit marks as children — what the harness column counts threads within.
+struct SessionListedPaths: Sendable, Equatable {
+    var paths: [Harness: Set<String>] = [:]
+    var kitThreads: [Harness: Set<String>] = [:]
 }

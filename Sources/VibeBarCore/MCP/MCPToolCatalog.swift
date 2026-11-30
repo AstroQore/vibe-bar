@@ -91,7 +91,7 @@ public enum MCPToolCatalog {
 
     // MARK: - Shared vocabularies
 
-    public static var toolValues: [String] { ToolType.allCases.map(\.rawValue) }
+    public static var toolValues: [String] { ToolType.quotaProviderCases.map(\.rawValue) }
     public static var harnessValues: [String] { Harness.allCases.map(\.rawValue) }
     public static var sessionProviderValues: [String] { SessionProvider.allCases.map(\.rawValue) }
 
@@ -121,6 +121,15 @@ public enum MCPToolCatalog {
             ),
             "tools": toolFilter,
             "harnesses": harnessFilter,
+            "statuses": stringEnumList(
+                UsageRequestStatusFilter.allCases.map(\.rawValue),
+                description: "Request outcomes to list: 'succeeded', 'failed' (the harness logged the request "
+                    + "as failed; it has no tokens or cost), 'unknown' (the log does not say). It narrows only the "
+                    + "rows usage.requests lists and usage.summary's failedRequests (0 when 'failed' is left out): "
+                    + "requests, tokens, cost, breakdowns and trends always count every request that did not fail. "
+                    + "Omit to list every request that did not fail; ['failed'] lists only failed requests. Individual "
+                    + "failed requests exist only in the ~30-day detail window; failedRequests also counts older days."
+            ),
             "models": .object([
                 "type": .string("array"),
                 "description": .string(
@@ -217,9 +226,11 @@ public enum MCPToolCatalog {
         description: """
             Headline requests, tokens and cost over a window, from the local per-request usage ledger. \
             This is the usage/cost axis: rows are attributed to the local harness that produced them \
-            (Codex, ChatGPT Work, Claude Code, Claude Cowork, Gemini CLI, AntiGravity, Grok Build, \
-            Cursor). Use groupBy 'harness' for 'who used the most', 'provider' for company-level totals, \
-            'model' for a per-model ranking. Token columns never overlap, so freshInput + output + \
+            (Codex, Claude Code, Gemini CLI, Grok Build, Devin, Mistral Vibe, DeepSeek Harness, OpenCode, \
+            WorkBuddy, …). Use groupBy 'harness' for 'who used the most', 'provider' for company-level \
+            totals, 'model' for a per-model ranking. Harnesses that draw on no tracked quota (DeepSeek \
+            Harness, OpenCode, WorkBuddy, CodeBuddy Code) have no company on the quota axis, so groupBy \
+            'provider' leaves them out while the headline totals include them. Token columns never overlap, so freshInput + output + \
             cacheRead + cacheCreation is the real total. Cost is exact in 'costMicros' (micro-USD) and \
             rounded in 'costUSD'; a non-zero 'unpricedRequests' means the total is a floor.
             """,

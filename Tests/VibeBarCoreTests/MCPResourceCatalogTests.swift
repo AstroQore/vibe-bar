@@ -21,8 +21,8 @@ final class MCPResourceCatalogTests: XCTestCase {
         XCTAssertEqual(Harness.allCases.count, 17, "A new harness needs a row in the evidence table.")
     }
 
-    func testSessionOnlyHarnessesAreCalledOut() {
-        XCTAssertTrue(spec.contains("**session-only**"))
+    func testHarnessesWithoutAQuotaAreCalledOut() {
+        XCTAssertTrue(spec.contains("**no tracked quota**"))
         XCTAssertTrue(spec.contains("agent-transcripts"), "Cursor's agent transcripts are local evidence too.")
         XCTAssertTrue(spec.contains("logs/session/unified"), "Mistral Vibe's unified store is local evidence too.")
     }

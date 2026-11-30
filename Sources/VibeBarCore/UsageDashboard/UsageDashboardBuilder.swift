@@ -333,6 +333,7 @@ private struct Context {
             facts.models = facts.models.filter { query.includes($0.harness) }
             facts.promptBuckets = facts.promptBuckets.filter { query.includes($0.harness) }
             facts.speedSamples = facts.speedSamples.filter { query.includes($0.harness) }
+            facts.failed = facts.failed.filter { query.includes($0.harness) }
         }
         self.facts = facts
         self.calendar = inputs.calendar
@@ -460,6 +461,8 @@ private struct Context {
             hours.formUnion(total.hours)
         }
         hero.costMicros = priced > 0 ? cost : nil
+        hero.failedRequests = facts.failed.reduce(0) { $0 + $1.listed + $1.folded }
+        hero.unlistedFailedRequests = facts.failed.reduce(0) { $0 + $1.folded }
         hero.activeHours = hours.count
         hero.activeDays = days.values.filter { $0.requests > 0 }.count
         let projects = projectTotals(rows: rows)
@@ -936,8 +939,9 @@ private struct Context {
         }
         var companies: [ToolType: (tokens: Int64, cost: Int64, requests: Int)] = [:]
         for (harness, value) in harnesses {
-            // A session-only harness has no company on the quota axis; it
-            // never reaches the ledger, so nothing is dropped in practice.
+            // A harness without a tracked quota (DeepSeek Harness, OpenCode,
+            // WorkBuddy, CodeBuddy Code) has no company on the quota axis: it
+            // is in the harness mix and stays out of the company mix.
             guard let company = harness.company else { continue }
             var entry = companies[company] ?? (0, 0, 0)
             entry.tokens += value.tokens
@@ -959,6 +963,9 @@ private struct Context {
 
     // MARK: Options and coverage
 
+    /// Projects the picker lists; a search reads past it (`searchableProjects`).
+    static let projectPickerLimit = 60
+
     func options() -> UsageDashboardSnapshot.FilterOptions {
         var sessionCounts: [Harness: Int] = [:]
         let interval = query.interval
@@ -974,6 +981,9 @@ private struct Context {
         if let selected = query.project.map(UsageDashboardAggregator.projectKey), projects[selected] == nil {
             projects[selected] = 0
         }
+        let rankedProjects = projects
+            .sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
+            .map { UsageDashboardSnapshot.ProjectOption(path: $0.key, name: Self.basename($0.key), tokens: $0.value) }
         return UsageDashboardSnapshot.FilterOptions(
             harnesses: harnesses
                 .map {
@@ -987,10 +997,8 @@ private struct Context {
                         : $0.tokens > $1.tokens
                 },
             models: inputs.availableModels,
-            projects: projects
-                .sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
-                .prefix(60)
-                .map { UsageDashboardSnapshot.ProjectOption(path: $0.key, name: Self.basename($0.key), tokens: $0.value) }
+            projects: Array(rankedProjects.prefix(Self.projectPickerLimit)),
+            searchableProjects: rankedProjects
         )
     }
 

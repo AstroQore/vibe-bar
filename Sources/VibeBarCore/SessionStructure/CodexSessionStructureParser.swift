@@ -97,6 +97,10 @@ private final class CodexStructureBuilder {
     var ownCounterSeen = false
     /// Times this session's own cumulative counter went backwards.
     var counterResets = 0
+    /// The first `token_count` already held more than its own request: the
+    /// thread counter came from an earlier rollout file, so its last value
+    /// is not this session's total.
+    var counterStartedWithHistory = false
     var lastTimestampRaw: String?
     var firstTimestampRaw: String?
     var humanInputs: [Int: (tentative: Int, authoritative: Int)] = [:]
@@ -1006,10 +1010,17 @@ private final class CodexStructureBuilder {
         counterSeen = true
         lastCumulativeTotal = totals.total
         guard let last = lastTotals else {
+            // The first snapshot only sets the baseline. The counter is the
+            // *thread's*: a thread resumed in a new rollout file starts it
+            // with every earlier request already in it, so its total is not
+            // this session's first turn. What the snapshot's own request used
+            // is its `last_token_usage`, counted as is — the rule the cost
+            // scan's `CodexUsageTracker` follows. A window that starts
+            // mid-file still counts nothing here: the turn before it owns
+            // that request.
             lastTotals = totals
-            // A window that starts mid-file has no baseline: the first
-            // counter it sees is the history before it, not one request.
-            if (options.byteRange?.lowerBound ?? 0) == 0 { record(delta: totals, source: .counter) }
+            if totals.total > (response?.total ?? 0) { counterStartedWithHistory = true }
+            if (options.byteRange?.lowerBound ?? 0) == 0, let response { record(delta: response, source: .counter) }
             return
         }
         if totals == last { return }
@@ -1178,10 +1189,11 @@ private final class CodexStructureBuilder {
             stats.usageSource = .responseRecords
         } else if options.byteRange == nil, counterSeen, let lastTotals {
             let cumulative = lastCumulativeTotal ?? lastTotals.total
-            if cutOrdinal != nil || counterResets > 0 {
+            if cutOrdinal != nil || counterResets > 0 || counterStartedWithHistory {
                 // The last counter value is not this session's total when the
                 // counter carried on from copied parent history (parent +
-                // child) or restarted mid-session (only the latest epoch).
+                // child), restarted mid-session (only the latest epoch), or
+                // arrived from an earlier rollout file of the same thread.
                 // What the session used is the sum of its deltas — the
                 // per-turn ledger.
                 stats.totalUsage = summed

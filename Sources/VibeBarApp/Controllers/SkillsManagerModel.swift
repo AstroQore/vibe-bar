@@ -336,12 +336,15 @@ final class SkillsManagerModel: ObservableObject {
     /// progress into the toast as it goes and settles its own summary, where
     /// `perform` would replace both with a single error.
     func applyBulk(_ confirmed: SkillBulkPlan) async {
-        guard !busy.contains(BusyKey.bulk) else { return }
+        // One bulk operation at a time: Update All and a bulk switch would
+        // otherwise both own the same rows.
+        guard !busy.contains(BusyKey.bulk), !busy.contains(BusyKey.updates) else { return }
         busy.insert(BusyKey.bulk)
         // The dialog may have sat open across several reloads; act on the
         // registry as it is now, not on the reading the count was quoted from.
         let plan = confirmed.refreshed(against: skills)
-        bulkSkillIDs = Set(plan.steps.map(\.id))
+        let reserved = Set(plan.steps.map(\.id))
+        bulkSkillIDs.formUnion(reserved)
         let method = settingsStore.settings.skillsSyncMethod
         let app = plan.app
         let service = self.service
@@ -360,7 +363,7 @@ final class SkillsManagerModel: ObservableObject {
             }
         )
         await reloadSkills()
-        bulkSkillIDs = []
+        bulkSkillIDs.subtract(reserved)
         busy.remove(BusyKey.bulk)
         toast = outcome.notChanged == 0
             ? L10n.Workbench.Skills.Toast.bulkDone(app: app.displayName, succeeded: outcome.succeeded)
@@ -464,24 +467,23 @@ final class SkillsManagerModel: ObservableObject {
         perform(BusyKey.updates) { [self] in
             let states = await service.checkForUpdates()
             await syncUpdateCheck(force: true)
-            let available = states.count { $0.status.hasUpstreamChange }
-            let unknown = states.count {
-                if case .unavailable = $0.status { return true }
-                return false
-            }
-            let rateLimited = states.contains {
-                if case .unavailable(.rateLimited) = $0.status { return true }
-                return false
-            }
-            if rateLimited {
-                toast = SkillUpdateStrings.rateLimited
-            } else if available > 0 {
-                toast = L10n.Workbench.Skills.Toast.updatesAvailable(count: available)
-            } else if unknown > 0 {
+            switch SkillUpdateCheckSummary(states: states) {
+            case .rateLimited:
+                toast = L10n.Workbench.Skills.Toast.rateLimited
+            case let .updatesAvailable(count):
+                toast = L10n.Workbench.Skills.Toast.updatesAvailable(count: count)
+            case let .inconclusive(unavailable, baselineUnknown):
                 // Unknown is not "up to date", and saying so would be the
-                // one lie this feature exists not to tell.
-                toast = SkillUpdateStrings.checkIncomplete(count: unknown)
-            } else {
+                // one lie this feature exists not to tell. A row whose
+                // baseline is unknown is just as unproven as one that could
+                // not be reached.
+                toast = baselineUnknown == 0
+                    ? L10n.Workbench.Skills.Toast.checkIncomplete(count: unavailable)
+                    : SkillUpdateLabels.checkInconclusive(
+                        unavailable: unavailable,
+                        baselineUnknown: baselineUnknown
+                    )
+            case .allUpToDate:
                 toast = L10n.Workbench.Skills.Toast.allUpToDate
             }
         }
@@ -502,10 +504,21 @@ final class SkillsManagerModel: ObservableObject {
 
     /// Updates every skill whose upstream moved and whose copy has no local
     /// edits. Edited ones are left for the per-row confirmation.
+    ///
+    /// The rows it will take are reserved first (`bulkSkillIDs`), so their
+    /// per-row update and projection controls are locked for the whole run
+    /// and no second operation can race the bulk one on the same skill. A row
+    /// a per-row action is already working on is left out of the run rather
+    /// than updated underneath that action.
     func updateAllSafe() {
+        guard !busy.contains(BusyKey.bulk) else { return }
         perform(BusyKey.updates) { [self] in
-            let result = await service.updateAllWithoutLocalChanges()
-            toast = SkillUpdateStrings.bulkUpdated(
+            let candidates = await service.safeUpdateCandidateIDs()
+            let reserved = Set(candidates.filter { !busy.contains(BusyKey.skill($0)) })
+            bulkSkillIDs.formUnion(reserved)
+            defer { bulkSkillIDs.subtract(reserved) }
+            let result = await service.updateAllWithoutLocalChanges(only: reserved)
+            toast = SkillUpdateLabels.bulkUpdated(
                 updated: result.updated.count,
                 skipped: result.skippedForLocalChanges.count,
                 failed: result.failed.count
@@ -540,7 +553,7 @@ final class SkillsManagerModel: ObservableObject {
                 let updated = try await service.update(id)
                 toast = L10n.Workbench.Skills.Toast.updated(skill: updated.name)
             } catch SkillError.localChangesWouldBeOverwritten {
-                toast = SkillUpdateStrings.updateNeedsConfirmation(skill: skill.name)
+                toast = L10n.Workbench.Skills.Toast.updateNeedsConfirmation(skill: skill.name)
                 pendingUpdateConfirmation = skill
             }
         }
@@ -927,6 +940,9 @@ final class SkillsManagerModel: ObservableObject {
         _ body: @MainActor @escaping () async throws -> Void
     ) -> Task<Void, Never>? {
         guard !busy.contains(key) else { return nil }
+        // A row a bulk run reserved stays the bulk run's until it ends, even
+        // if a control slipped through before the row re-rendered disabled.
+        guard !bulkSkillIDs.contains(where: { BusyKey.skill($0) == key }) else { return nil }
         busy.insert(key)
         return Task {
             do {

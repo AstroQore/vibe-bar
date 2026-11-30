@@ -179,14 +179,8 @@ final class QuotaRefreshSchedulerTests: XCTestCase {
 
         XCTAssertTrue(scheduler.triggerRefreshForStaleCacheIfNeeded(now: now))
         XCTAssertFalse(scheduler.triggerRefreshForStaleCacheIfNeeded(now: now))
-        // Yielding a fixed number of times is not enough on a loaded
-        // runner; poll on the clock for the stored refresh instead.
-        for _ in 0..<300 {
-            if service.cachedQuota(for: account.id)?.buckets.first?.resetAt == refreshed.resetAt {
-                break
-            }
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
+        // The walk stores before it ends; wait for the walk, not a guess.
+        await scheduler.waitUntilIdle()
         XCTAssertEqual(
             service.cachedQuota(for: account.id)?.buckets.first?.resetAt,
             refreshed.resetAt
@@ -235,10 +229,9 @@ final class QuotaRefreshSchedulerTests: XCTestCase {
         XCTAssertTrue(scheduler.triggerRefreshForStaleCacheIfNeeded(now: now))
         accounts = [stale, other]
         scheduler.triggerRefresh()
-        for _ in 0..<40 {
-            if service.cachedQuota(for: other.id) != nil { break }
-            await Task.yield()
-        }
+        // Both refreshes run on one drain loop; a fixed number of yields
+        // raced it (and lost on a busy machine).
+        await scheduler.waitUntilIdle()
         XCTAssertNotNil(service.cachedQuota(for: other.id))
     }
 
@@ -263,10 +256,7 @@ final class QuotaRefreshSchedulerTests: XCTestCase {
         // Nothing has ever been fetched, so both accounts are stale.
         XCTAssertFalse(scheduler.triggerRefreshForStaleCacheIfNeeded(tools: []))
         XCTAssertTrue(scheduler.triggerRefreshForStaleCacheIfNeeded(tools: [.claude]))
-        for _ in 0..<300 {
-            if claudeAdapter.fetchCount == 1 { break }
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
+        await scheduler.waitUntilIdle()
 
         XCTAssertEqual(claudeAdapter.fetchCount, 1)
         XCTAssertEqual(geminiAdapter.fetchCount, 0, "A scoped refresh must leave the others alone.")
@@ -296,10 +286,7 @@ final class QuotaRefreshSchedulerTests: XCTestCase {
 
         scheduler.triggerBoundaryRefresh(accountIds: [first.id])
         await gate.release()
-        for _ in 0..<40 {
-            if counter.fetchCount == 2 { break }
-            await Task.yield()
-        }
+        await scheduler.waitUntilIdle()
 
         XCTAssertEqual(counter.fetchCount, 2)
     }
@@ -326,16 +313,9 @@ final class QuotaRefreshSchedulerTests: XCTestCase {
 
         scheduler.triggerRefresh()
         await gate.waitUntilStarted()
-        // The following account's fetch completes on the adapter before
-        // its result is stored on the main actor, so wait for the stored
-        // result and the blocking account's timeout, not just the fetch.
-        for _ in 0..<300 {
-            if counter.fetchCount == 1,
-               service.cachedQuota(for: following.id) != nil,
-               service.lastErrorByAccount[blocking.id] != nil,
-               !service.inFlightAccountIds.contains(blocking.id) { break }
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
+        // The walk ends after the blocking account's timeout is recorded
+        // and the following account's result is stored.
+        await scheduler.waitUntilIdle()
 
         XCTAssertEqual(counter.fetchCount, 1)
         XCTAssertEqual(service.lastErrorByAccount[blocking.id], .network("timeout"))

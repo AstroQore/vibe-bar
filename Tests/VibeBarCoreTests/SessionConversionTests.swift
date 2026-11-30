@@ -492,6 +492,55 @@ extension SessionConversionTests {
         XCTAssertEqual(stats.toolCallsSummarized, 1)
     }
 
+    /// The shape `testRewindMarksSkippedTurnsAbandoned` reads: rewound to
+    /// after the first answer and asked again. Only the branch in effect is
+    /// carried over; the turns the rewind skipped are left out.
+    func testARewoundClaudeSessionCarriesOnlyTheBranchInEffect() throws {
+        func line(_ type: String, _ uuid: String, parent: String?, _ content: Any) -> Data {
+            (try? ConversionJSON.line(claudeLine(type, uuid, parent: parent, content: content))) ?? Data()
+        }
+        let transcript = ClaudeConversationReader.read([
+            line("user", "u1", parent: nil, "First"),
+            line("assistant", "a1", parent: "u1", [["type": "text", "text": "A1"]]),
+            line("user", "u2", parent: "a1", "Second"),
+            line("assistant", "a2", parent: "u2", [["type": "tool_use", "id": "toolu_x", "name": "Bash", "input": ["command": "false"]]]),
+            line("user", "r2", parent: "a2", [["type": "tool_result", "tool_use_id": "toolu_x", "content": "exit 1", "is_error": true]]),
+            line("user", "u3", parent: "r2", "Third"),
+            line("assistant", "a3", parent: "u3", [["type": "text", "text": "A3"]]),
+            line("user", "u4", parent: "a1", "Second, rephrased"),
+            line("assistant", "a4", parent: "u4", [["type": "text", "text": "A2'"]]),
+            line("user", "u5", parent: "a4", "And then?"),
+            line("assistant", "a5", parent: "u5", [["type": "text", "text": "Done."]])
+        ])
+        XCTAssertEqual(userTexts(transcript), ["First", "Second, rephrased", "And then?"])
+        let assistant = transcript.items.compactMap { item -> String? in
+            if case let .assistant(text) = item.kind { return text }
+            return nil
+        }
+        XCTAssertEqual(assistant, ["A1", "A2'", "Done."])
+        XCTAssertFalse(transcript.items.contains { if case .shell = $0.kind { true } else { false } },
+                       "the abandoned turn's tool call is not migrated")
+        XCTAssertEqual(transcript.omitted, 4, "Second, its call (with its result), Third and A3")
+    }
+
+    /// A session of nothing but the user's own `!` commands still converts.
+    func testASessionOfOnlyShellEscapesConverts() throws {
+        try makeRoots()
+        let url = home.appendingPathComponent(".claude/projects/-Users-example-projects-demo/\(claudeSourceID).jsonl")
+        try writeLines([
+            claudeLine("user", "u1", parent: nil, content: "<bash-input>git status</bash-input>"),
+            claudeLine("user", "u2", parent: "u1", content: "<bash-stdout>clean</bash-stdout><bash-stderr></bash-stderr>"),
+            claudeLine("user", "u3", parent: "u2", content: "<bash-input>ls</bash-input>"),
+            claudeLine("user", "u4", parent: "u3", content: "<bash-stdout>README.md</bash-stdout><bash-stderr></bash-stderr>")
+        ], to: url)
+        let source = try ClaudeSessionAdapter().extractMetadata(fileURL: url)
+        let result = try converter.convert(source, now: Date(timeIntervalSince1970: 1_767_000_000))
+        XCTAssertEqual(result.target, .codex)
+        XCTAssertEqual(result.stats.toolCallsSummarized, 2)
+        let text = try String(contentsOf: URL(fileURLWithPath: result.summary.sourcePath), encoding: .utf8)
+        XCTAssertTrue(text.contains("git status") && text.contains("README.md"))
+    }
+
     private func codexUser(_ text: String) -> Data {
         (try? ConversionJSON.line(["type": "response_item", "payload": [
             "type": "message", "role": "user", "content": [["type": "input_text", "text": text]]

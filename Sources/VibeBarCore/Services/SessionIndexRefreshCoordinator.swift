@@ -23,7 +23,9 @@ public final class SessionIndexRefreshCoordinator {
     }
 
     public enum Consumer: Hashable {
-        case sessions, usage
+        /// `notifications`: turn-end notifications, which need new sessions
+        /// discovered while neither page is open.
+        case sessions, usage, notifications
     }
 
     public enum Pass: Equatable, Sendable {

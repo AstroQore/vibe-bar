@@ -14,6 +14,8 @@ struct SkillsManagerPage: View {
     @ObservedObject var model: SkillsManagerModel
     /// Read-only plugin skills come from the Library, never the Skills engine.
     var library: AgentLibraryManagerModel?
+    /// Read-only skill diagnostics (`SkillDiagnosticsSection`).
+    var insights: SessionInsightsController?
 
     @State private var showsZipImporter = false
     @State private var toastDismissal: Task<Void, Never>?
@@ -26,6 +28,7 @@ struct SkillsManagerPage: View {
     var body: some View {
         VStack(alignment: .leading, spacing: density.interSectionSpacing) {
             toolbar
+            if let insights { SkillDiagnosticsSection(density: density, insights: insights, skills: model.skills) }
             skillList
             if let library { LibraryProvidedSkillsSection(density: density, library: library) }
         }
@@ -107,12 +110,12 @@ struct SkillsManagerPage: View {
                 model.pendingUpdateConfirmation = nil
                 model.presentCopies(skill)
             }
-            Button(SkillUpdateStrings.updateAnyway, role: .destructive) {
+            Button(L10n.Workbench.Skills.Update.updateAnyway, role: .destructive) {
                 model.updateSkillOverwritingLocalChanges(skill)
             }
             Button(L10n.Common.cancel, role: .cancel) { model.pendingUpdateConfirmation = nil }
         } message: { _ in
-            Text(SkillUpdateStrings.confirmMessage)
+            Text(L10n.Workbench.Skills.Update.confirmMessage)
         }
         .confirmationDialog(
             pendingBulk.map(bulkConfirmTitle) ?? "",
@@ -200,7 +203,7 @@ struct SkillsManagerPage: View {
             }
             .buttonStyle(.vibeBar(cornerRadius: 11))
             .disabled(model.isBusy(SkillsManagerModel.BusyKey.updates))
-            .help(SkillUpdateStrings.checkHelp)
+            .help(L10n.Workbench.Skills.Update.checkHelp)
 
             if model.safeUpdateCount > 0 {
                 Button {
@@ -208,14 +211,14 @@ struct SkillsManagerPage: View {
                 } label: {
                     buttonLabel(
                         systemImage: "arrow.down.circle",
-                        title: SkillUpdateStrings.updateAll(count: model.safeUpdateCount),
+                        title: L10n.Workbench.Skills.Update.all(count: AppLocale.number(model.safeUpdateCount)),
                         busy: false
                     )
                     .porcelainToolbarButton()
                 }
                 .buttonStyle(.vibeBar(cornerRadius: 11))
                 .disabled(model.isBusy(SkillsManagerModel.BusyKey.updates))
-                .help(SkillUpdateStrings.updateAllHelp)
+                .help(L10n.Workbench.Skills.Update.allHelp)
             }
 
             periodicUpdateToggle
@@ -283,21 +286,21 @@ struct SkillsManagerPage: View {
         } label: {
             buttonLabel(
                 systemImage: model.periodicUpdateCheck ? "checkmark.square" : "square",
-                title: SkillUpdateStrings.periodicToggle,
+                title: L10n.Workbench.Skills.Update.periodic,
                 busy: false
             )
             .porcelainToolbarButton()
         }
         .buttonStyle(.vibeBar(cornerRadius: 11))
         .accessibilityAddTraits(model.periodicUpdateCheck ? [.isSelected] : [])
-        .help(SkillUpdateStrings.periodicHelp)
+        .help(L10n.Workbench.Skills.Update.periodicHelp)
     }
 
     private func updateConfirmTitle(_ skill: Skill) -> String {
         if model.updateState(for: skill)?.status == .baselineUnknown {
-            return SkillUpdateStrings.confirmTitleUnknown(skill: skill.name)
+            return L10n.Workbench.Skills.Update.confirmTitleUnknown(skill: skill.name)
         }
-        return SkillUpdateStrings.confirmTitle(skill: skill.name)
+        return L10n.Workbench.Skills.Update.confirmTitle(skill: skill.name)
     }
 
     /// Only offered when this Mac has built-ins to show, so the toolbar of
@@ -493,7 +496,7 @@ struct SkillsManagerPage: View {
         // Only once anything was ever checked, or the user turned the daily
         // check on: a page that never went online stays as it was.
         if model.lastUpdateCheckAt != nil || model.periodicUpdateCheck {
-            parts.append(SkillUpdateStrings.lastChecked(model.lastUpdateCheckAt))
+            parts.append(SkillUpdateLabels.lastChecked(model.lastUpdateCheckAt))
         }
         // What the list shows: already empty while the toggle hides them,
         // and narrowed by the search like the installed count.
