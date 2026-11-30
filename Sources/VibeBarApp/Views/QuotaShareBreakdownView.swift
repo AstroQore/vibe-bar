@@ -143,6 +143,128 @@ struct QuotaShareLegend: View {
     }
 }
 
+/// The provider page's form of the split: a small table rather than the
+/// Overview's one-line legend. Per product, in the legend's colours and
+/// order:
+///
+/// - **Window** — points of the whole window it used, the figure the
+///   Overview legend prints, so the two pages agree at a glance;
+/// - **Share** — its part of what the pool has used, with a bar in its
+///   colour, which is what the segments under the quota bar draw;
+/// - **Local ledger**, a sub-line under the product — what this Mac logged
+///   for it since the window began, only for a product that is exactly one
+///   local harness (`QuotaProductHarnessTable`) and only when that figure is
+///   honest (`QuotaProductLocalUsage`); otherwise nothing.
+///
+/// No per-product pace: a product has no allowance of its own inside the
+/// pool, so a verdict per product would invent a budget. The pool's pace and
+/// forecast sit right above.
+struct QuotaShareTable: View {
+    let breakdown: QuotaShareBreakdown
+    /// Local figures by product label, as `QuotaShareBreakdown` spells it.
+    let localUsage: [String: QuotaProductLocalUsage]
+    let fontSize: CGFloat
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let colors = QuotaShareColors.colors(for: breakdown.rows, scheme: colorScheme)
+        let headerSize = max(8, fontSize - 2)
+        Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 4) {
+            GridRow {
+                header(L10n.Quota.UsedByProduct.title, size: headerSize)
+                header(L10n.Workbench.Usage.Quota.Column.window, size: headerSize)
+                    .gridColumnAlignment(.trailing)
+                header(L10n.Workbench.Usage.Tools.share, size: headerSize)
+            }
+            ForEach(Array(breakdown.rows.enumerated()), id: \.element.label) { index, row in
+                GridRow(alignment: .firstTextBaseline) {
+                    HStack(spacing: 5) {
+                        Circle().fill(colors[index]).frame(width: 6, height: 6)
+                        Text(row.label)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(row.isBelowOnePoint
+                         ? L10n.Quota.UsedByProduct.belowOne
+                         : L10n.Common.percent(value: row.points))
+                        .fontWeight(.semibold)
+                        .foregroundStyle(.primary)
+                        .monospacedDigit()
+                    HStack(spacing: 5) {
+                        shareBar(fraction: row.fraction, color: colors[index])
+                        Text(Self.percentOfUsed(row.fraction))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                            .frame(minWidth: fontSize * 2.4, alignment: .trailing)
+                    }
+                }
+                .font(.system(size: fontSize))
+                .accessibilityElement(children: .combine)
+                // What this Mac logged for the product, under its name —
+                // a sub-line rather than a fourth column, which the card's
+                // width cannot hold without truncating.
+                if let local = localUsage[row.label] {
+                    GridRow {
+                        HStack(spacing: 4) {
+                            Text(L10n.Workbench.Status.localLedger)
+                                .foregroundStyle(.tertiary)
+                            Text(Self.localText(local))
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                        .font(.system(size: max(8, fontSize - 1)))
+                        .lineLimit(1)
+                        .padding(.leading, 11)
+                        .padding(.top, -3)
+                        .gridCellColumns(3)
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+            }
+        }
+        .padding(.top, 2)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(L10n.Quota.UsedByProduct.title)
+    }
+
+    private func header(_ text: String, size: CGFloat) -> some View {
+        Text(text)
+            .font(.system(size: size, weight: .semibold))
+            .foregroundStyle(.tertiary)
+            .textCase(.uppercase)
+            .tracking(0.4)
+            .lineLimit(1)
+    }
+
+    private func shareBar(fraction: Double, color: Color) -> some View {
+        let width: CGFloat = 40
+        return ZStack(alignment: .leading) {
+            Capsule(style: .continuous).fill(Color.primary.opacity(0.08))
+            Capsule(style: .continuous)
+                .fill(color)
+                .frame(width: max(2, width * CGFloat(max(0, min(1, fraction)))))
+        }
+        .frame(width: width, height: 4)
+        .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 1 }
+        .accessibilityHidden(true)
+    }
+
+    /// Whole percent of what was used; a product that drew something but
+    /// rounds to zero reads "<1%", as in the legend.
+    static func percentOfUsed(_ fraction: Double) -> String {
+        let percent = Int((fraction * 100).rounded())
+        return percent == 0 && fraction > 0 ? L10n.Quota.UsedByProduct.belowOne : L10n.Common.percent(value: percent)
+    }
+
+    static func localText(_ usage: QuotaProductLocalUsage) -> String {
+        let tokens = L10n.Usage.Activity.tokensShort(tokens: UsageFormatting.compactTokens(usage.tokens))
+        guard let cost = usage.costUSD else { return tokens }
+        return "\(tokens) · \(UsageFormatting.compactUSD(Int64((cost * 1_000_000).rounded())))"
+    }
+}
+
 /// Wraps its children onto as many lines as the width needs.
 private struct FlowLegend: Layout {
     var spacing: CGFloat

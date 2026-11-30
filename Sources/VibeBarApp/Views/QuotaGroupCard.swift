@@ -592,7 +592,6 @@ struct QuotaGroupCard: View {
                         .opacity(isExpired ? 0.45 : 1)
                         .padding(.top, -1)
                 }
-                QuotaShareLegend(breakdown: breakdown, fontSize: density.subtitleFontSize)
             }
             if bucket.hasPercentage {
             percentageAxis
@@ -601,6 +600,17 @@ struct QuotaGroupCard: View {
                 forecastExpected: forecastProjection?.medianPercent,
                 forecastColor: forecast.map { QuotaForecastPalette.color(for: $0.verdict) }
             )
+            // The split as a table, under the bar's own axis and markers so
+            // the bar keeps its scale; the product strip above it is the
+            // same colours in the same order.
+            if let breakdown {
+                QuotaShareTable(
+                    breakdown: breakdown,
+                    localUsage: productLocalUsage(for: item, breakdown: breakdown),
+                    fontSize: density.subtitleFontSize
+                )
+                .padding(.vertical, 2)
+            }
             Text(SubscriptionWindowProgress.summary(
                 usedPercent: used,
                 resetAt: bucket.notStarted ? nil : bucket.resetAt,
@@ -711,22 +721,23 @@ struct QuotaGroupCard: View {
     /// dictionary read; the ledger query ran after the refresh. Shown only
     /// when the estimate is reliable: an unreliable one says nothing here
     /// (MCP's `capacityEstimate` carries the reason).
-    private func capacityText(for item: QuotaGroupModule.Row) -> String? {
-        guard let accountId = item.accountId,
-              let estimate = environment.capacityEstimates[
-                  SubscriptionHistoryKey(accountId: accountId, bucketId: item.bucket.id)
-              ],
-              estimate.isReliable,
-              let tokens = estimate.tokens
-        else { return nil }
-        let tokenText = UsageFormatting.compactTokens(tokens)
-        guard let cost = estimate.costUSD else {
-            return L10n.Quota.Capacity.estimateTokensOnly(tokens: tokenText)
+    /// This Mac's figures for the products of a split, from the cache the
+    /// estimate pass fills — one dictionary read per product row.
+    private func productLocalUsage(
+        for item: QuotaGroupModule.Row,
+        breakdown: QuotaShareBreakdown
+    ) -> [String: QuotaProductLocalUsage] {
+        guard let accountId = item.accountId, !environment.productLocalUsage.isEmpty else { return [:] }
+        var out: [String: QuotaProductLocalUsage] = [:]
+        for row in breakdown.rows {
+            let key = QuotaProductUsageKey(accountId: accountId, bucketId: item.bucket.id, product: row.label)
+            if let usage = environment.productLocalUsage[key] { out[row.label] = usage }
         }
-        return L10n.Quota.Capacity.estimate(
-            tokens: tokenText,
-            cost: UsageFormatting.compactUSD(Int64((cost * 1_000_000).rounded()))
-        )
+        return out
+    }
+
+    private func capacityText(for item: QuotaGroupModule.Row) -> String? {
+        QuotaCapacityCaption.text(environment: environment, accountId: item.accountId, bucketId: item.bucket.id)
     }
 
     private func paceForecast(for item: QuotaGroupModule.Row) -> QuotaPaceForecast? {
