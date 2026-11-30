@@ -44,11 +44,15 @@ extension MemoryEngine {
     // MARK: memory.review
 
     /// `scope` narrows by domain (`company`, `-company`) or front-matter scope.
+    /// Notes in a cold folder (`archive/`) are never reviewed: the engine
+    /// never rewrites them, so they take part in no bucket, comparison or count.
     public func review(limit: Int = 50, scope: String? = nil) -> MemoryReviewResult {
         let usageCounts = usageCounts()
         let now = configuration.now()
         let filter = MemoryScopeFilter.parse(scope, domains: vaultConfig.restricted)
-        let visible = records().filter { $0.folderClass != .system && filter.admits($0) }
+        let visible = records().filter {
+            $0.folderClass != .system && $0.folderClass != .cold && filter.admits($0)
+        }
         var entries: [MemoryReviewEntry] = []
         func add(_ category: MemoryReviewEntry.Category, _ record: MemoryNoteRecord, _ reason: String) {
             entries.append(MemoryReviewEntry(
@@ -113,7 +117,8 @@ extension MemoryEngine {
             return vaultConfig.restricted.first { $0 == top }
         }
         for path in state.pendingWrites
-            where filter.onlyDomain.map({ $0 == pathDomain(path) }) ?? true
+            where vaultConfig.folderClass(ofRelativePath: path) != .cold
+                && filter.onlyDomain.map({ $0 == pathDomain(path) }) ?? true
                 && !(pathDomain(path).map { filter.excludedDomains.contains($0) } ?? false) {
             entries.append(MemoryReviewEntry(
                 category: .pending, id: MemoryVaultPaths.basename(of: path), title: MemoryVaultPaths.basename(of: path),
@@ -374,9 +379,7 @@ extension MemoryEngine {
                 return (a, $1.updated ?? "") < (b, $0.updated ?? "")
             }
             .prefix(40)
-            let lines = linked.map { "- \($0.title) · \($0.kind ?? "note") · id \($0.handle)" }
-            let content = "_Notes linked to this hub, listed by Vibe Bar on \(clock.day())._\n\n"
-                + (lines.isEmpty ? "_None yet._" : lines.joined(separator: "\n"))
+            let content = hubBlockContent(linked: Array(linked))
             guard let text = try? files.read(hub.path) else {
                 failed.append(hub.path)
                 continue
@@ -402,6 +405,15 @@ extension MemoryEngine {
             }
         }
         return (updated, failed)
+    }
+
+    /// The interior of a hub's marked block without a generation model: a
+    /// dated line, then one line per linked note (or `_None yet._`). A new
+    /// hub (`memory.save` with kind `hub`) starts with the empty list.
+    func hubBlockContent(linked: [MemoryNoteRecord]) -> String {
+        let lines = linked.map { "- \($0.title) · \($0.kind ?? "note") · id \($0.handle)" }
+        return "_Notes linked to this hub, listed by Vibe Bar on \(clock.day())._\n\n"
+            + (lines.isEmpty ? "_None yet._" : lines.joined(separator: "\n"))
     }
 
     /// `<domain>/_BRIEF.md` for each segregated domain that has active notes.

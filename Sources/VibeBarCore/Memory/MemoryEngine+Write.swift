@@ -72,10 +72,16 @@ extension MemoryEngine {
         let text = request.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return refusal("'text' is empty; nothing to remember.") }
         // 1. Refuse secrets.
-        if let kind = MemorySecretScanner.finding(in: [text, request.title ?? "", request.why ?? ""] + request.evidence) {
+        // `project` too: it names a scope, and a hub without a title uses it
+        // as its title and H1.
+        if let kind = MemorySecretScanner.finding(
+            in: [text, request.title ?? "", request.why ?? "", request.project ?? ""] + request.evidence
+        ) {
             return refusal("The text looks like it contains a credential (\(kind)). Nothing was stored; save the fact without the secret.")
         }
         guard reloadVaultConfig() else { return refusal("The vault is not available (no format 2 _system/memory.json).") }
+        // A hub is an entry page, not an atomic note: its own path (§ 3).
+        if request.kind == .hub { return await performCreateHub(request, text: text) }
 
         // 2. Classify.
         let judge = configuration.judge
@@ -88,35 +94,14 @@ extension MemoryEngine {
                 ?? MemoryClassification(kind: .fact, scope: .global, volatility: .slow)
         }
         if let kind = request.kind { classification.kind = kind }
-        // Domain attribution (§ 7): an explicit scope wins; then the judge,
-        // when it is sure; then the cwd's project; otherwise outside.
-        let domains = vaultConfig.restricted
-        let scopeArgument = request.scope?.trimmingCharacters(in: .whitespaces)
-        let cwdHub = request.cwd.flatMap { projectHub(forWorkingDirectory: $0) }
-        // Attribution also counts a retired hub: archiving a domain project's
-        // hub does not move that project's new notes out of the domain.
-        let cwdDomainHub = cwdHub ?? request.cwd.flatMap { projectHub(forWorkingDirectory: $0, includeRetired: true) }
-        var domain: String?
-        var frontMatterScope: MemoryScope?
-        if let scopeArgument, !scopeArgument.isEmpty {
-            if domains.contains(scopeArgument) {
-                domain = scopeArgument
-            } else if MemoryScope(raw: scopeArgument).isValid, scopeArgument != MemoryScope.company.raw {
-                frontMatterScope = MemoryScope(raw: scopeArgument)
-            } else {
-                return refusal("'scope' must be global, project:<slug>, host:<slug>, service:<slug>, harness:<slug> or one of the vault's segregated domains (\(domains.joined(separator: ", "))).")
-            }
-        } else {
-            var verdict = MemoryDomainVerdict.uncertain
-            if judge.isModelBacked, !domains.isEmpty {
-                verdict = (try? await judge.domainCheck(text, domains: domains)) ?? .uncertain
-            }
-            switch verdict {
-            case let .domain(name) where domains.contains(name): domain = name
-            case .outside: domain = nil
-            default: domain = cwdDomainHub?.domain
-            }
+        let attribution: DomainAttribution
+        switch await attributeDomain(request, text: text) {
+        case let .failure(error): return refusal(error.message)
+        case let .success(found): attribution = found
         }
+        let domain = attribution.domain
+        let frontMatterScope = attribution.frontMatterScope
+        let cwdHub = attribution.cwdHub
         // Links the caller wrote follow the same boundary as the engine's
         // own (§ 7): refuse, naming the link, rather than rewrite the text.
         if let crossing = crossDomainLink(in: [text, request.title ?? "", request.why ?? ""] + request.evidence, destination: domain) {
@@ -263,6 +248,172 @@ extension MemoryEngine {
 
     private func refusal(_ message: String) -> MemoryWriteResult {
         MemoryWriteResult(action: .refused, id: nil, title: nil, path: nil, link: nil, related: [], message: message)
+    }
+
+    struct DomainAttribution {
+        /// The segregated domain the write goes into, or `nil` (outside).
+        var domain: String?
+        /// The caller's `scope` when it was a front-matter scope.
+        var frontMatterScope: MemoryScope?
+        /// The active project hub for the caller's `cwd`.
+        var cwdHub: MemoryNoteRecord?
+    }
+
+    /// Domain attribution (§ 7): an explicit scope wins; then the judge,
+    /// when it is sure; then the cwd's project; otherwise outside. Fails
+    /// with the refusal text for a `scope` that is neither a domain nor a
+    /// valid front-matter scope.
+    private func attributeDomain(_ request: MemorySaveRequest, text: String) async -> Result<DomainAttribution, MemoryVaultWriteError> {
+        let judge = configuration.judge
+        let domains = vaultConfig.restricted
+        let scopeArgument = request.scope?.trimmingCharacters(in: .whitespaces)
+        let cwdHub = request.cwd.flatMap { projectHub(forWorkingDirectory: $0) }
+        // Attribution also counts a retired hub: archiving a domain project's
+        // hub does not move that project's new notes out of the domain.
+        let cwdDomainHub = cwdHub ?? request.cwd.flatMap { projectHub(forWorkingDirectory: $0, includeRetired: true) }
+        var result = DomainAttribution(domain: nil, frontMatterScope: nil, cwdHub: cwdHub)
+        if let scopeArgument, !scopeArgument.isEmpty {
+            if domains.contains(scopeArgument) {
+                result.domain = scopeArgument
+            } else if MemoryScope(raw: scopeArgument).isValid, scopeArgument != MemoryScope.company.raw {
+                result.frontMatterScope = MemoryScope(raw: scopeArgument)
+            } else {
+                return .failure(MemoryVaultWriteError("'scope' must be global, project:<slug>, host:<slug>, service:<slug>, harness:<slug> or one of the vault's segregated domains (\(domains.joined(separator: ", ")))."))
+            }
+        } else {
+            var verdict = MemoryDomainVerdict.uncertain
+            if judge.isModelBacked, !domains.isEmpty {
+                verdict = (try? await judge.domainCheck(text, domains: domains)) ?? .uncertain
+            }
+            switch verdict {
+            case let .domain(name) where domains.contains(name): result.domain = name
+            case .outside: result.domain = nil
+            default: result.domain = cwdDomainHub?.domain
+            }
+        }
+        return .success(result)
+    }
+
+    // MARK: memory.save with kind hub
+
+    /// Creates the entry page for one project: `hubs/<slug>.md`, or
+    /// `<domain>/hubs/<slug>.md` when the call's `scope` or `cwd` puts it in
+    /// a segregated domain (§ 3, § 7). `text` is the hub's lead paragraph;
+    /// the marked state block follows it, which the daily pass rewrites. The
+    /// file is written exclusively and never replaces anything; a note that
+    /// already has the hub's basename anywhere in the vault refuses the call.
+    private func performCreateHub(_ request: MemorySaveRequest, text: String) async -> MemoryWriteResult {
+        let project = request.project?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let slug = MemoryVaultPaths.kebab(project)
+        guard !project.isEmpty, slug != "note" else {
+            return refusal("A hub needs 'project': the slug of the project it is the entry page for (letters or digits; "
+                + "the hub is written as hubs/<slug>.md). Nothing was written.")
+        }
+        let attribution: DomainAttribution
+        switch await attributeDomain(request, text: text) {
+        case let .failure(error): return refusal(error.message)
+        case let .success(found): attribution = found
+        }
+        // The engine places the one marked block itself; markers in the
+        // caller's text would move it.
+        let markers = [MemoryMarkdown.managedBlockBegin, MemoryMarkdown.managedBlockEnd]
+        // The title (or the project standing in for it) becomes the H1 above the block.
+        if [text, request.why ?? "", request.title ?? "", project].contains(where: { part in markers.contains { part.contains($0) } }) {
+            return refusal("The text contains the hub's state-block markers, which the engine places itself. Nothing was written; "
+                + "send the lead paragraph without them.")
+        }
+        let scope = MemoryScope.project(slug)
+        if let given = attribution.frontMatterScope, given != scope {
+            return refusal("A hub's scope is \(scope.raw); 'scope' may only name a segregated domain "
+                + "(\(vaultConfig.restricted.joined(separator: ", "))) or \(scope.raw). Nothing was written.")
+        }
+        let domain = attribution.domain
+        // Basenames are unique vault-wide (§ 3), so [[slug]] keeps resolving
+        // to exactly this hub.
+        let key = MemoryMarkdown.linkKey(slug)
+        if let existing = index.records(basenameKey: key).first {
+            return refusal("A note named \(slug) already exists (\(existing.path), id \(existing.handle)); basenames are "
+                + "unique vault-wide, so no hub was written. Use that note, or choose another 'project' slug.")
+        }
+        // The index can lag the disk (a file Sync just wrote, a first index
+        // still running): look at the files themselves too.
+        if let onDisk = markdownFilesOnDisk(linkKey: key).first {
+            return refusal("A file named \(slug).md already exists (\(onDisk)); basenames are unique vault-wide, so no hub "
+                + "was written. Use that note, or choose another 'project' slug.")
+        }
+        let folder = domain.map { $0 + "/" + MemoryVaultPaths.hubsFolder } ?? MemoryVaultPaths.hubsFolder
+        // `project` becomes the title and H1 when `title` is blank, so its
+        // links are checked like the text's.
+        if let crossing = crossDomainLink(
+            in: [text, request.title ?? "", request.why ?? "", project] + request.evidence, destination: domain, folder: folder
+        ) {
+            return refusal(crossing)
+        }
+        var source = request.source ?? .unverified
+        var trustNote = ""
+        if (source == .verified || source == .userStated) && request.evidence.isEmpty {
+            source = .unverified
+            trustNote = " Recorded as unverified: claiming '\(request.source!.rawValue)' needs evidence."
+        }
+        let confidence: MemoryConfidence = switch source {
+        case .verified, .userStated: .high
+        case .inferred: .medium
+        case .unverified: .low
+        }
+        let givenTitle = request.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let title = givenTitle.isEmpty ? project : givenTitle
+        let now = configuration.now()
+        let timestamp = clock.timestamp(now)
+        var fields: [(String, MemoryYAMLValue)] = [
+            ("id", .string(MemoryULID.make(date: now))),
+            ("kind", .string(MemoryNoteKind.hub.rawValue)),
+            ("title", .string(title)),
+            ("status", .string(MemoryNoteStatus.active.rawValue)),
+            ("scope", .string(scope.raw)),
+            // § 4: a project-scoped note links its hub, which is this one.
+            ("entities", .list(["[[\(slug)]]"])),
+            ("origin", .string(MemoryOrigin.agent.rawValue)),
+            ("author", .string(Self.cleanAuthor(request.author))),
+            ("created", .string(timestamp)),
+            ("updated", .string(timestamp))
+        ]
+        if source == .verified { fields.append(("verified", .string(clock.day(now)))) }
+        fields += [
+            ("volatility", .string(MemoryVolatility.slow.rawValue)),
+            ("confidence", .string(confidence.rawValue)),
+            ("source", .string(source.rawValue))
+        ]
+        if !request.evidence.isEmpty { fields.append(("evidence", .list(request.evidence))) }
+        var body = "# \(title)\n\n\(text)\n\n"
+            + MemoryMarkdown.managedBlockBegin + "\n" + hubBlockContent(linked: []) + "\n" + MemoryMarkdown.managedBlockEnd + "\n"
+        if let why = request.why?.trimmingCharacters(in: .whitespacesAndNewlines), !why.isEmpty {
+            body += "\n## Why\n\n\(why)\n"
+        }
+        let contents = MemoryNoteDocument.compose(fields: fields, body: body)
+        let path = folder + "/" + slug + ".md"
+        updateState { $0.pendingWrites.append(path) }
+        defer { updateState { $0.pendingWrites.removeAll { $0 == path } } }
+        do {
+            try files.write(Data(contents.utf8), to: path, target: .newHub, config: vaultConfig, exclusive: true)
+        } catch let error as MemoryVaultWriteError where error.message.contains("already exists") {
+            return refusal("A note named \(slug) already exists (\(path)); no hub was written. Use that note, or choose another 'project' slug.")
+        } catch {
+            return refusal(error.localizedDescription)
+        }
+        reindex(path: path)
+        SafeLog.info("Memory: created a hub (\(contents.count) characters)")
+        guard let created = index.record(path: path) else {
+            return MemoryWriteResult(
+                action: .incomplete, id: nil, title: title, path: path, link: link(path), related: [],
+                message: "Wrote the hub \(path) but could not index it; it will be picked up on the next scan."
+            )
+        }
+        return MemoryWriteResult(
+            action: .created, id: created.handle, title: created.title, path: created.path,
+            link: link(created.path), related: [],
+            message: "Created the hub \(path) for \(scope.raw). memory.context uses it for a cwd with a folder named \(slug), "
+                + "and notes saved with project '\(slug)' link it; its state block is filled by the daily pass.\(trustNote)"
+        )
     }
 
     /// The notes lexically closest to `text` in the same scope.
@@ -529,11 +680,8 @@ extension MemoryEngine {
     }
 
     func writeReplacement(_ draft: NoteDraft, superseding old: MemoryNoteRecord) -> ReplacementOutcome {
-        do {
-            _ = try files.read(old.path)
-            _ = try files.resolveForWrite(old.path, target: .frontMatter, config: vaultConfig)
-        } catch {
-            return .stopped(refusal("\(old.handle) cannot be marked superseded (\(error.localizedDescription)); nothing was written."))
+        if let blocked = supersedeBlocker(old) {
+            return .stopped(refusal("\(old.handle) cannot be marked superseded (\(blocked)); nothing was written."))
         }
         var staged = draft
         staged.status = .candidate
@@ -543,32 +691,95 @@ extension MemoryEngine {
         } catch {
             return .stopped(refusal(error.localizedDescription))
         }
-        do {
-            try markSuperseded(old, by: created.handle)
-        } catch {
-            return .stopped(MemoryWriteResult(
-                action: .incomplete, id: created.handle, title: created.title, path: created.path,
-                link: link(created.path), related: [old.handle],
-                message: "Wrote the replacement \(created.handle) but could not mark \(old.handle) superseded "
-                    + "(\(error.localizedDescription)). \(old.handle) is unchanged and still current; the replacement is held "
-                    + "as a candidate with supersedes: [\(old.handle)], so the two are not both active. It is in memory.review; "
-                    + "call memory.supersede on \(old.handle) again, or finish the pair in Obsidian."
-            ))
-        }
-        guard draft.status != .candidate else { return .written(index.record(path: created.path) ?? created) }
-        do {
-            let current = index.record(path: created.path) ?? created
-            try updateFrontMatter(current, [("status", .string(draft.status.rawValue))])
-        } catch {
-            return .stopped(MemoryWriteResult(
-                action: .incomplete, id: created.handle, title: created.title, path: created.path,
-                link: link(created.path), related: [old.handle],
-                message: "Marked \(old.handle) superseded by \(created.handle), but could not set the replacement to "
-                    + "\(draft.status.rawValue) (\(error.localizedDescription)); it stays a candidate in memory.review. "
-                    + "Set its status in Obsidian or save it again."
+        let completion = completeReplacement(created, superseding: [old], status: draft.status)
+        guard case .completed = completion else {
+            return .stopped(replacementIncomplete(
+                created, completion, status: draft.status, lead: "Wrote the replacement \(created.handle)"
             ))
         }
         return .written(index.record(path: created.path) ?? created)
+    }
+
+    /// Why `old` cannot be marked superseded, or `nil` when it can: it must
+    /// be readable and a front-matter write target (§ 9: everything
+    /// checkable is checked before the first write).
+    func supersedeBlocker(_ old: MemoryNoteRecord) -> String? {
+        do {
+            _ = try files.read(old.path)
+            _ = try files.resolveForWrite(old.path, target: .frontMatter, config: vaultConfig)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    /// How the last steps of a replacement went.
+    enum ReplacementCompletion {
+        case completed
+        /// `old` could not be marked; `marked` were marked before it.
+        case markFailed(old: MemoryNoteRecord, error: String, marked: [String])
+        /// Every old note is marked; the replacement could not be promoted.
+        case promoteFailed(olds: [String], error: String)
+    }
+
+    /// The last steps of § 9's replacement order, for a replacement that is
+    /// already on disk as a `candidate` with `supersedes`: mark each old
+    /// note superseded, then give the replacement `status`. Stops at the
+    /// first failure; nothing is undone. `memory.supersede`, an update from
+    /// `memory.save`, and `memory.verify` finishing an interrupted pair all
+    /// run these same steps.
+    func completeReplacement(
+        _ replacement: MemoryNoteRecord, superseding olds: [MemoryNoteRecord], status: MemoryNoteStatus
+    ) -> ReplacementCompletion {
+        var marked: [String] = []
+        for old in olds {
+            do {
+                try markSuperseded(old, by: replacement.handle)
+                marked.append(old.handle)
+            } catch {
+                return .markFailed(old: old, error: error.localizedDescription, marked: marked)
+            }
+        }
+        guard status != .candidate else { return .completed }
+        do {
+            let current = index.record(path: replacement.path) ?? replacement
+            try updateFrontMatter(current, [("status", .string(status.rawValue))])
+        } catch {
+            return .promoteFailed(olds: marked, error: error.localizedDescription)
+        }
+        return .completed
+    }
+
+    /// The `incomplete` answer for a replacement that stopped part-way: what
+    /// is on disk, and a way to finish it that never writes another
+    /// replacement (`memory.verify` on the replacement finishes the pair).
+    func replacementIncomplete(
+        _ replacement: MemoryNoteRecord, _ completion: ReplacementCompletion, status: MemoryNoteStatus, lead: String
+    ) -> MemoryWriteResult {
+        let new = replacement.handle
+        let message: String
+        let related: [String]
+        switch completion {
+        case .completed:
+            message = lead + "."
+            related = []
+        case let .markFailed(old, error, marked):
+            let done = marked.isEmpty ? "" : " \(marked.joined(separator: ", ")) is marked superseded by \(new)."
+            message = "\(lead) but could not mark \(old.handle) superseded (\(error)).\(done) \(old.handle) is unchanged and "
+                + "still current; \(new) is held as a candidate with supersedes: [\(replacement.supersedes.joined(separator: ", "))], "
+                + "so the two are not both active. It is in memory.review. Once \(old.handle) can be written, call "
+                + "memory.verify on \(new) with evidence to finish the pair, or mark \(old.handle) superseded in Obsidian."
+            related = marked + [old.handle]
+        case let .promoteFailed(olds, error):
+            message = "\(lead); \(olds.joined(separator: ", ")) is marked superseded by \(new), but \(new) could not be set "
+                + "to \(status.rawValue) (\(error)); it stays a candidate in memory.review. Call memory.verify on \(new) "
+                + "with evidence, or set its status in Obsidian."
+            related = olds
+        }
+        return MemoryWriteResult(
+            action: .incomplete, id: new, title: replacement.title, path: replacement.path,
+            link: link(replacement.path), related: related, message: message
+        )
     }
 
     func markSuperseded(_ old: MemoryNoteRecord, by newHandle: String) throws {
@@ -619,15 +830,104 @@ extension MemoryEngine {
         let existing = record.evidenceList(in: self)
         let added = evidence.filter { !existing.contains($0) }
         if !added.isEmpty { updates.append(("evidence", .list(existing + added))) }
+
+        // A candidate becomes active once it is verified with evidence
+        // (given now, or already on the note), keeping § 9's rule that one
+        // fact never has two active notes. A candidate whose `supersedes`
+        // note is still active is an interrupted replacement: verify finishes
+        // it with the same steps (mark the old note superseded, then promote).
+        // A promoted candidate that `contradicts` a live note keeps that note
+        // in its `contradicts` key, so memory.review still lists the conflict.
+        var promotion = MemoryVerifyPromotion.notCandidate
+        var related: [String] = []
+        if record.statusValue == .candidate {
+            let hasEvidence = (existing + evidence).contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            let pending = record.supersedes.compactMap { self.record(handle: $0) }.filter { $0.statusValue == .active }
+            let blocker = pending.lazy.compactMap { old -> (String, String)? in
+                if old.domain != record.domain { return (old.handle, "it is in another domain, and supersede never crosses one") }
+                return self.supersedeBlocker(old).map { (old.handle, $0) }
+            }.first
+            // A predecessor already superseded must name this candidate as
+            // its replacement, and only it: one superseded by another note
+            // already has a current replacement, and promoting this one
+            // would leave two current notes for one fact.
+            let elsewhere = record.supersedes.compactMap { self.record(handle: $0) }
+                .filter { $0.statusValue == .superseded }
+                .lazy.compactMap { old -> (MemoryNoteRecord, [String])? in
+                    let others = old.supersededBy.filter { self.record(handle: $0)?.path != record.path }
+                    return others.isEmpty ? nil : (old, others)
+                }.first
+            if let (old, others) = elsewhere {
+                let names = others.map { handle in
+                    self.record(handle: handle).map { "\($0.handle) (\"\($0.title)\")" } ?? handle
+                }
+                promotion = .supersededElsewhere(old: old.handle, by: names)
+                related = [old.handle] + others
+            } else if !hasEvidence {
+                promotion = .needsEvidence(finishing: pending.map(\.handle))
+                related = pending.map(\.handle)
+            } else if let blocker {
+                promotion = .blocked(old: blocker.0, reason: blocker.1)
+                related = pending.map(\.handle)
+            } else if pending.isEmpty {
+                updates.append(("status", .string(MemoryNoteStatus.active.rawValue)))
+                promotion = .promoted
+            } else {
+                promotion = .finishPair(pending)
+            }
+        }
         do {
             try updateFrontMatter(record, updates)
         } catch {
             return refusal(error.localizedDescription)
         }
+        let day = clock.day()
+        var message = "Marked verified on \(day)" + (added.isEmpty ? "." : " with \(added.count) new evidence item(s).")
+        func contradictionNote() -> String {
+            let live = record.contradicts.compactMap { self.record(handle: $0) }
+                .filter { $0.statusValue == .active || $0.statusValue == .candidate }
+            related += live.map(\.handle)
+            guard !live.isEmpty else { return "" }
+            let names = live.map { "\($0.handle) (\"\($0.title)\")" }.joined(separator: ", ")
+            return " It contradicts \(names), still current: both stay listed as a conflict in memory.review until one "
+                + "is superseded or forgotten."
+        }
+        switch promotion {
+        case .notCandidate:
+            break
+        case .promoted:
+            message += " Promoted from candidate to active." + contradictionNote()
+        case let .finishPair(olds):
+            let current = index.record(path: record.path) ?? record
+            let completion = completeReplacement(current, superseding: olds, status: .active)
+            guard case .completed = completion else {
+                return replacementIncomplete(current, completion, status: .active, lead: "Marked \(record.handle) verified on \(day)")
+            }
+            let handles = olds.map(\.handle).joined(separator: ", ")
+            related = olds.map(\.handle)
+            message += " Finished the replacement: marked \(handles) superseded by \(record.handle), then promoted "
+                + "\(record.handle) from candidate to active." + contradictionNote()
+        case let .needsEvidence(finishing):
+            message += " It is still a candidate: promoting it to active needs at least one evidence item. Call "
+                + "memory.verify again with 'evidence' (a session ref, command, path or URL that confirms it)"
+                + (finishing.isEmpty ? "." : "; that also marks \(finishing.joined(separator: ", ")), which it supersedes and "
+                    + "which is still active, superseded.")
+        case let .supersededElsewhere(old, by):
+            let current = by.joined(separator: ", ")
+            message += " It is still a candidate: it supersedes \(old), but \(old) is already superseded by \(current), "
+                + "so promoting this note would leave two current notes for one fact. If this note's statement is the "
+                + "current one, call memory.supersede on \(by.count == 1 ? "that note" : "the current note") with this "
+                + "statement (that writes one new replacement of it), then memory.forget this candidate; otherwise "
+                + "memory.forget this candidate."
+        case let .blocked(old, reason):
+            message += " It is still a candidate: it supersedes \(old), which is still active and cannot be marked "
+                + "superseded (\(reason)). Nothing else changed; \(old) stays current. Once \(old) can be written, call "
+                + "memory.verify on \(record.handle) again, or mark \(old) superseded in Obsidian."
+        }
         return MemoryWriteResult(
             action: .verified, id: record.handle, title: record.title, path: record.path,
-            link: link(record.path), related: [],
-            message: "Marked verified on \(clock.day())" + (added.isEmpty ? "." : " with \(added.count) new evidence item(s).")
+            link: link(record.path), related: related,
+            message: message
         )
     }
 
@@ -735,4 +1035,23 @@ extension MemoryNoteRecord {
         guard let text = try? engine.files.read(path) else { return [] }
         return MemoryNoteDocument(text: text).value("evidence")?.listValue ?? []
     }
+}
+
+/// What `memory.verify` does to a note's status.
+enum MemoryVerifyPromotion {
+    /// The note was not a candidate; its status is unchanged.
+    case notCandidate
+    /// Candidate → active.
+    case promoted
+    /// Candidate whose `supersedes` notes are still active: mark them
+    /// superseded, then promote it.
+    case finishPair([MemoryNoteRecord])
+    /// Still a candidate: no evidence on the call or the note. `finishing`
+    /// lists the still-active notes it supersedes.
+    case needsEvidence(finishing: [String])
+    /// Still a candidate: `old`, which it supersedes, is already superseded
+    /// by other notes (`by`, as `id ("title")`).
+    case supersededElsewhere(old: String, by: [String])
+    /// Still a candidate: an old note it supersedes cannot be marked.
+    case blocked(old: String, reason: String)
 }

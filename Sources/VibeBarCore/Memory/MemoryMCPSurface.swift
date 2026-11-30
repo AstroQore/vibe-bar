@@ -139,8 +139,8 @@ public final class MemoryMCPSurface: @unchecked Sendable {
         title: "Memory review queue",
         description: """
             The maintenance queue: candidates, conflicts, stale volatile notes, oversized and non-conforming \
-            notes, duplicate basenames and proposals. Read-only; act on entries with the write tools or in \
-            Obsidian.
+            notes, duplicate basenames and proposals. Cold folders (archive) are never reviewed. Read-only; \
+            act on entries with the write tools or in Obsidian.
             """,
         inputSchema: MCPToolCatalog.object(properties: [
             "limit": MCPToolCatalog.integer("Maximum entries, 1–200. Default 50.", minimum: 1, maximum: 200),
@@ -155,15 +155,16 @@ public final class MemoryMCPSurface: @unchecked Sendable {
         description: """
             Save one fact, decision, runbook or preference that will matter in a later session. Vibe Bar \
             refuses secrets, merges a fact it already has, and links updates; the answer says what it \
-            did. Claiming source 'verified' or 'user-stated' needs evidence. Needs the memory write \
-            setting in Vibe Bar.
+            did. Claiming source 'verified' or 'user-stated' needs evidence. kind 'hub' with 'project' \
+            creates that project's entry page hubs/<slug>.md ('text' is its lead paragraph); refused if \
+            the name exists. Needs the memory write setting in Vibe Bar.
             """,
         inputSchema: MCPToolCatalog.object(
             properties: [
                 "text": MCPToolCatalog.string("The one thing to remember, self-contained."),
                 "title": MCPToolCatalog.string("One-line title. Derived from the text when omitted."),
-                "kind": MCPToolCatalog.string("Default 'fact'.", enumValues: MemoryNoteKind.allCases.filter { $0 != .hub }.map(\.rawValue)),
-                "project": MCPToolCatalog.string("Project slug; the note gets scope project:<slug>."),
+                "kind": MCPToolCatalog.string("Default 'fact'. 'hub' creates a project's entry page and needs 'project'.", enumValues: MemoryNoteKind.allCases.map(\.rawValue)),
+                "project": MCPToolCatalog.string("Project slug; the note gets scope project:<slug>. Required for kind 'hub' (the hub's file name)."),
                 "evidence": evidence,
                 "source": MCPToolCatalog.string("Default 'unverified'.", enumValues: MemorySource.allCases.map(\.rawValue)),
                 "why": MCPToolCatalog.string("Why this matters later."),
@@ -180,7 +181,9 @@ public final class MemoryMCPSurface: @unchecked Sendable {
         title: "Mark a memory verified",
         description: """
             You re-checked a note against reality and it holds: sets 'verified' to today and source to \
-            'verified', adding any evidence. Needs the memory write setting.
+            'verified', adding any evidence. A candidate with evidence (given now or already on it) is \
+            promoted to active; if it replaces a still-active note, that note is first marked superseded. \
+            The answer says what changed or what is missing. Needs the memory write setting.
             """,
         inputSchema: MCPToolCatalog.object(
             properties: ["id": MCPToolCatalog.string("Note id."), "evidence": evidence, "format": format],

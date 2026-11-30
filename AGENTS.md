@@ -1299,8 +1299,10 @@ capture against § 8 before committing it — a screenshot is source content.
   inside the demo home). Every vault write goes through `MemoryVaultFiles`,
   and `MemoryWriteTarget` is the complete list of what may be written
   (`docs/memory-engine.md` § 11): a new note `notes/<yyyy>/<file>.md` or
-  `<domain>/notes/<yyyy>/<file>.md`, created with `renamex_np(RENAME_EXCL)` so
-  it can never replace a file; front-matter keys of an existing note a tool
+  `<domain>/notes/<yyyy>/<file>.md`, or a new hub `hubs/<slug>.md` or
+  `<domain>/hubs/<slug>.md` (`memory.save` with kind `hub`, refused when any
+  note already has that basename), each created with
+  `renamex_np(RENAME_EXCL)` so it can never replace a file; front-matter keys of an existing note a tool
   call named (never in a cold folder or `_system/`), rewritten by changing
   only the named keys of the copy read just before the write; the marked
   block of a hub under `hubs/`, `<domain>/hubs/` or `user/preferences.md`,
