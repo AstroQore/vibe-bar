@@ -68,6 +68,11 @@ struct SkillDiagnosticsSection: View {
                      } ?? SessionInsightStrings.skillsScanned(count: scanned, days: days))
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
+                if scanned >= SkillDiagnostics.minimumSessionsForUsage, days < SkillDiagnostics.minimumWindowDaysForNeverTriggered {
+                    Text(SessionInsightStrings.skillsWindowTooShort(days: days))
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
                 if insights.skillFindings.isEmpty {
                     Text(SessionInsightStrings.skillsNone).font(.caption).foregroundStyle(.secondary)
                 } else {
