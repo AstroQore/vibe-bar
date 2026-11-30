@@ -813,7 +813,7 @@ routes every `memory.*` name there. They answer compact text by default and
 `format: "json"` on request (pretty JSON plus `structuredContent`). With no
 usable vault every call is a tool error naming why (unbound, not
 initialised, needs migration, paused). The write tools are always listed and
-refuse while `AppSettings.memory.allowWriteTools` is off (default off), the
+refuse while `AppSettings.memory.allowWriteTools` is off (default on), the
 same pattern as `skills.install`. `initialize` appends the spec's § 8
 guidance to `instructions` only while a vault is ready. A note's `author` is
 the `initialize` `clientInfo.name` — but the socket transport gives
@@ -1321,7 +1321,7 @@ capture against § 8 before committing it — a screenshot is source content.
   archived`), refuses text that looks like a credential before anything is
   stored (`MemorySecretScanner`), and is the single writer on this Mac
   (`MemoryEngine.serializedWrite`). Agents reach the write path only through
-  the MCP write tools, off by default (`AppSettings.memory.allowWriteTools`);
+  the MCP write tools, on by default (`AppSettings.memory.allowWriteTools`);
   the brief and hub blocks are written only on the Mac named `generator` in
   `memory.json` and only while `AppSettings.memory.dailyBrief` is on.
   `MemoryWriteTests` covers each refusal. Segregated domains (the folders
