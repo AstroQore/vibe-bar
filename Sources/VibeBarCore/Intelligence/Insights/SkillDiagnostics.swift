@@ -59,9 +59,13 @@ public struct SkillUsageFacts: Equatable, Sendable {
             }
             for name in names { using[name, default: 0] += 1 }
             guard let end = tally.lastEventAt else { continue }
+            // `plugin:foo` and `foo` can both be in one tally for one use;
+            // a session abandons a skill at most once.
+            var abandoned = Set<String>()
             for (name, at) in tally.skillLastUsed where at >= since && end.timeIntervalSince(at) <= abandonWindow {
-                abandoning[SkillDiagnostics.usageKey(name), default: 0] += 1
+                abandoned.insert(SkillDiagnostics.usageKey(name))
             }
+            for name in abandoned { abandoning[name, default: 0] += 1 }
         }
         return SkillUsageFacts(sessionsUsing: using, sessionsAbandoning: abandoning, sessionsScanned: tallies.count, windowDays: windowDays)
     }
@@ -104,6 +108,12 @@ public enum SkillDiagnostics {
     public static let minimumSessionsForUsage = 20
     /// A skill installed more recently than this has not had its chance.
     public static let graceDays = 7
+    /// The shortest usage window "never triggered" is concluded from: the
+    /// same week a newly installed skill is given, since a window shorter
+    /// than the grace period cannot fairly say a skill had its chance (and a
+    /// truncated scan covering under a day would otherwise call every skill
+    /// unused).
+    public static let minimumWindowDaysForNeverTriggered = graceDays
     public static let abandonWindow: TimeInterval = 60
     public static let minimumTriggersForAbandonment = 3
     public static let abandonmentRatio = 0.5
@@ -142,7 +152,7 @@ public enum SkillDiagnostics {
             guard let usage, usage.sessionsScanned >= minimumSessionsForUsage else { continue }
             let triggered = usage.sessionsUsing[skill.usageKey] ?? 0
             let settled = skill.installedAt.map { now.timeIntervalSince($0) >= Double(graceDays) * 86_400 } ?? true
-            if triggered == 0, settled {
+            if triggered == 0, settled, usage.windowDays >= minimumWindowDaysForNeverTriggered {
                 out.append(finding(skill, .neverTriggered(days: usage.windowDays), InsightConfidence.ruleLikely))
             }
             let abandoned = usage.sessionsAbandoning[skill.usageKey] ?? 0

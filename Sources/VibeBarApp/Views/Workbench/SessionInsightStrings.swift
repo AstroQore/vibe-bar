@@ -150,6 +150,11 @@ enum SessionInsightStrings {
         pick("Usage from \(count) sessions since \(since) only; the window held more than one scan reads.",
              "使用记录只来自 \(since) 以来的 \(count) 个会话；窗口内会话多于单次扫描上限。")
     }
+    /// workbench.skills.diagnostics.windowTooShort — "Usage covers only {days} days; not enough to say a skill was never triggered"
+    static func skillsWindowTooShort(days: Int) -> String {
+        pick("Usage covers only \(days) days, too short to say a skill was never triggered.",
+             "使用记录只覆盖 \(days) 天，不足以判断 skill 是否从未被触发。")
+    }
     /// workbench.skills.diagnostics.noUsage
     static var skillsNoUsage: String {
         pick("Too few scanned sessions to judge usage; open Usage Stats once to fill the activity cache.",
@@ -195,8 +200,8 @@ enum SessionInsightStrings {
     static func sends(_ purpose: InsightPurpose) -> String {
         switch purpose {
         case .sessionStatus:
-            pick("May send the end of an agent's last message (at most 600 characters, secrets and emails masked) — Session excerpts.",
-                 "可能发送 agent 最后一条消息的结尾（最多 600 字符，密钥与邮箱已遮蔽）——会话摘录。")
+            pick("May send the end of an agent's last message (at most 600 characters, secrets and emails masked) — Session excerpts. Turn-end notifications use the same judgement, so this is also used when only notifications are on.",
+                 "可能发送 agent 最后一条消息的结尾（最多 600 字符，密钥与邮箱已遮蔽）——会话摘录。轮次结束通知使用同一判断，因此只开通知时也会用到。")
         case .workCategory:
             pick("May send titles, project folder names, branch names and action counts — Metadata only.",
                  "可能发送标题、项目文件夹名、分支名与操作计数——仅元数据。")

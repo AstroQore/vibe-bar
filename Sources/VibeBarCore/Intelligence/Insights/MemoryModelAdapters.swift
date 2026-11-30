@@ -11,6 +11,11 @@ import Foundation
 /// model.
 public struct ModelGatewayMemoryJudge: MemoryJudge {
     public static let textLimit = 1_200
+    /// Why a save was dropped. Only ever returned to the calling agent as
+    /// `memory.save`'s tool text (`MemoryMCPSurface`), never shown in the
+    /// app and never written to the vault, so it stays English protocol
+    /// text like every other MCP tool reply.
+    public static let notWorthKeepingReason = "The decision model judged this not worth keeping as long-term memory."
 
     private let client: InsightModelClient
     private let isAvailable: @Sendable () -> Bool
@@ -54,7 +59,7 @@ public struct ModelGatewayMemoryJudge: MemoryJudge {
         // Dropping a save needs a confident "no".
         if let keep = response.noul("keep"), keep <= 1 - InsightConfidence.overlapYes {
             result.worthKeeping = false
-            result.reason = "The decision model judged this not worth keeping as long-term memory."
+            result.reason = Self.notWorthKeepingReason
         }
         return result
     }
