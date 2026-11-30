@@ -372,7 +372,27 @@ public actor UsageEventLedger: CostUsageEventSink {
         guard sqlite3_exec(database, schema, nil, nil, nil) == SQLITE_OK else {
             throw UsageLedgerError.open
         }
-        // `cost_source` is nullable and detail-only; adding it is a schema
+        // Harness first: the Cursor migration below writes `usage_daily_rollups`
+        // through its primary key, and that key only gains `harness` here.
+        guard Self.migrateHarnessColumns(database) else {
+            throw UsageLedgerError.open
+        }
+        guard Self.migrateCodexDesktopHarnessRows(database) else {
+            throw UsageLedgerError.open
+        }
+        guard Self.migrateCursorToolRows(database) else {
+            throw UsageLedgerError.open
+        }
+        guard Self.migrateAntigravityRelativeClockReingest(database) else {
+            throw UsageLedgerError.open
+        }
+        guard Self.migrateCodexCostingTierReingest(database) else {
+            throw UsageLedgerError.open
+        }
+        // Column additions come after every table rebuild above: the harness
+        // migration recreates `usage_daily_rollups` from a fixed column list,
+        // so a column added before it would be dropped again on the same
+        // open. `cost_source` is nullable and detail-only; adding it is a schema
         // edit SQLite does without touching a row, so it needs no version
         // bump and no re-ingest.
         guard let hasCostSource = hasColumn(database, table: "usage_events", column: "cost_source") else {
@@ -397,23 +417,6 @@ public actor UsageEventLedger: CostUsageEventSink {
                sqlite3_exec(database, "ALTER TABLE \(table) ADD COLUMN \(column) \(type)", nil, nil, nil) != SQLITE_OK {
                 throw UsageLedgerError.open
             }
-        }
-        // Harness first: the Cursor migration below writes `usage_daily_rollups`
-        // through its primary key, and that key only gains `harness` here.
-        guard Self.migrateHarnessColumns(database) else {
-            throw UsageLedgerError.open
-        }
-        guard Self.migrateCodexDesktopHarnessRows(database) else {
-            throw UsageLedgerError.open
-        }
-        guard Self.migrateCursorToolRows(database) else {
-            throw UsageLedgerError.open
-        }
-        guard Self.migrateAntigravityRelativeClockReingest(database) else {
-            throw UsageLedgerError.open
-        }
-        guard Self.migrateCodexCostingTierReingest(database) else {
-            throw UsageLedgerError.open
         }
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(
@@ -2212,8 +2215,15 @@ public actor UsageEventLedger: CostUsageEventSink {
                 [.text(rollupCutoffDay)]
             )
             if let retentionDay {
-                try run("DELETE FROM usage_daily_rollups WHERE day < ?", [.text(retentionDay)])
-                try run("DELETE FROM usage_events WHERE day < ?", [.text(retentionDay)])
+                // Every table that holds a day's usage — the per-source
+                // shares and a pending rebuild's staging included — loses
+                // the days past retention together.
+                for table in [
+                    "usage_daily_rollups", "usage_events", "usage_source_rollups",
+                    "usage_rollup_rebuild", "usage_rollup_rebuild_days"
+                ] {
+                    try run("DELETE FROM \(table) WHERE day < ?", [.text(retentionDay)])
+                }
             }
             // Only tools that have actually been ingested get a floor. A
             // provider whose first scan lands after this call must still be

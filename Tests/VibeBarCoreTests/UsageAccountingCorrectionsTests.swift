@@ -403,6 +403,87 @@ final class UsageAccountingCorrectionsTests: XCTestCase {
         XCTAssertEqual(summary.realTotalTokens, 1_100)
     }
 
+    // MARK: - Upgrade order and retention (#484)
+
+    /// A pre-harness (schema 3) ledger upgrades in one open: the harness
+    /// migration rebuilds the rollup table, and the columns this release
+    /// adds are added after it, so totals and folding work at once.
+    func testPreHarnessLedgerUpgradesWithEveryNewColumnInOneOpen() async throws {
+        let directory = home.appendingPathComponent("legacy-ledger", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent("usage_events.sqlite3")
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
+        let legacy = try XCTUnwrap(db)
+        XCTAssertEqual(sqlite3_exec(legacy, """
+            CREATE TABLE ledger_meta(key TEXT PRIMARY KEY, value TEXT);
+            INSERT INTO ledger_meta VALUES('schema_version', '3');
+            CREATE TABLE usage_events(
+                id INTEGER PRIMARY KEY, tool TEXT NOT NULL, ts INTEGER NOT NULL, day TEXT NOT NULL,
+                model TEXT NOT NULL, fresh_input INTEGER NOT NULL DEFAULT 0, output INTEGER NOT NULL DEFAULT 0,
+                cache_read INTEGER NOT NULL DEFAULT 0, cache_creation INTEGER NOT NULL DEFAULT 0,
+                cost_micros INTEGER, session_id TEXT, message_id TEXT, request_id TEXT, service_tier TEXT,
+                is_sidechain INTEGER, path_role TEXT, source_key TEXT, dedupe_key TEXT NOT NULL UNIQUE
+            );
+            CREATE TABLE usage_daily_rollups(
+                day TEXT NOT NULL, tool TEXT NOT NULL, model TEXT NOT NULL,
+                requests INTEGER NOT NULL DEFAULT 0, fresh_input INTEGER NOT NULL DEFAULT 0,
+                output INTEGER NOT NULL DEFAULT 0, cache_read INTEGER NOT NULL DEFAULT 0,
+                cache_creation INTEGER NOT NULL DEFAULT 0, cost_micros INTEGER NOT NULL DEFAULT 0,
+                unpriced INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(day, tool, model)
+            );
+            CREATE TABLE ingested_files(
+                tool TEXT NOT NULL, file_key TEXT NOT NULL, mtime REAL NOT NULL, size INTEGER NOT NULL,
+                PRIMARY KEY(tool, file_key)
+            );
+            INSERT INTO usage_daily_rollups(day, tool, model, requests, fresh_input)
+                VALUES('2026-06-01', 'codex', 'gpt-5', 4, 400);
+            """, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(legacy)
+
+        let ledger = try UsageEventLedger(url: url)
+        let filter = UsageQueryFilter(range: DateInterval(
+            start: Date(timeIntervalSince1970: 1_780_000_000), end: now
+        ))
+        let summary = try await ledger.summary(filter)
+        XCTAssertEqual(summary.requests, 4)
+        XCTAssertEqual(summary.failedRequests, 0)
+        try await ledger.ingest(UsageLedgerFixtures.batch(
+            tool: .grok, path: "/g/s/updates.jsonl", size: 1,
+            events: [UsageLedgerFixtures.priced(CostUsageScanCache.ParsedEvent(
+                date: now.addingTimeInterval(-40 * 86_400), model: "grok-build", input: 0, output: 0, cache: 0,
+                messageId: "bad", requestStatus: .failed
+            ), costUSD: 0)]
+        ))
+        try await ledger.rollupAndPrune(now: now, detailDays: 30, retentionDays: 0)
+        let folded = try await ledger.summary(filter)
+        XCTAssertEqual(folded.failedRequests, 1)
+    }
+
+    /// Retention removes a folded source's shares and a rebuild's staging
+    /// for the days it removes, with the rollups.
+    func testRetentionPrunesSourceSharesAndRebuildStaging() async throws {
+        let (ledger, directory) = try UsageLedgerFixtures.makeLedger("RetentionShares")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let old = now.addingTimeInterval(-120 * 86_400)
+        try await ledger.ingest(UsageEventFileBatch(
+            tool: .mistralVibe, filePath: "/v/session_1/meta.json",
+            mtime: Date(timeIntervalSince1970: 1_700_000_000), size: 1,
+            events: [UsageLedgerFixtures.priced(UsageLedgerFixtures.event(date: old, model: "devstral", input: 10, output: 0))],
+            sourceKey: "vibe-session-1"
+        ))
+        try await ledger.rollupAndPrune(now: now, detailDays: 30, retentionDays: 0)
+        XCTAssertEqual(try ledgerRows(directory, "SELECT COUNT(*) FROM usage_source_rollups"), [["1"]])
+        try execute(directory, """
+            INSERT INTO usage_rollup_rebuild(tool, source_key, day, harness, model) VALUES('grok', 's', '2020-01-01', 'grokBuild', 'g');
+            INSERT INTO usage_rollup_rebuild_days(tool, source_key, day) VALUES('grok', 's', '2020-01-01');
+            """)
+        try await ledger.rollupAndPrune(now: now, detailDays: 30, retentionDays: 90)
+        for table in ["usage_daily_rollups", "usage_source_rollups", "usage_rollup_rebuild", "usage_rollup_rebuild_days"] {
+            XCTAssertEqual(try ledgerRows(directory, "SELECT COUNT(*) FROM \(table)"), [["0"]], table)
+        }
+    }
+
     // MARK: - Helpers
 
     private func ledgerRows(_ directory: URL, _ sql: String) throws -> [[String]] {
