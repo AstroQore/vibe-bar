@@ -262,7 +262,7 @@ enum AgentMCPReferences {
     /// cannot read is refused (`unsupportedReference`); it is never written
     /// as a literal `${…}` and never resolved to the variable's value.
     static func encode(_ definition: AgentMCPDefinition, target: AgentLibraryTarget,
-                       existing: [String: AgentLibraryValue]?) throws -> Encoded {
+                       existing: [String: AgentLibraryValue]?, typed: [String: String] = [:]) throws -> Encoded {
         let remote = definition.transport != .stdio
         let headers = remote ? definition.headers : [:]
         let environment = remote ? [:] : definition.environment
@@ -278,11 +278,11 @@ enum AgentMCPReferences {
         case .dollar, .cursor:
             let old = existing.map { (($0[target.headerKey]?.stringMap) ?? [:], ($0["env"]?.stringMap) ?? [:]) }
             for (key, value) in headers {
-                result.headers[key] = try plain(value, old: old?.0[key], target: target,
+                result.headers[key] = try plain(value, typed: typed["headers." + key], old: old?.0[key], target: target,
                                                 literal: literal("headers.", key))
             }
             for (key, value) in environment {
-                result.environment[key] = try plain(value, old: old?.1[key], target: target,
+                result.environment[key] = try plain(value, typed: typed["env." + key], old: old?.1[key], target: target,
                                                     literal: literal("env.", key))
             }
         case .none:
@@ -340,8 +340,10 @@ enum AgentMCPReferences {
         return result
     }
 
-    private static func plain(_ value: String, old: String?,
+    private static func plain(_ value: String, typed: String?, old: String?,
                               target: AgentLibraryTarget, literal: Bool) throws -> String {
+        // The editor's own input is already in the target's syntax.
+        if let typed, let read = decodeValue(typed, target: target), read.text == value, read.literal == literal { return typed }
         // What the target already holds, if it means the same, stays byte for byte.
         if let old, let read = decodeValue(old, target: target), read.text == value, read.literal == literal { return old }
         if target == .muse { return museEncode(value, literal: literal) }
@@ -378,39 +380,44 @@ extension AgentLibraryService {
     func reconcileMCPReferences() -> AgentLibraryMutationResult {
         var result = AgentLibraryMutationResult()
         guard let receipts = try? mcpReceipts() else { return result }
+        func raw(_ fields: [String: AgentLibraryValue], _ target: AgentLibraryTarget) -> [[String: String]] {
+            [fields[target.headerKey]?.stringMap ?? [:], fields["env"]?.stringMap ?? [:]]
+        }
         for target in AgentLibraryTarget.allCases {
             guard let document = try? mcpFile(target) else { continue }
             for name in document.entries.keys.sorted() {
                 let fields = document.entries[name]!
                 let definition = Self.decode(name: name, fields: fields, target: target)
-                // Only `${…}` text a target sends as written can be a stale
-                // verbatim copy; a literal in an expanding target's own
-                // escape (Muse's `$$`) was written that way on purpose.
-                guard [.codex, .none].contains(target.referenceSyntax), !definition.literalValues.isEmpty else { continue }
                 if let receipt = receipts[Self.operationToken(target: target, name: name)],
-                   receipt.fingerprint == Self.definitionFingerprint(fields),
-                   let source = try? mcpFile(receipt.source), let sourceFields = source.entries[name] {
+                   receipt.fingerprint == Self.definitionFingerprint(fields) {
+                    // Vibe Bar's copy. An earlier version wrote the source's
+                    // header and environment text as it was; compare with
+                    // what the source, read in its own syntax, becomes here.
+                    guard let source = try? mcpFile(receipt.source), let sourceFields = source.entries[name] else { continue }
                     let original = Self.decode(name: name, fields: sourceFields, target: receipt.source)
-                    // Written by an earlier version with the source's values
-                    // as they were: share it again, now converted. Keys of
-                    // the target's own (timeouts, flags) are kept as written.
-                    let delivered = original.transport == definition.transport && original.command == definition.command
+                    let verbatim = original.transport == definition.transport && original.command == definition.command
                         && original.args == definition.args && original.url == definition.url
-                        && original.headers == definition.headers && original.environment == definition.environment
-                    // The same literal as the source: a faithful copy, nothing to do.
-                    if delivered && original.literalValues == definition.literalValues { continue }
-                    if delivered, let revision = try? mcpFile(target).snapshot.revision {
-                        do {
-                            let shared = try shareMCPDefinition(source: receipt.source, name: name,
-                                                                sourceRevision: source.snapshot.revision,
-                                                                targets: [target: revision])
-                            result.changed += shared.changed.filter { !result.changed.contains($0) }
-                            result.backups += shared.backups
-                            result.problems += shared.problems.map { .init(target: $0.target, code: $0.code, name: name) }
-                        } catch { result.problems.append(.init(target: target, code: Self.code(error), name: name)) }
-                        continue
+                        && raw(fields, target) == raw(sourceFields, receipt.source)
+                    guard verbatim else { continue }
+                    do {
+                        if try Self.fields(original, target: target, existing: fields) == fields { continue }
+                        guard let revision = try? mcpFile(target).snapshot.revision else { continue }
+                        let shared = try shareMCPDefinition(source: receipt.source, name: name,
+                                                            sourceRevision: source.snapshot.revision,
+                                                            targets: [target: revision])
+                        result.changed += shared.changed.filter { !result.changed.contains($0) }
+                        result.backups += shared.backups
+                        result.problems += shared.problems.map { .init(target: $0.target, code: $0.code, name: name) }
+                    } catch {
+                        // The target cannot carry it: reported, left for the user to switch off.
+                        result.problems.append(.init(target: target, code: Self.code(error), name: name))
                     }
+                    continue
                 }
+                // The user's own entry: `${…}` text an agent sends as written
+                // is reported, never changed. A literal in an expanding
+                // agent's own escape (Muse's `$$`) is deliberate.
+                guard [.codex, .none].contains(target.referenceSyntax), !definition.literalValues.isEmpty else { continue }
                 result.problems.append(.init(target: target, code: AgentLibraryError.unsupportedReference.code, name: name))
             }
         }

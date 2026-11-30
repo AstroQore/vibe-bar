@@ -770,12 +770,113 @@ final class AgentLibraryDeliveryTests: XCTestCase {
                                                 replaceExisting: true)
         file = try text(".codex/config.toml")
         XCTAssertTrue(file.contains(#"env_vars = ["MY_TOKEN"]"#) && file.contains(#""NEW" = "${NEW}""#), file)
-        // An expanding agent still reads typed text as a reference in its own spelling.
+        // An expanding agent reads typed text as a reference, written as typed.
         let cursor = AgentMCPDefinition(name: "typed", transport: .http, url: "https://example.invalid/t",
                                         headers: ["Authorization": "Bearer ${MY_TOKEN}"])
         _ = try await service.saveMCPDefinition(target: .cursor, definition: cursor, expectedRevision: "missing")
         XCTAssertEqual(try server(".cursor/mcp.json", "typed")["headers"]?.object?["Authorization"],
-                       .string("Bearer ${env:MY_TOKEN}"))
+                       .string("Bearer ${MY_TOKEN}"))
+        let typedCursor = try await definition(.cursor, "typed")
+        XCTAssertEqual(typedCursor.headers["Authorization"], "Bearer ${MY_TOKEN}")
+        XCTAssertTrue(typedCursor.literalValues.isEmpty)
+    }
+
+    // MARK: - Review round four
+
+    struct NativeInput {
+        let target: AgentLibraryTarget
+        /// What the user types for a reference in this agent's own syntax.
+        let reference: String
+        /// The file's text afterwards.
+        let written: String
+        /// What it reads back as: a reference, or text the agent sends as written.
+        let neutral: String
+        let literal: Bool
+    }
+    static let nativeInputs: [NativeInput] = [
+        .init(target: .claude, reference: "Bearer ${TOKEN}", written: "Bearer ${TOKEN}", neutral: "Bearer ${TOKEN}", literal: false),
+        .init(target: .grok, reference: "Bearer ${TOKEN:-none}", written: "Bearer ${TOKEN:-none}", neutral: "Bearer ${TOKEN:-none}", literal: false),
+        .init(target: .gemini, reference: "Bearer $TOKEN", written: "Bearer $TOKEN", neutral: "Bearer ${TOKEN}", literal: false),
+        .init(target: .muse, reference: "Bearer ${TOKEN}", written: "Bearer ${TOKEN}", neutral: "Bearer ${TOKEN}", literal: false),
+        .init(target: .cursor, reference: "Bearer ${env:TOKEN}", written: "Bearer ${env:TOKEN}", neutral: "Bearer ${TOKEN}", literal: false),
+        // Sent as written: the typed text is text.
+        .init(target: .codex, reference: "Bearer ${TOKEN}", written: "Bearer ${TOKEN}", neutral: "Bearer ${TOKEN}", literal: true),
+        .init(target: .antigravity, reference: "Bearer ${TOKEN}", written: "Bearer ${TOKEN}", neutral: "Bearer ${TOKEN}", literal: true),
+        .init(target: .mistralVibe, reference: "Bearer ${TOKEN}", written: "Bearer ${TOKEN}", neutral: "Bearer ${TOKEN}", literal: true),
+    ]
+
+    func nativeHeader(_ target: AgentLibraryTarget, _ name: String) throws -> String? {
+        if target.isTOML {
+            let toml = try AgentLibraryTOML(Data(text(target.mcpRelativePath).utf8), arrayTables: target.tomlArrayTables)
+            return toml.entries[name]?[target.headerKey]?.stringMap?["Authorization"]
+        }
+        return try server(target.mcpRelativePath, name)[target.headerKey]?.stringMap?["Authorization"]
+    }
+
+    /// In a create or edit through the Library's form, what the user types is
+    /// in the target's own syntax, for every target.
+    func testTheEditorSavesEachTargetsNativeInputAsTyped() async throws {
+        for input in Self.nativeInputs {
+            let target = input.target
+            // Create.
+            let created = AgentMCPDefinition(name: "native", transport: .http, url: "https://example.invalid/n",
+                                             headers: ["Authorization": input.reference])
+            let saved = try await service.saveMCPDefinition(target: target, definition: created, expectedRevision: revision(target))
+            XCTAssertTrue(saved.problems.isEmpty, "\(target)")
+            XCTAssertEqual(try nativeHeader(target, "native"), input.written, "\(target)")
+            var read = try await definition(target, "native")
+            XCTAssertEqual(read.headers["Authorization"], input.neutral, "\(target)")
+            XCTAssertEqual(read.literalValues.contains("headers.Authorization"), input.literal, "\(target)")
+            // Edit another field: the value is kept as written.
+            read.headers["X-Other"] = "cost 5$ and a$"
+            _ = try await service.saveMCPDefinition(target: target, definition: read, expectedRevision: revision(target),
+                                                    replaceExisting: true)
+            XCTAssertEqual(try nativeHeader(target, "native"), input.written, "\(target)")
+            // Edit the value itself, typing it again natively.
+            var retyped = try await definition(target, "native")
+            retyped.headers["Authorization"] = input.reference + "x"
+            let edited = try await service.saveMCPDefinition(target: target, definition: retyped,
+                                                             expectedRevision: revision(target), replaceExisting: true)
+            XCTAssertTrue(edited.problems.isEmpty, "\(target)")
+            XCTAssertEqual(try nativeHeader(target, "native"), input.written + "x", "\(target)")
+        }
+    }
+
+    func testTheEditorSavesPlainDollarTextUnchanged() async throws {
+        for target in AgentLibraryTarget.allCases {
+            let plain = AgentMCPDefinition(name: "plain", command: "npx", environment: ["P": "cost 5$", "Q": "a $ b"])
+            let saved = try await service.saveMCPDefinition(target: target, definition: plain, expectedRevision: revision(target))
+            XCTAssertTrue(saved.problems.isEmpty, "\(target)")
+            let read = try await definition(target, "plain")
+            XCTAssertEqual(read.environment, ["P": "cost 5$", "Q": "a $ b"], "\(target)")
+            XCTAssertTrue(read.literalValues.isEmpty, "\(target)")
+        }
+    }
+
+    /// An earlier version copied a Cursor header verbatim into Codex and
+    /// Antigravity. Compared with the source read in Cursor's own syntax,
+    /// the Codex copy is converted and the Antigravity copy reported.
+    func testVerbatimCopiesInTheSourcesOwnSpellingAreConvertedOrReported() async throws {
+        try write(".cursor/mcp.json", #"{"mcpServers":{"web":{"url":"https://example.invalid/w","headers":{"Authorization":"Bearer ${env:TOKEN}"}}}}"#)
+        try write(".codex/config.toml", "[mcp_servers.web]\nurl = \"https://example.invalid/w\"\nhttp_headers = { Authorization = \"Bearer ${env:TOKEN}\" }\n")
+        try write(".gemini/config/mcp_config.json", #"{"mcpServers":{"web":{"url":"https://example.invalid/w","headers":{"Authorization":"Bearer ${env:TOKEN}"}}}}"#)
+        let codexEntries = try await service.mcpFile(.codex).entries
+        let agyEntries = try await service.mcpFile(.antigravity).entries
+        var receipts = try await service.mcpReceipts()
+        for (target, fields) in [(AgentLibraryTarget.codex, codexEntries["web"]!), (.antigravity, agyEntries["web"]!)] {
+            receipts[AgentLibraryService.operationToken(target: target, name: "web")] =
+                .init(source: .cursor, target: target, name: "web", fingerprint: AgentLibraryService.definitionFingerprint(fields))
+        }
+        try await service.saveMCPReceipts(receipts)
+        let result = await service.reconcileDeliveries()
+        XCTAssertEqual(result.changed, [.codex])
+        XCTAssertEqual(result.problems.map(\.target), [.antigravity])
+        XCTAssertEqual(result.problems.first?.code, AgentLibraryError.unsupportedReference.code)
+        let codex = try text(".codex/config.toml")
+        XCTAssertTrue(codex.contains(#""bearer_token_env_var" = "TOKEN""#) && !codex.contains("${"), codex)
+        XCTAssertTrue(try text(".gemini/config/mcp_config.json").contains("${env:TOKEN}"))
+        let again = await service.reconcileDeliveries()
+        XCTAssertTrue(again.changed.isEmpty)
     }
 
     func testCursorsOwnShapeHeldAsTextElsewhereIsRefusedForCursor() async throws {

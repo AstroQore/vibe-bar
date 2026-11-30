@@ -83,40 +83,62 @@ public actor AgentLibraryService {
                      revision: document.snapshot.revision)
     }
 
+    /// The Library's own create/edit form. What the user types is in the
+    /// target's own syntax: a reference where the target expands it
+    /// (Cursor `${env:NAME}`, `${NAME}`, Gemini CLI's `$NAME`, Muse's `$$`
+    /// escape), text where the target sends it as written. A value left as
+    /// the form showed it keeps what the entry made of it (a Codex
+    /// `env_vars` name stays a reference). Sharing never comes through
+    /// here: its cross-agent rules live in `shareMCPDefinition`.
     public func saveMCPDefinition(target: AgentLibraryTarget, definition: AgentMCPDefinition,
                                   expectedRevision: String, replaceExisting: Bool = false) throws -> AgentLibraryMutationResult {
-        var definition = definition
-        // The Library's own form, for an agent that sends values as written:
-        // `${…}` the user typed is text, as they typed it. A value that is
-        // unchanged keeps what the entry made of it (a Codex `env_vars`
-        // name stays a reference).
-        if [.codex, .none].contains(target.referenceSyntax) {
-            let document = try mcpFile(target, expectedRevision: expectedRevision)
-            let current = document.entries[definition.name].map { Self.decode(name: definition.name, fields: $0, target: target) }
-            for (prefix, values, old) in [("headers.", definition.headers, current?.headers ?? [:]),
-                                          ("env.", definition.environment, current?.environment ?? [:])] {
-                for (key, value) in values where AgentMCPReferences.hasReference(value) {
-                    if old[key] == value {
-                        if current?.literalValues.contains(prefix + key) == true { definition.literalValues.insert(prefix + key) }
-                    } else {
-                        definition.literalValues.insert(prefix + key)
+        let document = try mcpFile(target, expectedRevision: expectedRevision)
+        let current = document.entries[definition.name].map { Self.decode(name: definition.name, fields: $0, target: target) }
+        var edited = definition
+        edited.sourceTarget = target
+        edited.literalValues = []
+        var typed: [String: String] = [:]
+        func read(_ prefix: String, _ values: [String: String], _ shown: [String: String]) throws -> [String: String] {
+            var out: [String: String] = [:]
+            for (key, value) in values {
+                if shown[key] == value {
+                    out[key] = value
+                    if current?.literalValues.contains(prefix + key) == true { edited.literalValues.insert(prefix + key) }
+                    continue
+                }
+                switch target.referenceSyntax {
+                case .codex, .none:
+                    out[key] = value
+                    if AgentMCPReferences.hasReference(value) { edited.literalValues.insert(prefix + key) }
+                case .dollar, .cursor:
+                    // Muse text that is neither a reference nor an escape is not guessed.
+                    guard let native = AgentMCPReferences.decodeValue(value, target: target) else {
+                        throw AgentLibraryError.unsupportedReference
                     }
+                    out[key] = native.text
+                    if native.literal { edited.literalValues.insert(prefix + key) }
+                    typed[prefix + key] = value
                 }
             }
-            definition.sourceTarget = target
+            return out
         }
-        return try writeMCPDefinition(target: target, definition: definition, expectedRevision: expectedRevision,
-                                      replaceExisting: replaceExisting)
+        edited.headers = try read("headers.", definition.headers, current?.headers ?? [:])
+        edited.environment = try read("env.", definition.environment, current?.environment ?? [:])
+        return try writeMCPDefinition(target: target, definition: edited, expectedRevision: expectedRevision,
+                                      replaceExisting: replaceExisting, typed: typed)
     }
 
     /// Every native write first withdraws the old incoming permission. Only
     /// shareMCPDefinition publishes a new receipt after a successful write.
+    /// `typed`: the editor's own native spellings (`headers.<key>`,
+    /// `env.<key>`), written as typed; empty for every share.
     func writeMCPDefinition(target: AgentLibraryTarget, definition: AgentMCPDefinition,
-                            expectedRevision: String, replaceExisting: Bool) throws -> AgentLibraryMutationResult {
+                            expectedRevision: String, replaceExisting: Bool,
+                            typed: [String: String] = [:]) throws -> AgentLibraryMutationResult {
         if let error = Self.validationError(definition, target: target) { throw error }
         let document = try mcpFile(target, expectedRevision: expectedRevision)
         let old = document.entries[definition.name]
-        let desired = try Self.fields(definition, target: target, existing: old)
+        let desired = try Self.fields(definition, target: target, existing: old, typed: typed)
         if let old {
             if old == desired { return .init(unchanged: [target]) }
             guard replaceExisting else { throw AgentLibraryError.sameNameConflict }
@@ -401,7 +423,8 @@ public actor AgentLibraryService {
         return nil
     }
     static func fields(_ definition: AgentMCPDefinition, target: AgentLibraryTarget,
-                        existing: [String: AgentLibraryValue]?) throws -> [String: AgentLibraryValue] {
+                        existing: [String: AgentLibraryValue]?,
+                        typed: [String: String] = [:]) throws -> [String: AgentLibraryValue] {
         let sourceKeys = definition.sourceTarget.map(nativeKeys) ?? commonKeys
         var extras = definition.rawFields.filter { !sourceKeys.contains($0.key) }
         if let source = definition.sourceTarget, source != target {
@@ -422,7 +445,7 @@ public actor AgentLibraryService {
             // Vibe refuses top-level headers beside an `[auth]` block.
             throw AgentLibraryError.unsupportedConversion
         }
-        let encoded = try AgentMCPReferences.encode(definition, target: target, existing: existing)
+        let encoded = try AgentMCPReferences.encode(definition, target: target, existing: existing, typed: typed)
         var fields = (existing ?? [:]).filter { !nativeKeys(target).contains($0.key) }
         fields.merge(extras) { _, new in new }
         fields.merge(encoded.extra) { _, new in new }

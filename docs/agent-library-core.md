@@ -190,7 +190,12 @@ read, written, logged or shown.
 | Codex | `bearer_token_env_var`, `env_http_headers`, `env_vars` (names or `{ name, source = "local" }`) | `Authorization: Bearer ${NAME}` → `bearer_token_env_var`; a header that is one whole `${NAME}` → `env_http_headers`; `NAME: ${NAME}` → `env_vars`; other values to `http_headers` / `env` | embedded or renamed references, defaults |
 | Antigravity, Mistral Vibe | nothing (sent as written) | — | any reference |
 
-A refused share fails as `unsupportedReference` (also listed up front in
+In the Library's own create/edit form (`saveMCPDefinition`), what the user
+types is in the target's own syntax: a reference where the target expands
+it (Cursor `${env:NAME}`, `${NAME}`, Gemini CLI `$NAME`, Muse `$$`), text
+where it sends values as written; it is written as typed, and a value left
+as shown keeps what the entry made of it. The cross-agent refusals below
+apply only to shares. A refused share fails as `unsupportedReference` (also listed up front in
 `unsupportedTargets`); the literal `${…}` is never written. `${…}` text in a
 place the target sends as written (Codex `http_headers` / `env`,
 Antigravity, Vibe, or Muse's documented `$$` escape) is a literal: the
@@ -210,7 +215,10 @@ of them in a literal) are doubled. Decoding an encoded value always gives
 the value back, and a value whose meaning is unchanged is written back
 byte for byte in the user's own spelling. `reconcileDeliveries()` only
 looks at literals in agents that send them as written (Codex, Antigravity,
-Vibe), and skips a copy whose literal matches its source's. A Codex entry with both a written-out
+Vibe), and treats a receipt-owned copy as stale only when its header and
+environment text equal the source's own text (an earlier version's
+verbatim copy): it is then compared with the source read in its own syntax
+and written for the target, or reported when the target cannot carry it. A Codex entry with both a written-out
 `Authorization` and `bearer_token_env_var`, a header named in both places,
 or an `env_vars` source other than `local` is read-only (`unknown`).
 Writes keep the target's own spelling wherever the neutral meaning is
