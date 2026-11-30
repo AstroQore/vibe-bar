@@ -183,7 +183,9 @@ read, written, logged or shown.
 
 | Target | Reads | Written as | Refused |
 | --- | --- | --- | --- |
-| Claude Code, Grok Build, Gemini CLI, Muse Code | `${NAME}`, `${NAME:-default}` anywhere in a value | as is | — |
+| Claude Code, Grok Build | `${NAME}`, `${NAME:-default}` anywhere in a value | as is | — |
+| Gemini CLI | also a bare `$NAME`, read as `${NAME}` | as is | text with a bare `$NAME` it would expand |
+| Muse Code | `${NAME}`, `${NAME:-default}`; `$$` is one `$` | `$` before `$` or `{` outside a reference escaped as `$$`, nothing else | a `${` that is not a reference (read-only) |
 | Cursor | `${env:NAME}` (a `${NAME}` the user wrote is kept) | `${env:NAME}` anywhere in a value | a default form |
 | Codex | `bearer_token_env_var`, `env_http_headers`, `env_vars` (names or `{ name, source = "local" }`) | `Authorization: Bearer ${NAME}` → `bearer_token_env_var`; a header that is one whole `${NAME}` → `env_http_headers`; `NAME: ${NAME}` → `env_vars`; other values to `http_headers` / `env` | embedded or renamed references, defaults |
 | Antigravity, Mistral Vibe | nothing (sent as written) | — | any reference |
@@ -199,7 +201,16 @@ escaped as `$$` for Muse, and refused (`unsupportedReference`) for Claude
 Code, Grok Build, Gemini CLI and Cursor, which would expand it and document
 no escape. A literal never becomes a reference and a reference never a
 literal; `same()` compares the literal set, so copies made this way match.
-(Magpie has no literal notion: it reads any `${NAME}` as a reference.) A Codex entry with both a written-out
+(Magpie has no literal notion: it reads any `${NAME}` as a reference.)
+
+Muse's on-disk form and the neutral form are one invertible mapping: on
+read `$$` is `$`, `${` must open a reference, any other `$` is itself; on
+write exactly the `$` that come before `$` or `{` outside references (all
+of them in a literal) are doubled. Decoding an encoded value always gives
+the value back, and a value whose meaning is unchanged is written back
+byte for byte in the user's own spelling. `reconcileDeliveries()` only
+looks at literals in agents that send them as written (Codex, Antigravity,
+Vibe), and skips a copy whose literal matches its source's. A Codex entry with both a written-out
 `Authorization` and `bearer_token_env_var`, a header named in both places,
 or an `env_vars` source other than `local` is read-only (`unknown`).
 Writes keep the target's own spelling wherever the neutral meaning is

@@ -77,31 +77,107 @@ enum AgentMCPReferences {
         cursorReference.stringByReplacingMatches(in: value, range: range(value), withTemplate: "\\${$1}")
     }
 
-    /// Muse's escape: `$$` for each `$` that comes before `$` or `{`.
-    static func museEscape(_ value: String) -> String {
+    /// The length of a neutral reference (`${NAME}` or `${NAME:-default}`)
+    /// starting at `index`, or nil. The same grammar as `reference`, on
+    /// characters, so decoders can tokenise without index conversions.
+    static func referenceLength(_ chars: [Character], at index: Int) -> Int? {
+        guard index + 2 < chars.count, chars[index] == "$", chars[index + 1] == "{" else { return nil }
+        var i = index + 2
+        guard chars[i] == "_" || (chars[i].isASCII && chars[i].isLetter) else { return nil }
+        while i < chars.count, chars[i] == "_" || (chars[i].isASCII && (chars[i].isLetter || chars[i].isNumber)) { i += 1 }
+        guard i < chars.count else { return nil }
+        if chars[i] == "}" { return i + 1 - index }
+        guard chars[i] == ":", i + 1 < chars.count, chars[i + 1] == "-" else { return nil }
+        i += 2
+        while i < chars.count, chars[i] != "}" { i += 1 }
+        return i < chars.count ? i + 1 - index : nil
+    }
+    /// Where `referenceLength` finds references, leftmost first.
+    static func referenceRanges(_ chars: [Character]) -> [Range<Int>] {
+        var ranges: [Range<Int>] = []
+        var i = 0
+        while i < chars.count {
+            if let length = referenceLength(chars, at: i) { ranges.append(i..<(i + length)); i += length } else { i += 1 }
+        }
+        return ranges
+    }
+
+    /// Muse Code 1.4.25 (bundled import guide): `${VAR}` and
+    /// `${VAR:-default}` expand; "in a literal value, write `$$` for each
+    /// `$` that comes before `$` or `{`". So on disk `$$` is one `$`, `${`
+    /// opens a reference, and any other `$` is itself.
+    ///
+    /// Write: escape exactly the `$` that must be escaped — every `$` that
+    /// comes before `$` or `{`, outside the value's references (all of
+    /// them for a literal value).
+    static func museEncode(_ text: String, literal: Bool) -> String {
+        let chars = Array(text)
+        let refs = literal ? [] : referenceRanges(chars)
         var out = ""
-        var chars = Array(value)[...]
-        while let c = chars.popFirst() {
-            out.append(c)
-            if c == "$", let next = chars.first, next == "$" || next == "{" { out.append("$") }
+        var i = 0
+        var r = 0
+        while i < chars.count {
+            if r < refs.count, refs[r].lowerBound == i {
+                out += String(chars[refs[r]]); i = refs[r].upperBound; r += 1; continue
+            }
+            out.append(chars[i])
+            if chars[i] == "$", i + 1 < chars.count, chars[i + 1] == "$" || chars[i + 1] == "{" { out.append("$") }
+            i += 1
         }
         return out
     }
-    /// The literal text of a Muse value written with `$$` escapes, or nil
-    /// when it also holds a real reference (one value cannot be both).
-    static func museLiteral(_ value: String) -> String? {
+    /// Read: the neutral text and whether it is a literal. Nil when Muse's
+    /// reading is not certain (a `${` that is not a reference) or when one
+    /// value would be both a literal `${…}` and a reference.
+    static func museDecode(_ disk: String) -> (text: String, literal: Bool)? {
+        let chars = Array(disk)
+        var out: [Character] = []
+        var refs: [Range<Int>] = []
+        var i = 0
+        while i < chars.count {
+            if chars[i] == "$", i + 1 < chars.count, chars[i + 1] == "$" { out.append("$"); i += 2; continue }
+            if chars[i] == "$", i + 1 < chars.count, chars[i + 1] == "{" {
+                guard let length = referenceLength(chars, at: i) else { return nil }
+                refs.append(out.count..<(out.count + length)); out += chars[i..<(i + length)]; i += length; continue
+            }
+            out.append(chars[i]); i += 1
+        }
+        let shaped = referenceRanges(out)
+        if shaped == refs { return (String(out), false) }
+        if refs.isEmpty { return (String(out), true) }
+        return nil
+    }
+
+    /// Gemini CLI also expands a bare `$NAME` (reference implementation's
+    /// notes on its settings loader; not run here). Read: `$NAME` is the
+    /// reference `${NAME}`. Write: a bare `$NAME` outside references would be
+    /// expanded, so such text is refused rather than written.
+    static func geminiDecode(_ value: String) -> String {
+        let chars = Array(value)
         var out = ""
-        var chars = Array(value)[...]
-        while let c = chars.popFirst() {
-            if c == "$", chars.first == "$" { chars.removeFirst(); out.append("$"); continue }
-            if c == "$", chars.first == "{" { return nil }
-            out.append(c)
+        var i = 0
+        while i < chars.count {
+            if let length = referenceLength(chars, at: i) { out += String(chars[i..<(i + length)]); i += length; continue }
+            if chars[i] == "$", i + 1 < chars.count, chars[i + 1] == "_" || (chars[i + 1].isASCII && chars[i + 1].isLetter) {
+                var j = i + 1
+                while j < chars.count, chars[j] == "_" || (chars[j].isASCII && (chars[j].isLetter || chars[j].isNumber)) { j += 1 }
+                out += "${" + String(chars[(i + 1)..<j]) + "}"; i = j; continue
+            }
+            out.append(chars[i]); i += 1
         }
         return out
     }
-    /// The neutral value of one value as `target` writes it in `headers`/`env`.
-    static func neutral(_ value: String, target: AgentLibraryTarget) -> String {
-        target.referenceSyntax == .cursor ? fromCursor(value) : value
+    static func hasBareName(_ value: String) -> Bool { geminiDecode(value) != value }
+
+    /// One header or environment value as `target` (an expanding agent)
+    /// writes it, read into the neutral text and whether it is a literal.
+    static func decodeValue(_ value: String, target: AgentLibraryTarget) -> (text: String, literal: Bool)? {
+        switch target {
+        case .muse: museDecode(value)
+        case .gemini: (geminiDecode(value), false)
+        case .cursor: (fromCursor(value), false)
+        default: (value, false)
+        }
     }
 
     /// Reads `target`'s references into `definition` (already holding the
@@ -112,24 +188,17 @@ enum AgentMCPReferences {
     static func decode(_ definition: inout AgentMCPDefinition, fields: [String: AgentLibraryValue],
                        target: AgentLibraryTarget) {
         switch target.referenceSyntax {
-        case .dollar:
-            // Muse Code documents `$$` for a `$` before `$` or `{` in a
-            // value it expands: such a value is literal text.
-            guard target == .muse else { return }
-            for (key, value) in definition.headers where value.contains("$$") {
-                guard let text = museLiteral(value) else { definition.transport = .unknown; return }
-                definition.headers[key] = text
-                if hasReference(text) { definition.literalValues.insert("headers." + key) }
+        case .dollar, .cursor:
+            for (key, value) in definition.headers {
+                guard let read = decodeValue(value, target: target) else { definition.transport = .unknown; return }
+                definition.headers[key] = read.text
+                if read.literal { definition.literalValues.insert("headers." + key) }
             }
-            for (key, value) in definition.environment where value.contains("$$") {
-                guard let text = museLiteral(value) else { definition.transport = .unknown; return }
-                definition.environment[key] = text
-                if hasReference(text) { definition.literalValues.insert("env." + key) }
+            for (key, value) in definition.environment {
+                guard let read = decodeValue(value, target: target) else { definition.transport = .unknown; return }
+                definition.environment[key] = read.text
+                if read.literal { definition.literalValues.insert("env." + key) }
             }
-            return
-        case .cursor:
-            definition.headers = definition.headers.mapValues(fromCursor)
-            definition.environment = definition.environment.mapValues(fromCursor)
             return
         case .none, .codex:
             for (key, value) in definition.headers where hasReference(value) { definition.literalValues.insert("headers." + key) }
@@ -273,13 +342,13 @@ enum AgentMCPReferences {
 
     private static func plain(_ value: String, old: String?,
                               target: AgentLibraryTarget, literal: Bool) throws -> String {
-        if literal {
-            // Claude Code, Grok Build, Gemini CLI and Cursor document no
-            // escape: the text would be expanded there.
-            guard target == .muse else { throw AgentLibraryError.unsupportedReference }
-            return museEscape(value)
-        }
-        if let old, neutral(old, target: target) == value { return old }
+        // What the target already holds, if it means the same, stays byte for byte.
+        if let old, let read = decodeValue(old, target: target), read.text == value, read.literal == literal { return old }
+        if target == .muse { return museEncode(value, literal: literal) }
+        // Claude Code, Grok Build, Gemini CLI and Cursor document no escape:
+        // literal `${…}` text would be expanded there.
+        if literal { throw AgentLibraryError.unsupportedReference }
+        if target == .gemini, hasBareName(value) { throw AgentLibraryError.unsupportedReference }
         guard target.referenceSyntax == .cursor, hasReference(value) else { return value }
         // Cursor's own spelling has no default form.
         guard !hasDefault(value) else { throw AgentLibraryError.unsupportedReference }
@@ -310,7 +379,10 @@ extension AgentLibraryService {
             for name in document.entries.keys.sorted() {
                 let fields = document.entries[name]!
                 let definition = Self.decode(name: name, fields: fields, target: target)
-                guard !definition.literalValues.isEmpty else { continue }
+                // Only `${…}` text a target sends as written can be a stale
+                // verbatim copy; a literal in an expanding target's own
+                // escape (Muse's `$$`) was written that way on purpose.
+                guard [.codex, .none].contains(target.referenceSyntax), !definition.literalValues.isEmpty else { continue }
                 if let receipt = receipts[Self.operationToken(target: target, name: name)],
                    receipt.fingerprint == Self.definitionFingerprint(fields),
                    let source = try? mcpFile(receipt.source), let sourceFields = source.entries[name] {
@@ -321,6 +393,8 @@ extension AgentLibraryService {
                     let delivered = original.transport == definition.transport && original.command == definition.command
                         && original.args == definition.args && original.url == definition.url
                         && original.headers == definition.headers && original.environment == definition.environment
+                    // The same literal as the source: a faithful copy, nothing to do.
+                    if delivered && original.literalValues == definition.literalValues { continue }
                     if delivered, let revision = try? mcpFile(target).snapshot.revision {
                         do {
                             let shared = try shareMCPDefinition(source: receipt.source, name: name,

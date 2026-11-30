@@ -589,4 +589,120 @@ final class AgentLibraryDeliveryTests: XCTestCase {
         XCTAssertTrue(after.aliases.allSatisfy(\.projectionOwned))
         XCTAssertEqual(destination(path), canonicalPath)
     }
+
+    // MARK: - Muse's `$$` codec
+
+    /// Every string over these pieces, up to four pieces long.
+    static let musePieces = ["a", "$", "$$", "${A}", "${A:-b}", "$${A}", "${1bad}", "{", "}"]
+    static func museStrings() -> [String] {
+        var all = [""]
+        var level = [""]
+        for _ in 0..<4 {
+            level = level.flatMap { prefix in musePieces.map { prefix + $0 } }
+            all += level
+        }
+        return all
+    }
+
+    /// decode ∘ encode is the identity on the neutral side, for references
+    /// and for literals alike, and encoding escapes only `$` before `$`/`{`.
+    func testMuseEncodeThenDecodeIsTheIdentityForEveryString() {
+        let strings = Self.museStrings()
+        XCTAssertGreaterThan(strings.count, 7000)
+        for text in strings {
+            for literal in [false, true] {
+                let disk = AgentMCPReferences.museEncode(text, literal: literal)
+                let back = AgentMCPReferences.museDecode(disk)
+                // A literal flag is meaningful only where `${…}`-shaped text exists.
+                let expected = literal && AgentMCPReferences.hasReference(text)
+                XCTAssertEqual(back?.text, text, "\(literal) \(text) -> \(disk)")
+                XCTAssertEqual(back?.literal, expected, "\(literal) \(text) -> \(disk)")
+                // Nothing but escapes is added: removing them gives the text back.
+                if !text.contains("$") { XCTAssertEqual(disk, text) }
+            }
+        }
+    }
+
+    /// On disk, any string Muse reads unambiguously decodes, and encodes to
+    /// a string Muse reads the same way.
+    func testMuseDecodeThenEncodeKeepsMeaningForEveryString() {
+        for disk in Self.museStrings() {
+            guard let read = AgentMCPReferences.museDecode(disk) else {
+                // Only a `${` that is not a reference, or a literal mixed with a reference.
+                XCTAssertTrue(disk.contains("${"), disk)
+                continue
+            }
+            let again = AgentMCPReferences.museEncode(read.text, literal: read.literal)
+            let reread = AgentMCPReferences.museDecode(again)
+            XCTAssertEqual(reread?.text, read.text, disk)
+            XCTAssertEqual(reread?.literal, read.literal, disk)
+        }
+    }
+
+    func testMuseValuesTheLibraryNeedNotChangeAreWrittenBackByteForByte() async throws {
+        let values = ["pa$$$$word", "pa$$word", "x$", "$$", "$$$${A}", "$${A}", "a$b", "$${1bad}", "${A}", "${A:-b$$c}"]
+        var headers: [String: AgentLibraryValue] = [:]
+        for (index, value) in values.enumerated() { headers["H\(index)"] = .string(value) }
+        let root: [String: AgentLibraryValue] = ["mcpServers": .object(["m": .object([
+            "transport": .string("streamable_http"), "url": .string("https://example.invalid/m"), "headers": .object(headers)])])]
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        try write(".config/muse/settings.json", String(decoding: try encoder.encode(root), as: UTF8.self) + "\n")
+        var edit = try await definition(.muse, "m")
+        XCTAssertNotEqual(edit.transport, .unknown)
+        XCTAssertEqual(edit.headers["H0"], "pa$$word")
+        XCTAssertEqual(edit.headers["H1"], "pa$word")
+        // `$$$${A}` and `$${A}` are literal `${A}` text; `$${1bad}` is not reference-shaped.
+        XCTAssertEqual(edit.literalValues, ["headers.H4", "headers.H5"])
+        XCTAssertEqual(edit.headers["H7"], "${1bad}")
+        edit.headers["New"] = "n"
+        _ = try await service.saveMCPDefinition(target: .muse, definition: edit, expectedRevision: revision(.muse),
+                                                replaceExisting: true)
+        let saved = try server(".config/muse/settings.json", "m")["headers"]?.object
+        for (index, value) in values.enumerated() { XCTAssertEqual(saved?["H\(index)"], .string(value), value) }
+    }
+
+    func testPlainDollarsFromAnotherAgentReachMuseAsTheSameString() async throws {
+        try write(".claude.json", #"{"mcpServers":{"p":{"command":"c","args":[],"env":{"PASSWORD":"pa$$word","LONE":"a$","REF":"$${A}"}}}}"#)
+        let result = try await shareFromClaude("p", to: .muse)
+        XCTAssertTrue(result.problems.isEmpty, "\(result.problems.map(\.code))")
+        let env = try server(".config/muse/settings.json", "p")["env"]?.object
+        XCTAssertEqual(env?["PASSWORD"], .string("pa$$$word"))
+        XCTAssertEqual(env?["LONE"], .string("a$"))
+        // A `$` before a real reference is escaped; the reference stays one.
+        XCTAssertEqual(env?["REF"], .string("$$${A}"))
+        let back = try await definition(.muse, "p")
+        XCTAssertEqual(back.environment, ["PASSWORD": "pa$$word", "LONE": "a$", "REF": "$${A}"])
+        XCTAssertTrue(back.literalValues.isEmpty)
+        let rows = await service.mcpInventory().definitions
+        XCTAssertEqual(rows.first { $0.target == .claude && $0.name == "p" }?.matchingTargets, [.muse])
+    }
+
+    func testAMuseLiteralInItsOwnEscapeIsNotReportedByReconcile() async throws {
+        try write(".config/muse/settings.json", #"{"mcpServers":{"m":{"command":"c","args":[],"env":{"T":"Bearer $${MY_TOKEN}"}}}}"#)
+        let muse = try await definition(.muse, "m")
+        XCTAssertEqual(muse.literalValues, ["env.T"])
+        let result = await service.reconcileDeliveries()
+        XCTAssertTrue(result.problems.isEmpty && result.changed.isEmpty, "\(result.problems.map(\.code))")
+    }
+
+    func testGeminiBareNamesAreReferencesAndPlainDollarTextIsNotTurnedIntoOne() async throws {
+        try write(".gemini/settings.json", #"{"mcpServers":{"g":{"command":"c","args":[],"env":{"H":"$HOME_DIR/x"}}}}"#)
+        let gemini = try await definition(.gemini, "g")
+        XCTAssertEqual(gemini.environment["H"], "${HOME_DIR}/x")
+        let shared = try await service.shareMCPDefinition(source: .gemini, name: "g", sourceRevision: revision(.gemini),
+                                                          targets: [.claude: "missing"])
+        XCTAssertTrue(shared.problems.isEmpty)
+        XCTAssertEqual(try server(".claude.json", "g")["env"]?.object?["H"], .string("${HOME_DIR}/x"))
+        // Claude sends `$WORD` as written; Gemini CLI would expand it.
+        try write(".claude.json", #"{"mcpServers":{"c":{"command":"c","args":[],"env":{"P":"pa$word","Q":"cost: 5$"}}}}"#)
+        let refused = try await shareFromClaude("c", to: .gemini)
+        XCTAssertEqual(refused.problems.map(\.code), [AgentLibraryError.unsupportedReference.code])
+        // Other `$` text passes through unchanged where `$` has no meaning.
+        for target in [AgentLibraryTarget.grok, .cursor, .codex] {
+            let result = try await shareFromClaude("c", to: target)
+            XCTAssertTrue(result.problems.isEmpty, "\(target)")
+        }
+        XCTAssertEqual(try server(".cursor/mcp.json", "c")["env"]?.object?["P"], .string("pa$word"))
+        XCTAssertTrue(try text(".grok/config.toml").contains("pa$word"))
+    }
 }
