@@ -354,16 +354,7 @@ struct CodexUsageBreakdownSection: View {
     }
 
     static func dayRange(_ period: QuotaUsageBreakdown.Period) -> String {
-        let first = CodexUsageBreakdownSummarizer.noonUTC(of: period.firstDay)
-        let last = CodexUsageBreakdownSummarizer.noonUTC(of: period.lastDay)
-        switch (first, last) {
-        case let (first?, last?) where period.firstDay != period.lastDay:
-            return "\(AppLocale.string(first, template: "MMMd")) – \(AppLocale.string(last, template: "MMMd"))"
-        case let (first?, _):
-            return AppLocale.string(first, template: "MMMd")
-        default:
-            return period.firstDay
-        }
+        CodexUsageBreakdownSummarizer.displayRange(firstDay: period.firstDay, lastDay: period.lastDay)
     }
 }
 

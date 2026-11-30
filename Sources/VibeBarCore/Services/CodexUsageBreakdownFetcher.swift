@@ -150,14 +150,23 @@ public actor CodexUsageBreakdownStore {
     }
 
     static func shouldFetch(kept: Entry?, lastAttempt: Date?, lastFailed: Bool, now: Date) -> Bool {
-        if let lastAttempt {
-            let wait = lastFailed ? retryAfterFailure : refreshInterval
-            if now.timeIntervalSince(lastAttempt) < wait, now >= lastAttempt { return false }
+        // A new UTC day has a row the kept copy cannot have. It skips the
+        // ordinary wait once — the next successful read is from today — but
+        // never the back-off after a failure.
+        let dayTurned = kept.map {
+            CodexUsageBreakdownSummarizer.utcDay($0.fetchedAt) != CodexUsageBreakdownSummarizer.utcDay(now)
+        } ?? false
+        if let lastAttempt, now >= lastAttempt {
+            let since = now.timeIntervalSince(lastAttempt)
+            if lastFailed {
+                if since < retryAfterFailure { return false }
+            } else if since < refreshInterval, !dayTurned {
+                return false
+            }
         }
         guard let kept else { return true }
         if now.timeIntervalSince(kept.fetchedAt) >= refreshInterval || now < kept.fetchedAt { return true }
-        // A new UTC day has a row the kept copy cannot have.
-        return CodexUsageBreakdownSummarizer.utcDay(kept.fetchedAt) != CodexUsageBreakdownSummarizer.utcDay(now)
+        return dayTurned
     }
 
     static func hashedKey(_ accountKey: String) -> String {

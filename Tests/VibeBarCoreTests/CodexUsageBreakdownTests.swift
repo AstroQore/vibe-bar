@@ -189,6 +189,39 @@ final class CodexUsageBreakdownTests: XCTestCase {
         XCTAssertEqual(CodexUsageBreakdownSummarizer.apply(summary, to: [bucket]), [bucket])
     }
 
+    func testSurfaceAndModelFallbackIsChosenPerDay() throws {
+        let data = Self.fixture(days: [
+            ("2026-11-29", [Self.attribution("user", "cli", "gpt-5.5", 4)], ["desktop_app": 4],
+             [["model": "gpt-5.5", "speed": "fast", "credits": 40]]),
+            ("2026-11-30", [Self.attribution("subagent", "cli", "gpt-5.5-mini", 2)], [:], [])
+        ])
+        let payload = try CodexUsageBreakdownParser.parse(data: data, startDate: "2026-11-01", endDate: "2026-11-30")
+        let summary = CodexUsageBreakdownSummarizer.summarize(payload: payload, weekly: weekly(used: 30, resetIn: 86_400),
+                                                              fetchedAt: now, isStale: false, now: now)
+        let window = try XCTUnwrap(summary.currentWindow)
+        XCTAssertEqual(window.total, 6, accuracy: 1e-9)
+        // The day without surface totals still counts, from its attribution.
+        XCTAssertEqual(window.surfaces.map(\.label), ["Desktop app", "CLI"])
+        XCTAssertEqual(window.surfaces.map(\.value), [4, 2])
+        // And the day without a model list counts from its attribution.
+        XCTAssertEqual(window.models.map(\.label), ["gpt-5.5 · fast", "gpt-5.5-mini"])
+        XCTAssertEqual(window.modelUnits, "mixed")
+    }
+
+    func testDayRangeIsFormattedInUTCWhateverTheLocalZone() {
+        let saved = NSTimeZone.default
+        defer { NSTimeZone.default = saved }
+        NSTimeZone.default = TimeZone(identifier: "UTC")!
+        let reference = CodexUsageBreakdownSummarizer.displayRange(firstDay: "2026-11-24", lastDay: "2026-11-30")
+        for zone in ["Pacific/Kiritimati", "Pacific/Auckland", "Pacific/Pago_Pago", "Asia/Shanghai"] {
+            NSTimeZone.default = TimeZone(identifier: zone)!
+            let range = CodexUsageBreakdownSummarizer.displayRange(firstDay: "2026-11-24", lastDay: "2026-11-30")
+            XCTAssertEqual(range, reference, zone)
+            XCTAssertTrue(range.contains("24") && range.contains("30"), range)
+            XCTAssertFalse(range.contains("25") || range.contains("Dec") || range.contains("12月"), range)
+        }
+    }
+
     func testFoldingKeepsEveryShare() {
         let rows = (0..<9).map { QuotaUsageBreakdown.Row(label: "m\($0)", value: Double(9 - $0), fraction: Double(9 - $0) / 45, members: ["m\($0)"]) }
         let folded = QuotaUsageBreakdown.folded(rows, limit: 6)
@@ -283,6 +316,29 @@ final class CodexUsageBreakdownTests: XCTestCase {
         let lateKept = CodexUsageBreakdownStore.Entry(payload: payload("x"), fetchedAt: nextDay.addingTimeInterval(-120))
         XCTAssertTrue(CodexUsageBreakdownStore.shouldFetch(kept: lateKept, lastAttempt: nil, lastFailed: false, now: nextDay),
                       "the kept copy is from yesterday (UTC)")
+    }
+
+    func testUTCDayTurnBypassesTheWaitOnceButNotTheFailureBackoff() {
+        let lateYesterday = Date(timeIntervalSince1970: 1_796_082_900) // 2026-11-30 23:55 UTC
+        let justAfterMidnight = lateYesterday.addingTimeInterval(7 * 60) // 2026-12-01 00:02 UTC
+        let kept = CodexUsageBreakdownStore.Entry(payload: payload("x"), fetchedAt: lateYesterday)
+        XCTAssertTrue(CodexUsageBreakdownStore.shouldFetch(kept: kept, lastAttempt: lateYesterday, lastFailed: false,
+                                                           now: justAfterMidnight),
+                      "the day turned since the last good read: read again inside the 20 minutes")
+        XCTAssertFalse(CodexUsageBreakdownStore.shouldFetch(kept: kept, lastAttempt: justAfterMidnight.addingTimeInterval(-60),
+                                                            lastFailed: true, now: justAfterMidnight),
+                       "a failed attempt still backs off")
+        let today = CodexUsageBreakdownStore.Entry(payload: payload("x"), fetchedAt: justAfterMidnight)
+        XCTAssertFalse(CodexUsageBreakdownStore.shouldFetch(kept: today, lastAttempt: justAfterMidnight, lastFailed: false,
+                                                            now: justAfterMidnight.addingTimeInterval(120)),
+                       "once today's copy is in, the ordinary wait applies again")
+    }
+
+    func testACopyWhoseRangeEndsBeforeTodayIsStale() {
+        let old = CodexUsageBreakdownPayload(units: "percent", groupBy: "day", startDate: "2026-10-31", endDate: "2026-11-29", days: [])
+        let current = CodexUsageBreakdownPayload(units: "percent", groupBy: "day", startDate: "2026-11-01", endDate: "2026-11-30", days: [])
+        XCTAssertTrue(CodexUsageBreakdownSummarizer.summarize(payload: old, weekly: nil, fetchedAt: now, isStale: false, now: now).isStale)
+        XCTAssertFalse(CodexUsageBreakdownSummarizer.summarize(payload: current, weekly: nil, fetchedAt: now, isStale: false, now: now).isStale)
     }
 
     // MARK: - Quota cache and MCP

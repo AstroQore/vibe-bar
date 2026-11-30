@@ -6,10 +6,12 @@ import Foundation
 /// kept as the service sent it (minus anything unrecognised): one entry per
 /// calendar day. This is the data behind chatgpt.com's Usage › Analytics page.
 ///
-/// Only the shape is known (seen in a signed-in browser, 2026-11); what the
-/// `percent` values are a percent *of* has not been tied to a quota window.
-/// Every consumer therefore reads the values as relative weights within a
-/// period — shares of what was used — and never as points of a window.
+/// `percent` is relative to the busiest day of the requested range — that
+/// day's totals are exactly 100 (verified in a signed-in browser, 2026-11) —
+/// not a share of any quota window. The scale therefore belongs to one
+/// response: every consumer reads the values as relative weights within a
+/// period of a single response — shares of what was used — never as points
+/// of a window, and never against the numbers of another response.
 public struct CodexUsageBreakdownPayload: Codable, Hashable, Sendable {
     public struct Attribution: Codable, Hashable, Sendable {
         public var threadSource: String
@@ -334,10 +336,12 @@ public enum CodexUsageBreakdownSummarizer {
             period(payload: payload, kind: .currentWindow, firstDay: utcDay(start), lastDay: today,
                    bucketId: weeklyBucketID, windowStart: start)
         }
+        // A copy whose range ends before today (UTC) lacks today's row.
+        let outdated = CodexUsageBreakdownParser.isDay(payload.endDate) && payload.endDate < today
         return QuotaUsageBreakdown(
             units: payload.units,
             fetchedAt: fetchedAt,
-            isStale: isStale,
+            isStale: isStale || outdated,
             currentWindow: window,
             last7Days: period(payload: payload, kind: .lastDays, firstDay: utcDay(now.addingTimeInterval(-6 * 86_400)), lastDay: today),
             last30Days: period(payload: payload, kind: .lastDays, firstDay: utcDay(now.addingTimeInterval(-29 * 86_400)), lastDay: today)
@@ -389,27 +393,40 @@ public enum CodexUsageBreakdownSummarizer {
         let days = payload.days.filter { $0.date >= firstDay && $0.date <= lastDay }
 
         var features = Accumulator()
-        var attributedSurfaces = Accumulator()
-        var reportedSurfaces = Accumulator()
-        var models = Accumulator()
-        var attributedModels = Accumulator()
+        var surfaces = Accumulator()
+        var modelRows = Accumulator()
+        var anyCredits = false
+        var anyAttributedModel = false
         for day in days {
             for row in day.attribution {
                 features.add(CodexUsageGrouping.feature(threadSource: row.threadSource), row.threadSource, row.value)
-                attributedSurfaces.add(CodexUsageGrouping.surface(row.surface), row.surface, row.value)
-                attributedModels.add(UsageModelNaming.canonicalDisplayName(row.model), row.model, row.value)
             }
-            for (surface, value) in day.surfaceValues {
-                reportedSurfaces.add(CodexUsageGrouping.surface(surface), surface, value)
+            // The fallback is per day: a day that carries the service's own
+            // surface totals uses them, a day that does not uses its
+            // attribution rows — so no day drops out of the split.
+            if day.surfaceValues.values.contains(where: { $0 > 0 }) {
+                for (surface, value) in day.surfaceValues {
+                    surfaces.add(CodexUsageGrouping.surface(surface), surface, value)
+                }
+            } else {
+                for row in day.attribution {
+                    surfaces.add(CodexUsageGrouping.surface(row.surface), row.surface, row.value)
+                }
             }
-            for model in day.models {
-                models.add(CodexUsageGrouping.model(model.model, speed: model.speed), "\(model.model)/\(model.speed)", model.credits)
+            // Models likewise: credits where the day lists them, else the
+            // attribution rows' model.
+            if !day.models.isEmpty {
+                anyCredits = true
+                for model in day.models {
+                    modelRows.add(CodexUsageGrouping.model(model.model, speed: model.speed), "\(model.model)/\(model.speed)", model.credits)
+                }
+            } else if !day.attribution.isEmpty {
+                anyAttributedModel = true
+                for row in day.attribution {
+                    modelRows.add(UsageModelNaming.canonicalDisplayName(row.model), row.model, row.value)
+                }
             }
         }
-        // The per-day surface totals are the service's own; the attribution
-        // rows are the fallback when a day did not carry them.
-        let surfaces = reportedSurfaces.total > 0 ? reportedSurfaces : attributedSurfaces
-        let modelRows = models.total > 0 ? models : attributedModels
         return QuotaUsageBreakdown.Period(
             kind: kind,
             bucketId: bucketId,
@@ -421,7 +438,10 @@ public enum CodexUsageBreakdownSummarizer {
             features: features.rows(),
             surfaces: surfaces.rows(),
             models: modelRows.rows(),
-            modelUnits: models.total > 0 ? "credits" : (modelRows.total > 0 ? payload.units : nil)
+            // Mixed only when some days list credits and others do not.
+            modelUnits: modelRows.total <= 0 ? nil
+                : anyCredits && anyAttributedModel ? "mixed"
+                : anyCredits ? "credits" : payload.units
         )
     }
 
@@ -479,6 +499,15 @@ public enum CodexUsageBreakdownSummarizer {
         let parts = day.split(separator: "-").compactMap { Int($0) }
         guard parts.count == 3 else { return nil }
         return utcCalendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2], hour: 12))
+    }
+
+    /// "Nov 24 – Nov 30" in the app's language, the days as the service
+    /// counted them: formatted in UTC, so no local zone moves a bound.
+    public static func displayRange(firstDay: String, lastDay: String) -> String {
+        let formatter = AppLocale.dateFormatter(template: "MMMd", timeZone: utcCalendar.timeZone)
+        guard let first = noonUTC(of: firstDay) else { return firstDay }
+        guard firstDay != lastDay, let last = noonUTC(of: lastDay) else { return formatter.string(from: first) }
+        return "\(formatter.string(from: first)) – \(formatter.string(from: last))"
     }
 
     static func dayCount(from first: String, to last: String) -> Int {
