@@ -297,18 +297,20 @@ public actor AgentLibraryService {
     }
 
     struct MCPFile {
+        let target: AgentLibraryTarget
         let snapshot: AgentLibraryFileSnapshot
         let entries: [String: [String: AgentLibraryValue]]
-        let json: [String: AgentLibraryValue]?
+        let json: AgentLibraryJSONText?
         let toml: AgentLibraryTOML?
+        /// The file with only `name`'s entry added, changed or removed; every
+        /// other byte stays (`AgentLibraryJSONText`, `AgentLibraryTOML`).
         func replacing(_ name: String, fields: [String: AgentLibraryValue]?) throws -> Data {
-            if let toml { return try toml.replacing(name, fields: fields) }
-            var root = json ?? [:]
+            if let toml { return try toml.replacing(name, fields: fields, multilineArrays: target == .grok) }
+            var root = json?.value ?? [:]
             var servers = entries.mapValues(AgentLibraryValue.object)
             if let fields { servers[name] = .object(fields) } else { servers.removeValue(forKey: name) }
             root["mcpServers"] = .object(servers)
-            let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-            return try encoder.encode(root) + Data("\n".utf8)
+            return try json?.patched(root) ?? AgentLibraryJSONText.render(root)
         }
     }
     func mcpFile(_ target: AgentLibraryTarget, expectedRevision: String? = nil) throws -> MCPFile {
@@ -316,15 +318,10 @@ public actor AgentLibraryService {
             ?? files.snapshot(target.mcpRelativePath)
         if target.isTOML {
             let toml = try AgentLibraryTOML(snapshot.data, arrayTables: target.tomlArrayTables)
-            return .init(snapshot: snapshot, entries: toml.entries, json: nil, toml: toml)
+            return .init(target: target, snapshot: snapshot, entries: toml.entries, json: nil, toml: toml)
         }
-        let root: [String: AgentLibraryValue]
-        if let data = snapshot.data {
-            guard let decoded = try? JSONDecoder().decode([String: AgentLibraryValue].self, from: data) else {
-                throw AgentLibraryError.invalidDocument
-            }
-            root = decoded
-        } else { root = [:] }
+        let text = try snapshot.data.map { try AgentLibraryJSONText($0, allowComments: target.allowsJSONComments) }
+        let root = text?.value ?? [:]
         var entries: [String: [String: AgentLibraryValue]] = [:]
         if let servers = root["mcpServers"] {
             guard let object = servers.object else { throw AgentLibraryError.invalidDocument }
@@ -333,7 +330,7 @@ public actor AgentLibraryService {
                 entries[name] = fields
             }
         }
-        return .init(snapshot: snapshot, entries: entries, json: root, toml: nil)
+        return .init(target: target, snapshot: snapshot, entries: entries, json: text, toml: nil)
     }
 
     static let commonKeys: Set<String> = ["type", "transport", "command", "args", "env", "url", "httpUrl", "serverUrl",
@@ -483,7 +480,11 @@ public actor AgentLibraryService {
         fields.merge(encoded.extra) { _, new in new }
         if definition.transport == .stdio {
             fields["command"] = .string(definition.command!)
-            fields["args"] = .array(definition.args.map(AgentLibraryValue.string))
+            // Every target reads a missing `args` as none: written only when
+            // there are some or the entry already spells it out.
+            if !definition.args.isEmpty || existing?["args"] != nil {
+                fields["args"] = .array(definition.args.map(AgentLibraryValue.string))
+            }
             if !encoded.environment.isEmpty { fields["env"] = .object(encoded.environment.mapValues(AgentLibraryValue.string)) }
             // Gemini CLI: `type` is one of its own keys, so an in-place save
             // keeps a user's explicit `type = "stdio"`.
@@ -497,7 +498,14 @@ public actor AgentLibraryService {
             if keepGeminiType { fields["type"] = .string(definition.transport.rawValue) }
             if !encoded.headers.isEmpty { fields[target.headerKey] = .object(encoded.headers.mapValues(AgentLibraryValue.string)) }
         }
-        if target == .claude || ((target == .cursor || target == .grok) && definition.transport == .sse) {
+        // `type` only where the agent needs it to tell the transport: Claude
+        // Code reads an entry without one as stdio, Grok and Cursor a `url`
+        // without one as Streamable HTTP. A `type` the user's entry already
+        // has, saying the same transport, stays.
+        let needsType = (target == .claude && definition.transport != .stdio)
+            || ((target == .cursor || target == .grok) && definition.transport == .sse)
+        if [.claude, .cursor, .grok].contains(target),
+           needsType || existing?["type"]?.string == definition.transport.rawValue {
             fields["type"] = .string(definition.transport.rawValue)
         }
         let kept = existing?["transport"]
@@ -506,8 +514,9 @@ public actor AgentLibraryService {
             fields["transport"] = definition.transport == .stdio ? .string("stdio")
                 : kept == .string("http") ? .string("http") : .string("streamable-http")
         } else if target == .muse {
+            // Muse reads an entry without `transport` as stdio; only HTTP needs it.
             if definition.transport != .stdio { fields["transport"] = .string("streamable_http") }
-            else if existing == nil || kept != nil { fields["transport"] = .string("stdio") }
+            else if kept != nil { fields["transport"] = .string("stdio") }
         }
         return fields
     }

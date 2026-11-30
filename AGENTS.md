@@ -1455,7 +1455,18 @@ capture against § 8 before committing it — a screenshot is source content.
   `targetBusy` rather than writing anyway. The Library inventories these locations
   without writing them. Explicit edits and selected-target sharing re-read
   revisions, preserve unrelated configuration, and make private backups under
-  `~/.vibebar/agent_library/`. MCP discovery and sharing do not start servers
+  `~/.vibebar/agent_library/`. Every such write changes only the entry it
+  means to change and never re-serialises the file: JSON targets and hook
+  files go through `AgentLibraryJSONText`, which edits the original text
+  (other members, key order, indentation, number and string spellings,
+  comments where Gemini CLI reads them, BOM, CRLF and a missing final
+  newline stay; an equal value writes nothing; add-then-remove restores the
+  bytes; the result must decode to exactly the intended document), and TOML
+  targets through `AgentLibraryTOML`, which edits only the touched lines and
+  adds new keys and tables the way the agent writes them (bare keys, its key
+  order, `[…env]` sub-tables). Only keys the target needs are added (no
+  `type` for a Claude stdio entry, no Muse stdio `transport`, no empty
+  `args`). MCP discovery and sharing do not start servers
   or make network requests. Inventory excludes credential values; only an
   explicit single-server edit reads the editable definition into the form.
   A shared MCP target is updated only while its content still matches the

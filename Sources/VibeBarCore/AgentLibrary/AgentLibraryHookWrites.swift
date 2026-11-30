@@ -544,6 +544,8 @@ extension AgentLibraryService {
     struct HookFile {
         let snapshot: AgentLibraryFileSnapshot
         var root: [String: AgentLibraryValue]
+        /// The file as read, which a write changes only where `root` now differs.
+        var text: AgentLibraryJSONText?
         func list(_ event: String) -> [AgentLibraryValue]? {
             guard case .array(let list)? = root["hooks"]?.object?[event] else { return nil }
             return list
@@ -567,18 +569,17 @@ extension AgentLibraryService {
             var root = root
             // A new Cursor file needs the version Cursor validates.
             if format.flat && snapshot.data == nil { root["version"] = .integer(1) }
-            let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-            return try encoder.encode(root) + Data("\n".utf8)
+            return try text?.patched(root) ?? AgentLibraryJSONText.render(root)
         }
     }
 
     func hookFile(_ format: AgentHookFormat, expectedRevision: String? = nil) throws -> HookFile {
         let snapshot = try expectedRevision.map { try files.guarded(format.relativePath, revision: $0) }
             ?? files.snapshot(format.relativePath)
-        guard let data = snapshot.data else { return .init(snapshot: snapshot, root: [:]) }
-        guard let root = try? JSONDecoder().decode([String: AgentLibraryValue].self, from: data) else {
-            throw AgentLibraryError.invalidDocument
-        }
+        guard let data = snapshot.data else { return .init(snapshot: snapshot, root: [:], text: nil) }
+        // Claude Code, Codex and cursor-agent read these files as strict JSON.
+        let text = try AgentLibraryJSONText(data, allowComments: false)
+        let root = text.value
         if let hooks = root["hooks"] {
             guard let events = hooks.object else { throw AgentLibraryError.invalidDocument }
             for value in events.values { guard case .array = value else { throw AgentLibraryError.invalidDocument } }
@@ -591,7 +592,7 @@ extension AgentLibraryService {
             default: throw AgentLibraryError.invalidDocument
             }
         }
-        return .init(snapshot: snapshot, root: root)
+        return .init(snapshot: snapshot, root: root, text: text)
     }
 
     /// Keys of Codex's `[hooks.state."<file>:<event>:<group>:<handler>"]`

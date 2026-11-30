@@ -24,6 +24,23 @@ final class MemoryController: ObservableObject {
     @Published private(set) var previewMissing = false
     @Published var message: String?
 
+    // Browse (every note, grouped by hub). The summary comes first; a
+    // group's rows only once it is expanded.
+    @Published private(set) var browseSummary: MemoryBrowseSummary?
+    /// Open groups, their rows and the requests in flight
+    /// (`MemoryBrowseOutline`, tested in Core).
+    @Published private(set) var browseOutline = MemoryBrowseOutline()
+    var browseFilter: MemoryBrowseFilter { browseOutline.filter }
+    var browsePages: [MemoryBrowseGroupID: MemoryBrowsePage] { browseOutline.pages }
+    @Published private(set) var browseOpenSections: Set<MemoryBrowseSection> = [.main]
+    /// Demo mode only (`DemoPresenter`): open Browse, expand the first
+    /// groups and select a note, so a capture shows the populated view.
+    @Published private(set) var demoBrowseRequested = false
+    /// A selection the page should adopt (demo mode only).
+    @Published private(set) var demoSelection: String?
+    private var demoBrowseOutlineMode = false
+    private var demoBrowseExpandedOnce = false
+
     private let settingsStore: SettingsStore
     /// The engine's model seams (`docs/memory-engine.md` § 14): the model
     /// layer's judge, which answers with `MemoryRuleJudge` whenever the
@@ -46,6 +63,11 @@ final class MemoryController: ObservableObject {
     /// Only the latest search may publish, even one that slipped past its
     /// cancellation check.
     private var searchRequests = MemoryLatestRequest()
+    private var browseActive = false
+    private var browseTask: Task<Void, Never>?
+    private var browseRequests = MemoryLatestRequest()
+    /// A filtered list at most this long opens every matching group.
+    private static let browseAutoExpandLimit = 300
     /// Settings as last applied, read by the MCP closure without a hop.
     private var settings: MemorySettings
 
@@ -196,6 +218,10 @@ final class MemoryController: ObservableObject {
         preview = nil
         previewID = nil
         previewMissing = false
+        browseTask?.cancel()
+        browseRequests.invalidate()
+        browseSummary = nil
+        browseOutline = MemoryBrowseOutline(filter: browseOutline.filter)
     }
 
     private func syncIndexing() {
@@ -226,10 +252,13 @@ final class MemoryController: ObservableObject {
 
     private func show(_ text: String) { message = text }
 
-    /// Only the current engine's overview is shown.
+    /// Only the current engine's overview is shown. The index may have
+    /// moved with it, so an open Browse view asks again (a cached answer
+    /// when it did not).
     private func publish(_ overview: MemoryOverview, generation: UInt64) {
         guard lifecycle.isCurrent(generation) else { return }
         if self.overview != overview { self.overview = overview }
+        if browseActive { refreshBrowse() }
     }
 
     private func finishIndexing(
@@ -339,6 +368,152 @@ final class MemoryController: ObservableObject {
             guard !Task.isCancelled else { return }
             await self?.publishPreview(result, id: id, ticket: ticket, generation: generation)
         }
+    }
+
+    // MARK: Browse
+
+    /// The Browse view appeared or went away. Nothing is read while it is
+    /// not shown.
+    func setBrowsing(_ active: Bool) {
+        guard browseActive != active else { return }
+        browseActive = active
+        if active {
+            refreshBrowse()
+        } else {
+            browseTask?.cancel()
+            browseRequests.invalidate()
+        }
+    }
+
+    /// A new filter. Typing is debounced; a menu pick is not.
+    func setBrowseFilter(_ filter: MemoryBrowseFilter) {
+        guard filter != browseOutline.filter else { return }
+        let typed = filter.text != browseOutline.filter.text
+        browseOutline.setFilter(filter)
+        refreshBrowse(debounce: typed)
+    }
+
+    func isBrowseGroupExpanded(_ id: MemoryBrowseGroupID) -> Bool {
+        browseOutline.isOpen(id)
+    }
+
+    func toggleBrowseGroup(_ id: MemoryBrowseGroupID) {
+        fetchBrowseRows(browseOutline.toggle(id))
+    }
+
+    func showMoreBrowseRows(_ id: MemoryBrowseGroupID) {
+        fetchBrowseRows(browseOutline.showMore(id))
+    }
+
+    func toggleBrowseSection(_ section: MemoryBrowseSection) {
+        if browseOpenSections.contains(section) {
+            browseOpenSections.remove(section)
+        } else {
+            browseOpenSections.insert(section)
+            // Cold folders are catalogued only now; a domain's headings are
+            // already in the summary, but a short filter opens its groups.
+            refreshBrowse()
+        }
+    }
+
+    /// The summary, in a detached task; only the latest may publish. Rows
+    /// are asked for once it is adopted, from the outline as it is then, so
+    /// a group opened while the summary was in flight is included.
+    private func refreshBrowse(debounce: Bool = false) {
+        guard let engine, browseActive else { return }
+        browseTask?.cancel()
+        let ticket = browseRequests.begin()
+        let generation = lifecycle.generation
+        let filter = browseOutline.filter
+        let openSections = browseOpenSections
+        browseTask = Task.detached(priority: .userInitiated) { [weak self] in
+            if debounce {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                guard !Task.isCancelled else { return }
+            }
+            let summary = await engine.browseSummary(filter: filter, includeCold: openSections.contains(.cold))
+            guard !Task.isCancelled else { return }
+            await self?.publishBrowse(summary, ticket: ticket, generation: generation)
+        }
+    }
+
+    private func publishBrowse(_ summary: MemoryBrowseSummary, ticket: UInt64, generation: UInt64) {
+        guard lifecycle.isCurrent(generation), browseRequests.accepts(ticket),
+              summary.filter == browseOutline.filter else { return }
+        if browseSummary != summary { browseSummary = summary }
+        var auto: Set<MemoryBrowseGroupID> = []
+        if !summary.filter.needle.isEmpty, summary.shown <= Self.browseAutoExpandLimit {
+            auto = Set(summary.sections.filter { browseOpenSections.contains($0.section) }.flatMap { $0.groups.map(\.id) })
+        }
+        var requests = browseOutline.applySummary(summary, autoExpand: auto)
+        if demoBrowseRequested { requests += demoBrowseStep(summary) }
+        fetchBrowseRows(requests)
+    }
+
+    /// Rows for the given requests, in one engine call. Each answer is kept
+    /// only if it is still its group's latest request (`MemoryBrowseOutline`).
+    private func fetchBrowseRows(_ requests: [MemoryBrowseOutline.Request]) {
+        guard !requests.isEmpty else { return }
+        guard let engine, browseActive else {
+            for request in requests { browseOutline.abandon(request) }
+            return
+        }
+        let generation = lifecycle.generation
+        let filter = browseOutline.filter
+        var limits: [MemoryBrowseGroupID: Int] = [:]
+        for request in requests { limits[request.group] = request.limit }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let pages = await engine.browseRows(limits, filter: filter)
+            await self?.publishBrowseRows(pages, requests: requests, generation: generation)
+        }
+    }
+
+    private func publishBrowseRows(
+        _ pages: [MemoryBrowseGroupID: MemoryBrowsePage],
+        requests: [MemoryBrowseOutline.Request],
+        generation: UInt64
+    ) {
+        guard lifecycle.isCurrent(generation) else { return }
+        var outline = browseOutline
+        for request in requests {
+            guard let page = pages[request.group] else {
+                outline.abandon(request)
+                continue
+            }
+            outline.accept(page, for: request)
+        }
+        if outline != browseOutline { browseOutline = outline }
+        if demoBrowseRequested, !demoBrowseOutlineMode, demoSelection == nil,
+           let row = outline.pages.values.sorted(by: { $0.group.key < $1.group.key }).first?.rows.dropFirst().first {
+            demoSelection = row.handle
+            loadPreview(id: row.handle)
+        }
+    }
+
+    /// Demo mode: one step towards the requested capture. Outline opens
+    /// every section the summary has, once; the default opens the first two
+    /// hub groups, once. Never asks for another summary unless a section
+    /// was actually opened, so it cannot loop.
+    private func demoBrowseStep(_ summary: MemoryBrowseSummary) -> [MemoryBrowseOutline.Request] {
+        if demoBrowseOutlineMode {
+            let missing = Set(summary.sections.map(\.section)).subtracting(browseOpenSections)
+            guard !missing.isEmpty else { return [] }
+            browseOpenSections.formUnion(missing)
+            refreshBrowse()
+            return []
+        }
+        guard !demoBrowseExpandedOnce else { return [] }
+        demoBrowseExpandedOnce = true
+        let first = summary.sections.first { $0.section == .main }?.groups.filter { $0.kind == .hub }.prefix(2) ?? []
+        return first.flatMap { browseOutline.toggle($0.id) }
+    }
+
+    /// `outline`: every section open and no group expanded, instead of
+    /// the first two groups expanded with a note selected.
+    func requestDemoBrowse(outline: Bool = false) {
+        guard DemoMode.isEnabled else { return }
+        demoBrowseOutlineMode = outline
+        demoBrowseRequested = true
     }
 
     func openInObsidian(_ link: String) {

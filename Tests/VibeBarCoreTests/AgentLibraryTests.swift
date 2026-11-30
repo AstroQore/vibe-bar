@@ -201,7 +201,7 @@ final class AgentLibraryTests: XCTestCase {
         let result = try await service.shareMCPDefinition(source: .grok, name: "server",
                                                           sourceRevision: revision(.grok), targets: [.codex: "missing"])
         XCTAssertTrue(result.problems.isEmpty)
-        XCTAssertTrue(try text(".codex/config.toml").contains(#""startup_timeout_sec" = 30"#))
+        XCTAssertTrue(try text(".codex/config.toml").contains(#"startup_timeout_sec = 30"#))
         XCTAssertFalse(try text(".codex/config.toml").contains("30.0"))
         try write(".grok/config.toml", #"""
         [mcp_servers.disabled]
@@ -214,7 +214,7 @@ final class AgentLibraryTests: XCTestCase {
         let supported = try await service.shareMCPDefinition(source: .grok, name: "disabled",
                                                              sourceRevision: revision(.grok), targets: [.codex: revision(.codex)])
         XCTAssertTrue(supported.problems.isEmpty)
-        XCTAssertTrue(try text(".codex/config.toml").contains(#""enabled" = false"#))
+        XCTAssertTrue(try text(".codex/config.toml").contains(#"enabled = false"#))
     }
 
     func testSameNameSharingIsAConflictAndEqualDefinitionsAreNoOp() async throws {

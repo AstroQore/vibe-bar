@@ -83,7 +83,10 @@ final class WorkbenchWindowController: NSObject {
             // home; a capture run must neither read nor move the user's
             // Workbench. A fixed, centred frame also keeps every screenshot
             // the same size.
-            win.setContentSize(NSSize(width: 1440, height: 900))
+            // `VIBEBAR_DEMO_WORKBENCH_SIZE=min` captures the narrowest
+            // layout the window allows.
+            let minimum = ProcessInfo.processInfo.environment["VIBEBAR_DEMO_WORKBENCH_SIZE"] == "min"
+            win.setContentSize(minimum ? win.minSize : NSSize(width: 1440, height: 900))
             if let screen = DemoPresenter.targetScreen {
                 let visible = screen.visibleFrame
                 let size = win.frame.size

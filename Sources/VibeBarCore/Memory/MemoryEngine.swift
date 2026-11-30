@@ -148,6 +148,11 @@ public actor MemoryEngine {
     /// the index between passes instead of under its own feet.
     private var rebuildRequested = false
     var writeTail: Task<Void, Never>?
+    /// Counts index files swapped in by `replaceIndexFile`: with the index's
+    /// own `revision`, it names the index state a browse answer is for.
+    private(set) var indexEpoch: UInt64 = 0
+    /// The Workbench browse catalogs (`MemoryBrowse.swift`), per revision.
+    var browseCache = MemoryBrowseCache()
 
     public enum OpenError: Error, LocalizedError {
         case vaultNotReady(String)
@@ -423,11 +428,14 @@ public actor MemoryEngine {
         let url = directory.appendingPathComponent("index.sqlite3")
         // Swap in a throwaway handle first so the old file can be removed.
         let scratch = directory.appendingPathComponent("\(Self.swapFilePrefix)\(UUID().uuidString).sqlite3")
+        indexEpoch &+= 1
+        browseCache = MemoryBrowseCache()
         if let placeholder = MemoryIndexDatabase(url: scratch) { index = placeholder }
         for suffix in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: url.path + suffix) }
         // Should the fresh index fail to open, the placeholder stays in use
         // and the next launch clears it.
         guard let fresh = MemoryIndexDatabase(url: url) else { return }
+        indexEpoch &+= 1
         index = fresh
         Self.removeSwapLeftovers(in: directory)
     }

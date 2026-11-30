@@ -33,6 +33,10 @@ final class FileChangeWatcherTests: XCTestCase {
     func testReportsAnAtomicReplace() throws {
         try writeAtomically("{}")
         let changed = expectation(description: "change reported")
+        // One atomic replace can surface as two callbacks when the runner is
+        // slow enough for the 20 ms debounce to split it; the second (even one
+        // landing after this test returns) must not abort the whole run.
+        changed.assertForOverFulfill = false
         let watcher = watcher { changed.fulfill() }
         watcher.start()
         defer { watcher.stop() }

@@ -104,11 +104,62 @@ Standard fields are edited through `command`, `args`, `environment`,
 being converted through Double. Unrecognized TOML expressions are opaque:
 same-target edits preserve them; changing or migrating them is refused.
 
-The preserving TOML editor regenerates only assignments in the selected
-server's table group. Other tables, comments and multiline global
-instructions remain unchanged. It does not pretend to be a complete TOML
-implementation: ambiguous tables, unsupported MCP inline-table layouts,
-unsupported expressions and malformed selected definitions return errors.
+### Minimal writes
+
+Every write to an agent's configuration changes only the entry it means to
+change; the file is never re-serialised.
+
+- **JSON** (`AgentLibraryJSONText`, used for every MCP JSON target and the
+  three hook files). The editor diffs the value the Library wants against
+  the value the file holds and edits the original text: a changed value is
+  replaced in place (recursively, so inside an entry the user's key order,
+  spacing and the keys the Library does not own stay, and only differing
+  values move); a removed member goes with its own line(s) and a comment
+  after it on its last line, and the comma before it is tidied; a new
+  member is appended after the last one with that member's indentation, the
+  file's line ending, indentation step and `:` spacing (one line for a
+  file written on one line), and an empty object gets the file's next
+  indentation level. A missing path becomes one new member on the nearest
+  existing object. Number and string spellings, escapes (a file that keeps
+  to ASCII gets `\u` escapes in new strings), a byte-order mark, CRLF
+  endings and a missing final newline are kept. A value equal to what the
+  file holds writes nothing, and removing a member that was appended gives
+  back the original bytes. The result is decoded again and must mean
+  exactly the desired document, or nothing is written. Comments are read
+  only where the agent reads them — Gemini CLI's `settings.json` (`//` and
+  `/* */`; it accepts no trailing comma) — and are an `invalidDocument`
+  everywhere else, as before. Foundation's decoder tolerates a trailing
+  comma, so such a file still lists, but a write to it is refused
+  (`invalidDocument`); so is an edit inside an object that repeats a key
+  (`ambiguousDefinition`). Limits: a comment on its own line above a
+  removed member stays; an object that becomes empty stays as `{}` (a
+  created `mcpServers` is not removed again); an empty object written
+  across lines (`{\n}`) comes back as `{}` after one add and remove.
+- **TOML** (`AgentLibraryTOML`). A changed value is replaced inside its own
+  line: the key as written, its indentation, the spacing around `=` and a
+  trailing comment stay. New keys go after the table's last assignment; a
+  new server goes after the last MCP table (or at the end of the file) with
+  a blank line before it, written the way the agent writes one: bare keys
+  where TOML allows, the agent's key order (`name`, `transport`, `command`,
+  `args`, `env`, … `url`, `type`, `bearer_token_env_var`, `http_headers`,
+  …, as `codex mcp add`, `grok mcp add` and Vibe's model write them), a map
+  of plain values as its own `[mcp_servers.<name>.env]` sub-table (Vibe:
+  `[mcp_servers.env]` after the element), and Grok's one-element-per-line
+  arrays. Removing a table takes its header, its assignments and the blank
+  line before it — not comments or tables after it — so adding a server and
+  removing it gives back the original bytes. A byte-order mark is kept;
+  CRLF is kept when every line break is CRLF; a file without a final
+  newline gets none.
+- **Only keys the agent needs.** Claude Code gets `type` only for HTTP and
+  SSE (it reads an entry without one as stdio), Cursor and Grok only for
+  SSE, Muse `transport` only for Streamable HTTP (it reads a missing one as
+  stdio), and no target gets an empty `args`; a `type`, `transport` or
+  `args` the user's entry already has stays.
+
+The TOML editor does not pretend to be a complete TOML implementation:
+ambiguous tables, unsupported MCP inline-table layouts, unsupported
+expressions and malformed selected definitions return errors. Other
+tables, comments and multiline global instructions remain unchanged.
 
 ## Mutations and sharing
 
@@ -261,7 +312,8 @@ Muse Code 1.4.25 (`muse mcp add --user` writes `mcpServers` in
 `~/.config/muse/settings.json`; the binary's `McpServerSettings` has
 `enabled`, `mode`, `transport` = `stdio` | `streamable_http`, `command`,
 `args`, `env`, `framing`, `url`, `headers`). A missing `transport` reads as
-stdio; a write sets it explicitly for new entries; SSE is refused. Muse-only
+stdio, so a write adds `transport` only for Streamable HTTP (and keeps one
+the entry already has); SSE is refused. Muse-only
 fields stay with Muse. Muse keeps a `.settings.json.lock` beside the file,
 but its locking protocol could not be confirmed, so no lock is taken: a
 Muse write is the usual re-read, revision check and atomic rename, and a
@@ -431,8 +483,10 @@ Claude Code and Codex get `{"hooks": [{"type": "command", "command", "timeout"?}
 `{"command", "timeout"?, "matcher"?}` (seconds — cursor-agent multiplies by
 1000), and a new Cursor file starts as `{"version": 1, "hooks": {…}}`. A
 Cursor file without a numeric `version` is already rejected by Cursor and is
-not repaired (`invalidDocument`). JSON files are re-encoded the way the
-other JSON targets are (sorted keys, pretty-printed, integers exact). Grok
+not repaired (`invalidDocument`). The hook files are edited like the MCP JSON
+targets (minimal writes, above): only the Library's entry is added,
+replaced or removed in the user's text, and withdrawing a share gives back
+the file's original bytes. Grok
 Build (`[[hooks.<Event>]]` tables in `config.toml`), Gemini CLI (not
 installed) and Antigravity (`hooks.json` named hooks) could not be checked
 against an installed copy and receive none.
@@ -601,6 +655,18 @@ Native contracts checked on 2026-09-30:
   Code 1.4.25 (`muse mcp --help`, binary settings fields), Grok Build 1.0.92
   (bundled user guide: `~/.grok/AGENTS.md`, `compat.claude.agents`) and
   Antigravity's bundled plugin skill.
+
+- Minimal writes, checked locally on 2026-11-30: `codex mcp add` (0.172.0)
+  and `grok mcp add` run against a throwaway home show the table shape the
+  TOML editor copies (bare keys; `command`, `args`, then an `env` /
+  `headers` sub-table; Grok's one-element-per-line arrays); `muse mcp add
+  --help` and Muse's bundled guide (`transport` defaults to `stdio`) for
+  Muse's optional `transport`. Magpie's `internal/edit` (`SetJSON` /
+  `DelJSON` over gjson offsets on a comment-blanked copy, `SetTOMLTable`)
+  was read as the reference for editing text in place; its code was not
+  copied. Unlike it, the Library appends a new member after the last one
+  rather than first, patches inside a changed entry instead of re-marshalling
+  the whole value, and keeps a server's TOML table instead of replacing it.
 
 No network handshake was performed. `AgentLibraryError` provides stable
 internal codes; the UI supplies localized copy. This Core patch changes no
