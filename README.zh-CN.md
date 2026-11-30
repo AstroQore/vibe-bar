@@ -633,9 +633,16 @@ Vibe Bar 是一个独立项目，也得益于 Coding Agent 开源社区分享的
   提供了参考，也是 Vibe Bar 识别现有跨 Agent Skill 布局时的互操作对象。
   它的用量统计页（带每请求速度与首字时延的请求日志、按供应商 / 模型的
   拆分）是 Workbench 用量页对标的参照。
-- [Magpie](https://github.com/yetone/magpie) 为 Workbench 的会话阅读页与
-  资源库的资源模型（来源、分配给哪些 Agent、每次改动的归属）提供了参考，
-  见 [docs/agent-library.md](docs/agent-library.md)。
+- [Magpie](https://github.com/yetone/magpie) 是 Workbench 在配额之外许多
+  部分的参考：会话阅读页与跨 Agent 的会话互转；资源库的资源模型（来源、
+  分配给哪些 Agent、每次改动的归属，包括 Hooks、受管指令块，以及 Agent
+  自带内容的只读清单）；写配置前遵守 Agent 自己的配置锁、为每个状态文件
+  保留一份上次可用副本的做法；MCP 会话工具以文本为主的输出形态；通过 MCP
+  向 Agent 提供共享记忆的思路；以及用量页的信息布局。见
+  [docs/agent-library.md](docs/agent-library.md) 与
+  [docs/memory-engine.md](docs/memory-engine.md)。Vibe Bar 以原生方式重新
+  实现了这些能力，并在必要处有所不同：记忆存放在用户绑定的 Obsidian
+  vault 里，也不经过任何中继转发。
 - [CodexBar 兼容性说明](docs/CODEXBAR-COMPATIBILITY.md) 记录了 provider 迁移边界、
   只读 bridge，以及它的 CLI 到底负责什么。
 - [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) 及其生态帮助我们
