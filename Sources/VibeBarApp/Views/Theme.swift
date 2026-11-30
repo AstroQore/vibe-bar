@@ -365,6 +365,9 @@ enum Theme {
         case .ollama:      return Color(red: 0.18, green: 0.18, blue: 0.18)  // graphite
         case .openRouter:  return Color(red: 0.98, green: 0.62, blue: 0.16)  // orange
         case .warp:        return Color(red: 0.58, green: 0.55, blue: 0.71)  // warp violet-grey
+        // Not a provider: its rows are drawn with their harness's accent
+        // (`harnessAccent`); this neutral only fills the table.
+        case .noQuotaHarness: return Color.gray
         }
     }
 

@@ -75,9 +75,10 @@ final class QuotaNamingContractTests: XCTestCase {
         let document = try contract()
         let hierarchy = try XCTUnwrap(document["hierarchy"] as? [String: [String: String]])
 
-        XCTAssertEqual(hierarchy.count, ToolType.allCases.count,
-                       "every tool needs a place on the quota axis")
-        for tool in ToolType.allCases {
+        XCTAssertEqual(hierarchy.count, ToolType.quotaProviderCases.count,
+                       "every quota tool needs a place on the quota axis")
+        XCTAssertNil(hierarchy[ToolType.noQuotaHarness.rawValue], "the no-quota ledger identity is not a provider")
+        for tool in ToolType.quotaProviderCases {
             let entry = try XCTUnwrap(hierarchy[tool.rawValue], "no hierarchy for \(tool.rawValue)")
             XCTAssertEqual(entry["company"], tool.hierarchy.vendor)
             XCTAssertEqual(entry["subProvider"], tool.hierarchy.product)

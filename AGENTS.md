@@ -1967,10 +1967,10 @@ display names). The mapping from a harness onto the quota axis —
 | Muse          | Meta AI    | `~/Library/Caches/ConversationCache/hatch-*.json` (Muse.app) — sessions only; the UUID-named files beside them are Meta AI.app's |
 | Devin         | Cognition  | `~/.local/share/devin/cli/sessions.db` — one database for every session of the `devin` CLI and the Devin app |
 | Mistral Vibe  | Mistral AI | `~/.vibe/logs/session/session_<utc>_<id8>/{meta.json,messages.jsonl}`, sub-agents under `agents/`; Vibe 3.1's unified store `~/.vibe/logs/session/unified/<id>/` (sessions only — the cost scan still reads the legacy `meta.json` totals) |
-| DeepSeek Harness | DeepSeek (session-only) | `~/.dsh/sessions/<cwd>/<id>/session[.v<N>].jsonl[.zstd]` (`dsh` CLI and app) |
-| OpenCode      | OpenCode (session-only) | `~/.local/share/opencode/opencode.db`, one row per session |
-| WorkBuddy     | Tencent (session-only) | `~/.workbuddy{,-ai}/workbuddy.db` rows and `projects/**/<id>.jsonl` logs |
-| CodeBuddy Code | Tencent (session-only) | `~/.codebuddy/projects/**/<id>.jsonl` (same `WorkBuddySessionAdapter`) |
+| DeepSeek Harness | DeepSeek (no tracked quota) | `~/.dsh/sessions/<cwd>/<id>/session[.v<N>].jsonl[.zstd]` (`dsh` CLI and app) |
+| OpenCode      | OpenCode (no tracked quota) | `~/.local/share/opencode/opencode.db`, one row per session |
+| WorkBuddy     | Tencent (no tracked quota) | `~/.workbuddy{,-ai}/workbuddy.db` rows and `projects/**/<id>.jsonl` logs |
+| CodeBuddy Code | Tencent (no tracked quota) | `~/.codebuddy/projects/**/<id>.jsonl` (same `WorkBuddySessionAdapter`) |
 
 Consequences worth stating out loud:
 
@@ -2008,18 +2008,37 @@ Sessions page; "Delete" is § 5's read-only rule.
 | Muse Code     | ✅ `model_completed.model`         | ✅ local logs, API rates  | ✅ `MuseSessionAdapter`, read-only | ❌ the CLI indexes and locks it |
 | Muse          | ❌ never recorded locally          | ❌ no tokens in the cache | ✅ `MuseAgentSessionAdapter`, read-only | ❌ the app's own cache |
 | Devin         | ✅ `metadata.generation_model`     | ✅ per response, by model | ✅ `DevinSessionAdapter`, read-only | ❌ rows in another app's live database |
-| Mistral Vibe  | ⚠️ the session's last model only   | ⚠️ per session (no per-turn usage in the log), dated at its start, API rates; unified-store sessions not costed yet | ✅ `MistralVibeSessionAdapter` (legacy + unified), read-only | ❌ |
-| DeepSeek Harness | ✅ the reply's own response     | ❌ not scanned (kit reports per-reply tokens) | ✅ `DeepSeekHarnessSessionAdapter`, read-only | ❌ a running `dsh` holds `session.lock` |
-| OpenCode      | ✅ per message                     | ❌ not scanned (kit reports per-message tokens) | ✅ `OpenCodeSessionAdapter`, read-only | ❌ rows in a live database |
-| WorkBuddy / CodeBuddy Code | ⚠️ logs only, mapping unverified | ❌ not scanned (kit reports log tokens) | ✅ `WorkBuddySessionAdapter`, read-only | ❌ |
+| Mistral Vibe  | ⚠️ the session's last model only   | ⚠️ per session (no per-turn usage in the log), dated at its start, API rates; a unified-store session (`unified/<id>`) is its own source, replacing its legacy copy, and stays unpriced without a model id | ✅ `MistralVibeSessionAdapter` (legacy + unified), read-only | ❌ |
+| DeepSeek Harness | ✅ the reply's own response     | ✅ per reply (kit `tokenUsage`), priced by model | ✅ `DeepSeekHarnessSessionAdapter`, read-only | ❌ a running `dsh` holds `session.lock` |
+| OpenCode      | ✅ per message                     | ✅ per message, priced by provider + model | ✅ `OpenCodeSessionAdapter`, read-only | ❌ rows in a live database |
+| WorkBuddy / CodeBuddy Code | ⚠️ logs only, mapping unverified | ⚠️ per reply from the logs, **not verified against real data**; implausible shapes skipped | ✅ `WorkBuddySessionAdapter`, read-only | ❌ |
 
-**Session-only harnesses.** DeepSeek Harness, OpenCode, WorkBuddy and
-CodeBuddy Code (agent-session-kit 0.14) have sessions and a maker but no
-`ToolType`: they run whatever model or plan the user points them at, so
-`Harness.quotaTool` is `nil` for them (`isSessionOnly`) and `company` with
-it. `companyName` still names the maker (DeepSeek, OpenCode, Tencent). They
-appear on the Sessions page and in `sessions.*`, never on a quota, usage or
-cost surface; the ledger's harness filter narrows them to no tool. Their mark
+**Harnesses without a tracked quota.** DeepSeek Harness, OpenCode, WorkBuddy
+and CodeBuddy Code (agent-session-kit 0.14) have sessions and a maker but no
+quota `ToolType`: they run whatever model or plan the user points them at, so
+`Harness.quotaTool` is `nil` for them (`hasQuota == false`) and `company`
+with it. `companyName` still names the maker (DeepSeek, OpenCode, Tencent).
+Their usage lives in the ledger under `ToolType.noQuotaHarness`
+(`Harness.ledgerTool`), which is **not a provider**: `isQuotaProvider` is
+false, so it is off `quotaProviderCases`, the Misc page, the dedicated
+cards, `costAwareProviders` (cost cards and `cost.*`), status pages, the
+MCP `tools` enum and `UsageProviderStat.mergedByCompany` (`groupBy:
+provider`, the company mix). Every usage surface — the Usage page, its
+filters, trend splits and rankings, `usage.*` — shows the rows under their
+harness names. `CostUsageScanner.scanNoQuotaHarnesses` reads them through
+the kit's `SessionUsageReporting.tokenUsage`, one ledger source per session
+(`noQuotaHarnessSourceKey`), with `scanCoverage`, `DiscoveryOutcome` (each
+existing root must list) and `noQuotaHarnessParserVersion`. A row's model is
+`<provider>/<model>` as the store recorded them
+(`noQuotaHarnessModelLabel`) and is priced by
+`CostUsagePricing.noQuotaHarnessPricing`: a first-party provider with a
+table is looked up there only, a first party without one (DeepSeek,
+MiniMax, Qwen, …) stays unpriced, a gateway prefix is peeled down to the
+model id's family; nothing else is priced. WorkBuddy's token mapping is
+unverified (no real session on the development machine): a reply whose raw
+`providerData.usage` does not add up (`workBuddyUsageIsPlausible`) is not
+counted. Cursor's agent transcripts carry no tokens and stay without usage.
+Their mark
 is OpenCode's own (`ProviderIcon-opencodego`) for OpenCode and an SF Symbol
 placeholder for the rest (`Harness.placeholderSystemImage`), tinted by
 `Theme.harnessAccent`. A child row the kit marks `subagent:<parent id>`
@@ -2923,7 +2942,12 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
   count, reported as `UsageSummaryMetrics.failedRequests` (detail rows
   plus the rollups' `failed` column, so folding keeps the count), and
   listed with `UsageQueryFilter.statuses` (`statuses` on the MCP usage
-  tools) — individually only inside the detail window. A pricing
+  tools) — individually only inside the detail window. `statuses` narrows
+  only the listed rows (`requestPage`, the export) and `failedRequests`
+  (0 when it leaves `failed` out); every total, breakdown and trend counts
+  the requests that did not fail whatever it says. The Usage page's "Failed
+  only" switch lists them, marked in red, and says how many more sit on
+  folded days (`UsageLedgerDashboardFacts.failed`, `Hero.failedRequests`). A pricing
   revision that prices a folded Mistral Vibe share moves its rollup by
   the same amount, so a later re-read subtracts what the rollup holds.
   `VIBEBAR_TEST_IGNORE_PRICING_CACHE=1` (debug builds) runs the tests as
@@ -2941,6 +2965,16 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
   Gemini CLI for a recent-day replacement on their first complete scan
   (Claude and Gemini now report `scanCoverage`; Claude's projects
   discovery feeds `DiscoveryOutcome` like the others).
+- **Third-batch markers.** Ledger: `codex_record_tier_v1` (a usage
+  record takes the tier its paired `token_count` named;
+  `codexParserVersion` 3) and the `usage_daily_rollups.cache_creation_1h`
+  column (added with the other columns after every table rebuild), which
+  keeps a folded Claude day's one-hour writes for a later repricing. Scan
+  cache: `noQuotaHarnessParserVersion` 1. A Mistral Vibe legacy session
+  whose id has a `unified/<id>` directory is skipped, and its old rows are
+  cleared once by an empty batch under `mistralVibeSupersededFingerprint`.
+  Remote: an AntiGravity fact's `output` (field 3) already includes its
+  `reasoning` and `tool` parts, so `RemoteUsageLedger` counts it once.
 - **Corrections of this release, and their markers.** Scan cache:
   `grokParserVersion` and `mistralVibeParserVersion` (both in the
   per-tool `parserVersion` slot) and `antigravityDBParserVersion` 4

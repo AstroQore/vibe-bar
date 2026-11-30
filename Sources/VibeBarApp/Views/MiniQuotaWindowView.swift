@@ -557,6 +557,7 @@ func providerTitle(for tool: ToolType) -> String {
     case .ollama:      return "OLLAMA"
     case .openRouter:  return "OPENROUTER"
     case .warp:        return "WARP"
+    case .noQuotaHarness: return "OTHER HARNESSES"
     }
 }
 

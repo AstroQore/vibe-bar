@@ -101,10 +101,13 @@ public enum MCPResourceCatalog {
             )
         }
         lines.append("")
-        lines.append("DeepSeek Harness, OpenCode, WorkBuddy and CodeBuddy Code are **session-only**")
-        lines.append("harnesses: `sessions.list`, `sessions.search` and `sessions.transcript` cover")
-        lines.append("them, but Vibe Bar tracks no quota, usage or cost for them, so they never")
-        lines.append("appear in `usage.*`, `cost.*` or `quota.*` answers.")
+        lines.append("DeepSeek Harness, OpenCode, WorkBuddy and CodeBuddy Code draw on **no tracked quota**:")
+        lines.append("they run whatever model the user configures. Their tokens and cost are in every")
+        lines.append("`usage.*` answer under their harness names (ledger tool `noQuotaHarness`, which is")
+        lines.append("not a provider), priced by the model each request names; a model no price list")
+        lines.append("knows stays unpriced. They never appear in `quota.*`, in `cost.*` (per-provider")
+        lines.append("cards) or in `groupBy: provider`. WorkBuddy's token mapping has not been verified")
+        lines.append("against real data; replies whose numbers do not add up are not counted.")
         lines.append("")
         lines.append("Consequences worth stating out loud:")
         lines.append("")
@@ -149,13 +152,14 @@ public enum MCPResourceCatalog {
             + "sand-client-persistence`; sessions only, no tokens"
         case .museCode:     return "`~/.local/share/muse/sessions/**/session.jsonl`; API-equivalent cost"
         case .devin:        return "`~/.local/share/devin/cli/sessions.db` (CLI and app share it); API-equivalent cost"
-        case .mistralVibe:  return "`~/.vibe/logs/session/*/meta.json` running totals; API-equivalent cost; "
-            + "Vibe 3.1's `~/.vibe/logs/session/unified` store is sessions only"
+        case .mistralVibe:  return "`~/.vibe/logs/session/*/meta.json` and Vibe 3.1's `~/.vibe/logs/session/unified/<id>` store, "
+            + "per-session running totals; API-equivalent cost (a unified session without a model id is unpriced)"
         case .museAgent:    return "`~/Library/Caches/ConversationCache/hatch-*.json` (Muse.app); sessions only, no tokens"
-        case .deepSeekHarness: return "`~/.dsh/sessions/<cwd>/<id>/session*.jsonl[.zstd]` (`dsh`); sessions only"
-        case .openCode:     return "`~/.local/share/opencode/opencode.db`; sessions only"
-        case .workBuddy:    return "WorkBuddy's `workbuddy.db` and `projects/**/<id>.jsonl` logs; sessions only"
-        case .codeBuddy:    return "`~/.codebuddy/projects/**/<id>.jsonl` (CodeBuddy Code); sessions only"
+        case .deepSeekHarness: return "`~/.dsh/sessions/<cwd>/<id>/session*.jsonl[.zstd]` (`dsh`); per reply, priced by model"
+        case .openCode:     return "`~/.local/share/opencode/opencode.db`; per message, priced by provider and model"
+        case .workBuddy:    return "WorkBuddy's `projects/**/<id>.jsonl` logs, per reply (mapping unverified); "
+            + "`workbuddy.db` rows are sessions only"
+        case .codeBuddy:    return "`~/.codebuddy/projects/**/<id>.jsonl` (CodeBuddy Code), per reply (mapping unverified)"
         }
     }
 
