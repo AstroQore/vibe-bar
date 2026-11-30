@@ -219,6 +219,7 @@ MIGRATED = [
     "Sources/VibeBarApp/Views/Workbench/LibraryHookViews.swift",
     "Sources/VibeBarApp/Views/Workbench/LibraryProvidedViews.swift",
     "Sources/VibeBarApp/Views/Workbench/MemoryPage.swift",
+    "Sources/VibeBarApp/Views/Workbench/MemoryBrowseViews.swift",
     "Sources/VibeBarApp/Views/Workbench/SessionInsightViews.swift",
     "Sources/VibeBarApp/Views/Workbench/SkillDiagnosticsSection.swift",
     "Sources/VibeBarApp/Views/ModelEndpointLabels.swift",

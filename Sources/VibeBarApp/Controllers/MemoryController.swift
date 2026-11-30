@@ -24,6 +24,26 @@ final class MemoryController: ObservableObject {
     @Published private(set) var previewMissing = false
     @Published var message: String?
 
+    // Browse (every note, grouped by hub). The summary comes first; a
+    // group's rows only once it is expanded.
+    @Published private(set) var browseSummary: MemoryBrowseSummary?
+    @Published private(set) var browsePages: [MemoryBrowseGroupID: MemoryBrowsePage] = [:]
+    @Published private(set) var browseFilter = MemoryBrowseFilter()
+    /// Groups the user opened.
+    @Published private(set) var browseExpanded: Set<MemoryBrowseGroupID> = []
+    /// Groups a short filtered list opens on its own, so a hit is never
+    /// hidden behind a fold. Recomputed with every summary.
+    @Published private(set) var browseAutoExpanded: Set<MemoryBrowseGroupID> = []
+    /// The main section starts open; a segregated domain and the cold
+    /// folders start closed, and the cold ones are not read until opened.
+    @Published private(set) var browseOpenSections: Set<MemoryBrowseSection> = [.main]
+    /// Demo mode only (`DemoPresenter`): open Browse, expand the first
+    /// groups and select a note, so a capture shows the populated view.
+    @Published private(set) var demoBrowseRequested = false
+    /// A selection the page should adopt (demo mode only).
+    @Published private(set) var demoSelection: String?
+    private var demoBrowseOverview = false
+
     private let settingsStore: SettingsStore
     /// The engine's model seams (`docs/memory-engine.md` § 14): the model
     /// layer's judge, which answers with `MemoryRuleJudge` whenever the
@@ -46,6 +66,13 @@ final class MemoryController: ObservableObject {
     /// Only the latest search may publish, even one that slipped past its
     /// cancellation check.
     private var searchRequests = MemoryLatestRequest()
+    private var browseActive = false
+    private var browseTask: Task<Void, Never>?
+    private var browseRequests = MemoryLatestRequest()
+    /// Rows asked for per expanded group ("Load more" raises it).
+    private var browseLimits: [MemoryBrowseGroupID: Int] = [:]
+    /// A filtered list at most this long opens every matching group.
+    private static let browseAutoExpandLimit = 300
     /// Settings as last applied, read by the MCP closure without a hop.
     private var settings: MemorySettings
 
@@ -196,6 +223,11 @@ final class MemoryController: ObservableObject {
         preview = nil
         previewID = nil
         previewMissing = false
+        browseTask?.cancel()
+        browseRequests.invalidate()
+        browseSummary = nil
+        browsePages = [:]
+        browseAutoExpanded = []
     }
 
     private func syncIndexing() {
@@ -226,10 +258,13 @@ final class MemoryController: ObservableObject {
 
     private func show(_ text: String) { message = text }
 
-    /// Only the current engine's overview is shown.
+    /// Only the current engine's overview is shown. The index may have
+    /// moved with it, so an open Browse view asks again (a cached answer
+    /// when it did not).
     private func publish(_ overview: MemoryOverview, generation: UInt64) {
         guard lifecycle.isCurrent(generation) else { return }
         if self.overview != overview { self.overview = overview }
+        if browseActive { refreshBrowse() }
     }
 
     private func finishIndexing(
@@ -338,6 +373,158 @@ final class MemoryController: ObservableObject {
             let result = await engine.read(handle: id, section: nil, maxChars: 20_000)
             guard !Task.isCancelled else { return }
             await self?.publishPreview(result, id: id, ticket: ticket, generation: generation)
+        }
+    }
+
+    // MARK: Browse
+
+    /// The Browse view appeared or went away. Nothing is read while it is
+    /// not shown.
+    func setBrowsing(_ active: Bool) {
+        guard browseActive != active else { return }
+        browseActive = active
+        if active {
+            refreshBrowse()
+        } else {
+            browseTask?.cancel()
+            browseRequests.invalidate()
+        }
+    }
+
+    /// A new filter. Typing is debounced; a menu pick is not.
+    func setBrowseFilter(_ filter: MemoryBrowseFilter) {
+        guard filter != browseFilter else { return }
+        let typed = filter.text != browseFilter.text
+        browseFilter = filter
+        refreshBrowse(debounce: typed)
+    }
+
+    func isBrowseGroupExpanded(_ id: MemoryBrowseGroupID) -> Bool {
+        browseExpanded.contains(id) || browseAutoExpanded.contains(id)
+    }
+
+    func toggleBrowseGroup(_ id: MemoryBrowseGroupID) {
+        if isBrowseGroupExpanded(id) {
+            browseExpanded.remove(id)
+            browseAutoExpanded.remove(id)
+            browseLimits[id] = nil
+            browsePages[id] = nil
+        } else {
+            browseExpanded.insert(id)
+            browseLimits[id] = MemoryEngine.browsePageSize
+            fetchBrowseRows([id])
+        }
+    }
+
+    func showMoreBrowseRows(_ id: MemoryBrowseGroupID) {
+        browseLimits[id, default: MemoryEngine.browsePageSize] += MemoryEngine.browsePageSize
+        fetchBrowseRows([id])
+    }
+
+    func toggleBrowseSection(_ section: MemoryBrowseSection) {
+        if browseOpenSections.contains(section) {
+            browseOpenSections.remove(section)
+        } else {
+            browseOpenSections.insert(section)
+            // Cold folders are catalogued only now; a domain's headings are
+            // already in the summary, but a short filter opens its groups.
+            refreshBrowse()
+        }
+    }
+
+    /// Summary first, then the rows of every open group, in one detached
+    /// task; only the latest may publish.
+    private func refreshBrowse(debounce: Bool = false) {
+        guard let engine, browseActive else { return }
+        browseTask?.cancel()
+        let ticket = browseRequests.begin()
+        let generation = lifecycle.generation
+        let filter = browseFilter
+        let openSections = browseOpenSections
+        let expanded = browseExpanded
+        let limits = browseLimits
+        let autoLimit = Self.browseAutoExpandLimit
+        browseTask = Task.detached(priority: .userInitiated) { [weak self] in
+            if debounce {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                guard !Task.isCancelled else { return }
+            }
+            let summary = await engine.browseSummary(filter: filter, includeCold: openSections.contains(.cold))
+            guard !Task.isCancelled else { return }
+            let present = Set(summary.sections.flatMap { $0.groups.map(\.id) })
+            var auto: Set<MemoryBrowseGroupID> = []
+            if !filter.needle.isEmpty, summary.shown <= autoLimit {
+                auto = present.filter { openSections.contains($0.section) }
+            }
+            var wanted: [MemoryBrowseGroupID: Int] = [:]
+            for id in expanded.union(auto) where present.contains(id) {
+                wanted[id] = limits[id] ?? MemoryEngine.browsePageSize
+            }
+            let pages = wanted.isEmpty ? [:] : await engine.browseRows(wanted, filter: filter)
+            guard !Task.isCancelled else { return }
+            await self?.publishBrowse(summary, pages: pages, auto: auto, ticket: ticket, generation: generation)
+        }
+    }
+
+    private func publishBrowse(
+        _ summary: MemoryBrowseSummary,
+        pages: [MemoryBrowseGroupID: MemoryBrowsePage],
+        auto: Set<MemoryBrowseGroupID>,
+        ticket: UInt64,
+        generation: UInt64
+    ) {
+        guard lifecycle.isCurrent(generation), browseRequests.accepts(ticket), summary.filter == browseFilter else { return }
+        if browseSummary != summary { browseSummary = summary }
+        if browseAutoExpanded != auto { browseAutoExpanded = auto }
+        // Pages of groups no longer open are dropped with the rest.
+        let open = browseExpanded.union(auto)
+        let kept = pages.filter { open.contains($0.key) }
+        if browsePages != kept { browsePages = kept }
+        if demoBrowseRequested, demoBrowseOverview, !browseOpenSections.contains(.cold) {
+            // The whole outline: every section open, no group expanded.
+            browseOpenSections.formUnion(summary.sections.map(\.section))
+            refreshBrowse()
+        } else if demoBrowseRequested, !demoBrowseOverview, browseExpanded.isEmpty {
+            let first = summary.sections.first { $0.section == .main }?.groups.filter { $0.kind == .hub }.prefix(2) ?? []
+            for group in first {
+                browseExpanded.insert(group.id)
+                browseLimits[group.id] = MemoryEngine.browsePageSize
+            }
+            fetchBrowseRows(first.map(\.id))
+        }
+    }
+
+    /// `outline`: every section open and no group expanded, instead of
+    /// the first two groups expanded with a note selected.
+    func requestDemoBrowse(outline: Bool = false) {
+        guard DemoMode.isEnabled else { return }
+        demoBrowseOverview = outline
+        demoBrowseRequested = true
+    }
+
+    /// Rows for groups just opened, without recomputing the summary. Does
+    /// not take the summary's ticket: a running refresh still publishes.
+    private func fetchBrowseRows(_ ids: [MemoryBrowseGroupID]) {
+        guard let engine, browseActive else { return }
+        let generation = lifecycle.generation
+        let filter = browseFilter
+        var wanted: [MemoryBrowseGroupID: Int] = [:]
+        for id in ids { wanted[id] = browseLimits[id] ?? MemoryEngine.browsePageSize }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let pages = await engine.browseRows(wanted, filter: filter)
+            await self?.publishBrowseRows(pages, filter: filter, generation: generation)
+        }
+    }
+
+    private func publishBrowseRows(_ pages: [MemoryBrowseGroupID: MemoryBrowsePage], filter: MemoryBrowseFilter, generation: UInt64) {
+        guard lifecycle.isCurrent(generation), filter == browseFilter else { return }
+        for (id, page) in pages where isBrowseGroupExpanded(id) && browsePages[id] != page {
+            browsePages[id] = page
+        }
+        if demoBrowseRequested, !demoBrowseOverview, demoSelection == nil,
+           let row = pages.values.sorted(by: { $0.group.key < $1.group.key }).first?.rows.dropFirst().first {
+            demoSelection = row.handle
+            loadPreview(id: row.handle)
         }
     }
 

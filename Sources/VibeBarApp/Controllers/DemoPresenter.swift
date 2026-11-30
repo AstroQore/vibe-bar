@@ -157,9 +157,17 @@ final class DemoPresenter {
             let resolved = mode.isEmpty ? .regular : MiniWindowDisplayMode(rawValue: mode)
             guard let resolved else { return warnUnknown(surface) }
             statusItem.presentMiniWindowForDemo(mode: resolved)
-        case let .workbench(page):
+        case let .workbench(requested):
+            // `libraryMemory/browse` opens the Memory page's Browse view with
+            // a couple of groups open and a note selected; `/outline` with
+            // every section open instead.
+            let parts = requested.split(separator: "/", maxSplits: 1).map(String.init)
+            let page = parts.first ?? ""
             let resolved = page.isEmpty ? .usageStats : WorkbenchPage(rawValue: page)
             guard let resolved else { return warnUnknown(surface) }
+            if resolved == .libraryMemory, parts.count == 2, parts[1] == "browse" || parts[1] == "outline" {
+                environment.memory.requestDemoBrowse(outline: parts[1] == "outline")
+            }
             environment.showWorkbench(page: resolved)
         case let .settings(section):
             guard let destination = Self.settingsDestination(for: section) else { return warnUnknown(surface) }
