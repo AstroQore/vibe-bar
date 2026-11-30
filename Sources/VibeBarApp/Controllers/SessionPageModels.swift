@@ -63,7 +63,7 @@ final class SessionsPageController {
     @ObservationIgnored private var paging = SessionListAutoPaging()
     @ObservationIgnored private var needsConversationResume = false
 
-    init(manager: SessionManagerModel, structure: SessionStructureService) {
+    init(manager: SessionManagerModel, structure: SessionStructureService, detail: SessionDetailStatsService? = nil) {
         self.manager = manager
         self.structure = structure
         self.navigation = SessionNavigationModel(structure: structure) { [weak manager] in
@@ -79,7 +79,8 @@ final class SessionsPageController {
                 },
                 indexedSummary: { [weak manager] provider, sessionID in
                     await manager?.indexedSummary(provider: provider, sessionID: sessionID)
-                }
+                },
+                detail: detail
             ),
             rendering: SessionConversationTextRendering.pane
         )

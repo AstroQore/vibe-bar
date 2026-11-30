@@ -20,6 +20,14 @@ public protocol SessionConversationSource: Sendable {
     func reviewVerdicts(for summary: SessionSummary) async -> SessionReviewVerdicts
     /// The session a subagent step points at.
     func childSummary(childID: String, parent: SessionSummary) async -> SessionSummary?
+    /// The masthead's facts for a session `supports` turns down — counts,
+    /// times, models, tokens and cost from wherever that harness keeps them
+    /// (`SessionDetailStatsService`). `nil` when nothing is known.
+    func detailStats(for summary: SessionSummary) async -> SessionStats?
+}
+
+extension SessionConversationSource {
+    public func detailStats(for summary: SessionSummary) async -> SessionStats? { nil }
 }
 
 /// A subagent the open conversation started, for the jump menu.
@@ -359,6 +367,14 @@ public final class SessionConversationModel {
         }
         guard source.supports(summary.provider) else {
             update(\.phase, .unsupported)
+            // The raw transcript shows the turns; the masthead still gets
+            // the session's facts, read off the main actor.
+            let generation = self.generation
+            loadTask = Task { [weak self, source] in
+                let stats = await source.detailStats(for: summary)
+                guard let self, generation == self.generation, !Task.isCancelled, let stats else { return }
+                self.update(\.stats, stats)
+            }
             return
         }
         update(\.phase, .loading)
@@ -962,16 +978,24 @@ public struct SessionStructureConversationSource: SessionConversationSource {
     let reviews: @Sendable (SessionSummary) async -> SessionReviewSet
     /// An indexed session by provider and id.
     let indexedSummary: @Sendable (SessionProvider, String) async -> SessionSummary?
+    /// Masthead facts for a provider without a structure parser.
+    let detail: SessionDetailStatsService?
 
     public init(
         service: SessionStructureService,
         reviews: @escaping @Sendable (SessionSummary) async -> SessionReviewSet,
-        indexedSummary: @escaping @Sendable (SessionProvider, String) async -> SessionSummary?
+        indexedSummary: @escaping @Sendable (SessionProvider, String) async -> SessionSummary?,
+        detail: SessionDetailStatsService? = nil
     ) {
         self.service = service
         self.fullParseLimitBytes = service.configuration.fullParseLimitBytes
         self.reviews = reviews
         self.indexedSummary = indexedSummary
+        self.detail = detail
+    }
+
+    public func detailStats(for summary: SessionSummary) async -> SessionStats? {
+        await detail?.stats(for: summary)
     }
 
     public func supports(_ provider: SessionProvider) -> Bool {

@@ -577,7 +577,12 @@ public enum SessionUsageSource: String, Codable, Sendable, Hashable {
     /// fills only turns that have none.
     case responseRecords
     /// Claude: per-message `usage`, deduplicated by message + request id.
+    /// AntiGravity (`SessionDetailStatsService`): its database's per-request
+    /// counts, before the usage scan has reached the conversation.
     case summedMessages
+    /// AntiGravity (`SessionDetailStatsService`): the usage ledger's rows
+    /// for the conversation id — the Usage page's own figures.
+    case usageLedger
     /// Codex: `threads.tokens_used` in `~/.codex/state_5.sqlite` (total only).
     case codexStateDatabase
     /// Codex: a session cut at its inherited-history ordinal that wrote no
@@ -661,6 +666,15 @@ public struct SessionStats: Codable, Sendable, Hashable {
     /// Claude only: usage that came from inline sidechain lines (already
     /// included in `totalUsage`).
     public var sidechainUsage: SessionStructure.TokenUsage
+    /// `true` when the prompt and tool counts were not read — an
+    /// AntiGravity conversation whose database could not be opened while
+    /// the ledger still had its usage (`SessionDetailStatsService`). The
+    /// counts are then 0 by default, not by measurement, and must not be
+    /// shown. Optional so a sidecar row written before it decodes as known.
+    public var stepCountsUnavailable: Bool?
+
+    /// Whether `promptCount` / `toolCallCount` are measured values.
+    public var hasStepCounts: Bool { stepCountsUnavailable != true }
 
     public init(
         promptCount: Int = 0,

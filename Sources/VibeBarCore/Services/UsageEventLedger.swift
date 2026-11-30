@@ -4267,6 +4267,41 @@ extension UsageEventLedger {
         return Array(rows.values)
     }
 
+    /// One session's detail rows, per model: what the Sessions page's
+    /// masthead shows for a harness the turn view cannot read (AntiGravity),
+    /// on the same rows — the same resolved model names and prices — as the
+    /// Usage page. Empty when the scan has not reached the session, or its
+    /// rows have aged past the detail floor.
+    public func sessionModelUsage(tool: ToolType, sessionID: String) throws -> [UsageLedgerSessionModelUsage] {
+        var out: [UsageLedgerSessionModelUsage] = []
+        try forEachDashboardRow(
+            """
+            SELECT model, COUNT(*), MIN(ts), MAX(ts),
+                   COALESCE(SUM(fresh_input), 0), COALESCE(SUM(output), 0),
+                   COALESCE(SUM(cache_read), 0), COALESCE(SUM(cache_creation), 0),
+                   COALESCE(SUM(cost_micros), 0),
+                   COALESCE(SUM(CASE WHEN cost_micros IS NULL THEN 1 ELSE 0 END), 0)
+              FROM usage_events
+             WHERE tool = ? AND session_id = ? AND \(Self.succeededOrUnknownSQL)
+             GROUP BY model
+             ORDER BY MIN(ts), model
+            """,
+            [.text(tool.rawValue), .text(sessionID)]
+        ) { statement in
+            guard let model = columnText(statement, 0) else { return }
+            out.append(UsageLedgerSessionModelUsage(
+                model: model,
+                requests: Int(sqlite3_column_int64(statement, 1)),
+                firstAt: Date(timeIntervalSince1970: TimeInterval(sqlite3_column_int64(statement, 2))),
+                lastAt: Date(timeIntervalSince1970: TimeInterval(sqlite3_column_int64(statement, 3))),
+                tokens: dashboardSplit(statement, from: 4),
+                costMicros: sqlite3_column_int64(statement, 8),
+                unpriced: Int(sqlite3_column_int64(statement, 9))
+            ))
+        }
+        return out
+    }
+
     // MARK: Plumbing
 
     /// `detailPredicate` narrowed to the rows whose `project` is one of
