@@ -138,6 +138,8 @@ MIGRATED = [
     "Sources/VibeBarApp/Controllers/AgentLibraryManagerModel+Resources.swift",
     "Sources/VibeBarApp/Controllers/AgentLibraryManagerModel.swift",
     "Sources/VibeBarApp/Views/Workbench/SkillListRow.swift",
+    "Sources/VibeBarApp/Views/Workbench/SkillGroupViews.swift",
+    "Sources/VibeBarApp/Views/Workbench/WorkbenchListParts.swift",
     "Sources/VibeBarApp/Views/Workbench/SkillWiringView.swift",
     "Sources/VibeBarApp/Views/Workbench/SkillCopiesView.swift",
     "Sources/VibeBarApp/Views/Workbench/SkillCopiesSheet.swift",

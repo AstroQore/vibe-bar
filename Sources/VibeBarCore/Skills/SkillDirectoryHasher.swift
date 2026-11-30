@@ -64,24 +64,21 @@ public enum SkillDirectoryHasher {
 
     public static func treeMetadata(directory: URL) throws -> TreeMetadata {
         try refuseSymlinkRoot(directory)
-        var entries: [(path: String, url: URL, isSymlink: Bool)] = []
-        try collect(directory: directory, relativePath: "", into: &entries)
+        var entries: [StatEntry] = []
+        try collectStat(directory: directory, relativePath: "", into: &entries)
         entries.sort { $0.path.utf8.lexicographicallyPrecedes($1.path.utf8) }
 
         var hasher = SHA256()
         let separator = Data([0])
         var newest: Date?
         for entry in entries {
-            let attributes = try FileManager.default.attributesOfItem(atPath: entry.url.path)
-            let size = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
-            let modifiedDate = attributes[.modificationDate] as? Date
-            if let modifiedDate, newest.map({ modifiedDate > $0 }) ?? true { newest = modifiedDate }
-            let modified = modifiedDate?.timeIntervalSince1970 ?? 0
-            let inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
+            if newest.map({ entry.modified > $0.timeIntervalSince1970 }) ?? true {
+                newest = Date(timeIntervalSince1970: entry.modified)
+            }
             let target = entry.isSymlink
                 ? (try? FileManager.default.destinationOfSymbolicLink(atPath: entry.url.path)) ?? ""
                 : ""
-            let record = "\(entry.path)\0\(size)\0\(modified.bitPattern)\0\(inode)\0\(target)"
+            let record = "\(entry.path)\0\(entry.size)\0\(entry.modified.bitPattern)\0\(entry.inode)\0\(target)"
             hasher.update(data: Data(record.utf8))
             hasher.update(data: separator)
         }
@@ -89,6 +86,50 @@ public enum SkillDirectoryHasher {
             stamp: hasher.finalize().map { String(format: "%02x", $0) }.joined(),
             newestModification: newest
         )
+    }
+
+    /// One `lstat` per entry, carrying what the stamp needs. The stamp walk
+    /// runs for every shared copy on every two-second reload; going through
+    /// `FileManager.attributesOfItem` twice per file (once to classify it,
+    /// once for its size, date and inode) was most of that reload's cost.
+    private struct StatEntry {
+        let path: String
+        let url: URL
+        let isSymlink: Bool
+        let size: UInt64
+        let modified: Double
+        let inode: UInt64
+    }
+
+    private static func collectStat(
+        directory: URL,
+        relativePath: String,
+        into entries: inout [StatEntry]
+    ) throws {
+        let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        for name in names {
+            if name.hasPrefix(".") { continue }
+            let child = directory.appendingPathComponent(name)
+            let childRelativePath = relativePath.isEmpty ? name : "\(relativePath)/\(name)"
+            var info = stat()
+            guard lstat(child.path, &info) == 0 else { continue }
+            let modified = Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1_000_000_000
+            switch info.st_mode & S_IFMT {
+            case S_IFDIR:
+                try collectStat(directory: child, relativePath: childRelativePath, into: &entries)
+            case S_IFLNK, S_IFREG:
+                entries.append(StatEntry(
+                    path: childRelativePath,
+                    url: child,
+                    isSymlink: info.st_mode & S_IFMT == S_IFLNK,
+                    size: UInt64(info.st_size),
+                    modified: modified,
+                    inode: UInt64(info.st_ino)
+                ))
+            default:
+                continue
+            }
+        }
     }
 
     private static func refuseSymlinkRoot(_ directory: URL) throws {

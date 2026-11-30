@@ -17,6 +17,7 @@ struct SharedSkillDiscoveryRow: View {
     var onUnlink: () -> Void = {}
 
     @State private var confirmingUnlink = false
+    @State private var isHovering = false
 
     private var sourceChanged: Bool {
         if case .receiptMismatch = entry.registration { return true }
@@ -24,12 +25,21 @@ struct SharedSkillDiscoveryRow: View {
     }
 
     var body: some View {
-        HStack(alignment: .top, spacing: density.cardSpacing) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text(entry.name).font(.system(size: density.bucketTitleFontSize, weight: .semibold))
-                    Text(stateLabel).font(.caption)
-                        .foregroundStyle(entry.state == .ready && !sourceChanged ? Color.secondary : .orange)
+        HStack(alignment: .top, spacing: 10) {
+            WorkbenchListMark(
+                systemImage: entry.isSymlink ? "link" : "folder",
+                tint: entry.state == .ready && !sourceChanged ? .secondary : .orange
+            )
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(entry.name)
+                        .font(.system(size: max(12, density.bucketTitleFontSize), weight: .semibold))
+                        .lineLimit(1)
+                    WorkbenchTag(
+                        title: stateLabel,
+                        tint: entry.state == .ready && !sourceChanged ? .secondary : .orange,
+                        density: density
+                    )
                 }
                 if let detail = registrationDetail {
                     Text(detail).font(.caption).foregroundStyle(.orange)
@@ -95,8 +105,8 @@ struct SharedSkillDiscoveryRow: View {
                 .help(L10n.Workbench.Skills.menuRevealInFinder)
             }
         }
-        .padding(.vertical, density.cardSpacing)
-        .padding(.horizontal, 4)
+        .workbenchListRow(isHovering: isHovering)
+        .onHover { isHovering = $0 }
         .opacity(isBusy ? 0.55 : 1)
         .confirmationDialog(
             L10n.Workbench.Skills.unlinkConfirmTitle(skill: entry.name),
@@ -141,7 +151,7 @@ struct SharedSkillDiscoveryRow: View {
     private func path(_ url: URL, title: String) -> some View {
         HStack(spacing: 5) {
             Text(title).foregroundStyle(.tertiary)
-            Button(url.path) { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+            Button(WorkbenchPath.abbreviated(url.path)) { NSWorkspace.shared.activateFileViewerSelecting([url]) }
                 .buttonStyle(.plain).foregroundStyle(.secondary)
                 .lineLimit(1).truncationMode(.middle).help(url.path)
         }.font(.caption)

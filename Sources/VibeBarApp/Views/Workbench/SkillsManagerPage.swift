@@ -24,13 +24,14 @@ struct SkillsManagerPage: View {
     /// menu item is picked so the title quotes the count the loop will act
     /// on; the model re-reads the registry before running it.
     @State private var pendingBulk: SkillBulkPlan?
+    /// Source groups the user folded away. Per window, never persisted.
+    @State private var foldedGroups: Set<String> = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: density.interSectionSpacing) {
             toolbar
             if let insights { SkillDiagnosticsSection(density: density, insights: insights, skills: model.skills) }
             skillList
-            if let library { LibraryProvidedSkillsSection(density: density, library: library) }
         }
         .padding(.horizontal, density.popoverPaddingH)
         .padding(.vertical, density.popoverPaddingV)
@@ -40,6 +41,9 @@ struct SkillsManagerPage: View {
             model.activate()
             await model.monitorFilesystem()
         }
+        // What agents load from their own plugins is listed at the foot of
+        // the same list, read once per visit like the Library's pages.
+        .task { await library?.refresh(.provided) }
         .onChange(of: model.toast) { _, newValue in
             toastDismissal?.cancel()
             guard newValue != nil else { return }
@@ -118,6 +122,51 @@ struct SkillsManagerPage: View {
             Text(L10n.Workbench.Skills.Update.confirmMessage)
         }
         .confirmationDialog(
+            model.pendingUninstall.map(uninstallConfirmTitle) ?? "",
+            isPresented: Binding(
+                get: { model.pendingUninstall != nil },
+                set: { if !$0 { model.pendingUninstall = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: model.pendingUninstall
+        ) { skill in
+            Button(
+                skill.isLinked ? L10n.Workbench.Skills.unlink : L10n.Workbench.Skills.uninstall,
+                role: .destructive
+            ) {
+                model.pendingUninstall = nil
+                model.uninstall(skill)
+            }
+            Button(L10n.Common.cancel, role: .cancel) { model.pendingUninstall = nil }
+        } message: { skill in
+            // A row whose folder is gone has nothing to back up, so the
+            // usual "backed up first" sentence would not be true of it.
+            if skill.isLinked {
+                Text(L10n.Workbench.Skills.unlinkConfirmMessage)
+            } else if !skill.sharedDirectoryMissing {
+                Text(L10n.Workbench.Skills.uninstallConfirmMessage)
+            }
+        }
+        // The one action that reads the linked folder: a second, explicit
+        // confirmation after the menu pick.
+        .confirmationDialog(
+            model.pendingConversion.map { L10n.Workbench.Skills.convertConfirmTitle(skill: $0.name) } ?? "",
+            isPresented: Binding(
+                get: { model.pendingConversion != nil },
+                set: { if !$0 { model.pendingConversion = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: model.pendingConversion
+        ) { skill in
+            Button(L10n.Workbench.Skills.convertToCopy) {
+                model.pendingConversion = nil
+                model.convertToCopy(skill)
+            }
+            Button(L10n.Common.cancel, role: .cancel) { model.pendingConversion = nil }
+        } message: { _ in
+            Text(L10n.Workbench.Skills.convertConfirmMessage)
+        }
+        .confirmationDialog(
             pendingBulk.map(bulkConfirmTitle) ?? "",
             isPresented: Binding(
                 get: { pendingBulk != nil },
@@ -157,31 +206,12 @@ struct SkillsManagerPage: View {
     }
 
     private var searchField: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: max(10, density.segmentedFontSize - 1), weight: .semibold))
-                .foregroundStyle(.secondary)
-            TextField(L10n.Workbench.Skills.filterPlaceholder, text: $model.searchText)
-                .textFieldStyle(.plain)
-                .font(.system(size: max(12, density.segmentedFontSize)))
-                // A text field draws nothing of its own to say keyboard focus
-                // arrived; the system ring comes back for it alone.
-                .vibeBarSystemControlFocus()
-            if !model.searchText.isEmpty {
-                Button {
-                    model.searchText = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.tertiary)
-                }
-                .buttonStyle(.vibeBar)
-                .accessibilityLabel(L10n.Workbench.Skills.filterClear)
-            }
-        }
-        .padding(.horizontal, 10)
-        .frame(minHeight: 30)
-        .frame(width: 250)
-        .workbenchFieldSurface(cornerRadius: 15)
+        WorkbenchSearchField(
+            placeholder: L10n.Workbench.Skills.filterPlaceholder,
+            text: $model.searchText,
+            clearLabel: L10n.Workbench.Skills.filterClear,
+            density: density
+        )
     }
 
     // The porcelain pill is part of each button's label, not decoration
@@ -321,18 +351,7 @@ struct SkillsManagerPage: View {
     }
 
     private func buttonLabel(systemImage: String, title: String, busy: Bool) -> some View {
-        HStack(spacing: 5) {
-            if busy {
-                ProgressView().controlSize(.small).scaleEffect(0.7).frame(width: 12, height: 12)
-            } else {
-                Image(systemName: systemImage)
-                    .font(.system(size: max(9, density.segmentedFontSize - 1), weight: .semibold))
-            }
-            Text(title)
-                .font(.system(size: max(10, density.segmentedFontSize - 1), weight: .semibold))
-                .lineLimit(1)
-        }
-        .frame(minHeight: 28)
+        WorkbenchToolbarLabel(systemImage: systemImage, title: title, busy: busy, density: density)
     }
 
     /// How many skills each agent CLI can actually use right now — enabled
@@ -347,19 +366,7 @@ struct SkillsManagerPage: View {
                 let enabled = model.installedCount(for: app)
                 let nativeDisabled = model.nativeDisabledCount(for: app)
                 let coupled = model.coupledCount(for: app)
-                HStack(spacing: 4) {
-                    SkillAppGlyph(app: app, size: density.segmentedFontSize)
-                    Text(AppLocale.number(count))
-                        .font(.system(size: max(10, density.segmentedFontSize - 1), weight: .semibold,
-                                      design: .rounded).monospacedDigit())
-                }
-                .padding(.horizontal, 8)
-                .frame(minHeight: 28)
-                .background(Capsule().fill(app.accent.opacity(count == 0 ? 0.05 : 0.14)))
-                .overlay(Capsule().stroke(app.accent.opacity(count == 0 ? 0.16 : 0.45), lineWidth: 0.8))
-                .opacity(count == 0 ? 0.5 : 1)
-                .saturation(count == 0 ? 0.2 : 1)
-                .contentShape(Capsule())
+                WorkbenchAgentCountPill(app: app, count: count, density: density)
                 .help(appCountHelp(
                     app: app,
                     count: count,
@@ -430,8 +437,9 @@ struct SkillsManagerPage: View {
     /// quotes how many will actually change, so the "failed" count in the
     /// summary is never a surprise. Only a filter whose every row is already
     /// in the requested state is answered straight away.
-    private func requestBulk(app: SkillAppTarget, direction: SkillBulkDirection) {
-        let plan = model.bulkPlan(app: app, direction: direction)
+    private func requestBulk(app: SkillAppTarget, direction: SkillBulkDirection, skills: [Skill]? = nil) {
+        let plan = skills.map { model.bulkPlan(app: app, direction: direction, skills: $0) }
+            ?? model.bulkPlan(app: app, direction: direction)
         if !plan.needsConfirmation {
             model.toast = L10n.Workbench.Skills.Toast.bulkDone(app: app.displayName, succeeded: 0)
         } else {
@@ -507,84 +515,143 @@ struct SkillsManagerPage: View {
 
     // MARK: - List
 
+    /// One scrolling list for everything the page knows about: installed
+    /// skills grouped by where they came from, then what sits in the shared
+    /// root unmanaged, the harnesses' built-ins, and last what agents load
+    /// from their own plugins — quieter, read-only, in the same flow rather
+    /// than a pane of its own.
     @ViewBuilder
     private var skillList: some View {
-        let installed = model.filteredSkills
-        let builtIns = model.filteredBuiltIns
-        let discovered = model.filteredSharedDiscoveries
-        if model.skills.isEmpty && model.discoveredShared.isEmpty && (!model.showsBuiltIn || model.builtIns.isEmpty) {
-            emptyCard
-        } else if installed.isEmpty && builtIns.isEmpty && discovered.isEmpty {
-            CardShell(density: density, alignment: .center) {
-                Text(L10n.Workbench.Skills.noMatch(query: model.searchText))
-                    .font(.system(size: density.subtitleFontSize))
-                    .foregroundStyle(.secondary)
+        // The empty card and the no-match line both depend on the Library's
+        // agent-provided skills, which load on their own schedule: read
+        // through an observing child so their arrival redraws the decision.
+        if let library {
+            LibraryProvidedReader(library: library) { provided in
+                skillList(provided: provided)
             }
-            .frame(maxWidth: .infinity)
         } else {
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    if !installed.isEmpty {
-                        resourceSection(L10n.Workbench.Library.managed)
-                    }
-                    ForEach(installed) { skill in
-                        SkillListRow(
-                            density: density,
-                            skill: skill,
-                            updateState: model.updateState(for: skill),
-                            isBusy: model.isBusy(skill: skill),
-                            onSetActivation: {
-                                model.setActivation(skill: skill, app: $0, action: $1)
-                            },
-                            onUpdate: { model.updateSkill(skill) },
-                            onAcceptLocalChanges: { model.acceptLocalChanges(skill) },
-                            onUninstall: { model.uninstall(skill) },
-                            onShowCopies: { model.presentCopies(skill) },
-                            onReconfirmSource: { model.reconfirmLink(skill) },
-                            onConvertToCopy: { model.convertToCopy(skill) }
-                        )
-                    }
-                    if !discovered.isEmpty {
-                        resourceSection(L10n.Workbench.Library.discovered)
-                        ForEach(discovered) { entry in
-                            SharedSkillDiscoveryRow(
-                                entry: entry,
-                                density: density,
-                                isBusy: model.isBusy(SkillsManagerModel.BusyKey.shared(entry)),
-                                preview: { model.previewSharedSkill(entry) },
-                                onAdoptLink: { model.adoptLink(entry) },
-                                onReconfirm: { model.reconfirmLink(entry) },
-                                onUnlink: { model.unlink(entry) }
-                            )
+            skillList(provided: [])
+        }
+    }
+
+    @ViewBuilder
+    private func skillList(provided: [AgentProvidedItem]) -> some View {
+        let list = model.list
+        let shownProvided = ProvidedSkillRows.matching(provided, query: model.searchText)
+        if model.skills.isEmpty && model.discoveredShared.isEmpty
+            && (!model.showsBuiltIn || model.builtIns.isEmpty) && provided.isEmpty {
+            emptyCard
+        } else {
+            // The container answers the scroll view's size question itself,
+            // so the lazy stack is never asked to measure every row.
+            LazyScrollContainer {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        if list.isEmpty, shownProvided.isEmpty, !model.searchText.isEmpty {
+                            Text(L10n.Workbench.Skills.noMatch(query: model.searchText))
+                                .font(.system(size: density.subtitleFontSize))
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 24)
                         }
+                        ForEach(list.groups) { group in
+                            groupSection(group)
+                        }
+                        if !list.discovered.isEmpty {
+                            WorkbenchListSectionHeader(
+                                title: L10n.Workbench.Library.discovered,
+                                detail: AppLocale.number(list.discovered.count),
+                                density: density
+                            )
+                            ForEach(list.discovered) { entry in
+                                SharedSkillDiscoveryRow(
+                                    entry: entry,
+                                    density: density,
+                                    isBusy: model.isBusy(SkillsManagerModel.BusyKey.shared(entry)),
+                                    preview: { model.previewSharedSkill(entry) },
+                                    onAdoptLink: { model.adoptLink(entry) },
+                                    onReconfirm: { model.reconfirmLink(entry) },
+                                    onUnlink: { model.unlink(entry) }
+                                )
+                            }
+                        }
+                        // Built-ins trail the installed rows: they are the
+                        // harnesses' own, read-only, and the list is about the
+                        // shared library first.
+                        if !list.builtIns.isEmpty {
+                            WorkbenchListSectionHeader(
+                                title: L10n.Workbench.Skills.builtInCount(count: list.builtIns.count),
+                                density: density
+                            )
+                            ForEach(list.builtIns) { copy in
+                                SkillBuiltInRow(
+                                    density: density,
+                                    copy: copy,
+                                    isBusy: model.isBusy(SkillsManagerModel.BusyKey.copy(copy))
+                                )
+                            }
+                        }
+                        ProvidedSkillRows(density: density, items: shownProvided)
                     }
-                    // Built-ins trail the installed rows: they are the
-                    // harnesses' own, read-only, and the list is about the
-                    // shared library first.
-                    ForEach(builtIns) { copy in
-                        SkillBuiltInRow(
-                            density: density,
-                            copy: copy,
-                            isBusy: model.isBusy(SkillsManagerModel.BusyKey.copy(copy))
-                        )
-                    }
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 10)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 6)
+                .scrollIndicators(.automatic)
             }
-            .scrollIndicators(.automatic)
             .cardSurface(density: density)
             .frame(maxHeight: .infinity)
         }
     }
 
-    private func resourceSection(_ title: String) -> some View {
-        Text(title)
-            .font(.system(size: density.subtitleFontSize, weight: .semibold))
-            .foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, density.cardSpacing)
-            .padding(.bottom, density.cardSpacing / 2)
+    /// A source's heading and, unless folded, its rows. A filter opens every
+    /// group it matches, so a hit is never hidden behind a fold.
+    @ViewBuilder
+    private func groupSection(_ group: SkillListGroup) -> some View {
+        // Follows the applied (debounced) query, not the live text: opening
+        // every group on the first keystroke would mount their unfiltered rows.
+        let filtering = !model.appliedQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let isFolded = !filtering && foldedGroups.contains(group.id)
+        SkillGroupHeader(
+            density: density,
+            group: group,
+            isFolded: isFolded,
+            isBulkRunning: isBulkRunning,
+            toggleFold: {
+                if foldedGroups.contains(group.id) { foldedGroups.remove(group.id) } else { foldedGroups.insert(group.id) }
+            },
+            requestBulk: { app, direction in requestBulk(app: app, direction: direction, skills: group.skills) }
+        )
+        if !isFolded {
+            ForEach(group.skills) { skill in
+                SkillListRow(
+                    density: density,
+                    skill: skill,
+                    updateState: model.updateState(for: skill),
+                    isBusy: model.isBusy(skill: skill),
+                    actions: rowActions(for: skill)
+                )
+                .equatable()
+            }
+        }
+    }
+
+    private func rowActions(for skill: Skill) -> SkillRowActions {
+        let model = model
+        return SkillRowActions(
+            setActivation: { model.setActivation(skill: skill, app: $0, action: $1) },
+            update: { model.updateSkill(skill) },
+            acceptLocalChanges: { model.acceptLocalChanges(skill) },
+            requestUninstall: { model.pendingUninstall = skill },
+            showCopies: { model.presentCopies(skill) },
+            reconfirmSource: { model.reconfirmLink(skill) },
+            requestConversion: { model.pendingConversion = skill }
+        )
+    }
+
+    private func uninstallConfirmTitle(_ skill: Skill) -> String {
+        skill.isLinked
+            ? L10n.Workbench.Skills.unlinkConfirmTitle(skill: skill.name)
+            : L10n.Workbench.Skills.uninstallConfirmTitle(skill: skill.name)
     }
 
     private var emptyCard: some View {
@@ -637,34 +704,5 @@ struct SkillsManagerPage: View {
             .padding(.bottom, density.popoverPaddingV)
             .transition(.move(edge: .bottom).combined(with: .opacity))
         }
-    }
-}
-
-private extension View {
-    /// Small neutral actions use the same rounded hairline as the mockup's
-    /// porcelain controls; Discover opts into the one deliberate accent.
-    func porcelainToolbarButton(prominent: Bool = false) -> some View {
-        modifier(PorcelainToolbarButtonStyle(prominent: prominent))
-    }
-}
-
-private struct PorcelainToolbarButtonStyle: ViewModifier {
-    let prominent: Bool
-
-    @Environment(\.colorScheme) private var colorScheme
-
-    func body(content: Content) -> some View {
-        content
-            .padding(.horizontal, 11)
-            .frame(minHeight: 27)
-            .foregroundStyle(prominent ? Color.white : Color.primary)
-            .background(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(prominent ? Color.accentColor : Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.045))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .stroke(prominent ? Color.accentColor.opacity(0.72) : Color.primary.opacity(0.12), lineWidth: 0.7)
-            )
     }
 }

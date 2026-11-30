@@ -187,7 +187,7 @@ struct LibraryStatusLabel: View {
     var body: some View {
         Text(label).font(.caption).foregroundStyle(status == .ready || status == .missing ? Color.secondary : .orange)
     }
-    private var label: String {
+    var label: String {
         if let errorCode { return AgentLibraryManagerModel.message(code: errorCode) }
         switch status {
         case .ready: return L10n.Workbench.Library.readable
