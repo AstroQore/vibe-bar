@@ -124,7 +124,9 @@ final class SkillsManagerModel: ObservableObject {
     private var discoverTask: Task<Void, Never>?
     private var hasActivated = false
     private var listIndex = SkillListIndex.empty
-    private var appliedQuery = ""
+    /// The query the published list was last built with; it trails
+    /// `searchText` by the debounce, and changes together with the list.
+    private(set) var appliedQuery = ""
     private var queryTask: Task<Void, Never>?
     /// Debounce for the filter field. Short enough to read as live, long
     /// enough that a word typed at speed is one derivation.

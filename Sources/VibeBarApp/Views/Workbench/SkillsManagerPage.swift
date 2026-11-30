@@ -607,7 +607,9 @@ struct SkillsManagerPage: View {
     /// group it matches, so a hit is never hidden behind a fold.
     @ViewBuilder
     private func groupSection(_ group: SkillListGroup) -> some View {
-        let filtering = !model.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        // Follows the applied (debounced) query, not the live text: opening
+        // every group on the first keystroke would mount their unfiltered rows.
+        let filtering = !model.appliedQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let isFolded = !filtering && foldedGroups.contains(group.id)
         SkillGroupHeader(
             density: density,
