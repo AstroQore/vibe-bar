@@ -385,3 +385,11 @@ Both model roles are optional and come from the Models settings.
 Vault text sent to a model endpoint is the `memoryNote` data class and stays
 on this Mac until the user allows that class. Segregated-domain text is the
 same class under the same switch.
+
+The model layer implements the decision seam as `ModelGatewayMemoryJudge`
+(purpose `memory.judge`), behind its own switch in Settings › Models
+("Memory engine uses the decision model", off by default) and the per-purpose
+daily cap; whenever the model may not be asked, or answers below
+`InsightConfidence.modelAnswer`, the answer is `MemoryRuleJudge`'s. No
+configured protocol offers embeddings yet, so `ModelGatewayMemoryEmbedder`
+reports itself unsupported and the engine runs without a semantic stage.

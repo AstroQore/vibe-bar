@@ -109,6 +109,7 @@ struct SessionListView: View {
             )
         )
         .equatable()
+        .opacity(row.isFilterContext ? 0.5 : 1)
         .onAppear {
             if isLast { model.loadMoreSummaries() }
         }

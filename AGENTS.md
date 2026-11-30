@@ -432,6 +432,7 @@ Vibe Bar persists derived data under the user's **real** home directory:
 │   ├── device_id     (random per-Mac id for the § 12 generator rule)
 │   └── <vault id>/   (index.sqlite3, usage.sqlite3, state.json)
 ├── model_usage.json            (model layer's daily counts and last error category, § 7)
+├── session_insights.json       (session intelligence: per-purpose daily counts, work-category verdicts, accepted/ignored project suggestions, announced turns, § 7)
 └── mcp.sock          (socket, 0600, only while the app runs — see § 5.1)
 ```
 
@@ -1726,6 +1727,87 @@ capture against § 8 before committing it — a screenshot is source content.
     `DecisionModelAdapter` extension point and nothing more. The generative
     fallback approximates the three decision primitives and always reports
     `calibrated == false`.
+  - *Applications (session intelligence).* Code owns every flow; the model
+    gives only small, narrow judgements the rules could not settle, and
+    every application works — sending nothing — while the model layer is
+    off or its data class is not permitted. Each has one `InsightPurpose`
+    (the `ModelCallPurpose.purpose` the gateway counts and logs), a data
+    class fixed in code, and its own switch in `ModelInsightSettings`
+    (`modelEndpoints.insights`, all off by default, shown under Settings →
+    Models):
+
+    | Purpose | Feature | Data class | Model question | Without the model |
+    | --- | --- | --- | --- | --- |
+    | `insights.sessionStatus` | "Waiting for me" status (Sessions page) and turn-end notifications | `sessionExcerpt` | One Choice per session — waiting for the user or finished — over the last ≤ 600 characters of the agent's last message, asked only when the structure cannot tell | Structural rules (write age, last turn status, pending calls, last failed action, a trailing question mark); an undecided turn shows as "uncertain" |
+    | `insights.workCategory` | Work category per session and spend by category (Sessions page, "Work mix") | `metadataOnly` | One Choice over a fixed set of seven categories, from title, project folder name, branch and action counts, batched | Title / branch keywords and action shape, marked "estimated" |
+    | `insights.skillOverlap` | Skill diagnostics (Skills page, read-only) | `metadataOnly` | One Noul per skill pair whose descriptions share words — "could an agent confuse these" | Usage counts from `session_activity.sqlite3`, description length, trigger wording, word overlap |
+    | `insights.projectAttribution` | Project suggestions for sessions outside projects | `metadataOnly` | One Choice among ≤ 8 candidate project folders plus "none", from title and paths used (home written `~`) | Paths inside a known project, project name in the title or first prompt |
+    | `memory.judge` | `MemoryJudge` for the memory engine (`ModelGatewayMemoryJudge`) | `memoryNote` | classify, relate, rerank, domain check | `MemoryRuleJudge` |
+    | `memory.embed` | `MemoryEmbedder` | `memoryNote` | — no configured protocol offers embeddings, so `ModelGatewayMemoryEmbedder` reports unsupported and is not installed; it never fabricates a vector | lexical and graph stages |
+
+    Every application asks through `InsightModelClient`, which checks, before
+    the gateway sees anything: the application's switch, a per-purpose daily
+    cap (`dailyRequestLimitPerPurpose`, default 40, on top of the gateway's
+    budgets), a ten-minute cool-down after a failure (a rate limit's
+    `retryAfter` when longer) — never a retry — and the gateway's own
+    `availability`, which sends nothing. Requests are batched (8–10
+    sessions per request), excerpts go through `InsightText.excerpt`
+    (`VisibleSecretRedactor`, `EmailMasker`, `SafeLog.sanitize`, home as
+    `~`, cut to a fixed length) — and `InsightModelClient` rewrites every
+    string of every request once more with `InsightText.redactingHomePaths`
+    (the real home in every spelling — as given, symlink-resolved, under
+    `/System/Volumes/Data` or `/private` — becomes `~` at path boundaries
+    only; any other `Users/<name>` or `home/<name>` path component, under
+    whatever prefix, becomes `<user>`), so no caller can
+    send a home path by forgetting a parameter — and nothing a request carried or a model
+    answered is written down: `~/.vibebar/session_insights.json`
+    (`SessionInsightStore`, through `VibeBarLocalStore`) holds per-purpose
+    counts, category verdicts keyed by provider and session id with the log
+    fingerprint they were made for (a session is judged again only when its
+    log changes), the user's accepted or ignored project suggestions, and
+    which turn of which session was already announced. It goes through
+    `LastGoodStateFile` (`.bak`, `.bad-<UTC>`; a file that is there but
+    unreadable is unknown and never written over) and is flushed
+    synchronously on quit. An accepted
+    suggestion only changes how Vibe Bar groups the session
+    (`SessionProjectlessSignals.assignedProjects`); no agent file is ever
+    touched. Every threshold is in `InsightConfidence`: a model answer
+    below `modelAnswer` keeps the rule's result, and anything under
+    `display` is shown as "uncertain", never as a conclusion. Judgements run
+    in Core actors (`SessionAttentionEvaluator`, `SessionWorkCategoryEvaluator`,
+    `ProjectAttributionRunner`, `SkillDiagnosticsRunner`) driven by
+    `SessionInsightsController`; a view only reads published results. Turn-end
+    notifications (own switch, off by default) reuse quota alerts'
+    notification permission, fire once per turn on a move from running to
+    waiting, and are suppressed only while the app is active, the Workbench
+    window is on screen, its Sessions page is shown and shows that session
+    (`SessionViewing`). With notifications on, the shared session index joins
+    the coordinator's existing budgeted background passes as the
+    `notifications` consumer (a bounded recent pass every two minutes,
+    discovery every ten), so new sessions are found without a page open; the
+    tracked set (≤ 40 recent Claude Code / Codex sessions) is stat-ed every
+    15 s and parsed only when a log goes idle with new content. The Sessions
+    page's counts and *Waiting for me* group cover the page's rows only
+    (`SessionStatusPassPlan`, `SessionAttentionBoard`; an empty result
+    publishes an empty board), while a shown Sessions page's recent rows
+    also feed the notification gate. Work categories re-run, debounced, when
+    the list's structure stats fill in, judging only new or changed sessions
+    (`WorkCategoryCoverage`) — plus, once the model is available again
+    (any model-layer change, or a cool-down ending), the ones it so far only
+    estimated by rule. Each pass kind holds an `InsightPassTicket`: an empty
+    result clears its card and outdates earlier passes, a user's answer to
+    a project suggestion is written synchronously and outdates the
+    suggestion pass, and turning notifications off outdates the status pass
+    so nothing is announced or recorded afterwards
+    (`SessionTurnAnnouncements`). The status filter applies to every row by
+    its own status, showing a match's ancestors dimmed as context
+    (`SessionStatusFilterProjection`). Skill usage counts only the
+    window's days (`SkillUsageFacts.from(_:windowDays:since:)`), pages
+    through the window up to a ceiling, and a scan cut short says how far
+    back it actually reached. `memory.judge` serves agents' MCP memory
+    calls (`memory.search`, `memory.context`, `memory.save`) too, under the
+    same daily cap, cool-down and gateway budgets; past them the rule judge
+    answers without an error.
   - *No MCP surface.* No MCP tool reaches the gateway. Widening what is sent
     (a new data class, a new caller, a new kind of content) widens the
     READMEs' privacy section in the same change.

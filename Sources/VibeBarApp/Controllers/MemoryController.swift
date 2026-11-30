@@ -25,6 +25,12 @@ final class MemoryController: ObservableObject {
     @Published var message: String?
 
     private let settingsStore: SettingsStore
+    /// The engine's model seams (`docs/memory-engine.md` § 14): the model
+    /// layer's judge, which answers with `MemoryRuleJudge` whenever the
+    /// model may not be asked, and an embedder only when an endpoint offers
+    /// embeddings.
+    private let judge: any MemoryJudge
+    private let embedder: (any MemoryEmbedder)?
     private var engine: MemoryEngine?
     /// Which engine and which asynchronous results are current
     /// (`MemoryEngineLifecycle`, unit tested in Core).
@@ -43,8 +49,14 @@ final class MemoryController: ObservableObject {
     /// Settings as last applied, read by the MCP closure without a hop.
     private var settings: MemorySettings
 
-    init(settingsStore: SettingsStore) {
+    init(
+        settingsStore: SettingsStore,
+        judge: any MemoryJudge = MemoryRuleJudge(),
+        embedder: (any MemoryEmbedder)? = nil
+    ) {
         self.settingsStore = settingsStore
+        self.judge = judge
+        self.embedder = embedder
         settings = settingsStore.settings.memory
         settingsStore.$settings
             .map(\.memory)
@@ -115,6 +127,8 @@ final class MemoryController: ObservableObject {
     // MARK: Engine
 
     private func openEngine(for candidate: MemoryVaultCandidate, generation: UInt64) {
+        let judge = self.judge
+        let embedder = self.embedder
         Task.detached(priority: .utility) { [weak self] in
             guard let sidecar = VibeBarLocalStore.memoryVaultDirectory(vaultID: candidate.id) else {
                 await self?.engineFailed(generation: generation, message: nil)
@@ -127,7 +141,9 @@ final class MemoryController: ObservableObject {
                     vaultID: candidate.id,
                     vaultRoot: URL(fileURLWithPath: candidate.path, isDirectory: true),
                     sidecarDirectory: sidecar,
-                    deviceID: deviceID
+                    deviceID: deviceID,
+                    judge: judge,
+                    embedder: embedder
                 ))
             } catch {
                 await self?.engineFailed(generation: generation, message: error.localizedDescription)

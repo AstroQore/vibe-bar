@@ -25,6 +25,9 @@ public struct ModelEndpointSettings: Codable, Equatable, Sendable {
     /// one is opened separately in Settings.
     public var permittedDataClasses: Set<ModelDataClass>
     public var budget: ModelBudgetSettings
+    /// The applications built on this layer (`InsightPurpose`): one switch
+    /// each, all off by default, plus a per-purpose daily request cap.
+    public var insights: ModelInsightSettings
 
     public init(
         enabled: Bool = false,
@@ -32,7 +35,8 @@ public struct ModelEndpointSettings: Codable, Equatable, Sendable {
         decisionProviders: [DecisionProviderConfig] = [],
         routing: ModelPurposeRouting = .init(),
         permittedDataClasses: Set<ModelDataClass> = [],
-        budget: ModelBudgetSettings = .default
+        budget: ModelBudgetSettings = .default,
+        insights: ModelInsightSettings = .default
     ) {
         self.enabled = enabled
         self.generativeEndpoints = generativeEndpoints
@@ -40,6 +44,7 @@ public struct ModelEndpointSettings: Codable, Equatable, Sendable {
         self.routing = routing
         self.permittedDataClasses = permittedDataClasses
         self.budget = budget
+        self.insights = insights
     }
 
     public static let `default` = ModelEndpointSettings()
@@ -85,7 +90,7 @@ public struct ModelEndpointSettings: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case enabled, generativeEndpoints, decisionProviders, routing, permittedDataClasses, budget
+        case enabled, generativeEndpoints, decisionProviders, routing, permittedDataClasses, budget, insights
     }
 
     public init(from decoder: Decoder) throws {
@@ -100,7 +105,8 @@ public struct ModelEndpointSettings: Codable, Equatable, Sendable {
             decisionProviders: c.lenient([LossyDecisionProvider].self, .decisionProviders, []).compactMap(\.value),
             routing: c.lenient(ModelPurposeRouting.self, .routing, .init()),
             permittedDataClasses: Set(rawClasses.compactMap(ModelDataClass.init(rawValue:))),
-            budget: c.lenient(ModelBudgetSettings.self, .budget, .default)
+            budget: c.lenient(ModelBudgetSettings.self, .budget, .default),
+            insights: c.lenient(ModelInsightSettings.self, .insights, .default)
         )
         self = sanitized
     }
@@ -113,6 +119,7 @@ public struct ModelEndpointSettings: Codable, Equatable, Sendable {
         try c.encode(routing, forKey: .routing)
         try c.encode(permittedDataClasses.map(\.rawValue).sorted(), forKey: .permittedDataClasses)
         try c.encode(budget.clamped, forKey: .budget)
+        try c.encode(insights, forKey: .insights)
     }
 
     private struct LossyGenerativeEndpoint: Decodable {

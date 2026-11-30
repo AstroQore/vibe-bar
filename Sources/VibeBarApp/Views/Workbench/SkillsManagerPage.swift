@@ -14,6 +14,8 @@ struct SkillsManagerPage: View {
     @ObservedObject var model: SkillsManagerModel
     /// Read-only plugin skills come from the Library, never the Skills engine.
     var library: AgentLibraryManagerModel?
+    /// Read-only skill diagnostics (`SkillDiagnosticsSection`).
+    var insights: SessionInsightsController?
 
     @State private var showsZipImporter = false
     @State private var toastDismissal: Task<Void, Never>?
@@ -26,6 +28,7 @@ struct SkillsManagerPage: View {
     var body: some View {
         VStack(alignment: .leading, spacing: density.interSectionSpacing) {
             toolbar
+            if let insights { SkillDiagnosticsSection(density: density, insights: insights, skills: model.skills) }
             skillList
             if let library { LibraryProvidedSkillsSection(density: density, library: library) }
         }
