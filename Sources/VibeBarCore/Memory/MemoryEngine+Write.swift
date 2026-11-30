@@ -1272,15 +1272,15 @@ extension MemoryEngine {
                 + "send the lead paragraph without them.")
         }
         // `why` is quoted into the History entry, so it follows the same
-        // rules: a heading there would become the hub's last section, and an
-        // unclosed fence anywhere would hide the state block from every reader.
+        // rules: a heading there would become the hub's last section, and a
+        // fence could hide the state block or turn code into live text.
         let why = request.why ?? ""
         guard MemoryMarkdown.headings(in: text).isEmpty, MemoryMarkdown.headings(in: why).isEmpty else {
             return refusal("A lead paragraph and its 'why' have no headings; send them as plain paragraphs. Nothing was written.")
         }
-        guard MemoryMarkdown.hasBalancedFences(text), MemoryMarkdown.hasBalancedFences(why) else {
-            return refusal("A code fence (``` or ~~~) in 'text' or 'why' is not closed; an open fence would hide the hub's "
-                + "state block. Close it and call again. Nothing was written.")
+        guard !MemoryMarkdown.containsFenceLine(text), !MemoryMarkdown.containsFenceLine(why) else {
+            return refusal("A hub lead is a short paragraph: 'text' and 'why' may not contain a code fence (``` or ~~~). "
+                + "Use inline `code` instead. Nothing was written.")
         }
         let hubs = index.records(basenameKey: slug).filter(\.isHub)
         guard let hub = hubs.first else {
@@ -1330,10 +1330,17 @@ extension MemoryEngine {
         let leadLines = ([""] + normalised.components(separatedBy: "\n") + [""]).map { $0 + cr }
         lines.replaceSubrange((location.h1Line + 1)..<location.beginLine, with: leadLines)
         var body = lines.joined(separator: "\n")
+        let day = clock.day()
+        let trimmedWhy = why.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\r\n", with: "\n")
+        let note = "_Replaced by \(Self.cleanAuthor(request.author)) on \(day)" + (trimmedWhy.isEmpty ? "._" : ": \(trimmedWhy)_")
+        // The boundary is checked on what will be written, after
+        // interpolation, not only on the raw arguments (§ 7).
+        if let crossing = crossDomainLink(
+            in: [normalised] + (oldLead.isEmpty ? [] : [note]), destination: hub.domain, scopeHint: false, folder: folder
+        ) {
+            return refusal(crossing)
+        }
         if !oldLead.isEmpty {
-            let day = clock.day()
-            let why = request.why?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let note = "_Replaced by \(Self.cleanAuthor(request.author)) on \(day)" + (why.isEmpty ? "._" : ": \(why.replacingOccurrences(of: "\r\n", with: "\n"))_")
             let entry = "### Lead until \(day)\n\n\(oldLead.replacingOccurrences(of: "\r\n", with: "\n"))\n\n\(note)\n"
             let lastH2 = MemoryMarkdown.headings(in: body).last { $0.level == 2 }
             let section = lastH2?.text == Self.hubHistoryHeading ? entry : "## \(Self.hubHistoryHeading)\n\n" + entry

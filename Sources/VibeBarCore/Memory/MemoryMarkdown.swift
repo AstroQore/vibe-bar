@@ -295,11 +295,11 @@ public enum MemoryMarkdown {
         return nil
     }
 
-    /// Whether every code fence in `text` is closed: an odd number of fence
-    /// lines would swallow everything after it, the state-block markers
-    /// included, for every reader of the body.
-    public static func hasBalancedFences(_ text: String) -> Bool {
-        lines(text).filter(isFence).count % 2 == 0
+    /// Whether any line of `text` opens or closes a fenced code block
+    /// (``` or ~~~, any length, any indentation). A hub lead is a short
+    /// paragraph, so `replaceLead` refuses such a line outright.
+    public static func containsFenceLine(_ text: String) -> Bool {
+        lines(text).contains(where: isFence)
     }
 
     /// Where a hub's lead paragraph sits: the lines strictly between its H1

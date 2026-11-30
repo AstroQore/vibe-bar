@@ -173,9 +173,12 @@ create a hub never rewrites an existing one by accident. Only a hub directly
 under `hubs/` or `<domain>/hubs/` qualifies (write target `hubLead`), and only
 when it is `active`, its first heading is the H1, no heading sits between the
 H1 and the block, and the opening marker starts its line; otherwise the call
-is refused and the lead stays for Obsidian. `text` must contain no heading and
-no marker text; secrets are refused and a link into another domain is refused
-as for any save (§ 7). The previous lead is appended to a closing
+is refused and the lead stays for Obsidian. A lead is a short paragraph:
+`text` and `why` may contain no heading, no marker text and no code-fence line
+(``` or ~~~; inline code is fine); secrets are refused, and a link into another
+domain is refused as for any save (§ 7), checked on the text as it will be
+written (the lead and the History annotation). After composing, the H1, lead
+and state block must still be found where they were, or nothing is written. The previous lead is appended to a closing
 `## History` section (created when the last `##` section is not already
 `History`), as `### Lead until <day>`, the old text verbatim, and a line
 naming the caller and its `why`, so nothing is lost and the history reads in

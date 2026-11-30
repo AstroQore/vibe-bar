@@ -494,16 +494,23 @@ final class MemoryGardenerToolsFollowUpTests: XCTestCase {
         return engine
     }
 
-    func testReplaceLeadRefusesOpenFencesAndHeadingsInWhy() async throws {
+    func testReplaceLeadRefusesFencesHeadingsAndRenderedCrossDomainLinks() async throws {
         let vault = try V()
+        try vault.write("company/hubs/acme.md", V.note(id: V.ulid(1), title: "Acme", kind: "hub", scope: "company", body: "# Acme\n"))
         let engine = try await ready(vault)
         let created = await engine.save(MemorySaveRequest(text: "Lead.", kind: .hub, project: "tidy"))
         let path = try XCTUnwrap(created.path)
         let before = vault.read(path)
         let cases: [(MemorySaveRequest, String)] = [
-            (MemorySaveRequest(text: "Run:\n```\nswift build", kind: .hub, project: "tidy", replaceLead: true), "not closed"),
-            (MemorySaveRequest(text: "x", kind: .hub, project: "tidy", why: "see\n~~~\nopen", replaceLead: true), "not closed"),
-            (MemorySaveRequest(text: "x", kind: .hub, project: "tidy", why: "because\n## Notes", replaceLead: true), "no headings")
+            (MemorySaveRequest(text: "Run:\n```\nswift build", kind: .hub, project: "tidy", replaceLead: true), "code fence"),
+            (MemorySaveRequest(text: "Run:\n\n```\nswift build\n```", kind: .hub, project: "tidy", replaceLead: true), "code fence"),
+            (MemorySaveRequest(text: "a\n```\nb\n~~~", kind: .hub, project: "tidy", replaceLead: true), "code fence"),
+            (MemorySaveRequest(text: "a\n````\nb\n```", kind: .hub, project: "tidy", replaceLead: true), "code fence"),
+            (MemorySaveRequest(text: "a\n   ~~~~~\nb", kind: .hub, project: "tidy", replaceLead: true), "code fence"),
+            (MemorySaveRequest(text: "x", kind: .hub, project: "tidy", why: "see\n~~~\nopen", replaceLead: true), "code fence"),
+            (MemorySaveRequest(text: "x", kind: .hub, project: "tidy", why: "```\n[[company/hubs/acme]]\n```", replaceLead: true), "code fence"),
+            (MemorySaveRequest(text: "x", kind: .hub, project: "tidy", why: "because\n## Notes", replaceLead: true), "no headings"),
+            (MemorySaveRequest(text: "x", kind: .hub, project: "tidy", why: "moved to [[company/hubs/acme]]", replaceLead: true), "segregated domain")
         ]
         for (request, expected) in cases {
             let result = await engine.save(request)
@@ -512,16 +519,20 @@ final class MemoryGardenerToolsFollowUpTests: XCTestCase {
         }
         XCTAssertEqual(vault.read(path), before)
 
-        // A closed fence is fine, and the block stays where every reader finds it.
-        let fenced = await engine.save(MemorySaveRequest(text: "Run:\n\n```\nswift build\n```", kind: .hub, project: "tidy", replaceLead: true))
-        XCTAssertEqual(fenced.action, .updated, fenced.message)
-        let after = MemoryNoteDocument(text: vault.read(path)).body
-        XCTAssertNotNil(MemoryMarkdown.managedBlock(in: after))
+        // Inline code is fine, and the block stays where every reader finds it.
+        let inline = await engine.save(MemorySaveRequest(
+            text: "Build with `swift build`; links look like `[[company/hubs/acme]]`.", kind: .hub, project: "tidy",
+            why: "use `swift test` too", replaceLead: true
+        ))
+        XCTAssertEqual(inline.action, .updated, inline.message)
+        let after = vault.read(path)
+        XCTAssertNotNil(MemoryMarkdown.managedBlock(in: MemoryNoteDocument(text: after).body))
+        XCTAssertTrue(after.contains("_Replaced by unknown on 2026-11-30: use `swift test` too_"), after)
         let again = await engine.save(MemorySaveRequest(text: "Plain lead.", kind: .hub, project: "tidy", why: "tidy", replaceLead: true))
         XCTAssertEqual(again.action, .updated, again.message)
         XCTAssertEqual(vault.read(path).components(separatedBy: "## History").count, 2)
-        XCTAssertTrue(MemoryMarkdown.hasBalancedFences("a\n```\nb\n```\n"))
-        XCTAssertFalse(MemoryMarkdown.hasBalancedFences("a\n```\nb\n"))
+        XCTAssertFalse(MemoryMarkdown.containsFenceLine("inline `code` only"))
+        XCTAssertTrue(MemoryMarkdown.containsFenceLine("a\n  ```swift\nb"))
     }
 
     func testReplaceLeadKeepsACRLFHubsLineEndings() async throws {
