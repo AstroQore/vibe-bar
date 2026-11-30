@@ -443,3 +443,122 @@ extension MemoryEngine {
         return result
     }
 }
+
+/// Which groups of the Browse view are open and which rows each one shows,
+/// with one rule the controller relies on: an open group always has rows,
+/// or a request in flight for them, and only the newest request for a group
+/// may publish.
+///
+/// Pure and main-actor agnostic, so the ordering of summaries, expansions
+/// and page answers is tested without the UI (`MemoryBrowseTests`).
+public struct MemoryBrowseOutline: Equatable, Sendable {
+    /// One page to fetch: `ticket` must still be the group's latest when
+    /// the answer comes back.
+    public struct Request: Hashable, Sendable {
+        public let group: MemoryBrowseGroupID
+        public let limit: Int
+        public let ticket: UInt64
+        public let filter: MemoryBrowseFilter
+    }
+
+    public let pageSize: Int
+    /// Groups the user opened.
+    public private(set) var expanded: Set<MemoryBrowseGroupID> = []
+    /// Groups a short filtered list opened on its own.
+    public private(set) var autoExpanded: Set<MemoryBrowseGroupID> = []
+    public private(set) var pages: [MemoryBrowseGroupID: MemoryBrowsePage] = [:]
+    public private(set) var filter: MemoryBrowseFilter
+    /// Groups of the last summary; requests go out only for these.
+    public private(set) var present: Set<MemoryBrowseGroupID>?
+    private var limits: [MemoryBrowseGroupID: Int] = [:]
+    /// The latest ticket per group still waiting for its answer.
+    public private(set) var pending: [MemoryBrowseGroupID: UInt64] = [:]
+    private var counter: UInt64 = 0
+
+    public init(filter: MemoryBrowseFilter = MemoryBrowseFilter(), pageSize: Int = MemoryEngine.browsePageSize) {
+        self.filter = filter
+        self.pageSize = max(1, pageSize)
+    }
+
+    public func isOpen(_ id: MemoryBrowseGroupID) -> Bool {
+        expanded.contains(id) || autoExpanded.contains(id)
+    }
+
+    /// Open groups of the last summary.
+    public var openGroups: Set<MemoryBrowseGroupID> {
+        expanded.union(autoExpanded).intersection(present ?? [])
+    }
+
+    private mutating func request(_ id: MemoryBrowseGroupID) -> Request {
+        counter &+= 1
+        pending[id] = counter
+        return Request(group: id, limit: limits[id] ?? pageSize, ticket: counter, filter: filter)
+    }
+
+    /// Opens or closes a group. Opening asks for its rows (unless the last
+    /// summary does not list it — the next summary will).
+    public mutating func toggle(_ id: MemoryBrowseGroupID) -> [Request] {
+        if isOpen(id) {
+            expanded.remove(id)
+            autoExpanded.remove(id)
+            limits[id] = nil
+            pages[id] = nil
+            pending[id] = nil
+            return []
+        }
+        expanded.insert(id)
+        limits[id] = pageSize
+        guard present?.contains(id) ?? false else { return [] }
+        return [request(id)]
+    }
+
+    /// One more page of an open group.
+    public mutating func showMore(_ id: MemoryBrowseGroupID) -> [Request] {
+        guard isOpen(id), present?.contains(id) ?? false else { return [] }
+        limits[id] = (limits[id] ?? pageSize) + pageSize
+        return [request(id)]
+    }
+
+    /// A new filter: answers for the old one are refused from now on; the
+    /// summary for the new one re-asks every open group.
+    public mutating func setFilter(_ filter: MemoryBrowseFilter) {
+        guard filter != self.filter else { return }
+        self.filter = filter
+    }
+
+    /// A summary for the current filter arrived: adopt which groups exist
+    /// and which the filter opened, drop rows of groups that vanished, and
+    /// ask again for every open group (the index or filter may have moved).
+    /// A summary for another filter changes nothing.
+    public mutating func applySummary(_ summary: MemoryBrowseSummary, autoExpand: Set<MemoryBrowseGroupID>) -> [Request] {
+        guard summary.filter == filter else { return [] }
+        let groups = Set(summary.sections.flatMap { $0.groups.map(\.id) })
+        present = groups
+        autoExpanded = autoExpand.intersection(groups)
+        pages = pages.filter { groups.contains($0.key) }
+        pending = pending.filter { groups.contains($0.key) }
+        return openGroups.sorted { ($0.section.id, $0.key) < ($1.section.id, $1.key) }.map { request($0) }
+    }
+
+    /// An answer: kept only when it is the group's latest request, for the
+    /// current filter, and the group is still open.
+    @discardableResult
+    public mutating func accept(_ page: MemoryBrowsePage, for request: Request) -> Bool {
+        guard pending[request.group] == request.ticket, request.filter == filter, isOpen(request.group) else { return false }
+        pending[request.group] = nil
+        pages[request.group] = page
+        return true
+    }
+
+    /// A request that will never answer (its engine went away): forget it
+    /// so a later summary asks again.
+    public mutating func abandon(_ request: Request) {
+        if pending[request.group] == request.ticket { pending[request.group] = nil }
+    }
+
+    /// Open groups of the last summary that have neither rows nor a
+    /// request in flight. Empty whenever the controller is consistent.
+    public var stranded: Set<MemoryBrowseGroupID> {
+        openGroups.filter { pages[$0] == nil && pending[$0] == nil }
+    }
+}

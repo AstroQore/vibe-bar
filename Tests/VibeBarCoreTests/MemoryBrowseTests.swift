@@ -221,4 +221,119 @@ final class MemoryBrowseTests: XCTestCase {
         XCTAssertLessThan(ms(pageTime), 50)
         XCTAssertLessThan(ms(cold), 1_500)
     }
+
+    // MARK: Outline (open groups, pages, requests)
+
+    private func group(_ key: String, section: MemoryBrowseSection = .main) -> MemoryBrowseGroupID {
+        MemoryBrowseGroupID(section: section, key: key)
+    }
+
+    private func summary(_ keys: [String], filter: MemoryBrowseFilter = MemoryBrowseFilter(), revision: UInt64 = 1) -> MemoryBrowseSummary {
+        let groups = keys.map { key in
+            MemoryBrowseGroup(id: group(key), kind: .hub, title: key, hubKind: nil, hubHandle: nil, shown: 1, total: 1, latestUpdated: nil)
+        }
+        return MemoryBrowseSummary(
+            revision: MemoryBrowseRevision(epoch: 0, revision: revision, day: "2026-11-30"),
+            filter: filter,
+            sections: [MemoryBrowseSectionSummary(section: .main, groups: groups, shown: groups.count, total: groups.count, isLoaded: true)]
+        )
+    }
+
+    private func page(_ id: MemoryBrowseGroupID, rows: Int, total: Int? = nil) -> MemoryBrowsePage {
+        let made = (0..<rows).map { n in
+            MemoryBrowseRow(
+                id: "\(id.key)/\(n).md", handle: "\(id.key)-\(n)", title: "\(n)", kind: "fact", status: .active,
+                scope: "global", isHub: false, pinned: false, trust: "[verified]", stale: false, volatility: nil,
+                sourceVerified: true, updated: nil, characterCount: 10, link: "obsidian://open"
+            )
+        }
+        return MemoryBrowsePage(group: id, rows: made, total: total ?? rows)
+    }
+
+    /// The reviewed race: a group opened while a summary is in flight keeps
+    /// its rows (or gets a request) when that summary lands.
+    func testGroupOpenedDuringASummaryIsNeitherDroppedNorStranded() {
+        var outline = MemoryBrowseOutline(pageSize: 10)
+        let a = group("a"), b = group("b")
+        XCTAssertTrue(outline.applySummary(summary(["a", "b"]), autoExpand: []).isEmpty)
+
+        // A summary refresh starts; meanwhile the user opens `a`, whose rows land first.
+        let opened = outline.toggle(a)
+        XCTAssertEqual(opened.map(\.group), [a])
+        XCTAssertTrue(outline.accept(page(a, rows: 3), for: opened[0]))
+
+        // The refresh lands: `a` keeps its rows and is asked again; nothing is stranded.
+        let again = outline.applySummary(summary(["a", "b"], revision: 2), autoExpand: [])
+        XCTAssertEqual(again.map(\.group), [a])
+        XCTAssertEqual(outline.pages[a]?.rows.count, 3)
+        XCTAssertTrue(outline.stranded.isEmpty)
+
+        // Opened while the refresh was in flight and before it published:
+        // the refresh's adoption asks for it.
+        _ = outline.toggle(b)
+        let refreshed = outline.applySummary(summary(["a", "b"], revision: 3), autoExpand: [])
+        XCTAssertEqual(Set(refreshed.map(\.group)), [a, b])
+        XCTAssertTrue(outline.stranded.isEmpty)
+    }
+
+    func testOnlyTheLatestRequestForAGroupPublishes() {
+        var outline = MemoryBrowseOutline(pageSize: 10)
+        let a = group("a")
+        _ = outline.applySummary(summary(["a"]), autoExpand: [])
+        let first = outline.toggle(a)[0]
+        let more = outline.showMore(a)[0]
+        XCTAssertEqual(more.limit, 20)
+        // The newer, larger page lands first; the older one is refused after it.
+        XCTAssertTrue(outline.accept(page(a, rows: 20, total: 25), for: more))
+        XCTAssertFalse(outline.accept(page(a, rows: 10, total: 25), for: first))
+        XCTAssertEqual(outline.pages[a]?.rows.count, 20)
+        // And the other order: the older answer is refused while the newer is pending.
+        let next = outline.showMore(a)[0]
+        XCTAssertFalse(outline.accept(page(a, rows: 10), for: first))
+        XCTAssertTrue(outline.accept(page(a, rows: 25, total: 25), for: next))
+    }
+
+    func testAnswersForAnOldFilterOrAClosedGroupAreRefused() {
+        var outline = MemoryBrowseOutline(pageSize: 10)
+        let a = group("a")
+        _ = outline.applySummary(summary(["a"]), autoExpand: [])
+        let request = outline.toggle(a)[0]
+        outline.setFilter(MemoryBrowseFilter(text: "x"))
+        XCTAssertFalse(outline.accept(page(a, rows: 1), for: request))
+        // The old filter's summary is ignored; the new one asks again.
+        XCTAssertTrue(outline.applySummary(summary(["a"]), autoExpand: []).isEmpty)
+        let renewed = outline.applySummary(summary(["a"], filter: MemoryBrowseFilter(text: "x")), autoExpand: [])
+        XCTAssertEqual(renewed.first?.filter.text, "x")
+
+        _ = outline.toggle(a) // closed
+        XCTAssertFalse(outline.accept(page(a, rows: 1), for: renewed[0]))
+        XCTAssertNil(outline.pages[a])
+    }
+
+    func testAutoExpansionAndVanishedGroups() {
+        var outline = MemoryBrowseOutline(pageSize: 10)
+        let a = group("a"), b = group("b")
+        let requests = outline.applySummary(summary(["a", "b"]), autoExpand: [a, group("gone")])
+        XCTAssertEqual(requests.map(\.group), [a])
+        XCTAssertTrue(outline.isOpen(a))
+        XCTAssertTrue(outline.accept(page(a, rows: 2), for: requests[0]))
+        // `a` leaves the summary: its rows go, nothing is asked for it.
+        _ = outline.toggle(b)
+        let next = outline.applySummary(summary(["b"]), autoExpand: [])
+        XCTAssertEqual(next.map(\.group), [b])
+        XCTAssertNil(outline.pages[a])
+        // A request that will never answer is forgotten, and the next summary repairs it.
+        outline.abandon(next[0])
+        XCTAssertEqual(outline.stranded, [b])
+        XCTAssertEqual(outline.applySummary(summary(["b"], revision: 9), autoExpand: []).map(\.group), [b])
+        XCTAssertTrue(outline.stranded.isEmpty)
+    }
+
+    /// A group opened before any summary is asked for by the first one.
+    func testAGroupOpenedBeforeTheFirstSummaryIsAskedForByIt() {
+        var outline = MemoryBrowseOutline(pageSize: 10)
+        let a = group("a")
+        XCTAssertTrue(outline.toggle(a).isEmpty)
+        XCTAssertEqual(outline.applySummary(summary(["a"]), autoExpand: []).map(\.group), [a])
+    }
 }
