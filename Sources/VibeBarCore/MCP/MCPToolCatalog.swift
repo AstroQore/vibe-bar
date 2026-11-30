@@ -185,6 +185,9 @@ public enum MCPToolCatalog {
             Ollama's reported credit wallet is under accounts[].ollamaCredits, separate from quota buckets. \
             Manual usage-limit resets (Codex, Claude, Grok) are under accounts[].resetCredits: how many are \
             left and, per credit, when it expires and which bucket ids it clears. \
+            ChatGPT Agentic accounts may carry accounts[].usageBreakdown: Codex use by feature, surface and \
+            model from chatgpt.com's per-UTC-day analytics, as shares (currentWindow = the weekly window's \
+            days so far, first day partial; last7Days; last30Days); isStale marks a kept copy. \
             A bucket with notStarted: true is a window that begins at the account's next request \
             (Claude, Codex 5 Hours / Weekly): it has no running countdown. \
             'lastUpdated' is when the numbers \

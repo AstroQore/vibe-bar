@@ -611,6 +611,18 @@ struct QuotaGroupCard: View {
                 )
                 .padding(.vertical, 2)
             }
+            // ChatGPT Agentic's weekly row: the daily analytics split by
+            // feature and model (and by surface when the table above is not
+            // drawn because the window's days carry no data yet).
+            if item.tool == .codex, bucket.id == CodexUsageBreakdownSummarizer.weeklyBucketID,
+               let usage = item.accountId.flatMap({ quotaService.cachedQuota(for: $0) })?.usageBreakdown {
+                CodexUsageBreakdownSection(
+                    breakdown: usage,
+                    showsSurfaces: breakdown == nil,
+                    fontSize: density.subtitleFontSize,
+                    now: now
+                )
+            }
             Text(SubscriptionWindowProgress.summary(
                 usedPercent: used,
                 resetAt: bucket.notStarted ? nil : bucket.resetAt,

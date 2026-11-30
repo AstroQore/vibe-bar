@@ -13,6 +13,9 @@ public struct AccountQuota: Codable, Hashable, Sendable {
     /// has none or the account returned no reset-credit data.
     public var resetCredits: ResetCredits?
     public var chatGPTChat: ChatGPTChatSummary?
+    /// How the account's use split by feature, surface and model, from the
+    /// provider's per-day analytics (Codex today). Nil when there is none.
+    public var usageBreakdown: QuotaUsageBreakdown?
 
     public init(
         accountId: String,
@@ -24,7 +27,8 @@ public struct AccountQuota: Codable, Hashable, Sendable {
         error: QuotaError? = nil,
         providerExtras: ProviderExtras? = nil,
         resetCredits: ResetCredits? = nil,
-        chatGPTChat: ChatGPTChatSummary? = nil
+        chatGPTChat: ChatGPTChatSummary? = nil,
+        usageBreakdown: QuotaUsageBreakdown? = nil
     ) {
         self.accountId = accountId
         self.tool = tool
@@ -36,6 +40,7 @@ public struct AccountQuota: Codable, Hashable, Sendable {
         self.providerExtras = providerExtras
         self.resetCredits = resetCredits
         self.chatGPTChat = chatGPTChat
+        self.usageBreakdown = usageBreakdown
     }
 
     public var ollamaCredits: OllamaCreditUsage? {
@@ -61,6 +66,7 @@ public struct AccountQuota: Codable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case accountId, tool, buckets, plan, email, queriedAt, error, providerExtras, resetCredits, chatGPTChat
+        case usageBreakdown
     }
 
     public init(from decoder: Decoder) throws {
@@ -74,6 +80,9 @@ public struct AccountQuota: Codable, Hashable, Sendable {
         providerExtras = try c.decodeIfPresent(ProviderExtras.self, forKey: .providerExtras)
         resetCredits = try c.decodeIfPresent(ResetCredits.self, forKey: .resetCredits)
         chatGPTChat = try c.decodeIfPresent(ChatGPTChatSummary.self, forKey: .chatGPTChat)
+        // Optional analytics: a copy this build cannot read must never cost
+        // the quota it rides on.
+        usageBreakdown = (try? c.decodeIfPresent(QuotaUsageBreakdown.self, forKey: .usageBreakdown)) ?? nil
         error = nil
     }
 
@@ -88,5 +97,6 @@ public struct AccountQuota: Codable, Hashable, Sendable {
         try c.encodeIfPresent(providerExtras, forKey: .providerExtras)
         try c.encodeIfPresent(resetCredits, forKey: .resetCredits)
         try c.encodeIfPresent(chatGPTChat, forKey: .chatGPTChat)
+        try c.encodeIfPresent(usageBreakdown, forKey: .usageBreakdown)
     }
 }
