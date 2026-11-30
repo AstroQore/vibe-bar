@@ -279,7 +279,7 @@ domains. The one rule is that the engine does not cross-reference them.
 
 All tools answer compact text by default (`format: "json"` available). Read
 tools are always on once a vault is bound. Write tools are behind one setting,
-off by default.
+on by default; a vault is only ever bound by the user.
 
 | Tool | Does |
 | --- | --- |
