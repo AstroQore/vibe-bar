@@ -55,7 +55,10 @@ that prepares a vault for it. It is normative for the vault format ("format 2").
 `restricted` folders are **segregated domains** (§ 7): searched like any other
 note and labelled with their domain, but never cross-referenced by the engine.
 (The key keeps its name for format compatibility.) `cold` folders are indexed
-lazily and searched only when a call sets `includeCold`.
+lazily and searched only when a call sets `includeCold`; `memory.read` opens
+a cold note by id. They are never rewritten and never reviewed: a cold note
+appears in no `memory.review` bucket or count, and takes part in none of its
+comparisons (shared basenames, repeated titles).
 
 ## 3. Vault layout
 
@@ -88,8 +91,8 @@ only that key's lines; every other byte stays as it was.
 | `id` | yes | 26-char ULID, assigned once, never reused |
 | `kind` | yes | `hub`, `fact`, `decision`, `incident`, `runbook`, `preference`, `capability`, `workstream`, `reference` |
 | `title` | yes | one line |
-| `status` | yes | `active`, `candidate`, `superseded`, `archived` |
-| `scope` | yes | `global`, or `project:<slug>`, `host:<slug>`, `service:<slug>`, `harness:<slug>`, `company` |
+| `status` | yes | `active`, `candidate`, `superseded`, `archived`. A missing or unrecognised value is read as `active` (the note is the user's) and reported as non-conforming. |
+| `scope` | yes | `global`, or `project:<slug>`, `host:<slug>`, `service:<slug>`, `harness:<slug>`, `company` (see below) |
 | `entities` | no | list of quoted wikilinks to hubs, e.g. `["[[vibe-bar]]"]` |
 | `origin` | yes | `user`, `agent`, `distilled`, `imported` |
 | `author` | yes | free-form caller identity (the MCP client name), not an enum |
@@ -98,10 +101,21 @@ only that key's lines; every other byte stays as it was.
 | `volatility` | yes | `stable`, `slow`, `volatile` |
 | `confidence` | yes | `high`, `medium`, `low` |
 | `source` | yes | `verified`, `user-stated`, `inferred`, `unverified` |
-| `supersedes`, `superseded_by` | no | note ids |
+| `supersedes`, `superseded_by` | no | note handles: the id, or the basename of a note without one; resolved by id first, then by basename |
+| `contradicts` | no | note handles, as above; set by `memory.save` on a candidate that contradicts them (§ 9) |
 | `evidence` | no | list of strings: session refs, commands, paths, URLs |
 | `pinned` | no | boolean |
 | `tags` | no | list |
+
+A note's segregated domain (§ 7) comes from its folder, never from its
+`scope`. The one domain word `scope` accepts is the literal `company`,
+whatever `restricted` lists: a `scope` naming another configured domain is
+reported as an invalid value, and `company` is accepted even in a vault that
+does not list `company`. A note the engine saves into a domain without a
+`project:`/`host:`/`service:`/`harness:` scope gets `scope: company` when
+the domain is the folder `company`, otherwise `scope: global`. As a
+`memory.save` argument, `scope` must instead name a configured domain or be
+a scope other than `company`.
 
 Rules the engine enforces on its own writes and reports (never "fixes") on
 notes it did not write:
@@ -114,7 +128,14 @@ notes it did not write:
 
 ### Hubs
 
-A hub is the entry point for one entity. It has two parts:
+A hub is the entry point for one entity. A note counts as a hub when its
+`kind` is `hub` or when it sits in a folder named `hubs` at any depth
+(`hubs/x.md`, `projects/hubs/x.md`); every such note is listed as a hub and
+used as a project's entry point. The engine writes a hub's marked block only
+at `hubs/<file>.md`, `<domain>/hubs/<file>.md` or `user/preferences.md`; a
+hub anywhere else is read, never rewritten (if it carries the markers, the
+daily pass counts its block as a failed write and retries it). It has two
+parts:
 
 ```markdown
 <!-- vibebar:begin state -->
@@ -127,6 +148,16 @@ Anything outside the markers belongs to the user and is never rewritten.
 Only markers outside fenced code and inline code spans count: a hub that
 shows the markers in a code example keeps that example as it is, and the
 block is the first pair after it.
+
+`memory.save` with `kind: "hub"` creates a hub: `hubs/<slug>.md`, or
+`<domain>/hubs/<slug>.md` when the call's `scope` or `cwd` attributes it to a
+domain (§ 7), where `<slug>` is the call's `project` in kebab case. The file
+has the format 2 keys (`kind: hub`, `status: active`, `scope:
+project:<slug>`, `entities: ["[[<slug>]]"]`), an H1 with the title (the
+call's `title`, else its `project`), `text` as the lead paragraph, then the
+marked block with an empty list, and `why` under `## Why`. It is created
+exclusively and never replaces a file; any existing note with that basename,
+in any folder (cold included), refuses the call.
 
 The marked block is the only generated prose in the vault. Each sentence in it
 carries the id of the note that supports it; a sentence the verifier cannot
@@ -251,11 +282,11 @@ off by default.
 | `memory.context` | `{cwd?, task?, maxChars?}` → one brief for the start of a task: the user's standing preferences, the project hub's state block, open workstreams, and the notes most relevant to `task`. Default 3,000 characters. A preference note enters whole (not its first chunk), sharing the section's budget; a longer one is cut at a paragraph and points to the note. |
 | `memory.search` | `{query, scope?, kind?, project?, includeCold?, limit?, maxChars?}` → ranked chunks with note id, title, trust tag and an `obsidian://` link. `scope` is a note scope, a domain (`company`) or an excluded domain (`-company`). |
 | `memory.read` | `{id, section?, maxChars?}` → one note or one of its sections. |
-| `memory.save` | `{text, title?, kind?, project?, evidence?, source?, why?, scope?, cwd?}` → runs the write pipeline (§ 9). Answers with what it did: created, merged into an existing note's evidence, recorded as superseding, or held as a candidate, and why. |
-| `memory.verify` | `{id, evidence?}` → the caller re-checked this against reality; sets `verified` to today and `source: verified`. |
+| `memory.save` | `{text, title?, kind?, project?, evidence?, source?, why?, scope?, cwd?}` → runs the write pipeline (§ 9). Answers with what it did: created, merged into an existing note's evidence, recorded as superseding, or held as a candidate, and why. With `kind: "hub"` it creates a hub instead (§ 4): `project` is required, `scope` may only be a domain or `project:<slug>`, and an existing note with the hub's basename refuses it. |
+| `memory.verify` | `{id, evidence?}` → the caller re-checked this against reality; sets `verified` to today and `source: verified`. A `candidate` with at least one evidence item (in the call or already on the note) becomes `active`, and the answer says so; without evidence it stays a candidate and the answer says what is missing. A candidate whose `supersedes` note is still `active` stays a candidate (the replacement pair is unfinished). A promoted candidate keeps its `contradicts`; the answer names the contradicted notes still current, and `memory.review` keeps listing the conflict. |
 | `memory.supersede` | `{id, text, evidence?, why}` → writes the replacement and links both notes. The old note stays, marked `superseded`. A note already superseded is refused with the id of its replacement. |
 | `memory.forget` | `{id, why}` → `status: archived`. |
-| `memory.review` | `{limit?, scope?}` → the queue a maintainer works through: candidates, conflicts, stale volatile notes, oversized notes. |
+| `memory.review` | `{limit?, scope?}` → the queue a maintainer works through: candidates, conflicts, stale volatile notes, oversized and non-conforming notes, duplicate basenames, proposals and interrupted writes. Cold folders are left out (§ 2). |
 
 Server instructions tell an agent to call `memory.context` once when it starts
 a task, `memory.search` before asking the user something they may have said
@@ -280,7 +311,10 @@ rebind no call is answered from the previous vault.
 4. **Relate.** For each neighbour decide: same fact, update of it, contradicts
    it, or unrelated, never across a domain boundary. Same fact → add the new evidence to the existing note, no
    new note. Update → write the new note and supersede the old. Contradiction →
-   write the new note as `candidate`, flag both for review. With no decision
+   write the new note as `candidate` with `contradicts` naming the notes it
+   contradicts, flag both for review. `memory.verify` with evidence promotes
+   it to `active` (§ 8); the conflict stays in review until one side is
+   superseded or forgotten. With no decision
    model, an exact or near-exact text match counts as "same" and everything
    else is "unrelated".
 5. **Trust.** `source` defaults to `unverified`. A caller may claim
@@ -298,7 +332,8 @@ rebind no call is answered from the previous vault.
 
 ## 10. Lifecycle
 
-- A `candidate` untouched for 30 days becomes `archived`.
+- A `candidate` untouched for 30 days becomes `archived`; one verified with
+  evidence through `memory.verify` becomes `active` (§ 8).
 - A `volatile` note whose `verified` is older than 30 days is flagged in
   results and listed in `memory.review`; it is not archived for age alone.
 - A `runbook` retrieved often is proposed as a skill in the review queue.
@@ -315,8 +350,9 @@ rebind no call is answered from the previous vault.
   `obsidian://open?vault=<id>&file=<path>`.
 - The engine ships `.base` views into `_system/views/` on initialise: review
   queue, stale notes, by project. They are plain files the user may edit.
-- The engine writes only: new files under `notes/` (or `<domain>/notes/`),
-  front-matter fields of notes named in a tool call, the marked block of a hub,
+- The engine writes only: new files under `notes/` (or `<domain>/notes/`), a
+  new hub `hubs/<slug>.md` (or `<domain>/hubs/<slug>.md`) through
+  `memory.save` with `kind: "hub"`, front-matter fields of notes named in a tool call, the marked block of a hub,
   `_system/BRIEF.md` and each `<domain>/_BRIEF.md`, `_system/memory.json`
   (on initialise and when this Mac takes the `generator` role), and the views
   on initialise.

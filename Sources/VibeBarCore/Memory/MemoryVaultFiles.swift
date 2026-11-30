@@ -5,8 +5,8 @@ import Foundation
 ///
 /// The vault is the one place outside `~/.vibebar/` this feature writes
 /// (`AGENTS.md` § 7), and § 11 of the spec lists exactly what it may write:
-/// new notes under `notes/`, front-matter fields of a note a tool call named,
-/// a hub's marked block, `_system/BRIEF.md`, a segregated domain's own
+/// new notes under `notes/`, a new hub under `hubs/` (or `<domain>/hubs/`),
+/// front-matter fields of a note a tool call named, a hub's marked block, `_system/BRIEF.md`, a segregated domain's own
 /// `<domain>/_BRIEF.md`, `_system/memory.json`, and the views on initialise. `MemoryWriteTarget` is that list; `resolveForWrite`
 /// refuses any path that is not one of them, that leaves the bound vault
 /// root, that passes through a symbolic link, or that enters a dot-folder.
@@ -14,6 +14,10 @@ public enum MemoryWriteTarget: String, Sendable {
     /// A new atomic note: `notes/<yyyy>/<file>.md`, or the same shape inside
     /// a segregated domain (`company/notes/<yyyy>/<file>.md`).
     case newNote
+    /// A new hub created by `memory.save` with kind `hub`: `hubs/<slug>.md`,
+    /// or `<domain>/hubs/<slug>.md` inside a segregated domain. Written
+    /// exclusively, so it never replaces an existing file.
+    case newHub
     /// Front-matter fields of an existing note, never in a cold or system folder.
     case frontMatter
     /// The marked block of a hub under `hubs/` (or `<domain>/hubs/`).
@@ -81,6 +85,12 @@ public struct MemoryVaultFiles: Sendable {
             let underDomainNotes = parts.count == 4 && config.restricted.contains(parts[0])
                 && parts[1] == MemoryVaultPaths.notesFolder
             guard underNotes || underDomainNotes else { throw refuse("new notes go under notes/<yyyy>/") }
+        case .newHub:
+            guard lower.hasSuffix(".md") else { throw refuse("a hub is a .md file") }
+            let inHubs = parts.count == 2 && parts[0] == MemoryVaultPaths.hubsFolder
+            let inDomainHubs = parts.count == 3 && config.restricted.contains(parts[0])
+                && parts[1] == MemoryVaultPaths.hubsFolder
+            guard inHubs || inDomainHubs else { throw refuse("new hubs go directly under hubs/ or <domain>/hubs/") }
         case .frontMatter:
             guard lower.hasSuffix(".md") else { throw refuse("only Markdown notes have front matter") }
             switch config.folderClass(ofRelativePath: relativePath) {
