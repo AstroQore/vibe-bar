@@ -48,6 +48,10 @@ final class AgentLibraryDeliveryTests: XCTestCase {
     func definition(_ target: AgentLibraryTarget, _ name: String) async throws -> AgentMCPDefinition {
         try await service.readMCPDefinition(target: target, name: name, expectedRevision: revision(target)).definition
     }
+    /// What the Library's form shows: native spellings.
+    func editable(_ target: AgentLibraryTarget, _ name: String) async throws -> AgentMCPDefinition {
+        try await service.readMCPDefinitionForEditing(target: target, name: name, expectedRevision: revision(target)).definition
+    }
 
     static let aliases = [".gemini/config/GEMINI.md", ".gemini/config/AGENTS.md"]
     var canonicalPath: String { home.standardizedFileURL.resolvingSymlinksInPath().appendingPathComponent(".agents/AGENTS.md").path }
@@ -208,7 +212,7 @@ final class AgentLibraryDeliveryTests: XCTestCase {
         XCTAssertEqual(try server(".claude.json", "h")["type"], .string("http"))
         XCTAssertTrue(try text(".codex/config.toml").contains("https://example.invalid/h"))
         // Edited in place, the user's `url` + `type` spelling stays.
-        var edit = try await definition(.gemini, "h")
+        var edit = try await editable(.gemini, "h")
         edit.headers = ["X-Team": "synthetic"]
         _ = try await service.saveMCPDefinition(target: .gemini, definition: edit, expectedRevision: revision(.gemini),
                                                 replaceExisting: true)
@@ -347,8 +351,10 @@ final class AgentLibraryDeliveryTests: XCTestCase {
         // A Cursor entry the user wrote with `${NAME}` (cursor-agent reads it)
         // keeps that spelling when another field is edited.
         try write(".cursor/mcp.json", #"{"mcpServers":{"w":{"url":"https://example.invalid/w","headers":{"A":"${TOKEN}","B":"${env:OTHER}"}}}}"#)
-        var edit = try await definition(.cursor, "w")
-        XCTAssertEqual(edit.headers, ["A": "${TOKEN}", "B": "${OTHER}"])
+        let neutral = try await definition(.cursor, "w")
+        XCTAssertEqual(neutral.headers, ["A": "${TOKEN}", "B": "${OTHER}"])
+        var edit = try await editable(.cursor, "w")
+        XCTAssertEqual(edit.headers, ["A": "${TOKEN}", "B": "${env:OTHER}"])
         edit.headers["C"] = "plain"
         _ = try await service.saveMCPDefinition(target: .cursor, definition: edit, expectedRevision: revision(.cursor),
                                                 replaceExisting: true)
@@ -647,13 +653,15 @@ final class AgentLibraryDeliveryTests: XCTestCase {
             "transport": .string("streamable_http"), "url": .string("https://example.invalid/m"), "headers": .object(headers)])])]
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         try write(".config/muse/settings.json", String(decoding: try encoder.encode(root), as: UTF8.self) + "\n")
-        var edit = try await definition(.muse, "m")
-        XCTAssertNotEqual(edit.transport, .unknown)
-        XCTAssertEqual(edit.headers["H0"], "pa$$word")
-        XCTAssertEqual(edit.headers["H1"], "pa$word")
+        let neutral = try await definition(.muse, "m")
+        XCTAssertNotEqual(neutral.transport, .unknown)
+        XCTAssertEqual(neutral.headers["H0"], "pa$$word")
+        XCTAssertEqual(neutral.headers["H1"], "pa$word")
         // `$$$${A}` and `$${A}` are literal `${A}` text; `$${1bad}` is not reference-shaped.
-        XCTAssertEqual(edit.literalValues, ["headers.H4", "headers.H5"])
-        XCTAssertEqual(edit.headers["H7"], "${1bad}")
+        XCTAssertEqual(neutral.literalValues, ["headers.H4", "headers.H5"])
+        XCTAssertEqual(neutral.headers["H7"], "${1bad}")
+        var edit = try await editable(.muse, "m")
+        XCTAssertEqual(edit.headers["H0"], "pa$$$$word")
         edit.headers["New"] = "n"
         _ = try await service.saveMCPDefinition(target: .muse, definition: edit, expectedRevision: revision(.muse),
                                                 replaceExisting: true)
@@ -764,7 +772,7 @@ final class AgentLibraryDeliveryTests: XCTestCase {
         XCTAssertTrue(file.contains(#""Authorization" = "Bearer ${MY_TOKEN}""#) && !file.contains("bearer_token_env_var"), file)
         // … while an unchanged value keeps what the entry made of it.
         try write(".codex/config.toml", "[mcp_servers.ref]\ncommand = \"npx\"\nargs = []\nenv_vars = [\"MY_TOKEN\"]\n")
-        var ref = try await definition(.codex, "ref")
+        var ref = try await editable(.codex, "ref")
         ref.environment["NEW"] = "${NEW}"
         _ = try await service.saveMCPDefinition(target: .codex, definition: ref, expectedRevision: revision(.codex),
                                                 replaceExisting: true)
@@ -824,16 +832,18 @@ final class AgentLibraryDeliveryTests: XCTestCase {
             let saved = try await service.saveMCPDefinition(target: target, definition: created, expectedRevision: revision(target))
             XCTAssertTrue(saved.problems.isEmpty, "\(target)")
             XCTAssertEqual(try nativeHeader(target, "native"), input.written, "\(target)")
-            var read = try await definition(target, "native")
-            XCTAssertEqual(read.headers["Authorization"], input.neutral, "\(target)")
-            XCTAssertEqual(read.literalValues.contains("headers.Authorization"), input.literal, "\(target)")
+            let neutral = try await definition(target, "native")
+            XCTAssertEqual(neutral.headers["Authorization"], input.neutral, "\(target)")
+            XCTAssertEqual(neutral.literalValues.contains("headers.Authorization"), input.literal, "\(target)")
+            var read = try await editable(target, "native")
+            XCTAssertEqual(read.headers["Authorization"], input.written, "\(target)")
             // Edit another field: the value is kept as written.
             read.headers["X-Other"] = "cost 5$ and a$"
             _ = try await service.saveMCPDefinition(target: target, definition: read, expectedRevision: revision(target),
                                                     replaceExisting: true)
             XCTAssertEqual(try nativeHeader(target, "native"), input.written, "\(target)")
             // Edit the value itself, typing it again natively.
-            var retyped = try await definition(target, "native")
+            var retyped = try await editable(target, "native")
             retyped.headers["Authorization"] = input.reference + "x"
             let edited = try await service.saveMCPDefinition(target: target, definition: retyped,
                                                              expectedRevision: revision(target), replaceExisting: true)
@@ -893,10 +903,86 @@ final class AgentLibraryDeliveryTests: XCTestCase {
         XCTAssertTrue(toCodex.problems.isEmpty)
         // Cursor's own entry with it still round-trips.
         try write(".cursor/mcp.json", #"{"mcpServers":{"c":{"command":"c","args":[],"env":{"T":"${env:MY_TOKEN}"}}}}"#)
-        var own = try await definition(.cursor, "c")
+        var own = try await editable(.cursor, "c")
         own.args = ["x"]
         _ = try await service.saveMCPDefinition(target: .cursor, definition: own, expectedRevision: revision(.cursor),
                                                 replaceExisting: true)
         XCTAssertEqual(try server(".cursor/mcp.json", "c")["env"]?.object?["T"], .string("${env:MY_TOKEN}"))
+    }
+
+    // MARK: - Review round five: the form shows and takes native text
+
+    struct EditorCase {
+        let target: AgentLibraryTarget
+        let file: String
+        /// Header (remote) or environment (command) values as the file holds them.
+        let values: [String: String]
+        let remote: Bool
+    }
+    static let editorCases: [EditorCase] = [
+        .init(target: .muse, file: #"{"mcpServers":{"e":{"transport":"streamable_http","url":"https://example.invalid/e","headers":{"P":"pa$$$$word","L":"$${X}","R":"${X}","D":"${X:-d}"}}}}"#,
+              values: ["P": "pa$$$$word", "L": "$${X}", "R": "${X}", "D": "${X:-d}"], remote: true),
+        .init(target: .cursor, file: #"{"mcpServers":{"e":{"url":"https://example.invalid/e","headers":{"E":"Bearer ${env:X}","N":"${X}","P":"cost 5$"}}}}"#,
+              values: ["E": "Bearer ${env:X}", "N": "${X}", "P": "cost 5$"], remote: true),
+        .init(target: .claude, file: #"{"mcpServers":{"e":{"type":"http","url":"https://example.invalid/e","headers":{"R":"Bearer ${X}","D":"${X:-d}","P":"pa$$word"}}}}"#,
+              values: ["R": "Bearer ${X}", "D": "${X:-d}", "P": "pa$$word"], remote: true),
+        .init(target: .gemini, file: #"{"mcpServers":{"e":{"command":"c","args":[],"env":{"B":"$X/bin","R":"${X}","P":"cost 5$"}}}}"#,
+              values: ["B": "$X/bin", "R": "${X}", "P": "cost 5$"], remote: false),
+        .init(target: .grok, file: "[mcp_servers.e]\ncommand = \"c\"\nargs = []\nenv = { R = \"${X}\", D = \"${X:-d}\", P = \"pa$$word\" }\n",
+              values: ["R": "${X}", "D": "${X:-d}", "P": "pa$$word"], remote: false),
+        .init(target: .antigravity, file: #"{"mcpServers":{"e":{"command":"c","args":[],"env":{"L":"${X}","P":"pa$$word"}}}}"#,
+              values: ["L": "${X}", "P": "pa$$word"], remote: false),
+        .init(target: .mistralVibe, file: "[[mcp_servers]]\nname = \"e\"\ntransport = \"stdio\"\ncommand = \"c\"\nenv = { L = \"${X}\", P = \"pa$$word\" }\n",
+              values: ["L": "${X}", "P": "pa$$word"], remote: false),
+    ]
+
+    func nativeMap(_ target: AgentLibraryTarget, _ remote: Bool) throws -> [String: String] {
+        let key = remote ? target.headerKey : "env"
+        if target.isTOML {
+            let toml = try AgentLibraryTOML(Data(text(target.mcpRelativePath).utf8), arrayTables: target.tomlArrayTables)
+            return toml.entries["e"]?[key]?.stringMap ?? [:]
+        }
+        return try server(target.mcpRelativePath, "e")[key]?.stringMap ?? [:]
+    }
+
+    /// For each target: the form shows the file's own text; appending one
+    /// character to one value saves exactly that, and every other value
+    /// stays byte for byte.
+    func testTheFormShowsNativeTextAndAppendingACharacterChangesOnlyThat() async throws {
+        for item in Self.editorCases {
+            for key in item.values.keys.sorted() {
+                try write(item.target.mcpRelativePath, item.file)
+                var form = try await editable(item.target, "e")
+                let shown = item.remote ? form.headers : form.environment
+                XCTAssertEqual(shown, item.values, "\(item.target)")
+                if item.remote { form.headers[key]! += "!" } else { form.environment[key]! += "!" }
+                let saved = try await service.saveMCPDefinition(target: item.target, definition: form,
+                                                                expectedRevision: revision(item.target), replaceExisting: true)
+                XCTAssertTrue(saved.problems.isEmpty, "\(item.target) \(key)")
+                var expected = item.values
+                expected[key]! += "!"
+                XCTAssertEqual(try nativeMap(item.target, item.remote), expected, "\(item.target) \(key)")
+            }
+        }
+    }
+
+    func testCodexFormShowsItsFileAndDedicatedKeysAsTheyAreToday() async throws {
+        let file = "[mcp_servers.e]\ncommand = \"c\"\nargs = []\nenv = { L = \"${X}\", P = \"pa$$word\" }\nenv_vars = [{ name = \"T\", source = \"local\" }]\n"
+        for key in ["L", "P", "T"] {
+            try write(".codex/config.toml", file)
+            var form = try await editable(.codex, "e")
+            XCTAssertEqual(form.environment, ["L": "${X}", "P": "pa$$word", "T": "${T}"])
+            form.environment[key]! += "!"
+            _ = try await service.saveMCPDefinition(target: .codex, definition: form, expectedRevision: revision(.codex),
+                                                    replaceExisting: true)
+            let after = try text(".codex/config.toml")
+            if key == "T" {
+                // A changed value is the text the user typed; the variable is no longer passed.
+                XCTAssertTrue(after.contains(#""T" = "${T}!""#) && !after.contains("env_vars"), after)
+            } else {
+                XCTAssertTrue(after.contains(#"env_vars = [{ name = "T", source = "local" }]"#), after)
+                XCTAssertTrue(after.contains(key == "L" ? #""L" = "${X}!""# : #""P" = "pa$$word!""#), after)
+            }
+        }
     }
 }

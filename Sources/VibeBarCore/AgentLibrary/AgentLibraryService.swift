@@ -83,7 +83,35 @@ public actor AgentLibraryService {
                      revision: document.snapshot.revision)
     }
 
-    /// The Library's own create/edit form. What the user types is in the
+    /// The definition for the Library's own form: header and environment
+    /// values in the target's native spelling, exactly as the file holds
+    /// them (Muse's `$$`, Cursor's `${env:…}`, Gemini CLI's `$NAME`).
+    /// Codex's variable-naming keys are shown as the reference they make
+    /// (`Authorization: Bearer ${NAME}`, `${NAME}`). `saveMCPDefinition`
+    /// takes this spelling back; sharing and comparison use the neutral
+    /// `readMCPDefinition`.
+    public func readMCPDefinitionForEditing(target: AgentLibraryTarget, name: String,
+                                            expectedRevision: String) throws -> AgentMCPEditDocument {
+        let document = try mcpFile(target, expectedRevision: expectedRevision)
+        let actualName = try Self.lookup(name, target: target, entries: document.entries)
+        let fields = document.entries[actualName]!
+        var definition = Self.decode(name: actualName, fields: fields, target: target)
+        let native = Self.nativeValues(fields, definition: definition, target: target)
+        definition.headers = native.headers
+        definition.environment = native.environment
+        return .init(definition: definition, revision: document.snapshot.revision)
+    }
+
+    static func nativeValues(_ fields: [String: AgentLibraryValue], definition: AgentMCPDefinition,
+                             target: AgentLibraryTarget) -> (headers: [String: String], environment: [String: String]) {
+        let headers = fields[target.headerKey]?.stringMap ?? [:]
+        let environment = fields["env"]?.stringMap ?? [:]
+        return (Dictionary(uniqueKeysWithValues: definition.headers.map { ($0.key, headers[$0.key] ?? $0.value) }),
+                Dictionary(uniqueKeysWithValues: definition.environment.map { ($0.key, environment[$0.key] ?? $0.value) }))
+    }
+
+    /// The Library's own create/edit form, fed by
+    /// `readMCPDefinitionForEditing`. What the user types is in the
     /// target's own syntax: a reference where the target expands it
     /// (Cursor `${env:NAME}`, `${NAME}`, Gemini CLI's `$NAME`, Muse's `$$`
     /// escape), text where the target sends it as written. A value left as
@@ -93,16 +121,20 @@ public actor AgentLibraryService {
     public func saveMCPDefinition(target: AgentLibraryTarget, definition: AgentMCPDefinition,
                                   expectedRevision: String, replaceExisting: Bool = false) throws -> AgentLibraryMutationResult {
         let document = try mcpFile(target, expectedRevision: expectedRevision)
-        let current = document.entries[definition.name].map { Self.decode(name: definition.name, fields: $0, target: target) }
+        let entry = document.entries[definition.name]
+        let current = entry.map { Self.decode(name: definition.name, fields: $0, target: target) }
+        // Compared native to native, so nothing is decoded twice.
+        let shown = entry.flatMap { fields in current.map { Self.nativeValues(fields, definition: $0, target: target) } }
         var edited = definition
         edited.sourceTarget = target
         edited.literalValues = []
         var typed: [String: String] = [:]
-        func read(_ prefix: String, _ values: [String: String], _ shown: [String: String]) throws -> [String: String] {
+        func read(_ prefix: String, _ values: [String: String], _ shown: [String: String],
+                  _ neutral: [String: String]) throws -> [String: String] {
             var out: [String: String] = [:]
             for (key, value) in values {
-                if shown[key] == value {
-                    out[key] = value
+                if shown[key] == value, let kept = neutral[key] {
+                    out[key] = kept
                     if current?.literalValues.contains(prefix + key) == true { edited.literalValues.insert(prefix + key) }
                     continue
                 }
@@ -122,8 +154,8 @@ public actor AgentLibraryService {
             }
             return out
         }
-        edited.headers = try read("headers.", definition.headers, current?.headers ?? [:])
-        edited.environment = try read("env.", definition.environment, current?.environment ?? [:])
+        edited.headers = try read("headers.", definition.headers, shown?.headers ?? [:], current?.headers ?? [:])
+        edited.environment = try read("env.", definition.environment, shown?.environment ?? [:], current?.environment ?? [:])
         return try writeMCPDefinition(target: target, definition: edited, expectedRevision: expectedRevision,
                                       replaceExisting: replaceExisting, typed: typed)
     }

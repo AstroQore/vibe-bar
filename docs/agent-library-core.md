@@ -117,6 +117,7 @@ Public operations:
 - `saveMCPDefinition(target:definition:expectedRevision:replaceExisting:)`
 - `deleteMCPDefinition(target:name:expectedRevision:)`
 - `shareMCPDefinition(source:name:sourceRevision:targets:)`
+- `readMCPDefinitionForEditing(target:name:expectedRevision:)` (native spellings, for the form)
 - `readInstruction(id:expectedRevision:)`
 - `saveInstruction(id:text:expectedRevision:)`
 - `linkCanonicalInstructions(targets:)`
@@ -193,8 +194,12 @@ read, written, logged or shown.
 In the Library's own create/edit form (`saveMCPDefinition`), what the user
 types is in the target's own syntax: a reference where the target expands
 it (Cursor `${env:NAME}`, `${NAME}`, Gemini CLI `$NAME`, Muse `$$`), text
-where it sends values as written; it is written as typed, and a value left
-as shown keeps what the entry made of it. The cross-agent refusals below
+where it sends values as written; it is written as typed. The form is
+filled by `readMCPDefinitionForEditing`, which shows each header and
+environment value exactly as the file holds it (Codex's variable-naming
+keys as the reference they make), and a value left as shown is recognised
+by comparing native text with native text, so nothing is decoded twice and
+it keeps what the entry made of it. The cross-agent refusals below
 apply only to shares. A refused share fails as `unsupportedReference` (also listed up front in
 `unsupportedTargets`); the literal `${…}` is never written. `${…}` text in a
 place the target sends as written (Codex `http_headers` / `env`,

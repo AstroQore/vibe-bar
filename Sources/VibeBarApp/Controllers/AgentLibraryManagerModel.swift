@@ -149,7 +149,7 @@ final class AgentLibraryManagerModel: ObservableObject {
 
     func editMCP(_ row: AgentMCPDefinitionSummary) {
         perform {
-            let document = try await self.service.readMCPDefinition(target: row.target, name: row.operationName, expectedRevision: row.revision)
+            let document = try await self.service.readMCPDefinitionForEditing(target: row.target, name: row.operationName, expectedRevision: row.revision)
             self.editor = .init(kind: .mcp(originalName: document.definition.name), title: row.name,
                                 text: "", target: row.target,
                                 revisions: [row.target: document.revision], revision: document.revision,
