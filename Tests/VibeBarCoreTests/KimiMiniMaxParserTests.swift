@@ -410,7 +410,11 @@ final class KimiParserTests: XCTestCase {
                 membershipPath: .success(membershipStatsJSON),
                 legacyPath: .failure(.network("legacy unavailable"))
             ],
-            delayNanoseconds: [membershipPath: 50_000_000]
+            // Membership never answers within the budget (the sleep ends only
+            // when the timeout cancels it), so the timeout is the only way
+            // out: a 50 ms answer used to race a 1 ms timer that a busy
+            // machine could start late.
+            delayNanoseconds: [membershipPath: 600_000_000_000]
         )
 
         do {
@@ -424,8 +428,12 @@ final class KimiParserTests: XCTestCase {
         } catch let error as QuotaError {
             XCTAssertEqual(error, .network("timeout"))
         }
+        // The legacy fallback ran. Whether the membership request was already
+        // under way when the 1 ms timer fired is up to the scheduler (the
+        // request runs in its own detached task), so its order is not asserted.
         let requestedPaths = await recorder.requestedPaths()
-        XCTAssertEqual(requestedPaths, [membershipPath, legacyPath])
+        XCTAssertEqual(requestedPaths.filter { $0 == legacyPath }.count, 1)
+        XCTAssertTrue(Set(requestedPaths).isSubset(of: [membershipPath, legacyPath]))
     }
 
     func testMembershipCancellationDoesNotCallLegacy() async throws {

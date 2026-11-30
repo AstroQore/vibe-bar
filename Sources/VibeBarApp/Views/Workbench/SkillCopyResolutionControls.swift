@@ -47,7 +47,7 @@ struct SkillCopyResolutionControls: View {
             }
             if !skill.isLinked, let version, version.isReadable {
                 HStack(spacing: 8) {
-                    if let copy = version.copy, version.comparison == .differs, copy.name == skill.name {
+                    if version.canFeedSharedCopy, let copy = version.copy, version.comparison == .differs, copy.name == skill.name {
                         action(.replace)
                     }
                     if harnessCopy != nil {

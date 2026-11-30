@@ -17,4 +17,12 @@ public enum SessionRowClick: Sendable, Equatable {
     public static func route(rowID: String, selectedID: String?, shownID: String?) -> SessionRowClick {
         rowID == selectedID && shownID != rowID ? .reopen : .select
     }
+
+    /// Whether the click lands on the session that is already selected. The
+    /// selection publisher drops it then, so the search focus the click
+    /// carries (a full-text hit's term and turn) has to be applied by the
+    /// click itself or the pane keeps the previous term highlighted.
+    public static func refreshesSearchFocusDirectly(rowID: String, selectedID: String?) -> Bool {
+        rowID == selectedID
+    }
 }

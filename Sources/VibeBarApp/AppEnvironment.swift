@@ -544,13 +544,26 @@ final class AppEnvironment: ObservableObject {
                     self.scheduleClaudeRoutineBudgetPatchIfNeeded(for: quota)
                 }
                 self.scheduleQuotaAlertEvaluation()
-                self.scheduleCapacityEstimates()
+                // Window estimates wait for `capacityEvidenceRevision`: this
+                // publish lands before the refresh's observations, cycles and
+                // credits do, and an estimate from them would still count the
+                // previous fill.
                 if self.handledQuotaByAccount.contains(where: { map[$0.key] == nil }) {
                     self.handledQuotaByAccount = self.handledQuotaByAccount.filter {
                         map[$0.key] != nil
                     }
                 }
             }
+            .store(in: &cancellables)
+
+        // A refresh's observations, cycles and credits are all published
+        // before this moves, so the estimate never mixes a new used share
+        // with the evidence from before it (an early refill it would miss).
+        // The current value on subscribe is the launch pass.
+        service.$capacityEvidenceRevision
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.scheduleCapacityEstimates() }
             .store(in: &cancellables)
     }
 
@@ -1539,9 +1552,11 @@ private struct EInkConfiguration: Equatable {
 // MARK: - Quota alerts and window-size estimates
 
 /// One cached ledger answer for a window estimate. Valid while the window
-/// start and the ledger revision it was read at both hold.
+/// start, the reading it is cut off at and the ledger revision it was read
+/// at all hold.
 struct CapacityUsageEntry: Equatable {
     let windowStart: Date
+    let cutoff: Date
     let revision: UInt64
     let usage: QuotaWindowLedgerUsage?
 }
@@ -1657,17 +1672,21 @@ extension AppEnvironment {
                         )
                         continue
                     }
+                    // Numerator and denominator describe the same moment: the
+                    // ledger is read only up to the reading the share is from.
+                    let cutoff = QuotaCapacityEstimator.usageQueryEnd(
+                        bucket: bucket, readingAt: quota.queriedAt, countingFrom: countFrom
+                    )
                     var entry = capacityUsageCache[key]
-                    if entry?.windowStart != countFrom || entry?.revision != revision {
-                        let end = bucket.resetAt ?? Date()
+                    if entry?.windowStart != countFrom || entry?.cutoff != cutoff || entry?.revision != revision {
                         let usage = try? await ledger?.quotaWindowUsage(
                             tool: attribution.ledgerTool,
                             harnesses: attribution.harnesses,
                             modelSubstrings: attribution.modelSubstrings,
                             from: countFrom,
-                            to: end
+                            to: cutoff
                         )
-                        entry = CapacityUsageEntry(windowStart: countFrom, revision: revision, usage: usage)
+                        entry = CapacityUsageEntry(windowStart: countFrom, cutoff: cutoff, revision: revision, usage: usage)
                     }
                     cache[key] = entry
                     next[key] = QuotaCapacityEstimator.estimate(

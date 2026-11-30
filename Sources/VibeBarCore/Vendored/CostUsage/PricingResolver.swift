@@ -50,9 +50,27 @@ public enum PricingResolver {
         stateLock.lock()
         defer { stateLock.unlock() }
         if let loadedState { return loadedState }
-        let resolved = resolve(homeDirectory: RealHomeDirectory.path)
+        let resolved = resolveForProcess(homeDirectory: RealHomeDirectory.path)
         loadedState = resolved
         return resolved
+    }
+
+    /// True inside a test process (XCTest is loaded). There, a test that
+    /// sets no `testOverride` resolves against the built-in table instead
+    /// of whatever `~/.vibebar/pricing_cache.json` this Mac happens to hold,
+    /// so no result depends on the machine running it. A test that wants the
+    /// cache path passes its own temporary home.
+    static let ignoresRealHomeCache: Bool = NSClassFromString("XCTestCase") != nil
+
+    /// The table that ships with the app: the bundled catalog, else the
+    /// hard-coded floor.
+    static var builtIn: PricingDataSet { loadBundled() ?? PricingHardcoded.fallback }
+
+    /// `resolve(homeDirectory:)`, except that a test process never reads the
+    /// real home's cache.
+    static func resolveForProcess(homeDirectory: String) -> PricingDataSet {
+        if ignoresRealHomeCache, homeDirectory == RealHomeDirectory.path { return builtIn }
+        return resolve(homeDirectory: homeDirectory)
     }
 
     /// Stable content identity for the complete active pricing table.
@@ -121,7 +139,7 @@ public enum PricingResolver {
     @discardableResult
     public static func reloadIfChanged(homeDirectory: String = RealHomeDirectory.path) -> Bool {
         guard testOverride == nil else { return false }
-        let fresh = resolve(homeDirectory: homeDirectory)
+        let fresh = resolveForProcess(homeDirectory: homeDirectory)
         stateLock.lock()
         defer { stateLock.unlock() }
         let changed = loadedState != nil && loadedState != fresh

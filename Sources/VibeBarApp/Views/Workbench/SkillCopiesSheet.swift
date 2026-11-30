@@ -406,7 +406,7 @@ private struct SkillVersionRow: View {
     /// Only a differing copy of the same name may become the shared copy —
     /// the service refuses a rename because native switches are name-keyed.
     private var replaceableCopy: SkillCopy? {
-        guard !skill.isLinked, let copy = version.copy, version.kind != .shared, !copy.location.isBuiltIn,
+        guard !skill.isLinked, version.canFeedSharedCopy, let copy = version.copy,
               version.comparison == .differs, copy.name == skill.name
         else { return nil }
         return copy

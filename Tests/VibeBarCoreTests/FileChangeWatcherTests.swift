@@ -65,6 +65,32 @@ final class FileChangeWatcherTests: XCTestCase {
         wait(for: [second], timeout: 3)
     }
 
+    /// The window `SettingsStoreMergeTests.testASecondLossIsAddedToTheNotice`
+    /// fell into now and then: after a replace the old source is gone, and a
+    /// second writer's replace that lands before the new source is armed
+    /// raises no event at all. The re-arm itself has to look again.
+    func testAWriteLandingWhileTheWatcherReArmsIsStillReported() throws {
+        try writeAtomically("{}")
+        let file = self.file!
+        let reported = expectation(description: "the write made during the re-arm is reported")
+        reported.assertForOverFulfill = false
+        let watcher = watcher {
+            if (try? String(contentsOf: file, encoding: .utf8)) == #"{"b":2}"# { reported.fulfill() }
+        }
+        let rearms = OSAllocatedUnfairLockCounter()
+        watcher.beforeRearm = {
+            // Another writer replaces the file in exactly that instant.
+            if rearms.increment() == 1 { try? Data(#"{"b":2}"#.utf8).write(to: file, options: [.atomic]) }
+        }
+        watcher.start()
+        defer { watcher.stop() }
+
+        Thread.sleep(forTimeInterval: 0.1)
+        try writeAtomically(#"{"a":1}"#)
+
+        wait(for: [reported], timeout: 3)
+    }
+
     /// settings.json does not exist until something writes it, and a watcher
     /// started first still has to report that first write.
     func testReportsAFileThatDoesNotExistYet() throws {

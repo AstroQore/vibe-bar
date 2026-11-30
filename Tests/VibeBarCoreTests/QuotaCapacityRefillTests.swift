@@ -131,4 +131,37 @@ final class QuotaCapacityRefillTests: XCTestCase {
         XCTAssertEqual(estimate.tokens, 1_000_000)
         XCTAssertEqual(estimate.windowStart, windowStart)
     }
+    /// The review's example: a retained 10% reading, then as much again in
+    /// requests the ledger ingested after it. The estimate must not double.
+    func testUsageIsCutOffAtTheQuotaReading() async throws {
+        let (ledger, directory) = try UsageLedgerFixtures.makeLedger("Cutoff")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let reading = windowStart.addingTimeInterval(24 * hour)
+        let counted = UsageLedgerFixtures.event(date: reading.addingTimeInterval(-hour), model: "gpt-5",
+                                                input: 90_000, output: 10_000, messageId: "m1", harness: .codex)
+        let later = UsageLedgerFixtures.event(date: reading.addingTimeInterval(hour), model: "gpt-5",
+                                              input: 90_000, output: 10_000, messageId: "m2", harness: .codex)
+        // Local history from before the window, so the ledger covers it.
+        let ancient = UsageLedgerFixtures.event(date: windowStart.addingTimeInterval(-86_400), model: "gpt-5",
+                                                input: 1, output: 1, messageId: "m0", harness: .codex)
+        try await ledger.ingest(UsageLedgerFixtures.batch(
+            tool: .codex, events: [ancient, counted, later].map { UsageLedgerFixtures.priced($0) }
+        ))
+        let bucket = QuotaBucket(id: "weekly", title: "Weekly", shortLabel: "w", usedPercent: 10,
+                                 resetAt: windowStart.addingTimeInterval(604_800), rawWindowSeconds: 604_800)
+        let end = QuotaCapacityEstimator.usageQueryEnd(bucket: bucket, readingAt: reading, countingFrom: windowStart)
+        XCTAssertEqual(end, reading)
+        let usage = try await ledger.quotaWindowUsage(tool: .codex, harnesses: [.codex, .chatgptWork],
+                                                      modelSubstrings: nil, from: windowStart, to: end)
+        let estimate = QuotaCapacityEstimator.estimate(tool: .codex, bucket: bucket, usage: usage,
+                                                       privacyMode: false, countingStart: .from(windowStart))
+        XCTAssertEqual(estimate.tokens, 1_000_000, "Only the usage the 10% reading saw")
+
+        // A reading past the reset still stops at the reset, and never
+        // before the counting start.
+        XCTAssertEqual(QuotaCapacityEstimator.usageQueryEnd(bucket: bucket, readingAt: .distantFuture,
+                                                            countingFrom: windowStart), bucket.resetAt)
+        XCTAssertEqual(QuotaCapacityEstimator.usageQueryEnd(bucket: bucket, readingAt: windowStart.addingTimeInterval(-hour),
+                                                            countingFrom: windowStart), windowStart)
+    }
 }

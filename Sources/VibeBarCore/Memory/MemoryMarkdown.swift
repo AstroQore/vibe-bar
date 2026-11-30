@@ -130,6 +130,12 @@ public enum MemoryMarkdown {
 
     /// `[label]: destination` (up to three spaces in, optionally inside a
     /// blockquote), with the destination bare or in `<…>`.
+    /// A definition whose destination is on the next line: `[ref]:` and
+    /// nothing after it.
+    private static let referenceLabelOnlyPattern = try! NSRegularExpression(
+        pattern: #"^(?:\s{0,3}>)*\s{0,3}\[[^\]\n]+\]:\s*$"#
+    )
+
     private static let referenceDefinitionPattern = try! NSRegularExpression(
         pattern: #"^(?:\s{0,3}>)*\s{0,3}\[[^\]\n]+\]:\s*(?:<([^>\n]+)>|(\S+))"#
     )
@@ -142,9 +148,22 @@ public enum MemoryMarkdown {
     public static func referenceDefinitionTargets(in text: String) -> [String] {
         var result: [String] = []
         var inFence = false
-        for line in lines(text) {
-            if isFence(line) { inFence.toggle(); continue }
-            guard !inFence, line.contains("]:") else { continue }
+        let all = lines(text)
+        for (index, raw) in all.enumerated() {
+            if isFence(raw) { inFence.toggle(); continue }
+            guard !inFence, raw.contains("]:") else { continue }
+            var line = raw
+            // CommonMark lets the destination follow the colon on the next
+            // line (`[ref]:` then the target): read the two as one. The next
+            // line's own block-quote markers are not part of the target.
+            if referenceLabelOnlyPattern.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)) != nil,
+               index + 1 < all.count, !isFence(all[index + 1]) {
+                let next = all[index + 1]
+                let continuation = next.replacingOccurrences(
+                    of: #"^(?:\s{0,3}>)*"#, with: "", options: .regularExpression
+                )
+                line = raw + " " + continuation
+            }
             let range = NSRange(line.startIndex..., in: line)
             guard let match = referenceDefinitionPattern.firstMatch(in: line, range: range) else { continue }
             let group = match.range(at: 1).location != NSNotFound ? 1 : 2

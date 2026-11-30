@@ -134,9 +134,12 @@ extension AgentLibraryManagerModel {
             for planned in changes {
                 let file = planned.file
                 do {
-                    // Re-read: an earlier write through a shared source moved this revision.
-                    let fresh = try await self.service.managedBlockInventory().first { $0.file == file }
-                    let revision = fresh?.revision ?? draft.files.first { $0.file == file }?.revision ?? "missing"
+                    // The revision the editor was opened with, never a fresh
+                    // read: a file that changed meanwhile is refused as
+                    // `staleRevision` and reported, not overwritten. The plan
+                    // writes each shared destination once, so no earlier
+                    // write in this loop moves a later row's revision.
+                    let revision = planned.expectedRevision
                     let change = planned.upsert
                         ? try await self.service.upsertManagedBlock(file: file, id: id, content: content, expectedRevision: revision)
                         : try await self.service.removeManagedBlock(file: file, id: id, expectedRevision: revision)

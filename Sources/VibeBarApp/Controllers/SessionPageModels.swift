@@ -48,6 +48,14 @@ final class SessionsPageController {
     /// from it.
     @ObservationIgnored var pageWidth: CGFloat = 0
 
+    /// Mirrors the manager's `projectScopeGeneration` as observable state so
+    /// the masthead's project chip re-renders when the projectless signals
+    /// change, as the list rows already do.
+    private(set) var projectScopeGeneration: UInt64 = 0
+    @ObservationIgnored private var mastheadProjectCache: (
+        id: String, projectDir: String?, generation: UInt64, bucket: SessionManagerModel.ProjectBucket
+    )?
+
     @ObservationIgnored private var cancellables: Set<AnyCancellable> = []
     @ObservationIgnored private var paging = SessionListAutoPaging()
     @ObservationIgnored private var needsConversationResume = false
@@ -56,7 +64,7 @@ final class SessionsPageController {
         self.manager = manager
         self.structure = structure
         self.navigation = SessionNavigationModel(structure: structure) { [weak manager] in
-            await manager?.listedSourcePathsByHarness() ?? [:]
+            await manager?.listedSourcePathsByHarness() ?? SessionListedPaths()
         }
         self.list = SessionListModel(structure: structure)
         self.exporter = SessionMarkdownExporter(manager: manager, structure: structure)
@@ -143,7 +151,10 @@ final class SessionsPageController {
         manager.$projectScopeGeneration
             .removeDuplicates()
             .dropFirst()
-            .sink { [weak self] _ in self?.list.invalidateProjectScope() }
+            .sink { [weak self] generation in
+                self?.list.invalidateProjectScope()
+                self?.projectScopeGeneration = generation
+            }
             .store(in: &cancellables)
     }
 
@@ -187,6 +198,20 @@ final class SessionsPageController {
     /// The session the conversation pane shows — the list highlights it.
     var displayedID: String? { conversation.summary?.id }
 
+    /// The project the masthead shows for `summary`. Reading the generation
+    /// subscribes the caller to signal refreshes; the placement itself is
+    /// decided once per session and generation, not on every render.
+    func mastheadProject(for summary: SessionSummary) -> SessionManagerModel.ProjectBucket {
+        let generation = projectScopeGeneration
+        if let cached = mastheadProjectCache, cached.id == summary.id,
+           cached.projectDir == summary.projectDir, cached.generation == generation {
+            return cached.bucket
+        }
+        let bucket = SessionManagerModel.projectBucket(for: summary)
+        mastheadProjectCache = (summary.id, summary.projectDir, generation, bucket)
+        return bucket
+    }
+
     /// The Raw view reads the session the pane shows, which is not the
     /// selection while a thread opened from it is on screen: reading the
     /// selection put the parent's log under the thread's masthead.
@@ -198,6 +223,9 @@ final class SessionsPageController {
 
     func select(_ row: SessionListModel.DisplayRow) {
         guard ClaudeSubagentFiles.isSubagentSummary(row.summary) else {
+            let sameSession = SessionRowClick.refreshesSearchFocusDirectly(
+                rowID: row.id, selectedID: manager.selection?.id
+            )
             switch SessionRowClick.route(rowID: row.id, selectedID: manager.selection?.id, shownID: displayedID) {
             case .select:
                 manager.select(row.row)
@@ -205,6 +233,12 @@ final class SessionsPageController {
                 // The pane shows a thread opened from this session; the
                 // selection is already this row, so it will not fire again.
                 conversation.open(manager.selection ?? row.summary)
+            }
+            // Reselecting the open session never reaches the selection
+            // publisher; apply the focus this row carries here instead (a
+            // full-text hit's term, or none for a plain row).
+            if sameSession {
+                conversation.focusSearch(row.row.matchedSeq != nil ? manager.searchText : nil)
             }
             return
         }
@@ -268,13 +302,13 @@ final class SessionNavigationModel {
     @ObservationIgnored private let structure: SessionStructureService
     /// The index's listed logs by harness, the set thread counts are taken
     /// within. Read once per index generation.
-    @ObservationIgnored private let listedPaths: @Sendable () async -> [Harness: Set<String>]
-    @ObservationIgnored private var listedPathsCache: [Harness: Set<String>]?
+    @ObservationIgnored private let listedPaths: @Sendable () async -> SessionListedPaths
+    @ObservationIgnored private var listedPathsCache: SessionListedPaths?
     @ObservationIgnored private var counts: [Harness: Int] = [:]
     @ObservationIgnored private var threadCounts: [Harness: Int] = [:]
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
 
-    init(structure: SessionStructureService, listedPaths: @escaping @Sendable () async -> [Harness: Set<String>]) {
+    init(structure: SessionStructureService, listedPaths: @escaping @Sendable () async -> SessionListedPaths) {
         self.structure = structure
         self.listedPaths = listedPaths
     }
@@ -311,7 +345,7 @@ final class SessionNavigationModel {
         refreshTask = Task { [weak self, structure, listedPaths] in
             try? await Task.sleep(for: .seconds(2))
             guard !Task.isCancelled, let self else { return }
-            let listed: [Harness: Set<String>]
+            let listed: SessionListedPaths
             if let cached = self.listedPathsCache {
                 listed = cached
             } else {
@@ -319,7 +353,7 @@ final class SessionNavigationModel {
                 guard !Task.isCancelled else { return }
                 self.listedPathsCache = listed
             }
-            let threads = await structure.threadCounts(visiblePaths: listed)
+            let threads = await structure.threadCounts(visiblePaths: listed.paths, kitThreadPaths: listed.kitThreads)
             guard !Task.isCancelled else { return }
             self.refreshTask = nil
             guard threads != self.threadCounts else { return }
