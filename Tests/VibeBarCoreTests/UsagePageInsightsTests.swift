@@ -317,7 +317,7 @@ final class UsagePageInsightsTests: XCTestCase {
         XCTAssertTrue(first.contains("\"'=SUM(A1), ask p••••@example.com \"\"now\"\"\""), first)
         XCTAssertFalse(first.contains("person@example.com"))
         XCTAssertTrue(first.contains(",1.234567,"))
-        XCTAssertTrue(first.hasSuffix(",100.00,measured"))
+        XCTAssertTrue(first.hasSuffix(",100.00,measured,"), "status is the last column, empty when unknown")
         let second = lines[2]
         XCTAssertTrue(second.contains(",,"), "unpriced cost stays empty")
         XCTAssertTrue(second.hasSuffix(",,"), "no timing, no speed kind")

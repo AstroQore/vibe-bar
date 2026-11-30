@@ -29,6 +29,14 @@ struct UsageRequestsCard: View {
                             .foregroundStyle(.secondary)
                     }
                     UsageRequestSearchField(model: model)
+                    Toggle(isOn: Binding(get: { model.showsFailedOnly }, set: { model.setShowsFailedOnly($0) })) {
+                        Label(UsagePageStrings.requestFailedOnly, systemImage: "exclamationmark.triangle")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .toggleStyle(.button)
+                    .controlSize(.small)
+                    .tint(.red)
+                    .help(UsagePageStrings.requestFailedOnlyHelp)
                     if model.isExportingRequests {
                         HStack(spacing: 6) {
                             ProgressView().controlSize(.mini)
@@ -60,6 +68,14 @@ struct UsageRequestsCard: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
             }
+            if model.showsFailedOnly, model.snapshot.hero.unlistedFailedRequests > 0 {
+                Text(UsagePageStrings.requestFailedUnlisted(
+                    count: AppLocale.number(model.snapshot.hero.unlistedFailedRequests)
+                ))
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+            }
             if model.requestRows.isEmpty {
                 if model.isLoadingRequests {
                     VStack(spacing: 6) {
@@ -78,6 +94,8 @@ struct UsageRequestsCard: View {
                     moreButton
                 } else if model.isSearchingRequests {
                     UsageEmptyMessage(density: density, text: UsagePageStrings.requestNoMatches, systemImage: "magnifyingglass")
+                } else if model.showsFailedOnly {
+                    UsageEmptyMessage(density: density, text: UsagePageStrings.requestNoFailed, systemImage: "checkmark.circle")
                 } else {
                     UsageEmptyMessage(density: density, text: L10n.Usage.Table.emptyRequests, systemImage: "list.bullet.rectangle")
                 }
@@ -203,6 +221,8 @@ private struct UsageRequestRowView: View, Equatable {
     let time: String
     let sessionTitle: String?
 
+    private var isFailed: Bool { row.status == .failed }
+
     private var speedText: String {
         guard let speed = row.outputTokensPerSecond else { return UsageDashboardFormat.speed(nil) }
         return (row.speedKind?.prefix ?? "") + UsageDashboardFormat.speed(speed)
@@ -227,6 +247,15 @@ private struct UsageRequestRowView: View, Equatable {
                 Text(row.harness.displayName).lineLimit(1)
             }
             .frame(width: 120, alignment: .leading)
+            if isFailed {
+                Text(UsagePageStrings.requestFailedBadge)
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(Color.red)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Capsule().fill(Color.red.opacity(0.12)))
+                    .help(UsagePageStrings.requestFailedOnlyHelp)
+            }
             Text(UsageDashboardFormat.modelName(row.model))
                 .lineLimit(1)
                 .truncationMode(.middle)
@@ -242,12 +271,13 @@ private struct UsageRequestRowView: View, Equatable {
             Text(UsageDashboardFormat.firstToken(milliseconds: row.firstTokenMs))
                 .foregroundStyle(row.firstTokenMs == nil ? Color.secondary : Color.primary)
                 .frame(width: UsageRequestsCard.firstTokenWidth, alignment: .trailing)
-            Text(row.costMicros.map(UsageFormatting.compactUSD) ?? L10n.Usage.Table.unpriced)
-                .foregroundStyle(row.costMicros == nil ? Color.orange : Color.primary)
+            Text(isFailed ? "—" : (row.costMicros.map(UsageFormatting.compactUSD) ?? L10n.Usage.Table.unpriced))
+                .foregroundStyle(isFailed ? Color.secondary : (row.costMicros == nil ? Color.orange : Color.primary))
                 .frame(width: 64, alignment: .trailing)
         }
         .font(.system(size: 11, design: .rounded).monospacedDigit())
         .padding(.horizontal, 6)
         .padding(.vertical, 4)
+        .background(isFailed ? RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.red.opacity(0.06)) : nil)
     }
 }
