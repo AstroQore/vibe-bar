@@ -23,42 +23,42 @@ struct UsageRequestsCard: View {
                 HStack(spacing: 8) {
                     if model.requestTotal > 0 {
                         Text(model.isSearchingRequests
-                            ? UsagePageStrings.requestMatches(count: AppLocale.number(model.requestTotal))
+                            ? L10n.Workbench.Usage.Requests.matches(count: AppLocale.number(model.requestTotal))
                             : L10n.Usage.requestCount(count: AppLocale.number(model.requestTotal)))
                             .font(.system(size: 11, weight: .semibold, design: .rounded).monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
                     UsageRequestSearchField(model: model)
                     Toggle(isOn: Binding(get: { model.showsFailedOnly }, set: { model.setShowsFailedOnly($0) })) {
-                        Label(UsagePageStrings.requestFailedOnly, systemImage: "exclamationmark.triangle")
+                        Label(L10n.Workbench.Usage.Requests.failedOnly, systemImage: "exclamationmark.triangle")
                             .font(.system(size: 11, weight: .semibold))
                     }
                     .toggleStyle(.button)
                     .controlSize(.small)
                     .tint(.red)
-                    .help(UsagePageStrings.requestFailedOnlyHelp)
+                    .help(L10n.Workbench.Usage.Requests.failedOnlyHelp)
                     if model.isExportingRequests {
                         HStack(spacing: 6) {
                             ProgressView().controlSize(.mini)
                             Button {
                                 model.cancelExport()
                             } label: {
-                                Label(UsagePageStrings.exportCancel, systemImage: "xmark.circle")
+                                Label(L10n.Workbench.Usage.Export.cancel, systemImage: "xmark.circle")
                                     .font(.system(size: 11, weight: .semibold))
                             }
                             .buttonStyle(WorkbenchPillButtonStyle())
-                            .help(UsagePageStrings.exportRunning)
+                            .help(L10n.Workbench.Usage.Export.running)
                         }
                     } else {
                         Button {
                             model.exportRequestsCSV()
                         } label: {
-                            Label(UsagePageStrings.exportButton, systemImage: "square.and.arrow.up")
+                            Label(L10n.Workbench.Usage.Export.button, systemImage: "square.and.arrow.up")
                                 .font(.system(size: 11, weight: .semibold))
                         }
                         .buttonStyle(WorkbenchPillButtonStyle())
                         .disabled(!model.isLedgerAvailable)
-                        .help(UsagePageStrings.exportHelp)
+                        .help(L10n.Workbench.Usage.Export.help)
                     }
                 }
             }
@@ -69,8 +69,8 @@ struct UsageRequestsCard: View {
                     .lineLimit(2)
             }
             if model.showsFailedOnly, model.snapshot.hero.unlistedFailedRequests > 0 {
-                Text(UsagePageStrings.requestFailedUnlisted(
-                    count: AppLocale.number(model.snapshot.hero.unlistedFailedRequests)
+                Text(L10n.Workbench.Usage.Requests.failedUnlisted(
+                    count: model.snapshot.hero.unlistedFailedRequests
                 ))
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
@@ -81,7 +81,7 @@ struct UsageRequestsCard: View {
                     VStack(spacing: 6) {
                         ProgressView().controlSize(.small)
                         if model.isSearchingRequests {
-                            Text(UsagePageStrings.requestSearching)
+                            Text(L10n.Workbench.Usage.Requests.searching)
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(.secondary)
                         }
@@ -93,9 +93,9 @@ struct UsageRequestsCard: View {
                     UsageEmptyMessage(density: density, text: searchPausedText, systemImage: "magnifyingglass")
                     moreButton
                 } else if model.isSearchingRequests {
-                    UsageEmptyMessage(density: density, text: UsagePageStrings.requestNoMatches, systemImage: "magnifyingglass")
+                    UsageEmptyMessage(density: density, text: L10n.Workbench.Usage.Requests.noMatches, systemImage: "magnifyingglass")
                 } else if model.showsFailedOnly {
-                    UsageEmptyMessage(density: density, text: UsagePageStrings.requestNoFailed, systemImage: "checkmark.circle")
+                    UsageEmptyMessage(density: density, text: L10n.Workbench.Usage.Requests.noFailed, systemImage: "checkmark.circle")
                 } else {
                     UsageEmptyMessage(density: density, text: L10n.Usage.Table.emptyRequests, systemImage: "list.bullet.rectangle")
                 }
@@ -113,7 +113,7 @@ struct UsageRequestsCard: View {
                 }
                 HStack {
                     Text(model.isSearchingRequests
-                        ? UsagePageStrings.requestMatches(count: AppLocale.number(model.requestRows.count))
+                        ? L10n.Workbench.Usage.Requests.matches(count: AppLocale.number(model.requestRows.count))
                         : L10n.Workbench.Usage.Recent.showing(
                             shown: AppLocale.number(model.requestRows.count),
                             total: AppLocale.number(max(model.requestTotal, model.requestRows.count))
@@ -131,9 +131,9 @@ struct UsageRequestsCard: View {
 
     private var searchPausedText: String {
         if let date = model.searchedBackTo {
-            return UsagePageStrings.requestSearchedBackTo(date: Self.timeFormatter.string(from: date))
+            return L10n.Workbench.Usage.Requests.searchedBackTo(date: Self.timeFormatter.string(from: date))
         }
-        return UsagePageStrings.requestSearchedRows(count: AppLocale.number(model.searchedRows))
+        return L10n.Workbench.Usage.Requests.searchedRows(count: AppLocale.number(model.searchedRows))
     }
 
     private var moreButton: some View {
@@ -149,7 +149,7 @@ struct UsageRequestsCard: View {
 
     private var moreTitle: String {
         if model.isSearchingRequests {
-            return model.isLoadingRequests ? UsagePageStrings.requestSearching : UsagePageStrings.requestSearchFurther
+            return model.isLoadingRequests ? L10n.Workbench.Usage.Requests.searching : L10n.Workbench.Usage.Requests.searchFurther
         }
         return model.isLoadingRequests
             ? L10n.Usage.Table.loadingMore
@@ -166,7 +166,7 @@ struct UsageRequestsCard: View {
             Text(L10n.Usage.Mix.Flow.cache).frame(width: 74, alignment: .trailing)
             UsageHelpLabel(
                 title: L10n.Usage.Table.Column.speed,
-                help: UsagePageStrings.speedColumnHelp(base: L10n.Usage.Table.speedHelp)
+                help: [L10n.Usage.Table.speedHelp, L10n.Workbench.Usage.Requests.Speed.kindsHelp].joined(separator: "\n\n")
             )
             .frame(width: Self.speedWidth, alignment: .trailing)
             UsageHelpLabel(title: L10n.Usage.Table.Column.firstToken, help: L10n.Usage.Table.firstTokenHelp)
@@ -191,7 +191,7 @@ private struct UsageRequestSearchField: View {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 10.5))
                 .foregroundStyle(.tertiary)
-            TextField(UsagePageStrings.requestSearchPlaceholder, text: $text)
+            TextField(L10n.Workbench.Usage.Requests.searchPlaceholder, text: $text)
                 .textFieldStyle(.plain)
                 .font(.system(size: 11.5))
                 .frame(width: 190)
@@ -210,7 +210,7 @@ private struct UsageRequestSearchField: View {
         .padding(.horizontal, 8)
         .frame(minHeight: 24)
         .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.primary.opacity(0.05)))
-        .help(UsagePageStrings.requestSearchHelp)
+        .help(L10n.Workbench.Usage.Requests.searchHelp)
         .onAppear { text = model.appliedRequestSearch }
         .onChange(of: text) { _, value in model.setRequestSearch(value) }
     }
@@ -230,9 +230,9 @@ private struct UsageRequestRowView: View, Equatable {
 
     private var speedHelp: String? {
         switch row.speedKind {
-        case .measured: UsagePageStrings.speedMeasured
-        case .estimated: UsagePageStrings.speedEstimated
-        case .lowerBound: UsagePageStrings.speedLowerBound
+        case .measured: L10n.Workbench.Usage.Requests.Speed.measured
+        case .estimated: L10n.Workbench.Usage.Requests.Speed.estimated
+        case .lowerBound: L10n.Workbench.Usage.Requests.Speed.lowerBound
         case nil: nil
         }
     }
@@ -248,19 +248,19 @@ private struct UsageRequestRowView: View, Equatable {
             }
             .frame(width: 120, alignment: .leading)
             if isFailed {
-                Text(UsagePageStrings.requestFailedBadge)
+                Text(L10n.Workbench.Sessions.Step.failed)
                     .font(.system(size: 9.5, weight: .bold))
                     .foregroundStyle(Color.red)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
                     .background(Capsule().fill(Color.red.opacity(0.12)))
-                    .help(UsagePageStrings.requestFailedOnlyHelp)
+                    .help(L10n.Workbench.Usage.Requests.failedOnlyHelp)
             }
             Text(UsageDashboardFormat.modelName(row.model))
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .help(sessionTitle.map { row.model + "\n" + UsagePageStrings.requestSession(title: $0) } ?? row.model)
+                .help(sessionTitle.map { row.model + "\n" + L10n.Workbench.Usage.Requests.sessionHelp(title: $0) } ?? row.model)
             Text(UsageDashboardFormat.tokens(row.freshInput)).frame(width: 62, alignment: .trailing)
             Text(UsageDashboardFormat.tokens(row.output)).frame(width: 58, alignment: .trailing)
             Text(UsageDashboardFormat.tokens(row.cacheRead + row.cacheCreation)).frame(width: 74, alignment: .trailing)

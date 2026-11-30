@@ -226,38 +226,38 @@ enum QuotaAlertContent {
         switch alert.kind {
         case .usageThreshold:
             let percent = Int((alert.usedPercent ?? 0).rounded(.down))
-            var body = QuotaAlertStrings.usageThresholdBody(threshold: alert.threshold ?? percent)
+            var body = L10n.Quota.Alert.UsageThreshold.body(threshold: alert.threshold ?? percent)
             if let reset = ResetCountdownFormatter.stringWithAbsoluteTime(from: alert.resetAt, now: now) {
                 body += " " + L10n.Quota.Reset.`in`(when: reset)
             }
             return Text(
-                title: QuotaAlertStrings.usageThresholdTitle(provider: provider, window: window, percent: percent),
+                title: L10n.Quota.Alert.UsageThreshold.title(provider: provider, window: window, percent: percent),
                 body: body
             )
         case .unusedBeforeReset:
             let unused = Int((100 - (alert.usedPercent ?? 0)).rounded(.down))
-            var body = QuotaAlertStrings.unusedBeforeResetBody(percent: unused)
+            var body = L10n.Quota.Alert.UnusedBeforeReset.body(percent: unused)
             if let reset = ResetCountdownFormatter.stringWithAbsoluteTime(from: alert.resetAt, now: now) {
                 body += " " + L10n.Quota.Reset.`in`(when: reset)
             }
-            return Text(title: QuotaAlertStrings.unusedBeforeResetTitle(provider: provider, window: window), body: body)
+            return Text(title: L10n.Quota.Alert.UnusedBeforeReset.title(provider: provider, window: window), body: body)
         case .resetCreditsExpiring:
             let when = ResetCountdownFormatter.string(from: alert.resetAt, now: now) ?? ""
             return Text(
-                title: QuotaAlertStrings.resetCreditsTitle(provider: provider),
-                body: QuotaAlertStrings.resetCreditsBody(count: alert.creditCount ?? 1, when: when)
+                title: L10n.Quota.Alert.ResetCredits.title(provider: provider),
+                body: L10n.Quota.Alert.ResetCredits.body(count: alert.creditCount ?? 1, when: when)
             )
         case .lowBalance:
             let body: String
             if let balance = alert.balanceUSD, let threshold = alert.balanceThresholdUSD {
-                body = QuotaAlertStrings.lowBalanceBody(
+                body = L10n.Quota.Alert.LowBalance.body(
                     amount: UsageFormatting.formatMicroUSD(Int64((balance * 1_000_000).rounded())),
                     threshold: UsageFormatting.formatMicroUSD(Int64((threshold * 1_000_000).rounded()))
                 )
             } else {
-                body = QuotaAlertStrings.lowBalanceBodyPrivate
+                body = L10n.Quota.Alert.LowBalance.bodyPrivate
             }
-            return Text(title: QuotaAlertStrings.lowBalanceTitle(provider: provider), body: body)
+            return Text(title: L10n.Quota.Alert.LowBalance.title(provider: provider), body: body)
         }
     }
 

@@ -8,10 +8,10 @@ struct LibraryProvidedSection: View {
     let items: [AgentProvidedItem]
 
     var body: some View {
-        Text(LibraryResourceCopy.provided).font(.system(size: density.titleFontSize, weight: .semibold))
-        Text(LibraryResourceCopy.providedIntro).font(.caption).foregroundStyle(.secondary)
+        Text(L10n.Workbench.Library.Provided.section).font(.system(size: density.titleFontSize, weight: .semibold))
+        Text(L10n.Workbench.Library.Provided.intro).font(.caption).foregroundStyle(.secondary)
         if items.isEmpty {
-            CardShell(density: density) { Text(LibraryResourceCopy.providedEmpty).foregroundStyle(.secondary) }
+            CardShell(density: density) { Text(L10n.Workbench.Library.Provided.empty).foregroundStyle(.secondary) }
         }
         ForEach(items) { item in
             CardShell(density: density) {
@@ -21,7 +21,7 @@ struct LibraryProvidedSection: View {
                     Text(item.target.libraryDisplayName).font(.caption).foregroundStyle(.secondary)
                     Text(Self.origin(item.origin)).font(.caption).foregroundStyle(.tertiary)
                     if let transport = item.transport { Text(transport.rawValue).font(.caption).foregroundStyle(.tertiary) }
-                    if item.enabled == false { Text(LibraryResourceCopy.providedOff).font(.caption).foregroundStyle(.orange) }
+                    if item.enabled == false { Text(L10n.Workbench.Library.Provided.off).font(.caption).foregroundStyle(.orange) }
                     Spacer(minLength: 8)
                 }
                 if let description = item.description, !description.isEmpty {
@@ -34,8 +34,8 @@ struct LibraryProvidedSection: View {
 
     static func origin(_ origin: AgentProvidedOrigin) -> String {
         switch origin {
-        case .builtIn: LibraryResourceCopy.providedBuiltIn
-        case .plugin(let name): LibraryResourceCopy.providedPlugin(name)
+        case .builtIn: L10n.Workbench.Library.Provided.builtIn
+        case .plugin(let name): L10n.Workbench.Library.Provided.plugin(name: name)
         }
     }
 }

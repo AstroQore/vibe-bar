@@ -9,17 +9,17 @@ struct LibraryBlocksSection: View {
 
     var body: some View {
         HStack {
-            Text(LibraryResourceCopy.blocks).font(.system(size: density.titleFontSize, weight: .semibold))
+            Text(L10n.Workbench.Library.Block.section).font(.system(size: density.titleFontSize, weight: .semibold))
             Spacer()
-            Button(LibraryResourceCopy.newBlock) { model.beginNewBlock() }
+            Button(L10n.Workbench.Library.Block.new) { model.beginNewBlock() }
                 .buttonStyle(WorkbenchPillButtonStyle()).disabled(model.isBusy)
         }
-        Text(LibraryResourceCopy.blocksIntro).font(.caption).foregroundStyle(.secondary)
+        Text(L10n.Workbench.Library.Block.intro).font(.caption).foregroundStyle(.secondary)
         ForEach(model.blockFiles.filter(\.hasCorruptMarkers)) { file in
-            Text(file.file.libraryDisplayName + ": " + LibraryResourceCopy.blockCorrupt).font(.caption).foregroundStyle(.orange)
+            Text(file.file.libraryDisplayName + ": " + L10n.Workbench.Library.Block.corrupt).font(.caption).foregroundStyle(.orange)
         }
         if model.blockGroups.isEmpty {
-            CardShell(density: density) { Text(LibraryResourceCopy.emptyBlocks).foregroundStyle(.secondary) }
+            CardShell(density: density) { Text(L10n.Workbench.Library.Block.empty).foregroundStyle(.secondary) }
         }
         ForEach(model.blockGroups, id: \.id) { group in card(id: group.id, files: group.files) }
     }
@@ -38,20 +38,20 @@ struct LibraryBlocksSection: View {
                     HStack {
                         Text(file.file.libraryDisplayName).font(.caption.weight(.semibold))
                         if block?.modified == true {
-                            Text(LibraryResourceCopy.blockModified).font(.caption).foregroundStyle(.orange)
+                            Text(L10n.Workbench.Library.Block.modified).font(.caption).foregroundStyle(.orange)
                         } else if block?.owned != true {
-                            Text(LibraryResourceCopy.blockForeign).font(.caption).foregroundStyle(.secondary)
+                            Text(L10n.Workbench.Library.Block.foreign).font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
                         if block?.owned == true {
-                            Button(LibraryResourceCopy.removeBlock(from: file.file.libraryDisplayName), role: .destructive) {
+                            Button(L10n.Workbench.Library.Block.removeFrom(file: file.file.libraryDisplayName), role: .destructive) {
                                 model.removeBlock(id: id, from: file)
                             }.buttonStyle(.link).font(.caption).disabled(model.isBusy)
                         }
                     }
                     LibrarySourcePath(title: L10n.Workbench.Skills.Wiring.source, path: file.resolvedPath ?? file.path)
                     if !file.affectedTargets.isEmpty {
-                        Text(LibraryResourceCopy.blockAffects(agents: file.affectedTargets.map(\.libraryDisplayName)
+                        Text(L10n.Workbench.Library.Block.affects(agents: file.affectedTargets.map(\.libraryDisplayName)
                             .joined(separator: ", "))).font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -80,24 +80,24 @@ struct LibraryBlockEditor: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(draft.isNew ? LibraryResourceCopy.newBlock : draft.blockID).font(.headline)
-            TextField(LibraryResourceCopy.blockID, text: $blockID).disabled(!draft.isNew)
-            Text(LibraryResourceCopy.blockIDHelp).font(.caption).foregroundStyle(.secondary)
-            Text(LibraryResourceCopy.blockContent).font(.caption).foregroundStyle(.secondary)
+            Text(draft.isNew ? L10n.Workbench.Library.Block.new : draft.blockID).font(.headline)
+            TextField(L10n.Workbench.Library.Block.id, text: $blockID).disabled(!draft.isNew)
+            Text(L10n.Workbench.Library.Block.idHelp).font(.caption).foregroundStyle(.secondary)
+            Text(L10n.Workbench.Library.Block.content).font(.caption).foregroundStyle(.secondary)
             TextEditor(text: $content).font(.system(.body, design: .monospaced))
                 .frame(minHeight: 180).workbenchFieldSurface(cornerRadius: 8)
-            Text(LibraryResourceCopy.blockTargets).font(.caption.weight(.semibold))
+            Text(L10n.Workbench.Library.Block.targets).font(.caption.weight(.semibold))
             ForEach(draft.files.filter { !$0.hasCorruptMarkers && ($0.status == .ready || $0.status == .missing) }) { file in
                 VStack(alignment: .leading, spacing: 2) {
                     Toggle(file.file.libraryDisplayName, isOn: Binding(
                         get: { selected.contains(file.file) },
                         set: { if $0 { selected.insert(file.file) } else { selected.remove(file.file) } }))
                     if !file.affectedTargets.isEmpty {
-                        Text(LibraryResourceCopy.blockAffects(agents: file.affectedTargets.map(\.libraryDisplayName)
+                        Text(L10n.Workbench.Library.Block.affects(agents: file.affectedTargets.map(\.libraryDisplayName)
                             .joined(separator: ", "))).font(.caption).foregroundStyle(.secondary)
                     }
                     if let resolved = file.resolvedPath, resolved != file.path {
-                        Text(LibraryResourceCopy.blockLinked).font(.caption).foregroundStyle(.orange)
+                        Text(L10n.Workbench.Library.Block.linked).font(.caption).foregroundStyle(.orange)
                     }
                 }
             }

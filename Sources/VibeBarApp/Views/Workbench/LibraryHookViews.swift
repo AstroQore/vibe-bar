@@ -9,13 +9,13 @@ struct LibraryHooksSection: View {
     @ObservedObject var model: AgentLibraryManagerModel
 
     var body: some View {
-        Text(LibraryResourceCopy.hooksIntro).font(.caption).foregroundStyle(.secondary)
+        Text(L10n.Workbench.Library.Hook.intro).font(.caption).foregroundStyle(.secondary)
         if let store = model.hookLibrary, store.storeStatus != .ready && store.storeStatus != .missing {
             CardShell(density: density) { LibraryStatusLabel(status: store.storeStatus, errorCode: store.storeErrorCode) }
         }
         let groups = model.hookLibrary?.groups ?? []
         if groups.isEmpty {
-            CardShell(density: density) { Text(LibraryResourceCopy.emptyLibraryHooks).foregroundStyle(.secondary) }
+            CardShell(density: density) { Text(L10n.Workbench.Library.Hook.empty).foregroundStyle(.secondary) }
         }
         ForEach(groups) { group in card(group) }
     }
@@ -49,7 +49,7 @@ struct LibraryHooksSection: View {
                 }
             }
             HStack {
-                Button(LibraryResourceCopy.shareAll) { model.planShareAll(group) }
+                Button(L10n.Workbench.Library.Hook.shareAll) { model.planShareAll(group) }
                 Button(L10n.Workbench.Library.edit) { model.editHook(group) }
                 Button(L10n.Common.delete, role: .destructive) { model.message = nil; model.pendingHookDelete = group }
                 Spacer()
@@ -59,17 +59,17 @@ struct LibraryHooksSection: View {
 
     static func eventLabel(_ event: AgentHookEvent) -> String {
         switch event {
-        case .portable(let portable): LibraryResourceCopy.portableEvent(portable)
-        case .native(let target, let name): LibraryResourceCopy.ownEvent(agent: target.libraryDisplayName) + ": " + name
+        case .portable(let portable): LibraryLabels.portableEvent(portable)
+        case .native(let target, let name): L10n.Workbench.Library.Hook.ownEvent(agent: target.libraryDisplayName) + ": " + name
         }
     }
 
     static func note(_ status: AgentHookTargetStatus) -> String? {
-        if status.modified { return LibraryResourceCopy.hookModified }
-        if status.outdated { return LibraryResourceCopy.hookOutdated }
+        if status.modified { return L10n.Workbench.Library.Hook.modified }
+        if status.outdated { return L10n.Workbench.Library.Hook.outdated }
         switch status.codexTrust {
-        case .awaitingReview?: return LibraryResourceCopy.codexAwaiting
-        case .reviewRecorded?: return LibraryResourceCopy.codexRecorded
+        case .awaitingReview?: return L10n.Workbench.Library.Hook.codexAwaiting
+        case .reviewRecorded?: return L10n.Workbench.Library.Hook.codexRecorded
         case nil: return nil
         }
     }
@@ -114,25 +114,25 @@ struct LibraryHookEditor: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(draft.isNew ? LibraryResourceCopy.newHook : draft.definition.name).font(.headline)
+            Text(draft.isNew ? L10n.Workbench.Library.Hook.new : draft.definition.name).font(.headline)
             TextField(L10n.Common.name, text: $name).disabled(!draft.isNew)
-            Picker(LibraryResourceCopy.hookEvent, selection: $eventKey) {
-                ForEach(AgentHookPortableEvent.allCases) { Text(LibraryResourceCopy.portableEvent($0)).tag($0.rawValue) }
+            Picker(L10n.Workbench.Library.Hook.event, selection: $eventKey) {
+                ForEach(AgentHookPortableEvent.allCases) { Text(LibraryLabels.portableEvent($0)).tag($0.rawValue) }
                 ForEach(AgentHookFormat.targets, id: \.self) { target in
-                    Text(LibraryResourceCopy.ownEvent(agent: target.libraryDisplayName)).tag("native:" + target.rawValue)
+                    Text(L10n.Workbench.Library.Hook.ownEvent(agent: target.libraryDisplayName)).tag("native:" + target.rawValue)
                 }
             }
             if let target = nativeTarget, let format = AgentHookFormat.format(target) {
-                Picker(LibraryResourceCopy.nativeEventName, selection: $nativeName) {
+                Picker(L10n.Workbench.Library.Hook.nativeName, selection: $nativeName) {
                     ForEach(format.nativeEvents, id: \.self) { Text($0).tag($0) }
                 }
-                TextField(LibraryResourceCopy.hookMatcher, text: $matcher)
-                Text(LibraryResourceCopy.hookMatcherHelp).font(.caption).foregroundStyle(.secondary)
+                TextField(L10n.Workbench.Library.Hook.matcher, text: $matcher)
+                Text(L10n.Workbench.Library.Hook.matcherHelp).font(.caption).foregroundStyle(.secondary)
             }
-            Text(LibraryResourceCopy.hookCommand).font(.caption).foregroundStyle(.secondary)
+            Text(L10n.Workbench.Library.command).font(.caption).foregroundStyle(.secondary)
             TextEditor(text: $command).font(.system(.body, design: .monospaced))
                 .frame(minHeight: 120).workbenchFieldSurface(cornerRadius: 8)
-            TextField(LibraryResourceCopy.hookTimeout, text: $timeout)
+            TextField(L10n.Workbench.Library.Hook.timeout, text: $timeout)
             LibraryMessage(message: model.message)
             HStack {
                 Spacer()
@@ -167,9 +167,9 @@ struct LibraryHookPlanSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(plan.isWithdrawal ? LibraryResourceCopy.confirmWithdrawTitle : LibraryResourceCopy.confirmShareTitle)
+            Text(plan.isWithdrawal ? L10n.Workbench.Library.Hook.confirmWithdraw : L10n.Workbench.Library.Hook.confirmShare)
                 .font(.headline)
-            Text(LibraryResourceCopy.confirmBody).font(.caption).foregroundStyle(.secondary)
+            Text(L10n.Workbench.Library.Hook.confirmBody).font(.caption).foregroundStyle(.secondary)
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(plan.items) { item in row(item) }
@@ -183,7 +183,7 @@ struct LibraryHookPlanSheet: View {
             HStack {
                 Spacer()
                 Button(L10n.Common.cancel) { model.hookPlan = nil; dismiss() }.disabled(model.isBusy)
-                Button(plan.isWithdrawal ? LibraryResourceCopy.confirmRemove : LibraryResourceCopy.confirmWrite,
+                Button(plan.isWithdrawal ? L10n.Common.remove : L10n.Workbench.Library.Hook.confirmWrite,
                        role: plan.isWithdrawal ? .destructive : nil) { model.confirmHookPlan(plan) }
                     .buttonStyle(WorkbenchPillButtonStyle(prominent: true))
                     .disabled(model.isBusy || !plan.items.contains(where: \.acts))
@@ -194,11 +194,11 @@ struct LibraryHookPlanSheet: View {
 
     private func row(_ item: AgentHookPlanItem) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(item.target.libraryDisplayName + " · " + LibraryResourceCopy.planAction(item.action))
+            Text(item.target.libraryDisplayName + " · " + LibraryLabels.planAction(item.action))
                 .font(.subheadline.weight(.semibold))
-            LibrarySourcePath(title: LibraryResourceCopy.planFile, path: item.path)
+            LibrarySourcePath(title: L10n.Workbench.Library.Hook.file, path: item.path)
             if item.action == .release {
-                Text(LibraryResourceCopy.releaseNote).font(.caption).foregroundStyle(.secondary)
+                Text(L10n.Workbench.Library.Hook.releaseNote).font(.caption).foregroundStyle(.secondary)
             } else {
                 details(item)
             }
@@ -208,19 +208,19 @@ struct LibraryHookPlanSheet: View {
     @ViewBuilder
     private func details(_ item: AgentHookPlanItem) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            LabeledContent(LibraryResourceCopy.hookEvent, value: item.nativeEvent).font(.caption)
-            LabeledContent(LibraryResourceCopy.hookMatcher, value: item.matcher ?? LibraryResourceCopy.allTools).font(.caption)
+            LabeledContent(L10n.Workbench.Library.Hook.event, value: item.nativeEvent).font(.caption)
+            LabeledContent(L10n.Workbench.Library.Hook.matcher, value: item.matcher ?? L10n.Workbench.Library.Hook.allTools).font(.caption)
             if let timeout = item.timeout {
-                LabeledContent(LibraryResourceCopy.hookTimeout, value: String(timeout)).font(.caption)
+                LabeledContent(L10n.Workbench.Library.Hook.timeout, value: String(timeout)).font(.caption)
             }
             // The raw command, exactly what is written: this is the confirmation.
             Text(item.command).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
                 .padding(8).frame(maxWidth: .infinity, alignment: .leading).workbenchFieldSurface(cornerRadius: 6)
             if !item.alsoRunBy.isEmpty {
-                Text(LibraryResourceCopy.alsoRunBy(agents: item.alsoRunBy.map(\.libraryDisplayName).joined(separator: ", ")))
+                Text(L10n.Workbench.Library.Hook.alsoRunBy(agents: item.alsoRunBy.map(\.libraryDisplayName).joined(separator: ", ")))
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if item.needsCodexReview { Text(LibraryResourceCopy.codexReviewNote).font(.caption).foregroundStyle(.orange) }
+            if item.needsCodexReview { Text(L10n.Workbench.Library.Hook.codexReview).font(.caption).foregroundStyle(.orange) }
         }
     }
 }

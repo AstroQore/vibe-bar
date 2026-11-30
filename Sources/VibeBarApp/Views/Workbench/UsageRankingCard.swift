@@ -40,7 +40,7 @@ struct UsageRankingCard: View, Equatable {
                     options: UsageMetric.rankingOrder,
                     title: \.title,
                     selection: $metric,
-                    accessibilityLabel: UsagePageStrings.rankingMetricLabel
+                    accessibilityLabel: L10n.Workbench.Usage.Ranking.metricLabel
                 )
             }
             if ranking.rows.isEmpty {

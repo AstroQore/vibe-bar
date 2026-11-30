@@ -16,9 +16,9 @@ struct LibraryResourcesPage: View {
         var id: String { rawValue }
         var title: String {
             switch self {
-            case .subagents: LibraryResourceCopy.subagents
-            case .commands: LibraryResourceCopy.commands
-            case .hooks: LibraryResourceCopy.hooks
+            case .subagents: L10n.Workbench.Library.subagents
+            case .commands: L10n.Workbench.Library.commands
+            case .hooks: L10n.Workbench.Library.hooks
             }
         }
         var kind: AgentResourceKind? {
@@ -33,17 +33,17 @@ struct LibraryResourcesPage: View {
     var body: some View {
         VStack(alignment: .leading, spacing: density.interSectionSpacing) {
             HStack {
-                Picker(LibraryResourceCopy.page, selection: $section) {
+                Picker(L10n.Workbench.Library.resources, selection: $section) {
                     ForEach(Section.allCases) { Text($0.title).tag($0) }
                 }.pickerStyle(.segmented).labelsHidden().fixedSize()
                 Spacer()
                 if model.isBusy { ProgressView().controlSize(.small) }
                 if let kind = section.kind {
-                    Button(kind == .subagent ? LibraryResourceCopy.newSubagent : LibraryResourceCopy.newCommand) {
+                    Button(kind == .subagent ? L10n.Workbench.Library.newSubagent : L10n.Workbench.Library.newCommand) {
                         model.beginNewResource(kind)
                     }.buttonStyle(WorkbenchPillButtonStyle(prominent: true))
                 } else {
-                    Button(LibraryResourceCopy.newHook) { model.beginNewHook() }
+                    Button(L10n.Workbench.Library.Hook.new) { model.beginNewHook() }
                         .buttonStyle(WorkbenchPillButtonStyle(prominent: true))
                 }
                 Button(L10n.Common.refresh) { Task { await refresh() } }
@@ -62,7 +62,7 @@ struct LibraryResourcesPage: View {
         .sheet(item: $model.hookEditor) { draft in LibraryHookEditor(draft: draft, model: model) }
         .sheet(item: $model.hookPlan) { plan in LibraryHookPlanSheet(plan: plan, model: model) }
         .confirmationDialog(
-            model.pendingHookDelete.map { LibraryResourceCopy.confirmDeleteHook(name: $0.definition.name) } ?? "",
+            model.pendingHookDelete.map { L10n.Workbench.Library.Hook.confirmDelete(name: $0.definition.name) } ?? "",
             isPresented: Binding(get: { model.pendingHookDelete != nil },
                                  set: { if !$0 { model.pendingHookDelete = nil } }),
             titleVisibility: .visible
@@ -73,7 +73,7 @@ struct LibraryResourcesPage: View {
             }
         }
         .confirmationDialog(
-            model.pendingResourceDelete.map { LibraryResourceCopy.confirmDelete(name: $0.definition.name) } ?? "",
+            model.pendingResourceDelete.map { L10n.Workbench.Library.confirmDeleteResource(name: $0.definition.name) } ?? "",
             isPresented: Binding(get: { model.pendingResourceDelete != nil },
                                  set: { if !$0 { model.pendingResourceDelete = nil } }),
             titleVisibility: .visible
@@ -103,11 +103,11 @@ struct LibraryResourcesPage: View {
             CardShell(density: density) { LibraryStatusLabel(status: store.storeStatus, errorCode: store.storeErrorCode) }
         }
         if groups.isEmpty {
-            CardShell(density: density) { Text(LibraryResourceCopy.empty).foregroundStyle(.secondary) }
+            CardShell(density: density) { Text(L10n.Workbench.Library.emptyResources).foregroundStyle(.secondary) }
         }
         ForEach(groups) { group in card(group) }
         if !found.isEmpty {
-            Text(LibraryResourceCopy.foundInAgents).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            Text(L10n.Workbench.Library.foundInAgents).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
             ForEach(found) { file in foundCard(file) }
         }
     }
@@ -128,7 +128,7 @@ struct LibraryResourcesPage: View {
                     detail: { target in
                         var lines: [String] = []
                         if let omitted = group.omittedFields[target], !omitted.isEmpty {
-                            lines.append(LibraryResourceCopy.willNotInclude(agent: target.libraryDisplayName,
+                            lines.append(L10n.Workbench.Library.willNotInclude(agent: target.libraryDisplayName,
                                                                             fields: omitted.joined(separator: ", ")))
                         }
                         if let file = group.files[target] { lines.append(file.path) }
@@ -142,7 +142,7 @@ struct LibraryResourcesPage: View {
                 Text(definition.description).font(.caption).foregroundStyle(.secondary).lineLimit(2)
             }
             if let native = definition.nativeTarget, !definition.nativeFields.isEmpty {
-                Text(LibraryResourceCopy.keptFor(agent: native.libraryDisplayName,
+                Text(L10n.Workbench.Library.keptFor(agent: native.libraryDisplayName,
                                                  fields: definition.nativeFields.map(\.key).joined(separator: ", ")))
                     .font(.caption).foregroundStyle(.tertiary)
             }
@@ -166,9 +166,9 @@ struct LibraryResourcesPage: View {
                 Text(file.target.libraryDisplayName).font(.caption).foregroundStyle(.secondary)
                 Spacer(minLength: 8)
                 if file.isAdoptable {
-                    Button(LibraryResourceCopy.adopt) { model.adoptResource(file) }
+                    Button(L10n.Workbench.Library.adopt) { model.adoptResource(file) }
                         .buttonStyle(WorkbenchPillButtonStyle()).disabled(model.isBusy)
-                        .help(LibraryResourceCopy.adoptHelp)
+                        .help(L10n.Workbench.Library.adoptHelp)
                 }
             }
             if let description = file.parsed?.description, !description.isEmpty {
@@ -176,7 +176,7 @@ struct LibraryResourcesPage: View {
             }
             LibrarySourcePath(title: L10n.Workbench.Skills.Wiring.source, path: file.path)
             if file.isReadOnly {
-                Text(LibraryResourceCopy.unsupportedFolder(agent: file.target.libraryDisplayName))
+                Text(L10n.Workbench.Library.unsupportedFolder(agent: file.target.libraryDisplayName))
                     .font(.caption).foregroundStyle(.orange)
             } else if file.status != .ready {
                 LibraryStatusLabel(status: file.status, errorCode: file.errorCode)
@@ -187,10 +187,10 @@ struct LibraryResourcesPage: View {
     @ViewBuilder
     private var hooks: some View {
         LibraryHooksSection(density: density, model: model)
-        Text(LibraryResourceCopy.foundInAgents).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-        Text(LibraryResourceCopy.hooksReadOnly).font(.caption).foregroundStyle(.secondary)
+        Text(L10n.Workbench.Library.foundInAgents).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+        Text(L10n.Workbench.Library.hooksFound).font(.caption).foregroundStyle(.secondary)
         if model.hooks?.entries.isEmpty == true {
-            CardShell(density: density) { Text(LibraryResourceCopy.emptyHooks).foregroundStyle(.secondary) }
+            CardShell(density: density) { Text(L10n.Workbench.Library.emptyHooks).foregroundStyle(.secondary) }
         }
         ForEach(model.hooks?.sources ?? []) { source in
             CardShell(density: density) {
@@ -230,15 +230,15 @@ struct LibraryResourceDefinitionEditor: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(draft.isNew ? (draft.definition.kind == .subagent ? LibraryResourceCopy.newSubagent : LibraryResourceCopy.newCommand)
+            Text(draft.isNew ? (draft.definition.kind == .subagent ? L10n.Workbench.Library.newSubagent : L10n.Workbench.Library.newCommand)
                  : draft.definition.name).font(.headline)
             TextField(L10n.Common.name, text: $definition.name).disabled(!draft.isNew)
-            TextField(LibraryResourceCopy.description, text: $definition.description, axis: .vertical).lineLimit(1...4)
-            Text(LibraryResourceCopy.prompt).font(.caption).foregroundStyle(.secondary)
+            TextField(L10n.Workbench.Library.description, text: $definition.description, axis: .vertical).lineLimit(1...4)
+            Text(L10n.Workbench.Library.prompt).font(.caption).foregroundStyle(.secondary)
             TextEditor(text: $definition.body).font(.system(.body, design: .monospaced))
                 .frame(minHeight: 300).workbenchFieldSurface(cornerRadius: 8)
             if let native = draft.definition.nativeTarget, !draft.definition.nativeFields.isEmpty {
-                Text(LibraryResourceCopy.keptFor(agent: native.libraryDisplayName,
+                Text(L10n.Workbench.Library.keptFor(agent: native.libraryDisplayName,
                                                  fields: draft.definition.nativeFields.map(\.key).joined(separator: ", ")))
                     .font(.caption).foregroundStyle(.secondary)
             }

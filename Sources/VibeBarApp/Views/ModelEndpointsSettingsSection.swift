@@ -54,21 +54,21 @@ struct ModelEndpointsSettingsSection: View {
     // MARK: - Overview
 
     private var overviewSection: some View {
-        section(ModelEndpointStrings.sectionTitle) {
-            Text(ModelEndpointStrings.intro)
+        section(L10n.Settings.Section.models) {
+            Text(L10n.Settings.Models.intro)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            Toggle(ModelEndpointStrings.enable, isOn: $settingsStore.settings.modelEndpoints.enabled)
+            Toggle(L10n.Settings.Models.enable, isOn: $settingsStore.settings.modelEndpoints.enabled)
                 .toggleStyle(.switch)
                 .controlSize(.small)
             if settingsStore.settings.costData.privacyModeEnabled {
-                note(ModelEndpointStrings.privacyModeBlocks, systemImage: "hand.raised.fill", color: .orange)
+                note(L10n.Settings.Models.privacyModeBlocks, systemImage: "hand.raised.fill", color: .orange)
             }
             if DemoMode.isEnabled {
-                note(ModelEndpointStrings.demoModeNote, systemImage: "theatermasks", color: .secondary)
+                note(L10n.Settings.Models.demoModeNote, systemImage: "theatermasks", color: .secondary)
             }
-            Text(ModelEndpointStrings.disclosure)
+            Text(L10n.Settings.Models.disclosure)
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -78,14 +78,14 @@ struct ModelEndpointsSettingsSection: View {
     // MARK: - Generative endpoints
 
     private var generativeSection: some View {
-        section(ModelEndpointStrings.generativeTitle) {
-            Text(ModelEndpointStrings.generativeIntro)
+        section(L10n.Settings.Models.Generative.title) {
+            Text(L10n.Settings.Models.Generative.intro)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
             if model.generativeEndpoints.isEmpty {
-                Text(ModelEndpointStrings.noEndpoints)
+                Text(L10n.Settings.Models.Generative.empty)
                     .font(.caption)
                     .foregroundStyle(.tertiary)
             }
@@ -95,14 +95,14 @@ struct ModelEndpointsSettingsSection: View {
             }
             Menu {
                 ForEach(ModelWireProtocol.allCases) { wire in
-                    Button(ModelEndpointStrings.protocolName(wire)) { addEndpoint(wire) }
+                    Button(ModelEndpointLabels.protocolName(wire)) { addEndpoint(wire) }
                 }
             } label: {
-                Label(ModelEndpointStrings.addEndpoint, systemImage: "plus")
+                Label(L10n.Settings.Models.Generative.add, systemImage: "plus")
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
-            Text(ModelEndpointStrings.testNote)
+            Text(L10n.Settings.Models.Test.note)
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -112,21 +112,21 @@ struct ModelEndpointsSettingsSection: View {
     private func generativeRow(_ endpoint: GenerativeEndpointConfig) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(ModelEndpointStrings.protocolName(endpoint.wireProtocol))
+                Text(ModelEndpointLabels.protocolName(endpoint.wireProtocol))
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button(role: .destructive) { removeEndpoint(endpoint.id) } label: {
-                    Label(ModelEndpointStrings.remove, systemImage: "trash")
+                    Label(L10n.Common.remove, systemImage: "trash")
                 }
                 .buttonStyle(.vibeBar)
             }
-            labeledField(ModelEndpointStrings.fieldName, value: generativeBinding(endpoint.id, \.name))
-            labeledField(ModelEndpointStrings.fieldBaseURL, value: generativeBinding(endpoint.id, \.baseURL))
+            labeledField(L10n.Common.name, value: generativeBinding(endpoint.id, \.name))
+            labeledField(L10n.Settings.Models.Field.baseURL, value: generativeBinding(endpoint.id, \.baseURL))
             if (try? ModelEndpointURLPolicy.validatedBaseURL(endpoint.baseURL)) == nil {
-                note(ModelEndpointStrings.urlRejected, systemImage: "exclamationmark.triangle", color: .orange)
+                note(L10n.Settings.Models.Field.urlRejected, systemImage: "exclamationmark.triangle", color: .orange)
             }
-            labeledField(ModelEndpointStrings.fieldModelID, value: generativeBinding(endpoint.id, \.modelID))
+            labeledField(L10n.Settings.Models.Field.modelID, value: generativeBinding(endpoint.id, \.modelID))
             ModelAPIKeyField(owner: .generative(id: endpoint.id), mirroredPresence: endpoint.apiKeyPresent) { present in
                 updateGenerative(endpoint.id) { $0.apiKeyPresent = present }
             }
@@ -139,13 +139,13 @@ struct ModelEndpointsSettingsSection: View {
     // MARK: - Decision providers
 
     private var decisionSection: some View {
-        section(ModelEndpointStrings.decisionTitle) {
-            Text(ModelEndpointStrings.decisionIntro)
+        section(L10n.Settings.Models.Decision.title) {
+            Text(L10n.Settings.Models.Decision.intro)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             if model.decisionProviders.isEmpty {
-                Text(ModelEndpointStrings.noProviders)
+                Text(L10n.Settings.Models.Decision.empty)
                     .font(.caption)
                     .foregroundStyle(.tertiary)
             }
@@ -155,10 +155,10 @@ struct ModelEndpointsSettingsSection: View {
             }
             Menu {
                 ForEach(DecisionProviderKind.allCases) { kind in
-                    Button(ModelEndpointStrings.kindName(kind)) { addProvider(kind) }
+                    Button(ModelEndpointLabels.kindName(kind)) { addProvider(kind) }
                 }
             } label: {
-                Label(ModelEndpointStrings.addProvider, systemImage: "plus")
+                Label(L10n.Settings.Models.Decision.add, systemImage: "plus")
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
@@ -168,35 +168,35 @@ struct ModelEndpointsSettingsSection: View {
     private func decisionRow(_ provider: DecisionProviderConfig) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(ModelEndpointStrings.kindName(provider.kind))
+                Text(ModelEndpointLabels.kindName(provider.kind))
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button(role: .destructive) { removeProvider(provider.id) } label: {
-                    Label(ModelEndpointStrings.remove, systemImage: "trash")
+                    Label(L10n.Common.remove, systemImage: "trash")
                 }
                 .buttonStyle(.vibeBar)
             }
-            labeledField(ModelEndpointStrings.fieldName, value: decisionBinding(provider.id, \.name))
+            labeledField(L10n.Common.name, value: decisionBinding(provider.id, \.name))
             if provider.kind == .generativeFallback {
-                Picker(ModelEndpointStrings.fallbackEndpoint, selection: fallbackEndpointBinding(provider.id)) {
-                    Text(ModelEndpointStrings.routeOff).tag(String?.none)
+                Picker(L10n.Settings.Models.Decision.fallbackEndpoint, selection: fallbackEndpointBinding(provider.id)) {
+                    Text(L10n.Settings.Models.Routing.off).tag(String?.none)
                     ForEach(model.generativeEndpoints) { endpoint in
                         Text(endpoint.name).tag(Optional(endpoint.id))
                     }
                 }
                 .controlSize(.small)
             } else {
-                labeledField(ModelEndpointStrings.fieldBaseURL, value: decisionBinding(provider.id, \.baseURL))
+                labeledField(L10n.Settings.Models.Field.baseURL, value: decisionBinding(provider.id, \.baseURL))
                 if (try? ModelEndpointURLPolicy.validatedBaseURL(provider.baseURL)) == nil {
-                    note(ModelEndpointStrings.urlRejected, systemImage: "exclamationmark.triangle", color: .orange)
+                    note(L10n.Settings.Models.Field.urlRejected, systemImage: "exclamationmark.triangle", color: .orange)
                 }
-                labeledField(ModelEndpointStrings.fieldModelID, value: decisionBinding(provider.id, \.modelID))
+                labeledField(L10n.Settings.Models.Field.modelID, value: decisionBinding(provider.id, \.modelID))
                 ModelAPIKeyField(owner: .decision(id: provider.id), mirroredPresence: provider.apiKeyPresent) { present in
                     updateDecision(provider.id) { $0.apiKeyPresent = present }
                 }
             }
-            Text(provider.kind.isCalibrated ? ModelEndpointStrings.calibrated : ModelEndpointStrings.notCalibrated)
+            Text(provider.kind.isCalibrated ? L10n.Settings.Models.Decision.calibrated : L10n.Settings.Models.Decision.notCalibrated)
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
             testRow(id: provider.id, signature: model.connectionTestSignature(decisionID: provider.id)) {
@@ -208,20 +208,20 @@ struct ModelEndpointsSettingsSection: View {
     // MARK: - Routing
 
     private var routingSection: some View {
-        section(ModelEndpointStrings.routingTitle) {
-            Picker(ModelEndpointStrings.routeDecision, selection: $settingsStore.settings.modelEndpoints.routing.decisionProviderID) {
-                Text(ModelEndpointStrings.routeOff).tag(String?.none)
+        section(L10n.Settings.Models.Routing.title) {
+            Picker(L10n.Settings.Models.Routing.decision, selection: $settingsStore.settings.modelEndpoints.routing.decisionProviderID) {
+                Text(L10n.Settings.Models.Routing.off).tag(String?.none)
                 ForEach(model.decisionProviders) { provider in
                     Text(provider.name).tag(Optional(provider.id))
                 }
             }
-            Picker(ModelEndpointStrings.routeGeneration, selection: $settingsStore.settings.modelEndpoints.routing.generationEndpointID) {
-                Text(ModelEndpointStrings.routeOff).tag(String?.none)
+            Picker(L10n.Settings.Models.Routing.generation, selection: $settingsStore.settings.modelEndpoints.routing.generationEndpointID) {
+                Text(L10n.Settings.Models.Routing.off).tag(String?.none)
                 ForEach(model.generativeEndpoints) { endpoint in
                     Text(endpoint.name).tag(Optional(endpoint.id))
                 }
             }
-            Text(ModelEndpointStrings.routingNote)
+            Text(L10n.Settings.Models.Routing.note)
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
         }
@@ -230,17 +230,17 @@ struct ModelEndpointsSettingsSection: View {
     // MARK: - Data classes
 
     private var dataSection: some View {
-        section(ModelEndpointStrings.dataTitle) {
-            Text(ModelEndpointStrings.dataIntro)
+        section(L10n.Settings.Models.Data.title) {
+            Text(L10n.Settings.Models.Data.intro)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             ForEach(ModelDataClass.allCases) { dataClass in
                 VStack(alignment: .leading, spacing: 1) {
-                    Toggle(ModelEndpointStrings.dataClassName(dataClass), isOn: permissionBinding(dataClass))
+                    Toggle(ModelEndpointLabels.dataClassName(dataClass), isOn: permissionBinding(dataClass))
                         .toggleStyle(.switch)
                         .controlSize(.small)
-                    Text(ModelEndpointStrings.dataClassDetail(dataClass))
+                    Text(ModelEndpointLabels.dataClassDetail(dataClass))
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                 }
@@ -251,33 +251,33 @@ struct ModelEndpointsSettingsSection: View {
     // MARK: - Budget
 
     private var budgetSection: some View {
-        section(ModelEndpointStrings.budgetTitle) {
+        section(L10n.Settings.Models.Budget.title) {
             budgetStepper(
-                ModelEndpointStrings.budgetRequests,
+                L10n.Settings.Models.Budget.requests,
                 value: $settingsStore.settings.modelEndpoints.budget.dailyRequestLimit,
                 range: ModelBudgetSettings.requestLimitRange,
                 step: 50
             )
             budgetStepper(
-                ModelEndpointStrings.budgetTokens,
+                L10n.Settings.Models.Budget.tokens,
                 value: $settingsStore.settings.modelEndpoints.budget.dailyTokenLimit,
                 range: ModelBudgetSettings.tokenLimitRange,
                 step: 50_000
             )
             budgetStepper(
-                ModelEndpointStrings.budgetConcurrency,
+                L10n.Settings.Models.Budget.concurrency,
                 value: $settingsStore.settings.modelEndpoints.budget.maxConcurrentRequests,
                 range: ModelBudgetSettings.concurrencyRange,
                 step: 1
             )
             budgetStepper(
-                ModelEndpointStrings.budgetTimeout,
+                L10n.Settings.Models.Budget.timeout,
                 value: $settingsStore.settings.modelEndpoints.budget.requestTimeoutSeconds,
                 range: ModelBudgetSettings.timeoutRange,
                 step: 5
             )
             if let usage {
-                Text(ModelEndpointStrings.budgetToday(
+                Text(L10n.Settings.Models.Budget.today(
                     requests: AppLocale.number(usage.requests),
                     tokens: AppLocale.number(usage.tokens)
                 ))
@@ -285,11 +285,11 @@ struct ModelEndpointsSettingsSection: View {
                 .foregroundStyle(.secondary)
                 let budget = model.budget.clamped
                 if usage.requests >= budget.dailyRequestLimit || usage.tokens >= budget.dailyTokenLimit {
-                    note(ModelEndpointStrings.budgetExhausted, systemImage: "gauge.with.dots.needle.100percent", color: .orange)
+                    note(L10n.Settings.Models.Budget.exhausted, systemImage: "gauge.with.dots.needle.100percent", color: .orange)
                 }
                 if let lastError = usage.lastError {
-                    Text(ModelEndpointStrings.lastError(
-                        reason: ModelEndpointStrings.errorCategory(lastError.category, status: lastError.status),
+                    Text(L10n.Settings.Models.Budget.lastError(
+                        reason: ModelEndpointLabels.errorCategory(lastError.category, status: lastError.status),
                         time: AppLocale.string(lastError.at, dateStyle: .medium, timeStyle: .short)
                     ))
                     .font(.caption2)
@@ -327,7 +327,7 @@ struct ModelEndpointsSettingsSection: View {
                 .buttonStyle(.vibeBar)
             } else {
                 Button { startTest(id, signature: signature, run: run) } label: {
-                    Label(ModelEndpointStrings.testConnection, systemImage: "bolt.horizontal.circle")
+                    Label(L10n.Settings.Models.Test.button, systemImage: "bolt.horizontal.circle")
                 }
                 .buttonStyle(.vibeBar)
             }
@@ -379,25 +379,25 @@ struct ModelEndpointsSettingsSection: View {
         case .running:
             HStack(spacing: 4) {
                 ProgressView().controlSize(.mini)
-                Text(ModelEndpointStrings.testing).font(.caption2).foregroundStyle(.secondary)
+                Text(L10n.Settings.Models.Test.running).font(.caption2).foregroundStyle(.secondary)
             }
         case let .finished(result):
             let ms = AppLocale.number(Int((result.elapsed * 1000).rounded()))
             switch result.outcome {
             case .succeeded:
                 Label(
-                    result.simulated ? ModelEndpointStrings.testSimulated : ModelEndpointStrings.testSucceeded(milliseconds: ms),
+                    result.simulated ? L10n.Settings.Models.Test.simulated : L10n.Settings.Models.Test.succeeded(milliseconds: ms),
                     systemImage: "checkmark.circle.fill"
                 )
                 .font(.caption2)
                 .foregroundStyle(.green)
             case let .unavailable(reason):
-                Label(ModelEndpointStrings.reason(reason), systemImage: "minus.circle")
+                Label(ModelEndpointLabels.reason(reason), systemImage: "minus.circle")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             case let .failed(error):
                 Label(
-                    ModelEndpointStrings.testFailed(reason: ModelEndpointStrings.error(error), milliseconds: ms),
+                    L10n.Settings.Models.Test.failed(reason: ModelEndpointLabels.error(error), milliseconds: ms),
                     systemImage: "xmark.octagon.fill"
                 )
                 .font(.caption2)
@@ -485,7 +485,7 @@ struct ModelEndpointsSettingsSection: View {
 
     private func addEndpoint(_ wire: ModelWireProtocol) {
         let endpoint = GenerativeEndpointConfig(
-            name: ModelEndpointStrings.defaultEndpointName(protocolName: wire == .openAIChat ? "OpenAI" : wire == .anthropicMessages ? "Anthropic" : "Gemini"),
+            name: L10n.Settings.Models.Generative.defaultName(protocolName: wire == .openAIChat ? "OpenAI" : wire == .anthropicMessages ? "Anthropic" : "Gemini"),
             wireProtocol: wire,
             modelID: ""
         )
@@ -494,7 +494,7 @@ struct ModelEndpointsSettingsSection: View {
 
     private func addProvider(_ kind: DecisionProviderKind) {
         let provider = DecisionProviderConfig(
-            name: ModelEndpointStrings.kindName(kind),
+            name: ModelEndpointLabels.kindName(kind),
             kind: kind,
             fallbackEndpointID: kind == .generativeFallback ? model.generativeEndpoints.first?.id : nil
         )
@@ -546,11 +546,11 @@ struct ModelAPIKeyField: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
-                Text(ModelEndpointStrings.fieldAPIKey)
+                Text(L10n.Settings.Models.Field.apiKey)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .frame(width: 90, alignment: .leading)
-                SecureField(ModelEndpointStrings.fieldAPIKey, text: $draft)
+                SecureField(L10n.Settings.Models.Field.apiKey, text: $draft)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit(save)
                 Button(L10n.Common.save, action: save)
@@ -561,14 +561,14 @@ struct ModelAPIKeyField: View {
                         Image(systemName: "trash")
                     }
                     .buttonStyle(.vibeBar)
-                    .help(ModelEndpointStrings.removeKey)
+                    .help(L10n.Settings.Models.Key.remove)
                     .disabled(isWorking)
                 }
             }
             HStack(alignment: .firstTextBaseline, spacing: 4) {
                 Image(systemName: hasStored ? "checkmark.circle.fill" : "info.circle")
                     .foregroundStyle(hasStored ? Color.green : Color.secondary)
-                Text(hasStored ? ModelEndpointStrings.keySaved : ModelEndpointStrings.keyMissing)
+                Text(hasStored ? L10n.Settings.Misc.apiKeySaved : L10n.Settings.Models.Key.missing)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

@@ -561,14 +561,14 @@ final class UsageStatsViewModel {
                 }
                 let count = AppLocale.number(kept.count)
                 notice = truncated
-                    ? UsagePageStrings.exportTruncated(count: count, file: url.lastPathComponent)
-                    : UsagePageStrings.exportSaved(count: count, file: url.lastPathComponent)
+                    ? L10n.Workbench.Usage.Export.truncated(count: count, file: url.lastPathComponent)
+                    : L10n.Workbench.Usage.Export.saved(count: count, file: url.lastPathComponent)
             } catch is CancellationError {
-                notice = UsagePageStrings.exportCancelled
+                notice = L10n.Workbench.Usage.Export.cancelled
             } catch {
                 // A failure after a cancel (the read interrupted) is the cancel.
-                notice = Task.isCancelled ? UsagePageStrings.exportCancelled
-                    : UsagePageStrings.exportFailed(reason: error.localizedDescription)
+                notice = Task.isCancelled ? L10n.Workbench.Usage.Export.cancelled
+                    : L10n.Workbench.Usage.Export.failed(reason: error.localizedDescription)
             }
             // The task reports what happened to the file, cancelled or not: a
             // cancel that came after the file was moved into place says

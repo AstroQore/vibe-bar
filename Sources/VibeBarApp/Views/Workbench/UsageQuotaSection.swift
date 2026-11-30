@@ -23,7 +23,7 @@ struct UsageQuotaSection: View {
     var body: some View {
         let accounts = self.accounts
         CardShell(density: density, spacing: 10) {
-            UsageCardHeader(density: density, title: UsagePageStrings.quotaTitle) {
+            UsageCardHeader(density: density, title: L10n.Workbench.Usage.Quota.title) {
                 HStack(spacing: 8) {
                     UsagePillPicker(
                         options: DisplayMode.allCases,
@@ -35,11 +35,11 @@ struct UsageQuotaSection: View {
                                 settingsStore.settings.usagePage.quotaDisplayMode = value
                             }
                         ),
-                        accessibilityLabel: UsagePageStrings.quotaModeLabel
+                        accessibilityLabel: L10n.Workbench.Usage.Quota.modeLabel
                     )
                     UsagePillPicker(
                         options: UsageQuotaLayout.allCases,
-                        title: { $0 == .cards ? UsagePageStrings.quotaCards : UsagePageStrings.quotaTable },
+                        title: { $0 == .cards ? L10n.Workbench.Usage.Quota.cards : L10n.Settings.Eink.Preset.table },
                         selection: Binding(
                             get: { page.quotaLayout },
                             set: { value in
@@ -47,9 +47,9 @@ struct UsageQuotaSection: View {
                                 settingsStore.settings.usagePage.quotaLayout = value
                             }
                         ),
-                        accessibilityLabel: UsagePageStrings.quotaLayoutLabel
+                        accessibilityLabel: L10n.Workbench.Usage.Quota.layoutLabel
                     )
-                    Toggle(UsagePageStrings.quotaMask, isOn: Binding(
+                    Toggle(L10n.Workbench.Usage.Quota.mask, isOn: Binding(
                         get: { page.masksAccountNames },
                         set: { value in
                             guard value != page.masksAccountNames else { return }
@@ -59,11 +59,11 @@ struct UsageQuotaSection: View {
                     .toggleStyle(.checkbox)
                     .controlSize(.small)
                     .font(.system(size: 11))
-                    .help(UsagePageStrings.quotaMaskHelp)
+                    .help(L10n.Workbench.Usage.Quota.maskHelp)
                 }
             }
             if accounts.isEmpty {
-                UsageEmptyMessage(density: density, text: UsagePageStrings.quotaEmpty, systemImage: "gauge.with.dots.needle.33percent")
+                UsageEmptyMessage(density: density, text: L10n.Workbench.Usage.Quota.empty, systemImage: "gauge.with.dots.needle.33percent")
             } else {
                 StableClock(interval: 60) { now in
                     if page.quotaLayout == .table {
@@ -177,10 +177,10 @@ struct UsageQuotaSection: View {
         return VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Text(L10n.Common.provider).frame(width: 130, alignment: .leading)
-                Text(UsagePageStrings.quotaColumnAccount).frame(maxWidth: .infinity, alignment: .leading)
-                Text(UsagePageStrings.quotaColumnWindow).frame(width: 150, alignment: .leading)
+                Text(L10n.Workbench.Usage.Quota.Column.account).frame(maxWidth: .infinity, alignment: .leading)
+                Text(L10n.Workbench.Usage.Quota.Column.window).frame(width: 150, alignment: .leading)
                 Text(mode.label).frame(width: 110, alignment: .trailing)
-                Text(UsagePageStrings.quotaColumnResets).frame(width: 90, alignment: .trailing)
+                Text(L10n.Workbench.Usage.Quota.Column.resets).frame(width: 90, alignment: .trailing)
             }
             .font(.system(size: 9.5, weight: .semibold))
             .foregroundStyle(.tertiary)
@@ -245,27 +245,27 @@ struct UsageQuotaSection: View {
             }
         case let .count(value, side, partial, estimated):
             let number = (estimated ? "≈" : "") + AppLocale.number(value)
-            let base = side == .used ? UsagePageStrings.quotaCountUsed(count: number) : UsagePageStrings.quotaCountLeft(count: number)
-            Text(partial ? "\(base) · \(UsagePageStrings.quotaCountPartial)" : base)
+            let base = side == .used ? PendingCatalogCopy.quotaCountUsed(count: number) : PendingCatalogCopy.quotaCountLeft(count: number)
+            Text(partial ? "\(base) · \(L10n.Workbench.Usage.Quota.countPartial)" : base)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
-                .help(UsagePageStrings.quotaCountHelp)
+                .help(L10n.Workbench.Usage.Quota.countHelp)
         case .unknown:
-            Text(UsagePageStrings.quotaUnknown)
+            Text(L10n.Workbench.Usage.Quota.unknown)
                 .foregroundStyle(.tertiary)
-                .help(UsagePageStrings.quotaCountHelp)
+                .help(L10n.Workbench.Usage.Quota.countHelp)
         }
     }
 
     @ViewBuilder
     private func resetCell(_ row: UsageQuotaTableRow, now: Date) -> some View {
         if row.notStarted {
-            Text(QuotaAlertStrings.notStarted)
+            Text(L10n.Quota.Window.notStarted)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
-                .help(QuotaAlertStrings.notStartedHelp)
+                .help(L10n.Quota.Window.notStartedHelp)
         } else {
             Text(row.resetAt.flatMap { ResetCountdownFormatter.string(from: $0, now: now) } ?? "—")
                 .foregroundStyle(.secondary)

@@ -49,7 +49,7 @@ final class SessionMarkdownExporter {
                 try await Task.detached(priority: .userInitiated) {
                     try data.write(to: url, options: .atomic)
                 }.value
-                return SessionPageStrings.exportSaved(file: url.lastPathComponent)
+                return L10n.Workbench.Sessions.Export.saved(file: url.lastPathComponent)
             }
         }
         if let window = NSApp.keyWindow {
@@ -64,7 +64,7 @@ final class SessionMarkdownExporter {
             let pasteboard = NSPasteboard.general
             pasteboard.clearContents()
             pasteboard.setString(text, forType: .string)
-            return SessionPageStrings.exportCopied
+            return L10n.Workbench.Sessions.Export.copied
         }
     }
 
@@ -109,7 +109,7 @@ final class SessionMarkdownExporter {
             } catch let failure as ExportFailure {
                 message = failure.message
             } catch {
-                message = SessionPageStrings.exportFailed(reason: error.localizedDescription)
+                message = L10n.Workbench.Sessions.Export.failed(reason: error.localizedDescription)
             }
             guard let self, !Task.isCancelled else { return }
             self.task = nil
@@ -162,10 +162,10 @@ final class SessionMarkdownExporter {
         try Task.checkCancellation()
         guard let read = await manager.transcriptForExport(summary) else {
             try Task.checkCancellation()
-            throw ExportFailure(message: SessionPageStrings.exportUnreadable)
+            throw ExportFailure(message: L10n.Workbench.Sessions.Export.unreadable)
         }
         if let truncation = read.truncation {
-            metadata.partialNote = SessionPageStrings.exportPartial(count: AppLocale.number(truncation.shownMessages))
+            metadata.partialNote = L10n.Workbench.Sessions.Export.partial(count: AppLocale.number(truncation.shownMessages))
         }
         let messages = read.document.messages
         let header = metadata
@@ -200,11 +200,11 @@ final class SessionMarkdownExporter {
     /// The document's words, in the app's language at the time of export.
     private static func labels() -> SessionMarkdownExport.Labels {
         var labels = SessionMarkdownExport.Labels()
-        labels.harness = SessionPageStrings.exportFieldHarness
-        labels.project = SessionPageStrings.exportFieldProject
-        labels.time = SessionPageStrings.exportFieldTime
-        labels.models = SessionPageStrings.exportFieldModels
-        labels.sessionID = SessionPageStrings.exportFieldSessionID
+        labels.harness = L10n.Usage.Table.Column.harness
+        labels.project = L10n.Workbench.Sessions.Export.Field.project
+        labels.time = L10n.Usage.Table.Column.time
+        labels.models = L10n.Workbench.Sessions.Export.Field.models
+        labels.sessionID = L10n.Workbench.Sessions.Export.Field.sessionID
         labels.user = L10n.Workbench.Sessions.Role.user
         labels.assistant = L10n.Workbench.Sessions.Role.assistant
         labels.tool = L10n.Workbench.Sessions.Role.tool
@@ -225,13 +225,13 @@ private final class ExportOptionsAccessory {
     private let thinking: NSButton
 
     init(thinkingAvailable: Bool) {
-        let label = NSTextField(labelWithString: SessionPageStrings.exportScopeLabel)
+        let label = NSTextField(labelWithString: L10n.Workbench.Sessions.Export.scopeLabel)
         scope = NSPopUpButton(frame: .zero, pullsDown: false)
         scope.addItems(withTitles: [
-            SessionPageStrings.exportScopeConversation,
-            SessionPageStrings.exportScopeMessages
+            L10n.Workbench.Sessions.Export.scopeConversation,
+            L10n.Workbench.Sessions.Export.scopeMessages
         ])
-        thinking = NSButton(checkboxWithTitle: SessionPageStrings.exportIncludeThinking, target: nil, action: nil)
+        thinking = NSButton(checkboxWithTitle: L10n.Workbench.Sessions.Export.includeThinking, target: nil, action: nil)
         thinking.state = .off
         thinking.isEnabled = thinkingAvailable
         let row = NSStackView(views: [label, scope])

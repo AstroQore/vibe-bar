@@ -812,7 +812,7 @@ struct MiniFocusLayout: View {
     }
 
     private func resetLine(_ entry: MiniEntry, now: Date) -> String {
-        if entry.bucket.notStarted { return QuotaAlertStrings.notStartedShort }
+        if entry.bucket.notStarted { return L10n.Quota.Window.notStartedShort }
         guard let countdown = ResetCountdownFormatter.string(from: entry.bucket.countdownResetAt, now: now) else {
             return " "
         }

@@ -44,7 +44,7 @@ extension AgentLibraryManagerModel {
             _ = try await self.service.saveHook(definition, expectedStoreRevision: draft.storeRevision, isNew: draft.isNew)
             self.hookEditor = nil
             await self.refresh(.hookLibrary)
-            if !draft.isNew { self.message = LibraryResourceCopy.hookSavedReshare }
+            if !draft.isNew { self.message = L10n.Workbench.Library.Hook.savedReshare }
         }
     }
 
