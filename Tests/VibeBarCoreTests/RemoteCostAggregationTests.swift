@@ -83,6 +83,24 @@ final class RemoteCostAggregationTests: XCTestCase {
         )
     }
 
+    /// vibebar-probe reports AntiGravity's `.db` fields as read: output
+    /// (field 3) already includes reasoning (9) and tool (10). Totals and
+    /// cost count the output once; the parts stand in only when it is 0.
+    func testAntigravityOutputIsNotCountedTwice() async throws {
+        let ledger = try makeLedger()
+        let batch = try RemotePayloadDecoder.decode(payload(
+            sequence: 1, previous: nil, tool: "antigravity",
+            tokens: ["input": 100, "output": 50, "cache_read": 0, "cache_creation": 0,
+                     "reasoning": 30, "tool": 20, "total_only": NSNull()]
+        ))
+        _ = try await ledger.importBatch(batch, sequence: 1, receivedAt: try XCTUnwrap(formatter.date(from: "2026-08-03T06:05:00Z")))
+        let now = try XCTUnwrap(formatter.date(from: "2026-08-03T12:00:00Z"))
+        let machines = try await ledger.machineSummaries(workspaceID: workspace, now: now)
+        let machine = try XCTUnwrap(machines.first)
+        let snapshots = try await ledger.costSnapshots(workspaceID: workspace, selectedMachineIDs: [machine.id], now: now)
+        XCTAssertEqual(try XCTUnwrap(snapshots[.antigravity]).allTimeTokens, 150)
+    }
+
     private func makeLedger() throws -> RemoteUsageLedger {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("remote-cost-aggregation-\(UUID().uuidString)", isDirectory: true)
@@ -91,21 +109,24 @@ final class RemoteCostAggregationTests: XCTestCase {
         return try RemoteUsageLedger(url: directory.appendingPathComponent("ledger.sqlite3"))
     }
 
-    private func payload(sequence: Int, previous: Int?) throws -> Data {
+    private func payload(
+        sequence: Int, previous: Int?, tool: String = "codex",
+        tokens: [String: Any] = [
+            "input": 10, "output": 5, "cache_read": 0,
+            "cache_creation": 0, "reasoning": 0, "tool": 0,
+            "total_only": NSNull()
+        ]
+    ) throws -> Data {
         let operation: [String: Any] = [
             "op": "usage_upsert",
             "source_key": String(repeating: "s", count: 43),
             "source_generation": 1,
             "event_key": String(repeating: "e", count: 42) + String(sequence),
-            "tool": "codex",
+            "tool": tool,
             "occurred_at": "2026-08-03T06:00:00Z",
             "observed_at": "2026-08-03T06:01:00Z",
             "model": "synthetic-model",
-            "tokens": [
-                "input": 10, "output": 5, "cache_read": 0,
-                "cache_creation": 0, "reasoning": 0, "tool": 0,
-                "total_only": NSNull()
-            ],
+            "tokens": tokens,
             "request_count": 1,
             "service_tier": NSNull(),
             "accounting": "exact",
@@ -125,7 +146,7 @@ final class RemoteCostAggregationTests: XCTestCase {
                 "last_scan_at": "2026-08-03T06:01:00Z",
                 "backlog_batches": 0,
                 "applied_control_sequence": 0,
-                "sources": ["codex": "ok"]
+                "sources": [tool: "ok"]
             ]
         ]
         return try JSONSerialization.data(withJSONObject: body)

@@ -49,6 +49,35 @@ enum UsagePageStrings {
         pick("No match yet in the \(count) requests searched. More remain to search.",
              "已搜索的 \(count) 条请求中尚未找到匹配，还有更多可继续搜索。")
     }
+    /// workbench.usage.requests.failedOnly
+    static var requestFailedOnly: String { pick("Failed only", "只看失败") }
+    /// workbench.usage.requests.failedOnlyHelp
+    static var requestFailedOnlyHelp: String {
+        pick(
+            "List only the requests the harness logged as failed. They carry no tokens or cost and are never in the totals above. The search and the export apply to this list.",
+            "只列出 harness 记录为失败的请求。失败请求不含 token 与费用，也从不计入上方的合计。搜索与导出都作用于这份列表。"
+        )
+    }
+    /// workbench.usage.requests.failedBadge
+    static var requestFailedBadge: String { pick("Failed", "失败") }
+    /// workbench.usage.requests.noFailed
+    static var requestNoFailed: String { pick("No failed request in this range", "此范围内没有失败的请求") }
+    /// workbench.usage.requests.failedUnlisted — "{count} older failed requests are counted but no longer listed …"
+    static func requestFailedUnlisted(count: String) -> String {
+        pick(
+            "\(count) failed requests on older days are counted but cannot be listed: those days are kept as daily totals only.",
+            "另有 \(count) 条失败请求在更早的日期：这些日期只保留每日合计，只有计数，无法逐条列出。"
+        )
+    }
+    /// workbench.usage.hero.failed — "{count} failed"
+    static func heroFailed(count: String) -> String { pick("\(count) failed", "\(count) 次失败") }
+    /// workbench.usage.hero.failedHelp
+    static var heroFailedHelp: String {
+        pick(
+            "Requests the harness logged as failed in this range. They are not in the request, token or cost figures.",
+            "此范围内 harness 记录为失败的请求。它们不计入请求数、token 与费用。"
+        )
+    }
     /// workbench.usage.requests.sessionHelp — "Session: {title}"
     static func requestSession(title: String) -> String { pick("Session: \(title)", "会话：\(title)") }
 

@@ -86,13 +86,22 @@ public enum ToolType: String, Codable, CaseIterable, Hashable, Sendable {
     case ollama
     case openRouter
     case warp
+    /// Usage of the local harnesses that draw on no quota Vibe Bar tracks —
+    /// DeepSeek Harness, OpenCode, WorkBuddy and CodeBuddy Code
+    /// (`Harness.quotaTool == nil`). Not a provider: it exists so the usage
+    /// ledger, which is keyed by `ToolType`, has an identity for their rows,
+    /// and every row still names its harness. It never appears in a quota,
+    /// company or provider list (`isQuotaProvider` is false); usage surfaces
+    /// show its rows under their harness names. The raw value is a storage
+    /// key and must not change.
+    case noQuotaHarness
 
     // MARK: - Tier helpers
 
     public var isPrimary: Bool {
         switch self {
         case .codex, .claude: return true
-        case .chatgptChat, .alibaba, .alibabaTokenPlan, .gemini, .antigravity, .grok, .copilot, .zai, .minimax, .kimi, .cursor, .muse, .museAgent, .devin, .mistralVibe, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .kilo, .kiro, .ollama, .openRouter, .warp:
+        case .chatgptChat, .alibaba, .alibabaTokenPlan, .gemini, .antigravity, .grok, .copilot, .zai, .minimax, .kimi, .cursor, .muse, .museAgent, .devin, .mistralVibe, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
             return false
         }
     }
@@ -107,7 +116,7 @@ public enum ToolType: String, Codable, CaseIterable, Hashable, Sendable {
     public var supportsDedicatedCard: Bool {
         switch self {
         case .codex, .chatgptChat, .claude, .gemini, .antigravity, .grok, .cursor, .muse, .museAgent, .devin, .mistralVibe: return true
-        case .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .kilo, .kiro, .ollama, .openRouter, .warp:
+        case .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
             return false
         }
     }
@@ -123,8 +132,18 @@ public enum ToolType: String, Codable, CaseIterable, Hashable, Sendable {
     /// narrower than `isMisc`, which still reports true for the
     /// partial-primary tools so legacy `tool.isMisc` callers keep working.
     public var isMiscPageProvider: Bool {
-        !supportsDedicatedCard
+        !supportsDedicatedCard && isQuotaProvider
     }
+
+    /// False only for `.noQuotaHarness`, the ledger identity of the harnesses
+    /// that draw on no tracked quota. Every quota, company, provider and
+    /// status list leaves it out; only usage surfaces (which name harnesses,
+    /// not providers) show its rows.
+    public var isQuotaProvider: Bool { self != .noQuotaHarness }
+
+    /// `allCases` without `.noQuotaHarness`: the tools a quota, settings or
+    /// provider surface may list.
+    public static let quotaProviderCases: [ToolType] = allCases.filter(\.isQuotaProvider)
 
     public static var primaryProviders: [ToolType] {
         allCases.filter { $0.isPrimary }
@@ -144,8 +163,10 @@ public enum ToolType: String, Codable, CaseIterable, Hashable, Sendable {
     public static let partialPrimaryProviders: [ToolType] =
         allCases.filter { $0.isPartialPrimary }
 
+    /// Providers with a per-token cost card. `.noQuotaHarness` is scanned
+    /// (`supportsTokenCost`) but is not a provider, so it has no card.
     public static let costAwareProviders: [ToolType] =
-        allCases.filter { $0.supportsTokenCost }
+        allCases.filter { $0.supportsTokenCost && $0.isQuotaProvider }
 
     /// Provider keys exposed by the Workbench usage ledger. Cursor dashboard
     /// events are a source inside the SpaceXAI provider total, matching the
@@ -153,7 +174,9 @@ public enum ToolType: String, Codable, CaseIterable, Hashable, Sendable {
     /// total — which is exactly the set that can be priced per token, so this
     /// is `costAwareProviders`. It stays a separate name because the two
     /// answer different questions and could diverge again.
-    public static let usageStatsProviders: [ToolType] = costAwareProviders
+    /// Unlike `costAwareProviders` it includes `.noQuotaHarness`: the usage
+    /// surfaces list harnesses, and those harnesses' rows live there.
+    public static let usageStatsProviders: [ToolType] = costAwareProviders + [.noQuotaHarness]
 
     public static var statusPageProviders: [ToolType] {
         allCases.filter { $0.supportsStatusPage }
@@ -188,7 +211,7 @@ public enum ToolType: String, Codable, CaseIterable, Hashable, Sendable {
         case .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi,
              .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan,
              .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo,
-             .kilo, .kiro, .ollama, .openRouter, .warp:
+             .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
             return nil
         }
     }
@@ -268,8 +291,8 @@ public enum ToolType: String, Codable, CaseIterable, Hashable, Sendable {
     ///   model nor a token count, so its sessions are listed but never priced.
     public var supportsTokenCost: Bool {
         switch self {
-        case .codex, .claude, .gemini, .antigravity, .grok, .cursor, .muse, .devin, .mistralVibe: return true
-        case .chatgptChat, .museAgent, .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .kilo, .kiro, .ollama, .openRouter, .warp:
+        case .codex, .claude, .gemini, .antigravity, .grok, .cursor, .muse, .devin, .mistralVibe, .noQuotaHarness: return true
+        case .chatgptChat, .museAgent, .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
             return false
         }
     }
@@ -291,7 +314,7 @@ public enum ToolType: String, Codable, CaseIterable, Hashable, Sendable {
     public var supportsStatusPage: Bool {
         switch self {
         case .codex, .claude, .gemini, .antigravity, .grok, .cursor, .muse, .devin, .mistralVibe: return true
-        case .chatgptChat, .museAgent, .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .kilo, .kiro, .ollama, .openRouter, .warp:
+        case .chatgptChat, .museAgent, .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
             return false
         }
     }
@@ -349,6 +372,7 @@ public enum ToolType: String, Codable, CaseIterable, Hashable, Sendable {
         case .ollama:           return ProviderHierarchyCatalog.ollama
         case .openRouter:       return ProviderHierarchyCatalog.openRouter
         case .warp:             return ProviderHierarchyCatalog.warp
+        case .noQuotaHarness:   return ProviderHierarchyCatalog.noQuotaHarness
         }
     }
 
@@ -376,7 +400,7 @@ public enum ToolType: String, Codable, CaseIterable, Hashable, Sendable {
     /// "Alibaba Bailian Coding Plan" vs "Alibaba Bailian Token Plan".
     public var displayName: String {
         switch self {
-        case .codex, .chatgptChat, .claude, .gemini, .antigravity, .grok, .cursor, .muse, .museAgent, .devin, .mistralVibe:
+        case .codex, .chatgptChat, .claude, .gemini, .antigravity, .grok, .cursor, .muse, .museAgent, .devin, .mistralVibe, .noQuotaHarness:
             return hierarchy.tool
         case .alibaba:          return "Alibaba Bailian Coding Plan"
         case .alibabaTokenPlan: return "Alibaba Bailian Token Plan"
@@ -409,7 +433,7 @@ public enum ToolType: String, Codable, CaseIterable, Hashable, Sendable {
     /// Plan vs Token Plan).
     public var subtitle: String {
         switch self {
-        case .codex, .chatgptChat, .claude, .gemini, .antigravity, .grok, .cursor, .muse, .museAgent, .devin, .mistralVibe:
+        case .codex, .chatgptChat, .claude, .gemini, .antigravity, .grok, .cursor, .muse, .museAgent, .devin, .mistralVibe, .noQuotaHarness:
             return hierarchy.tool
         case .alibaba:          return "Coding Plan"
         case .alibabaTokenPlan: return "Token Plan"
@@ -442,7 +466,7 @@ public enum ToolType: String, Codable, CaseIterable, Hashable, Sendable {
     /// "Hunyuan", which would clash with other Tencent surfaces).
     public var menuTitle: String {
         switch self {
-        case .codex, .chatgptChat, .claude, .gemini, .antigravity, .grok, .cursor, .muse, .museAgent, .devin, .mistralVibe:
+        case .codex, .chatgptChat, .claude, .gemini, .antigravity, .grok, .cursor, .muse, .museAgent, .devin, .mistralVibe, .noQuotaHarness:
             return hierarchy.product
         case .alibaba, .alibabaTokenPlan: return "Bailian"
         case .copilot:          return "Copilot"
@@ -470,7 +494,7 @@ public enum ToolType: String, Codable, CaseIterable, Hashable, Sendable {
     /// for quota/cost and contributes a nested Cursor Status group.
     public var statusProviderName: String {
         switch self {
-        case .codex, .chatgptChat, .claude, .gemini, .antigravity, .grok, .cursor, .muse, .museAgent, .devin, .mistralVibe:
+        case .codex, .chatgptChat, .claude, .gemini, .antigravity, .grok, .cursor, .muse, .museAgent, .devin, .mistralVibe, .noQuotaHarness:
             return hierarchy.vendor
         case .alibaba, .alibabaTokenPlan: return "Alibaba"
         case .copilot:          return "GitHub"
@@ -529,6 +553,8 @@ public enum ToolType: String, Codable, CaseIterable, Hashable, Sendable {
         case .ollama:      return URL(string: "https://ollama.com/")!
         case .openRouter:  return URL(string: "https://openrouter.ai/")!
         case .warp:        return URL(string: "https://app.warp.dev/")!
+        // Not a provider; nothing links here, the value only fills the switch.
+        case .noQuotaHarness: return URL(string: "https://vibebar.invalid/")!
         }
     }
 

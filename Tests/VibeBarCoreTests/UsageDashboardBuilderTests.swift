@@ -145,6 +145,42 @@ final class UsageDashboardBuilderTests: XCTestCase {
         XCTAssertEqual(hero.tokens.cacheHitRate ?? 0, 3_900.0 / 10_300.0, accuracy: 1e-9)
     }
 
+    /// The picker keeps the busiest projects; a search resolves names
+    /// against all of them, so a project ranked past the cap is found.
+    func testProjectSearchReachesPastThePickerCap() throws {
+        var input = inputs()
+        var options: [String: Int64] = [:]
+        for index in 0..<75 { options["/Users/example/Code/busy-\(index)"] = Int64(10_000 - index) }
+        options["/Users/example/Code/quiet-tail"] = 1
+        input.projectOptions = options
+        let snapshot = UsageDashboardBuilder.build(input)
+        XCTAssertEqual(snapshot.options.projects.count, 60)
+        XCTAssertFalse(snapshot.options.projects.contains { $0.name == "quiet-tail" })
+        XCTAssertEqual(snapshot.options.searchableProjects.count, 76)
+        let plan = try XCTUnwrap(UsageRequestSearchPlan(
+            text: "quiet-tail", models: [], projects: snapshot.options.searchableProjects, sessions: [:]
+        ))
+        XCTAssertEqual(plan.projects, [UsageDashboardAggregator.projectKey("/Users/example/Code/quiet-tail")])
+    }
+
+    /// Failed requests are counted beside the totals, never in them, and the
+    /// ones on folded days are reported as not listable.
+    func testHeroCountsFailedRequestsApart() {
+        var input = inputs()
+        input.ledger.failed = [
+            .init(harness: .codex, listed: 2, folded: 1),
+            .init(harness: .claudeCode, listed: 1, folded: 0),
+        ]
+        let hero = UsageDashboardBuilder.build(input).hero
+        XCTAssertEqual(hero.failedRequests, 4)
+        XCTAssertEqual(hero.unlistedFailedRequests, 1)
+        XCTAssertEqual(hero.requests, 16)
+        input.query = UsageDashboardQuery(
+            range: .week, interval: input.query.interval, harnesses: [.claudeCode], model: nil, project: nil
+        )
+        XCTAssertEqual(UsageDashboardBuilder.build(input).hero.failedRequests, 1)
+    }
+
     func testTodayIsHourly() throws {
         var input = inputs()
         input.query = UsageDashboardQuery(

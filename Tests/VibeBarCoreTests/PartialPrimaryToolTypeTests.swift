@@ -131,7 +131,7 @@ final class PartialPrimaryToolTypeTests: XCTestCase {
     func testUsageStatsKeepsCursorAsSubProvider() {
         XCTAssertEqual(
             ToolType.usageStatsProviders,
-            [.codex, .claude, .gemini, .antigravity, .grok, .cursor, .muse, .devin, .mistralVibe]
+            [.codex, .claude, .gemini, .antigravity, .grok, .cursor, .muse, .devin, .mistralVibe, .noQuotaHarness]
         )
     }
 

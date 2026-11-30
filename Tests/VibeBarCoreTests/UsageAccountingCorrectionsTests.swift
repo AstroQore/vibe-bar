@@ -87,6 +87,29 @@ final class UsageAccountingCorrectionsTests: XCTestCase {
         XCTAssertEqual(events.map(\.event.serviceTier), [nil])
     }
 
+    /// A usage record knows only the thread's current tier; when the
+    /// `token_count` it pairs with names the response's own tier, the record
+    /// takes it. One that names none leaves the record's tier alone.
+    func testCodexRecordTakesTheTierItsTokenCountNamed() async throws {
+        func record(_ id: String, input: Int) -> String {
+            #"{"timestamp":"\#(stamp)","type":"token_usage_record","payload":{"thread_id":"t","turn_id":"u","response_id":"\#(id)","usage":{"input_tokens":\#(input),"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0,"total_tokens":\#(input)}}}"#
+        }
+        _ = try write([
+            #"{"timestamp":"\#(stamp)","type":"turn_context","payload":{"model":"gpt-5"}}"#,
+            #"{"timestamp":"\#(stamp)","type":"event_msg","payload":{"type":"task_started","turn_id":"u"}}"#,
+            record("resp-1", input: 1_000),
+            #"{"timestamp":"\#(stamp)","type":"event_msg","payload":{"type":"token_count","info":{"service_tier":"priority","total_token_usage":{"input_tokens":1000,"cached_input_tokens":0,"output_tokens":0},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":0,"output_tokens":0}}}}"#,
+            record("resp-2", input: 2_000),
+            #"{"timestamp":"\#(stamp)","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":3000,"cached_input_tokens":0,"output_tokens":0},"last_token_usage":{"input_tokens":2000,"cached_input_tokens":0,"output_tokens":0}}}}"#
+        ], to: ".codex/sessions/2026/09/30/rollout-2026-09-30T10-00-00-c.jsonl")
+        let sink = CollectingSink()
+        _ = try await scan(.codex, sink: sink)
+        let events = await sink.events.map(\.event)
+        XCTAssertEqual(events.map(\.input), [1_000, 2_000])
+        XCTAssertEqual(events.map(\.serviceTier), ["priority", nil])
+        XCTAssertEqual(CostUsageScanner.codexParserVersion, 3)
+    }
+
     // MARK: - Claude one-hour cache writes (5)
 
     func testClaudeOneHourCacheWritesCostTwiceTheInputRate() throws {
@@ -102,6 +125,46 @@ final class UsageAccountingCorrectionsTests: XCTestCase {
         )
         XCTAssertEqual(fiveMinute, entry.cacheCreation * 100_000, accuracy: 1e-9)
         XCTAssertEqual(split, entry.cacheCreation * 40_000 + entry.input * 2 * 60_000, accuracy: 1e-9)
+    }
+
+    /// A day folded into rollups while its model had no price keeps the
+    /// one-hour part of its cache writes, so the revision that prices the
+    /// model bills those writes at the one-hour rate, not the 5-minute one.
+    func testRepricedRollupKeepsTheOneHourWriteSplit() async throws {
+        let (ledger, directory) = try UsageLedgerFixtures.makeLedger("RollupOneHour")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let base = PricingHardcoded.fallback
+        PricingResolver.testOverride = base
+        _ = try await ledger.prepareForPricingRevision("before")
+        let old = now.addingTimeInterval(-60 * 86_400)
+        let event = CostUsageScanCache.ParsedEvent(
+            date: old, model: "claude-later-9", input: 0, output: 0, cache: 100_000, cacheCreation: 100_000,
+            sessionId: "s", messageId: "msg", requestId: "req", harness: .claudeCode, cacheCreation1h: 60_000
+        )
+        try await ledger.ingest(UsageEventFileBatch(
+            tool: .claude, filePath: "/Users/example/.claude/projects/p/s.jsonl", mtime: old, size: 1,
+            events: [UsageLedgerFixtures.priced(event, costUSD: nil)]
+        ))
+        try await ledger.rollupAndPrune(now: now, detailDays: 30, retentionDays: 365)
+        let folded = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: now))
+        XCTAssertEqual(folded.unpricedRequests, 1)
+
+        var claude = base.providers.claude.models
+        let entry = PricingDataSet.ClaudeEntry(input: 3e-6, output: 15e-6, cacheCreation: 3.75e-6, cacheRead: 0.3e-6)
+        claude["claude-later-9"] = entry
+        PricingResolver.testOverride = PricingDataSet(
+            schemaVersion: base.schemaVersion, updatedAt: "after", calculationVersion: base.calculationVersion,
+            providers: .init(
+                codex: base.providers.codex, claude: .init(displayName: "Anthropic", models: claude),
+                gemini: base.providers.gemini, grok: base.providers.grok, antigravity: base.providers.antigravity,
+                muse: base.providers.muse, mistral: base.providers.mistral, cognition: base.providers.cognition
+            )
+        )
+        _ = try await ledger.prepareForPricingRevision("after")
+        let repriced = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: now))
+        XCTAssertEqual(repriced.unpricedRequests, 0)
+        let expected = 40_000 * entry.cacheCreation + 60_000 * entry.input * CostUsagePricing.claudeOneHourCacheWriteMultiplier
+        XCTAssertEqual(repriced.costMicros, PricedUsageEvent.micros(fromUSD: expected))
     }
 
     func testClaudeScanReadsTheOneHourWriteSplit() async throws {
@@ -219,6 +282,50 @@ final class UsageAccountingCorrectionsTests: XCTestCase {
         XCTAssertEqual(page.rows.first?.totalTokens, 0)
         let models = try await ledger.modelStats(filter)
         XCTAssertEqual(models.map(\.requests), [1])
+    }
+
+    /// A status filter narrows the listed rows and the failed count only:
+    /// asking for failed requests, alone or beside other statuses, never
+    /// turns them into requests, tokens or cost.
+    func testStatusFilterNeverPutsFailedRequestsInTotals() async throws {
+        let (ledger, directory) = try UsageLedgerFixtures.makeLedger("StatusTotals")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let at = now.addingTimeInterval(-600)
+        let ok = UsageLedgerFixtures.event(date: at, model: "m", input: 100, output: 10, messageId: "ok")
+        let bad = CostUsageScanCache.ParsedEvent(
+            date: at.addingTimeInterval(1), model: "m", input: 0, output: 0, cache: 0,
+            messageId: "bad", harness: .grokBuild, requestStatus: .failed
+        )
+        try await ledger.ingest(UsageEventFileBatch(
+            tool: .grok, filePath: "/Users/example/.grok/sessions/c/s/updates.jsonl",
+            mtime: at, size: 1,
+            events: [UsageLedgerFixtures.priced(ok, costUSD: 0.01), UsageLedgerFixtures.priced(bad, costUSD: 0)],
+            sourceKey: "grok-s"
+        ))
+        let plain = UsageLedgerFixtures.wideFilter(around: now)
+        for statuses in [[UsageRequestStatusFilter.failed], [.failed, .succeeded, .unknown], [.succeeded, .unknown]] {
+            var filter = plain
+            filter.statuses = statuses
+            let summary = try await ledger.summary(filter)
+            XCTAssertEqual(summary.requests, 1, "\(statuses)")
+            XCTAssertEqual(summary.realTotalTokens, 110, "\(statuses)")
+            XCTAssertEqual(summary.costMicros, 10_000, "\(statuses)")
+            XCTAssertEqual(summary.failedRequests, statuses.contains(.failed) ? 1 : 0, "\(statuses)")
+            let models = try await ledger.modelStats(filter)
+            XCTAssertEqual(models.map(\.requests), [1], "\(statuses)")
+            let harnesses = try await ledger.harnessStats(filter)
+            XCTAssertEqual(harnesses.map(\.requests), [1], "\(statuses)")
+        }
+        var failedOnly = plain
+        failedOnly.statuses = [.failed]
+        let page = try await ledger.requestPage(failedOnly, pageSize: 10)
+        XCTAssertEqual(page.rows.map(\.status), [.failed])
+        XCTAssertEqual(page.totalCount, 1)
+        let summary = try await ledger.summary(plain)
+        XCTAssertEqual(summary.failedRequests, 1)
+        let facts = try await ledger.dashboardFacts(plain)
+        XCTAssertEqual(facts.failed, [.init(harness: .grokBuild, listed: 1, folded: 0)])
+        XCTAssertEqual(facts.days.reduce(0) { $0 + $1.requests }, 1)
     }
 
     /// Claude Code's refused-request message is a failed request.

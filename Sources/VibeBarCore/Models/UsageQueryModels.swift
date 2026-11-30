@@ -642,9 +642,13 @@ public struct UsageProviderStat: Sendable, Equatable, Identifiable {
     /// Collapse tool/SubProvider rows into the L1 company/brand totals used by
     /// Provider Mix and the Providers table. Filters and request rows remain
     /// at L2 so users can still narrow individual SubProviders.
+    ///
+    /// Rows of harnesses that draw on no tracked quota (`.noQuotaHarness`)
+    /// have no company on the quota axis and are left out; they are reported
+    /// per harness and per model instead.
     public static func mergedByCompany(_ rows: [UsageProviderStat]) -> [UsageProviderStat] {
         var totals: [ToolType: (requests: Int, tokens: Int64, cost: Int64)] = [:]
-        for row in rows {
+        for row in rows where row.tool.isQuotaProvider {
             let representative = row.tool.coreProviderRepresentative ?? row.tool
             totals[representative, default: (0, 0, 0)].requests += row.requests
             totals[representative, default: (0, 0, 0)].tokens += row.totalTokens

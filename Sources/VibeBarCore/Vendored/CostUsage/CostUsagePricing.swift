@@ -109,10 +109,21 @@ public enum CostUsagePricing {
                 return false
             }
             return pricing.thresholdTokens == nil
+        case .noQuotaHarness:
+            // A Claude row may also carry a fast multiplier; only plain
+            // single-tier rows reprice from a sum.
+            switch noQuotaHarnessPricing(for: model, dataSet: dataSet) {
+            case .claude(let entry): return entry.thresholdTokens == nil && (entry.fastMultiplier ?? 1.0) == 1.0
+            case .codex(let entry):
+                return entry.thresholdTokens == nil && (entry.fastMultiplier ?? 1.0) == 1.0 && entry.ultrafast == nil
+            case .gemini(let entry): return entry.thresholdTokens == nil
+            case .grok(let entry): return entry.thresholdTokens == nil
+            case nil: return false
+            }
         case .chatgptChat, .museAgent, .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi,
              .cursor, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan,
              .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo,
-             .kilo, .kiro, .ollama, .openRouter, .warp:
+             .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
             return false
         }
     }
@@ -626,6 +637,156 @@ public enum CostUsagePricing {
             return grokCostUSD(pricing: pricing, inputTokens: fresh + cache, cachedInputTokens: cache, outputTokens: output)
         }
         return nil
+    }
+
+    // MARK: - Harnesses without a quota
+
+    /// The price-table row a `ToolType.noQuotaHarness` model label resolves
+    /// to. Those harnesses (DeepSeek Harness, OpenCode, WorkBuddy, CodeBuddy
+    /// Code) run whatever model the user configures, so the label is
+    /// `<provider>/<model>` as the store recorded it
+    /// (`CostUsageScanner.noQuotaHarnessModelLabel`), and resolution is a
+    /// lookup, never a guess:
+    ///
+    /// - a provider with its own price table (`anthropic`, `openai`,
+    ///   `google`, `xai`, `mistral`, `meta`) is looked up in that table only;
+    /// - a first-party provider Vibe Bar has no table for (DeepSeek, MiniMax,
+    ///   Moonshot, Zhipu, Qwen, …) stays unpriced;
+    /// - any other leading component (a gateway such as `openrouter`, a
+    ///   user's own proxy, `ollama`) is peeled off and the rest resolved the
+    ///   same way, ending at the model id's own family (`claude-…`,
+    ///   `gpt-…`, `gemini-…`, `grok-…`, Mistral's ids).
+    ///
+    /// Anything else is `nil`: the request is stored unpriced and counted in
+    /// `unpricedRequests` until a table knows the model.
+    enum NoQuotaHarnessPricing {
+        case claude(PricingDataSet.ClaudeEntry)
+        case codex(PricingDataSet.CodexEntry)
+        case gemini(PricingDataSet.GeminiEntry)
+        case grok(PricingDataSet.GrokEntry)
+
+        var thresholdTokens: Int? {
+            switch self {
+            case .claude(let entry): entry.thresholdTokens
+            case .codex(let entry): entry.thresholdTokens
+            case .gemini(let entry): entry.thresholdTokens
+            case .grok(let entry): entry.thresholdTokens
+            }
+        }
+    }
+
+    private enum PriceFamily { case claude, codex, gemini, grok, mistral, muse }
+
+    /// First-party providers and the table that prices them.
+    private static let familyByProvider: [String: PriceFamily] = [
+        "anthropic": .claude, "claude": .claude,
+        "openai": .codex,
+        "google": .gemini, "gemini": .gemini, "google-vertex": .gemini, "vertex": .gemini,
+        "vertexai": .gemini, "google-ai-studio": .gemini,
+        "xai": .grok, "x-ai": .grok, "grok": .grok,
+        "mistral": .mistral, "mistralai": .mistral,
+        "meta": .muse, "meta-llama": .muse,
+    ]
+
+    /// First-party providers with no price table here. Their models stay
+    /// unpriced rather than borrowing another family's rates.
+    private static let unpricedProviders: Set<String> = [
+        "deepseek", "minimax", "moonshot", "moonshotai", "kimi", "zhipu", "zhipuai", "zai", "z-ai",
+        "qwen", "alibaba", "dashscope", "bailian", "xiaomi", "mimo", "tencent", "hunyuan",
+        "volcengine", "doubao", "bytedance", "baidu", "qianfan", "iflytek",
+    ]
+
+    private static func family(forModelID model: String) -> PriceFamily? {
+        if model.hasPrefix("claude") { return .claude }
+        if model.hasPrefix("gpt") || model.hasPrefix("o3") || model.hasPrefix("o4")
+            || model.hasPrefix("codex") { return .codex }
+        if model.hasPrefix("gemini") { return .gemini }
+        if model.hasPrefix("grok") { return .grok }
+        if model.hasPrefix("mistral") || model.hasPrefix("devstral") || model.hasPrefix("codestral")
+            || model.hasPrefix("magistral") || model.hasPrefix("ministral") { return .mistral }
+        return nil
+    }
+
+    static func noQuotaHarnessPricing(
+        for label: String,
+        dataSet: PricingDataSet = PricingResolver.active
+    ) -> NoQuotaHarnessPricing? {
+        var remainder = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var resolved: PriceFamily?
+        // At most a few gateway hops; a label is never deeper than that.
+        for _ in 0..<4 {
+            guard let slash = remainder.firstIndex(of: "/") else {
+                resolved = family(forModelID: remainder)
+                break
+            }
+            let provider = String(remainder[..<slash])
+            let rest = String(remainder[remainder.index(after: slash)...])
+            if let known = familyByProvider[provider] {
+                resolved = known
+                remainder = rest
+                break
+            }
+            if unpricedProviders.contains(provider) { return nil }
+            remainder = rest
+        }
+        guard let resolved, !remainder.isEmpty else { return nil }
+        let providers = dataSet.providers
+        switch resolved {
+        case .claude:
+            return providers.claude.models[normalizeClaudeModel(remainder, models: providers.claude.models)].map { .claude($0) }
+        case .codex:
+            return providers.codex.models[normalizeCodexModel(remainder, models: providers.codex.models)].map { .codex($0) }
+        case .gemini:
+            return providers.gemini.models[normalizeGeminiModel(remainder, models: providers.gemini.models)].map { .gemini($0) }
+        case .grok:
+            return providers.grok.models[normalizeGrokModel(remainder, models: providers.grok.models)].map { .grok($0) }
+        case .mistral:
+            return providers.mistral.models[normalizeMistralModel(remainder, models: providers.mistral.models)].map { .grok($0) }
+        case .muse:
+            return providers.muse.models[normalizeMuseModel(remainder, models: providers.muse.models)].map { .grok($0) }
+        }
+    }
+
+    /// One request of a `ToolType.noQuotaHarness` row. `inputTokens` is the
+    /// uncached input; `outputTokens` already includes reasoning. A cache
+    /// write is billed as one where the family has the rate (Claude) and as
+    /// uncached input everywhere else.
+    static func noQuotaHarnessCostUSD(
+        dataSet: PricingDataSet = PricingResolver.active,
+        model: String,
+        inputTokens: Int,
+        cacheReadTokens: Int,
+        cacheWriteTokens: Int,
+        outputTokens: Int
+    ) -> Double? {
+        let fresh = max(0, inputTokens)
+        let read = max(0, cacheReadTokens)
+        let write = max(0, cacheWriteTokens)
+        let output = max(0, outputTokens)
+        switch noQuotaHarnessPricing(for: model, dataSet: dataSet) {
+        case .claude(let entry):
+            return claudeCostUSD(
+                pricing: entry, inputTokens: fresh, cacheReadInputTokens: read,
+                cacheCreationInputTokens: write, outputTokens: output, isFast: false
+            )
+        case .codex(let entry):
+            return codexCostUSD(
+                pricing: entry, inputTokens: fresh + write + read, cachedInputTokens: read,
+                outputTokens: output, serviceTier: nil
+            )
+        case .gemini(let entry):
+            return geminiCostUSD(
+                pricing: entry, inputTokens: fresh + write + read, cacheReadInputTokens: read,
+                outputTokens: output
+            )
+        case .grok(let entry):
+            return grokCostUSD(
+                pricing: entry, inputTokens: fresh + write + read, cachedInputTokens: read,
+                outputTokens: output
+            )
+        case nil:
+            return nil
+        }
     }
 
     // MARK: - Mistral Vibe

@@ -257,7 +257,7 @@ public enum UsageRequestCSV {
         "timestamp", "harness", "model", "project", "session_title", "session_id",
         "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "total_tokens",
         "cost_usd", "service_tier", "duration_ms", "first_token_ms",
-        "output_tokens_per_second", "speed_kind",
+        "output_tokens_per_second", "speed_kind", "status",
     ]
 
     /// Exports stop here; the caller says so.
@@ -290,6 +290,7 @@ public enum UsageRequestCSV {
                 row.firstTokenMs.map(String.init) ?? "",
                 speed.map { String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), $0) } ?? "",
                 row.speedKind?.rawValue ?? "",
+                row.status?.rawValue ?? "",
             ]
             lines.append(fields.map(escape).joined(separator: ","))
         }

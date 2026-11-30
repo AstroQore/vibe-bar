@@ -357,6 +357,12 @@ public struct UsageDashboardSnapshot: Sendable, Equatable {
         public var costMicros: Int64?
         /// Some usage could not be priced, so `costMicros` is a floor.
         public var hasUnpricedUsage: Bool = false
+        /// Requests the harness logged as failed. In no other figure here:
+        /// they have no tokens and no cost and are not `requests`.
+        public var failedRequests: Int = 0
+        /// The part of `failedRequests` on days already folded into daily
+        /// rollups: counted, but no longer rows the request log can list.
+        public var unlistedFailedRequests: Int = 0
         /// Distinct local clock hours with at least one request.
         public var activeHours: Int = 0
         public var activeDays: Int = 0
@@ -960,12 +966,21 @@ public struct UsageDashboardSnapshot: Sendable, Equatable {
         /// harness filter, so narrowing never retires a chip.
         public var harnesses: [HarnessOption] = []
         public var models: [String] = []
+        /// The picker's projects: the busiest ones in the range, capped.
         public var projects: [ProjectOption] = []
+        /// Every project in the range, uncapped — what a search resolves
+        /// project names against, so a project ranked past the picker's cap
+        /// is still found.
+        public var searchableProjects: [ProjectOption] = []
 
-        public init(harnesses: [HarnessOption] = [], models: [String] = [], projects: [ProjectOption] = []) {
+        public init(
+            harnesses: [HarnessOption] = [], models: [String] = [], projects: [ProjectOption] = [],
+            searchableProjects: [ProjectOption]? = nil
+        ) {
             self.harnesses = harnesses
             self.models = models
             self.projects = projects
+            self.searchableProjects = searchableProjects ?? projects
         }
     }
 

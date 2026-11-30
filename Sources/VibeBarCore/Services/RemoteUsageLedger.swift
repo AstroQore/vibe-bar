@@ -664,7 +664,20 @@ public actor RemoteUsageLedger {
         let totalOnly: Int?
         let serviceTier: String?
         var tokenTotal: Int {
-            totalOnly ?? input + output + cacheRead + cacheCreation + reasoning + toolTokens
+            if tool == "antigravity" {
+                return totalOnly ?? input + antigravityOutput + cacheRead + cacheCreation
+            }
+            return totalOnly ?? input + output + cacheRead + cacheCreation + reasoning + toolTokens
+        }
+
+        /// An AntiGravity turn's whole output. vibebar-probe reports the
+        /// `.db` usage fields as they are — `output` is field 3, `reasoning`
+        /// field 9, `tool` field 10 — and field 3 already includes the other
+        /// two (`CostUsageScanner.antigravityOutputTokens`); they are only a
+        /// fallback when field 3 is missing. Adding them counted the output
+        /// twice.
+        var antigravityOutput: Int {
+            output > 0 ? output : reasoning + toolTokens
         }
     }
 
@@ -694,7 +707,7 @@ public actor RemoteUsageLedger {
                 inputTokens: row.input,
                 cacheReadInputTokens: row.cacheRead,
                 cacheCreationInputTokens: row.cacheCreation,
-                outputTokens: row.output + row.reasoning + row.toolTokens
+                outputTokens: row.antigravityOutput
             ) ?? 0
         case "grok":
             return CostUsagePricing.grokCostUSD(

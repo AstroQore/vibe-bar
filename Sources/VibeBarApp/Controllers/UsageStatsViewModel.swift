@@ -85,6 +85,10 @@ final class UsageStatsViewModel {
     private(set) var requestNotice: String?
 
     var isSearchingRequests: Bool { !appliedRequestSearch.isEmpty }
+    /// The request log lists only failed requests. Narrows the listed rows,
+    /// the search over them and the export; no total on the page moves.
+    private(set) var showsFailedOnly = false
+    @ObservationIgnored private var loadedFailedOnly: Bool?
 
     // MARK: On-demand sections
 
@@ -295,8 +299,24 @@ final class UsageStatsViewModel {
     /// The card appeared: read the first page for the query on screen.
     func loadRequestsIfNeeded() {
         wantsRequests = true
-        guard requestKey != UsageRequestLogKey(snapshot) || loadedRequestSearch != appliedRequestSearch else { return }
+        guard requestKey != UsageRequestLogKey(snapshot)
+                || loadedRequestSearch != appliedRequestSearch
+                || loadedFailedOnly != showsFailedOnly
+        else { return }
         loadRequests(reset: true)
+    }
+
+    func setShowsFailedOnly(_ value: Bool) {
+        guard value != showsFailedOnly else { return }
+        showsFailedOnly = value
+        if wantsRequests { loadRequests(reset: true) }
+    }
+
+    /// The ledger filter behind the request log.
+    nonisolated private static func requestFilter(_ query: UsageDashboardQuery, failedOnly: Bool) -> UsageQueryFilter {
+        var filter = query.ledgerFilter
+        if failedOnly { filter.statuses = [.failed] }
+        return filter
     }
 
     func loadMoreRequests() {
@@ -324,12 +344,14 @@ final class UsageStatsViewModel {
         let query = snapshot.query
         if let harnesses = query.harnesses, harnesses.isEmpty { return }
         if reset {
-            // A different search answers a different question: the rows and
-            // the count on screen belong to the last one, so they go now and
-            // the card shows the read in progress, not stale matches.
-            let searchChanged = loadedRequestSearch != appliedRequestSearch
+            // A different search (or the failed-only switch) answers a
+            // different question: the rows and the count on screen belong to
+            // the last one, so they go now and the card shows the read in
+            // progress, not stale matches.
+            let searchChanged = loadedRequestSearch != appliedRequestSearch || loadedFailedOnly != showsFailedOnly
             requestKey = UsageRequestLogKey(snapshot)
             loadedRequestSearch = appliedRequestSearch
+            loadedFailedOnly = showsFailedOnly
             requestMerger = nil
             if searchChanged {
                 requestRows = []
@@ -349,17 +371,20 @@ final class UsageStatsViewModel {
         isLoadingRequests = true
         let key = requestKey
         let aggregator = self.aggregator
+        let filter = Self.requestFilter(query, failedOnly: showsFailedOnly)
         requestTask = Task { [weak self] in
             let sessions = await aggregator.requestSessionInfo(query)
             let projects = await aggregator.ledgerProjects(for: query)
             let page = try? await ledger.requestPage(
-                query.ledgerFilter,
+                filter,
                 projects: projects,
                 after: cursor,
                 pageSize: Self.requestPageSize,
                 includeTotal: reset
             )
-            guard let self, !Task.isCancelled, self.requestKey == key, self.loadedRequestSearch?.isEmpty == true else { return }
+            guard let self, !Task.isCancelled, self.requestKey == key, self.loadedRequestSearch?.isEmpty == true,
+                  self.loadedFailedOnly == (filter.statuses != nil)
+            else { return }
             self.isLoadingRequests = false
             if self.requestSessions != sessions { self.requestSessions = sessions }
             guard let page else { return }
@@ -383,20 +408,25 @@ final class UsageStatsViewModel {
         let options = snapshot.options
         let aggregator = self.aggregator
         let existing = reset ? nil : requestMerger
+        let failedOnly = showsFailedOnly
         requestTask = Task { [weak self] in
             let sessions = await aggregator.requestSessionInfo(query)
             let merger: UsageRequestMerger
             if let existing {
                 merger = existing
             } else {
-                let plan = UsageRequestSearchPlan(text: search, models: options.models, projects: options.projects, sessions: sessions)
-                merger = await Self.requestReader(ledger: ledger, aggregator: aggregator, query: query, plan: plan)
+                let plan = UsageRequestSearchPlan(text: search, models: options.models, projects: options.searchableProjects, sessions: sessions)
+                merger = await Self.requestReader(
+                    ledger: ledger, aggregator: aggregator, query: query, plan: plan, failedOnly: failedOnly
+                )
             }
             let rows = (try? await merger.next(count: Self.requestPageSize, scanBudget: Self.searchScanBudget)) ?? []
             let more = await merger.hasMore
             let backTo = await merger.searchedBackTo
             let scanned = await merger.scannedRows
-            guard let self, !Task.isCancelled, self.requestKey == key, self.loadedRequestSearch == search else { return }
+            guard let self, !Task.isCancelled, self.requestKey == key, self.loadedRequestSearch == search,
+                  self.loadedFailedOnly == failedOnly
+            else { return }
             self.isLoadingRequests = false
             self.requestMerger = merger
             if self.requestSessions != sessions { self.requestSessions = sessions }
@@ -421,9 +451,10 @@ final class UsageStatsViewModel {
         ledger: UsageEventLedger,
         aggregator: UsageDashboardAggregator,
         query: UsageDashboardQuery,
-        plan: UsageRequestSearchPlan?
+        plan: UsageRequestSearchPlan?,
+        failedOnly: Bool
     ) async -> UsageRequestMerger {
-        let filter = query.ledgerFilter
+        let filter = requestFilter(query, failedOnly: failedOnly)
         let base = await aggregator.ledgerProjects(for: query)
         var streams: [UsageRequestMerger.Stream] = []
         var projects: [[String]?] = []
@@ -478,6 +509,7 @@ final class UsageStatsViewModel {
         let query = snapshot.query
         if let harnesses = query.harnesses, harnesses.isEmpty { return }
         let search = appliedRequestSearch
+        let failedOnly = showsFailedOnly
         let options = snapshot.options
         let aggregator = self.aggregator
         let home = RealHomeDirectory.path
@@ -492,8 +524,10 @@ final class UsageStatsViewModel {
                 let sessions = await aggregator.requestSessionInfo(query)
                 let plan = search.isEmpty
                     ? nil
-                    : UsageRequestSearchPlan(text: search, models: options.models, projects: options.projects, sessions: sessions)
-                let reader = await Self.requestReader(ledger: ledger, aggregator: aggregator, query: query, plan: plan)
+                    : UsageRequestSearchPlan(text: search, models: options.models, projects: options.searchableProjects, sessions: sessions)
+                let reader = await Self.requestReader(
+                    ledger: ledger, aggregator: aggregator, query: query, plan: plan, failedOnly: failedOnly
+                )
                 // No scan budget: an export reads the whole query. It can be
                 // long on a big ledger, so it stops at every page when the
                 // user cancels or leaves the page (`cancelExport`).

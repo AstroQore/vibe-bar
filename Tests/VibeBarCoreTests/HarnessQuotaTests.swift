@@ -34,7 +34,8 @@ final class HarnessQuotaTests: XCTestCase {
             .museAgent:    (.museAgent, .muse),
             .devin:        (.devin, .devin),
             .mistralVibe:  (.mistralVibe, .mistralVibe),
-            // Session-only harnesses: listed and searchable, no quota claimed.
+            // Harnesses without a tracked quota: their usage is stored under
+            // `.noQuotaHarness`, and no quota is claimed for them.
             .deepSeekHarness: (nil, nil),
             .openCode:     (nil, nil),
             .workBuddy:    (nil, nil),
@@ -63,23 +64,49 @@ final class HarnessQuotaTests: XCTestCase {
         XCTAssertEqual(Harness.codeBuddy.companyName, "Tencent")
     }
 
-    /// The four harnesses kit 0.14 added have sessions but no quota tool, and
-    /// nothing on the quota or usage axis may pick them up by accident.
-    func testSessionOnlyHarnessesStayOffTheQuotaAxis() {
-        let sessionOnly: [Harness] = [.deepSeekHarness, .openCode, .workBuddy, .codeBuddy]
-        XCTAssertEqual(Harness.allCases.filter(\.isSessionOnly), sessionOnly)
+    /// The four harnesses kit 0.14 added have no quota tool. Their usage is
+    /// stored under `.noQuotaHarness`, which no quota, company or provider
+    /// list may pick up.
+    func testHarnessesWithoutAQuotaStayOffTheQuotaAxis() {
+        let quotaless: [Harness] = [.deepSeekHarness, .openCode, .workBuddy, .codeBuddy]
+        XCTAssertEqual(Harness.allCases.filter { !$0.hasQuota }, quotaless)
         for tool in ToolType.allCases {
             XCTAssertTrue(
-                Set(Harness.harnesses(forCompany: tool)).isDisjoint(with: sessionOnly),
-                "\(tool) must not claim a session-only harness"
+                Set(Harness.harnesses(forCompany: tool)).isDisjoint(with: quotaless),
+                "\(tool) must not claim a harness without a quota"
             )
             if let harness = Harness.defaultHarness(for: tool) {
-                XCTAssertFalse(harness.isSessionOnly, "\(tool) backfills into a session-only harness")
+                XCTAssertTrue(harness.hasQuota, "\(tool) backfills into a harness without a quota")
             }
         }
-        // A usage filter naming only session-only harnesses narrows to no tool.
-        XCTAssertEqual(UsageEventLedger.floorCheckTools(tools: nil, harnesses: sessionOnly), [])
-        XCTAssertEqual(UsageEventLedger.floorCheckTools(tools: nil, harnesses: [.openCode, .claudeCode]), [.claude])
+        XCTAssertEqual(quotaless.map(\.ledgerTool), Array(repeating: .noQuotaHarness, count: 4))
+        XCTAssertEqual(Harness.claudeCode.ledgerTool, .claude)
+        // A usage filter naming these harnesses narrows to their ledger tool.
+        XCTAssertEqual(UsageEventLedger.floorCheckTools(tools: nil, harnesses: quotaless), [.noQuotaHarness])
+        XCTAssertEqual(
+            UsageEventLedger.floorCheckTools(tools: nil, harnesses: [.openCode, .claudeCode]),
+            [.claude, .noQuotaHarness]
+        )
+        // Not a provider: off every quota, company, status and cost-card list,
+        // on the usage list.
+        let ledgerOnly = ToolType.noQuotaHarness
+        XCTAssertFalse(ledgerOnly.isQuotaProvider)
+        XCTAssertFalse(ToolType.quotaProviderCases.contains(ledgerOnly))
+        XCTAssertFalse(ToolType.miscPageProviders.contains(ledgerOnly))
+        XCTAssertFalse(ToolType.dedicatedCardProviders.contains(ledgerOnly))
+        XCTAssertFalse(ToolType.costAwareProviders.contains(ledgerOnly))
+        XCTAssertFalse(ToolType.statusPageProviders.contains(ledgerOnly))
+        XCTAssertNil(ledgerOnly.coreProviderRepresentative)
+        XCTAssertTrue(ToolType.usageStatsProviders.contains(ledgerOnly))
+        XCTAssertTrue(ledgerOnly.supportsTokenCost)
+        XCTAssertFalse(MCPToolCatalog.toolValues.contains(ledgerOnly.rawValue))
+        XCTAssertEqual(
+            UsageProviderStat.mergedByCompany([
+                UsageProviderStat(tool: .claude, requests: 1, totalTokens: 10, costMicros: 1),
+                UsageProviderStat(tool: ledgerOnly, requests: 2, totalTokens: 20, costMicros: 2),
+            ]).map(\.tool),
+            [.claude]
+        )
     }
 
     /// Every cost-aware tool has a harness to attribute rows to. The one tool
@@ -98,7 +125,9 @@ final class HarnessQuotaTests: XCTestCase {
         XCTAssertEqual(Harness.defaultHarness(for: .museAgent), .museAgent)
         XCTAssertFalse(ToolType.museAgent.supportsTokenCost)
 
-        for tool in ToolType.allCases where tool != .museAgent {
+        // `.noQuotaHarness` rows always carry their own harness.
+        XCTAssertNil(Harness.defaultHarness(for: .noQuotaHarness))
+        for tool in ToolType.allCases where tool != .museAgent && tool != .noQuotaHarness {
             if tool.supportsTokenCost {
                 XCTAssertNotNil(
                     Harness.defaultHarness(for: tool),
@@ -143,7 +172,7 @@ final class HarnessQuotaTests: XCTestCase {
                 [.mistralVibe]
             ]
         )
-        XCTAssertEqual(groups.flatMap(\.harnesses), Harness.allCases.filter { !$0.isSessionOnly })
+        XCTAssertEqual(groups.flatMap(\.harnesses), Harness.allCases.filter(\.hasQuota))
     }
 
     func testChipGroupsNarrowToTheHarnessesAPageKnowsAbout() {

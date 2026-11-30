@@ -408,7 +408,11 @@ public actor UsageEventLedger: CostUsageEventSink {
             ("usage_events", "cache_creation_1h", "INTEGER"),
             ("usage_events", "status", "TEXT"),
             // A day's failed requests outlive its detail rows here.
-            ("usage_daily_rollups", "failed", "INTEGER NOT NULL DEFAULT 0")
+            ("usage_daily_rollups", "failed", "INTEGER NOT NULL DEFAULT 0"),
+            // The one-hour part of a folded day's cache writes, so a
+            // price revision that reprices the day keeps the split. Days
+            // folded before it existed read 0: every write a 5-minute one.
+            ("usage_daily_rollups", "cache_creation_1h", "INTEGER NOT NULL DEFAULT 0")
         ] {
             guard let has = hasColumn(database, table: table, column: column) else {
                 throw UsageLedgerError.open
@@ -997,6 +1001,9 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// - Grok Build — the session (`CostUsageScanner.grokSourceKey`).
     /// - Mistral Vibe — the session directory (`mistralVibeSourceKey`).
     /// - Devin — each session in the one database (`devinSourceKey`).
+    /// - The harnesses without a quota (`.noQuotaHarness`) — each session
+    ///   (`noQuotaHarnessSourceKey`); a Mistral Vibe unified-store session is
+    ///   its own source too (`mistralVibeUnifiedSourceKey`).
     /// - AntiGravity, Muse Code, Gemini CLI — the file: each `.db` / `.pb`
     ///   conversation, each `session.jsonl`, the telemetry log and each chat
     ///   file are sources of their own.
@@ -1008,7 +1015,7 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// ledger, not a whole source, and each of its events carries its own
     /// identity (`cursor-event-v1`), revised in place.
     static let sourceReplacedTools: Set<ToolType> = [
-        .codex, .grok, .mistralVibe, .devin, .antigravity, .muse, .gemini
+        .codex, .grok, .mistralVibe, .devin, .antigravity, .muse, .gemini, .noQuotaHarness
     ]
 
     /// Throwing form of `consume`, for tests and for callers that want to
@@ -1345,14 +1352,15 @@ public actor UsageEventLedger: CostUsageEventSink {
                 rawValue: sourceKey
             )
         }
-        if tool == .grok || tool == .devin, let eventID = event.messageId, let sourceKey {
+        if tool == .grok || tool == .devin || tool == .noQuotaHarness, let eventID = event.messageId, let sourceKey {
             // A Grok turn has an id of its own (`_meta.eventId`), unique per
             // turn and parsed once per model, so its row keeps its key — and
             // its id — however the lines around it change. A Devin response
             // is identified by its session (the source) and request id; a
             // key from its position in the database's batch moved whenever
             // another session was deleted, and could then land on that
-            // session's stored row.
+            // session's stored row. A harness without a quota keys its rows
+            // by the store's own message id the same way.
             let seed = [tool.rawValue, sourceKey, eventID, event.model]
                 .map { "\($0.utf8.count):\($0)" }
                 .joined(separator: "|")
@@ -1520,6 +1528,10 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// Grok turns that ended in an error become failed requests
     /// (`grokParserVersion` 2); same reason to drop the fingerprints.
     static let requestStatusKey = "request_status_v1"
+    /// A Codex usage record takes the tier its paired `token_count` named
+    /// (`CostUsageScanner.codexParserVersion` 3); same reason to drop the
+    /// fingerprints.
+    static let codexRecordTierKey = "codex_record_tier_v1"
     /// Every stored cost is recomputed once with this release's pricing
     /// rules — long-context tiers billed per whole request, one-hour Claude
     /// cache writes, AntiGravity at its Gemini / Claude list prices — by
@@ -1559,6 +1571,8 @@ public actor UsageEventLedger: CostUsageEventSink {
         ReingestMigration(key: codexUsageRecordKey, tool: .codex,
                           dropsUnsourcedRows: false, rebuildsRollups: false),
         ReingestMigration(key: requestStatusKey + ":grok", tool: .grok,
+                          dropsUnsourcedRows: false, rebuildsRollups: false),
+        ReingestMigration(key: codexRecordTierKey, tool: .codex,
                           dropsUnsourcedRows: false, rebuildsRollups: false)
     ]
     private var didCheckReingestMigrations = false
@@ -2269,7 +2283,7 @@ public actor UsageEventLedger: CostUsageEventSink {
     private static let rollupSQL = """
         INSERT INTO usage_daily_rollups(
                day, tool, harness, model, requests, fresh_input, output,
-               cache_read, cache_creation, cost_micros, unpriced, failed
+               cache_read, cache_creation, cost_micros, unpriced, failed, cache_creation_1h
            )
            SELECT day, tool, COALESCE(harness, \(defaultHarnessCaseSQL())), model,
                   SUM(CASE WHEN \(succeededOrUnknownSQL) THEN 1 ELSE 0 END),
@@ -2277,7 +2291,8 @@ public actor UsageEventLedger: CostUsageEventSink {
                   COALESCE(SUM(cache_read), 0), COALESCE(SUM(cache_creation), 0),
                   COALESCE(SUM(cost_micros), 0),
                   SUM(CASE WHEN cost_micros IS NULL AND \(succeededOrUnknownSQL) THEN 1 ELSE 0 END),
-                  SUM(CASE WHEN \(succeededOrUnknownSQL) THEN 0 ELSE 1 END)
+                  SUM(CASE WHEN \(succeededOrUnknownSQL) THEN 0 ELSE 1 END),
+                  COALESCE(SUM(MIN(COALESCE(cache_creation_1h, 0), cache_creation)), 0)
              FROM usage_events
             WHERE day < ? AND tool NOT IN \(rebuildingToolsSQL)
             GROUP BY day, tool, COALESCE(harness, \(defaultHarnessCaseSQL())), model
@@ -2289,7 +2304,8 @@ public actor UsageEventLedger: CostUsageEventSink {
                cache_creation = usage_daily_rollups.cache_creation + excluded.cache_creation,
                cost_micros = usage_daily_rollups.cost_micros + excluded.cost_micros,
                unpriced = usage_daily_rollups.unpriced + excluded.unpriced,
-               failed = usage_daily_rollups.failed + excluded.failed
+               failed = usage_daily_rollups.failed + excluded.failed,
+               cache_creation_1h = usage_daily_rollups.cache_creation_1h + excluded.cache_creation_1h
         """
 
     /// Wipe every ingested row. The schema (and its version stamp) stays so
@@ -2602,7 +2618,7 @@ public actor UsageEventLedger: CostUsageEventSink {
         let statement = try prepare(
             """
             SELECT day, tool, harness, model, fresh_input, output,
-                   cache_read, cache_creation
+                   cache_read, cache_creation, cache_creation_1h
               FROM usage_daily_rollups r
              WHERE unpriced > 0 AND unpriced = requests
                AND NOT EXISTS(
@@ -2631,6 +2647,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                 cacheCreation: sqlite3_column_int64(statement, 7),
                 serviceTier: nil,
                 sourceKey: nil,
+                cacheCreation1h: sqlite3_column_int64(statement, 8),
                 costMicros: nil
             ))
         }
@@ -2714,10 +2731,18 @@ public actor UsageEventLedger: CostUsageEventSink {
                 cacheCreationTokens: cacheCreation,
                 outputTokens: output
             )
+        case .noQuotaHarness:
+            CostUsagePricing.noQuotaHarnessCostUSD(
+                model: row.model,
+                inputTokens: freshInput,
+                cacheReadTokens: cacheRead,
+                cacheWriteTokens: cacheCreation,
+                outputTokens: output
+            )
         case .chatgptChat, .museAgent, .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi,
              .cursor, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan,
              .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo,
-             .kilo, .kiro, .ollama, .openRouter, .warp:
+             .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
             nil
         }
         return cost.flatMap(PricedUsageEvent.micros(fromUSD:))
@@ -2809,20 +2834,22 @@ public actor UsageEventLedger: CostUsageEventSink {
             }
         }
 
-        // Failed requests in range, whatever statuses the filter keeps:
-        // always reported beside the totals, never inside them.
+        // Failed requests in range, reported beside the totals and never
+        // inside them. A status filter that leaves failed requests out asks
+        // for none of them.
+        let wantsFailed = filter.statuses.map { $0.contains(.failed) } ?? true
         var failedFilter = filter
         failedFilter.statuses = [.failed]
-        let failed = detailPredicate(failedFilter)
+        let failed = detailPredicate(failedFilter, listing: true)
         let failedStatement = try prepare("SELECT COUNT(*) FROM usage_events WHERE \(failed.sql)")
         defer { sqlite3_finalize(failedStatement) }
         bindAll(failed.bindings, to: failedStatement)
-        var failedRequests = sqlite3_step(failedStatement) == SQLITE_ROW
+        var failedRequests = wantsFailed && sqlite3_step(failedStatement) == SQLITE_ROW
             ? Int(sqlite3_column_int64(failedStatement, 0)) : 0
         // Days already folded keep their failed requests as a count.
         var foldedFilter = filter
         foldedFilter.statuses = nil
-        if let folded = rollupPredicate(foldedFilter, keepingFailedOnlyDays: true) {
+        if wantsFailed, let folded = rollupPredicate(foldedFilter, keepingFailedOnlyDays: true) {
             let statement = try prepare("SELECT COALESCE(SUM(failed), 0) FROM usage_daily_rollups WHERE \(folded.sql)")
             defer { sqlite3_finalize(statement) }
             bindAll(folded.bindings, to: statement)
@@ -3098,7 +3125,7 @@ public actor UsageEventLedger: CostUsageEventSink {
         harnesses: [Harness]?
     ) -> [ToolType]? {
         let fromTools = tools.map(Set.init)
-        let fromHarnesses = harnesses.map { Set($0.compactMap(\.quotaTool)) }
+        let fromHarnesses = harnesses.map { Set($0.map(\.ledgerTool)) }
         let selected: Set<ToolType>? = switch (fromTools, fromHarnesses) {
         case let (explicit?, derived?): explicit.intersection(derived)
         case let (explicit?, nil): explicit
@@ -3142,7 +3169,8 @@ public actor UsageEventLedger: CostUsageEventSink {
         optimizeStorage()
         let size = min(max(1, pageSize), 1_000)
         // The Usage page's project filter; `UsageQueryFilter` predates it.
-        let detail = dashboardDetailPredicate(filter, projects: projects)
+        // The one query a status filter narrows: the rows it lists.
+        let detail = dashboardDetailPredicate(filter, projects: projects, listing: true)
 
         // COUNT(*) has to visit every matched row, so it costs the same
         // whether it answers for page 0 or page 40 — and it answers the same
@@ -3679,7 +3707,13 @@ public actor UsageEventLedger: CostUsageEventSink {
         }
     }
 
-    private func detailPredicate(_ filter: UsageQueryFilter) -> Predicate {
+    /// Totals, breakdowns and trends (`listing == false`) always count the
+    /// requests that did not fail, whatever `filter.statuses` says: a failed
+    /// request is never in a request, token or cost total. Only the rows a
+    /// caller lists (`requestPage`) and the failed count follow
+    /// `statuses`, so asking for `['failed']` lists the failed requests
+    /// without turning them into requests.
+    private func detailPredicate(_ filter: UsageQueryFilter, listing: Bool = false) -> Predicate {
         if filter.tools?.isEmpty == true
             || filter.harnesses?.isEmpty == true
             || filter.models?.isEmpty == true {
@@ -3690,9 +3724,10 @@ public actor UsageEventLedger: CostUsageEventSink {
             .integer(Int64(filter.range.start.timeIntervalSince1970.rounded(.down))),
             .integer(Int64(filter.range.end.timeIntervalSince1970.rounded(.up)))
         ]
-        // Without a status filter a failed request is in no total; with one,
-        // exactly the asked statuses are (`nil` status = unknown).
-        if let statuses = filter.statuses {
+        // A listing keeps exactly the asked statuses (`nil` status =
+        // unknown); without a status filter, and in every total, a failed
+        // request is left out.
+        if listing, let statuses = filter.statuses {
             if statuses.isEmpty { return Predicate(sql: "0", bindings: []) }
             clauses.append("COALESCE(status, '') IN (\(placeholders(statuses.count)))")
             bindings.append(contentsOf: statuses.map { .text($0.storedValue) })
@@ -3719,10 +3754,8 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// does not see that day's rollup — which is correct, because a partial
     /// day cannot be reconstructed from a daily total.
     private func rollupPredicate(_ filter: UsageQueryFilter, keepingFailedOnlyDays: Bool = false) -> Predicate? {
-        // A rollup holds no failed requests and cannot tell succeeded from
-        // unknown ones, so it answers only for a filter that takes both.
-        if let statuses = filter.statuses,
-           !(statuses.contains(.succeeded) && statuses.contains(.unknown)) { return nil }
+        // A rollup holds no failed requests; it answers for totals, which
+        // never depend on `statuses` (see `detailPredicate`).
         if filter.tools?.isEmpty == true
             || filter.harnesses?.isEmpty == true
             || filter.models?.isEmpty == true { return nil }
@@ -3901,6 +3934,7 @@ extension UsageEventLedger {
         let detail = dashboardDetailPredicate(filter, projects: projects)
         let rollup = projects == nil ? rollupPredicate(filter) : nil
         facts.includesRollups = projects == nil
+        let projectScope = projects
         let tokensSQL = "(fresh_input + output + cache_read + cache_creation)"
         let slot = UsageLedgerDashboardFacts.slotSeconds
 
@@ -4082,6 +4116,35 @@ extension UsageEventLedger {
             }
         }
 
+        // Failed requests: never in a total above, counted on their own.
+        // Detail rows can be listed one by one; a folded day keeps a count.
+        var failedFilter = filter
+        failedFilter.statuses = [.failed]
+        let failedDetail = dashboardDetailPredicate(failedFilter, projects: projectScope, listing: true)
+        var failed: [Harness: UsageLedgerDashboardFacts.FailedRow] = [:]
+        try forEachDashboardRow(
+            "SELECT tool, harness, COUNT(*) FROM usage_events WHERE \(failedDetail.sql) GROUP BY 1, 2",
+            failedDetail.bindings
+        ) { statement in
+            guard let harness = dashboardHarness(statement, tool: 0, harness: 1) else { return }
+            failed[harness, default: .init(harness: harness)].listed += Int(sqlite3_column_int64(statement, 2))
+        }
+        var foldedFilter = filter
+        foldedFilter.statuses = nil
+        if projectScope == nil, let folded = rollupPredicate(foldedFilter, keepingFailedOnlyDays: true) {
+            try forEachDashboardRow(
+                """
+                SELECT tool, harness, COALESCE(SUM(failed), 0) FROM usage_daily_rollups
+                 WHERE \(folded.sql) AND failed > 0 GROUP BY 1, 2
+                """,
+                folded.bindings
+            ) { statement in
+                guard let harness = dashboardHarness(statement, tool: 0, harness: 1) else { return }
+                failed[harness, default: .init(harness: harness)].folded += Int(sqlite3_column_int64(statement, 2))
+            }
+        }
+        facts.failed = failed.values.sorted { $0.harness.rawValue < $1.harness.rawValue }
+
         // The newest floor across tools: past it every tool still has detail.
         facts.detailFloorDay = try scalarText(
             "SELECT MAX(value) FROM ledger_meta WHERE key LIKE ?",
@@ -4211,8 +4274,10 @@ extension UsageEventLedger {
     /// (a worktree, a trailing slash), which the caller has already folded
     /// together with `UsageProjectIdentity.normalizedPath`. An empty list
     /// matches nothing.
-    private func dashboardDetailPredicate(_ filter: UsageQueryFilter, projects: [String]?) -> Predicate {
-        let detail = detailPredicate(filter)
+    private func dashboardDetailPredicate(
+        _ filter: UsageQueryFilter, projects: [String]?, listing: Bool = false
+    ) -> Predicate {
+        let detail = detailPredicate(filter, listing: listing)
         guard let projects else { return detail }
         guard !projects.isEmpty else { return Predicate(sql: "0", bindings: []) }
         return Predicate(

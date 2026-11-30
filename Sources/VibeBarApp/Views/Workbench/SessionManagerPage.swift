@@ -7,7 +7,7 @@ extension SessionProvider {
     /// is also a tool Vibe Bar tracks usage for takes its brand badge,
     /// accent, and name from that one table rather than a second one here.
     ///
-    /// `nil` for a session-only provider (DeepSeek Harness, OpenCode,
+    /// `nil` for a provider without a tracked quota (DeepSeek Harness, OpenCode,
     /// WorkBuddy): Vibe Bar tracks no quota for it, so its tint comes from
     /// `Theme.harnessAccent` instead.
     var tool: ToolType? {

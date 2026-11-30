@@ -77,4 +77,7 @@ public enum ProviderHierarchyCatalog {
     public static let ollama           = ProviderHierarchy(vendor: "Ollama",     product: "Ollama",      tool: "Ollama")
     public static let openRouter       = ProviderHierarchy(vendor: "OpenRouter", product: "OpenRouter",  tool: "OpenRouter")
     public static let warp             = ProviderHierarchy(vendor: "Warp",       product: "Warp",        tool: "Warp")
+    /// `ToolType.noQuotaHarness` is not a provider and never titles a quota
+    /// or company surface; usage rows show their harness's name instead.
+    public static let noQuotaHarness   = ProviderHierarchy(vendor: "Other harnesses", product: "Other harnesses", tool: "Other harnesses")
 }

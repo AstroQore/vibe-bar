@@ -61,6 +61,13 @@ struct UsageHeroCards: View, Equatable {
                 Spacer(minLength: 8)
                 Text(L10n.Usage.requestCount(count: AppLocale.number(hero.requests)))
                     .foregroundStyle(.secondary)
+                if hero.failedRequests > 0 {
+                    Label(UsagePageStrings.heroFailed(count: AppLocale.number(hero.failedRequests)),
+                          systemImage: "exclamationmark.triangle.fill")
+                        .labelStyle(.titleAndIcon)
+                        .foregroundStyle(Color.red.opacity(0.85))
+                        .help(UsagePageStrings.heroFailedHelp)
+                }
             }
             .font(.system(size: 10.5, design: .rounded).monospacedDigit())
             .lineLimit(1)
