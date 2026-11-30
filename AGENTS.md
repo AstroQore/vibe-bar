@@ -2136,6 +2136,19 @@ Cursor's `Agent …`) are the kit's call — `SessionSummary.hasPlaceholderTitle
 / `placeholderTitle(provider:sessionID:)` — and `SessionDisplayTitle` skips
 them.
 
+A harness without a structure parser still gets a masthead: the conversation
+pane asks its source for `detailStats(for:)` when `supports` turns the
+session down, and the app's source answers through
+`SessionDetailStatsService` (AntiGravity today). It reads the conversation
+database's counts and step times once per selection, off the main actor
+(`AntigravitySessionFactsReader`: prompts are `step_type` 14, tool calls are
+the agent response's (type 15) payload field 20 → repeated field 7, a step's
+creation time is `metadata` field 1), and takes models, tokens and cost from
+the ledger's rows for the conversation id (`UsageEventLedger.sessionModelUsage`,
+`SessionUsageSource.usageLedger`) — the Usage page's numbers — falling back to
+the database's own request totals, unpriced, before the scan has reached it.
+Cached by the `.db` / `-wal` fingerprints and the ledger's content revision.
+
 Where a ⚠️ appears the log genuinely does not carry the value — an aborted
 Cursor conversation records no `modelName` at all, and old Gemini CLI
 chats predate the per-turn `model` field. Leave those `nil`. Never infer a

@@ -62,6 +62,8 @@ final class SessionConversationModelTests: XCTestCase {
             SessionReviewVerdicts(reviewCount: reviewCount, byTurnID: verdicts)
         }
         func childSummary(childID: String, parent: SessionSummary) async -> SessionSummary? { children[childID] }
+        var detail: SessionStats?
+        func detailStats(for summary: SessionSummary) async -> SessionStats? { detail }
     }
 
     private func summary(_ id: String = "s", provider: SessionProvider = .codex) -> SessionSummary {
@@ -354,6 +356,26 @@ final class SessionConversationModelTests: XCTestCase {
         // included — is read again.
         XCTAssertEqual(SessionTranscriptMerge.Request.forShown(summary(), selection: parent, headByteLimit: 1_000), parent)
         XCTAssertEqual(SessionTranscriptMerge.Request.forShown(summary(), selection: nil, headByteLimit: nil).summary.sessionID, "s")
+    }
+
+    func testUnsupportedProviderStillGetsItsMastheadFacts() async throws {
+        let source = FakeSource(turns: 2)
+        source.detail = SessionStats(promptCount: 3, toolCallCount: 7, models: ["Gemini Example"])
+        let model = SessionConversationModel(source: source)
+        model.open(summary("a", provider: .antigravity))
+        XCTAssertEqual(model.phase, .unsupported)
+        try await settle(model) { model.stats != nil }
+        XCTAssertEqual(model.stats?.promptCount, 3)
+        XCTAssertEqual(model.stats?.toolCallCount, 7)
+        XCTAssertEqual(model.phase, .unsupported, "the raw transcript still shows the turns")
+
+        // Moving on clears them; a session the source knows nothing of
+        // shows none.
+        source.detail = nil
+        model.open(summary("b", provider: .antigravity))
+        XCTAssertNil(model.stats)
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertNil(model.stats)
     }
 
     func testUnsupportedProvidersAndChildNavigation() async throws {
