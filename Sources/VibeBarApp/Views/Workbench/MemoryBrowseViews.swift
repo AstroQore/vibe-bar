@@ -347,8 +347,13 @@ private struct MemoryBrowseGroupHeader: View, Equatable {
     let isOpen: Bool
     let toggle: () -> Void
 
+    /// The count line and "Other" are localized in `body`, so a language
+    /// change with no data change must still fail the comparison.
+    private let language = LanguageStamp.current
+
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.group == rhs.group && lhs.isOpen == rhs.isOpen && lhs.density == rhs.density
+            && lhs.language == rhs.language
     }
 
     @State private var isHovering = false
@@ -402,8 +407,12 @@ private struct MemoryBrowseRowView: View, Equatable {
     let isSelected: Bool
     let select: () -> Void
 
+    /// The stale badge and the date are localized in `body` (`LanguageStamp`).
+    private let language = LanguageStamp.current
+
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.row == rhs.row && lhs.isSelected == rhs.isSelected && lhs.density == rhs.density
+            && lhs.language == rhs.language
     }
 
     @State private var isHovering = false

@@ -471,6 +471,12 @@ public struct MemoryBrowseOutline: Equatable, Sendable {
     /// Groups of the last summary; requests go out only for these.
     public private(set) var present: Set<MemoryBrowseGroupID>?
     private var limits: [MemoryBrowseGroupID: Int] = [:]
+    /// The filter each kept page was fetched for.
+    private var pageFilters: [MemoryBrowseGroupID: MemoryBrowseFilter] = [:]
+    /// Groups the user closed while this filter text was in force: a
+    /// short filtered list never reopens them. Forgotten when the text
+    /// changes.
+    public private(set) var collapsedByUser: Set<MemoryBrowseGroupID> = []
     /// The latest ticket per group still waiting for its answer.
     public private(set) var pending: [MemoryBrowseGroupID: UInt64] = [:]
     private var counter: UInt64 = 0
@@ -501,13 +507,18 @@ public struct MemoryBrowseOutline: Equatable, Sendable {
         if isOpen(id) {
             expanded.remove(id)
             autoExpanded.remove(id)
+            collapsedByUser.insert(id)
             limits[id] = nil
-            pages[id] = nil
+            dropPage(id)
             pending[id] = nil
             return []
         }
         expanded.insert(id)
+        collapsedByUser.remove(id)
         limits[id] = pageSize
+        // Rows fetched for another filter are not shown: loading until the
+        // answer for this one arrives.
+        if pageFilters[id] != filter { dropPage(id) }
         guard present?.contains(id) ?? false else { return [] }
         return [request(id)]
     }
@@ -523,7 +534,13 @@ public struct MemoryBrowseOutline: Equatable, Sendable {
     /// summary for the new one re-asks every open group.
     public mutating func setFilter(_ filter: MemoryBrowseFilter) {
         guard filter != self.filter else { return }
+        if filter.needle != self.filter.needle { collapsedByUser = [] }
         self.filter = filter
+    }
+
+    private mutating func dropPage(_ id: MemoryBrowseGroupID) {
+        pages[id] = nil
+        pageFilters[id] = nil
     }
 
     /// A summary for the current filter arrived: adopt which groups exist
@@ -534,8 +551,10 @@ public struct MemoryBrowseOutline: Equatable, Sendable {
         guard summary.filter == filter else { return [] }
         let groups = Set(summary.sections.flatMap { $0.groups.map(\.id) })
         present = groups
-        autoExpanded = autoExpand.intersection(groups)
-        pages = pages.filter { groups.contains($0.key) }
+        autoExpanded = autoExpand.intersection(groups).subtracting(collapsedByUser)
+        // Rows are kept only for groups that exist and are open; a closed
+        // group reopened later fetches again rather than show old rows.
+        for id in Array(pages.keys) where !groups.contains(id) || !isOpen(id) { dropPage(id) }
         pending = pending.filter { groups.contains($0.key) }
         return openGroups.sorted { ($0.section.id, $0.key) < ($1.section.id, $1.key) }.map { request($0) }
     }
@@ -547,6 +566,7 @@ public struct MemoryBrowseOutline: Equatable, Sendable {
         guard pending[request.group] == request.ticket, request.filter == filter, isOpen(request.group) else { return false }
         pending[request.group] = nil
         pages[request.group] = page
+        pageFilters[request.group] = request.filter
         return true
     }
 

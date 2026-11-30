@@ -336,4 +336,65 @@ final class MemoryBrowseTests: XCTestCase {
         XCTAssertTrue(outline.toggle(a).isEmpty)
         XCTAssertEqual(outline.applySummary(summary(["a"]), autoExpand: []).map(\.group), [a])
     }
+
+    /// A group the user closed stays closed under the same filter text,
+    /// whatever else moves; new text forgets it.
+    func testAUserCollapseSurvivesSummariesUntilTheTextChanges() {
+        let text = MemoryBrowseFilter(text: "cache")
+        var outline = MemoryBrowseOutline(filter: text, pageSize: 10)
+        let a = group("a"), b = group("b")
+        let first = outline.applySummary(summary(["a", "b"], filter: text), autoExpand: [a, b])
+        XCTAssertEqual(Set(first.map(\.group)), [a, b])
+        _ = outline.toggle(a) // the user closes it
+
+        // An index refresh, and a sort / kind change under the same text.
+        let refreshed = outline.applySummary(summary(["a", "b"], filter: text, revision: 2), autoExpand: [a, b])
+        XCTAssertFalse(outline.isOpen(a))
+        XCTAssertEqual(refreshed.map(\.group), [b])
+        var sorted = text
+        sorted.sort = .title
+        sorted.kind = .fact
+        outline.setFilter(sorted)
+        _ = outline.applySummary(summary(["a", "b"], filter: sorted), autoExpand: [a, b])
+        XCTAssertFalse(outline.isOpen(a))
+        XCTAssertTrue(outline.isOpen(b))
+
+        // New text: the collapse is forgotten.
+        let other = MemoryBrowseFilter(text: "cach", sort: .title)
+        outline.setFilter(other)
+        _ = outline.applySummary(summary(["a", "b"], filter: other), autoExpand: [a, b])
+        XCTAssertTrue(outline.isOpen(a))
+        XCTAssertTrue(outline.collapsedByUser.isEmpty)
+    }
+
+    /// Rows of another filter never show in a group opened again.
+    func testAReopenedGroupShowsNoRowsFromAnotherFilter() {
+        var outline = MemoryBrowseOutline(pageSize: 10)
+        let a = group("a"), b = group("b")
+        _ = outline.applySummary(summary(["a", "b"]), autoExpand: [])
+        let request = outline.toggle(a)[0]
+        XCTAssertTrue(outline.accept(page(a, rows: 10, total: 30), for: request))
+
+        // An auto-opened group that the next summary no longer opens loses its rows.
+        let text = MemoryBrowseFilter(text: "abc")
+        outline.setFilter(text)
+        let auto = outline.applySummary(summary(["a", "b"], filter: text), autoExpand: [b])
+        let bRequest = auto.first { $0.group == b }!
+        XCTAssertTrue(outline.accept(page(b, rows: 2), for: bRequest))
+        let kind = MemoryBrowseFilter(text: "abd")
+        outline.setFilter(kind)
+        _ = outline.applySummary(summary(["a", "b"], filter: kind), autoExpand: [])
+        XCTAssertFalse(outline.isOpen(b))
+        XCTAssertNil(outline.pages[b])
+
+        // Closed, the filter changes, reopened: loading, not the old rows.
+        _ = outline.toggle(a)
+        let sorted = MemoryBrowseFilter(text: "abd", sort: .size)
+        outline.setFilter(sorted)
+        _ = outline.applySummary(summary(["a", "b"], filter: sorted), autoExpand: [])
+        let reopened = outline.toggle(a)
+        XCTAssertNil(outline.pages[a])
+        XCTAssertEqual(reopened.first?.filter, sorted)
+        XCTAssertTrue(outline.stranded.isEmpty)
+    }
 }
