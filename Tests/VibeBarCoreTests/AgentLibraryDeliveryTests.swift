@@ -252,16 +252,16 @@ final class AgentLibraryDeliveryTests: XCTestCase {
             }
         }
         let codex = try text(".codex/config.toml")
-        XCTAssertTrue(codex.contains(#""bearer_token_env_var" = "MY_TOKEN""#), codex)
-        XCTAssertTrue(codex.contains(#""env_vars" = ["MY_TOKEN"]"#), codex)
-        XCTAssertTrue(codex.contains("literal") && codex.contains(#""PLAIN" = "x""#), codex)
+        XCTAssertTrue(codex.contains(#"bearer_token_env_var = "MY_TOKEN""#), codex)
+        XCTAssertTrue(codex.contains(#"env_vars = ["MY_TOKEN"]"#), codex)
+        XCTAssertTrue(codex.contains("literal") && codex.contains(#"PLAIN = "x""#), codex)
         XCTAssertFalse(codex.contains("${"), codex)
         for path in [".gemini/settings.json", ".config/muse/settings.json"] {
             XCTAssertEqual(try server(path, "fs")["env"]?.object?["MY_TOKEN"], .string("${MY_TOKEN}"), path)
         }
         XCTAssertEqual(try server(".gemini/settings.json", "web")["headers"]?.object?["Authorization"], .string("Bearer ${MY_TOKEN}"))
         let cursor = try text(".cursor/mcp.json")
-        XCTAssertTrue(cursor.contains("Bearer ${env:MY_TOKEN}") && cursor.contains(#""MY_TOKEN" : "${env:MY_TOKEN}""#), cursor)
+        XCTAssertTrue(cursor.contains("Bearer ${env:MY_TOKEN}") && cursor.contains(#""MY_TOKEN": "${env:MY_TOKEN}""#), cursor)
         XCTAssertFalse(cursor.contains("${MY_TOKEN}"), cursor)
         XCTAssertTrue(try text(".grok/config.toml").contains("Bearer ${MY_TOKEN}"))
         // Read back, every copy is the same definition as Claude's.
@@ -323,7 +323,7 @@ final class AgentLibraryDeliveryTests: XCTestCase {
         }
         let whole = try await shareFromClaude("whole", to: .codex)
         XCTAssertTrue(whole.problems.isEmpty)
-        XCTAssertTrue(try text(".codex/config.toml").contains(#""env_http_headers" = {"X-Key" = "KEY"}"#))
+        XCTAssertTrue(try text(".codex/config.toml").contains("[mcp_servers.whole.env_http_headers]\nX-Key = \"KEY\""))
         // Embedded text is fine where the agent expands anywhere in a value.
         let embedded = try await shareFromClaude("team", to: .cursor)
         XCTAssertTrue(embedded.problems.isEmpty)
@@ -401,7 +401,7 @@ final class AgentLibraryDeliveryTests: XCTestCase {
         // Back from Claude into a fresh Codex entry, the plain name list.
         try write(".claude.json", #"{"mcpServers":{"fresh":{"command":"npx","args":[],"env":{"MY_TOKEN":"${MY_TOKEN}"}}}}"#)
         _ = try await shareFromClaude("fresh", to: .codex)
-        XCTAssertTrue(try text(".codex/config.toml").contains(#""env_vars" = ["MY_TOKEN"]"#))
+        XCTAssertTrue(try text(".codex/config.toml").contains(#"env_vars = ["MY_TOKEN"]"#))
     }
 
     func testALiteralThatOnlyLooksLikeAReferenceIsNotTheSameDefinition() async throws {
@@ -464,8 +464,8 @@ final class AgentLibraryDeliveryTests: XCTestCase {
         XCTAssertEqual(result.problems.first?.code, AgentLibraryError.unsupportedReference.code)
         XCTAssertEqual(result.problems.first?.name, "fs")
         let codex = try text(".codex/config.toml")
-        XCTAssertTrue(codex.contains(#""bearer_token_env_var" = "MY_TOKEN""#), codex)
-        XCTAssertTrue(codex.contains(#""env_vars" = ["MY_TOKEN"]"#), codex)
+        XCTAssertTrue(codex.contains(#"bearer_token_env_var = "MY_TOKEN""#), codex)
+        XCTAssertTrue(codex.contains(#"env_vars = ["MY_TOKEN"]"#), codex)
         XCTAssertTrue(codex.contains("startup_timeout_sec = 30"), codex)
         XCTAssertFalse(codex.contains("${"), codex)
         let rows = await service.mcpInventory().definitions
@@ -518,8 +518,8 @@ final class AgentLibraryDeliveryTests: XCTestCase {
         // Codex sends `http_headers` and `env` as written: unchanged there.
         for name in ["web", "fs"] { _ = try await share(name, to: .codex) }
         let codex = try text(".codex/config.toml")
-        XCTAssertTrue(codex.contains(#""Authorization" = "Bearer ${MY_TOKEN}""#), codex)
-        XCTAssertTrue(codex.contains(#""MY_TOKEN" = "${MY_TOKEN}""#), codex)
+        XCTAssertTrue(codex.contains(#"Authorization = "Bearer ${MY_TOKEN}""#), codex)
+        XCTAssertTrue(codex.contains(#"MY_TOKEN = "${MY_TOKEN}""#), codex)
         XCTAssertFalse(codex.contains("bearer_token_env_var") || codex.contains("env_vars"), codex)
         // Another agent that sends it as written: unchanged.
         let vibe = try await share("web", to: .mistralVibe)
@@ -769,7 +769,7 @@ final class AgentLibraryDeliveryTests: XCTestCase {
                                        headers: ["Authorization": "Bearer ${MY_TOKEN}"])
         _ = try await service.saveMCPDefinition(target: .codex, definition: codex, expectedRevision: "missing")
         var file = try text(".codex/config.toml")
-        XCTAssertTrue(file.contains(#""Authorization" = "Bearer ${MY_TOKEN}""#) && !file.contains("bearer_token_env_var"), file)
+        XCTAssertTrue(file.contains(#"Authorization = "Bearer ${MY_TOKEN}""#) && !file.contains("bearer_token_env_var"), file)
         // … while an unchanged value keeps what the entry made of it.
         try write(".codex/config.toml", "[mcp_servers.ref]\ncommand = \"npx\"\nargs = []\nenv_vars = [\"MY_TOKEN\"]\n")
         var ref = try await editable(.codex, "ref")
@@ -777,7 +777,7 @@ final class AgentLibraryDeliveryTests: XCTestCase {
         _ = try await service.saveMCPDefinition(target: .codex, definition: ref, expectedRevision: revision(.codex),
                                                 replaceExisting: true)
         file = try text(".codex/config.toml")
-        XCTAssertTrue(file.contains(#"env_vars = ["MY_TOKEN"]"#) && file.contains(#""NEW" = "${NEW}""#), file)
+        XCTAssertTrue(file.contains(#"env_vars = ["MY_TOKEN"]"#) && file.contains(#"NEW = "${NEW}""#), file)
         // An expanding agent reads typed text as a reference, written as typed.
         let cursor = AgentMCPDefinition(name: "typed", transport: .http, url: "https://example.invalid/t",
                                         headers: ["Authorization": "Bearer ${MY_TOKEN}"])
@@ -883,7 +883,7 @@ final class AgentLibraryDeliveryTests: XCTestCase {
         XCTAssertEqual(result.problems.map(\.target), [.antigravity])
         XCTAssertEqual(result.problems.first?.code, AgentLibraryError.unsupportedReference.code)
         let codex = try text(".codex/config.toml")
-        XCTAssertTrue(codex.contains(#""bearer_token_env_var" = "TOKEN""#) && !codex.contains("${"), codex)
+        XCTAssertTrue(codex.contains(#"bearer_token_env_var = "TOKEN""#) && !codex.contains("${"), codex)
         XCTAssertTrue(try text(".gemini/config/mcp_config.json").contains("${env:TOKEN}"))
         let again = await service.reconcileDeliveries()
         XCTAssertTrue(again.changed.isEmpty)
@@ -978,10 +978,10 @@ final class AgentLibraryDeliveryTests: XCTestCase {
             let after = try text(".codex/config.toml")
             if key == "T" {
                 // A changed value is the text the user typed; the variable is no longer passed.
-                XCTAssertTrue(after.contains(#""T" = "${T}!""#) && !after.contains("env_vars"), after)
+                XCTAssertTrue(after.contains(#"T = "${T}!""#) && !after.contains("env_vars"), after)
             } else {
                 XCTAssertTrue(after.contains(#"env_vars = [{ name = "T", source = "local" }]"#), after)
-                XCTAssertTrue(after.contains(key == "L" ? #""L" = "${X}!""# : #""P" = "pa$$word!""#), after)
+                XCTAssertTrue(after.contains(key == "L" ? #"L = "${X}!""# : #"P = "pa$$word!""#), after)
             }
         }
     }
@@ -992,7 +992,7 @@ final class AgentLibraryDeliveryTests: XCTestCase {
         try write(".claude.json", #"{"mcpServers":{"w":{"type":"http","url":"https://example.invalid/w","headers":{"authorization":"Bearer ${TOKEN}"}}}}"#)
         let shared = try await shareFromClaude("w", to: .codex)
         XCTAssertTrue(shared.problems.isEmpty)
-        XCTAssertTrue(try text(".codex/config.toml").contains(#""bearer_token_env_var" = "TOKEN""#))
+        XCTAssertTrue(try text(".codex/config.toml").contains(#"bearer_token_env_var = "TOKEN""#))
         let rows = await service.mcpInventory()
         let claude = try XCTUnwrap(rows.definitions.first { $0.target == .claude && $0.name == "w" })
         XCTAssertEqual(claude.matchingTargets, [.codex])

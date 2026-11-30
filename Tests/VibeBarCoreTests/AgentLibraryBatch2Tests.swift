@@ -687,7 +687,7 @@ final class AgentLibraryBatch2Tests: XCTestCase {
         alpha.args = ["alpha-mcp", "--verbose"]
         _ = try await service.saveMCPDefinition(target: .mistralVibe, definition: alpha, expectedRevision: rev, replaceExisting: true)
         let edited = try text(".vibe/config.toml")
-        XCTAssertEqual(edited, Self.vibeConfig.replacingOccurrences(of: #"args = ["alpha-mcp"]"#, with: #""args" = ["alpha-mcp", "--verbose"]"#))
+        XCTAssertEqual(edited, Self.vibeConfig.replacingOccurrences(of: #"args = ["alpha-mcp"]"#, with: #"args = ["alpha-mcp", "--verbose"]"#))
         // Beta keeps its `auth` sub-table and `http` spelling through its own edit.
         let unwrapped513 = await service.mcpInventory().files.first { $0.target == .mistralVibe }
         let rev2 = try XCTUnwrap(unwrapped513).revision
@@ -696,14 +696,15 @@ final class AgentLibraryBatch2Tests: XCTestCase {
         beta.url = "https://example.invalid/beta2"
         _ = try await service.saveMCPDefinition(target: .mistralVibe, definition: beta, expectedRevision: rev2, replaceExisting: true)
         XCTAssertEqual(try text(".vibe/config.toml"),
-                       edited.replacingOccurrences(of: "url = \"https://example.invalid/beta\"", with: "\"url\" = \"https://example.invalid/beta2\""))
+                       edited.replacingOccurrences(of: "url = \"https://example.invalid/beta\"", with: "url = \"https://example.invalid/beta2\""))
         // A new server is a new element; deleting one removes it with its sub-tables.
         let unwrapped521 = await service.mcpInventory().files.first { $0.target == .mistralVibe }
         let rev3 = try XCTUnwrap(unwrapped521).revision
         _ = try await service.saveMCPDefinition(target: .mistralVibe, definition: .init(name: "gamma", command: "gamma-bin"),
                                                 expectedRevision: rev3)
         let added = try text(".vibe/config.toml")
-        XCTAssertTrue(added.hasSuffix("\n[[mcp_servers]]\nname = \"gamma\"\n\"args\" = []\n\"command\" = \"gamma-bin\"\n\"transport\" = \"stdio\"\n"))
+        // After the last server, before the next table, in the order and spelling Vibe uses.
+        XCTAssertTrue(added.contains("api_key_env = \"SYNTHETIC_VAR\"\n\n[[mcp_servers]]\nname = \"gamma\"\ntransport = \"stdio\"\ncommand = \"gamma-bin\"\n\n[tools]"), added)
         let unwrapped526 = await service.mcpInventory().files.first { $0.target == .mistralVibe }
         let rev4 = try XCTUnwrap(unwrapped526).revision
         _ = try await service.deleteMCPDefinition(target: .mistralVibe, name: "beta", expectedRevision: rev4)
@@ -738,9 +739,10 @@ final class AgentLibraryBatch2Tests: XCTestCase {
         XCTAssertEqual(shared.problems.map(\.code), [AgentLibraryError.unsupportedConversion.code])
         _ = try await service.shareMCPDefinition(source: .codex, name: "bare", sourceRevision: rev(.codex), targets: [.muse: rev(.muse)])
         let vibe = try text(".vibe/config.toml")
-        XCTAssertTrue(vibe.contains("name = \"plain\"\n\"args\" = [\"-y\", \"pkg\"]\n\"command\" = \"npx\"\n\"startup_timeout_sec\" = 20\n\"transport\" = \"stdio\""))
+        XCTAssertTrue(vibe.contains("name = \"plain\"\ntransport = \"stdio\"\ncommand = \"npx\"\nargs = [\"-y\", \"pkg\"]\nstartup_timeout_sec = 20"), vibe)
         let muse = try json(".config/muse/settings.json")["mcpServers"]?.object?["bare"]?.object
-        XCTAssertEqual(muse?["transport"], .string("stdio"))
+        // Muse reads an entry without `transport` as stdio, so none is added.
+        XCTAssertNil(muse?["transport"])
         XCTAssertEqual(muse?["command"], .string("npx"))
         // A shell-split Vibe command means something else as one executable.
         let spaced = try XCTUnwrap(inventory.definitions.first { $0.name == "spaced" })
