@@ -1432,7 +1432,7 @@ capture against § 8 before committing it — a screenshot is source content.
   withdrawn or no longer leads to the shared file. While `GEMINI.md` is a
   regular file, managed blocks and edits stay in that one file and the two
   locations are not touched. `reconcileDeliveries()` — called by the
-  Workbench once per Library window, when the user opens it — adds the
+  Workbench each time a Library page (MCP or AGENTS.md) appears — adds the
   links for an installation that already shares instructions and removes
   Vibe Bar's own once the host stops sharing. Grok Build
   also reads `~/.claude/CLAUDE.md` while its `compat.claude.agents` is on

@@ -85,8 +85,28 @@ public actor AgentLibraryService {
 
     public func saveMCPDefinition(target: AgentLibraryTarget, definition: AgentMCPDefinition,
                                   expectedRevision: String, replaceExisting: Bool = false) throws -> AgentLibraryMutationResult {
-        try writeMCPDefinition(target: target, definition: definition, expectedRevision: expectedRevision,
-                               replaceExisting: replaceExisting)
+        var definition = definition
+        // The Library's own form, for an agent that sends values as written:
+        // `${…}` the user typed is text, as they typed it. A value that is
+        // unchanged keeps what the entry made of it (a Codex `env_vars`
+        // name stays a reference).
+        if [.codex, .none].contains(target.referenceSyntax) {
+            let document = try mcpFile(target, expectedRevision: expectedRevision)
+            let current = document.entries[definition.name].map { Self.decode(name: definition.name, fields: $0, target: target) }
+            for (prefix, values, old) in [("headers.", definition.headers, current?.headers ?? [:]),
+                                          ("env.", definition.environment, current?.environment ?? [:])] {
+                for (key, value) in values where AgentMCPReferences.hasReference(value) {
+                    if old[key] == value {
+                        if current?.literalValues.contains(prefix + key) == true { definition.literalValues.insert(prefix + key) }
+                    } else {
+                        definition.literalValues.insert(prefix + key)
+                    }
+                }
+            }
+            definition.sourceTarget = target
+        }
+        return try writeMCPDefinition(target: target, definition: definition, expectedRevision: expectedRevision,
+                                      replaceExisting: replaceExisting)
     }
 
     /// Every native write first withdraws the old incoming permission. Only
@@ -212,7 +232,14 @@ public actor AgentLibraryService {
         } ?? AgentResourceFormatter.parse(relativePath: record.relativePath)?.target
             ?? AgentHookFormat.writable.first { $0.relativePath == record.relativePath }?.target
             ?? AgentLibraryTarget.allCases.first { $0.instructionAliasRelativePaths.contains(record.relativePath) }
-        return .init(changed: target.map { [$0] } ?? [], backups: [backup])
+        var result = AgentLibraryMutationResult(changed: target.map { [$0] } ?? [], backups: [backup])
+        // A restored host file that no longer leads to the shared file takes
+        // Vibe Bar's alias links with it, as a withdrawal does.
+        if let host = AgentLibraryTarget.allCases.first(where: { $0.instructionRelativePath == record.relativePath }),
+           hostShares(host) == false {
+            result.merge(withdrawInstructionAliases(host: host))
+        }
+        return result
     }
 
     struct MCPFile {

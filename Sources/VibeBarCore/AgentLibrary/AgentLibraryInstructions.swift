@@ -89,7 +89,7 @@ extension AgentLibraryService {
         }
         // Agents that read further rule files beside this host's file get
         // them as links to the same shared file, never as copies.
-        for target in AgentLibraryTarget.allCases where targets[target] != nil && hostShares(target) {
+        for target in AgentLibraryTarget.allCases where targets[target] != nil && hostShares(target) == true {
             result.merge(deliverInstructionAliases(host: target))
         }
         return result
@@ -112,7 +112,7 @@ extension AgentLibraryService {
         var result = AgentLibraryMutationResult(changed: [target], backups: [safetyCopy])
         // The extra rule files follow the host: once it no longer reads the
         // shared file, the links Vibe Bar made beside it go too.
-        if !hostShares(target) { result.merge(withdrawInstructionAliases(host: target)) }
+        if hostShares(target) == false { result.merge(withdrawInstructionAliases(host: target)) }
         return result
     }
 

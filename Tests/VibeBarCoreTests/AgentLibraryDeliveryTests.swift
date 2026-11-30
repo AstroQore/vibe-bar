@@ -705,4 +705,97 @@ final class AgentLibraryDeliveryTests: XCTestCase {
         XCTAssertEqual(try server(".cursor/mcp.json", "c")["env"]?.object?["P"], .string("pa$word"))
         XCTAssertTrue(try text(".grok/config.toml").contains("pa$word"))
     }
+
+    // MARK: - Review round three
+
+    func testRestoringTheHostFileWithdrawsTheAliasLinks() async throws {
+        try write(".agents/AGENTS.md", "rules")
+        try write(".gemini/GEMINI.md", "rules")
+        try mkdir(".gemini/config")
+        let linked = try await service.linkCanonicalInstructions(targets: [.gemini: try await gemini().revision])
+        let hostBackup = try XCTUnwrap(linked.backups.first { $0.relativePath == ".gemini/GEMINI.md" })
+        for path in Self.aliases { XCTAssertEqual(destination(path), canonicalPath) }
+        let restored = try await service.restoreBackup(id: hostBackup.id, expectedRevision: try await gemini().revision)
+        XCTAssertTrue(restored.problems.isEmpty, "\(restored.problems.map(\.code))")
+        XCTAssertNil(destination(".gemini/GEMINI.md"))
+        for path in Self.aliases { XCTAssertFalse(exists(path), path) }
+        let receipts = try await service.aliasReceipts()
+        XCTAssertTrue(receipts.isEmpty)
+    }
+
+    func testAnUnreadableSharedFileChangesNothing() async throws {
+        try write(".agents/AGENTS.md", "rules")
+        try mkdir(".gemini/config")
+        _ = try await service.linkCanonicalInstructions(targets: [.gemini: "missing"])
+        // The shared file now leads outside the allowlist: it cannot be read.
+        try write("elsewhere.md", "other")
+        try FileManager.default.removeItem(at: home.appendingPathComponent(".agents/AGENTS.md"))
+        try link(".agents/AGENTS.md", to: "../elsewhere.md")
+        let host = await service.hostShares(.gemini)
+        XCTAssertNil(host)
+        let result = await service.reconcileDeliveries()
+        XCTAssertTrue(result.changed.isEmpty && result.backups.isEmpty)
+        for path in Self.aliases { XCTAssertNotNil(destination(path), path) }
+        // A definite end of sharing still withdraws them.
+        try FileManager.default.removeItem(at: home.appendingPathComponent(".agents/AGENTS.md"))
+        try write(".agents/AGENTS.md", "rules")
+        try FileManager.default.removeItem(at: home.appendingPathComponent(".gemini/GEMINI.md"))
+        let withdrawn = await service.reconcileDeliveries()
+        XCTAssertEqual(withdrawn.changed, [.antigravity])
+        for path in Self.aliases { XCTAssertFalse(exists(path), path) }
+    }
+
+    func testTextTypedInTheFormForAnAgentThatSendsItAsWrittenIsWrittenAsTyped() async throws {
+        // Antigravity: a new server with typed `${…}` is text, not refused.
+        let agy = AgentMCPDefinition(name: "typed", transport: .http, url: "https://example.invalid/t",
+                                     headers: ["Authorization": "Bearer ${MY_TOKEN}"])
+        let saved = try await service.saveMCPDefinition(target: .antigravity, definition: agy, expectedRevision: "missing")
+        XCTAssertTrue(saved.problems.isEmpty)
+        XCTAssertEqual(try server(".gemini/config/mcp_config.json", "typed")["headers"]?.object?["Authorization"],
+                       .string("Bearer ${MY_TOKEN}"))
+        let vibe = AgentMCPDefinition(name: "typed", command: "npx", environment: ["T": "${T}"])
+        _ = try await service.saveMCPDefinition(target: .mistralVibe, definition: vibe, expectedRevision: "missing")
+        XCTAssertTrue(try text(".vibe/config.toml").contains("${T}"))
+        // Codex: typed text goes to `http_headers` / `env` as typed …
+        let codex = AgentMCPDefinition(name: "typed", transport: .http, url: "https://example.invalid/t",
+                                       headers: ["Authorization": "Bearer ${MY_TOKEN}"])
+        _ = try await service.saveMCPDefinition(target: .codex, definition: codex, expectedRevision: "missing")
+        var file = try text(".codex/config.toml")
+        XCTAssertTrue(file.contains(#""Authorization" = "Bearer ${MY_TOKEN}""#) && !file.contains("bearer_token_env_var"), file)
+        // … while an unchanged value keeps what the entry made of it.
+        try write(".codex/config.toml", "[mcp_servers.ref]\ncommand = \"npx\"\nargs = []\nenv_vars = [\"MY_TOKEN\"]\n")
+        var ref = try await definition(.codex, "ref")
+        ref.environment["NEW"] = "${NEW}"
+        _ = try await service.saveMCPDefinition(target: .codex, definition: ref, expectedRevision: revision(.codex),
+                                                replaceExisting: true)
+        file = try text(".codex/config.toml")
+        XCTAssertTrue(file.contains(#"env_vars = ["MY_TOKEN"]"#) && file.contains(#""NEW" = "${NEW}""#), file)
+        // An expanding agent still reads typed text as a reference in its own spelling.
+        let cursor = AgentMCPDefinition(name: "typed", transport: .http, url: "https://example.invalid/t",
+                                        headers: ["Authorization": "Bearer ${MY_TOKEN}"])
+        _ = try await service.saveMCPDefinition(target: .cursor, definition: cursor, expectedRevision: "missing")
+        XCTAssertEqual(try server(".cursor/mcp.json", "typed")["headers"]?.object?["Authorization"],
+                       .string("Bearer ${env:MY_TOKEN}"))
+    }
+
+    func testCursorsOwnShapeHeldAsTextElsewhereIsRefusedForCursor() async throws {
+        try write(".gemini/config/mcp_config.json", #"{"mcpServers":{"e":{"command":"c","args":[],"env":{"T":"${env:MY_TOKEN}"}}}}"#)
+        try write(".claude.json", #"{"mcpServers":{"e":{"command":"c","args":[],"env":{"T":"${env:MY_TOKEN}"}}}}"#)
+        let fromAgy = try await service.shareMCPDefinition(source: .antigravity, name: "e", sourceRevision: revision(.antigravity),
+                                                           targets: [.cursor: "missing"])
+        XCTAssertEqual(fromAgy.problems.map(\.code), [AgentLibraryError.unsupportedReference.code])
+        let fromClaude = try await shareFromClaude("e", to: .cursor)
+        XCTAssertEqual(fromClaude.problems.map(\.code), [AgentLibraryError.unsupportedReference.code])
+        XCTAssertFalse(exists(".cursor/mcp.json"))
+        // Where it means nothing it is copied unchanged.
+        let toCodex = try await shareFromClaude("e", to: .codex)
+        XCTAssertTrue(toCodex.problems.isEmpty)
+        // Cursor's own entry with it still round-trips.
+        try write(".cursor/mcp.json", #"{"mcpServers":{"c":{"command":"c","args":[],"env":{"T":"${env:MY_TOKEN}"}}}}"#)
+        var own = try await definition(.cursor, "c")
+        own.args = ["x"]
+        _ = try await service.saveMCPDefinition(target: .cursor, definition: own, expectedRevision: revision(.cursor),
+                                                replaceExisting: true)
+        XCTAssertEqual(try server(".cursor/mcp.json", "c")["env"]?.object?["T"], .string("${env:MY_TOKEN}"))
+    }
 }

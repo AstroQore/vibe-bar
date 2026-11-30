@@ -31,6 +31,7 @@ struct LibraryInstructionsPage: View {
         .sheet(item: $model.blockEditor) { draft in LibraryBlockEditor(draft: draft, model: model) }
         .task {
             model.message = nil
+            await model.reconcileOnAppear()
             await model.refresh(.instructions)
             await model.refresh(.blocks)
         }

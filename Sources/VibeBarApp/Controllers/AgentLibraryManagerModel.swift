@@ -106,19 +106,24 @@ final class AgentLibraryManagerModel: ObservableObject {
         serviceResult = Result { try AgentLibraryService(homeDirectory: homeDirectory) }
     }
 
-    /// Whether this window already brought earlier deliveries up to date.
-    private var reconciled = false
+    /// A reconcile in flight, so two pages appearing together run it once.
+    private var isReconciling = false
+
+    /// Each time a Library page appears: brings earlier deliveries up to
+    /// date on the service's actor, off the main actor. Only what Vibe Bar's
+    /// receipts say it owns is changed, with a backup; when nothing changed
+    /// it reads and writes nothing more than the inventory does.
+    func reconcileOnAppear() async {
+        guard !isReconciling else { return }
+        isReconciling = true
+        defer { isReconciling = false }
+        if let result = try? await service.reconcileDeliveries(),
+           !result.changed.isEmpty || !result.problems.isEmpty {
+            report(result)
+        }
+    }
 
     func refresh(_ kind: LibraryResourceKind) async {
-        if !reconciled, kind == .mcp || kind == .instructions {
-            // Once per Library window, on the user opening it: only what
-            // Vibe Bar's receipts say it owns is changed, with a backup.
-            reconciled = true
-            if let result = try? await service.reconcileDeliveries(),
-               !result.changed.isEmpty || !result.problems.isEmpty {
-                report(result)
-            }
-        }
         do {
             switch kind {
             case .mcp: mcp = try await service.mcpInventory()

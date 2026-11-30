@@ -121,7 +121,7 @@ Public operations:
 - `saveInstruction(id:text:expectedRevision:)`
 - `linkCanonicalInstructions(targets:)`
 - `removeInstructionProjection(target:expectedRevision:)`
-- `reconcileDeliveries()` (called by the host when the user opens the Library;
+- `reconcileDeliveries()` (called by the host each time a Library page appears;
   changes only what receipts say Vibe Bar owns)
 - `restoreBackup(id:expectedRevision:)`
 

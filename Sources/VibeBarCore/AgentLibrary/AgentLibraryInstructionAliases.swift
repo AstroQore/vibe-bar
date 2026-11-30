@@ -40,11 +40,15 @@ extension AgentLibraryService {
 
     /// Whether `host`'s own instruction file currently leads to the shared
     /// file (by path, whoever made the link), with the shared file present.
-    func hostShares(_ host: AgentLibraryTarget) -> Bool {
+    /// Nil when that cannot be told (the shared file could not be read, or a
+    /// link chain did not end): callers then change nothing.
+    func hostShares(_ host: AgentLibraryTarget) -> Bool? {
         guard let relative = host.instructionRelativePath,
-              let canonical = try? files.snapshot(AgentLibraryFiles.canonical), canonical.data != nil,
-              let end = files.linkInfo(AgentLibraryFiles.canonical).resolved else { return false }
-        return files.linkInfo(relative).resolved == end
+              let canonical = try? files.snapshot(AgentLibraryFiles.canonical) else { return nil }
+        guard canonical.data != nil else { return false }
+        guard let end = files.linkInfo(AgentLibraryFiles.canonical).resolved,
+              let leaf = files.linkInfo(relative).resolved else { return nil }
+        return leaf == end
     }
 
     func aliasSummaries(host: AgentLibraryTarget, canonicalEnd: String?) -> [AgentInstructionAlias] {
@@ -165,7 +169,11 @@ extension AgentLibraryService {
     func reconcileInstructionAliases() -> AgentLibraryMutationResult {
         var result = AgentLibraryMutationResult()
         for host in AgentLibraryTarget.allCases where !Self.aliasPaths(host: host).isEmpty {
-            result.merge(hostShares(host) ? deliverInstructionAliases(host: host) : withdrawInstructionAliases(host: host))
+            switch hostShares(host) {
+            case true?: result.merge(deliverInstructionAliases(host: host))
+            case false?: result.merge(withdrawInstructionAliases(host: host))
+            case nil: continue
+            }
         }
         return result
     }

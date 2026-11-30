@@ -349,6 +349,10 @@ enum AgentMCPReferences {
         // literal `${…}` text would be expanded there.
         if literal { throw AgentLibraryError.unsupportedReference }
         if target == .gemini, hasBareName(value) { throw AgentLibraryError.unsupportedReference }
+        // `${env:NAME}` held as text elsewhere would be a reference in Cursor.
+        if target == .cursor, cursorReference.firstMatch(in: value, range: range(value)) != nil {
+            throw AgentLibraryError.unsupportedReference
+        }
         guard target.referenceSyntax == .cursor, hasReference(value) else { return value }
         // Cursor's own spelling has no default form.
         guard !hasDefault(value) else { throw AgentLibraryError.unsupportedReference }
@@ -364,7 +368,7 @@ extension AgentLibraryService {
     /// a `${NAME}` the target sends as written is shared again in the
     /// target's own spelling. Entries the user owns are only reported
     /// (`unsupportedReference`, with the server's name). Nothing else is
-    /// rewritten; the host calls this when the user opens the Library.
+    /// rewritten; the host calls this each time a Library page appears.
     public func reconcileDeliveries() -> AgentLibraryMutationResult {
         var result = reconcileInstructionAliases()
         result.merge(reconcileMCPReferences())
