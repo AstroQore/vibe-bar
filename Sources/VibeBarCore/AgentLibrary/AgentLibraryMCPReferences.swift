@@ -77,6 +77,28 @@ enum AgentMCPReferences {
         cursorReference.stringByReplacingMatches(in: value, range: range(value), withTemplate: "\\${$1}")
     }
 
+    /// Muse's escape: `$$` for each `$` that comes before `$` or `{`.
+    static func museEscape(_ value: String) -> String {
+        var out = ""
+        var chars = Array(value)[...]
+        while let c = chars.popFirst() {
+            out.append(c)
+            if c == "$", let next = chars.first, next == "$" || next == "{" { out.append("$") }
+        }
+        return out
+    }
+    /// The literal text of a Muse value written with `$$` escapes, or nil
+    /// when it also holds a real reference (one value cannot be both).
+    static func museLiteral(_ value: String) -> String? {
+        var out = ""
+        var chars = Array(value)[...]
+        while let c = chars.popFirst() {
+            if c == "$", chars.first == "$" { chars.removeFirst(); out.append("$"); continue }
+            if c == "$", chars.first == "{" { return nil }
+            out.append(c)
+        }
+        return out
+    }
     /// The neutral value of one value as `target` writes it in `headers`/`env`.
     static func neutral(_ value: String, target: AgentLibraryTarget) -> String {
         target.referenceSyntax == .cursor ? fromCursor(value) : value
@@ -90,7 +112,21 @@ enum AgentMCPReferences {
     static func decode(_ definition: inout AgentMCPDefinition, fields: [String: AgentLibraryValue],
                        target: AgentLibraryTarget) {
         switch target.referenceSyntax {
-        case .dollar: return
+        case .dollar:
+            // Muse Code documents `$$` for a `$` before `$` or `{` in a
+            // value it expands: such a value is literal text.
+            guard target == .muse else { return }
+            for (key, value) in definition.headers where value.contains("$$") {
+                guard let text = museLiteral(value) else { definition.transport = .unknown; return }
+                definition.headers[key] = text
+                if hasReference(text) { definition.literalValues.insert("headers." + key) }
+            }
+            for (key, value) in definition.environment where value.contains("$$") {
+                guard let text = museLiteral(value) else { definition.transport = .unknown; return }
+                definition.environment[key] = text
+                if hasReference(text) { definition.literalValues.insert("env." + key) }
+            }
+            return
         case .cursor:
             definition.headers = definition.headers.mapValues(fromCursor)
             definition.environment = definition.environment.mapValues(fromCursor)
@@ -161,9 +197,12 @@ enum AgentMCPReferences {
         let remote = definition.transport != .stdio
         let headers = remote ? definition.headers : [:]
         let environment = remote ? [:] : definition.environment
-        let sameTarget = definition.sourceTarget == target
+        // Literal `${…}` text stays literal on every target: written as is
+        // where the target sends it as written, escaped where the target has
+        // a documented escape (Muse's `$$`), refused everywhere else. A
+        // literal never becomes a reference, nor a reference a literal.
         func literal(_ prefix: String, _ key: String) -> Bool {
-            sameTarget && definition.literalValues.contains(prefix + key)
+            definition.literalValues.contains(prefix + key)
         }
         var result = Encoded()
         switch target.referenceSyntax {
@@ -192,7 +231,7 @@ enum AgentMCPReferences {
             if let existing {
                 let current = AgentLibraryService.decode(name: definition.name, fields: existing, target: target)
                 if current.transport == definition.transport, current.headers == headers,
-                   current.environment == environment, current.literalValues == (sameTarget ? definition.literalValues : []) {
+                   current.environment == environment, current.literalValues == definition.literalValues {
                     result.headers = existing[target.headerKey]?.stringMap ?? [:]
                     result.environment = existing["env"]?.stringMap ?? [:]
                     for key in remote ? ["bearer_token_env_var", "env_http_headers"] : ["env_vars"] {
@@ -234,7 +273,12 @@ enum AgentMCPReferences {
 
     private static func plain(_ value: String, old: String?,
                               target: AgentLibraryTarget, literal: Bool) throws -> String {
-        if literal { return value }
+        if literal {
+            // Claude Code, Grok Build, Gemini CLI and Cursor document no
+            // escape: the text would be expanded there.
+            guard target == .muse else { throw AgentLibraryError.unsupportedReference }
+            return museEscape(value)
+        }
         if let old, neutral(old, target: target) == value { return old }
         guard target.referenceSyntax == .cursor, hasReference(value) else { return value }
         // Cursor's own spelling has no default form.

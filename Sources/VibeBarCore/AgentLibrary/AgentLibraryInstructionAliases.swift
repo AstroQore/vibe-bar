@@ -136,12 +136,12 @@ extension AgentLibraryService {
                 var receipts = try aliasReceipts()
                 guard let receipt = receipts[relative] else { continue }
                 let leaf = try? FileManager.default.destinationOfSymbolicLink(atPath: files.url(relative).path)
-                guard receipt.installed else {
+                // A receipt left uninstalled by an interrupted write whose
+                // leaf is exactly its link is Vibe Bar's link all the same.
+                if !receipt.installed && leaf != receipt.destination {
                     // Never linked: nothing of ours is on disk.
-                    if leaf != receipt.destination {
-                        receipts.removeValue(forKey: relative)
-                        try saveAliasReceipts(receipts)
-                    }
+                    receipts.removeValue(forKey: relative)
+                    try saveAliasReceipts(receipts)
                     continue
                 }
                 guard leaf == receipt.destination else { throw AgentLibraryError.projectionModified }

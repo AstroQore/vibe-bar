@@ -1433,7 +1433,9 @@ capture against § 8 before committing it — a screenshot is source content.
   read or written — only names move. A value whose meaning the target
   already holds keeps the target's own spelling, and `${…}` text that a
   target sends as written (Codex `http_headers`/`env`, Antigravity, Vibe)
-  is a literal, not a reference, so a copy an earlier version wrote
+  is a literal, not a reference, and stays one on every target: written
+  unchanged where the target also sends it as written, escaped as `$$` for
+  Muse, refused for agents that would expand it. A copy an earlier version wrote
   verbatim is not the same definition; `reconcileDeliveries()` shares such
   a copy again, converted, where the receipt says Vibe Bar owns it, and
   only reports it (with the server's name) where it does not. Instruction links are removed only with a

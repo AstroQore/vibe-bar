@@ -191,9 +191,15 @@ read, written, logged or shown.
 A refused share fails as `unsupportedReference` (also listed up front in
 `unsupportedTargets`); the literal `${…}` is never written. `${…}` text in a
 place the target sends as written (Codex `http_headers` / `env`,
-Antigravity, Vibe) is a literal: the decoded definition records it in
-`literalValues`, an in-place edit keeps it, and it is not the same
-definition as a real reference. A Codex entry with both a written-out
+Antigravity, Vibe, or Muse's documented `$$` escape) is a literal: the
+decoded definition records it in `literalValues`, and literal-ness stays
+with the value on every target. It is written unchanged where the target
+also sends it as written (Codex `http_headers` / `env`, Antigravity, Vibe),
+escaped as `$$` for Muse, and refused (`unsupportedReference`) for Claude
+Code, Grok Build, Gemini CLI and Cursor, which would expand it and document
+no escape. A literal never becomes a reference and a reference never a
+literal; `same()` compares the literal set, so copies made this way match.
+(Magpie has no literal notion: it reads any `${NAME}` as a reference.) A Codex entry with both a written-out
 `Authorization` and `bearer_token_env_var`, a header named in both places,
 or an `env_vars` source other than `local` is read-only (`unknown`).
 Writes keep the target's own spelling wherever the neutral meaning is

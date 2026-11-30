@@ -483,4 +483,110 @@ final class AgentLibraryDeliveryTests: XCTestCase {
         }
         XCTAssertFalse(exists(".gemini/config/mcp_config.json"))
     }
+
+    // MARK: - Literal `${…}` text across agents
+
+    /// Literal-ness belongs to the value: it is written unchanged only where
+    /// the target also sends it as written, escaped where the target has a
+    /// documented escape (Muse's `$$`), and refused everywhere else.
+    func testALiteralStaysLiteralOnEveryTargetOrIsRefused() async throws {
+        try write(".gemini/config/mcp_config.json", #"""
+        {"mcpServers":{
+          "web":{"url":"https://example.invalid/w","headers":{"Authorization":"Bearer ${MY_TOKEN}","X-Plain":"p"}},
+          "fs":{"command":"npx","args":[],"env":{"MY_TOKEN":"${MY_TOKEN}"}}}}
+        """#)
+        let source = try await definition(.antigravity, "web")
+        XCTAssertEqual(source.literalValues, ["headers.Authorization"])
+        func share(_ name: String, to target: AgentLibraryTarget) async throws -> AgentLibraryMutationResult {
+            try await service.shareMCPDefinition(source: .antigravity, name: name, sourceRevision: revision(.antigravity),
+                                                 targets: [target: revision(target)])
+        }
+        // Expanding agents without an escape: refused, never a reference.
+        for target in [AgentLibraryTarget.claude, .cursor, .gemini, .grok] {
+            for name in ["web", "fs"] {
+                let result = try await share(name, to: target)
+                XCTAssertEqual(result.problems.map(\.code), [AgentLibraryError.unsupportedReference.code], "\(target) \(name)")
+            }
+        }
+        XCTAssertFalse(exists(".claude.json"))
+        // Codex sends `http_headers` and `env` as written: unchanged there.
+        for name in ["web", "fs"] { _ = try await share(name, to: .codex) }
+        let codex = try text(".codex/config.toml")
+        XCTAssertTrue(codex.contains(#""Authorization" = "Bearer ${MY_TOKEN}""#), codex)
+        XCTAssertTrue(codex.contains(#""MY_TOKEN" = "${MY_TOKEN}""#), codex)
+        XCTAssertFalse(codex.contains("bearer_token_env_var") || codex.contains("env_vars"), codex)
+        // Another agent that sends it as written: unchanged.
+        let vibe = try await share("web", to: .mistralVibe)
+        XCTAssertTrue(vibe.problems.isEmpty, "\(vibe.problems.map(\.code))")
+        XCTAssertTrue(try text(".vibe/config.toml").contains("Bearer ${MY_TOKEN}"))
+        // Muse expands, but documents `$$` as the escape.
+        let muse = try await share("web", to: .muse)
+        XCTAssertTrue(muse.problems.isEmpty, "\(muse.problems.map(\.code))")
+        XCTAssertEqual(try server(".config/muse/settings.json", "web")["headers"]?.object?["Authorization"],
+                       .string("Bearer $${MY_TOKEN}"))
+        // Every copy is the same definition as the source.
+        let rows = await service.mcpInventory().definitions
+        let agy = try XCTUnwrap(rows.first { $0.target == .antigravity && $0.name == "web" })
+        XCTAssertEqual(Set(agy.matchingTargets), [.codex, .mistralVibe, .muse])
+        XCTAssertEqual(agy.unsupportedTargets[.claude], AgentLibraryError.unsupportedReference.code)
+        XCTAssertNil(agy.unsupportedTargets[.codex])
+        // Read back from Muse it is the same literal.
+        let back = try await definition(.muse, "web")
+        XCTAssertEqual(back.headers["Authorization"], "Bearer ${MY_TOKEN}")
+        XCTAssertEqual(back.literalValues, ["headers.Authorization"])
+    }
+
+    func testAReferenceNeverBecomesALiteral() async throws {
+        // A reference in a shape the target cannot name stays refused, never
+        // parked as text where it would be sent as written.
+        try write(".claude.json", #"{"mcpServers":{"w":{"type":"http","url":"https://example.invalid/w","headers":{"X":"a-${T}"}}}}"#)
+        for target in [AgentLibraryTarget.codex, .antigravity, .mistralVibe] {
+            let result = try await shareFromClaude("w", to: target)
+            XCTAssertEqual(result.problems.map(\.code), [AgentLibraryError.unsupportedReference.code], "\(target)")
+        }
+        // A Muse value mixing an escape and a real reference is not guessed.
+        try write(".config/muse/settings.json", #"{"mcpServers":{"m":{"transport":"streamable_http","url":"https://example.invalid/m","headers":{"X":"$${A}-${B}"}}}}"#)
+        let mixed = try await definition(.muse, "m")
+        XCTAssertEqual(mixed.transport, .unknown)
+    }
+
+    // MARK: - Interrupted alias writes
+
+    /// The state an interrupted delivery leaves: the link is in place but its
+    /// receipt still says not installed.
+    func interruptedAlias() async throws -> String {
+        try write(".agents/AGENTS.md", "rules")
+        try mkdir(".gemini/config")
+        _ = try await service.linkCanonicalInstructions(targets: [.gemini: "missing"])
+        var receipts = try await service.aliasReceipts()
+        let receipt = try XCTUnwrap(receipts[".gemini/config/AGENTS.md"])
+        receipts[".gemini/config/AGENTS.md"] = .init(relativePath: receipt.relativePath, destination: receipt.destination,
+                                                       backupID: receipt.backupID, installed: false)
+        try await service.saveAliasReceipts(receipts)
+        return ".gemini/config/AGENTS.md"
+    }
+
+    func testWithdrawRemovesALinkWhoseReceiptWasNeverMarkedInstalled() async throws {
+        let path = try await interruptedAlias()
+        let row = try await gemini()
+        let removed = try await service.removeInstructionProjection(target: .gemini, expectedRevision: row.revision)
+        XCTAssertTrue(removed.problems.isEmpty, "\(removed.problems.map(\.code))")
+        XCTAssertFalse(exists(path))
+        XCTAssertFalse(exists(".gemini/config/GEMINI.md"))
+        let receipts = try await service.aliasReceipts()
+        XCTAssertTrue(receipts.isEmpty)
+    }
+
+    func testReconcileHealsALinkWhoseReceiptWasNeverMarkedInstalled() async throws {
+        let path = try await interruptedAlias()
+        let before = try await gemini()
+        XCTAssertFalse(before.aliases.first { $0.path.hasSuffix(path) }?.projectionOwned ?? true)
+        let result = await service.reconcileDeliveries()
+        XCTAssertTrue(result.problems.isEmpty && result.changed.isEmpty)
+        let receipts = try await service.aliasReceipts()
+        XCTAssertEqual(receipts[path]?.installed, true)
+        let after = try await gemini()
+        XCTAssertTrue(after.aliases.allSatisfy(\.projectionOwned))
+        XCTAssertEqual(destination(path), canonicalPath)
+    }
 }
