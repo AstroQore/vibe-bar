@@ -6,6 +6,7 @@ public actor AgentLibraryService {
     let files: AgentLibraryFiles
     var mcpReceiptRevision: String?
     var instructionReceiptRevision: String?
+    var aliasReceiptRevision: String?
     var resourceReceiptRevision: String?
     var hookReceiptRevision: String?
     var blockReceiptRevision: String?
@@ -82,20 +83,94 @@ public actor AgentLibraryService {
                      revision: document.snapshot.revision)
     }
 
+    /// The definition for the Library's own form: header and environment
+    /// values in the target's native spelling, exactly as the file holds
+    /// them (Muse's `$$`, Cursor's `${env:…}`, Gemini CLI's `$NAME`).
+    /// Codex's variable-naming keys are shown as the reference they make
+    /// (`Authorization: Bearer ${NAME}`, `${NAME}`). `saveMCPDefinition`
+    /// takes this spelling back; sharing and comparison use the neutral
+    /// `readMCPDefinition`.
+    public func readMCPDefinitionForEditing(target: AgentLibraryTarget, name: String,
+                                            expectedRevision: String) throws -> AgentMCPEditDocument {
+        let document = try mcpFile(target, expectedRevision: expectedRevision)
+        let actualName = try Self.lookup(name, target: target, entries: document.entries)
+        let fields = document.entries[actualName]!
+        var definition = Self.decode(name: actualName, fields: fields, target: target)
+        let native = Self.nativeValues(fields, definition: definition, target: target)
+        definition.headers = native.headers
+        definition.environment = native.environment
+        return .init(definition: definition, revision: document.snapshot.revision)
+    }
+
+    static func nativeValues(_ fields: [String: AgentLibraryValue], definition: AgentMCPDefinition,
+                             target: AgentLibraryTarget) -> (headers: [String: String], environment: [String: String]) {
+        let headers = fields[target.headerKey]?.stringMap ?? [:]
+        let environment = fields["env"]?.stringMap ?? [:]
+        return (Dictionary(uniqueKeysWithValues: definition.headers.map { ($0.key, headers[$0.key] ?? $0.value) }),
+                Dictionary(uniqueKeysWithValues: definition.environment.map { ($0.key, environment[$0.key] ?? $0.value) }))
+    }
+
+    /// The Library's own create/edit form, fed by
+    /// `readMCPDefinitionForEditing`. What the user types is in the
+    /// target's own syntax: a reference where the target expands it
+    /// (Cursor `${env:NAME}`, `${NAME}`, Gemini CLI's `$NAME`, Muse's `$$`
+    /// escape), text where the target sends it as written. A value left as
+    /// the form showed it keeps what the entry made of it (a Codex
+    /// `env_vars` name stays a reference). Sharing never comes through
+    /// here: its cross-agent rules live in `shareMCPDefinition`.
     public func saveMCPDefinition(target: AgentLibraryTarget, definition: AgentMCPDefinition,
                                   expectedRevision: String, replaceExisting: Bool = false) throws -> AgentLibraryMutationResult {
-        try writeMCPDefinition(target: target, definition: definition, expectedRevision: expectedRevision,
-                               replaceExisting: replaceExisting)
+        let document = try mcpFile(target, expectedRevision: expectedRevision)
+        let entry = document.entries[definition.name]
+        let current = entry.map { Self.decode(name: definition.name, fields: $0, target: target) }
+        // Compared native to native, so nothing is decoded twice.
+        let shown = entry.flatMap { fields in current.map { Self.nativeValues(fields, definition: $0, target: target) } }
+        var edited = definition
+        edited.sourceTarget = target
+        edited.literalValues = []
+        var typed: [String: String] = [:]
+        func read(_ prefix: String, _ values: [String: String], _ shown: [String: String],
+                  _ neutral: [String: String]) throws -> [String: String] {
+            var out: [String: String] = [:]
+            for (key, value) in values {
+                if shown[key] == value, let kept = neutral[key] {
+                    out[key] = kept
+                    if current?.literalValues.contains(prefix + key) == true { edited.literalValues.insert(prefix + key) }
+                    continue
+                }
+                switch target.referenceSyntax {
+                case .codex, .none:
+                    out[key] = value
+                    if AgentMCPReferences.hasReference(value) { edited.literalValues.insert(prefix + key) }
+                case .dollar, .cursor:
+                    // Muse text that is neither a reference nor an escape is not guessed.
+                    guard let native = AgentMCPReferences.decodeValue(value, target: target) else {
+                        throw AgentLibraryError.unsupportedReference
+                    }
+                    out[key] = native.text
+                    if native.literal { edited.literalValues.insert(prefix + key) }
+                    typed[prefix + key] = value
+                }
+            }
+            return out
+        }
+        edited.headers = try read("headers.", definition.headers, shown?.headers ?? [:], current?.headers ?? [:])
+        edited.environment = try read("env.", definition.environment, shown?.environment ?? [:], current?.environment ?? [:])
+        return try writeMCPDefinition(target: target, definition: edited, expectedRevision: expectedRevision,
+                                      replaceExisting: replaceExisting, typed: typed)
     }
 
     /// Every native write first withdraws the old incoming permission. Only
     /// shareMCPDefinition publishes a new receipt after a successful write.
+    /// `typed`: the editor's own native spellings (`headers.<key>`,
+    /// `env.<key>`), written as typed; empty for every share.
     func writeMCPDefinition(target: AgentLibraryTarget, definition: AgentMCPDefinition,
-                            expectedRevision: String, replaceExisting: Bool) throws -> AgentLibraryMutationResult {
+                            expectedRevision: String, replaceExisting: Bool,
+                            typed: [String: String] = [:]) throws -> AgentLibraryMutationResult {
         if let error = Self.validationError(definition, target: target) { throw error }
         let document = try mcpFile(target, expectedRevision: expectedRevision)
         let old = document.entries[definition.name]
-        let desired = try Self.fields(definition, target: target, existing: old)
+        let desired = try Self.fields(definition, target: target, existing: old, typed: typed)
         if let old {
             if old == desired { return .init(unchanged: [target]) }
             guard replaceExisting else { throw AgentLibraryError.sameNameConflict }
@@ -197,6 +272,9 @@ public actor AgentLibraryService {
             // instruction edit through a link that only updates its source.
             var receipts = try instructionReceipts()
             if receipts.removeValue(forKey: target.rawValue) != nil { try saveInstructionReceipts(receipts) }
+        } else if AgentLibraryTarget.allCases.contains(where: { $0.instructionAliasRelativePaths.contains(record.relativePath) }) {
+            // A restored alias location is the user's again.
+            try revokeAliasReceipt(relative: record.relativePath)
         }
         if files.instructionPaths.contains(record.relativePath) {
             // A restored instruction file's blocks are no longer as the Library wrote them.
@@ -207,7 +285,15 @@ public actor AgentLibraryService {
             $0.mcpRelativePath == record.relativePath || $0.instructionRelativePath == record.relativePath
         } ?? AgentResourceFormatter.parse(relativePath: record.relativePath)?.target
             ?? AgentHookFormat.writable.first { $0.relativePath == record.relativePath }?.target
-        return .init(changed: target.map { [$0] } ?? [], backups: [backup])
+            ?? AgentLibraryTarget.allCases.first { $0.instructionAliasRelativePaths.contains(record.relativePath) }
+        var result = AgentLibraryMutationResult(changed: target.map { [$0] } ?? [], backups: [backup])
+        // A restored host file that no longer leads to the shared file takes
+        // Vibe Bar's alias links with it, as a withdrawal does.
+        if let host = AgentLibraryTarget.allCases.first(where: { $0.instructionRelativePath == record.relativePath }),
+           hostShares(host) == false {
+            result.merge(withdrawInstructionAliases(host: host))
+        }
+        return result
     }
 
     struct MCPFile {
@@ -255,8 +341,11 @@ public actor AgentLibraryService {
     static func nativeKeys(_ target: AgentLibraryTarget) -> Set<String> {
         let base: Set<String> = ["command", "args", "env"]
         switch target {
-        case .codex: return base.union(["url", "http_headers", "type"])
-        case .gemini: return base.union(["url", "httpUrl", "headers"])
+        // Codex's variable-naming keys are written from the headers and
+        // environment (`AgentMCPReferences`).
+        case .codex: return base.union(["url", "http_headers", "type", "bearer_token_env_var", "env_http_headers", "env_vars"])
+        // `type` (`http` / `sse`) beside `url` is Gemini CLI's own transport name.
+        case .gemini: return base.union(["url", "httpUrl", "headers", "type"])
         // No `type`: Antigravity's `url` (or legacy `serverUrl`) is always Streamable HTTP.
         case .antigravity: return base.union(["url", "serverUrl", "headers"])
         case .claude, .cursor, .grok: return base.union(["type", "url", "headers"])
@@ -291,7 +380,16 @@ public actor AgentLibraryService {
             }
             url = remote
         } else if target == .gemini, let http = fields["httpUrl"]?.string { transport = .http; url = http }
-        else if let remote = fields["url"]?.string {
+        else if target == .gemini, let remote = fields["url"]?.string {
+            // Gemini CLI reads `url` as SSE unless `type` says `http`
+            // (Streamable HTTP); any other explicit value is not guessed.
+            switch explicit {
+            case nil, "sse": transport = .sse
+            case "http": transport = .http
+            default: transport = .unknown
+            }
+            url = remote
+        } else if let remote = fields["url"]?.string {
             transport = (target == .gemini || explicit == "sse") ? .sse : (explicit == nil || explicit == "http" ? .http : .unknown)
             url = remote
         } else { transport = explicit == nil || explicit == "stdio" ? .stdio : .unknown; url = nil }
@@ -311,6 +409,7 @@ public actor AgentLibraryService {
         if target == .antigravity, let serverURL = fields["serverUrl"], let url = fields["url"], serverURL != url {
             definition.transport = .unknown
         }
+        if definition.transport != .unknown { AgentMCPReferences.decode(&definition, fields: fields, target: target) }
         return definition
     }
     static func validationError(_ definition: AgentMCPDefinition, target: AgentLibraryTarget) -> AgentLibraryError? {
@@ -356,7 +455,8 @@ public actor AgentLibraryService {
         return nil
     }
     static func fields(_ definition: AgentMCPDefinition, target: AgentLibraryTarget,
-                        existing: [String: AgentLibraryValue]?) throws -> [String: AgentLibraryValue] {
+                        existing: [String: AgentLibraryValue]?,
+                        typed: [String: String] = [:]) throws -> [String: AgentLibraryValue] {
         let sourceKeys = definition.sourceTarget.map(nativeKeys) ?? commonKeys
         var extras = definition.rawFields.filter { !sourceKeys.contains($0.key) }
         if let source = definition.sourceTarget, source != target {
@@ -377,15 +477,25 @@ public actor AgentLibraryService {
             // Vibe refuses top-level headers beside an `[auth]` block.
             throw AgentLibraryError.unsupportedConversion
         }
+        let encoded = try AgentMCPReferences.encode(definition, target: target, existing: existing, typed: typed)
         var fields = (existing ?? [:]).filter { !nativeKeys(target).contains($0.key) }
         fields.merge(extras) { _, new in new }
+        fields.merge(encoded.extra) { _, new in new }
         if definition.transport == .stdio {
             fields["command"] = .string(definition.command!)
             fields["args"] = .array(definition.args.map(AgentLibraryValue.string))
-            if !definition.environment.isEmpty { fields["env"] = .object(definition.environment.mapValues(AgentLibraryValue.string)) }
+            if !encoded.environment.isEmpty { fields["env"] = .object(encoded.environment.mapValues(AgentLibraryValue.string)) }
+            // Gemini CLI: `type` is one of its own keys, so an in-place save
+            // keeps a user's explicit `type = "stdio"`.
+            if target == .gemini, existing?["type"]?.string == "stdio" { fields["type"] = .string("stdio") }
         } else {
-            fields[target == .gemini && definition.transport == .http ? "httpUrl" : "url"] = .string(definition.url!)
-            if !definition.headers.isEmpty { fields[target.headerKey] = .object(definition.headers.mapValues(AgentLibraryValue.string)) }
+            // Gemini CLI: keep a user's `url` + `type = "http"` spelling;
+            // otherwise Streamable HTTP is `httpUrl` and SSE is `url`.
+            let keepGeminiType = target == .gemini && existing?["type"]?.string == definition.transport.rawValue
+                && existing?["url"] != nil && [.http, .sse].contains(definition.transport)
+            fields[target == .gemini && definition.transport == .http && !keepGeminiType ? "httpUrl" : "url"] = .string(definition.url!)
+            if keepGeminiType { fields["type"] = .string(definition.transport.rawValue) }
+            if !encoded.headers.isEmpty { fields[target.headerKey] = .object(encoded.headers.mapValues(AgentLibraryValue.string)) }
         }
         if target == .claude || ((target == .cursor || target == .grok) && definition.transport == .sse) {
             fields["type"] = .string(definition.transport.rawValue)
@@ -403,8 +513,26 @@ public actor AgentLibraryService {
     }
     static func same(_ left: AgentMCPDefinition, _ right: AgentMCPDefinition) -> Bool {
         left.transport == right.transport && left.command == right.command && left.args == right.args
-            && left.environment == right.environment && left.url == right.url && left.headers == right.headers
+            && left.environment == right.environment && left.url == right.url
+            && sameHeaders(left.headers, right.headers)
+            && sameLiterals(left.literalValues, right.literalValues)
             && comparableExtras(left) == comparableExtras(right)
+    }
+    /// HTTP header names are case-insensitive; only comparison folds them.
+    /// Two names that differ only in case stay two entries (nothing is
+    /// merged): they are compared as a sorted list, not a folded dictionary.
+    /// Environment-variable names stay case-sensitive.
+    static func sameHeaders(_ left: [String: String], _ right: [String: String]) -> Bool {
+        func folded(_ map: [String: String]) -> [String] {
+            map.map { $0.key.lowercased() + "\u{0}" + $0.value }.sorted()
+        }
+        return folded(left) == folded(right)
+    }
+    static func sameLiterals(_ left: Set<String>, _ right: Set<String>) -> Bool {
+        func folded(_ keys: Set<String>) -> [String] {
+            keys.map { $0.hasPrefix("headers.") ? $0.lowercased() : $0 }.sorted()
+        }
+        return folded(left) == folded(right)
     }
     static func comparableExtras(_ definition: AgentMCPDefinition) -> [String: AgentLibraryValue] {
         let keys = definition.sourceTarget.map(nativeKeys) ?? commonKeys

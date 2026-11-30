@@ -81,7 +81,8 @@ final class AgentLibraryResourceTests: XCTestCase {
         let files = try AgentLibraryFiles(homeDirectory: home)
         // The fixed MCP/instruction catalog is unchanged by the folder allowlist.
         XCTAssertEqual(files.allowed.count, 2 + AgentLibraryTarget.allCases.count
-                       + AgentLibraryTarget.allCases.compactMap(\.instructionRelativePath).count + AgentHookFormat.writable.count)
+                       + AgentLibraryTarget.allCases.compactMap(\.instructionRelativePath).count
+                       + AgentLibraryTarget.allCases.flatMap(\.instructionAliasRelativePaths).count + AgentHookFormat.writable.count)
         XCTAssertTrue(files.isAllowed(".claude/agents/code-reviewer.md"))
         XCTAssertTrue(files.isAllowed(".codex/agents/code-reviewer.toml"))
         for bad in [".claude/agents/../settings.json", ".claude/agents/.hidden.md", ".claude/agents/a/b.md",

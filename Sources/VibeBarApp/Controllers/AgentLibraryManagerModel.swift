@@ -106,6 +106,23 @@ final class AgentLibraryManagerModel: ObservableObject {
         serviceResult = Result { try AgentLibraryService(homeDirectory: homeDirectory) }
     }
 
+    /// A reconcile in flight, so two pages appearing together run it once.
+    private var isReconciling = false
+
+    /// Each time a Library page appears: brings earlier deliveries up to
+    /// date on the service's actor, off the main actor. Only what Vibe Bar's
+    /// receipts say it owns is changed, with a backup; when nothing changed
+    /// it reads and writes nothing more than the inventory does.
+    func reconcileOnAppear() async {
+        guard !isReconciling else { return }
+        isReconciling = true
+        defer { isReconciling = false }
+        if let result = try? await service.reconcileDeliveries(),
+           !result.changed.isEmpty || !result.problems.isEmpty {
+            report(result)
+        }
+    }
+
     func refresh(_ kind: LibraryResourceKind) async {
         do {
             switch kind {
@@ -132,7 +149,7 @@ final class AgentLibraryManagerModel: ObservableObject {
 
     func editMCP(_ row: AgentMCPDefinitionSummary) {
         perform {
-            let document = try await self.service.readMCPDefinition(target: row.target, name: row.operationName, expectedRevision: row.revision)
+            let document = try await self.service.readMCPDefinitionForEditing(target: row.target, name: row.operationName, expectedRevision: row.revision)
             self.editor = .init(kind: .mcp(originalName: document.definition.name), title: row.name,
                                 text: "", target: row.target,
                                 revisions: [row.target: document.revision], revision: document.revision,
@@ -278,7 +295,9 @@ final class AgentLibraryManagerModel: ObservableObject {
         }
         parts += result.problems.map {
             let reason = Self.message(code: $0.code)
-            return $0.target.map { $0.libraryDisplayName + ": " + reason } ?? reason
+            // A server name is shown redacted, as in the inventory.
+            let name = $0.name.map { " · " + (VisibleSecretRedactor.redact($0) ?? "<redacted>") } ?? ""
+            return $0.target.map { $0.libraryDisplayName + name + ": " + reason } ?? reason
         }
         message = parts.isEmpty ? L10n.Workbench.Library.saveResult : parts.joined(separator: "\n")
     }
@@ -356,6 +375,8 @@ final class AgentLibraryManagerModel: ObservableObject {
         case .confirmationMismatch: L10n.Workbench.Library.Error.confirmationMismatch
         case .corruptMarkers: L10n.Workbench.Library.Error.corruptMarkers
         case .renderedTooLarge: L10n.Workbench.Library.Error.renderedTooLarge
+        // Closest existing copy until a dedicated string lands.
+        case .unsupportedReference: L10n.Workbench.Library.Error.unsupportedConversion
         }
     }
 }

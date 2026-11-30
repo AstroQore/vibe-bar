@@ -31,6 +31,7 @@ struct LibraryInstructionsPage: View {
         .sheet(item: $model.blockEditor) { draft in LibraryBlockEditor(draft: draft, model: model) }
         .task {
             model.message = nil
+            await model.reconcileOnAppear()
             await model.refresh(.instructions)
             await model.refresh(.blocks)
         }
@@ -49,6 +50,14 @@ struct LibraryInstructionsPage: View {
             if !row.path.isEmpty { LibrarySourcePath(title: L10n.Workbench.Skills.Wiring.source, path: row.path) }
             if row.isSymlink, let resolved = row.resolvedPath {
                 LibrarySourcePath(title: L10n.Workbench.Library.linkedSource, path: resolved)
+            }
+            // Antigravity's extra rule files: links to the shared file only.
+            ForEach(row.aliases.filter { $0.sharesCanonical || $0.conflict }) { alias in
+                LibrarySourcePath(title: alias.target.libraryDisplayName, path: alias.path)
+                if alias.conflict {
+                    Text(AgentLibraryManagerModel.message(code: AgentLibraryError.sameNameConflict.code))
+                        .font(.caption).foregroundStyle(.orange)
+                }
             }
             LibraryStatusLabel(status: row.status, errorCode: row.errorCode)
             if let target = row.target, !target.instructionCompatReaders.isEmpty {

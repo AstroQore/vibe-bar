@@ -342,7 +342,7 @@ final class AgentLibraryBatch2Tests: XCTestCase {
     func testHookFilesAreAllowlistedOnlyAsThemselvesAndALinkIsRefused() async throws {
         let files = try AgentLibraryFiles(homeDirectory: home)
         XCTAssertEqual(files.hookPaths, [".claude/settings.json", ".codex/hooks.json", ".cursor/hooks.json"])
-        XCTAssertEqual(files.allowed.count, 2 + 8 + 5 + 3)
+        XCTAssertEqual(files.allowed.count, 2 + 8 + 5 + 2 + 3)
         try write("elsewhere.json", "{}")
         try link(".codex/hooks.json", to: "../elsewhere.json")
         try await addHook(Self.notify)

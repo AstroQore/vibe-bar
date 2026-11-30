@@ -16,7 +16,8 @@ extension AgentLibraryService {
         for target in AgentLibraryTarget.allCases {
             if let relative = target.instructionRelativePath {
                 rows.append(instructionSummary(id: target.rawValue, target: target, relative: relative,
-                                               receipts: receipts, canonicalEnd: canonicalEnd))
+                                               receipts: receipts, canonicalEnd: canonicalEnd,
+                                               aliases: aliasSummaries(host: target, canonicalEnd: canonicalEnd)))
             } else {
                 rows.append(.init(id: target.rawValue, target: target, path: "", resolvedPath: nil,
                                   revision: "unavailable", status: .unsupported, isSymlink: false,
@@ -86,6 +87,11 @@ extension AgentLibraryService {
                 try saveInstructionReceipts(receipts)
             } catch { result.problems.append(.init(target: target, code: Self.code(error))) }
         }
+        // Agents that read further rule files beside this host's file get
+        // them as links to the same shared file, never as copies.
+        for target in AgentLibraryTarget.allCases where targets[target] != nil && hostShares(target) == true {
+            result.merge(deliverInstructionAliases(host: target))
+        }
         return result
     }
 
@@ -103,7 +109,11 @@ extension AgentLibraryService {
         let safetyCopy = try files.restore(record, expectedRevision: expectedRevision)
         receipts.removeValue(forKey: target.rawValue)
         try saveInstructionReceipts(receipts)
-        return .init(changed: [target], backups: [safetyCopy])
+        var result = AgentLibraryMutationResult(changed: [target], backups: [safetyCopy])
+        // The extra rule files follow the host: once it no longer reads the
+        // shared file, the links Vibe Bar made beside it go too.
+        if hostShares(target) == false { result.merge(withdrawInstructionAliases(host: target)) }
+        return result
     }
 
     func instructionPath(_ id: String) throws -> String {
@@ -115,7 +125,7 @@ extension AgentLibraryService {
     }
     func instructionSummary(id: String, target: AgentLibraryTarget?, relative: String,
                             receipts: [String: AgentInstructionProjectionReceipt]?,
-                            canonicalEnd: String?) -> AgentInstructionSummary {
+                            canonicalEnd: String?, aliases: [AgentInstructionAlias] = []) -> AgentInstructionSummary {
         let link = files.linkInfo(relative)
         // Path identity only. A chain that ends outside the managed files is
         // still recognised as shared when the canonical file's chain ends at
@@ -134,7 +144,7 @@ extension AgentLibraryService {
                          overridePath: hasOverride ? overrideSnapshot?.logical.path : nil,
                          projectionOwned: owned, errorCode: receipts == nil ? AgentLibraryError.invalidReceipt.code : nil,
                          linkDestination: link.destination, sharesCanonical: shares,
-                         contentDigest: snapshot.data.map(AgentLibraryFiles.digest))
+                         contentDigest: snapshot.data.map(AgentLibraryFiles.digest), aliases: aliases)
         } catch {
             // Refused for reading, but the link and where it leads are still
             // shown, so a link into an unmanaged source is visible as one.
@@ -143,7 +153,7 @@ extension AgentLibraryService {
                          revision: "unavailable", status: Self.status(error),
                          isSymlink: link.destination != nil, isCanonical: id == "canonical", overridePath: nil,
                          projectionOwned: false, errorCode: Self.code(error),
-                         linkDestination: link.destination, sharesCanonical: shares)
+                         linkDestination: link.destination, sharesCanonical: shares, aliases: aliases)
         }
     }
     func instructionReceipts() throws -> [String: AgentInstructionProjectionReceipt] {

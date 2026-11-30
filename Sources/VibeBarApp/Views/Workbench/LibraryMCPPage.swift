@@ -27,6 +27,7 @@ struct LibraryMCPPage: View {
         .libraryResourceChrome(model: model)
         .task {
             model.message = nil
+            await model.reconcileOnAppear()
             await model.refresh(.mcp)
             await model.refresh(.provided)
         }
