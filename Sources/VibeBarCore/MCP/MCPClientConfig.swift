@@ -54,6 +54,9 @@ public enum MCPClientConfig {
     public static let geminiConfigPath = "~/.gemini/settings.json"
 
     /// `~/.gemini/config/mcp_config.json`, same `mcpServers` shape as Cursor.
+    /// Antigravity refuses dotted tool names; the bridge recognises it from
+    /// `initialize` and lists `quota_get` instead (`MCPToolNaming`), so the
+    /// entry stays identical to every other client's.
     public static func antigravityJSON(executablePath: String = canonicalExecutablePath) -> String {
         cursorJSON(executablePath: executablePath)
     }

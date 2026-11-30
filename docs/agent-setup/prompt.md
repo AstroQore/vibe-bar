@@ -149,6 +149,11 @@ key into its `mcpServers` object:
 }
 ```
 
+Antigravity only enables a tool whose name is letters, digits, `_` and `-`.
+Vibe Bar recognises it when it connects and lists its tools as `quota_get`,
+`usage_summary` and so on, so this entry needs nothing more than the other
+clients' entries.
+
 ### 2.6 Any other stdio MCP client
 
 Register a stdio server whose command is `VIBEBAR_BIN` with the single
@@ -190,7 +195,8 @@ Vibe Bar is not running (socket ~/.vibebar/mcp.sock not found). Launch "Vibe Bar
 then the app is not running — go back to §0.3.
 
 Then verify through the client itself: list your MCP tools, confirm
-`vibebar` appears with `quota.get` among them, and call `quota.get` **once**.
+`vibebar` appears with `quota.get` among them (Antigravity and `agy` show it as
+`quota_get`, because they refuse a dot in a tool name), and call it **once**.
 Report the user's actual remaining quota back to them as proof it worked.
 
 ---
