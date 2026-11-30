@@ -325,6 +325,10 @@ struct SkillListRow: View, Equatable {
     let updateState: SkillUpdateState?
     let isBusy: Bool
     let actions: SkillRowActions
+    /// Taken when the page builds the row. Badges, menu items and tooltips
+    /// are all localized strings derived in `body`, so a language change
+    /// with no data change must still fail the comparison (`LanguageStamp`).
+    private let language = LanguageStamp.current
 
     @State private var isHovering = false
     @State private var showingWiring = false
@@ -334,6 +338,7 @@ struct SkillListRow: View, Equatable {
             && lhs.updateState == rhs.updateState
             && lhs.isBusy == rhs.isBusy
             && lhs.density == rhs.density
+            && lhs.language == rhs.language
     }
 
     private var isMissing: Bool { skill.sharedDirectoryMissing }
