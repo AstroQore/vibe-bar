@@ -92,7 +92,9 @@ public struct ModelInsightSettings: Codable, Equatable, Sendable {
     /// Whether the application behind `purpose` is switched on.
     public func isEnabled(_ purpose: InsightPurpose) -> Bool {
         switch purpose {
-        case .sessionStatus: sessionStatusEnabled
+        // Turn-end notifications are decided by the same status judgement,
+        // so either switch enables the purpose (data class and cap still apply).
+        case .sessionStatus: sessionStatusEnabled || turnEndNotificationsEnabled
         case .workCategory: workCategoriesEnabled
         case .skillOverlap: skillDiagnosticsEnabled
         case .projectAttribution: projectAttributionEnabled
