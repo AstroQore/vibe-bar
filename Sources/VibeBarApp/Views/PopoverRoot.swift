@@ -2784,6 +2784,24 @@ struct ProviderBucketRow: View {
             } else if let pace {
                 UsagePaceRow(pace: pace, now: now, fontSize: density.resetCountdownFontSize)
             }
+            // The provider page's whole-window estimate, one secondary line,
+            // only where the estimate is reliable — the same dictionary read
+            // and the same words as the provider card.
+            if bucket.hasPercentage,
+               let capacity = QuotaCapacityCaption.text(
+                   environment: environment,
+                   accountId: accountId ?? environment.account(for: tool)?.id,
+                   bucketId: bucket.id
+               ) {
+                Text(capacity)
+                    .font(.system(size: max(8, density.resetCountdownFontSize - 1)))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .minimumScaleFactor(0.85)
+                    .padding(.top, -2)
+                    .help(L10n.Quota.Capacity.help)
+            }
         }
     }
 
