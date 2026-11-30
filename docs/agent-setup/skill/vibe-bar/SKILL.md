@@ -28,6 +28,11 @@ directories Vibe Bar manages.
 If the `vibebar` tools are not available, the app is not running or the server
 is switched off in Settings → MCP Server. Say so; do not guess numbers.
 
+Tool names are written here as `quota.get`. A client that does not accept a
+dot in a tool name (Antigravity, the `agy` CLI) is shown the same tools as
+`quota_get`, `usage_summary`, `memory_search` and so on; the server accepts
+either spelling from anyone, so call whichever your tool list shows.
+
 ## Two naming axes — get this right first
 
 This is the single most common way to answer wrongly.
