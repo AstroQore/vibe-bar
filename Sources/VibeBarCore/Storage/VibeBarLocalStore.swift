@@ -42,6 +42,13 @@ public enum VibeBarLocalStore {
     public static var chatGPTChatLearningURL: URL { baseDirectory.appendingPathComponent("chatgpt_chat_learning.json") }
     public static var chatGPTChatHistoryURL: URL { baseDirectory.appendingPathComponent("chatgpt_chat_history.json") }
 
+    /// The last good daily Codex usage breakdown per account
+    /// (`CodexUsageBreakdownStore`): chatgpt.com's analytics numbers and
+    /// enum keys, no credential, email or account id.
+    public static var codexUsageBreakdownURL: URL {
+        baseDirectory.appendingPathComponent("codex_usage_breakdown.json")
+    }
+
     public static var openAIWebViewCookieURL: URL {
         baseDirectory
             .appendingPathComponent("cookies", isDirectory: true)

@@ -21,6 +21,12 @@ builds that directory from a maintainer's live ``~/.vibebar`` store:
   and two dozen public skills linked into every managed harness directory,
   and a set of MCP servers in the agents' own config files (stdio and HTTP,
   shared and differing, one unreadable file, one plugin-provided server).
+* A memory vault is **fabricated** and bound: an Obsidian registry entry
+  and a format 2 vault under ``Documents/Memory Vault`` with a dozen hubs
+  and their notes, a segregated ``company`` domain of placeholder notes and
+  cold ``archive/`` and ``agents/`` folders, for the Workbench's Memory page.
+  ``--memory-only`` builds just that (and a minimal settings file) without
+  reading any source store.
 * Devin's and Mistral Vibe's quota caches, cost snapshots and cached
   status pages (and Muse Code's status, and Muse's quota) are fabricated when the source store
   has none yet, so their pages have something to show before the
@@ -262,6 +268,7 @@ class Builder:
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_text(self.rewrite_text(src.read_text()))
         self.fabricate_new_provider_quotas()
+        self.fabricate_codex_usage_breakdown()
 
     def fabricate_new_provider_quotas(self) -> None:
         """Devin, Mistral Vibe and Muse caches, shaped as their adapters write
@@ -305,6 +312,65 @@ class Builder:
             made.append(quota["tool"])
         if made:
             self.report.append("fabricated quotas: " + ", ".join(made))
+
+    # Shares of the Codex usage split chatgpt.com's Usage › Analytics reports,
+    # as `CodexUsageBreakdownSummarizer` folds them (feature, surface, model).
+    CODEX_BREAKDOWN = {
+        "features": [("Chats", ["user"], 0.58), ("Subagents", ["subagent"], 0.21),
+                     ("Automations", ["automation"], 0.09), ("GitHub code review", ["codex_web_code_review"], 0.07),
+                     ("Other", ["thread_title", "memory_consolidation"], 0.05)],
+        "surfaces": [("Desktop app", ["desktop_app"], 0.52), ("CLI", ["cli"], 0.27),
+                     ("IDE extensions", ["vscode"], 0.12), ("GitHub code review", ["github_code_review"], 0.09)],
+        "models": [("gpt-5.5", ["gpt-5.5/standard"], 0.71), ("gpt-5.5 · fast", ["gpt-5.5/fast"], 0.18),
+                   ("gpt-5.5-mini", ["gpt-5.5-mini/standard"], 0.11)],
+    }
+
+    def fabricate_codex_usage_breakdown(self) -> None:
+        """Give the demo ChatGPT Agentic account the daily usage split the
+        quota adapter attaches (`AccountQuota.usageBreakdown`) and the surface
+        shares it puts on the weekly bucket, for a source store that has none."""
+        path = self.output / "quotas" / quota_cache_name(DEMO_CODEX_ACCOUNT_ID)
+        if not path.is_file():
+            return
+        quota = read_json(path)
+        inner = quota.get("quota") or quota
+        if inner.get("usageBreakdown"):
+            return
+        weekly = next((b for b in inner.get("buckets", []) if b.get("id") == "weekly"), None)
+        today = self.now.astimezone(dt.timezone.utc).date()
+
+        def rows(kind: str, total: float) -> list[dict]:
+            return [{"label": label, "value": round(total * share, 2), "fraction": share, "members": members}
+                    for label, members, share in self.CODEX_BREAKDOWN[kind]]
+
+        def period(kind: str, first: dt.date, total: float, credits: float, **extra: object) -> dict:
+            value = {"kind": kind, "firstDay": first.isoformat(), "lastDay": today.isoformat(),
+                     "dayCount": (today - first).days + 1, "total": total,
+                     "features": rows("features", total), "surfaces": rows("surfaces", total),
+                     "models": rows("models", credits), "modelUnits": "credits"}
+            value.update(extra)
+            return value
+
+        breakdown = {
+            "units": "percent",
+            "fetchedAt": ref_seconds(self.now - dt.timedelta(minutes=6)),
+            "isStale": False,
+            "last7Days": period("lastDays", today - dt.timedelta(days=6), 61.0, 4200.0),
+            "last30Days": period("lastDays", today - dt.timedelta(days=29), 214.0, 15100.0),
+        }
+        if weekly and weekly.get("resetAt") is not None and weekly.get("rawWindowSeconds") and not weekly.get("notStarted"):
+            start_ref = float(weekly["resetAt"]) - float(weekly["rawWindowSeconds"])
+            start = dt.datetime.fromtimestamp(start_ref + REFERENCE_EPOCH, dt.timezone.utc)
+            if start <= self.now:
+                used = float(weekly.get("usedPercent", 0))
+                breakdown["currentWindow"] = period("currentWindow", start.date(), max(used, 1.0), 3800.0,
+                                                    bucketId="weekly", windowStart=start_ref)
+                if used > 0:
+                    weekly["shares"] = [{"label": label, "usedPercent": round(used * share, 3)}
+                                        for label, _, share in self.CODEX_BREAKDOWN["surfaces"]]
+        inner["usageBreakdown"] = breakdown
+        write_json(path, quota)
+        self.report.append("fabricated Codex usage breakdown")
 
     def build_timelines(self) -> None:
         cutoff = ref_seconds(self.now - dt.timedelta(days=self.days))
@@ -530,6 +596,8 @@ class Builder:
         for live_id in settings.get("remoteCostIncludedMachineIDs", []):
             machine_ids.append(self.rewrite_text(json.dumps(live_id)).strip('"'))
         settings["remoteCostIncludedMachineIDs"] = machine_ids
+
+        settings["memory"] = memory_settings(self.output_home)
 
         mini = settings.setdefault("miniWindow", {})
         mini["wasOpen"] = False
@@ -882,11 +950,288 @@ class Builder:
         self.build_sessions()
         self.build_skills()
         self.build_mcp()
+        self.report.append(build_memory_vault(self.output_home, self.now, self.random))
         (self.output_home / MARKER_FILE).write_text(
             "Vibe Bar demo home. Generated by Scripts/demo_home.py; safe to delete.\n"
             "Point the app at it with VIBEBAR_DEMO_HOME=<this directory>.\n"
             "This file is the marker that lets the script wipe and rebuild the tree.\n"
         )
+
+
+# ---------------------------------------------------------------------------
+# Fabricated memory vault
+# ---------------------------------------------------------------------------
+
+DEMO_VAULT_ID = "4f1c2b9a7d3e6a10"
+DEMO_VAULT_DIR = Path("Documents") / "Memory Vault"
+CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+
+def demo_vault_path(home: Path) -> Path:
+    return home / DEMO_VAULT_DIR
+
+
+def memory_settings(home: Path) -> dict:
+    """`AppSettings.memory`: the demo vault bound, tools as they ship."""
+    return {
+        "binding": {"vaultID": DEMO_VAULT_ID, "path": str(demo_vault_path(home))},
+        "allowWriteTools": True,
+        "dailyBrief": True,
+    }
+
+
+def _ulid(rng: random.Random) -> str:
+    return "01J" + "".join(rng.choice(CROCKFORD) for _ in range(23))
+
+
+# (slug, title, scope prefix, lead)
+MEMORY_HUBS = [
+    ("storefront-web", "Storefront Web", "project", "Customer-facing shop front: Next.js app, edge-cached."),
+    ("ingest-pipeline", "Ingest Pipeline", "project", "Batch and streaming ingestion into the warehouse."),
+    ("ops-runbook", "Ops Runbook", "project", "Shared operational procedures for the on-call rotation."),
+    ("mobile-client", "Mobile Client", "project", "The iOS and Android client sharing one Kotlin core."),
+    ("design-tokens", "Design Tokens", "project", "Colour, type and spacing tokens published to every app."),
+    ("vibe-bar", "Vibe Bar", "project", "Menu-bar app for agent quota, cost and sessions."),
+    ("build-mac", "Build Mac", "host", "The shared Apple-silicon build machine in the office rack."),
+    ("edge-relay", "Edge Relay", "host", "Small VPS that relays webhooks into the private network."),
+    ("object-store", "Object Store", "service", "S3-compatible bucket storage for artifacts and backups."),
+    ("claude-code", "Claude Code", "harness", "How the team runs Claude Code: permissions, hooks, skills."),
+    ("codex", "Codex", "harness", "Codex CLI conventions and the shared configuration."),
+]
+
+# hub slug → [(kind, title, status, volatility, source, pinned)]
+MEMORY_NOTES = {
+    "storefront-web": [
+        ("decision", "Use ISR for product pages instead of full SSR", "active", "stable", "verified", True),
+        ("runbook", "Roll back a bad storefront deploy", "active", "slow", "verified", False),
+        ("incident", "Checkout 502s after CDN config change", "active", "stable", "verified", False),
+        ("fact", "Image CDN caps transforms at 4096 px", "active", "volatile", "verified", False),
+        ("workstream", "Migrate cart to server actions", "active", "slow", "user-stated", False),
+        ("decision", "Keep the cart in local storage", "superseded", "stable", "inferred", False),
+        ("fact", "Preview deploys expire after 30 days", "candidate", "volatile", "unverified", False),
+    ],
+    "ingest-pipeline": [
+        ("runbook", "Backfill a missed partition", "active", "slow", "verified", False),
+        ("fact", "Warehouse loads run hourly at :15", "active", "volatile", "verified", False),
+        ("decision", "Parquet over Avro for the landing zone", "active", "stable", "verified", False),
+        ("incident", "Duplicate rows after a retried batch", "active", "stable", "verified", False),
+        ("reference", "Schema registry subjects and owners", "active", "slow", "user-stated", False),
+        ("capability", "The loader can replay a day from object storage", "active", "slow", "verified", False),
+    ],
+    "ops-runbook": [
+        ("runbook", "Rotate the shared deploy key", "active", "slow", "verified", True),
+        ("runbook", "Page the secondary when the primary is silent", "active", "stable", "user-stated", False),
+        ("preference", "Write incident notes in the past tense", "active", "stable", "user-stated", False),
+        ("fact", "Status page updates need two approvers", "active", "slow", "verified", False),
+    ],
+    "mobile-client": [
+        ("decision", "Ship the shared core as a Kotlin Multiplatform module", "active", "stable", "verified", False),
+        ("fact", "TestFlight builds need a new build number per upload", "active", "stable", "verified", False),
+        ("workstream", "Offline mode for the order history", "active", "slow", "user-stated", False),
+        ("incident", "Push tokens lost after the 4.2 migration", "archived", "stable", "verified", False),
+        ("fact", "Minimum supported iOS is the last two majors", "candidate", "slow", "inferred", False),
+    ],
+    "design-tokens": [
+        ("decision", "Tokens are the source of truth, not the Figma file", "active", "stable", "user-stated", False),
+        ("reference", "Token naming: role-scale-state", "active", "stable", "verified", False),
+        ("runbook", "Publish a token release to every app", "active", "slow", "verified", False),
+    ],
+    "vibe-bar": [
+        ("decision", "Read-only browse view for the memory page", "active", "stable", "user-stated", False),
+        ("runbook", "Capture README screenshots from demo mode", "active", "slow", "verified", True),
+        ("fact", "Session index refresh runs on a budget", "active", "slow", "verified", False),
+        ("workstream", "Agent library parity", "active", "slow", "user-stated", False),
+        ("fact", "Build output is .build/Vibe Bar.app", "active", "stable", "verified", False),
+        ("decision", "Unsandboxed, every home path through one helper", "active", "stable", "verified", False),
+        ("incident", "Menu-bar icon hidden by a stale allow-list entry", "active", "stable", "verified", False),
+        ("fact", "Quota polling cadence is five minutes", "active", "volatile", "verified", False),
+    ],
+    "build-mac": [
+        ("fact", "Xcode 26 is the default toolchain", "active", "volatile", "verified", False),
+        ("runbook", "Free disk space on the build Mac", "active", "slow", "verified", False),
+        ("fact", "Runner keeps 3 derived-data caches", "active", "slow", "inferred", False),
+    ],
+    "edge-relay": [
+        ("fact", "Relay listens on 443 only", "active", "volatile", "verified", False),
+        ("runbook", "Renew the relay certificate", "active", "slow", "verified", False),
+    ],
+    "object-store": [
+        ("fact", "Lifecycle rule deletes CI artifacts after 14 days", "active", "volatile", "verified", False),
+        ("decision", "Separate buckets for backups and artifacts", "active", "stable", "verified", False),
+    ],
+    "claude-code": [
+        ("preference", "Reply in the language the user wrote in", "active", "stable", "user-stated", True),
+        ("capability", "Skills load from ~/.agents/skills", "active", "slow", "verified", False),
+        ("fact", "Auto mode asks before network writes", "active", "volatile", "verified", False),
+    ],
+    "codex": [
+        ("fact", "Codex reads AGENTS.md from the repo root", "active", "slow", "verified", False),
+        ("preference", "Run the tests before claiming a fix", "active", "stable", "user-stated", False),
+    ],
+}
+
+MEMORY_GLOBAL_NOTES = [
+    ("preference", "Commit subjects are imperative and under 70 characters", "active", "stable", "user-stated"),
+    ("preference", "Prefer worktrees for any non-trivial change", "active", "stable", "user-stated"),
+    ("fact", "Team calendar uses the Asia/Shanghai time zone", "active", "stable", "verified"),
+    ("reference", "Where the shared design docs live", "active", "slow", "user-stated"),
+    ("fact", "Weekly review happens on Thursdays", "candidate", "volatile", "unverified"),
+    ("decision", "One vault for every agent's memory", "active", "stable", "user-stated"),
+]
+
+MEMORY_DOMAIN = {
+    "example-portal": ("Example Portal (sample)", [
+        ("fact", "Sample: portal release window is Tuesday", "active", "volatile", "verified"),
+        ("runbook", "Sample: reset a demo tenant", "active", "slow", "verified"),
+        ("decision", "Sample: tenants are isolated per schema", "active", "stable", "user-stated"),
+        ("reference", "Sample: placeholder contact list", "active", "slow", "user-stated"),
+    ]),
+    "example-billing": ("Example Billing (sample)", [
+        ("fact", "Sample: invoices close on the last business day", "active", "slow", "verified"),
+        ("incident", "Sample: duplicated invoice e-mail", "active", "stable", "verified"),
+        ("workstream", "Sample: usage-based pricing pilot", "candidate", "slow", "inferred"),
+    ]),
+}
+
+
+def _memory_note(
+    rng: random.Random, kind: str, title: str, status: str, scope: str, entities: list[str],
+    updated: dt.datetime, volatility: str = "stable", source: str = "verified",
+    pinned: bool = False, body: str | None = None,
+) -> str:
+    stamp = updated.replace(microsecond=0).isoformat()
+    lines = [
+        "---",
+        f"id: {_ulid(rng)}",
+        f"kind: {kind}",
+        f"title: {json.dumps(title, ensure_ascii=False)}",
+        f"status: {status}",
+        f"scope: {scope}",
+    ]
+    if entities:
+        lines.append("entities: [" + ", ".join(f'"[[{e}]]"' for e in entities) + "]")
+    lines += [
+        "origin: agent" if kind != "preference" else "origin: user",
+        "author: demo",
+        f"created: {(updated - dt.timedelta(days=rng.randint(0, 40))).replace(microsecond=0).isoformat()}",
+        f"updated: {stamp}",
+        f"verified: {updated.date().isoformat()}",
+        f"volatility: {volatility}",
+        "confidence: high",
+        f"source: {source}",
+    ]
+    if status == "superseded":
+        lines.append('superseded_by: ["demo-replacement"]')
+    if pinned:
+        lines.append("pinned: true")
+    lines.append("---")
+    text = body or (
+        f"# {title}\n\n"
+        "A fabricated note for Vibe Bar's demo mode. It reads like a real memory "
+        "entry so the Workbench has something to show, and refers to nothing real.\n\n"
+        "## Why\n\nWritten by `Scripts/demo_home.py`.\n"
+    )
+    return "\n".join(lines) + "\n" + text
+
+
+def build_memory_vault(home: Path, now: dt.datetime, rng: random.Random) -> str:
+    """A format 2 vault inside the demo home, registered with Obsidian there
+    and bound in settings (`memory_settings`). Every note is fabricated."""
+    vault = demo_vault_path(home)
+    count = 0
+
+    def write(relative: str, text: str) -> None:
+        nonlocal count
+        path = vault / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        if relative.endswith(".md"):
+            count += 1
+
+    def ago(days: float) -> dt.datetime:
+        return now - dt.timedelta(days=days, minutes=rng.randint(0, 600))
+
+    write("_system/memory.json", json.dumps({
+        "format": 2,
+        "restricted": ["company"],
+        "cold": ["archive", "agents"],
+        "timezone": "Asia/Shanghai",
+        "brief": {"maxChars": 4000},
+        # Another Mac generates: the demo app never writes the brief or hub
+        # blocks into this vault.
+        "generator": "demo-other-mac",
+    }, indent=2) + "\n")
+
+    for index, (slug, title, prefix, lead) in enumerate(MEMORY_HUBS):
+        body = (
+            f"# {title}\n\n{lead}\n\n<!-- vibebar:begin state -->\n"
+            "Current state: steady; see the linked notes.\n<!-- vibebar:end -->\n"
+        )
+        write(f"hubs/{slug}.md", _memory_note(
+            rng, "hub", title, "active", f"{prefix}:{slug}", [slug], ago(index * 2.5 + 1), body=body,
+        ))
+        for n, (kind, note_title, status, volatility, source, pinned) in enumerate(MEMORY_NOTES.get(slug, [])):
+            # A volatile note verified long ago reads as stale.
+            days = rng.uniform(0.5, 30) if volatility != "volatile" or n % 2 else rng.uniform(35, 80)
+            name = f"notes/2026/{slug}-{n:02d}.md"
+            write(name, _memory_note(
+                rng, kind, note_title, status, f"{prefix}:{slug}", [slug], ago(days),
+                volatility=volatility, source=source, pinned=pinned,
+            ))
+    write("user/preferences.md", _memory_note(
+        rng, "hub", "User preferences", "active", "global", [], ago(3),
+        body="# User preferences\n\nStanding preferences every agent reads first.\n",
+    ))
+    for n, (kind, title, status, volatility, source) in enumerate(MEMORY_GLOBAL_NOTES):
+        write(f"notes/2026/global-{n:02d}.md", _memory_note(
+            rng, kind, title, status, "global", [], ago(rng.uniform(1, 60)), volatility=volatility, source=source,
+        ))
+
+    for slug, (title, notes) in MEMORY_DOMAIN.items():
+        write(f"company/hubs/{slug}.md", _memory_note(
+            rng, "hub", title, "active", f"project:{slug}", [slug], ago(rng.uniform(2, 20)),
+            body=f"# {title}\n\nPlaceholder hub of the segregated demo domain.\n",
+        ))
+        for n, (kind, note_title, status, volatility, source) in enumerate(notes):
+            write(f"company/notes/{slug}-{n:02d}.md", _memory_note(
+                rng, kind, note_title, status, f"project:{slug}", [slug], ago(rng.uniform(1, 40)),
+                volatility=volatility, source=source,
+            ))
+
+    for n in range(18):
+        write(f"archive/2025-imports/import-{n:02d}.md", _memory_note(
+            rng, ["fact", "decision", "runbook", "reference"][n % 4], f"Imported note {n + 1} from the old wiki",
+            "archived", "global", [], ago(200 + n * 6),
+        ))
+    for n in range(9):
+        write(f"agents/legacy-auto-memory/entry-{n:02d}.md", _memory_note(
+            rng, "fact", f"Legacy agent memory entry {n + 1}", "archived", "global", [], ago(150 + n * 9),
+        ))
+
+    registry = home / "Library" / "Application Support" / "obsidian" / "obsidian.json"
+    write_json(registry, {"vaults": {DEMO_VAULT_ID: {
+        "path": str(vault), "ts": int(now.timestamp() * 1000), "open": True,
+    }}})
+    return f"memory vault: {count} notes at {vault}"
+
+
+def build_memory_only(output_home: Path, now: dt.datetime, seed: int) -> str:
+    """A demo home holding only the memory vault and the settings that bind
+    it: nothing is read from any source store."""
+    store = output_home / ".vibebar"
+    store.mkdir(parents=True, exist_ok=True)
+    os.chmod(store, 0o700)
+    write_json(store / "settings.json", {
+        "launchAtLogin": False,
+        "mockEnabled": False,
+        "updateChannel": "main",
+        "memory": memory_settings(output_home),
+    })
+    line = build_memory_vault(output_home, now, random.Random(seed))
+    (output_home / MARKER_FILE).write_text(
+        "Vibe Bar demo home (memory only). Generated by Scripts/demo_home.py; safe to delete.\n"
+    )
+    return line
 
 
 # ---------------------------------------------------------------------------
@@ -1636,13 +1981,18 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--days", type=int, default=45, help="how much history to keep (default: 45)")
     parser.add_argument("--seed", type=int, default=7, help="random seed for the fabricated parts")
     parser.add_argument("--keep", action="store_true", help="do not wipe an existing output directory first")
+    parser.add_argument(
+        "--memory-only",
+        action="store_true",
+        help="build only the fabricated memory vault and its binding; read no source store",
+    )
     args = parser.parse_args(argv)
 
     source_home = Path(args.source).expanduser().resolve()
     output_home = Path(args.output).expanduser().resolve()
     if output_home == source_home or source_home in output_home.parents and output_home.name == ".vibebar":
         fail("output must not be the source home")
-    if not (source_home / ".vibebar").is_dir():
+    if not args.memory_only and not (source_home / ".vibebar").is_dir():
         fail(f"no .vibebar store under {source_home}")
     if output_home.exists() and not args.keep:
         # Only a tree this script built carries the marker. Anything else —
@@ -1655,6 +2005,11 @@ def main(argv: list[str]) -> int:
     os.chmod(output_home, 0o700)
 
     now = dt.datetime.now(dt.timezone.utc).astimezone()
+    if args.memory_only:
+        log(build_memory_only(output_home, now, args.seed))
+        log(f"demo home ready: {output_home}")
+        log(f"  VIBEBAR_DEMO_HOME={output_home}")
+        return 0
     builder = Builder(source_home, output_home, args.days, now, args.seed)
     builder.build()
     for line in builder.report:

@@ -302,3 +302,128 @@ private struct FlowLegend: Layout {
         }
     }
 }
+
+/// The ChatGPT Agentic page's Codex usage split, under the weekly row: what
+/// chatgpt.com's Usage › Analytics reports per calendar day, summed over the
+/// weekly window's days so far (or the last seven days when the window is
+/// not known), as shares of what was used — by feature, by model and, when
+/// the bucket's own "Used by product" table is not already drawn above, by
+/// surface. Every row comes precomputed from `QuotaUsageBreakdown`; the view
+/// only folds long lists and picks colours.
+struct CodexUsageBreakdownSection: View {
+    let breakdown: QuotaUsageBreakdown
+    /// False when the bucket's share table above already lists the surfaces.
+    let showsSurfaces: Bool
+    let fontSize: CGFloat
+    let now: Date
+
+    static let rowLimit = 6
+
+    var body: some View {
+        if let period = breakdown.displayPeriod {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(caption(for: period))
+                    .font(.system(size: max(8, fontSize - 1)))
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if showsSurfaces {
+                    QuotaShareFractionTable(title: L10n.Quota.UsedByProduct.title,
+                                            rows: QuotaUsageBreakdown.folded(period.surfaces, limit: Self.rowLimit),
+                                            fontSize: fontSize)
+                }
+                QuotaShareFractionTable(title: L10n.Workbench.Sessions.Fact.source,
+                                        rows: QuotaUsageBreakdown.folded(period.features, limit: Self.rowLimit),
+                                        fontSize: fontSize)
+                QuotaShareFractionTable(title: L10n.Workbench.Usage.Speed.byModel,
+                                        rows: QuotaUsageBreakdown.folded(period.models, limit: Self.rowLimit),
+                                        fontSize: fontSize)
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    /// "Daily · Nov 24 – Nov 30", plus the stale age when this is a kept copy.
+    private func caption(for period: QuotaUsageBreakdown.Period) -> String {
+        let kind = period.kind == .currentWindow ? L10n.Usage.Trend.granularityDaily : L10n.Cost.Timeframe.week
+        var parts = [kind, Self.dayRange(period)]
+        if breakdown.isStale {
+            parts.append(L10n.Quota.Freshness.staleUpdatedAgo(
+                age: QuotaFreshnessLabel.compactAge(max(0, now.timeIntervalSince(breakdown.fetchedAt)))))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    static func dayRange(_ period: QuotaUsageBreakdown.Period) -> String {
+        CodexUsageBreakdownSummarizer.displayRange(firstDay: period.firstDay, lastDay: period.lastDay)
+    }
+}
+
+/// One dimension of a usage split as a small table: a dot and name per row
+/// and its share of what was used, with a bar — `QuotaShareTable`'s Share
+/// column on its own, for splits that have no window points.
+struct QuotaShareFractionTable: View {
+    let title: String
+    let rows: [QuotaUsageBreakdown.Row]
+    let fontSize: CGFloat
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        if !rows.isEmpty {
+            let colors = Self.colors(for: rows, scheme: colorScheme)
+            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 4) {
+                GridRow {
+                    Text(title)
+                        .font(.system(size: max(8, fontSize - 2), weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                        .textCase(.uppercase)
+                        .tracking(0.4)
+                        .lineLimit(1)
+                        .gridCellColumns(2)
+                }
+                ForEach(Array(rows.enumerated()), id: \.element.label) { index, row in
+                    GridRow(alignment: .firstTextBaseline) {
+                        HStack(spacing: 5) {
+                            Circle().fill(colors[index]).frame(width: 6, height: 6)
+                            Text(row.label)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .help(row.members.joined(separator: ", "))
+                        HStack(spacing: 5) {
+                            bar(fraction: row.fraction, color: colors[index])
+                            Text(QuotaShareTable.percentOfUsed(row.fraction))
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                                .frame(minWidth: fontSize * 2.4, alignment: .trailing)
+                        }
+                    }
+                    .font(.system(size: fontSize))
+                    .accessibilityElement(children: .combine)
+                }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(title)
+        }
+    }
+
+    /// The share palette, by label, as the bucket's own split picks it.
+    static func colors(for rows: [QuotaUsageBreakdown.Row], scheme: ColorScheme) -> [Color] {
+        let shareRows = rows.map { QuotaShareBreakdown.Row(label: $0.label, points: 0, fraction: $0.fraction) }
+        return QuotaShareColors.colors(for: shareRows, scheme: scheme)
+    }
+
+    private func bar(fraction: Double, color: Color) -> some View {
+        let width: CGFloat = 40
+        return ZStack(alignment: .leading) {
+            Capsule(style: .continuous).fill(Color.primary.opacity(0.08))
+            Capsule(style: .continuous)
+                .fill(color)
+                .frame(width: max(2, width * CGFloat(max(0, min(1, fraction)))))
+        }
+        .frame(width: width, height: 4)
+        .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 1 }
+        .accessibilityHidden(true)
+    }
+}

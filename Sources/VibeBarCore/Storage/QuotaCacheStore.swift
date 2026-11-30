@@ -9,6 +9,25 @@ public enum QuotaCacheStore {
         var chatGPTChat: ChatGPTChatSummary?
         var resetCredits: ResetCredits?
         var ollamaCredits: OllamaCreditUsage?
+        /// The daily usage split (ChatGPT Agentic). Decoded leniently: a
+        /// copy this build cannot read is dropped, never the quota.
+        var usageBreakdown: QuotaUsageBreakdown?
+
+        private enum CodingKeys: String, CodingKey {
+            case tool, buckets, plan, queriedAt, chatGPTChat, resetCredits, ollamaCredits, usageBreakdown
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            tool = try c.decode(ToolType.self, forKey: .tool)
+            buckets = try c.decode([QuotaBucket].self, forKey: .buckets)
+            plan = try c.decodeIfPresent(String.self, forKey: .plan)
+            queriedAt = try c.decode(Date.self, forKey: .queriedAt)
+            chatGPTChat = try c.decodeIfPresent(ChatGPTChatSummary.self, forKey: .chatGPTChat)
+            resetCredits = try c.decodeIfPresent(ResetCredits.self, forKey: .resetCredits)
+            ollamaCredits = try c.decodeIfPresent(OllamaCreditUsage.self, forKey: .ollamaCredits)
+            usageBreakdown = (try? c.decodeIfPresent(QuotaUsageBreakdown.self, forKey: .usageBreakdown)) ?? nil
+        }
 
         init(_ quota: AccountQuota) {
             self.tool = quota.tool
@@ -18,6 +37,7 @@ public enum QuotaCacheStore {
             self.chatGPTChat = quota.chatGPTChat
             self.resetCredits = quota.resetCredits
             self.ollamaCredits = quota.ollamaCredits
+            self.usageBreakdown = quota.usageBreakdown
         }
 
         func quota(accountId: String) -> AccountQuota {
@@ -33,7 +53,8 @@ public enum QuotaCacheStore {
                     ProviderExtras(tool: .ollama, updatedAt: queriedAt, ollamaCredits: $0)
                 },
                 resetCredits: resetCredits,
-                chatGPTChat: chatGPTChat
+                chatGPTChat: chatGPTChat,
+                usageBreakdown: usageBreakdown
             )
         }
 

@@ -2517,6 +2517,42 @@ refill with exactly one credit inside — which is how cycles rebuilt from the
 retired hourly timeline, with no `resetDetails`, still get their receipt.
 See [docs/chatgpt-chat.md](docs/chatgpt-chat.md) for setup and review validation.
 
+**ChatGPT Agentic usage breakdown.** chatgpt.com's Usage › Analytics page reads
+`GET /backend-api/wham/usage/daily-token-usage-breakdown?start_date=…&end_date=…&group_by=day`
+(same host, bearer and headers as `/wham/usage`): per calendar day, `attribution`
+rows (`thread_source`, `turn_trigger`, `model`, `surface`, `value`),
+`product_surface_usage_values` and `models` (`model`, `speed`, `credits`), in the
+response's `units` (only `percent` seen). That percent is relative to the busiest
+day in the requested range (the peak day's totals are 100; checked against the
+live service on 2026-11-30), not a share of any quota window, so nothing reads
+the values as window points: they are weights, comparable only within one
+response. Ranges of 30 and 90 days are accepted.
+`CodexQuotaAdapter` asks `CodexUsageBreakdownStore` after the quota read, on the
+OAuth / CLI bearer path only (never a cookie); the store reads the last 30 UTC
+days at most every 20 minutes per account (and again when the UTC day turns),
+backs off 20 minutes after a failure, and keeps the last good copy in
+`~/.vibebar/codex_usage_breakdown.json` (`LastGoodStateFile`, keyed by a hash of
+the account id). A failure gives the kept copy marked `isStale` (also after two
+hours), or no breakdown — never zeros, never a failed quota. The read runs in
+the background with a 20-second overall deadline; the quota read waits for it at
+most 5 seconds and otherwise goes on with the kept copy, which the late answer
+updates for the next refresh. A cancelled or timed-out read writes nothing and
+starts the back-off. Model rows use one unit per period: credits when every day
+with usage lists them, else every day's attribution values.
+`CodexUsageBreakdownSummarizer` builds `AccountQuota.usageBreakdown`: the weekly
+window's period is every UTC day from the day the window began (`resetAt −
+window`) through today — day-granular, the first day can hold the previous
+window's tail — plus the last 7 and 30 days. Features fold `thread_source`
+(`CodexUsageGrouping`: Chats, Subagents, Automations, Computer history, GitHub
+code review, Unknown; every other source, known background jobs and new values
+alike, is Other, never dropped), surfaces fold `product_surface_usage_values`
+(IDEs into IDE extensions, `work_*` into ChatGPT Work), models are
+`<canonical id>[ · fast]` by credits. The weekly bucket's `shares` are the
+surface fractions × its own used percent, which is what the Overview legend and
+`QuotaShareTable` draw; the provider page adds `CodexUsageBreakdownSection` (by
+feature, by model) and MCP carries the whole summary as
+`accounts[].usageBreakdown`.
+
 ### 7.2 Localization
 
 Vibe Bar ships English and Simplified Chinese. **The strings live in one
