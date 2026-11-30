@@ -704,7 +704,7 @@ extension QuotaAlertNotifier {
         let status = await center.notificationSettings().authorizationStatus
         guard status == .authorized || status == .provisional else { return }
         let content = UNMutableNotificationContent()
-        content.title = SessionInsightStrings.notificationTitle(harness: summary.effectiveHarness.displayName, state: state)
+        content.title = SessionInsightLabels.notificationTitle(harness: summary.effectiveHarness.displayName, state: state)
         content.body = InsightText.excerpt(summary.title, limit: 120) ?? ""
         let request = UNNotificationRequest(
             identifier: "session-waiting." + SHA256.hash(data: Data(key.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined(),

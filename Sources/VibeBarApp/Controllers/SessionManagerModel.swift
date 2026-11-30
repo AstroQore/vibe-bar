@@ -134,8 +134,8 @@ final class SessionManagerModel: ObservableObject {
         var title: String {
             switch self {
             case let .named(name): name
-            case .noProject:       SessionPageStrings.projectNone
-            case .projectless:     SessionPageStrings.projectOutside
+            case .noProject:       L10n.Workbench.Sessions.Project.noFolder
+            case .projectless:     L10n.Workbench.Sessions.Project.outside
             }
         }
 
@@ -1784,13 +1784,13 @@ final class SessionManagerModel: ObservableObject {
         let failures = outcomes.filter { !$0.success }
         if failures.isEmpty {
             show(toast: trashed
-                ? SessionPageStrings.trashedToast(count: removed.count)
+                ? L10n.Workbench.Sessions.Toast.trashed(count: removed.count)
                 : L10n.Workbench.Sessions.Toast.deleted(count: removed.count))
         } else if let first = failures.first?.failureReason {
             show(toast: removed.isEmpty
                 ? first.message
                 : trashed
-                ? SessionPageStrings.trashedPartialToast(
+                ? L10n.Workbench.Sessions.Toast.trashedPartial(
                     trashed: removed.count,
                     kept: failures.count,
                     reason: first.message
@@ -1842,7 +1842,7 @@ final class SessionManagerModel: ObservableObject {
                 )
                 self.refreshIndex()
             case let .failure(error):
-                self.show(toast: SessionPageStrings.convertFailed(reason: SessionPageStrings.convertError(error)))
+                self.show(toast: L10n.Workbench.Sessions.Convert.failed(reason: SessionPageLabels.convertError(error)))
             }
         }
     }

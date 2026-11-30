@@ -9,18 +9,18 @@ struct MemorySettingsSection: View {
     @EnvironmentObject private var settingsStore: SettingsStore
 
     var body: some View {
-        SettingsSectionCard(title: MemoryStrings.settingsTitle, density: density) {
+        SettingsSectionCard(title: L10n.Settings.Memory.title, density: density) {
             if settingsStore.settings.memory.binding == nil {
-                Text(MemoryStrings.openPage).font(.caption).foregroundStyle(.secondary)
+                Text(L10n.Settings.Memory.openPage).font(.caption).foregroundStyle(.secondary)
             }
-            Toggle(MemoryStrings.allowWrite, isOn: $settingsStore.settings.memory.allowWriteTools)
+            Toggle(L10n.Settings.Memory.allowWrite, isOn: $settingsStore.settings.memory.allowWriteTools)
                 .toggleStyle(.switch)
                 .controlSize(.small)
-            Text(MemoryStrings.allowWriteDetail).font(.caption2).foregroundStyle(.secondary)
-            Toggle(MemoryStrings.dailyBrief, isOn: $settingsStore.settings.memory.dailyBrief)
+            Text(L10n.Settings.Memory.allowWriteDetail).font(.caption2).foregroundStyle(.secondary)
+            Toggle(L10n.Settings.Memory.dailyBrief, isOn: $settingsStore.settings.memory.dailyBrief)
                 .toggleStyle(.switch)
                 .controlSize(.small)
-            Text(MemoryStrings.dailyBriefDetail).font(.caption2).foregroundStyle(.secondary)
+            Text(L10n.Settings.Memory.dailyBriefDetail).font(.caption2).foregroundStyle(.secondary)
         }
     }
 }

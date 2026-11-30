@@ -1435,9 +1435,8 @@ capture against § 8 before committing it — a screenshot is source content.
   subagent folders, Gemini CLI's commands and Antigravity are not written:
   they could not be confirmed against the installed agents. Codex's retired
   `~/.codex/prompts/` is listed read-only. In the Workbench these share one
-  sidebar row, *Agents & commands* (`LibraryResourcesPage`); its strings wait
-  in `LibraryResourceCopy` (English and Simplified Chinese) until the
-  catalogue ships their keys.
+  sidebar row, *Agents & commands* (`LibraryResourcesPage`); its strings are
+  the catalogue's `workbench.library.*` keys.
 
   **Hooks** run shell commands an agent starts on its own, so their write
   path is the narrowest in the Library. The only files are

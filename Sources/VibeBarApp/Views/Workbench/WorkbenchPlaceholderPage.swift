@@ -36,7 +36,7 @@ struct WorkbenchPlaceholderPage: View {
         case .skillsManager, .libraryMCP, .libraryInstructions, .libraryResources:
             L10n.Workbench.Placeholder.skillsManager
         case .libraryMemory:
-            MemoryStrings.subtitle
+            L10n.Workbench.Memory.subtitle
         case .settings:
             L10n.Workbench.Placeholder.settings
         }

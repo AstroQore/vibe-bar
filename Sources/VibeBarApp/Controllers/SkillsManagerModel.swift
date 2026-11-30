@@ -469,7 +469,7 @@ final class SkillsManagerModel: ObservableObject {
             await syncUpdateCheck(force: true)
             switch SkillUpdateCheckSummary(states: states) {
             case .rateLimited:
-                toast = SkillUpdateStrings.rateLimited
+                toast = L10n.Workbench.Skills.Toast.rateLimited
             case let .updatesAvailable(count):
                 toast = L10n.Workbench.Skills.Toast.updatesAvailable(count: count)
             case let .inconclusive(unavailable, baselineUnknown):
@@ -478,8 +478,8 @@ final class SkillsManagerModel: ObservableObject {
                 // baseline is unknown is just as unproven as one that could
                 // not be reached.
                 toast = baselineUnknown == 0
-                    ? SkillUpdateStrings.checkIncomplete(count: unavailable)
-                    : SkillUpdateStrings.checkInconclusive(
+                    ? L10n.Workbench.Skills.Toast.checkIncomplete(count: unavailable)
+                    : SkillUpdateLabels.checkInconclusive(
                         unavailable: unavailable,
                         baselineUnknown: baselineUnknown
                     )
@@ -518,7 +518,7 @@ final class SkillsManagerModel: ObservableObject {
             bulkSkillIDs.formUnion(reserved)
             defer { bulkSkillIDs.subtract(reserved) }
             let result = await service.updateAllWithoutLocalChanges(only: reserved)
-            toast = SkillUpdateStrings.bulkUpdated(
+            toast = SkillUpdateLabels.bulkUpdated(
                 updated: result.updated.count,
                 skipped: result.skippedForLocalChanges.count,
                 failed: result.failed.count
@@ -553,7 +553,7 @@ final class SkillsManagerModel: ObservableObject {
                 let updated = try await service.update(id)
                 toast = L10n.Workbench.Skills.Toast.updated(skill: updated.name)
             } catch SkillError.localChangesWouldBeOverwritten {
-                toast = SkillUpdateStrings.updateNeedsConfirmation(skill: skill.name)
+                toast = L10n.Workbench.Skills.Toast.updateNeedsConfirmation(skill: skill.name)
                 pendingUpdateConfirmation = skill
             }
         }

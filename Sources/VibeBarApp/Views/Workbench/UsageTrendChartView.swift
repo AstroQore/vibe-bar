@@ -74,7 +74,7 @@ enum UsageTrendSplit: String, CaseIterable, Identifiable {
 
     func title(for metric: UsageTrendMetric) -> String {
         switch self {
-        case .flow: metric == .tokens ? L10n.Workbench.Usage.Trend.splitFlow : UsagePageStrings.trendSplitNone
+        case .flow: metric == .tokens ? L10n.Workbench.Usage.Trend.splitFlow : L10n.Workbench.Usage.Trend.splitNone
         case .harness: L10n.Usage.Table.Column.harness
         case .model: L10n.Usage.Table.Column.model
         case .project: L10n.Workbench.Usage.Filter.project
@@ -254,7 +254,7 @@ struct UsageTrendPlan: Equatable {
         amount: UsageMetric
     ) {
         starts = breakdown.starts
-        let remainderLabel = breakdown.dimension == .project ? UsagePageStrings.trendOtherProjects : L10n.Usage.Mix.other
+        let remainderLabel = breakdown.dimension == .project ? L10n.Workbench.Usage.Trend.otherProjects : L10n.Usage.Mix.other
         for (index, point) in trend.points.enumerated() {
             var bar: [UsageTrendSegment] = []
             for (rank, series) in breakdown.series.enumerated() where series.values.indices.contains(index) {
@@ -339,14 +339,14 @@ struct UsageTrendChartView: View, Equatable {
                     if split.dimension != nil, isLoadingBreakdown {
                         ProgressView()
                             .controlSize(.mini)
-                            .help(UsagePageStrings.trendSplitLoading)
+                            .help(L10n.Workbench.Usage.Trend.splitLoading)
                     }
                     if metric.canSplit {
                         UsagePillPicker(
                             options: UsageTrendSplit.allCases,
                             title: { $0.title(for: metric) },
                             selection: $split,
-                            accessibilityLabel: UsagePageStrings.trendSplitLabel
+                            accessibilityLabel: L10n.Workbench.Usage.Trend.splitLabel
                         )
                     }
                     UsagePillPicker(

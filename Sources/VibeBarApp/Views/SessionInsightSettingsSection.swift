@@ -16,8 +16,8 @@ struct SessionInsightSettingsSection: View {
     private static let features: [InsightPurpose] = [.sessionStatus, .workCategory, .skillOverlap, .projectAttribution, .memoryJudge]
 
     var body: some View {
-        SettingsSectionCard(title: SessionInsightStrings.settingsTitle, density: density) {
-            Text(SessionInsightStrings.settingsIntro)
+        SettingsSectionCard(title: L10n.Settings.Models.Insights.title, density: density) {
+            Text(L10n.Settings.Models.Insights.intro)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -27,7 +27,7 @@ struct SessionInsightSettingsSection: View {
                 Divider()
             }
             HStack {
-                Text(SessionInsightStrings.dailyCap)
+                Text(L10n.Settings.Models.Insights.dailyCap)
                     .font(.caption)
                 Spacer()
                 Stepper(
@@ -50,19 +50,19 @@ struct SessionInsightSettingsSection: View {
 
     private func featureRow(_ purpose: InsightPurpose) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Toggle(SessionInsightStrings.feature(purpose), isOn: binding(purpose))
+            Toggle(SessionInsightLabels.feature(purpose), isOn: binding(purpose))
                 .toggleStyle(.switch)
                 .controlSize(.small)
             HStack(spacing: 6) {
                 Text(modelState(purpose))
                 if let count = todayCounts[purpose], count > 0 {
                     Text("·")
-                    Text(SessionInsightStrings.today(count))
+                    Text(L10n.Settings.Models.Insights.today(count: count))
                 }
             }
             .font(.caption2)
             .foregroundStyle(.secondary)
-            Text(SessionInsightStrings.sends(purpose))
+            Text(SessionInsightLabels.sends(purpose))
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -71,10 +71,10 @@ struct SessionInsightSettingsSection: View {
 
     private var notificationRow: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Toggle(SessionInsightStrings.notifications, isOn: $settingsStore.settings.modelEndpoints.insights.turnEndNotificationsEnabled)
+            Toggle(L10n.Settings.Models.Insights.notifications, isOn: $settingsStore.settings.modelEndpoints.insights.turnEndNotificationsEnabled)
                 .toggleStyle(.switch)
                 .controlSize(.small)
-            Text(SessionInsightStrings.notificationsNote)
+            Text(L10n.Settings.Models.Insights.notificationsNote)
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -88,7 +88,7 @@ struct SessionInsightSettingsSection: View {
             settings: settingsStore.settings.modelEndpoints,
             privacyModeEnabled: settingsStore.settings.costData.privacyModeEnabled
         )
-        return env.allowsDecision(for: purpose) ? SessionInsightStrings.modelReady : SessionInsightStrings.rulesOnly
+        return env.allowsDecision(for: purpose) ? L10n.Settings.Models.Insights.modelReady : L10n.Settings.Models.Insights.rulesOnly
     }
 
     private func binding(_ purpose: InsightPurpose) -> Binding<Bool> {

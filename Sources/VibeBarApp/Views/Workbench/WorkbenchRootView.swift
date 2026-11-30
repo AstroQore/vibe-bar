@@ -25,8 +25,8 @@ enum WorkbenchPage: String, CaseIterable, Identifiable {
         case .skillsManager: L10n.Workbench.Page.Skills.title
         case .libraryMCP: L10n.Workbench.Library.mcp
         case .libraryInstructions: L10n.Workbench.Library.instructions
-        case .libraryMemory: MemoryStrings.title
-        case .libraryResources: LibraryResourceCopy.page
+        case .libraryMemory: L10n.Workbench.Memory.title
+        case .libraryResources: L10n.Workbench.Library.resources
         case .settings: L10n.Popover.Header.settings
         }
     }
@@ -54,7 +54,7 @@ enum WorkbenchPage: String, CaseIterable, Identifiable {
         case .resets: L10n.Workbench.Page.Resets.subtitle
         case .skillsManager: L10n.Workbench.Page.Skills.subtitle
         case .libraryMCP, .libraryInstructions, .libraryResources: L10n.Workbench.Library.subtitle
-        case .libraryMemory: MemoryStrings.subtitle
+        case .libraryMemory: L10n.Workbench.Memory.subtitle
         case .settings: L10n.Workbench.Page.Settings.subtitle
         }
     }
@@ -197,7 +197,7 @@ struct WorkbenchRootView: View {
         case .skillsManager, .libraryMCP, .libraryInstructions, .libraryResources:
             return L10n.Workbench.Status.sharedLibrary
         case .libraryMemory:
-            return environment.memory.overview.map { MemoryStrings.noteCount($0.noteCount) } ?? MemoryStrings.statusOff
+            return environment.memory.overview.map { L10n.Workbench.Memory.Status.notes(count: $0.noteCount) } ?? L10n.Workbench.Memory.Status.off
         case .settings:
             return settingsDestination.title(settings: settingsStore.settings)
         }

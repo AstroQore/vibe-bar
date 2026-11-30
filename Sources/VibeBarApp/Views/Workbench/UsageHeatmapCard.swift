@@ -14,8 +14,8 @@ struct UsageHeatmapCard: View, Equatable {
 
         var title: String {
             switch self {
-            case .week: UsagePageStrings.heatmapModeWeek
-            case .year: UsagePageStrings.heatmapModeYear
+            case .week: L10n.Workbench.Usage.Heatmap.modeWeek
+            case .year: L10n.Workbench.Usage.Heatmap.modeYear
             }
         }
     }
@@ -42,13 +42,13 @@ struct UsageHeatmapCard: View, Equatable {
             UsageCardHeader(
                 density: density,
                 title: L10n.Workbench.Usage.Heatmap.title,
-                subtitle: mode == .week ? L10n.Workbench.Usage.Heatmap.subtitle : UsagePageStrings.heatmapYearSubtitle
+                subtitle: mode == .week ? L10n.Workbench.Usage.Heatmap.subtitle : L10n.Workbench.Usage.Heatmap.yearSubtitle
             ) {
                 UsagePillPicker(
                     options: Mode.allCases,
                     title: \.title,
                     selection: $mode,
-                    accessibilityLabel: UsagePageStrings.heatmapModeLabel
+                    accessibilityLabel: L10n.Workbench.Usage.Heatmap.modeLabel
                 )
             }
             if mode == .year {
@@ -74,13 +74,13 @@ struct UsageHeatmapCard: View, Equatable {
     private var yearContent: some View {
         if let year {
             if year.isEmpty {
-                UsageEmptyMessage(density: density, text: UsagePageStrings.heatmapYearEmpty, systemImage: "calendar")
+                UsageEmptyMessage(density: density, text: L10n.Workbench.Usage.Heatmap.yearEmpty, systemImage: "calendar")
             } else {
                 UsagePillPicker(
                     options: UsageMetric.rankingOrder,
                     title: \.title,
                     selection: $yearMetric,
-                    accessibilityLabel: UsagePageStrings.rankingMetricLabel
+                    accessibilityLabel: L10n.Workbench.Usage.Ranking.metricLabel
                 )
                 UsageYearGrid(year: year, metric: yearMetric)
                     .equatable()
@@ -91,7 +91,7 @@ struct UsageHeatmapCard: View, Equatable {
         } else {
             ProgressView()
                 .controlSize(.small)
-                .help(UsagePageStrings.heatmapYearLoading)
+                .help(L10n.Workbench.Usage.Heatmap.yearLoading)
                 .frame(maxWidth: .infinity, minHeight: UsageYearGrid.height)
         }
     }
@@ -104,7 +104,7 @@ struct UsageHeatmapCard: View, Equatable {
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
             if let from = year.coversFrom, let first = year.weekStarts.first, from > first {
-                Text(UsagePageStrings.heatmapYearCoverage(date: UsageDashboardFormat.day(from)))
+                Text(L10n.Workbench.Usage.Heatmap.yearCoverage(date: UsageDashboardFormat.day(from)))
                     .font(.system(size: 10.5))
                     .foregroundStyle(.tertiary)
             }
@@ -304,7 +304,7 @@ struct UsageYearGrid: View, Equatable {
                 }
             }
         }
-        .accessibilityLabel(UsagePageStrings.heatmapYearSubtitle)
+        .accessibilityLabel(L10n.Workbench.Usage.Heatmap.yearSubtitle)
     }
 }
 
@@ -354,7 +354,7 @@ private struct UsageYearHover: View {
         else { return nil }
         let day = UsageDashboardFormat.day(date)
         guard let cell = year.cell(week: week, weekday: weekday) else {
-            return UsagePageStrings.heatmapYearNoRecord(date: day)
+            return L10n.Workbench.Usage.Heatmap.yearNoRecord(date: day)
         }
         return L10n.Usage.YearHeatmap.tooltip(date: day, amount: metric.format(cell.amount(metric)))
     }

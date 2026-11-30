@@ -38,13 +38,13 @@ struct SessionInsightBar: View {
 
     private var statusMenu: some View {
         Menu {
-            Button(SessionInsightStrings.statusAll) { insights.statusFilter = nil }
+            Button(L10n.Workbench.Sessions.Insights.Status.all) { insights.statusFilter = nil }
             Divider()
-            filterButton(.needsMe, title: SessionInsightStrings.statusNeedsMe, systemImage: "person.crop.circle.badge.exclamationmark")
+            filterButton(.needsMe, title: L10n.Workbench.Sessions.Insights.Status.needsMe, systemImage: "person.crop.circle.badge.exclamationmark")
             ForEach(SessionAttentionState.allCases, id: \.self) { state in
-                filterButton(.state(state), title: SessionInsightStrings.status(state), systemImage: SessionInsightStrings.statusSymbol(state))
+                filterButton(.state(state), title: SessionInsightLabels.status(state), systemImage: SessionInsightLabels.statusSymbol(state))
             }
-            filterButton(.uncertain, title: SessionInsightStrings.uncertain, systemImage: "questionmark.circle")
+            filterButton(.uncertain, title: L10n.Workbench.Sessions.Insights.Status.uncertain, systemImage: "questionmark.circle")
         } label: {
             Label(filterTitle, systemImage: "line.3.horizontal.decrease.circle")
                 .font(.system(size: max(11, density.subtitleFontSize - 1)))
@@ -64,10 +64,10 @@ struct SessionInsightBar: View {
 
     private var filterTitle: String {
         switch insights.statusFilter {
-        case nil: SessionInsightStrings.statusFilter
-        case .needsMe: SessionInsightStrings.statusNeedsMe
-        case let .state(state): SessionInsightStrings.status(state)
-        case .uncertain: SessionInsightStrings.uncertain
+        case nil: L10n.Workbench.Sessions.Insights.Status.filter
+        case .needsMe: L10n.Workbench.Sessions.Insights.Status.needsMe
+        case let .state(state): SessionInsightLabels.status(state)
+        case .uncertain: L10n.Workbench.Sessions.Insights.Status.uncertain
         }
     }
 
@@ -79,7 +79,7 @@ struct SessionInsightBar: View {
                 }
             }
         } label: {
-            Text(SessionInsightStrings.waitingGroup(count: insights.waiting.count))
+            Text(L10n.Workbench.Sessions.Insights.Status.groupTitle(count: insights.waiting.count))
                 .font(.system(size: max(10, density.subtitleFontSize - 2), weight: .semibold))
                 .foregroundStyle(.secondary)
         }
@@ -91,7 +91,7 @@ struct SessionInsightBar: View {
         Button {
             showsCategories.toggle()
         } label: {
-            Label(SessionInsightStrings.categoryButton, systemImage: "chart.pie")
+            Label(L10n.Workbench.Sessions.Insights.Category.button, systemImage: "chart.pie")
                 .font(.system(size: max(11, density.subtitleFontSize - 1)))
         }
         .buttonStyle(.borderless)
@@ -107,7 +107,7 @@ struct SessionInsightBar: View {
         Button {
             showsSuggestions.toggle()
         } label: {
-            Label(SessionInsightStrings.suggestionsButton(count: insights.suggestions.count), systemImage: "folder.badge.questionmark")
+            Label(L10n.Workbench.Sessions.Insights.Project.button(count: insights.suggestions.count), systemImage: "folder.badge.questionmark")
                 .font(.system(size: max(11, density.subtitleFontSize - 1)))
         }
         .buttonStyle(.borderless)
@@ -128,7 +128,7 @@ private struct SessionWaitingRow: View {
     var body: some View {
         Button(action: open) {
             HStack(spacing: 6) {
-                Image(systemName: SessionInsightStrings.statusSymbol(item.verdict.state))
+                Image(systemName: SessionInsightLabels.statusSymbol(item.verdict.state))
                     .foregroundStyle(item.verdict.state == .waitingApproval ? .orange : .accentColor)
                     .frame(width: 14)
                 Text(SessionDisplayTitle.resolve(summary: item.summary, listingTitle: nil) ?? item.summary.sessionID)
@@ -143,8 +143,8 @@ private struct SessionWaitingRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(SessionInsightStrings.status(item.verdict.state) + " · "
-              + (item.verdict.source == .model ? SessionInsightStrings.byModel : SessionInsightStrings.byRules))
+        .help(SessionInsightLabels.status(item.verdict.state) + " · "
+              + (item.verdict.source == .model ? L10n.Workbench.Sessions.Insights.Status.byModel : L10n.Workbench.Sessions.Insights.Status.byRules))
     }
 }
 
@@ -154,13 +154,13 @@ struct SessionWorkCategoryCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(SessionInsightStrings.categoryTitle)
+            Text(L10n.Workbench.Sessions.Insights.Category.title)
                 .font(.headline)
             if let report = insights.categoryReport, !report.rows.isEmpty {
                 ForEach(report.rows) { row in
                     VStack(alignment: .leading, spacing: 3) {
                         HStack {
-                            Text(SessionInsightStrings.category(row.category))
+                            Text(SessionInsightLabels.category(row.category))
                                 .font(.system(size: 12, weight: .medium))
                             Spacer()
                             Text(Self.usd(row.costUSD) + (row.costIsLowerBound ? "+" : ""))
@@ -170,30 +170,30 @@ struct SessionWorkCategoryCard: View {
                             .progressViewStyle(.linear)
                             .controlSize(.small)
                         HStack(spacing: 8) {
-                            Text(SessionInsightStrings.sessions(row.sessions))
+                            Text(L10n.Workbench.Usage.Count.sessions(count: row.sessions))
                             Text(UsageFormatting.compactTokens(Int64(row.tokens)))
-                            if row.estimated > 0 { Text(SessionInsightStrings.estimated(row.estimated)) }
+                            if row.estimated > 0 { Text(L10n.Workbench.Sessions.Insights.Category.estimated(count: row.estimated)) }
                         }
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                     }
                 }
                 Divider()
-                Text(SessionInsightStrings.categoryCoverage(judged: insights.categoryCoverage.judged, total: insights.categoryCoverage.total))
+                Text(L10n.Workbench.Sessions.Insights.Category.coverage(judged: insights.categoryCoverage.judged, total: insights.categoryCoverage.total))
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
                     .fixedSize(horizontal: false, vertical: true)
                 if report.rows.contains(where: \.costIsLowerBound) {
-                    Text(SessionInsightStrings.lowerBound)
+                    Text(L10n.Workbench.Sessions.Insights.Category.lowerBound)
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                 }
-                Text(SessionInsightStrings.estimateNote)
+                Text(L10n.Workbench.Sessions.Insights.Category.estimateNote)
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                Text(SessionInsightStrings.categoryEmpty)
+                Text(L10n.Workbench.Sessions.Insights.Category.empty)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -212,14 +212,14 @@ struct ProjectSuggestionList: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(SessionInsightStrings.suggestionsTitle)
+            Text(L10n.Workbench.Sessions.Insights.Project.title)
                 .font(.headline)
-            Text(SessionInsightStrings.suggestionsIntro)
+            Text(L10n.Workbench.Sessions.Insights.Project.intro)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             if insights.suggestions.isEmpty {
-                Text(SessionInsightStrings.noSuggestions)
+                Text(L10n.Workbench.Sessions.Insights.Project.`none`)
                     .font(.caption)
                     .foregroundStyle(.tertiary)
             } else {
@@ -240,17 +240,17 @@ struct ProjectSuggestionList: View {
                 .lineLimit(1)
             HStack(spacing: 4) {
                 Text(item.suggestion.isUncertain
-                     ? SessionInsightStrings.uncertain + " · " + item.suggestion.project.name
-                     : SessionInsightStrings.probably(item.suggestion.project.name))
+                     ? L10n.Workbench.Sessions.Insights.Status.uncertain + " · " + item.suggestion.project.name
+                     : L10n.Workbench.Sessions.Insights.Project.suggestion(project: item.suggestion.project.name))
                     .font(.caption)
                 Spacer()
-                Button(SessionInsightStrings.ignore) { insights.ignore(item) }
+                Button(L10n.Workbench.Sessions.Insights.Project.ignore) { insights.ignore(item) }
                     .buttonStyle(.vibeBar)
-                Button(SessionInsightStrings.accept) { insights.accept(item) }
+                Button(L10n.Workbench.Sessions.Insights.Project.accept) { insights.accept(item) }
                     .buttonStyle(.vibeBar)
                     .disabled(item.suggestion.isUncertain)
             }
-            Text(SessionInsightStrings.reason(item.suggestion.reason))
+            Text(SessionInsightLabels.reason(item.suggestion.reason))
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
         }

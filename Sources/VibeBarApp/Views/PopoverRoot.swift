@@ -2734,13 +2734,13 @@ struct ProviderBucketRow: View {
                         .layoutPriority(1)
                         .help(resetStatus.label)
                 } else if caption == .notStarted {
-                    Text(QuotaAlertStrings.notStarted)
+                    Text(L10n.Quota.Window.notStarted)
                         .font(.system(size: density.resetCountdownFontSize))
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.9)
                         .layoutPriority(1)
-                        .help(QuotaAlertStrings.notStartedHelp)
+                        .help(L10n.Quota.Window.notStartedHelp)
                 }
                 Spacer(minLength: 6)
                 if bucket.hasPercentage {
