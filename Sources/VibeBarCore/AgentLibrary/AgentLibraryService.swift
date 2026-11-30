@@ -510,9 +510,26 @@ public actor AgentLibraryService {
     }
     static func same(_ left: AgentMCPDefinition, _ right: AgentMCPDefinition) -> Bool {
         left.transport == right.transport && left.command == right.command && left.args == right.args
-            && left.environment == right.environment && left.url == right.url && left.headers == right.headers
-            && left.literalValues == right.literalValues
+            && left.environment == right.environment && left.url == right.url
+            && sameHeaders(left.headers, right.headers)
+            && sameLiterals(left.literalValues, right.literalValues)
             && comparableExtras(left) == comparableExtras(right)
+    }
+    /// HTTP header names are case-insensitive; only comparison folds them.
+    /// Two names that differ only in case stay two entries (nothing is
+    /// merged): they are compared as a sorted list, not a folded dictionary.
+    /// Environment-variable names stay case-sensitive.
+    static func sameHeaders(_ left: [String: String], _ right: [String: String]) -> Bool {
+        func folded(_ map: [String: String]) -> [String] {
+            map.map { $0.key.lowercased() + "\u{0}" + $0.value }.sorted()
+        }
+        return folded(left) == folded(right)
+    }
+    static func sameLiterals(_ left: Set<String>, _ right: Set<String>) -> Bool {
+        func folded(_ keys: Set<String>) -> [String] {
+            keys.map { $0.hasPrefix("headers.") ? $0.lowercased() : $0 }.sorted()
+        }
+        return folded(left) == folded(right)
     }
     static func comparableExtras(_ definition: AgentMCPDefinition) -> [String: AgentLibraryValue] {
         let keys = definition.sourceTarget.map(nativeKeys) ?? commonKeys

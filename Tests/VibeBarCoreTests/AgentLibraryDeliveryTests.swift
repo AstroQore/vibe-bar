@@ -985,4 +985,42 @@ final class AgentLibraryDeliveryTests: XCTestCase {
             }
         }
     }
+
+    // MARK: - Header names are case-insensitive
+
+    func testALowercaseAuthorizationSharedToCodexIsTheSameDefinition() async throws {
+        try write(".claude.json", #"{"mcpServers":{"w":{"type":"http","url":"https://example.invalid/w","headers":{"authorization":"Bearer ${TOKEN}"}}}}"#)
+        let shared = try await shareFromClaude("w", to: .codex)
+        XCTAssertTrue(shared.problems.isEmpty)
+        XCTAssertTrue(try text(".codex/config.toml").contains(#""bearer_token_env_var" = "TOKEN""#))
+        let rows = await service.mcpInventory()
+        let claude = try XCTUnwrap(rows.definitions.first { $0.target == .claude && $0.name == "w" })
+        XCTAssertEqual(claude.matchingTargets, [.codex])
+        let group = try XCTUnwrap(AgentMCPGroup.groups(rows).first { $0.name == "w" })
+        XCTAssertEqual(group.states[.codex], .shared(managed: true))
+        // Sharing again changes nothing; the source keeps its own spelling.
+        let again = try await shareFromClaude("w", to: .codex)
+        XCTAssertEqual(again.unchanged, [.codex])
+        XCTAssertEqual(try server(".claude.json", "w")["headers"], .object(["authorization": .string("Bearer ${TOKEN}")]))
+    }
+
+    func testHeadersDifferingOnlyInCaseAreNeitherMergedNorDropped() async throws {
+        try write(".claude.json", #"{"mcpServers":{"w":{"type":"http","url":"https://example.invalid/w","headers":{"X-Team":"one","x-team":"two"}}}}"#)
+        for target in [AgentLibraryTarget.cursor, .codex, .grok] {
+            let result = try await shareFromClaude("w", to: target)
+            XCTAssertTrue(result.problems.isEmpty, "\(target)")
+            let copy = try await definition(target, "w")
+            XCTAssertEqual(copy.headers, ["X-Team": "one", "x-team": "two"], "\(target)")
+        }
+        XCTAssertEqual(try server(".cursor/mcp.json", "w")["headers"], .object(["X-Team": .string("one"), "x-team": .string("two")]))
+        // Folding never collapses them: a definition holding only one of the two differs.
+        let single = AgentMCPDefinition(name: "w", transport: .http, url: "https://example.invalid/w",
+                                        headers: ["X-Team": "one"])
+        let original = try await definition(.claude, "w")
+        XCTAssertFalse(AgentLibraryService.same(original, single))
+        // Environment names stay case-sensitive.
+        let a = AgentMCPDefinition(name: "e", command: "c", environment: ["TOKEN": "x"])
+        let b = AgentMCPDefinition(name: "e", command: "c", environment: ["token": "x"])
+        XCTAssertFalse(AgentLibraryService.same(a, b))
+    }
 }

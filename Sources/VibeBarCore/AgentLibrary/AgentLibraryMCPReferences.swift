@@ -299,8 +299,9 @@ enum AgentMCPReferences {
             // `env_vars` tables and all.
             if let existing {
                 let current = AgentLibraryService.decode(name: definition.name, fields: existing, target: target)
-                if current.transport == definition.transport, current.headers == headers,
-                   current.environment == environment, current.literalValues == definition.literalValues {
+                if current.transport == definition.transport, AgentLibraryService.sameHeaders(current.headers, headers),
+                   current.environment == environment,
+                   AgentLibraryService.sameLiterals(current.literalValues, definition.literalValues) {
                     result.headers = existing[target.headerKey]?.stringMap ?? [:]
                     result.environment = existing["env"]?.stringMap ?? [:]
                     for key in remote ? ["bearer_token_env_var", "env_http_headers"] : ["env_vars"] {
