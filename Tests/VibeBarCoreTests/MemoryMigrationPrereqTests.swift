@@ -392,4 +392,59 @@ final class MemoryMigrationPrereqTests: XCTestCase {
         let hidden = await engine.save(MemorySaveRequest(text: "Lead.", kind: .hub, project: "tools"))
         XCTAssertEqual(hidden.action, .created, hidden.message)
     }
+
+    func testHubProjectWithADomainLinkIsRefused() async throws {
+        let vault = try V()
+        try vault.write("company/hubs/acme.md", V.note(id: V.ulid(1), title: "Acme", kind: "hub", scope: "company", body: "# Acme\n"))
+        let engine = try await ready(vault)
+        let result = await engine.save(MemorySaveRequest(text: "Lead.", kind: .hub, project: "Public [[company/hubs/acme]]"))
+        XCTAssertEqual(result.action, .refused, result.message)
+        XCTAssertTrue(result.message.contains("segregated domain 'company'"), result.message)
+        XCTAssertFalse(vault.exists("hubs/public-company-hubs-acme.md"))
+        // A normal save only ever uses the project's kebab slug, which holds no link.
+        let fact = await engine.save(MemorySaveRequest(text: "Public tooling fact.", project: "Public [[company/hubs/acme]]"))
+        XCTAssertEqual(fact.action, .created, fact.message)
+        XCTAssertFalse(vault.read(fact.path!).contains("company/hubs/acme"))
+    }
+
+    func testVerifyPromotesWhenTheSupersededPredecessorNamesThisCandidate() async throws {
+        let vault = try V()
+        try vault.write("notes/old.md", V.note(
+            id: V.ulid(1), title: "Old", status: "superseded", extra: ["superseded_by: [\(V.ulid(2))]"], body: "old\n"
+        ))
+        try vault.write("notes/new.md", V.note(
+            id: V.ulid(2), title: "New", status: "candidate", extra: ["supersedes: [\(V.ulid(1))]"], body: "new\n"
+        ))
+        let engine = try await ready(vault)
+        let result = await engine.verify(handle: V.ulid(2), evidence: ["checked"])
+        XCTAssertTrue(result.message.contains("Promoted from candidate to active."), result.message)
+        XCTAssertEqual(status(vault, "notes/new.md"), "active")
+    }
+
+    func testVerifyKeepsACandidateWhosePredecessorHasAnotherReplacement() async throws {
+        let vault = try V()
+        // B → A was interrupted; a later supersede of A wrote C.
+        try vault.write("notes/a.md", V.note(
+            id: V.ulid(1), title: "A", status: "superseded", extra: ["superseded_by: [\(V.ulid(3))]"], body: "a\n"
+        ))
+        try vault.write("notes/b.md", V.note(
+            id: V.ulid(2), title: "B", status: "candidate", extra: ["supersedes: [\(V.ulid(1))]"], body: "b\n"
+        ))
+        try vault.write("notes/c.md", V.note(
+            id: V.ulid(3), title: "C", extra: ["supersedes: [\(V.ulid(1))]"], body: "c\n"
+        ))
+        let engine = try await ready(vault)
+        let before = vault.markdownFiles()
+        let result = await engine.verify(handle: V.ulid(2), evidence: ["checked"])
+        XCTAssertEqual(result.action, .verified)
+        XCTAssertTrue(result.message.contains("still a candidate"), result.message)
+        XCTAssertTrue(result.message.contains("already superseded by \(V.ulid(3)) (\"C\")"), result.message)
+        XCTAssertTrue(result.message.contains("memory.forget this candidate"), result.message)
+        XCTAssertFalse(result.message.contains("Promoted"), result.message)
+        XCTAssertEqual(result.related, [V.ulid(1), V.ulid(3)])
+        XCTAssertEqual(status(vault, "notes/b.md"), "candidate")
+        XCTAssertEqual(status(vault, "notes/c.md"), "active")
+        XCTAssertEqual(vault.read("notes/a.md").contains("superseded_by: [\(V.ulid(3))]"), true)
+        XCTAssertEqual(vault.markdownFiles(), before)
+    }
 }

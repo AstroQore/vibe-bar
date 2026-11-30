@@ -341,8 +341,10 @@ extension MemoryEngine {
                 + "was written. Use that note, or choose another 'project' slug.")
         }
         let folder = domain.map { $0 + "/" + MemoryVaultPaths.hubsFolder } ?? MemoryVaultPaths.hubsFolder
+        // `project` becomes the title and H1 when `title` is blank, so its
+        // links are checked like the text's.
         if let crossing = crossDomainLink(
-            in: [text, request.title ?? "", request.why ?? ""] + request.evidence, destination: domain, folder: folder
+            in: [text, request.title ?? "", request.why ?? "", project] + request.evidence, destination: domain, folder: folder
         ) {
             return refusal(crossing)
         }
@@ -844,7 +846,23 @@ extension MemoryEngine {
                 if old.domain != record.domain { return (old.handle, "it is in another domain, and supersede never crosses one") }
                 return self.supersedeBlocker(old).map { (old.handle, $0) }
             }.first
-            if !hasEvidence {
+            // A predecessor already superseded must name this candidate as
+            // its replacement, and only it: one superseded by another note
+            // already has a current replacement, and promoting this one
+            // would leave two current notes for one fact.
+            let elsewhere = record.supersedes.compactMap { self.record(handle: $0) }
+                .filter { $0.statusValue == .superseded }
+                .lazy.compactMap { old -> (MemoryNoteRecord, [String])? in
+                    let others = old.supersededBy.filter { self.record(handle: $0)?.path != record.path }
+                    return others.isEmpty ? nil : (old, others)
+                }.first
+            if let (old, others) = elsewhere {
+                let names = others.map { handle in
+                    self.record(handle: handle).map { "\($0.handle) (\"\($0.title)\")" } ?? handle
+                }
+                promotion = .supersededElsewhere(old: old.handle, by: names)
+                related = [old.handle] + others
+            } else if !hasEvidence {
                 promotion = .needsEvidence(finishing: pending.map(\.handle))
                 related = pending.map(\.handle)
             } else if let blocker {
@@ -893,6 +911,13 @@ extension MemoryEngine {
                 + "memory.verify again with 'evidence' (a session ref, command, path or URL that confirms it)"
                 + (finishing.isEmpty ? "." : "; that also marks \(finishing.joined(separator: ", ")), which it supersedes and "
                     + "which is still active, superseded.")
+        case let .supersededElsewhere(old, by):
+            let current = by.joined(separator: ", ")
+            message += " It is still a candidate: it supersedes \(old), but \(old) is already superseded by \(current), "
+                + "so promoting this note would leave two current notes for one fact. If this note's statement is the "
+                + "current one, call memory.supersede on \(by.count == 1 ? "that note" : "the current note") with this "
+                + "statement (that writes one new replacement of it), then memory.forget this candidate; otherwise "
+                + "memory.forget this candidate."
         case let .blocked(old, reason):
             message += " It is still a candidate: it supersedes \(old), which is still active and cannot be marked "
                 + "superseded (\(reason)). Nothing else changed; \(old) stays current. Once \(old) can be written, call "
@@ -1023,6 +1048,9 @@ enum MemoryVerifyPromotion {
     /// Still a candidate: no evidence on the call or the note. `finishing`
     /// lists the still-active notes it supersedes.
     case needsEvidence(finishing: [String])
+    /// Still a candidate: `old`, which it supersedes, is already superseded
+    /// by other notes (`by`, as `id ("title")`).
+    case supersededElsewhere(old: String, by: [String])
     /// Still a candidate: an old note it supersedes cannot be marked.
     case blocked(old: String, reason: String)
 }
