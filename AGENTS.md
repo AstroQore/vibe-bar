@@ -2522,7 +2522,12 @@ days at most every 20 minutes per account (and again when the UTC day turns),
 backs off 20 minutes after a failure, and keeps the last good copy in
 `~/.vibebar/codex_usage_breakdown.json` (`LastGoodStateFile`, keyed by a hash of
 the account id). A failure gives the kept copy marked `isStale` (also after two
-hours), or no breakdown — never zeros, never a failed quota.
+hours), or no breakdown — never zeros, never a failed quota. The read runs in
+the background with a 20-second overall deadline; the quota read waits for it at
+most 5 seconds and otherwise goes on with the kept copy, which the late answer
+updates for the next refresh. A cancelled or timed-out read writes nothing and
+starts the back-off. Model rows use one unit per period: credits when every day
+with usage lists them, else every day's attribution values.
 `CodexUsageBreakdownSummarizer` builds `AccountQuota.usageBreakdown`: the weekly
 window's period is every UTC day from the day the window began (`resetAt −
 window`) through today — day-granular, the first day can hold the previous

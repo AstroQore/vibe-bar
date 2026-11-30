@@ -112,33 +112,60 @@ public actor CodexUsageBreakdownStore {
     /// In memory only: a relaunch may try again at once.
     private var lastAttemptAt: [String: Date] = [:]
     private var lastAttemptFailed: [String: Bool] = [:]
+    /// A read still running, per account: a late answer lands here.
+    private var inFlight: [String: Task<Void, Never>] = [:]
+    private var waiters: [String: [UUID: CheckedContinuation<Void, Never>]] = [:]
+
+    /// How long a quota read waits for the analytics before going on with
+    /// the kept copy. The read keeps running in the background.
+    let waitBudget: TimeInterval
+    /// The whole analytics read, start to last byte, idle or trickling: past
+    /// it the request is cancelled and counts as a failure.
+    let fetchDeadline: TimeInterval
+
+    public static let defaultWaitBudget: TimeInterval = 5
+    public static let defaultFetchDeadline: TimeInterval = 20
 
     /// `fileURL: nil` resolves `VibeBarLocalStore.codexUsageBreakdownURL` on
     /// first use, so the demo-home override in force at that time applies.
-    public init(fileURL: URL?) {
+    public init(
+        fileURL: URL?,
+        waitBudget: TimeInterval = CodexUsageBreakdownStore.defaultWaitBudget,
+        fetchDeadline: TimeInterval = CodexUsageBreakdownStore.defaultFetchDeadline
+    ) {
         explicitURL = fileURL
+        self.waitBudget = waitBudget
+        self.fetchDeadline = fetchDeadline
     }
 
+    /// The breakdown to attach to the quota being read now.
+    ///
+    /// When a read is due it starts one, in the background, bounded by
+    /// `fetchDeadline`, and waits for it at most `waitBudget`: the quota read
+    /// never waits longer than that on analytics, whatever the endpoint does.
+    /// If the answer is not in by then this returns the kept copy (or nil),
+    /// and the late answer updates the store for the next read. A failed,
+    /// cancelled or timed-out read leaves the copy untouched and starts the
+    /// failure back-off.
     public func resolve(
         accountKey: String,
         now: Date = Date(),
-        fetch: @Sendable () async throws -> CodexUsageBreakdownPayload
+        fetch: @escaping @Sendable () async throws -> CodexUsageBreakdownPayload
     ) async -> Resolved? {
         let key = Self.hashedKey(accountKey)
         let kept = loadDocument().accounts[key]
-        if Self.shouldFetch(kept: kept, lastAttempt: lastAttemptAt[key],
+        if inFlight[key] == nil,
+           Self.shouldFetch(kept: kept, lastAttempt: lastAttemptAt[key],
                             lastFailed: lastAttemptFailed[key] ?? false, now: now) {
             lastAttemptAt[key] = now
-            do {
-                let payload = try await fetch()
-                lastAttemptFailed[key] = false
-                let entry = Entry(payload: payload, fetchedAt: now)
-                store(entry, key: key)
-                return Resolved(payload: payload, fetchedAt: now, isStale: false)
-            } catch {
-                lastAttemptFailed[key] = true
-                SafeLog.net("Codex usage breakdown unavailable; keeping the last copy")
+            let deadline = fetchDeadline
+            inFlight[key] = Task { [weak self] in
+                let payload = await Self.bounded(fetch, deadline: deadline)
+                await self?.finish(key: key, payload: payload, startedAt: now)
             }
+        }
+        if inFlight[key] != nil {
+            await wait(key: key, budget: waitBudget)
         }
         guard let entry = loadDocument().accounts[key] else { return nil }
         let failed = lastAttemptFailed[key] ?? false
@@ -147,6 +174,58 @@ public actor CodexUsageBreakdownStore {
             fetchedAt: entry.fetchedAt,
             isStale: failed || now.timeIntervalSince(entry.fetchedAt) > Self.staleAfter
         )
+    }
+
+    /// Runs `fetch` against an overall deadline. Nil for a failure, a
+    /// cancellation or a deadline that passed first — the request is
+    /// cancelled then, and URLSession stops it.
+    static func bounded(
+        _ fetch: @escaping @Sendable () async throws -> CodexUsageBreakdownPayload,
+        deadline: TimeInterval
+    ) async -> CodexUsageBreakdownPayload? {
+        await withTaskGroup(of: CodexUsageBreakdownPayload?.self) { group in
+            group.addTask { try? await fetch() }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(max(0, deadline) * 1_000_000_000))
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+    }
+
+    private func finish(key: String, payload: CodexUsageBreakdownPayload?, startedAt: Date) {
+        inFlight[key] = nil
+        if let payload {
+            lastAttemptFailed[key] = false
+            store(Entry(payload: payload, fetchedAt: startedAt), key: key)
+        } else {
+            lastAttemptFailed[key] = true
+            SafeLog.net("Codex usage breakdown unavailable; keeping the last copy")
+        }
+        for waiter in (waiters.removeValue(forKey: key) ?? [:]).values { waiter.resume() }
+    }
+
+    /// Suspends until the account's read finishes or `budget` passes.
+    private func wait(key: String, budget: TimeInterval) async {
+        let id = UUID()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            waiters[key, default: [:]][id] = continuation
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(max(0, budget) * 1_000_000_000))
+                await self?.release(key: key, id: id)
+            }
+        }
+    }
+
+    private func release(key: String, id: UUID) {
+        waiters[key]?.removeValue(forKey: id)?.resume()
+    }
+
+    /// Test hook: wait for the account's background read, if any.
+    func settle(accountKey: String) async {
+        await inFlight[Self.hashedKey(accountKey)]?.value
     }
 
     static func shouldFetch(kept: Entry?, lastAttempt: Date?, lastFailed: Bool, now: Date) -> Bool {

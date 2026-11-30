@@ -394,16 +394,19 @@ public enum CodexUsageBreakdownSummarizer {
 
         var features = Accumulator()
         var surfaces = Accumulator()
-        var modelRows = Accumulator()
-        var anyCredits = false
-        var anyAttributedModel = false
+        var creditModels = Accumulator()
+        var attributedModels = Accumulator()
+        var everyUsedDayListsCredits = true
         for day in days {
             for row in day.attribution {
                 features.add(CodexUsageGrouping.feature(threadSource: row.threadSource), row.threadSource, row.value)
+                attributedModels.add(UsageModelNaming.canonicalDisplayName(row.model), row.model, row.value)
             }
             // The fallback is per day: a day that carries the service's own
             // surface totals uses them, a day that does not uses its
-            // attribution rows — so no day drops out of the split.
+            // attribution rows — so no day drops out of the split. Both are
+            // in the response's one unit (percent of its busiest day), so
+            // adding them is sound.
             if day.surfaceValues.values.contains(where: { $0 > 0 }) {
                 for (surface, value) in day.surfaceValues {
                     surfaces.add(CodexUsageGrouping.surface(surface), surface, value)
@@ -413,20 +416,20 @@ public enum CodexUsageBreakdownSummarizer {
                     surfaces.add(CodexUsageGrouping.surface(row.surface), row.surface, row.value)
                 }
             }
-            // Models likewise: credits where the day lists them, else the
-            // attribution rows' model.
-            if !day.models.isEmpty {
-                anyCredits = true
-                for model in day.models {
-                    modelRows.add(CodexUsageGrouping.model(model.model, speed: model.speed), "\(model.model)/\(model.speed)", model.credits)
-                }
-            } else if !day.attribution.isEmpty {
-                anyAttributedModel = true
-                for row in day.attribution {
-                    modelRows.add(UsageModelNaming.canonicalDisplayName(row.model), row.model, row.value)
-                }
+            for model in day.models {
+                creditModels.add(CodexUsageGrouping.model(model.model, speed: model.speed),
+                                 "\(model.model)/\(model.speed)", model.credits)
             }
+            let hasUsage = !day.attribution.isEmpty || !day.models.isEmpty
+                || day.surfaceValues.values.contains(where: { $0 > 0 })
+            if hasUsage, day.models.isEmpty { everyUsedDayListsCredits = false }
         }
+        // Models are not like surfaces: credits and attribution values are
+        // different units and are never added together. A period uses credits
+        // only when every day with usage lists them; otherwise every day's
+        // attribution model values, the one unit all days have.
+        let useCredits = everyUsedDayListsCredits && creditModels.total > 0
+        let modelRows = useCredits ? creditModels : attributedModels
         return QuotaUsageBreakdown.Period(
             kind: kind,
             bucketId: bucketId,
@@ -438,10 +441,7 @@ public enum CodexUsageBreakdownSummarizer {
             features: features.rows(),
             surfaces: surfaces.rows(),
             models: modelRows.rows(),
-            // Mixed only when some days list credits and others do not.
-            modelUnits: modelRows.total <= 0 ? nil
-                : anyCredits && anyAttributedModel ? "mixed"
-                : anyCredits ? "credits" : payload.units
+            modelUnits: modelRows.total <= 0 ? nil : (useCredits ? "credits" : payload.units)
         )
     }
 

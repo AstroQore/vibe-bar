@@ -203,9 +203,27 @@ final class CodexUsageBreakdownTests: XCTestCase {
         // The day without surface totals still counts, from its attribution.
         XCTAssertEqual(window.surfaces.map(\.label), ["Desktop app", "CLI"])
         XCTAssertEqual(window.surfaces.map(\.value), [4, 2])
-        // And the day without a model list counts from its attribution.
+        // Models never add credits to percent: one day lacks a model list,
+        // so the whole period uses the attribution rows' model values.
+        XCTAssertEqual(window.models.map(\.label), ["gpt-5.5", "gpt-5.5-mini"])
+        XCTAssertEqual(window.models.map(\.value), [4, 2])
+        XCTAssertEqual(window.modelUnits, "percent")
+        XCTAssertEqual(window.models.reduce(0) { $0 + $1.fraction }, 1, accuracy: 1e-9)
+    }
+
+    func testModelsUseCreditsOnlyWhenEveryUsedDayListsThem() throws {
+        let data = Self.fixture(days: [
+            ("2026-11-29", [Self.attribution("user", "cli", "gpt-5.5", 4)], ["cli": 4],
+             [["model": "gpt-5.5", "speed": "fast", "credits": 40]]),
+            ("2026-11-30", [Self.attribution("user", "cli", "gpt-5.5-mini", 2)], ["cli": 2],
+             [["model": "gpt-5.5-mini", "speed": "standard", "credits": 10]])
+        ])
+        let payload = try CodexUsageBreakdownParser.parse(data: data, startDate: "2026-11-01", endDate: "2026-11-30")
+        let window = try XCTUnwrap(CodexUsageBreakdownSummarizer.summarize(
+            payload: payload, weekly: weekly(used: 30, resetIn: 86_400), fetchedAt: now, isStale: false, now: now).currentWindow)
+        XCTAssertEqual(window.modelUnits, "credits")
         XCTAssertEqual(window.models.map(\.label), ["gpt-5.5 · fast", "gpt-5.5-mini"])
-        XCTAssertEqual(window.modelUnits, "mixed")
+        XCTAssertEqual(window.models.map(\.value), [40, 10])
     }
 
     func testDayRangeIsFormattedInUTCWhateverTheLocalZone() {
@@ -306,6 +324,51 @@ final class CodexUsageBreakdownTests: XCTestCase {
         XCTAssertEqual(kept?.payload.startDate, "one")
         let text = try String(contentsOf: url, encoding: .utf8)
         XCTAssertFalse(text.contains("acct-a"))
+    }
+
+    func testSlowAnalyticsNeverHoldsTheQuotaReadAndTheLateAnswerLands() async throws {
+        let store = CodexUsageBreakdownStore(fileURL: tempDirectory.appendingPathComponent("slow.json"),
+                                             waitBudget: 0.2, fetchDeadline: 5)
+        _ = await store.resolve(accountKey: "acct-a", now: now) { self.payload("old") }
+
+        let started = Date()
+        let answered = await store.resolve(accountKey: "acct-a", now: now.addingTimeInterval(1_500)) {
+            try await Task.sleep(nanoseconds: 800_000_000)
+            return self.payload("late")
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 0.6, "the quota read waits at most the budget")
+        XCTAssertEqual(answered?.payload.startDate, "old")
+
+        await store.settle(accountKey: "acct-a")
+        let next = await store.resolve(accountKey: "acct-a", now: now.addingTimeInterval(1_560)) {
+            XCTFail("the late answer counts as this interval's read"); return self.payload("x")
+        }
+        XCTAssertEqual(next?.payload.startDate, "late")
+        XCTAssertEqual(next?.isStale, false)
+    }
+
+    func testTimedOutAnalyticsLeavesTheCacheUntouchedAndBacksOff() async throws {
+        let url = tempDirectory.appendingPathComponent("timeout.json")
+        let store = CodexUsageBreakdownStore(fileURL: url, waitBudget: 0.1, fetchDeadline: 0.3)
+        _ = await store.resolve(accountKey: "acct-a", now: now) { self.payload("old") }
+        let before = try Data(contentsOf: url)
+
+        let started = Date()
+        let answered = await store.resolve(accountKey: "acct-a", now: now.addingTimeInterval(1_500)) {
+            try await Task.sleep(nanoseconds: 10_000_000_000)
+            return self.payload("never")
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 0.5)
+        XCTAssertEqual(answered?.payload.startDate, "old")
+
+        await store.settle(accountKey: "acct-a")
+        XCTAssertLessThan(Date().timeIntervalSince(started), 2, "the deadline cancels the read")
+        XCTAssertEqual(try Data(contentsOf: url), before, "a timed-out read writes nothing")
+        let after = await store.resolve(accountKey: "acct-a", now: now.addingTimeInterval(1_560)) {
+            XCTFail("a timed-out read starts the failure back-off"); return self.payload("x")
+        }
+        XCTAssertEqual(after?.payload.startDate, "old")
+        XCTAssertEqual(after?.isStale, true)
     }
 
     func testStoreReadsAgainWhenTheUTCDayTurns() {
@@ -462,6 +525,48 @@ final class CodexUsageBreakdownTests: XCTestCase {
     }
 }
 
+extension CodexUsageBreakdownTests {
+    func testAdapterReturnsTheQuotaWithoutWaitingForASlowBreakdown() async throws {
+        let usage = Data("""
+        {"rate_limit":{"secondary_window":{"used_percent":40,"limit_window_seconds":604800,"reset_at":\(Int(Date().timeIntervalSince1970) + 172_800)}}}
+        """.utf8)
+        let breakdown = Self.fixture(days: [
+            (CodexUsageBreakdownSummarizer.utcDay(Date()), [Self.attribution("user", "cli", "gpt-5.5", 4)], ["cli": 4], [])
+        ])
+        CodexBreakdownStubURLProtocol.breakdownDelay = 1.2
+        defer { CodexBreakdownStubURLProtocol.breakdownDelay = 0 }
+        CodexBreakdownStubURLProtocol.handler = { request in
+            let ok = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (ok, (request.url?.path ?? "").hasSuffix("/daily-token-usage-breakdown") ? breakdown : usage)
+        }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [CodexBreakdownStubURLProtocol.self]
+        let store = CodexUsageBreakdownStore(fileURL: tempDirectory.appendingPathComponent("adapter-slow.json"),
+                                             waitBudget: 0.2, fetchDeadline: 5)
+        let adapter = CodexQuotaAdapter(
+            session: URLSession(configuration: configuration),
+            credentialResolver: { _, _ in
+                CodexCredential(accessToken: "synthetic-token", refreshToken: nil, accountId: nil, idToken: nil,
+                                email: nil, plan: nil, authMode: "chatgpt", lastRefresh: nil, lastRefreshDate: nil,
+                                source: .oauthCLI)
+            },
+            usageBreakdownStore: store
+        )
+        let account = AccountIdentity(id: "oauth-codex", tool: .codex, source: .oauthCLI)
+
+        let started = Date()
+        let first = try await adapter.fetch(for: account)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 1.0, "the quota does not wait for the slow analytics")
+        XCTAssertEqual(first.weeklyBucket?.usedPercent, 40)
+        XCTAssertNil(first.usageBreakdown, "no copy yet, and the read has not answered")
+
+        await store.settle(accountKey: account.id)
+        let second = try await adapter.fetch(for: account)
+        XCTAssertEqual(second.weeklyBucket?.shares?.map(\.label), ["CLI"])
+        XCTAssertEqual(second.usageBreakdown?.isStale, false)
+    }
+}
+
 private actor Counter {
     var value = 0
     func bump() { value += 1 }
@@ -476,13 +581,25 @@ private final class LockedFlag: @unchecked Sendable {
     }
 }
 
-private final class CodexBreakdownStubURLProtocol: URLProtocol {
+private final class CodexBreakdownStubURLProtocol: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) static var handler: (@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))?
+    /// Seconds before the analytics endpoint answers: a slow transport.
+    nonisolated(unsafe) static var breakdownDelay: TimeInterval = 0
+    private let stopped = LockedFlag()
 
     override class func canInit(with _: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
+        let delay = (request.url?.path ?? "").hasSuffix("/daily-token-usage-breakdown") ? Self.breakdownDelay : 0
+        guard delay > 0 else { deliver(); return }
+        DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [self] in
+            guard !stopped.value else { return }
+            deliver()
+        }
+    }
+
+    private func deliver() {
         guard let handler = Self.handler else {
             client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
             return
@@ -497,5 +614,5 @@ private final class CodexBreakdownStubURLProtocol: URLProtocol {
         }
     }
 
-    override func stopLoading() {}
+    override func stopLoading() { stopped.value = true }
 }
