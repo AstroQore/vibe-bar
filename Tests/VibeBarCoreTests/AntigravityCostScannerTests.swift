@@ -408,6 +408,36 @@ final class AntigravityCostScannerTests: XCTestCase {
         XCTAssertEqual(reachable?.scanCoverage?.isComplete, true)
     }
 
+    /// Turns still in a live conversation's `-wal` (not yet checkpointed
+    /// into the main file) are read; the reader never writes the store.
+    func testTurnsStillInTheWriteAheadLogAreCounted() async throws {
+        let home = try makeTempHome()
+        defer { cleanup(home) }
+        let convDir = home.appendingPathComponent(".gemini/antigravity/conversations", isDirectory: true)
+        try FileManager.default.createDirectory(at: convDir, withIntermediateDirectories: true)
+        let now = Date(timeIntervalSince1970: 1_779_434_500)
+        let base = UInt64(now.addingTimeInterval(-600).timeIntervalSince1970)
+        let url = convDir.appendingPathComponent("live.db")
+        var writer: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &writer), SQLITE_OK)
+        defer { sqlite3_close_v2(writer) }
+        XCTAssertEqual(sqlite3_exec(writer, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(writer, "CREATE TABLE gen_metadata(idx integer PRIMARY KEY, data blob, size integer NOT NULL DEFAULT 0)", nil, nil, nil), SQLITE_OK)
+        let blob = encodeTurnBlob(seconds: base, input: 300, output: 20, cumulativeCache: 0)
+        var statement: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(writer, "INSERT INTO gen_metadata(idx, data, size) VALUES (0, ?, ?)", -1, &statement, nil), SQLITE_OK)
+        blob.withUnsafeBytes { raw in
+            _ = sqlite3_bind_blob(statement, 1, raw.baseAddress, Int32(blob.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        }
+        sqlite3_bind_int64(statement, 2, sqlite3_int64(blob.count))
+        XCTAssertEqual(sqlite3_step(statement), SQLITE_DONE)
+        sqlite3_finalize(statement)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path + "-wal"))
+
+        let snapshot = await CostUsageScanner.scan(tool: .antigravity, homeDirectory: home.path, now: now)
+        XCTAssertEqual(snapshot?.allTimeTokens, 320)
+    }
+
     func testScannerIgnoresUnrelatedExtensions() async throws {
         // Only `.db` and `.pb` conversation files are recognized; other
         // files in the conversations directory (transcripts, SQLite
@@ -492,6 +522,8 @@ final class AntigravityCostScannerTests: XCTestCase {
     }
 
     func testScannerUsesEmbeddedModelLabelAndRepricesRoutedAlias() async throws {
+        PricingResolver.testOverride = PricingHardcoded.fallback
+        defer { PricingResolver.testOverride = nil }
         let home = try makeTempHome()
         defer { cleanup(home) }
         let convDir = home
@@ -508,7 +540,7 @@ final class AntigravityCostScannerTests: XCTestCase {
                 cumulativeCache: 0,
                 model: "gemini-default",
                 modelEnum: "MODEL_PLACEHOLDER_M84",
-                modelLabel: "Gemini 3.5 Flash (High)"
+                modelLabel: "Gemini 3 Flash (High)"
             ))
         ])
 
@@ -519,7 +551,7 @@ final class AntigravityCostScannerTests: XCTestCase {
         )
         let snap = try XCTUnwrap(snapshot)
 
-        XCTAssertEqual(snap.modelBreakdowns.map(\.modelName), ["Gemini 3.5 Flash (High)"])
+        XCTAssertEqual(snap.modelBreakdowns.map(\.modelName), ["Gemini 3 Flash (High)"])
         XCTAssertGreaterThan(snap.allTimeCostUSD, 0)
         XCTAssertLessThan(snap.allTimeCostUSD, 1.0)
     }
@@ -772,20 +804,61 @@ final class AntigravityCostScannerTests: XCTestCase {
         )
     }
 
-    func testAntigravityCostUsesSonnetRatesForDefault() throws {
-        // `antigravity-default` shadows Claude Sonnet 4.6:
-        //   $3 / Mtok input, $0.30 / Mtok cache read, $3.75 / Mtok cache creation, $15 / Mtok output.
+    /// AntiGravity is billed at the real list price of the model it ran —
+    /// the Gemini row a label names, the effort suffix dropped — and a model
+    /// no list knows stays unpriced rather than taking a stand-in rate.
+    func testAntigravityIsPricedAtTheNamedModelsListPrice() throws {
+        let gemini = PricingHardcoded.fallback.providers.gemini.models
+        let flash = try XCTUnwrap(gemini["gemini-3-flash"])
         let cost = try XCTUnwrap(CostUsagePricing.antigravityCostUSD(
-            model: "antigravity-default",
+            model: "Gemini 3 Flash (High)",
             inputTokens: 1_000_000,
             cacheReadInputTokens: 0,
             cacheCreationInputTokens: 0,
-            outputTokens: 0
+            outputTokens: 0,
+            dataSet: PricingHardcoded.fallback
         ))
-        XCTAssertEqual(cost, 3.0, accuracy: 1e-9)
+        XCTAssertEqual(cost, flash.input * 1_000_000, accuracy: 1e-9)
+        XCTAssertNil(CostUsagePricing.antigravityCostUSD(
+            model: "antigravity-default", inputTokens: 1_000_000, cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0, outputTokens: 0, dataSet: PricingHardcoded.fallback
+        ))
+        XCTAssertNil(CostUsagePricing.antigravityCostUSD(
+            model: "MODEL_PLACEHOLDER_M999", inputTokens: 1_000_000, cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0, outputTokens: 0, dataSet: PricingHardcoded.fallback
+        ))
+    }
+
+    /// The bundled table plus Gemini rows the bundle may not have yet, at
+    /// fixed synthetic rates, so a test never depends on this machine's
+    /// refreshed pricing cache.
+    static func pricingWithGemini(_ extra: [String: PricingDataSet.GeminiEntry]) -> PricingDataSet {
+        let base = PricingHardcoded.fallback
+        return PricingDataSet(
+            schemaVersion: base.schemaVersion,
+            updatedAt: "test-fixed",
+            calculationVersion: base.calculationVersion,
+            providers: .init(
+                codex: base.providers.codex,
+                claude: base.providers.claude,
+                gemini: .init(
+                    displayName: base.providers.gemini.displayName,
+                    models: base.providers.gemini.models.merging(extra) { _, new in new }
+                ),
+                grok: base.providers.grok,
+                antigravity: base.providers.antigravity,
+                muse: base.providers.muse,
+                mistral: base.providers.mistral,
+                cognition: base.providers.cognition
+            )
+        )
     }
 
     func testResolvesPlaceholderModelNameAndReprices() async throws {
+        PricingResolver.testOverride = Self.pricingWithGemini([
+            "gemini-3.5-flash": .init(input: 1.5e-6, output: 9e-6, cacheRead: 1.5e-7)
+        ])
+        defer { PricingResolver.testOverride = nil }
         let home = try makeTempHome()
         defer { cleanup(home) }
         // Seed the label store: placeholder id -> real Flash label.
@@ -808,10 +881,8 @@ final class AntigravityCostScannerTests: XCTestCase {
         let snap = try XCTUnwrap(snapshot)
         // Name resolved to the real label, not the raw placeholder.
         XCTAssertEqual(snap.modelBreakdowns.map(\.modelName), ["Gemini 3.5 Flash (High)"])
-        // Re-priced at the Flash rate — strictly cheaper than the
-        // antigravity-default ($3 / Mtok) the bare placeholder would hit.
-        XCTAssertGreaterThan(snap.allTimeCostUSD, 0)
-        XCTAssertLessThan(snap.allTimeCostUSD, 3.0)
+        // Priced at the resolved label's Gemini row: 1M input at $1.5 / Mtok.
+        XCTAssertEqual(snap.allTimeCostUSD, 1.5, accuracy: 1e-9)
     }
 
     func testKeepsRawModelIdWhenNoLabelKnown() async throws {
