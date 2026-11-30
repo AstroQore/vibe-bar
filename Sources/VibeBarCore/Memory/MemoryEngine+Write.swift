@@ -1214,7 +1214,8 @@ extension MemoryEngine {
         // A hub scoped `host:<slug>` (or another prefix) keeps its own
         // prefix; any other hub is a project.
         let newScope = hub.scopeValue.slug == slug && hub.scopeValue.isValid ? hub.scopeValue : MemoryScope.project(slug)
-        let oldSlug = record.scopeValue.slug
+        // Entity keys are case-folded (`linkKey`), so the scope slug is too.
+        let oldSlug = record.scopeValue.slug.map(MemoryMarkdown.linkKey)
         var dropped: [String] = []
         var entities: [String] = []
         for entity in record.entities {
@@ -1270,8 +1271,16 @@ extension MemoryEngine {
             return refusal("The text contains the hub's state-block markers, which the engine places itself. Nothing was written; "
                 + "send the lead paragraph without them.")
         }
-        guard MemoryMarkdown.headings(in: text).isEmpty else {
-            return refusal("A lead paragraph has no headings; send it as plain paragraphs. Nothing was written.")
+        // `why` is quoted into the History entry, so it follows the same
+        // rules: a heading there would become the hub's last section, and an
+        // unclosed fence anywhere would hide the state block from every reader.
+        let why = request.why ?? ""
+        guard MemoryMarkdown.headings(in: text).isEmpty, MemoryMarkdown.headings(in: why).isEmpty else {
+            return refusal("A lead paragraph and its 'why' have no headings; send them as plain paragraphs. Nothing was written.")
+        }
+        guard MemoryMarkdown.hasBalancedFences(text), MemoryMarkdown.hasBalancedFences(why) else {
+            return refusal("A code fence (``` or ~~~) in 'text' or 'why' is not closed; an open fence would hide the hub's "
+                + "state block. Close it and call again. Nothing was written.")
         }
         let hubs = index.records(basenameKey: slug).filter(\.isHub)
         guard let hub = hubs.first else {
@@ -1324,12 +1333,22 @@ extension MemoryEngine {
         if !oldLead.isEmpty {
             let day = clock.day()
             let why = request.why?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let note = "_Replaced by \(Self.cleanAuthor(request.author)) on \(day)" + (why.isEmpty ? "._" : ": \(why)_")
+            let note = "_Replaced by \(Self.cleanAuthor(request.author)) on \(day)" + (why.isEmpty ? "._" : ": \(why.replacingOccurrences(of: "\r\n", with: "\n"))_")
             let entry = "### Lead until \(day)\n\n\(oldLead.replacingOccurrences(of: "\r\n", with: "\n"))\n\n\(note)\n"
             let lastH2 = MemoryMarkdown.headings(in: body).last { $0.level == 2 }
             let section = lastH2?.text == Self.hubHistoryHeading ? entry : "## \(Self.hubHistoryHeading)\n\n" + entry
-            while body.hasSuffix("\n") || body.hasSuffix("\r") { body.removeLast() }
-            body += ("\n\n" + section).replacingOccurrences(of: "\n", with: newline)
+            // Strip line terminators scalar by scalar: "\r\n" is one
+            // Character, so a Character-level suffix test misses it.
+            var scalars = body.unicodeScalars
+            while let last = scalars.last, last == "\n" || last == "\r" { scalars.removeLast() }
+            body = String(scalars) + ("\n\n" + section).replacingOccurrences(of: "\n", with: newline)
+        }
+        // Whatever the input, the result must still have the same state
+        // block where every reader finds it, or nothing is written.
+        guard case .success = MemoryMarkdown.hubLead(in: body),
+              MemoryMarkdown.managedBlock(in: body) == MemoryMarkdown.managedBlock(in: document.body)
+        else {
+            return refusal("The new lead would leave \(hub.path)'s state block unreadable; nothing was written. Send plain paragraphs.")
         }
         let stamped = document.setting([("updated", .string(clock.timestamp()))])
         let rendered = stamped.render()

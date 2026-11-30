@@ -295,6 +295,13 @@ public enum MemoryMarkdown {
         return nil
     }
 
+    /// Whether every code fence in `text` is closed: an odd number of fence
+    /// lines would swallow everything after it, the state-block markers
+    /// included, for every reader of the body.
+    public static func hasBalancedFences(_ text: String) -> Bool {
+        lines(text).filter(isFence).count % 2 == 0
+    }
+
     /// Where a hub's lead paragraph sits: the lines strictly between its H1
     /// (`h1Line`) and the line that opens its marked block (`beginLine`).
     public struct HubLeadLocation: Equatable, Sendable {

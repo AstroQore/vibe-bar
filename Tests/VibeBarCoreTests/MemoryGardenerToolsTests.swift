@@ -482,3 +482,80 @@ final class MemoryReviewPerformanceTests: XCTestCase {
         XCTAssertEqual(clock.day(V.fixedNow), "2026-11-30")
     }
 }
+
+/// Review findings on the gardener tools: inputs that could brick a hub,
+/// case-folded hub keys, and CRLF hubs.
+final class MemoryGardenerToolsFollowUpTests: XCTestCase {
+    private typealias V = MemoryTestVault
+
+    private func ready(_ vault: MemoryTestVault) async throws -> MemoryEngine {
+        let engine = try vault.engine()
+        await engine.reconcile()
+        return engine
+    }
+
+    func testReplaceLeadRefusesOpenFencesAndHeadingsInWhy() async throws {
+        let vault = try V()
+        let engine = try await ready(vault)
+        let created = await engine.save(MemorySaveRequest(text: "Lead.", kind: .hub, project: "tidy"))
+        let path = try XCTUnwrap(created.path)
+        let before = vault.read(path)
+        let cases: [(MemorySaveRequest, String)] = [
+            (MemorySaveRequest(text: "Run:\n```\nswift build", kind: .hub, project: "tidy", replaceLead: true), "not closed"),
+            (MemorySaveRequest(text: "x", kind: .hub, project: "tidy", why: "see\n~~~\nopen", replaceLead: true), "not closed"),
+            (MemorySaveRequest(text: "x", kind: .hub, project: "tidy", why: "because\n## Notes", replaceLead: true), "no headings")
+        ]
+        for (request, expected) in cases {
+            let result = await engine.save(request)
+            XCTAssertEqual(result.action, .refused, expected)
+            XCTAssertTrue(result.message.contains(expected), result.message)
+        }
+        XCTAssertEqual(vault.read(path), before)
+
+        // A closed fence is fine, and the block stays where every reader finds it.
+        let fenced = await engine.save(MemorySaveRequest(text: "Run:\n\n```\nswift build\n```", kind: .hub, project: "tidy", replaceLead: true))
+        XCTAssertEqual(fenced.action, .updated, fenced.message)
+        let after = MemoryNoteDocument(text: vault.read(path)).body
+        XCTAssertNotNil(MemoryMarkdown.managedBlock(in: after))
+        let again = await engine.save(MemorySaveRequest(text: "Plain lead.", kind: .hub, project: "tidy", why: "tidy", replaceLead: true))
+        XCTAssertEqual(again.action, .updated, again.message)
+        XCTAssertEqual(vault.read(path).components(separatedBy: "## History").count, 2)
+        XCTAssertTrue(MemoryMarkdown.hasBalancedFences("a\n```\nb\n```\n"))
+        XCTAssertFalse(MemoryMarkdown.hasBalancedFences("a\n```\nb\n"))
+    }
+
+    func testReplaceLeadKeepsACRLFHubsLineEndings() async throws {
+        let vault = try V()
+        let text = V.note(id: V.ulid(1), title: "Crlf", kind: "hub", scope: "project:crlf",
+                          body: "# Crlf\n\nOld lead.\n\n<!-- vibebar:begin state -->\nx\n<!-- vibebar:end -->\n\n\n")
+            .replacingOccurrences(of: "\n", with: "\r\n")
+        try vault.write("hubs/crlf.md", text)
+        let engine = try await ready(vault)
+        let result = await engine.save(MemorySaveRequest(text: "New lead.", kind: .hub, project: "crlf", replaceLead: true))
+        XCTAssertEqual(result.action, .updated, result.message)
+        let after = vault.read("hubs/crlf.md")
+        XCTAssertFalse(after.replacingOccurrences(of: "\r\n", with: "").contains("\n"), "every line ends in CRLF")
+        XCTAssertTrue(after.contains("<!-- vibebar:end -->\r\n\r\n## History\r\n\r\n### Lead until 2026-11-30\r\n\r\nOld lead.\r\n"), after)
+        XCTAssertTrue(after.contains("\r\n\r\nNew lead.\r\n\r\n<!-- vibebar:begin state -->"), after)
+    }
+
+    func testRehomeAndContextCompareHubKeysCaseInsensitively() async throws {
+        let vault = try V()
+        try vault.write("hubs/vibe-bar.md", V.note(id: V.ulid(1), title: "Vibe Bar", kind: "hub", scope: "project:vibe-bar", body: "# Vibe Bar\n"))
+        try vault.write("hubs/sub.md", V.note(id: V.ulid(2), title: "Sub", kind: "hub", scope: "project:sub", body: "# Sub\n"))
+        try vault.write("hubs/debug-agent.md", V.note(id: V.ulid(3), title: "Debug Agent", kind: "hub", scope: "project:debug-agent", body: "# Debug Agent\n"))
+        try vault.write("notes/2026/a.md", V.note(id: V.ulid(4), title: "Mixed case", scope: "project:Vibe-Bar", entities: ["Vibe-Bar"],
+                                                  body: "The quota card had a bug.\n"))
+        let engine = try await ready(vault)
+        let context = await engine.context(cwd: "/Users/example/Code/vibe-bar", task: "修复 bug")
+        let ids = context.sections.first { $0.title == "Relevant to the task" }?.items.map(\.id) ?? []
+        let own = try XCTUnwrap(ids.firstIndex(of: V.ulid(4)), "\(ids)")
+        if let other = ids.firstIndex(of: V.ulid(3)) { XCTAssertLessThan(own, other) }
+
+        let moved = await engine.rehome(handle: V.ulid(4), project: "sub")
+        XCTAssertEqual(moved.action, .rehomed, moved.message)
+        let text = vault.read("notes/2026/a.md")
+        XCTAssertTrue(text.contains("entities: [\"[[sub]]\"]"), text)
+        XCTAssertFalse(text.contains("Vibe-Bar"), text)
+    }
+}

@@ -492,7 +492,9 @@ extension MemoryEngine {
     /// A note of the project whose hub is `hub` (slug `slug`): the hub
     /// itself, a note scoped to it, or one linking it in `entities`.
     static func belongs(_ record: MemoryNoteRecord, toProject slug: String, hub: MemoryNoteRecord) -> Bool {
-        record.path == hub.path || record.scopeValue.slug == slug || record.entityKeys.contains(slug)
+        let key = MemoryMarkdown.linkKey(slug)
+        return record.path == hub.path || record.scopeValue.slug.map(MemoryMarkdown.linkKey) == key
+            || record.entityKeys.contains(key)
     }
 
     /// The hub's context item within `maxChars`: the whole state block when
