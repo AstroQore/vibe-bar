@@ -268,6 +268,7 @@ class Builder:
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_text(self.rewrite_text(src.read_text()))
         self.fabricate_new_provider_quotas()
+        self.fabricate_codex_usage_breakdown()
 
     def fabricate_new_provider_quotas(self) -> None:
         """Devin, Mistral Vibe and Muse caches, shaped as their adapters write
@@ -311,6 +312,65 @@ class Builder:
             made.append(quota["tool"])
         if made:
             self.report.append("fabricated quotas: " + ", ".join(made))
+
+    # Shares of the Codex usage split chatgpt.com's Usage › Analytics reports,
+    # as `CodexUsageBreakdownSummarizer` folds them (feature, surface, model).
+    CODEX_BREAKDOWN = {
+        "features": [("Chats", ["user"], 0.58), ("Subagents", ["subagent"], 0.21),
+                     ("Automations", ["automation"], 0.09), ("GitHub code review", ["codex_web_code_review"], 0.07),
+                     ("Other", ["thread_title", "memory_consolidation"], 0.05)],
+        "surfaces": [("Desktop app", ["desktop_app"], 0.52), ("CLI", ["cli"], 0.27),
+                     ("IDE extensions", ["vscode"], 0.12), ("GitHub code review", ["github_code_review"], 0.09)],
+        "models": [("gpt-5.5", ["gpt-5.5/standard"], 0.71), ("gpt-5.5 · fast", ["gpt-5.5/fast"], 0.18),
+                   ("gpt-5.5-mini", ["gpt-5.5-mini/standard"], 0.11)],
+    }
+
+    def fabricate_codex_usage_breakdown(self) -> None:
+        """Give the demo ChatGPT Agentic account the daily usage split the
+        quota adapter attaches (`AccountQuota.usageBreakdown`) and the surface
+        shares it puts on the weekly bucket, for a source store that has none."""
+        path = self.output / "quotas" / quota_cache_name(DEMO_CODEX_ACCOUNT_ID)
+        if not path.is_file():
+            return
+        quota = read_json(path)
+        inner = quota.get("quota") or quota
+        if inner.get("usageBreakdown"):
+            return
+        weekly = next((b for b in inner.get("buckets", []) if b.get("id") == "weekly"), None)
+        today = self.now.astimezone(dt.timezone.utc).date()
+
+        def rows(kind: str, total: float) -> list[dict]:
+            return [{"label": label, "value": round(total * share, 2), "fraction": share, "members": members}
+                    for label, members, share in self.CODEX_BREAKDOWN[kind]]
+
+        def period(kind: str, first: dt.date, total: float, credits: float, **extra: object) -> dict:
+            value = {"kind": kind, "firstDay": first.isoformat(), "lastDay": today.isoformat(),
+                     "dayCount": (today - first).days + 1, "total": total,
+                     "features": rows("features", total), "surfaces": rows("surfaces", total),
+                     "models": rows("models", credits), "modelUnits": "credits"}
+            value.update(extra)
+            return value
+
+        breakdown = {
+            "units": "percent",
+            "fetchedAt": ref_seconds(self.now - dt.timedelta(minutes=6)),
+            "isStale": False,
+            "last7Days": period("lastDays", today - dt.timedelta(days=6), 61.0, 4200.0),
+            "last30Days": period("lastDays", today - dt.timedelta(days=29), 214.0, 15100.0),
+        }
+        if weekly and weekly.get("resetAt") is not None and weekly.get("rawWindowSeconds") and not weekly.get("notStarted"):
+            start_ref = float(weekly["resetAt"]) - float(weekly["rawWindowSeconds"])
+            start = dt.datetime.fromtimestamp(start_ref + REFERENCE_EPOCH, dt.timezone.utc)
+            if start <= self.now:
+                used = float(weekly.get("usedPercent", 0))
+                breakdown["currentWindow"] = period("currentWindow", start.date(), max(used, 1.0), 3800.0,
+                                                    bucketId="weekly", windowStart=start_ref)
+                if used > 0:
+                    weekly["shares"] = [{"label": label, "usedPercent": round(used * share, 3)}
+                                        for label, _, share in self.CODEX_BREAKDOWN["surfaces"]]
+        inner["usageBreakdown"] = breakdown
+        write_json(path, quota)
+        self.report.append("fabricated Codex usage breakdown")
 
     def build_timelines(self) -> None:
         cutoff = ref_seconds(self.now - dt.timedelta(days=self.days))

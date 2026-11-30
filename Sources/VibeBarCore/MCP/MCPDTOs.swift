@@ -175,6 +175,9 @@ public struct MCPQuotaAccountDTO: Codable, Equatable, Sendable {
     /// Manual usage-limit resets the account can still spend. Absent when
     /// the provider has no such credits or its source did not report them.
     public let resetCredits: MCPResetCreditsDTO?
+    /// ChatGPT Agentic: Codex use by feature, surface and model, from
+    /// chatgpt.com's per-calendar-day analytics. Absent when not read.
+    public let usageBreakdown: MCPUsageBreakdownDTO?
 
     public init(
         accountId: String,
@@ -191,7 +194,8 @@ public struct MCPQuotaAccountDTO: Codable, Equatable, Sendable {
         error: String?,
         chatAllowance: MCPChatAllowanceDTO? = nil,
         ollamaCredits: MCPOllamaCreditUsageDTO? = nil,
-        resetCredits: MCPResetCreditsDTO? = nil
+        resetCredits: MCPResetCreditsDTO? = nil,
+        usageBreakdown: MCPUsageBreakdownDTO? = nil
     ) {
         self.accountId = accountId
         self.tool = tool
@@ -208,6 +212,79 @@ public struct MCPQuotaAccountDTO: Codable, Equatable, Sendable {
         self.chatAllowance = chatAllowance
         self.ollamaCredits = ollamaCredits
         self.resetCredits = resetCredits
+        self.usageBreakdown = usageBreakdown
+    }
+}
+
+/// `accounts[].usageBreakdown`. Values are the service's per-day numbers in
+/// `units` (models: `modelUnits`, usually `credits`); `share` is a row's part
+/// of its dimension, 0…1. Days are UTC calendar days, so `currentWindow`
+/// (the weekly window's days so far) is day-granular: its first day can hold
+/// the end of the previous window. `isStale` marks a kept copy after a
+/// failed or overdue read.
+public struct MCPUsageBreakdownDTO: Codable, Equatable, Sendable {
+    public struct Row: Codable, Equatable, Sendable {
+        public let label: String
+        public let value: Double
+        public let share: Double
+        /// The service's raw keys folded into the row.
+        public let sources: [String]
+
+        init(_ row: QuotaUsageBreakdown.Row) {
+            label = row.label
+            value = row.value
+            share = row.fraction
+            sources = row.members
+        }
+    }
+
+    public struct Period: Codable, Equatable, Sendable {
+        /// `currentWindow` or `lastDays`.
+        public let kind: String
+        public let bucketId: String?
+        public let windowStart: Date?
+        public let firstDay: String
+        public let lastDay: String
+        public let days: Int
+        public let total: Double
+        public let byFeature: [Row]
+        public let bySurface: [Row]
+        public let byModel: [Row]
+        public let modelUnits: String?
+
+        init(_ period: QuotaUsageBreakdown.Period) {
+            kind = period.kind.rawValue
+            bucketId = period.bucketId
+            windowStart = period.windowStart
+            firstDay = period.firstDay
+            lastDay = period.lastDay
+            days = period.dayCount
+            total = period.total
+            byFeature = period.features.map(Row.init)
+            bySurface = period.surfaces.map(Row.init)
+            byModel = period.models.map(Row.init)
+            modelUnits = period.modelUnits
+        }
+    }
+
+    public let source: String
+    public let units: String?
+    public let dayBoundary: String
+    public let fetchedAt: Date
+    public let isStale: Bool
+    public let currentWindow: Period?
+    public let last7Days: Period?
+    public let last30Days: Period?
+
+    public init(_ breakdown: QuotaUsageBreakdown) {
+        source = "chatgpt.com daily-token-usage-breakdown"
+        units = breakdown.units
+        dayBoundary = "UTC"
+        fetchedAt = breakdown.fetchedAt
+        isStale = breakdown.isStale
+        currentWindow = breakdown.currentWindow.map(Period.init)
+        last7Days = breakdown.last7Days.map(Period.init)
+        last30Days = breakdown.last30Days.map(Period.init)
     }
 }
 
@@ -325,7 +402,8 @@ extension MCPQuotaAccountDTO {
             error: error?.agentFacingMessage,
             chatAllowance: quota.chatGPTChat.map(MCPChatAllowanceDTO.init),
             ollamaCredits: quota.ollamaCredits.map(MCPOllamaCreditUsageDTO.init),
-            resetCredits: quota.resetCredits.map(MCPResetCreditsDTO.init)
+            resetCredits: quota.resetCredits.map(MCPResetCreditsDTO.init),
+            usageBreakdown: quota.usageBreakdown.map(MCPUsageBreakdownDTO.init)
         )
     }
 }

@@ -6,13 +6,17 @@ public struct CodexQuotaAdapter: QuotaAdapter {
     private let endpoint = URL(string: "https://chatgpt.com/backend-api/wham/usage")!
     private let session: URLSession
     private let credentialResolver: @Sendable (CredentialSource, AccountIdentity) throws -> CodexCredential
+    /// Where the daily usage breakdown is kept and throttled; nil skips it.
+    private let usageBreakdownStore: CodexUsageBreakdownStore?
 
     public init(
         session: URLSession = .shared,
-        credentialResolver: (@Sendable (CredentialSource, AccountIdentity) throws -> CodexCredential)? = nil
+        credentialResolver: (@Sendable (CredentialSource, AccountIdentity) throws -> CodexCredential)? = nil,
+        usageBreakdownStore: CodexUsageBreakdownStore? = .shared
     ) {
         self.session = session
         self.credentialResolver = credentialResolver ?? Self.defaultResolver
+        self.usageBreakdownStore = usageBreakdownStore
     }
 
     public func fetch(for account: AccountIdentity) async throws -> AccountQuota {
@@ -77,13 +81,25 @@ public struct CodexQuotaAdapter: QuotaAdapter {
             throw QuotaError.unknown("HTTP \(code)")
         }
 
-        let buckets: [QuotaBucket]
+        var buckets: [QuotaBucket]
         do {
             buckets = try CodexResponseParser.parse(data: data)
         } catch let qe as QuotaError {
             throw qe
         } catch {
             throw QuotaError.parseFailure(String(describing: error))
+        }
+
+        // Best effort, after the quota itself was read: a failure here keeps
+        // the last copy (marked stale) or none, never the quota.
+        let usageBreakdown = await resolveUsageBreakdown(
+            accountKey: account.id,
+            accessToken: credential.accessToken,
+            accountId: credential.accountId,
+            buckets: buckets
+        )
+        if let usageBreakdown {
+            buckets = CodexUsageBreakdownSummarizer.apply(usageBreakdown, to: buckets)
         }
 
         let resetCredits = await resolveResetCredits(
@@ -102,7 +118,33 @@ public struct CodexQuotaAdapter: QuotaAdapter {
             email: credential.email ?? account.email,
             queriedAt: Date(),
             error: nil,
-            resetCredits: resetCredits
+            resetCredits: resetCredits,
+            usageBreakdown: usageBreakdown
+        )
+    }
+
+    /// The daily usage split (chatgpt.com Usage › Analytics), read with the
+    /// bearer credential the quota read just used, through the store's
+    /// throttle, and summarised against this read's weekly window.
+    private func resolveUsageBreakdown(
+        accountKey: String,
+        accessToken: String,
+        accountId: String?,
+        buckets: [QuotaBucket]
+    ) async -> QuotaUsageBreakdown? {
+        guard let store = usageBreakdownStore else { return nil }
+        let session = session
+        let now = Date()
+        guard let resolved = await store.resolve(accountKey: accountKey, now: now, fetch: {
+            try await CodexUsageBreakdownFetcher.fetch(
+                accessToken: accessToken, accountId: accountId, session: session, now: now)
+        }) else { return nil }
+        return CodexUsageBreakdownSummarizer.summarize(
+            payload: resolved.payload,
+            weekly: buckets.first { $0.id == CodexUsageBreakdownSummarizer.weeklyBucketID },
+            fetchedAt: resolved.fetchedAt,
+            isStale: resolved.isStale,
+            now: now
         )
     }
 
