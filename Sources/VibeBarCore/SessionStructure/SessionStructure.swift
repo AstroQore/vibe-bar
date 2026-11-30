@@ -577,7 +577,12 @@ public enum SessionUsageSource: String, Codable, Sendable, Hashable {
     /// fills only turns that have none.
     case responseRecords
     /// Claude: per-message `usage`, deduplicated by message + request id.
+    /// AntiGravity (`SessionDetailStatsService`): its database's per-request
+    /// counts, before the usage scan has reached the conversation.
     case summedMessages
+    /// AntiGravity (`SessionDetailStatsService`): the usage ledger's rows
+    /// for the conversation id — the Usage page's own figures.
+    case usageLedger
     /// Codex: `threads.tokens_used` in `~/.codex/state_5.sqlite` (total only).
     case codexStateDatabase
     /// Codex: a session cut at its inherited-history ordinal that wrote no

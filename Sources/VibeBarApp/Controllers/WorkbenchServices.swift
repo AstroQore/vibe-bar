@@ -70,7 +70,11 @@ final class WorkbenchServices: ObservableObject {
     /// first read.
     var sessionsPage: SessionsPageController {
         if let sessionsPageStorage { return sessionsPageStorage }
-        let controller = SessionsPageController(manager: sessions, structure: SessionStructureService.live())
+        let controller = SessionsPageController(
+            manager: sessions,
+            structure: SessionStructureService.live(),
+            detail: SessionDetailStatsService.live(ledger: usageLedger)
+        )
         controller.insights = insights
         insights.attach(page: controller)
         sessionsPageStorage = controller

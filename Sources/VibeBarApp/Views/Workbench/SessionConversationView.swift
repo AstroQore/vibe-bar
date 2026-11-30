@@ -480,10 +480,13 @@ private struct SessionConversationHeader: View {
             BorderlessIconButton(systemImage: "number", help: L10n.Workbench.Sessions.copySessionID) {
                 manager.copyToClipboard(summary.sessionID, note: L10n.Workbench.Sessions.Toast.sessionIDCopied)
             }
-            BorderlessIconButton(systemImage: "doc.on.clipboard", help: L10n.Workbench.Sessions.copyResumeCommand) {
-                manager.copyResumeCommand(for: summary)
+            // Only when there is a command: the resume button already says
+            // why there is none, and a second dead control said nothing.
+            if manager.resumeShellLine(for: summary) != nil {
+                BorderlessIconButton(systemImage: "doc.on.clipboard", help: L10n.Workbench.Sessions.copyResumeCommand) {
+                    manager.copyResumeCommand(for: summary)
+                }
             }
-            .disabled(manager.resumeShellLine(for: summary) == nil)
             if let project = summary.projectDir {
                 BorderlessIconButton(systemImage: "folder", help: L10n.Workbench.Sessions.Meta.openFolder) {
                     manager.openFolder(project)
@@ -624,12 +627,23 @@ private struct SessionResumeButton: View {
     let manager: SessionManagerModel
     let summary: SessionSummary
 
+    /// Why there is no command, shown on hover and said on a click. A
+    /// disabled control shows no tooltip on macOS, so the unavailable button
+    /// stays enabled and answers instead of acting.
+    private var unavailableReason: String {
+        ClaudeSubagentFiles.isSubagentSummary(summary)
+            ? L10n.Workbench.Sessions.Resume.subagentHelp
+            : L10n.Workbench.Sessions.Resume.none
+    }
+
     var body: some View {
         let available = manager.resumeShellLine(for: summary) != nil
         let preferred = manager.preferredTerminal
         HStack(spacing: 0) {
             Button {
-                if preferred == .copyOnly {
+                if !available {
+                    manager.notify(unavailableReason)
+                } else if preferred == .copyOnly {
                     manager.copyResumeCommand(for: summary)
                 } else {
                     manager.resumeInTerminal(summary)
@@ -649,28 +663,9 @@ private struct SessionResumeButton: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.vibeBar)
-            Rectangle()
-                .fill(Color.white.opacity(0.35))
-                .frame(width: 1, height: 16)
-            Menu {
-                ForEach(PreferredTerminal.allCases.filter { $0 != .copyOnly }, id: \.self) { terminal in
-                    Button(L10n.Workbench.Sessions.Resume.inTerminal(terminal: terminal.displayName)) {
-                        manager.resume(summary, in: terminal)
-                    }
-                }
-                Divider()
-                Button(L10n.Workbench.Sessions.copyResumeCommand) { manager.copyResumeCommand(for: summary) }
-            } label: {
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 10, weight: .bold))
-                    .frame(width: 26, height: 30)
-                    .contentShape(Rectangle())
+            if available {
+                resumeMenu
             }
-            .menuStyle(.button)
-            .buttonStyle(.vibeBar)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .help(L10n.Workbench.Sessions.Resume.options)
         }
         .foregroundStyle(Color.white)
         .background(
@@ -678,11 +673,35 @@ private struct SessionResumeButton: View {
                 .fill(available ? summary.provider.accent : Color.secondary.opacity(0.35))
         )
         .fixedSize()
-        .disabled(!available)
         .opacity(available ? 1 : 0.7)
-        .help(available ? "" : (ClaudeSubagentFiles.isSubagentSummary(summary)
-            ? L10n.Workbench.Sessions.Resume.subagentHelp
-            : L10n.Workbench.Sessions.Resume.none))
+        .help(available ? "" : unavailableReason)
+        .accessibilityHint(available ? "" : unavailableReason)
+    }
+
+    @ViewBuilder
+    private var resumeMenu: some View {
+        Rectangle()
+            .fill(Color.white.opacity(0.35))
+            .frame(width: 1, height: 16)
+        Menu {
+            ForEach(PreferredTerminal.allCases.filter { $0 != .copyOnly }, id: \.self) { terminal in
+                Button(L10n.Workbench.Sessions.Resume.inTerminal(terminal: terminal.displayName)) {
+                    manager.resume(summary, in: terminal)
+                }
+            }
+            Divider()
+            Button(L10n.Workbench.Sessions.copyResumeCommand) { manager.copyResumeCommand(for: summary) }
+        } label: {
+            Image(systemName: "chevron.down")
+                .font(.system(size: 10, weight: .bold))
+                .frame(width: 26, height: 30)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.vibeBar)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(L10n.Workbench.Sessions.Resume.options)
     }
 }
 
