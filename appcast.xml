@@ -3,22 +3,22 @@
     <channel>
         <title>Vibe Bar</title>
         <item>
-            <title>1.9.5</title>
-            <pubDate>Thu, 26 Nov 2026 09:06:07 +0000</pubDate>
-            <link>https://github.com/AstroQore/vibe-bar/releases/tag/v1.9.5</link>
-            <sparkle:version>107</sparkle:version>
-            <sparkle:shortVersionString>1.9.5</sparkle:shortVersionString>
+            <title>1.10.1</title>
+            <pubDate>Mon, 30 Nov 2026 09:19:45 +0000</pubDate>
+            <link>https://github.com/AstroQore/vibe-bar/releases/tag/v1.10.1</link>
+            <sparkle:version>109</sparkle:version>
+            <sparkle:shortVersionString>1.10.1</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <description sparkle:format="markdown"><![CDATA[# Vibe Bar 1.9.5 (main)
+            <description sparkle:format="markdown"><![CDATA[# Vibe Bar 1.10.1 (main)
 
-See the [full release notes](https://github.com/AstroQore/vibe-bar/releases/tag/v1.9.5).
+See the [full release notes](https://github.com/AstroQore/vibe-bar/releases/tag/v1.10.1).
 ]]></description>
-            <enclosure url="https://github.com/AstroQore/vibe-bar/releases/download/v1.9.5/Vibe-Bar-1.9.5-macOS-arm64.zip" length="21236953" type="application/octet-stream" sparkle:edSignature="Qh45gHZi8qBRp9PxNHfGKzu+4FFz/b1d8ONxkU6JWPXeP1ryecVBQ0m+9oOSPciHsecbJE6S4jXWHYmvEbeBBw=="/>
+            <enclosure url="https://github.com/AstroQore/vibe-bar/releases/download/v1.10.1/Vibe-Bar-1.10.1-macOS-arm64.zip" length="24395699" type="application/octet-stream" sparkle:edSignature="GAhxp1sFl8aGqQbhA+MDswnIEtrvF82NoADjcMlHz/ybXZ++w3pZvmT6S/pksBKP3d/O8eEmC1CxnMVusjyLCA=="/>
         </item>
         <item>
             <title>1.9.1</title>
-            <pubDate>Thu, 26 Nov 2026 09:06:09 +0000</pubDate>
+            <pubDate>Mon, 30 Nov 2026 09:19:47 +0000</pubDate>
             <link>https://github.com/AstroQore/vibe-bar/releases/tag/v1.9.1-dev.102</link>
             <sparkle:channel>dev</sparkle:channel>
             <sparkle:version>102</sparkle:version>
