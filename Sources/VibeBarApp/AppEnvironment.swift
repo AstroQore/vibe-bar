@@ -276,7 +276,7 @@ final class AppEnvironment: ObservableObject {
 
         let scheduler = QuotaRefreshScheduler(
             service: service,
-            accountsProvider: { [weak accounts, weak settings, weak service] in
+            accountsProvider: { [weak accounts, weak settings] in
                 guard let accounts, let settings else { return [] }
                 if settings.mockEnabled {
                     return MockDataProvider.sampleAccounts()
@@ -292,10 +292,14 @@ final class AppEnvironment: ObservableObject {
                         visibleAccounts.append(account)
                     }
                 }
-                // Cursor's account reads Grok's pool on The X Subscription;
-                // it is refreshed only on request there (`XSubscriptionPolicy`).
-                let grokQuota = accounts.accounts(for: .grok).first.flatMap { service?.cachedQuota(for: $0.id) }
-                return XSubscriptionPolicy.automaticallyPolledAccounts(visibleAccounts, grok: grokQuota)
+                return visibleAccounts
+            },
+            // Cursor's account reads Grok's pool on The X Subscription: not
+            // polled automatically there, still refreshed when a caller names
+            // `cursor` (`XSubscriptionPolicy`).
+            automaticAccountFilter: { [weak accounts, weak service] candidates in
+                let grokQuota = accounts?.accounts(for: .grok).first.flatMap { service?.cachedQuota(for: $0.id) }
+                return XSubscriptionPolicy.automaticallyPolledAccounts(candidates, grok: grokQuota)
             },
             intervalProvider: { [weak settings] in
                 settings?.refreshIntervalSeconds ?? AppSettings.default.refreshIntervalSeconds

@@ -2123,7 +2123,10 @@ or (only when the JSON did not answer) the RPC's field 11 — any positive
 wins, no signal at all is `nil` and `QuotaService` keeps the previous
 answer; a cache from before the field falls back to "the Weekly carries
 shares". While unified, Cursor's account (`misc-cursor`) is not polled by
-the scheduler (a manual refresh from its Settings section still runs),
+the scheduler's automatic paths (timer, popover open, unnamed stale and
+window-boundary sweeps — `QuotaRefreshScheduler.automaticAccountFilter`);
+a refresh that names it still runs (its Settings section, MCP
+`quota.refresh` with `tools: ["cursor"]`, stale-only or forced),
 `AppEnvironment.quota(for: .cursor)` answers `nil`, and MCP `quota.get`
 leaves it out unless `tools` names `cursor`; the Grok account answers
 `subProvider: "X Subscription"`. Its cached data and Keychain items stay.
