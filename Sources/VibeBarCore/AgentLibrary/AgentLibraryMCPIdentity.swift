@@ -563,7 +563,18 @@ extension AgentLibraryService {
                 Dictionary(map.keys.map { (fold ? $0.lowercased() : $0, $0) }, uniquingKeysWith: { first, _ in first })
             }
             let l = keyed(left), r = keyed(right)
+            // Every spelling under one folded name, so names that differ only
+            // by case are all compared, never collapsed to one.
+            func spellings(_ map: [String: String], _ folded: String) -> [String] {
+                map.filter { (fold ? $0.key.lowercased() : $0.key) == folded }
+                    .map { $0.key + "\u{0}" + $0.value }.sorted()
+            }
             for folded in Set(l.keys).union(r.keys).sorted() {
+                if fold, let lk = l[folded], r[folded] != nil,
+                   spellings(left, folded).count > 1 || spellings(right, folded).count > 1 {
+                    if spellings(left, folded) != spellings(right, folded) { add(setting(lk), .value) }
+                    continue
+                }
                 switch (l[folded], r[folded]) {
                 case let (lk?, nil): add(setting(lk), .missing)
                 case let (nil, rk?): add(setting(rk), .added)

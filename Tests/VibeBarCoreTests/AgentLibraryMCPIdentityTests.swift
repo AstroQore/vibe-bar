@@ -497,6 +497,16 @@ final class AgentLibraryMCPIdentityTests: XCTestCase {
 
     /// Replacement semantics: settings only the target has are removed, and
     /// the preview lists exactly what the write changes.
+    func testHeadersDifferingOnlyByCaseAreAllCompared() {
+        let source = AgentMCPDefinition(name: "a", transport: .http, url: "https://x.invalid", headers: ["X-Auth": "a"])
+        let target = AgentMCPDefinition(name: "a", transport: .http, url: "https://x.invalid",
+                                        headers: ["X-Auth": "a", "x-auth": "a"])
+        let changes = AgentLibraryService.differences(base: target, compared: source)
+        XCTAssertTrue(changes.contains { $0.setting == .header("X-Auth") || $0.setting == .header("x-auth") },
+                      "removing a case-colliding duplicate is a change the preview must show")
+        XCTAssertTrue(AgentLibraryService.differences(base: source, compared: source).isEmpty)
+    }
+
     func testAlignmentRemovesTargetOnlySettingsAndPreviewMatchesTheWrite() async throws {
         try write(".claude.json", #"{"mcpServers": {"api": {"type": "http", "url": "https://api.example.invalid/mcp", "headersHelper": "mint"}}}"#)
         try write(".grok/config.toml", """
