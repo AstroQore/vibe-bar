@@ -194,7 +194,12 @@ extension MemoryEngine {
 
         // Evidence is appended, like a merge.
         let existingEvidence = record.evidenceList(in: self)
-        let addedEvidence = Self.normalisedNames(request.evidence, limit: 20).filter { !existingEvidence.contains($0) }
+        // Evidence is kept whole (paths, commands and URLs run long):
+        // trimmed and deduplicated only, as memory.save and memory.verify do.
+        var seenEvidence = Set(existingEvidence)
+        let addedEvidence = request.evidence
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seenEvidence.insert($0).inserted }
 
         var updates: [(String, MemoryYAMLValue)] = []
         if tags != record.tags { updates.append(("tags", .list(tags))) }

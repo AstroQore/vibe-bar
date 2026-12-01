@@ -16,6 +16,9 @@ public struct MemorySearchRequest: Sendable, Equatable {
     /// `memory.search` tool sets it: domain content is read only by a call
     /// that asks for that domain. The Workbench, the user's own view, does not.
     public var onlyNamedDomains: Bool
+    /// With `onlyNamedDomains`: the one domain admitted besides one `scope`
+    /// names (`memory.context` passes the cwd project's domain).
+    public var allowedDomain: String?
     public var limit: Int
     public var maxChars: Int
     /// The task the query serves, for the judge stage.
@@ -38,8 +41,10 @@ public struct MemorySearchRequest: Sendable, Equatable {
         task: String? = nil,
         includeSuperseded: Bool = false,
         coldFallback: Bool = true,
-        onlyNamedDomains: Bool = false
+        onlyNamedDomains: Bool = false,
+        allowedDomain: String? = nil
     ) {
+        self.allowedDomain = allowedDomain
         self.coldFallback = coldFallback
         self.onlyNamedDomains = onlyNamedDomains
         self.includeSuperseded = includeSuperseded
@@ -95,6 +100,10 @@ public enum MemoryRetrievalOptions {
     /// Notes whose coverage is measured exactly per request: the best by a
     /// cheap estimate, `max(limit × 5, this)`.
     static let minimumCoverageCandidates = 40
+    /// A common term's candidates, read only when no informative term
+    /// reaches an eligible note, stop at this many notes (after the
+    /// request's filters).
+    static let commonTermCandidates = 400
 
     // MARK: Relevance floor
 
@@ -511,7 +520,8 @@ extension MemoryEngine {
         func passes(_ record: MemoryNoteRecord) -> Bool {
             guard classes.contains(record.folderClass), statuses.contains(record.statusValue) else { return false }
             guard scopeFilter.admits(record) else { return false }
-            if request.onlyNamedDomains, scopeFilter.onlyDomain == nil, record.domain != nil { return false }
+            if request.onlyNamedDomains, scopeFilter.onlyDomain == nil, let domain = record.domain,
+               domain != request.allowedDomain { return false }
             if let kind = request.kind, record.kind != kind.rawValue { return false }
             if let projectSlug {
                 let inScope = record.scopeValue.prefix == .project && record.scopeValue.slug == projectSlug
@@ -537,20 +547,50 @@ extension MemoryEngine {
         //    eligible ones measured exactly. Eligibility is decided before
         //    the cap, so ineligible notes never hide eligible ones.
         if !statistics.isEmpty {
+            // Candidates come from the request's own filters, applied in SQL
+            // before any limit; the statistics' sets are corpus-wide and, for
+            // a common term, capped (they only give its idf).
+            let filter = MemoryCandidateFilter(
+                classes: classes, statuses: statuses, kind: request.kind?.rawValue,
+                onlyDomain: scopeFilter.onlyDomain, excludedDomains: scopeFilter.excludedDomains,
+                restrictDomains: request.onlyNamedDomains && scopeFilter.onlyDomain == nil,
+                allowedDomain: request.allowedDomain, frontMatterScope: scopeFilter.frontMatterScope,
+                projectSlug: projectSlug
+            )
+            func candidateSets(_ term: MemoryQueryTerm) -> (all: Set<String>, inTitle: Set<String>) {
+                let common = statistics.common.contains(term.text)
+                if !common, !filter.narrowsBeyondDomains {
+                    // Complete (uncapped) corpus sets; domains are a path prefix.
+                    let restricted = vaultConfig.restricted
+                    return ((statistics.notes[term.text] ?? []).filter { filter.admitsDomain(path: $0, restricted: restricted) },
+                            statistics.titleNotes[term.text] ?? [])
+                }
+                return index.candidateNotes(
+                    term: term, filter: filter, limit: common ? MemoryRetrievalOptions.commonTermCandidates : nil
+                )
+            }
             var estimate: [String: Double] = [:]
-            var informativePaths = Set<String>()
-            for term in statistics.terms {
-                if !statistics.common.contains(term.text) { informativePaths.formUnion(statistics.notes[term.text] ?? []) }
+            func add(_ term: MemoryQueryTerm, _ sets: (all: Set<String>, inTitle: Set<String>), only: Set<String>? = nil) {
                 let share = (statistics.idf[term.text] ?? 0) / Double(max(1, statistics.conceptTerms[term.concept]?.count ?? 1))
-                let titled = statistics.titleNotes[term.text] ?? []
-                for path in statistics.notes[term.text] ?? [] {
-                    estimate[path, default: 0] += share * (titled.contains(path) ? MemoryRetrievalOptions.titleWeight : 1)
+                for path in sets.all where only?.contains(path) ?? true {
+                    estimate[path, default: 0] += share * (sets.inTitle.contains(path) ? MemoryRetrievalOptions.titleWeight : 1)
                         * (Self.looksLikeHub(path) ? 2 : 1)
                 }
             }
-            // Notes holding only common terms are measured only when no note
-            // holds an informative one: they would be dropped below anyway.
-            let pool = informativePaths.isEmpty ? estimate : estimate.filter { informativePaths.contains($0.key) }
+            let informativeTerms = statistics.terms.filter { !statistics.common.contains($0.text) }
+            let commonTerms = statistics.terms.filter { statistics.common.contains($0.text) }
+            for term in informativeTerms { add(term, candidateSets(term)) }
+            let informativePaths = Set(estimate.keys)
+            if informativePaths.isEmpty {
+                // Only common terms reach eligible notes: they are the pool.
+                for term in commonTerms { add(term, candidateSets(term)) }
+            } else {
+                // Common terms only refine the order of the informative pool.
+                for term in commonTerms {
+                    add(term, (statistics.notes[term.text] ?? [], statistics.titleNotes[term.text] ?? []), only: informativePaths)
+                }
+            }
+            let pool = estimate
             let ordered = pool.sorted { ($0.value, $1.key) > ($1.value, $0.key) }
             var measured = 0
             for (path, _) in ordered {
@@ -842,8 +882,11 @@ extension MemoryEngine {
         var taskTerms: [String] = []
         let trimmedTask = task?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !trimmedTask.isEmpty {
+            // Segregated notes outside the cwd project's domain are left out
+            // before the measuring cap, not after it.
             let request = MemorySearchRequest(
-                query: trimmedTask, limit: 12, maxChars: maxChars, task: trimmedTask, includeSuperseded: false
+                query: trimmedTask, limit: 12, maxChars: maxChars, task: trimmedTask, includeSuperseded: false,
+                onlyNamedDomains: true, allowedDomain: projectDomain
             )
             let ranking = await rankedRetrieval(
                 request, appendSecondChunk: false, measuredNotes: MemoryRetrievalOptions.contextMeasuredNotes
@@ -940,8 +983,10 @@ extension MemoryEngine {
             let perItem = max(MemoryRetrievalOptions.contextMinimumExcerpt, remaining / slots)
             let excerpts = fresh.map { excerpt($0, maxChars: perItem, record: taskRecords[$0.path]) }
             addSection("Relevant to the task", excerpts, share: 1, limit: MemoryRetrievalOptions.contextTaskItems)
+            // Said only when nothing passed the floor: relevant notes already
+            // shown above (a workstream, the project hub) are an answer.
             let added = sections.count > before && sections.last?.title == "Relevant to the task"
-            if !added, !relevant.contains(where: { !shown.contains($0.path) }) {
+            if !added, relevant.isEmpty {
                 let searched = taskTerms.isEmpty ? "" : " (searched: \(taskTerms.joined(separator: ", ")))"
                 notices.append("No note passed the relevance floor for the task\(searched). Call memory.search with "
                     + "2–4 specific keywords (names, components, error words) to look further.")

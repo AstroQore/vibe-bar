@@ -189,6 +189,72 @@ final class MemoryRecallBehaviourTests: XCTestCase {
         XCTAssertTrue(excluded.contains("记忆召回"), excluded)
     }
 
+    // MARK: Review follow-ups (PR #507)
+
+    func testNoFloorNoticeWhenTheRelevantNotesAreShownAbove() async throws {
+        let vault = try V()
+        try vault.write("notes/2026/pelican.md", V.note(id: V.ulid(1), title: "Pelican migration plan", kind: "workstream",
+                                                       body: "Pelican migration moves the importer.\n"))
+        let engine = try await ready(vault)
+        let result = await engine.context(cwd: "/Users/example/scratch", task: "pelican migration")
+        XCTAssertEqual(result.sections.first { $0.title == "Open workstreams" }?.items.map(\.id), [V.ulid(1)])
+        XCTAssertFalse(result.sections.contains { $0.title == "Relevant to the task" })
+        XCTAssertNil(result.notice, "the relevant note is shown above; nothing to apologise for")
+        let none = await engine.context(cwd: "/Users/example/scratch", task: "quokka telemetry")
+        XCTAssertNotNil(none.notice)
+    }
+
+    func testContextLeavesOtherDomainsOutBeforeTheMeasuringCap() async throws {
+        let vault = try V()
+        for n in 0..<60 {
+            try vault.write("company/notes/c\(n).md", V.note(id: V.ulid(100 + n), title: "Quota refresh cookie \(n)", scope: "company",
+                                                         body: "Quota refresh reads the cookie; quota refresh cookie again.\n"))
+        }
+        // Unrelated notes, so the three words stay informative (under 15 %).
+        for n in 0..<400 {
+            try vault.write("notes/2026/f\(n).md", V.note(id: V.ulid(1_000 + n), title: "Filler \(n)", extra: ["tags: [filler]"],
+                                                          body: "Nothing about it here, entry \(n).\n"))
+        }
+        try vault.write("notes/2026/outside.md", V.note(id: V.ulid(1), title: "Notes on the refresh loop", extra: ["tags: [loop]"],
+                                                       body: "The quota refresh reads the session cookie once a minute.\n"))
+        let engine = try await ready(vault)
+        let result = await engine.context(cwd: "/Users/example/scratch", task: "quota refresh cookie")
+        let task = result.sections.first { $0.title == "Relevant to the task" }?.items.map(\.path) ?? []
+        XCTAssertEqual(task, ["notes/2026/outside.md"])
+    }
+
+    func testFiltersApplyBeforeTheCommonTermCap() async throws {
+        let vault = try V()
+        try vault.write("hubs/alpha.md", V.note(id: V.ulid(1), title: "Alpha", kind: "hub", scope: "project:alpha",
+                                                entities: ["alpha"], body: "# Alpha\n"))
+        for n in 0..<28 {
+            try vault.write("notes/2026/a\(n).md", V.note(id: V.ulid(100 + n), title: "Topic \(n)", extra: ["tags: [misc]"],
+                                                          body: "We deploy topic \(n) every week.\n"))
+        }
+        for n in 0..<2 {
+            try vault.write("notes/2026/zz\(n).md", V.note(id: V.ulid(200 + n), title: "Alpha step \(n)", scope: "project:alpha",
+                                                           entities: ["alpha"], body: "Alpha uses a blue-green deploy, step \(n).\n"))
+        }
+        let engine = try await ready(vault)
+        // The project's hub may join through graph expansion; the matches are the two notes.
+        let scoped = await engine.search(MemorySearchRequest(query: "deploy", project: "alpha"))
+        XCTAssertEqual(Set(scoped.items.filter { !$0.flags.contains("graph") }.map(\.id)), [V.ulid(200), V.ulid(201)])
+        let byScope = await engine.search(MemorySearchRequest(query: "deploy", scope: "project:alpha"))
+        XCTAssertEqual(Set(byScope.items.filter { !$0.flags.contains("graph") }.map(\.id)), [V.ulid(200), V.ulid(201)])
+        let byKind = await engine.search(MemorySearchRequest(query: "deploy", kind: .hub))
+        XCTAssertTrue(byKind.items.isEmpty)
+    }
+
+    func testTagKeepsLongEvidenceWhole() async throws {
+        let vault = try taggingVault()
+        let engine = try await ready(vault)
+        let long = "https://example.org/runs/" + String(repeating: "a1b2c3", count: 30) + "?step=verify"
+        let result = await engine.tag(MemoryTagRequest(handle: V.ulid(4), addTags: ["ops"], evidence: [" \(long) ", long]))
+        XCTAssertEqual(result.action, .tagged, result.message)
+        XCTAssertTrue(vault.read("notes/2026/plain.md").contains(long))
+        XCTAssertTrue(result.message.contains("evidence +1"), result.message)
+    }
+
     // MARK: cwd → project
 
     func testProjectSlugsComeFromTheRepositoryOrTheCwdItself() throws {

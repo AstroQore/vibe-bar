@@ -260,7 +260,12 @@ FTS tables (exact for the index as it is; no cached table to keep in step), and
 15 % of the notes (in a corpus of at least 20) is **common**: it scores with its
 low idf but cannot make a note relevant. Counting stops just past that share, so
 a word in half the vault (a project's own name, say) costs no more than a rare
-one. Where a term matched weighs: the
+one. That capped count only gives the idf: the candidate notes are read
+separately with the call's filters (folder class, status, `kind`, domains,
+`scope`, `project`) applied in SQL before any limit, so a filtered search
+still finds every eligible note holding the term; a common term's candidates
+are read (up to 400 eligible notes) only when no informative term reaches an
+eligible note. Where a term matched weighs: the
 note's names ×3, a heading ×2, the body ×1. A note's score is, summed over the
 query's concepts, the concept's size times the mean over its terms of
 `idf × weight` for the matched ones. Its **coverage** is the same sum without
@@ -312,8 +317,12 @@ at most 6, and uses a relative floor of 0.25 instead of 0.35 (its own-project
 boost would otherwise push shared hubs under the bar); a hub that passes the
 term test through its names is never cut by the relative floor. A note of a
 segregated domain enters the brief only when the cwd's project hub is in that
-domain (§ 7). The section may be empty, and then the answer says so and suggests
-`memory.search` with 2–4 specific keywords. Its "more item(s)" count is only
+domain (§ 7). Notes of another domain are
+left out before the measuring cap, so they never take an in-domain note's
+place. The section may be empty, and then, when no note passed the floor at all,
+the answer says so and suggests `memory.search` with 2–4 specific keywords (a
+relevant note already shown as a workstream or the project hub needs no
+notice). Its "more item(s)" count is only
 relevant notes that did not fit. `memory.search` is looser: a one-keyword
 query works, and it orders by coverage.
 
@@ -431,7 +440,7 @@ on by default; a vault is only ever bound by the user.
 | `memory.supersede` | `{id?, ids?, text, evidence?, why}` → writes the replacement and links it with the notes it replaces. `id` names one note, `ids` several (both may be given; at least one is required, at most 50, a note named twice counts once). Every old note is checked before anything is written: each must exist outside a cold folder, none may be `superseded` already (refused with its replacement's id), all must be in one domain (outside every domain, or the same one), and a hub is replaced only on its own. The replacement takes the first note's kind, scope and volatility and the union of their in-domain `entities`; its `supersedes` lists every old note, and each old note gets `status: superseded` and `superseded_by` (§ 9's staged order). The old notes stay. If marking one fails, the answer is `incomplete` and names which old notes are already marked, which are unchanged and still current, and that the replacement is a candidate; `memory.verify` on it with evidence marks the rest and promotes it. |
 | `memory.forget` | `{id, why, mergedInto?}` → `status: archived`, with `why` kept as `archived_reason`; `mergedInto` (an `active` or `candidate` note of the same domain, not the note itself) is kept as `merged_into`. Nothing else changes and nothing is deleted. Forgetting an archived note again only records the reason and pointer. `memory.read` shows both ("archived because: …", "merged into …"). |
 | `memory.rehome` | `{id, project}` → files the note under another existing hub: `scope` becomes the hub's own scope (`project:<slug>`, or e.g. `host:<slug>` for a hub scoped so), `entities` drops the link to the old scope's hub and gains `[[<slug>]]`, and `updated` is set. Other entities, the body (its links included) and the file's place are unchanged. Refused for a hub, a cold note, an unknown, ambiguous or retired hub, and a hub in another domain. A note already filed there answers `rehomed` with "Nothing changed". Both hubs' blocks follow on the next daily pass. |
-| `memory.tag` | `{id, addTags?, removeTags?, addEntities?, removeEntities?, addAliases?, removeAliases?, evidence?}` → changes a note's names so recall finds it: rewrites only `tags`, `entities`, `aliases` (and `evidence` when given, appended) and `updated`, through the same byte-preserving front-matter edit as `memory.verify`; every other line stays. Added entities follow `memory.save`'s rules; the link to the scope's own hub is not removed here (`memory.rehome` moves it). Refused for a cold or archived note, with nothing to change, or when write tools are off. The answer lists exactly what changed (`tags +a, −b; entities +[[x]]`); action `tagged`. |
+| `memory.tag` | `{id, addTags?, removeTags?, addEntities?, removeEntities?, addAliases?, removeAliases?, evidence?}` → changes a note's names so recall finds it: rewrites only `tags`, `entities`, `aliases` (and `evidence` when given: appended whole, trimmed and deduplicated, never cut) and `updated`, through the same byte-preserving front-matter edit as `memory.verify`; every other line stays. Added entities follow `memory.save`'s rules; the link to the scope's own hub is not removed here (`memory.rehome` moves it). Refused for a cold or archived note, with nothing to change, or when write tools are off. The answer lists exactly what changed (`tags +a, −b; entities +[[x]]`); action `tagged`. |
 | `memory.review` | `{limit?, scope?}` → the queue a maintainer works through: candidates, conflicts, stale volatile notes, oversized and non-conforming notes, duplicate basenames, proposals, interrupted writes, and **weakly-linked** notes (active, outside every domain and cold folder, `scope: global`, no tags, entities or aliases: recall can match them only by their body; `Next:` names `memory.tag`). The weakly-linked category is the tool's only: the Workbench queue and its counts leave it out. Cold folders are left out (§ 2). The text answer closes with `Next:` and one line per category present, naming the tool call that settles it (JSON: `next`, category → line). Splitting an oversized note's body is not a tool call: a maintenance script does it, and the line says so. |
 
 Server instructions tell an agent to call `memory.context` once when it starts

@@ -1,6 +1,39 @@
 import Foundation
 import SQLite3
 
+/// What a request lets through, stated so the index can apply it in SQL
+/// (`MemoryIndexDatabase.candidateNotes`).
+struct MemoryCandidateFilter: Sendable, Equatable {
+    var classes: Set<MemoryFolderClass>
+    var statuses: Set<MemoryNoteStatus>
+    var kind: String? = nil
+    var onlyDomain: String? = nil
+    var excludedDomains: Set<String> = []
+    /// Leave out every segregated domain but `allowedDomain`.
+    var restrictDomains = false
+    var allowedDomain: String? = nil
+    var frontMatterScope: String? = nil
+    var projectSlug: String? = nil
+
+    /// Narrower than folder class, status and domains: a term's corpus-wide
+    /// note set must then be read again with the filter in SQL. Domains alone
+    /// are a path prefix, applied to that set directly (`admitsDomain`).
+    var narrowsBeyondDomains: Bool {
+        kind != nil || frontMatterScope != nil || projectSlug != nil
+    }
+
+    /// Whether a note at `path` passes the domain filters; `restricted` is
+    /// the vault's segregated top-level folders.
+    func admitsDomain(path: String, restricted: [String]) -> Bool {
+        let top = path.split(separator: "/").first.map(String.init) ?? ""
+        let domain = restricted.contains(top) ? top : nil
+        if let onlyDomain, domain != onlyDomain { return false }
+        if let domain, excludedDomains.contains(domain) { return false }
+        if restrictDomains, let domain, domain != allowedDomain { return false }
+        return true
+    }
+}
+
 /// What the index keeps per note: everything retrieval, ranking and review
 /// need without re-reading the file. The body lives in `chunks`.
 public struct MemoryNoteRecord: Codable, Hashable, Sendable {
@@ -521,6 +554,78 @@ final class MemoryIndexDatabase {
         // A common term (count reached the cap) cannot make a note relevant;
         // its title set would only refine an estimate, so it is not read.
         if let cap, all.count >= cap { return (all, []) }
+        return (all, paths("title : " + phrase))
+    }
+
+    /// The notes holding one term that a request may return, with every
+    /// filter it can state in SQL applied before `limit`: folder class,
+    /// status, kind, domains (by the path's first folder), a front-matter
+    /// scope, and a project (its scope, its hub's basename, or a link to it —
+    /// a superset of the record's `entities`, checked exactly afterwards).
+    /// Unlike `notesMatching`, never capped at the common threshold.
+    func candidateNotes(
+        term: MemoryQueryTerm, filter: MemoryCandidateFilter, limit: Int?
+    ) -> (all: Set<String>, inTitle: Set<String>) {
+        guard !filter.classes.isEmpty, !filter.statuses.isEmpty, term.text.count >= 2 else { return ([], []) }
+        let table = term.usesTrigram ? "chunk_fts" : "chunk_bigram"
+        let phrase = "\"" + term.text.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        // Enum raw values only, never caller text, so they are safe inline.
+        let classList = filter.classes.map { "'\($0.rawValue)'" }.sorted().joined(separator: ",")
+        let statusList = filter.statuses.map { "'\($0.rawValue)'" }.sorted().joined(separator: ",")
+        var clauses: [String] = []
+        var binds: [String] = []
+        func prefix(_ domain: String) -> String { domain + "/" }
+        if let kind = filter.kind {
+            clauses.append("n.kind = ?")
+            binds.append(kind)
+        }
+        if let only = filter.onlyDomain {
+            clauses.append("n.folder_class = 'segregated' AND substr(n.path, 1, length(?)) = ?")
+            binds += [prefix(only), prefix(only)]
+        }
+        for excluded in filter.excludedDomains.sorted() {
+            clauses.append("NOT (n.folder_class = 'segregated' AND substr(n.path, 1, length(?)) = ?)")
+            binds += [prefix(excluded), prefix(excluded)]
+        }
+        if filter.restrictDomains {
+            if let allowed = filter.allowedDomain {
+                clauses.append("(n.folder_class != 'segregated' OR substr(n.path, 1, length(?)) = ?)")
+                binds += [prefix(allowed), prefix(allowed)]
+            } else {
+                clauses.append("n.folder_class != 'segregated'")
+            }
+        }
+        if let scope = filter.frontMatterScope {
+            clauses.append("json_extract(n.record, '$.scope') = ?")
+            binds.append(scope)
+        }
+        if let project = filter.projectSlug {
+            clauses.append("""
+                (json_extract(n.record, '$.scope') = ? OR n.basename_key = ?
+                 OR EXISTS (SELECT 1 FROM links l WHERE l.src_path = n.path AND l.target_key = ?))
+                """)
+            binds += ["project:" + project, project, project]
+        }
+        let extra = clauses.map { " AND " + $0 }.joined()
+        func paths(_ match: String) -> Set<String> {
+            let sql = """
+                SELECT DISTINCT c.path FROM \(table) JOIN chunks c ON c.rowid = \(table).rowid
+                JOIN notes n ON n.path = c.path
+                WHERE \(table) MATCH ? AND n.folder_class IN (\(classList)) AND n.status IN (\(statusList))\(extra)
+                \(limit.map { " LIMIT \(max(1, $0))" } ?? "")
+                """
+            guard let statement = db.prepare(sql) else { return [] }
+            defer { sqlite3_finalize(statement) }
+            db.bindText(statement, 1, match)
+            for (offset, value) in binds.enumerated() { db.bindText(statement, Int32(offset + 2), value) }
+            var result = Set<String>()
+            while sqlite3_step(statement) == SQLITE_ROW {
+                if let path = db.columnText(statement, 0) { result.insert(path) }
+            }
+            return result
+        }
+        let all = paths(phrase)
+        guard !all.isEmpty else { return ([], []) }
         return (all, paths("title : " + phrase))
     }
 
