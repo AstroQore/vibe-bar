@@ -252,6 +252,13 @@ public final class QuotaService: ObservableObject {
             // Claude leaves a window that has not started out of the payload;
             // keep one this account was seen with, as not started, instead of
             // letting it vanish from the card (`QuotaWindowStart`).
+            // Grok's X Subscription flag comes from enrichment calls that can
+            // each fail; a refresh that heard nothing either way keeps what
+            // the last one knew, so the SpaceXAI family keeps its layout
+            // (`XSubscriptionPolicy`).
+            if quota.tool == .grok, quota.xSubscription == nil {
+                quota.xSubscription = lastSuccessByAccount[account.id]?.xSubscription
+            }
             if quota.tool == .claude {
                 quota.buckets = QuotaWindowStart.carryingUnstartedWindows(
                     current: quota.buckets,

@@ -145,20 +145,30 @@ public enum UsageQuotaTable {
     /// carries the pool (Cursor's finer percent) under "X Subscription",
     /// and Cursor's account drops its copy, leaving the account out if
     /// nothing else remains. Without a pool the accounts pass unchanged.
+    ///
+    /// `subsumesCursorAccount` is The X Subscription proper
+    /// (`XSubscriptionPolicy.isUnified`): Grok's account is the pool by
+    /// itself and Cursor's account is left out whole, whatever it cached.
     public static func foldingSharedPool(
         _ accounts: [Account],
         pool: SharedPoolSummary?,
         grokAccountId: String?,
-        cursorAccountId: String?
+        cursorAccountId: String?,
+        subsumesCursorAccount: Bool = false
     ) -> [Account] {
-        guard let pool, let grokAccountId, let cursorAccountId else { return accounts }
-        let cursorPlan = accounts.first { $0.tool == .cursor && $0.accountId == cursorAccountId }?.plan
+        guard let pool, let grokAccountId else { return accounts }
+        guard subsumesCursorAccount || cursorAccountId != nil else { return accounts }
+        let cursorPlan = subsumesCursorAccount
+            ? nil
+            : accounts.first { $0.tool == .cursor && $0.accountId == cursorAccountId }?.plan
         return accounts.compactMap { account in
             var account = account
             if account.tool == .grok, account.accountId == grokAccountId {
                 account.buckets = account.buckets.map { $0.id == pool.bucket.id ? pool.bucket : $0 }
                 account.nameOverride = SharedPoolSummary.subProviderName
                 account.plan = account.plan ?? cursorPlan
+            } else if account.tool == .cursor, subsumesCursorAccount {
+                return nil
             } else if account.tool == .cursor, account.accountId == cursorAccountId {
                 account.buckets.removeAll { $0.id == "grok_bot_weekly" }
                 if account.buckets.isEmpty { return nil }

@@ -67,6 +67,20 @@ enum CursorAppAuthError: Error {
     case sqlite(String)
 }
 
+/// What Cursor.app's stored sign-in looks like to Vibe Bar.
+enum CursorAppStoredSession: Sendable, Equatable {
+    /// A readable, unexpired JWT.
+    case usable(CursorAppAuthSession)
+    /// Cursor encrypts its token at rest (Cursor 3.32+,
+    /// `cursor.storage.authTokenEncryptionAtRest`): `cursorAuth/accessToken`
+    /// holds `<a>:<b>:<base64 ciphertext>` instead of a JWT. Vibe Bar does
+    /// not decrypt it and never reads the "Cursor Safe Storage" Keychain
+    /// item; browser cookies or The X Subscription pool are the way in.
+    case encrypted
+    /// No database, no token, or an expired / unreadable one.
+    case unavailable
+}
+
 /// Opens Cursor.app's global-state SQLite database strictly read-only.
 struct CursorAppAuthStore: Sendable {
     private let dbPath: String
@@ -81,14 +95,37 @@ struct CursorAppAuthStore: Sendable {
     }
 
     func loadSession(now: Date = Date()) throws -> CursorAppAuthSession? {
+        if case .usable(let session) = try loadStoredSession(now: now) { return session }
+        return nil
+    }
+
+    /// `loadSession`, telling an encrypted token apart from a missing one.
+    func loadStoredSession(now: Date = Date()) throws -> CursorAppStoredSession {
         guard FileManager.default.fileExists(atPath: dbPath),
               let token = try value(for: "cursorAuth/accessToken")?.trimmingCharacters(in: .whitespacesAndNewlines),
               !token.isEmpty
         else {
-            return nil
+            return .unavailable
         }
         let session = CursorAppAuthSession(accessToken: token)
-        return session.isUsable(now: now) ? session : nil
+        if session.isUsable(now: now) { return .usable(session) }
+        return Self.isEncryptedAtRest(token) ? .encrypted : .unavailable
+    }
+
+    /// The shape Cursor writes when it encrypts its token at rest: three or
+    /// more colon-separated, non-empty parts, the last a base64 blob, and
+    /// none of the JWT's dot-separated segments. Shape only — nothing here
+    /// tries to decrypt it.
+    static func isEncryptedAtRest(_ token: String) -> Bool {
+        let parts = token.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count >= 3, parts.allSatisfy({ !$0.isEmpty }),
+              !token.contains("."), let last = parts.last, last.count >= 16
+        else { return false }
+        var payload = String(last)
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        payload += String(repeating: "=", count: (4 - payload.count % 4) % 4)
+        return Data(base64Encoded: payload) != nil
     }
 
     private func value(for key: String) throws -> String? {

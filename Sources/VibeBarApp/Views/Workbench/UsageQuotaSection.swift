@@ -100,7 +100,8 @@ struct UsageQuotaSection: View {
             out,
             pool: SharedPoolSummary.resolve(environment: environment),
             grokAccountId: environment.account(for: .grok)?.id,
-            cursorAccountId: environment.account(for: .cursor)?.id
+            cursorAccountId: environment.account(for: .cursor)?.id,
+            subsumesCursorAccount: environment.isXSubscriptionUnified
         )
     }
 

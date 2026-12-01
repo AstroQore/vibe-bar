@@ -276,7 +276,7 @@ final class AppEnvironment: ObservableObject {
 
         let scheduler = QuotaRefreshScheduler(
             service: service,
-            accountsProvider: { [weak accounts, weak settings] in
+            accountsProvider: { [weak accounts, weak settings, weak service] in
                 guard let accounts, let settings else { return [] }
                 if settings.mockEnabled {
                     return MockDataProvider.sampleAccounts()
@@ -292,7 +292,10 @@ final class AppEnvironment: ObservableObject {
                         visibleAccounts.append(account)
                     }
                 }
-                return visibleAccounts
+                // Cursor's account reads Grok's pool on The X Subscription;
+                // it is refreshed only on request there (`XSubscriptionPolicy`).
+                let grokQuota = accounts.accounts(for: .grok).first.flatMap { service?.cachedQuota(for: $0.id) }
+                return XSubscriptionPolicy.automaticallyPolledAccounts(visibleAccounts, grok: grokQuota)
             },
             intervalProvider: { [weak settings] in
                 settings?.refreshIntervalSeconds ?? AppSettings.default.refreshIntervalSeconds
@@ -704,6 +707,11 @@ final class AppEnvironment: ObservableObject {
 
     func quota(for tool: ToolType) -> AccountQuota? {
         guard let account = account(for: tool) else { return nil }
+        // On The X Subscription, Cursor's account is a second reader of
+        // Grok's pool: the menu bar, mini windows, e-ink, Overview and
+        // editors see no Cursor quota, so nothing draws it twice or from a
+        // copy that is no longer polled (`XSubscriptionPolicy`).
+        if tool == .cursor, isXSubscriptionUnified { return nil }
         return quotaService.cachedQuota(for: account.id)
     }
 
@@ -1603,7 +1611,8 @@ extension AppEnvironment {
     private func quotaAlertInput() -> QuotaAlertNotifier.Input? {
         let settings = settingsStore.settings
         guard !settingsStore.mockEnabled else { return nil }
-        let accounts = accountStore.accounts
+        // No alert of Cursor's own for the pool Grok's account reports.
+        let accounts = XSubscriptionPolicy.presentedAccounts(accountStore.accounts, grok: grokQuotaForXSubscription)
         let countsByTool = Dictionary(grouping: accounts, by: \.tool).mapValues(\.count)
         let snapshots: [QuotaAlertSnapshot] = accounts.compactMap { account in
             guard let quota = quotaService.cachedQuota(for: account.id) else { return nil }
