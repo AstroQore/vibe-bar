@@ -281,8 +281,10 @@ enum MemoryQueryAnalyzer {
     // MARK: Index side
 
     /// What the word/bigram index stores for a text: every overlapping
-    /// bigram of each CJK run and every Latin word of two or more
-    /// characters, space separated, lower-cased. CJK terms of three or more
+    /// bigram of each CJK run and every Latin word, one-character words
+    /// included (a compound term such as `v2.0` or `3.14` is the phrase
+    /// `"v2 0"`), space separated, lower-cased. A one-character query term
+    /// stays excluded by query analysis, not here. CJK terms of three or more
     /// characters are found through the trigram index instead.
     static func bigramDocument(_ text: String) -> String {
         var out: [String] = []
@@ -295,7 +297,7 @@ enum MemoryQueryAnalyzer {
             run.removeAll(keepingCapacity: true)
         }
         func flushWord() {
-            if word.count >= 2 { out.append(word) }
+            if !word.isEmpty { out.append(word) }
             word = ""
         }
         for character in text.lowercased() {

@@ -273,6 +273,21 @@ final class MemoryRecallBehaviourTests: XCTestCase {
         XCTAssertEqual(context.sections.first { $0.title == "Relevant to the task" }?.items.map(\.id), [V.ulid(1)])
     }
 
+    func testCompoundTermsWithOneCharacterPartsMatch() async throws {
+        let vault = try V()
+        try vault.write("notes/2026/version.md", V.note(id: V.ulid(1), title: "Release notes", extra: ["tags: [release]"],
+                                                       body: "The importer moved to v2.0 and rounds to 3.14 in i.py.\n"))
+        try vault.write("notes/2026/other.md", V.note(id: V.ulid(2), title: "Other", extra: ["tags: [other]"],
+                                                     body: "Version 2 rounds to 14 places.\n"))
+        let engine = try await ready(vault)
+        for query in ["v2.0", "3.14", "i.py"] {
+            let result = await engine.search(MemorySearchRequest(query: query))
+            XCTAssertEqual(result.items.map(\.id), [V.ulid(1)], query)
+        }
+        XCTAssertEqual(MemoryQueryAnalyzer.bigramDocument("v2.0 3.14 i.py"), "v2 0 3 14 i py")
+        XCTAssertEqual(MemoryQueryAnalyzer.analyze("a").terms, [], "a one-character query term stays out")
+    }
+
     func testWeakWarmHitsDoNotCrowdOutTheArchiveFallback() async throws {
         let vault = try V()
         for n in 0..<25 {

@@ -133,8 +133,9 @@ final class MemoryIndexDatabase {
     /// 2: `chunk_bigram`, and the title column also holds aliases, entity
     /// names and a hub's slug. 3: `chunk_bigram` holds every Latin word (the
     /// word-start match), and `links` every `entities` value, bare slugs
-    /// included. A different version is rebuilt from the vault.
-    static let schemaVersion: Int32 = 3
+    /// included. 4: one-character Latin words too, so compound terms such
+    /// as `v2.0` match. A different version is rebuilt from the vault.
+    static let schemaVersion: Int32 = 4
     private let db: TimelineSQLite
     private let decoder = JSONDecoder()
     private let encoder = JSONEncoder()

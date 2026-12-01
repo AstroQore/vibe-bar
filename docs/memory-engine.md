@@ -203,9 +203,10 @@ tie to a note is dropped before the block is written.
   chunk text, headings and each note's **names** (title, tags, aliases, the
   hubs its `entities` link, and a hub's own slug), a word/bigram FTS5 table
   over the same columns (every overlapping bigram of CJK text, which a trigram
-  cannot match, and every Latin word, for word-start matches), the link graph
+  cannot match, and every Latin word, one-character words included so `v2.0` and `3.14`
+  match as phrases, for word-start matches), the link graph
   (body links and every `entities` value, `"[[slug]]"` or a bare slug), and
-  optional chunk embeddings. Schema version 3; an index of
+  optional chunk embeddings. Schema version 4; an index of
   another version is deleted and rebuilt from the vault when it opens.
 - `usage.sqlite3` — per-note hit count and last hit time, per device.
   Usage is never written into a note.
