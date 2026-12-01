@@ -297,7 +297,8 @@ final class AgentLibraryMCPIdentityTests: XCTestCase {
         try write(".claude.json", #"{"mcpServers": {"docs": {"type": "http", "url": "https://docs-b.example.invalid/mcp"}}}"#)
         let all = await groups()
         XCTAssertEqual(all.count, 2)
-        XCTAssertEqual(Set(all.map(\.identity)), [.nameClash])
+        XCTAssertEqual(Set(all.map(\.identity)), [.single])
+        XCTAssertTrue(all.allSatisfy(\.isNameClash))
         XCTAssertEqual(Set(all.compactMap(\.endpointLabel)), ["docs-a.example.invalid", "docs-b.example.invalid"])
         XCTAssertEqual(Set(all.map(\.id)).count, 2)
         let codexRow = try XCTUnwrap(all.first { $0.rows[.codex] != nil })
@@ -335,7 +336,8 @@ final class AgentLibraryMCPIdentityTests: XCTestCase {
         XCTAssertEqual(all.count, 2, "equal definitions share a row; an unknown endpoint that differs is its own")
         let shared = try XCTUnwrap(all.first { $0.rows[.claude] != nil })
         XCTAssertEqual(Set(shared.rows.keys), [.claude, .cursor])
-        XCTAssertEqual(shared.identity, .nameClash)
+        XCTAssertTrue(shared.isNameClash)
+        XCTAssertEqual(shared.identity, .inSync)
         XCTAssertNil(shared.endpointLabel)
         XCTAssertEqual(shared.states[.grok], .unavailable(code: AgentLibraryError.sameNameConflict.code))
         let plan = try await service.planMCPAlignment(source: .claude, name: "run", sourceRevision: revision(.claude))
@@ -449,5 +451,112 @@ final class AgentLibraryMCPIdentityTests: XCTestCase {
                 XCTAssertTrue(blockers.allSatisfy { $0.target == target })
             }
         }
+    }
+
+    // MARK: Review findings
+
+    /// The same `${…}` helper text runs differently in Codex (left to the
+    /// shell) and Claude Code (expanded first): different settings, never
+    /// an unchanged share.
+    func testSameHelperTextWithDifferentExpansionIsADifferentSetting() async throws {
+        try write(".codex/config.toml", "[mcp_servers.api]\nurl = \"https://api.example.invalid/mcp\"\n"
+            + "http_headers_helper = \"${TOOLS_DIR}/mint\"\n")
+        try write(".claude.json", #"{"mcpServers": {"api": {"type": "http", "url": "https://api.example.invalid/mcp", "headersHelper": "${TOOLS_DIR}/mint"}}}"#)
+        let codex = try await row(.codex, "api")
+        XCTAssertTrue(codex.matchingTargets.isEmpty)
+        let all = await groups()
+        let group = try XCTUnwrap(all.first)
+        XCTAssertEqual(all.count, 1)
+        XCTAssertEqual(group.identity, .differentSettings)
+        XCTAssertEqual(group.differences[.claude], [.init(setting: .headerHelper, change: .kind)])
+        let before = try text(".claude.json")
+        let shared = try await service.shareMCPDefinition(source: .codex, name: "api", sourceRevision: revision(.codex),
+                                                          targets: [.claude: revision(.claude)])
+        XCTAssertTrue(shared.unchanged.isEmpty)
+        XCTAssertEqual(shared.problems.first?.blockers.first?.reason, .helperExpansionDiffers)
+        XCTAssertEqual(try text(".claude.json"), before)
+        let plan = try await service.planMCPAlignment(source: .codex, name: "api", sourceRevision: revision(.codex))
+        XCTAssertEqual(plan.items.first?.action, .refused)
+        XCTAssertEqual(plan.items.first?.blockers.first?.reason, .helperExpansionDiffers)
+        // Grok expands as Claude Code does: the same text is the same helper.
+        XCTAssertTrue(AgentLibraryService.sameHelper(
+            AgentMCPDefinition(name: "a", transport: .http, url: "https://x.invalid", sourceTarget: .claude, headersHelper: "${A}"),
+            AgentMCPDefinition(name: "a", transport: .http, url: "https://x.invalid", sourceTarget: .grok, headersHelper: "${A}")))
+    }
+
+    /// Replacement semantics: settings only the target has are removed, and
+    /// the preview lists exactly what the write changes.
+    func testAlignmentRemovesTargetOnlySettingsAndPreviewMatchesTheWrite() async throws {
+        try write(".claude.json", #"{"mcpServers": {"api": {"type": "http", "url": "https://api.example.invalid/mcp", "headersHelper": "mint"}}}"#)
+        try write(".grok/config.toml", """
+        # mine
+        [mcp_servers.api]
+        url = "https://api.example.invalid/mcp"
+        headers_helper = "mint"
+        enabled = false
+        tool_timeout_sec = 9
+        trust = "x"
+
+        [other]
+        y = 2
+
+        """)
+        let plan = try await service.planMCPAlignment(source: .claude, name: "api", sourceRevision: revision(.claude))
+        let grok = try XCTUnwrap(plan.items.first { $0.target == .grok })
+        XCTAssertEqual(grok.action, .replace, "never 'unchanged' while differences remain")
+        XCTAssertEqual(Set(grok.changes), [.init(setting: .enabled, change: .value),
+                                           .init(setting: .timeout("tool_timeout_sec"), change: .missing),
+                                           .init(setting: .agentSetting("trust"), change: .missing)])
+        let result = try await service.applyMCPAlignment(plan)
+        XCTAssertEqual(result.changed, [.grok])
+        let after = try text(".grok/config.toml")
+        XCTAssertEqual(after, "# mine\n[mcp_servers.api]\nurl = \"https://api.example.invalid/mcp\"\nheaders_helper = \"mint\"\n\n[other]\ny = 2\n")
+        let regrouped = await groups()
+        XCTAssertEqual(regrouped.first?.identity, .inSync)
+        let again = try await service.planMCPAlignment(source: .claude, name: "api", sourceRevision: revision(.claude))
+        XCTAssertEqual(again.items.map(\.action), [.unchanged])
+    }
+
+    /// A partition can be a name clash and differ inside at once; alignment
+    /// stays available within it.
+    func testNameClashPartitionCanAlsoHaveDifferentSettings() async throws {
+        try write(".codex/config.toml", "[mcp_servers.docs]\nurl = \"https://docs-a.example.invalid/mcp\"\nstartup_timeout_sec = 20\n")
+        try write(".grok/config.toml", "[mcp_servers.docs]\nurl = \"https://docs-a.example.invalid/mcp\"\n")
+        try write(".claude.json", #"{"mcpServers": {"docs": {"type": "http", "url": "https://docs-b.example.invalid/mcp"}}}"#)
+        let all = await groups()
+        XCTAssertEqual(all.count, 2)
+        XCTAssertTrue(all.allSatisfy(\.isNameClash))
+        let a = try XCTUnwrap(all.first { $0.rows[.codex] != nil })
+        XCTAssertEqual(Set(a.rows.keys), [.codex, .grok])
+        XCTAssertEqual(a.identity, .differentSettings)
+        XCTAssertEqual(a.differences[.grok], [.init(setting: .timeout("startup_timeout_sec"), change: .missing)])
+        XCTAssertEqual(a.states[.claude], .unavailable(code: AgentLibraryError.sameNameConflict.code))
+        let plan = try await service.planMCPAlignment(source: .grok, name: "docs", sourceRevision: revision(.grok))
+        XCTAssertEqual(plan.items.first { $0.target == .codex }?.action, .replace)
+        XCTAssertEqual(plan.items.first { $0.target == .claude }?.action, .refused)
+        XCTAssertEqual(try XCTUnwrap(all.first { $0.rows[.claude] != nil }).identity, .single)
+    }
+
+    /// An agent holding another server under the name reports the clash,
+    /// even when a share there would also trip over a setting.
+    func testSameNameConflictTakesPrecedenceOverShareBlockers() async throws {
+        try write(".codex/config.toml", "[mcp_servers.docs]\nurl = \"https://docs-a.example.invalid/mcp\"\nhttp_headers_helper = \"mint\"\n")
+        try write(".cursor/mcp.json", #"{"mcpServers": {"docs": {"url": "https://docs-b.example.invalid/mcp"}}}"#)
+        let all = await groups()
+        let codex = try XCTUnwrap(all.first { $0.rows[.codex] != nil })
+        XCTAssertNotNil(codex.blockers[.cursor], "a share into Cursor would also be refused for the helper")
+        XCTAssertEqual(codex.states[.cursor], .unavailable(code: AgentLibraryError.sameNameConflict.code))
+    }
+
+    func testOnlyRealPythonInterpretersAreTreatedAsPython() {
+        for interpreter in ["python", "python3", "python3.12", "pythonw", "/usr/bin/python3.12", "python3w"] {
+            XCTAssertTrue(endpoint(interpreter, ["-m", "srv"]).matches(endpoint("python", ["-m", "srv"])), interpreter)
+        }
+        let server = endpoint("python-server", ["-m", "srv"])
+        XCTAssertEqual(server.kind, .command)
+        XCTAssertFalse(server.matches(endpoint("python", ["-m", "srv"])))
+        XCTAssertEqual(server.label, "python-server")
+        XCTAssertFalse(endpoint("pythonic", []).matches(endpoint("python", [])))
+        XCTAssertFalse(endpoint("python3.12.1x", []).matches(endpoint("python", [])))
     }
 }

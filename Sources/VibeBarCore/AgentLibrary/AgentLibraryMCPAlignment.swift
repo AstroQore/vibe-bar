@@ -68,7 +68,10 @@ extension AgentLibraryService {
                                  blockers: blockers, code: first.code)
                 } else {
                     do {
-                        let desired = try Self.fields(definition, target: target, existing: old)
+                        // Replacement: what the target alone holds goes, so the
+                        // preview below is exactly what is written.
+                        let desired = try Self.fields(definition, target: target,
+                                                      existing: Self.replacementBase(target)(old))
                         let written = Self.decode(name: definition.name, fields: desired, target: target)
                         item = .init(target: target, path: path, revision: revision,
                                      action: desired == old ? .unchanged : .replace,
@@ -109,7 +112,8 @@ extension AgentLibraryService {
             do {
                 _ = try files.guarded(plan.source.mcpRelativePath, revision: plan.sourceRevision)
                 let change = try writeMCPDefinition(target: item.target, definition: definition,
-                                                    expectedRevision: item.revision, replaceExisting: true)
+                                                    expectedRevision: item.revision, replaceExisting: true,
+                                                    replaceSettings: true)
                 result.changed += change.changed; result.unchanged += change.unchanged; result.backups += change.backups
                 let written = try mcpFile(item.target)
                 guard let fields = written.entries[definition.name] else { throw AgentLibraryError.ioFailure }

@@ -23,7 +23,9 @@ public enum AgentLibraryShareState: Equatable, Sendable {
     }
 }
 
-/// How the agents' entries in one MCP row relate.
+/// How the agents' entries in one MCP row relate. Within a row they always
+/// share an endpoint; whether other agents hold a different server under
+/// the same name is `AgentMCPGroup.isNameClash`, independently.
 public enum AgentMCPGroupIdentity: Equatable, Sendable {
     /// Only one agent defines it.
     case single
@@ -31,9 +33,6 @@ public enum AgentMCPGroupIdentity: Equatable, Sendable {
     case inSync
     /// Same name, same endpoint, different settings (`AgentMCPGroup.differences`).
     case differentSettings
-    /// Same name, a different server: this row is one of several, each
-    /// labelled by its endpoint, and none is offered as an overwrite of another.
-    case nameClash
 }
 
 /// One MCP server across every harness that defines it: one name, and —
@@ -46,6 +45,10 @@ public struct AgentMCPGroup: Identifiable, Sendable {
     public let primary: AgentMCPDefinitionSummary
     public let states: [AgentLibraryTarget: AgentLibraryShareState]
     public let identity: AgentMCPGroupIdentity
+    /// Same name, a different server elsewhere: this row is one of several,
+    /// each labelled by its endpoint, and none is offered as an overwrite of
+    /// another. Alignment within the row (`identity`) is still offered.
+    public let isNameClash: Bool
     /// Per agent whose copy is not equal to `primary`'s: which settings
     /// differ (`.added`: only that agent has it; `.missing`: only primary).
     public let differences: [AgentLibraryTarget: [AgentMCPSettingDifference]]
@@ -131,11 +134,11 @@ public struct AgentMCPGroup: Identifiable, Sendable {
         for row in ordered where row.target != primary.target && !primary.matchingTargets.contains(row.target) {
             differences[row.target] = primary.differences[row.target] ?? []
         }
-        let identity: AgentMCPGroupIdentity = clash ? .nameClash
-            : ordered.count == 1 ? .single
+        let identity: AgentMCPGroupIdentity = ordered.count == 1 ? .single
             : differences.isEmpty ? .inSync : .differentSettings
         let aliases = Set(ordered.flatMap(\.sameEndpointNames)).subtracting([primary.name]).sorted()
         return AgentMCPGroup(id: id, rows: rows, primary: primary, states: states, identity: identity,
+                             isNameClash: clash,
                              differences: differences, endpointLabel: primary.endpointLabel,
                              sameServerNames: aliases, blockers: primary.shareBlockers)
     }

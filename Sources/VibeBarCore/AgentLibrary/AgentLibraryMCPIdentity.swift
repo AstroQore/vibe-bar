@@ -340,7 +340,7 @@ public struct AgentMCPEndpoint: Hashable, Sendable {
         case "docker", "podman":
             significant = containerImage(args).map { ["run", $0] }
         default:
-            if base.hasPrefix("python") {
+            if Self.isPython(base) {
                 significant = pythonTarget(args)
             } else if opaqueLaunchers.contains(base) {
                 significant = nil
@@ -351,10 +351,16 @@ public struct AgentMCPEndpoint: Hashable, Sendable {
             }
         }
         guard let significant else { return .unknown }
-        let name = base.hasPrefix("python") ? "python" : file
+        let name = Self.isPython(base) ? "python" : file
         let words = [name] + significant
         return .init(kind: .command, key: "cmd:" + words.joined(separator: "\u{0}"),
                      label: VisibleSecretRedactor.redact(words.joined(separator: " ")))
+    }
+
+    /// A Python interpreter's own name (`python`, `python3`, `python3.12`,
+    /// `pythonw`, `python3.12w`), not a program that merely starts with it.
+    static func isPython(_ base: String) -> Bool {
+        base.range(of: #"^python(\d+(\.\d+)?)?w?$"#, options: .regularExpression) != nil
     }
 
     /// The first positional argument after the options a runner takes, or
@@ -544,7 +550,10 @@ extension AgentLibraryService {
         case (nil, nil): break
         case (.some, nil): add(.headerHelper, .missing)
         case (nil, .some): add(.headerHelper, .added)
-        case let (left?, right?): if left != right { add(.headerHelper, .value) }
+        case let (left?, right?):
+            if left != right { add(.headerHelper, .value) }
+            // Same text, run differently by the two agents.
+            else if !sameHelper(base, compared) { add(.headerHelper, .kind) }
         }
         func compare(_ prefix: String, _ left: [String: String], _ right: [String: String], fold: Bool,
                      _ setting: (String) -> AgentMCPSettingDifference.Setting) {

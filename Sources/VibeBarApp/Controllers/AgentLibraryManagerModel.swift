@@ -251,8 +251,11 @@ final class AgentLibraryManagerModel: ObservableObject {
             message = nil
             pendingDelete = group.rows[target]
         case .unavailable(let code):
-            // Say which setting blocks it and why, not just that something does.
-            if let blockers = group.blockers[target], !blockers.isEmpty, group.rows[target] == nil {
+            // That agent holds a different server under this name: that is
+            // the reason, whatever a share would otherwise trip over.
+            // Otherwise say which setting blocks it and why.
+            if code != AgentLibraryError.sameNameConflict.code,
+               let blockers = group.blockers[target], !blockers.isEmpty, group.rows[target] == nil {
                 message = target.libraryDisplayName + ": " + LibraryMCPIdentityText.refusal(blockers)
             } else {
                 message = Self.message(code: code)

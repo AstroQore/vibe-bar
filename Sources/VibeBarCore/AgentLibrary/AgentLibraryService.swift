@@ -190,11 +190,13 @@ public actor AgentLibraryService {
     /// `env.<key>`), written as typed; empty for every share.
     func writeMCPDefinition(target: AgentLibraryTarget, definition: AgentMCPDefinition,
                             expectedRevision: String, replaceExisting: Bool,
-                            typed: [String: String] = [:]) throws -> AgentLibraryMutationResult {
+                            typed: [String: String] = [:],
+                            replaceSettings: Bool = false) throws -> AgentLibraryMutationResult {
         if let error = Self.validationError(definition, target: target) { throw error }
         let document = try mcpFile(target, expectedRevision: expectedRevision)
         let old = document.entries[definition.name]
-        let desired = try Self.fields(definition, target: target, existing: old, typed: typed)
+        let desired = try Self.fields(definition, target: target,
+                                      existing: replaceSettings ? old.map(Self.replacementBase(target)) : old, typed: typed)
         if let old {
             if old == desired { return .init(unchanged: [target]) }
             guard replaceExisting else { throw AgentLibraryError.sameNameConflict }
@@ -253,6 +255,10 @@ public actor AgentLibraryService {
                     if Self.same(sourceDocument.definition, Self.decode(name: name, fields: old, target: target)) {
                         result.unchanged.append(target)
                         continue
+                    }
+                    // What the target cannot carry is the reason, before ownership.
+                    if let first = blockers.first {
+                        throw AgentLibraryError(rawValue: first.code) ?? .unsupportedConversion
                     }
                     let receipt = try mcpReceipts()[Self.operationToken(target: target, name: name)]
                     guard receipt?.source == source, receipt?.fingerprint == Self.definitionFingerprint(old) else {
@@ -571,13 +577,29 @@ public actor AgentLibraryService {
         }
         return fields
     }
+    /// For a replacement ("use this version everywhere"): only the target's
+    /// own spellings of the settings the Library converts stay as a base,
+    /// so their bytes are kept where the meaning is unchanged; every other
+    /// key the target holds and the source does not is removed.
+    static func replacementBase(_ target: AgentLibraryTarget) -> ([String: AgentLibraryValue]) -> [String: AgentLibraryValue] {
+        { old in old.filter { nativeKeys(target).contains($0.key) } }
+    }
     static func same(_ left: AgentMCPDefinition, _ right: AgentMCPDefinition) -> Bool {
         left.transport == right.transport && left.command == right.command && left.args == right.args
             && left.environment == right.environment && left.url == right.url
-            && left.headersHelper == right.headersHelper
+            && sameHelper(left, right)
             && sameHeaders(left.headers, right.headers)
             && sameLiterals(left.literalValues, right.literalValues)
             && comparableExtras(left) == comparableExtras(right)
+    }
+    /// The same helper text is the same helper only where both agents run it
+    /// the same way: `${VAR}` expanded by one and left to the shell by the
+    /// other, or a variable only one of them sets, makes it a different
+    /// setting (`helperPortability`, both directions).
+    static func sameHelper(_ left: AgentMCPDefinition, _ right: AgentMCPDefinition) -> Bool {
+        guard left.headersHelper == right.headersHelper else { return false }
+        guard let helper = left.headersHelper, let l = left.sourceTarget, let r = right.sourceTarget, l != r else { return true }
+        return helperPortability(helper, from: l, to: r) == nil && helperPortability(helper, from: r, to: l) == nil
     }
     /// HTTP header names are case-insensitive; only comparison folds them.
     /// Two names that differ only in case stay two entries (nothing is

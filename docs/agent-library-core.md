@@ -365,7 +365,9 @@ bundled import guide lists both spellings as unsupported). A share converts
 the key and nothing else: an unchanged command keeps its bytes, the round
 trip Codex → Claude → Codex is a no-op, and `same()` compares the neutral
 field, so `{url, http_headers_helper}` and `{type, url, headersHelper}` with
-one URL and command are one definition in sync. A share is refused — never
+one URL and command are one definition in sync — unless the same text runs
+differently in the two agents (`${…}` expanded by only one, or a variable
+only one sets), which is a different setting (`.headerHelper`, `.kind`). A share is refused — never
 written without the helper, never emulated by resolving its output — when
 the target has no helper, when the command holds `${…}` and only one side
 expands it, or when it names a variable only the source sets. A helper on a
@@ -402,16 +404,21 @@ Rows of one name are split by endpoint (`AgentMCPGroup.identity`):
   agent sign-in keys, none), helper, each header (case-folded) and
   environment variable by presence, value or literal-vs-reference, timeouts,
   on/off and other agent keys — values compared, never carried;
-- another endpoint (or an unknown one that is not equal) → `nameClash`: one
-  group per endpoint, the other agents' circles `unavailable`
-  (`sameNameConflict`), never an overwrite; `renameMCPDefinition` renames one
-  agent's entry in a single write;
+- another endpoint (or an unknown one that is not equal) → `isNameClash`:
+  one group per endpoint, the other agents' circles `unavailable`
+  (`sameNameConflict`, which takes precedence over any share blocker), never
+  an overwrite; `renameMCPDefinition` renames one agent's entry in a single
+  write. Inside each such group `identity` is still single, in sync or
+  different settings, and alignment within the group stays available;
 - another name, same endpoint → `sameServerNames`, a hint; nothing is merged.
 
 "Use this agent's version everywhere" is `planMCPAlignment` → shown →
 `applyMCPAlignment`: per agent with the same name and endpoint, the changes
 the write makes (from the converted entry it would write), or the blockers
-that refuse it. Apply plans again and refuses the whole plan
+that refuse it. It replaces: settings only the target holds (an
+`enabled = false`, a timeout, another agent key) are removed, the target's
+own spellings of converted settings are kept, and the preview lists exactly
+that. Apply plans again and refuses the whole plan
 (`confirmationMismatch`) unless nothing changed; each write backs up first
 and records a receipt as a share does. An equal copy is left unchanged; one
 whose endpoint differs or is unknown is never written.

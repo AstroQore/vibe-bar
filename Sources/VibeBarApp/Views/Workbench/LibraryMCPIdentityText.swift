@@ -34,8 +34,12 @@ enum LibraryMCPIdentityText {
                 notes.chipDetail[target] = text
             }
         }
+        let otherServer = AgentLibraryShareState.unavailable(code: AgentLibraryError.sameNameConflict.code)
         for target in AgentLibraryTarget.allCases {
+            // An agent holding another server under this name is a name clash,
+            // never a conversion problem.
             guard let blockers = group.blockers[target], !blockers.isEmpty, group.rows[target] == nil,
+                  group.states[target] != otherServer,
                   !group.states[target, default: .off].isOn else { continue }
             let text = refusal(blockers)
             notes.lines.append(.init(target: target, text: text,
@@ -43,10 +47,10 @@ enum LibraryMCPIdentityText {
                                      isDifference: false))
             notes.chipDetail[target] = text
         }
-        if group.identity == .nameClash, let label = group.endpointLabel {
-            for target in AgentLibraryTarget.allCases where group.states[target] == .unavailable(
-                code: AgentLibraryError.sameNameConflict.code) {
-                notes.chipDetail[target] = L10n.Workbench.Library.Error.sameNameConflict + " (≠ " + label + ")"
+        if group.isNameClash {
+            for target in AgentLibraryTarget.allCases where group.states[target] == otherServer {
+                notes.chipDetail[target] = L10n.Workbench.Library.Error.sameNameConflict
+                    + (group.endpointLabel.map { " (≠ " + $0 + ")" } ?? "")
             }
         }
         return notes

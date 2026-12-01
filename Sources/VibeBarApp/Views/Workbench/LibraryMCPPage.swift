@@ -299,18 +299,18 @@ private struct MCPServerRow: View {
     /// different server under this name, the same server under another name.
     @ViewBuilder
     private func identityTags(hasDetail: Bool) -> some View {
-        switch group.identity {
-        case .differentSettings:
-            detailToggle(title: L10n.Workbench.Skills.Copies.Diff.Change.modified, tint: .orange, enabled: hasDetail)
-        case .nameClash:
+        // A row can be both: another server holds this name elsewhere, and
+        // the agents that share this row's endpoint differ among themselves.
+        if group.isNameClash {
             WorkbenchTag(title: L10n.Workbench.Memory.Review.Category.conflict, tint: .red,
                          systemImage: "exclamationmark.triangle.fill", density: density)
                 .help(L10n.Workbench.Library.Error.sameNameConflict)
             if let label = group.endpointLabel {
                 WorkbenchTag(title: label, density: density).help(label)
             }
-        case .single, .inSync:
-            EmptyView()
+        }
+        if group.identity == .differentSettings {
+            detailToggle(title: L10n.Workbench.Skills.Copies.Diff.Change.modified, tint: .orange, enabled: hasDetail)
         }
         if !group.sameServerNames.isEmpty {
             WorkbenchTag(title: L10n.Workbench.Memory.Review.Category.duplicate, tint: .accentColor, density: density)
@@ -437,7 +437,7 @@ private struct MCPServerRow: View {
                 menu: { target in
                     if let row = group.rows[target] {
                         Button(L10n.Workbench.Library.edit) { model.editMCP(row) }
-                        if group.identity == .nameClash {
+                        if group.isNameClash {
                             Button(L10n.Settings.Misc.rename) { model.pendingRename = row }
                         }
                         Button(L10n.Common.delete, role: .destructive) { model.pendingDelete = row }
@@ -471,7 +471,7 @@ private struct MCPServerRow: View {
                     }
                 }
             }
-            if group.identity == .nameClash {
+            if group.isNameClash {
                 Menu(L10n.Settings.Misc.rename) {
                     ForEach(AgentLibraryTarget.allCases.filter { group.rows[$0] != nil }) { target in
                         Button(target.libraryDisplayName) { model.pendingRename = group.rows[target] }
