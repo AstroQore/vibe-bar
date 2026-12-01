@@ -114,6 +114,30 @@ final class XSubscriptionPolicyTests: XCTestCase {
         XCTAssertTrue(XSubscriptionPolicy.isUnified(grok: service.cachedQuota(for: grok.id)))
     }
 
+    @MainActor
+    func testInferredUnifiedStateOfAPreFlagCacheIsCarriedForward() async {
+        let grok = account("oauth-grok", .grok)
+        // A cache written before the flag: no `xSubscription`, but shares.
+        let legacyCache = grokQuota(flag: nil, shares: shares)
+        let silent = grokQuota(flag: nil, shares: nil, percent: 60)
+        let service = QuotaService(
+            adapters: [.grok: GrokQuotaSequence(quotas: [legacyCache, silent])],
+            mockProvider: { false }
+        )
+        _ = await service.refresh(grok)
+        _ = await service.refresh(grok)
+        XCTAssertEqual(service.cachedQuota(for: grok.id)?.xSubscription, true,
+                       "The inferred unified state survives a refresh with no signal and no shares")
+
+        let unknown = QuotaService(
+            adapters: [.grok: GrokQuotaSequence(quotas: [grokQuota(flag: nil), silent])],
+            mockProvider: { false }
+        )
+        _ = await unknown.refresh(grok)
+        _ = await unknown.refresh(grok)
+        XCTAssertNil(unknown.cachedQuota(for: grok.id)?.xSubscription, "Unknown stays unknown, not false")
+    }
+
     func testFlagSurvivesTheQuotaCache() throws {
         let data = try JSONEncoder().encode(grokQuota(flag: true))
         XCTAssertEqual(try JSONDecoder().decode(AccountQuota.self, from: data).xSubscription, true)

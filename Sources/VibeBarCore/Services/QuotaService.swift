@@ -256,8 +256,12 @@ public final class QuotaService: ObservableObject {
             // each fail; a refresh that heard nothing either way keeps what
             // the last one knew, so the SpaceXAI family keeps its layout
             // (`XSubscriptionPolicy`).
-            if quota.tool == .grok, quota.xSubscription == nil {
-                quota.xSubscription = lastSuccessByAccount[account.id]?.xSubscription
+            // A cache from before the flag existed is unified by inference
+            // (its Weekly carried shares); that answer is carried too.
+            if quota.tool == .grok, quota.xSubscription == nil,
+               let previous = lastSuccessByAccount[account.id] {
+                quota.xSubscription = previous.xSubscription
+                    ?? (XSubscriptionPolicy.isUnified(grok: previous) ? true : nil)
             }
             if quota.tool == .claude {
                 quota.buckets = QuotaWindowStart.carryingUnstartedWindows(
