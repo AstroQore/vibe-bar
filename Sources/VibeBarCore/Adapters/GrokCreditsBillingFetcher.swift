@@ -30,20 +30,27 @@ public struct GrokCreditsBillingSnapshot: Sendable, Equatable {
     public let periodStart: Date?
     public let periodEnd: Date?
     public let productUsage: [ProductUsage]
-    public let isUnifiedBillingUser: Bool
+    /// `isUnifiedBillingUser` exactly as the payload carried it: `nil` when
+    /// the key was absent (the pre-bundle monthly shape), which is no answer
+    /// at all — not "legacy". Read this wherever absence must not count as
+    /// a negative (`GrokQuotaAdapter.xSubscriptionFlag`).
+    public let unifiedBillingFlag: Bool?
+
+    /// `unifiedBillingFlag`, absent read as false.
+    public var isUnifiedBillingUser: Bool { unifiedBillingFlag ?? false }
 
     public init(
         usedPercent: Double?,
         periodStart: Date?,
         periodEnd: Date?,
         productUsage: [ProductUsage],
-        isUnifiedBillingUser: Bool
+        isUnifiedBillingUser: Bool?
     ) {
         self.usedPercent = usedPercent
         self.periodStart = periodStart
         self.periodEnd = periodEnd
         self.productUsage = productUsage
-        self.isUnifiedBillingUser = isUnifiedBillingUser
+        self.unifiedBillingFlag = isUnifiedBillingUser
     }
 }
 
@@ -89,7 +96,7 @@ public enum GrokCreditsBillingFetcher {
             periodStart: parseDate(config.currentPeriod?.start ?? config.billingPeriodStart),
             periodEnd: parseDate(config.currentPeriod?.end ?? config.billingPeriodEnd),
             productUsage: products,
-            isUnifiedBillingUser: config.isUnifiedBillingUser ?? false
+            isUnifiedBillingUser: config.isUnifiedBillingUser
         )
     }
 

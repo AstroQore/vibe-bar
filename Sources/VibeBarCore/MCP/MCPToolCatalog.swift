@@ -183,6 +183,9 @@ public enum MCPToolCatalog {
             buckets ('5 Hours', 'Weekly', per-model groups). Answers 'how much Codex / Claude / Gemini / \
             Grok / Cursor / Muse Code / Muse do I have left'. Percentages come back both used and remaining. \
             Ollama's reported credit wallet is under accounts[].ollamaCredits, separate from quota buckets. \
+            A Grok account on The X Subscription reports subProvider 'X Subscription': its Weekly bucket is \
+            the one pool shared by Grok Chat, Imagine, Voice, Grok Bot, Grok Build and Cursor, split by \
+            product in buckets[].shares; the Cursor account is then omitted unless tools names 'cursor'. \
             Manual usage-limit resets (Codex, Claude, Grok) are under accounts[].resetCredits: how many are \
             left and, per credit, when it expires and which bucket ids it clears. \
             ChatGPT Agentic accounts may carry accounts[].usageBreakdown: Codex use by feature, surface and \

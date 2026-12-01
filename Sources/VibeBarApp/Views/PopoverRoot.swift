@@ -1103,6 +1103,13 @@ private struct GrokCombinedCard: View {
         // it, and a pool drawn from that stale figure would hide both the
         // error and the freshness warning Cursor's own section shows.
         let sharedPool = SharedPoolSummary.resolve(environment: environment)
+        // The X Subscription proper: the Grok account says it is on the
+        // unified pool. One card, Grok's pool with its split by product,
+        // and no Cursor or Grok Bot rows — Cursor's account is a duplicate
+        // reader there and its errors are not this card's (`XSubscriptionPolicy`).
+        let unified = environment.isXSubscriptionUnified
+        let showsXSubscription = unified || sharedPool != nil
+        let showsLegacyMembers = !showsXSubscription
 
         VStack(alignment: .leading, spacing: density.cardSpacing) {
             HStack(alignment: .center, spacing: 8) {
@@ -1118,10 +1125,13 @@ private struct GrokCombinedCard: View {
                 Spacer(minLength: 4)
                 BorderlessIconButton(
                     systemImage: "arrow.clockwise",
-                    help: L10n.Popover.refreshSpaceXAI
+                    help: unified ? L10n.Common.refresh : L10n.Popover.refreshSpaceXAI
                 ) {
-                    environment.refresh(.grok)
-                    environment.refresh(.cursor)
+                    if unified {
+                        environment.refresh(.grok)
+                    } else {
+                        environment.refresh(tools: [.grok, .cursor])
+                    }
                 }
                 .disabled(anyInFlight)
                 if anyInFlight {
@@ -1131,28 +1141,29 @@ private struct GrokCombinedCard: View {
             }
 
 
-            if let sharedPool {
+            if showsXSubscription {
                 HStack(alignment: .center, spacing: 6) {
                     BrandMarkIconView(mark: .xSubscription, size: 13)
                         .opacity(0.85)
-                    Text("X Subscription")
+                    Text(SharedPoolSummary.subProviderName)
                         .font(.system(size: max(10, density.subtitleFontSize), weight: .semibold))
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 4)
-                    if let badge = grokBadge ?? cursorBadge {
+                    if let badge = unified ? grokBadge : (grokBadge ?? cursorBadge) {
                         PlanBadgeView(text: badge, fontSize: max(9, density.subtitleFontSize - 1))
                     }
                 }
 
                 // The pool row through the provider card, so the reset-credit
-                // inventory, a live error and the freshness warning stay.
+                // inventory, the split by product, a live error and the
+                // freshness warning stay.
                 ProviderQuotaCard(
                     tool: .grok,
                     density: density,
                     compact: false,
                     embedded: true,
                     includedBucketIDs: ["weekly"],
-                    bucketOverride: sharedPool.bucket
+                    bucketOverride: sharedPool?.bucket
                 )
             } else {
                 HStack(alignment: .center, spacing: 6) {
@@ -1175,7 +1186,7 @@ private struct GrokCombinedCard: View {
                 )
             }
 
-            if sharedPool == nil, cursorIsUnified, !showsGrokBot {
+            if showsLegacyMembers, cursorIsUnified, !showsGrokBot {
                 // The members of the pool drawn above: Cursor and Grok Bot
                 // on the same plan, with nothing of their own to chart. Also
                 // the row a configured Cursor keeps when no pool reading is
@@ -1201,7 +1212,7 @@ private struct GrokCombinedCard: View {
                 .padding(.top, 4)
             }
 
-            if sharedPool == nil, showsCursor {
+            if showsLegacyMembers, showsCursor {
                 HStack(alignment: .center, spacing: 6) {
                     ToolBrandIconView(tool: .cursor, size: 13)
                         .opacity(0.85)
@@ -1225,7 +1236,7 @@ private struct GrokCombinedCard: View {
 
             }
 
-            if sharedPool == nil, showsGrokBot {
+            if showsLegacyMembers, showsGrokBot {
                     HStack(alignment: .center, spacing: 6) {
                         BrandMarkIconView(mark: .grokBot, size: 13)
                             .opacity(0.85)

@@ -385,7 +385,7 @@ extension MCPQuotaAccountDTO {
             accountId: quota.accountId,
             tool: quota.tool.rawValue,
             company: quota.tool.vendorName,
-            subProvider: quota.tool.quotaSubProviderName(),
+            subProvider: XSubscriptionPolicy.subProviderName(for: quota),
             plan: quota.plan,
             email: quota.email.map(EmailMasker.mask),
             buckets: quota.buckets.map {

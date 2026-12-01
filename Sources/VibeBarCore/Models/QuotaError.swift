@@ -16,6 +16,12 @@ public enum QuotaError: Error, Equatable, Hashable, Sendable {
     case network(String)
     case rateLimited
     case openCodeGoSubscriptionRequired
+    /// Cursor.app is signed in, but stores its token encrypted at rest
+    /// (Cursor 3.32+), which Vibe Bar does not decrypt. Distinct from
+    /// `.noCredential` so the card can say why and what to do instead:
+    /// import cursor.com browser cookies, or read the pool through Grok's
+    /// account on The X Subscription.
+    case cursorSessionEncrypted
     case parseFailure(String)
     case notImplemented
     case unknown(String)
@@ -35,6 +41,11 @@ public enum QuotaError: Error, Equatable, Hashable, Sendable {
                 : L10n.Error.networkWithReason(reason: m)
         case .rateLimited:     return L10n.Error.rateLimited
         case .openCodeGoSubscriptionRequired: return L10n.Error.openCodeGoSubscriptionRequired
+        // Stop-gap copy until the catalogue has `error.cursorSessionEncrypted`
+        // ("Cursor stores its sign-in encrypted — import cursor.com cookies,
+        // or use the X Subscription pool."): the existing settings line says
+        // the actionable half.
+        case .cursorSessionEncrypted: return L10n.Settings.cursorNoSession
         // The adapter's own diagnosis is the whole point of the payload:
         // "no Coding Plan subscription on this account" is actionable in a
         // way "Response format changed" never was. Only a genuinely empty
@@ -84,7 +95,7 @@ public enum QuotaError: Error, Equatable, Hashable, Sendable {
     /// `MiscCookieAutoImporter`.
     public var isCredentialState: Bool {
         switch self {
-        case .noCredential, .needsLogin, .credentialRejected:
+        case .noCredential, .needsLogin, .credentialRejected, .cursorSessionEncrypted:
             return true
         case .network, .rateLimited, .openCodeGoSubscriptionRequired, .parseFailure, .notImplemented, .unknown:
             return false

@@ -2,23 +2,38 @@ import Foundation
 import VibeBarCore
 
 extension SharedPoolSummary {
-    /// The X Subscription's pool from the app's live quotas, or `nil` when
-    /// the two accounts do not read one pool — or when Cursor's latest
-    /// refresh failed: its last snapshot stays cached with the error
-    /// recorded beside it, and a pool drawn from that stale figure would
-    /// hide both the error and the freshness warning Cursor's own card
-    /// shows. Every surface that collapses the SpaceXAI family into one
-    /// pool goes through here, so they agree.
+    /// The X Subscription's pool from the app's live quotas, through the one
+    /// decision in Core (`SharedPoolSummary.resolve(grok:cursor:cursorRefreshFailed:)`):
+    /// a Grok account on The X Subscription is the pool by itself; otherwise
+    /// the legacy pairing with a unified Cursor seat, and only while Cursor's
+    /// latest refresh succeeded — its last snapshot stays cached with the
+    /// error recorded beside it, and a pool drawn from that stale figure
+    /// would hide both. Every surface that collapses the SpaceXAI family into
+    /// one pool goes through here, so they agree.
     @MainActor
     static func resolve(environment: AppEnvironment) -> SharedPoolSummary? {
         let quotaService = environment.quotaService
-        guard let grokAccount = environment.account(for: .grok),
-              let cursorAccount = environment.account(for: .cursor),
-              quotaService.lastErrorByAccount[cursorAccount.id] == nil
-        else { return nil }
-        return SharedPoolSummary.make(
+        guard let grokAccount = environment.account(for: .grok) else { return nil }
+        let cursorAccount = environment.account(for: .cursor)
+        return SharedPoolSummary.resolve(
             grok: quotaService.cachedQuota(for: grokAccount.id),
-            cursor: quotaService.cachedQuota(for: cursorAccount.id)
+            cursor: cursorAccount.flatMap { quotaService.cachedQuota(for: $0.id) },
+            cursorRefreshFailed: cursorAccount.map { quotaService.lastErrorByAccount[$0.id] != nil } ?? true
         )
+    }
+}
+
+extension AppEnvironment {
+    /// The Grok account's last successful snapshot.
+    var grokQuotaForXSubscription: AccountQuota? {
+        guard let grok = account(for: .grok) else { return nil }
+        return quotaService.cachedQuota(for: grok.id)
+    }
+
+    /// True while the Grok account is on The X Subscription
+    /// (`XSubscriptionPolicy.isUnified`): Cursor and Grok Bot are then part
+    /// of Grok's pool and have no rows, polling or alerts of their own.
+    var isXSubscriptionUnified: Bool {
+        XSubscriptionPolicy.isUnified(grok: grokQuotaForXSubscription)
     }
 }

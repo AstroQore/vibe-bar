@@ -195,8 +195,9 @@ public struct GrokQuotaAdapter: QuotaAdapter {
         // change must never make the weekly quota refresh fail.
         let snapshot = try await billingSnapshot
         let detectedTier = try? await accountSettings
+        let subscriptionSnapshot = await subscription
         let plan = Self.planLabel(
-            subscription: await subscription,
+            subscription: subscriptionSnapshot,
             settingsDisplay: detectedTier?.subscriptionTierDisplay,
             credentialsLabel: credentials.planLabel
         )
@@ -208,6 +209,7 @@ public struct GrokQuotaAdapter: QuotaAdapter {
             email: credentials.email,
             resetCredits: await remainingResets,
             credits: await creditsBilling,
+            subscription: subscriptionSnapshot,
             now: now()
         )
     }
@@ -281,6 +283,7 @@ public struct GrokQuotaAdapter: QuotaAdapter {
         email: String?,
         resetCredits: ResetCredits? = nil,
         credits: GrokCreditsBillingSnapshot? = nil,
+        subscription: GrokSubscriptionSnapshot? = nil,
         now: Date
     ) -> AccountQuota {
         let weekly = QuotaBucket(
@@ -300,8 +303,42 @@ public struct GrokQuotaAdapter: QuotaAdapter {
             email: email,
             queriedAt: now,
             error: nil,
-            resetCredits: resetCredits
+            resetCredits: resetCredits,
+            xSubscription: Self.xSubscriptionFlag(credits: credits, subscription: subscription, snapshot: snapshot)
         )
+    }
+
+    /// Whether this account is on The X Subscription's unified pool, from
+    /// the three places xAI says so, most explicit first:
+    ///
+    /// 1. the credits JSON's `isUnifiedBillingUser` (the flag grok.com's own
+    ///    usage page reads),
+    /// 2. the subscription list's billing system (`BILLING_SYSTEM_COMMERCE`
+    ///    is The X Subscription; legacy Stripe plans are `_LEGACY`),
+    /// 3. the RPC's field 11, an inferred field number — read only when the
+    ///    JSON did not answer (no credits payload, as on every cookie-only
+    ///    refresh, or one without the key).
+    ///
+    /// Any positive answer wins: the JSON and the subscription list are
+    /// enrichment calls that fail independently, and one of them answering
+    /// "unified" is enough. `nil` when none of them answered at all, which
+    /// `QuotaService` reads as "keep what the last refresh knew" so the
+    /// SpaceXAI family does not flip layouts on one failed enrichment.
+    static func xSubscriptionFlag(
+        credits: GrokCreditsBillingSnapshot?,
+        subscription: GrokSubscriptionSnapshot?,
+        snapshot: GrokWebBillingSnapshot
+    ) -> Bool? {
+        var answers: [Bool] = []
+        // Only a flag xAI actually sent counts: the legacy-shaped credits
+        // payload has no key at all, and reading that as "not unified" would
+        // override the RPC and the answer `QuotaService` keeps.
+        let jsonFlag = credits?.unifiedBillingFlag
+        if let jsonFlag { answers.append(jsonFlag) }
+        if let subscription, subscription.billingSystem != nil { answers.append(subscription.isXSubscription) }
+        if jsonFlag == nil, let rpc = snapshot.isUnified { answers.append(rpc) }
+        guard !answers.isEmpty else { return nil }
+        return answers.contains(true)
     }
 
     /// How far the credits JSON may disagree with the RPC before its shares
@@ -331,8 +368,10 @@ public struct GrokQuotaAdapter: QuotaAdapter {
         from credits: GrokCreditsBillingSnapshot?,
         matching snapshot: GrokWebBillingSnapshot
     ) -> [QuotaBucketShare]? {
-        if let credits {
-            guard credits.isUnifiedBillingUser else { return nil }
+        // A credits payload without the flag (the legacy shape) says nothing
+        // about the split either; the RPC's own split is the answer then.
+        if let credits, let flag = credits.unifiedBillingFlag {
+            guard flag else { return nil }
             if let percent = credits.usedPercent,
                abs(percent - snapshot.usedPercent) > Self.shareTolerancePercent {
                 return nil
