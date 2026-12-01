@@ -15,6 +15,12 @@ import Network
 public final class QuotaRefreshScheduler {
     private let service: QuotaService
     private let accountsProvider: () -> [AccountIdentity]
+    /// Narrows `accountsProvider` for refreshes nobody asked for by name —
+    /// the timer, a popover open, a stale or window-boundary sweep. An
+    /// account it drops is still refreshed when a caller names its tool
+    /// (`triggerRefreshForStaleCacheIfNeeded(tools:)`). The X Subscription
+    /// uses it to stop polling Cursor's duplicate reading of Grok's pool.
+    private let automaticAccountFilter: ([AccountIdentity]) -> [AccountIdentity]
     private let intervalProvider: () -> Int
     private let onRefreshTriggered: @MainActor () -> Void
     private var timer: Timer?
@@ -47,11 +53,13 @@ public final class QuotaRefreshScheduler {
     public init(
         service: QuotaService,
         accountsProvider: @escaping () -> [AccountIdentity],
+        automaticAccountFilter: @escaping ([AccountIdentity]) -> [AccountIdentity] = { $0 },
         intervalProvider: @escaping () -> Int,
         onRefreshTriggered: @escaping @MainActor () -> Void = {}
     ) {
         self.service = service
         self.accountsProvider = accountsProvider
+        self.automaticAccountFilter = automaticAccountFilter
         self.intervalProvider = intervalProvider
         self.onRefreshTriggered = onRefreshTriggered
         self.quotaObservation = service.$lastSuccessByAccount
@@ -96,7 +104,7 @@ public final class QuotaRefreshScheduler {
 
     public func triggerRefresh() {
         onRefreshTriggered()
-        let accounts = accountsProvider()
+        let accounts = automaticAccounts()
         guard !accounts.isEmpty else { return }
         _ = startAccountRefresh(accounts)
     }
@@ -138,8 +146,12 @@ public final class QuotaRefreshScheduler {
     ) -> Bool {
         let wanted = tools.map(Set.init)
         let maxAge = TimeInterval(max(60, intervalProvider()))
-        let accounts = accountsProvider().filter { account in
-            (wanted?.contains(account.tool) ?? true)
+        // A tool the caller named is refreshed even if automatic polling
+        // leaves it out; with no names, only what polling would refresh.
+        let all = accountsProvider()
+        let automaticIds = Set(automaticAccountFilter(all).map(\.id))
+        let accounts = all.filter { account in
+            (wanted.map { $0.contains(account.tool) } ?? automaticIds.contains(account.id))
                 && !isQueued(account.id)
                 && !service.inFlightAccountIds.contains(account.id)
                 && service.needsRefresh(accountId: account.id, now: now, maxAge: maxAge)
@@ -173,7 +185,7 @@ public final class QuotaRefreshScheduler {
         boundaryTimer = nil
         boundaryAccountIds = []
 
-        let accounts = accountsProvider()
+        let accounts = automaticAccounts()
         var candidates: [(date: Date, accountId: String)] = []
         for account in accounts {
             guard let quota = service.cachedQuota(for: account.id) else { continue }
@@ -218,13 +230,17 @@ public final class QuotaRefreshScheduler {
     /// Kept internal so the scheduler's coalescing behavior can be exercised
     /// deterministically without installing a wall-clock Timer in tests.
     func triggerBoundaryRefresh(accountIds ids: Set<String>) {
-        let accounts = accountsProvider().filter { ids.contains($0.id) }
+        let accounts = automaticAccounts().filter { ids.contains($0.id) }
         guard !accounts.isEmpty else {
             scheduleBoundaryTimer()
             return
         }
         needsBoundaryReschedule = true
         startAccountRefresh(accounts, isBoundaryObservation: true)
+    }
+
+    private func automaticAccounts() -> [AccountIdentity] {
+        automaticAccountFilter(accountsProvider())
     }
 
     private func isQueued(_ accountId: String) -> Bool {

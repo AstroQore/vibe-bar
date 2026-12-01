@@ -2109,6 +2109,34 @@ SubProvider → L3 quota / model group. Source of truth:
 | Cognition  | Devin                 | Daily, Weekly                             |
 | Mistral AI | Mistral Vibe          | Monthly                                   |
 
+**The X Subscription.** xAI bills Grok (Chat, Imagine, Voice, Bot, Build)
+and Cursor from one weekly pool. When the **Grok account** is on it, the
+SpaceXAI family shows exactly one SubProvider, "X Subscription": Grok's
+Weekly bucket with its per-product `shares`, and no Cursor or Grok Bot row
+anywhere (popover, Overview, provider page, usage table, menu bar, mini
+windows, e-ink, quota alerts). The rule lives in
+`XSubscriptionPolicy.isUnified(grok:)` and reads only Grok's last
+successful snapshot: `AccountQuota.xSubscription`, which
+`GrokQuotaAdapter.xSubscriptionFlag` sets from the credits JSON's
+`isUnifiedBillingUser`, the subscription list's `BILLING_SYSTEM_COMMERCE`,
+or (only when the JSON did not answer) the RPC's field 11 — any positive
+wins, no signal at all is `nil` and `QuotaService` keeps the previous
+answer; a cache from before the field falls back to "the Weekly carries
+shares". While unified, Cursor's account (`misc-cursor`) is not polled by
+the scheduler's automatic paths (timer, popover open, unnamed stale and
+window-boundary sweeps — `QuotaRefreshScheduler.automaticAccountFilter`);
+a refresh that names it still runs (its Settings section, MCP
+`quota.refresh` with `tools: ["cursor"]`, stale-only or forced),
+`AppEnvironment.quota(for: .cursor)` answers `nil`, and MCP `quota.get`
+leaves it out unless `tools` names `cursor`; the Grok account answers
+`subProvider: "X Subscription"`. Its cached data and Keychain items stay.
+A Grok account that is not unified keeps the legacy behaviour, including
+the pairing with a unified Cursor seat by reset (`SharedPoolSummary.make(grok:cursor:)`).
+Cursor 3.32+ encrypts its stored token at rest; `CursorAppAuthStore`
+recognises the shape (`x:y:<base64>`) and the adapter reports
+`QuotaError.cursorSessionEncrypted` instead of "No account found". Vibe Bar
+does not decrypt it and never reads the "Cursor Safe Storage" Keychain item.
+
 Every company and misc provider starts **hidden**: a fresh install shows
 none until onboarding or Settings turns one on
 (`AppSettings.defaultVisibleCoreProviders` and the misc instances are

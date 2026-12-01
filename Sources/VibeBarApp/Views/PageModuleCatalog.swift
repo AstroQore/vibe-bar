@@ -342,12 +342,13 @@ enum PageModuleCatalog {
         // The X Subscription: Grok's and Cursor's quotas read one pool, drawn
         // once under the bundle's name; Cursor adds no card of its own.
         let sharedPool = SharedPoolSummary.resolve(environment: environment)
+        let unified = environment.isXSubscriptionUnified
         return settings.visibleCoreProviderList.flatMap { company in
             company.coreProviderMembers.flatMap { member -> [OverviewQuotaPartition] in
                 if sharedPool != nil, member == .grok {
                     return [OverviewQuotaPartition.sharedPool(granularity: settings.overviewQuotaGranularity)]
                 }
-                if sharedPool != nil, member == .cursor { return [] }
+                if sharedPool != nil || unified, member == .cursor { return [] }
                 if member == .chatgptChat && !settings.chatGPTChat.enabled { return [] }
                 if member == .cursor,
                    !(environment.account(for: .cursor).map { $0.source != .notConfigured } ?? false),
@@ -584,7 +585,7 @@ enum PageModuleCatalog {
                 return [QuotaGroupModuleBuilder.placeholderModule(pageTool: tool, accountId: accountId)]
             }
             buckets = environment.quota(for: .grok)?.buckets ?? []
-            if let cursor = environment.account(for: .cursor) {
+            if !environment.isXSubscriptionUnified, let cursor = environment.account(for: .cursor) {
                 additional = (environment.quotaService.cachedQuota(for: cursor.id)?.buckets ?? [])
                     .map { FillTimelineSeries(tool: .cursor, accountId: cursor.id, bucket: $0) }
             }
