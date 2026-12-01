@@ -13,16 +13,33 @@ public struct MemorySearchItem: Hashable, Sendable, Encodable {
     public let trust: String
     public let link: String
     /// `stale` (volatile, verified > 30 days ago), `candidate`, `superseded`,
-    /// `pinned`, `hub`, `graph` (added by graph expansion).
+    /// `pinned`, `hub`, `graph` (added by graph expansion), `archive` (a
+    /// cold-folder note: older source material).
     public let flags: [String]
     public let score: Double
+    /// The query terms this note matched (§ 6), adjacent CJK pieces merged
+    /// back into the words they came from. Empty for items not found by
+    /// the query (a section's preferences, the project hub).
+    public var matched: [String] = []
 
-    /// The same item with another score.
-    func rescored(_ score: Double) -> MemorySearchItem {
-        MemorySearchItem(
+    /// The same item with another text (an excerpt).
+    func withText(_ text: String) -> MemorySearchItem {
+        var copy = MemorySearchItem(
             id: id, title: title, path: path, kind: kind, scope: scope, status: status, heading: heading,
             text: text, trust: trust, link: link, flags: flags, score: score
         )
+        copy.matched = matched
+        return copy
+    }
+
+    /// The same item with another score.
+    func rescored(_ score: Double) -> MemorySearchItem {
+        var copy = MemorySearchItem(
+            id: id, title: title, path: path, kind: kind, scope: scope, status: status, heading: heading,
+            text: text, trust: trust, link: link, flags: flags, score: score
+        )
+        copy.matched = matched
+        return copy
     }
 }
 
@@ -69,6 +86,11 @@ public struct MemoryContextResult: Sendable, Encodable {
 public struct MemoryReviewEntry: Hashable, Sendable, Encodable {
     public enum Category: String, Sendable, Encodable, CaseIterable {
         case candidate, conflict, stale, oversized, nonconforming, duplicate, proposal, pending
+        /// An active note outside every domain and cold folder, scoped
+        /// `global`, with no tags, entities or aliases: recall can find it
+        /// only by its body. Listed by the `memory.review` tool, not in the
+        /// Workbench queue or its counts (it is upkeep, not a problem).
+        case weaklyLinked = "weakly-linked"
     }
 
     public let category: Category
@@ -109,6 +131,8 @@ extension MemoryReviewEntry.Category {
             "optional: act on the suggestion or leave it."
         case .pending:
             "open the file in Obsidian; a candidate replacement is finished by memory.verify with evidence."
+        case .weaklyLinked:
+            "memory.tag adds tags, entities (existing hub slugs) and aliases (other-language names, abbreviations) so recall finds it."
         }
     }
 }
@@ -133,6 +157,8 @@ public struct MemoryWriteResult: Sendable, Encodable, Equatable {
         /// `memory.save` with kind `hub` and `replaceLead` replaced a hub's
         /// lead paragraph.
         case updated
+        /// `memory.tag` changed a note's tags, entities or aliases.
+        case tagged
     }
 
     public let action: Action
@@ -158,6 +184,13 @@ public enum MemoryFormatting {
 
     /// The tag an agent can act on, and whether the note is stale.
     public static func trust(for record: MemoryNoteRecord, clock: MemoryClock) -> (tag: String, stale: Bool) {
+        let tag = warmTrust(for: record, clock: clock)
+        // A cold-folder note is older source material: said first (§ 6).
+        guard record.folderClass == .cold, tag.tag.hasPrefix("[") else { return tag }
+        return ("[archive · " + tag.tag.dropFirst(), tag.stale)
+    }
+
+    private static func warmTrust(for record: MemoryNoteRecord, clock: MemoryClock) -> (tag: String, stale: Bool) {
         let status = record.statusValue
         if status == .superseded {
             let by = record.supersededBy.first.map { " by \($0)" } ?? ""
@@ -198,6 +231,7 @@ public enum MemoryFormatting {
         facets.append(item.scope)
         header += " · " + facets.joined(separator: " · ") + " " + item.trust
         var lines = [header, "  id \(item.id) · \(item.link)"]
+        if !item.matched.isEmpty { lines.append("  matched: " + item.matched.joined(separator: ", ")) }
         if !item.heading.isEmpty { lines.append("  § " + item.heading) }
         lines.append(item.text)
         return lines.joined(separator: "\n")
@@ -222,7 +256,9 @@ public enum MemoryFormatting {
             parts.append("## " + section.title + "\n\n" + section.items.map { text($0) }.joined(separator: "\n\n"))
         }
         if parts.isEmpty { parts.append("No memory for this task yet.") }
-        if result.omitted > 0 { parts.append("-- \(result.omitted) more item(s) did not fit maxChars.") }
+        if result.omitted > 0 {
+            parts.append("-- \(result.omitted) more relevant item(s) did not fit maxChars or a section's cap; memory.search finds them.")
+        }
         if let notice = result.notice { parts.append("-- note: " + notice) }
         return parts.joined(separator: "\n\n")
     }

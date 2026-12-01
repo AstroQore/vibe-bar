@@ -36,14 +36,17 @@ public final class MemoryMCPSurface: @unchecked Sendable {
     }
 
     public static let toolNames: Set<String> = Set(tools.map(\.name))
-    public static let writeToolNames: Set<String> = ["memory.save", "memory.verify", "memory.supersede", "memory.forget", "memory.rehome"]
+    public static let writeToolNames: Set<String> = [
+        "memory.save", "memory.verify", "memory.supersede", "memory.forget", "memory.rehome", "memory.tag"
+    ]
 
     public static func handles(_ name: String) -> Bool { toolNames.contains(name) }
 
     /// § 8's closing paragraph, sent only while a vault is bound.
     public static let instructions = """
-        Shared memory: call memory.context once when you start a task (pass cwd and the task). \
-        Call memory.search before asking the user something they may have told an agent before. \
+        Shared memory: call memory.context once when you start a task (pass cwd and a short task phrase with its key nouns). \
+        Call memory.search with 2–4 specific keywords before asking the user something they may have told an agent before; \
+        each result lists the terms it 'matched', so drop weak hits. \
         Call memory.save when you learn something that will matter in a later session; never save secrets. \
         If a memory write is refused, incomplete or fails, tell the user what was not saved and why; never let it pass silently.
         """
@@ -69,6 +72,19 @@ public final class MemoryMCPSurface: @unchecked Sendable {
         MCPToolCatalog.string("A segregated domain such as 'company' to search only it, '-company' to leave it out, or a note scope ('global', 'project:<slug>').")
     }
 
+    private static func stringArray(_ description: String) -> MCPJSON {
+        .object([
+            "type": .string("array"),
+            "description": .string(description),
+            "items": .object(["type": .string("string")])
+        ])
+    }
+
+    private static var searchScope: MCPJSON {
+        MCPToolCatalog.string("Segregated domains (e.g. 'company') are left out unless this names one: 'company' searches only it. "
+            + "Or a note scope ('global', 'project:<slug>'). Use a domain only for that domain's tasks.")
+    }
+
     private static var evidence: MCPJSON {
         .object([
             "type": .string("array"),
@@ -81,13 +97,15 @@ public final class MemoryMCPSurface: @unchecked Sendable {
         name: "memory.context",
         title: "Memory brief for a task",
         description: """
-            Call once at the start of a task. Returns the user's standing preferences, the project hub's \
-            state for 'cwd', open workstreams, and the notes most relevant to 'task', within 'maxChars' \
-            (default 3000). Each item carries a trust tag, its id and an obsidian:// link.
+            Call once at the start of a task. Returns standing preferences, the cwd project hub's state, \
+            open workstreams and up to 6 notes covering the task's key terms (no model needed). The task \
+            section may be empty; then use memory.search with 2–4 specific keywords. Items carry a trust tag, \
+            id, obsidian:// link and the terms they matched; [archive · …] items are older cold-folder \
+            material shown only when warm notes are few.
             """,
         inputSchema: MCPToolCatalog.object(properties: [
             "cwd": MCPToolCatalog.string("Absolute working directory; selects the project hub."),
-            "task": MCPToolCatalog.string("What you are about to do, in a sentence."),
+            "task": MCPToolCatalog.string("What you are about to do: a short phrase with the key nouns (names, components, error words), any language."),
             "maxChars": maxChars,
             "format": format
         ])
@@ -97,18 +115,19 @@ public final class MemoryMCPSurface: @unchecked Sendable {
         name: "memory.search",
         title: "Search shared memory",
         description: """
-            Search the shared memory vault before asking the user something they may have said before. \
-            Substring match (CJK safe); queries under 3 characters match titles and tags only. Returns \
-            ranked chunks with id, title, trust tag (prefixed with the domain for segregated notes, \
-            e.g. [company · …]) and an obsidian:// link. Cold folders need 'includeCold'.
+            Search memory before asking the user something they may have said before. Pass 2–4 specific \
+            keywords (any language). Ranked by keyword coverage, rarity and where they match (title, tags, \
+            aliases first); each result lists the keywords it matched, so drop generic-only hits. When few \
+            warm notes match, up to 3 [archive · …] notes are appended: older material, prefer warm notes \
+            and distill one that matters with memory.save. includeCold true mixes cold in; false: no archive.
             """,
         inputSchema: MCPToolCatalog.object(
             properties: [
                 "query": MCPToolCatalog.string("Words to find."),
-                "scope": scope,
+                "scope": searchScope,
                 "kind": MCPToolCatalog.string("Note kind.", enumValues: MemoryNoteKind.allCases.map(\.rawValue)),
                 "project": MCPToolCatalog.string("Project slug (the hub's name); keeps notes in or linking that project."),
-                "includeCold": MCPToolCatalog.boolean("Also search cold folders (archive). Default false."),
+                "includeCold": MCPToolCatalog.boolean("true: also search cold folders (archive), ranked by score. false: no archive fallback. Omitted: archive notes only when warm results are few."),
                 "limit": MCPToolCatalog.integer("Maximum results, 1–30. Default 10.", minimum: 1, maximum: 30),
                 "maxChars": maxChars,
                 "format": format
@@ -140,8 +159,9 @@ public final class MemoryMCPSurface: @unchecked Sendable {
         title: "Memory review queue",
         description: """
             The maintenance queue: candidates, conflicts, stale volatile notes, oversized and non-conforming \
-            notes, duplicate basenames and proposals. Cold folders (archive) are never reviewed. Read-only; \
-            a closing 'Next' line per category says which write tool settles it.
+            notes, duplicate basenames, proposals, and weakly-linked notes (global, no tags, entities or \
+            aliases, which recall finds only by their body). Cold folders (archive) are never reviewed. \
+            Read-only; a closing 'Next' line per category says which write tool settles it.
             """,
         inputSchema: MCPToolCatalog.object(properties: [
             "limit": MCPToolCatalog.integer("Maximum entries, 1–200. Default 50.", minimum: 1, maximum: 200),
@@ -154,12 +174,11 @@ public final class MemoryMCPSurface: @unchecked Sendable {
         name: "memory.save",
         title: "Remember something",
         description: """
-            Save one fact, decision, runbook or preference that will matter in a later session. Vibe Bar \
-            refuses secrets, merges a fact it already has, and links updates; the answer says what it \
-            did. Claiming source 'verified' or 'user-stated' needs evidence. kind 'hub' with 'project' \
-            creates hubs/<slug>.md ('text' is its lead paragraph; refused if the name exists); add \
-            replaceLead to rewrite an existing hub's lead instead, the old lead kept under ## History. \
-            Needs the memory write setting in Vibe Bar.
+            Save one fact, decision, runbook or preference that will matter later. Refuses secrets, merges \
+            a known fact, links updates; the answer says what it did. Source 'verified' or 'user-stated' \
+            needs evidence. Give tags, entities (existing hub slugs) and aliases so recall finds it by name. \
+            kind 'hub' with 'project' creates hubs/<slug>.md ('text' is its lead); replaceLead rewrites an \
+            existing hub's lead, the old one kept under ## History. Needs the memory write setting.
             """,
         inputSchema: MCPToolCatalog.object(
             properties: [
@@ -173,6 +192,9 @@ public final class MemoryMCPSurface: @unchecked Sendable {
                 "scope": MCPToolCatalog.string("A segregated domain ('company') or a note scope ('global', 'project:<slug>'). Default: from cwd."),
                 "cwd": MCPToolCatalog.string("Your working directory; picks the project and its domain."),
                 "replaceLead": MCPToolCatalog.boolean("With kind 'hub': replace the lead paragraph (between title and state block) of the existing hub 'project'."),
+                "tags": stringArray("Obsidian tags for the new note (up to 8; a leading # is dropped)."),
+                "entities": stringArray("Slugs of existing hubs the note is about, in the note's domain (up to 8). An unknown hub refuses the call."),
+                "aliases": stringArray("Other names for the note: another language, an abbreviation (up to 8)."),
                 "format": format
             ],
             required: ["text"]
@@ -263,7 +285,33 @@ public final class MemoryMCPSurface: @unchecked Sendable {
         )
     )
 
-    public static let tools: [MCPTool] = [context, search, read, review, save, verify, supersede, forget, rehome]
+    public static let tag = MCPTool(
+        name: "memory.tag",
+        title: "Tag a memory",
+        description: """
+            Add or remove a note's tags, entities (links to existing hubs in its domain) and aliases (other \
+            names: another language, an abbreviation), so recall finds it by name. Only those front-matter \
+            keys, 'evidence' when given, and 'updated' change; every other line stays byte for byte. Refused \
+            for archived notes and cold folders; the scope's own hub link is moved with memory.rehome. Needs \
+            the memory write setting.
+            """,
+        inputSchema: MCPToolCatalog.object(
+            properties: [
+                "id": MCPToolCatalog.string("Note id."),
+                "addTags": stringArray("Tags to add."),
+                "removeTags": stringArray("Tags to remove."),
+                "addEntities": stringArray("Hub slugs to link (existing hubs in the note's domain)."),
+                "removeEntities": stringArray("Hub slugs to unlink."),
+                "addAliases": stringArray("Aliases to add."),
+                "removeAliases": stringArray("Aliases to remove."),
+                "evidence": evidence,
+                "format": format
+            ],
+            required: ["id"]
+        )
+    )
+
+    public static let tools: [MCPTool] = [context, search, read, review, save, verify, supersede, forget, rehome, tag]
 
     // MARK: Calls
 
@@ -305,14 +353,19 @@ public final class MemoryMCPSurface: @unchecked Sendable {
                 throw MCPRPCError.invalidParams("'query' must not be blank.")
             }
             let scopeArg = try arguments.optionalString("scope")
+            // An explicit includeCold, true or false, is the caller's choice:
+            // no archive fallback on top of it.
+            let includeCold = try arguments.optionalBool("includeCold")
             let result = await engine.search(MemorySearchRequest(
                 query: query,
                 scope: scopeArg,
                 kind: try arguments.optionalEnum("kind", MemoryNoteKind.self),
                 project: try arguments.optionalString("project"),
-                includeCold: try arguments.optionalBool("includeCold") ?? false,
+                includeCold: includeCold ?? false,
                 limit: try arguments.optionalInt("limit", minimum: 1, maximum: 30) ?? MemorySearchRequest.defaultLimit,
-                maxChars: try arguments.optionalInt("maxChars", minimum: 200, maximum: 40_000) ?? MemorySearchRequest.defaultMaxChars
+                maxChars: try arguments.optionalInt("maxChars", minimum: 200, maximum: 40_000) ?? MemorySearchRequest.defaultMaxChars,
+                coldFallback: includeCold == nil,
+                onlyNamedDomains: true
             ))
             return try Self.answer(result, json: json, text: MemoryFormatting.text(result))
         case "memory.read":
@@ -328,7 +381,8 @@ public final class MemoryMCPSurface: @unchecked Sendable {
         case "memory.review":
             let result = await engine.review(
                 limit: try arguments.optionalInt("limit", minimum: 1, maximum: 200) ?? 50,
-                scope: try arguments.optionalString("scope")
+                scope: try arguments.optionalString("scope"),
+                includeWeaklyLinked: true
             )
             return try Self.answer(result, json: json, text: MemoryFormatting.text(result))
         case "memory.save":
@@ -344,7 +398,10 @@ public final class MemoryMCPSurface: @unchecked Sendable {
                 scope: try arguments.optionalString("scope"),
                 cwd: try arguments.optionalString("cwd"),
                 author: author,
-                replaceLead: try arguments.optionalBool("replaceLead") ?? false
+                replaceLead: try arguments.optionalBool("replaceLead") ?? false,
+                tags: try arguments.optionalStringList("tags") ?? [],
+                entities: try arguments.optionalStringList("entities") ?? [],
+                aliases: try arguments.optionalStringList("aliases") ?? []
             ))
             return try Self.write(result, json: json)
         case "memory.verify":
@@ -380,6 +437,18 @@ public final class MemoryMCPSurface: @unchecked Sendable {
                 handle: try arguments.requiredString("id"),
                 project: try arguments.requiredString("project")
             )
+            return try Self.write(result, json: json)
+        case "memory.tag":
+            let result = await engine.tag(MemoryTagRequest(
+                handle: try arguments.requiredString("id"),
+                addTags: try arguments.optionalStringList("addTags") ?? [],
+                removeTags: try arguments.optionalStringList("removeTags") ?? [],
+                addEntities: try arguments.optionalStringList("addEntities") ?? [],
+                removeEntities: try arguments.optionalStringList("removeEntities") ?? [],
+                addAliases: try arguments.optionalStringList("addAliases") ?? [],
+                removeAliases: try arguments.optionalStringList("removeAliases") ?? [],
+                evidence: try arguments.optionalStringList("evidence") ?? []
+            ))
             return try Self.write(result, json: json)
         default:
             throw MCPRPCError.invalidParams("Unknown tool '\(name)'.")

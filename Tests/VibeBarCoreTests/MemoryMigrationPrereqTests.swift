@@ -48,13 +48,14 @@ final class MemoryMigrationPrereqTests: XCTestCase {
         let vault = try V()
         try writeEveryBucket(vault, folder: "archive")
         // A live note sharing a basename with an archived one is no duplicate.
-        try vault.write("notes/shared.md", V.note(id: V.ulid(120), title: "Live shared", body: "live\n"))
+        // (Tagged, so it is not weakly linked: the queue checks the cold rule only.)
+        try vault.write("notes/shared.md", V.note(id: V.ulid(120), title: "Live shared", extra: ["tags: [shared]"], body: "live\n"))
         try vault.write("archive/shared.md", V.note(id: V.ulid(121), title: "Cold shared", body: "cold\n"))
         let engine = try await ready(vault)
         for _ in 0..<MemoryLifecyclePolicy.runbookSkillProposalHits { await engine.recordHits([V.ulid(108)]) }
         await engine.updateState { $0.pendingWrites.append("archive/interrupted.md") }
 
-        let review = await engine.review(limit: 200)
+        let review = await engine.review(limit: 200, includeWeaklyLinked: true)
         XCTAssertTrue(review.entries.isEmpty, review.entries.map { "\($0.category) \($0.path)" }.joined(separator: "; "))
         XCTAssertTrue(review.counts.isEmpty, "\(review.counts)")
         XCTAssertEqual(review.omitted, 0)
@@ -66,7 +67,7 @@ final class MemoryMigrationPrereqTests: XCTestCase {
         }
 
         // Search and read keep treating cold notes as before.
-        let plain = await engine.search(MemorySearchRequest(query: "Deploy runbook"))
+        let plain = await engine.search(MemorySearchRequest(query: "Deploy runbook", coldFallback: false))
         XCTAssertFalse(plain.items.contains { $0.path.hasPrefix("archive/") })
         let cold = await engine.search(MemorySearchRequest(query: "Deploy runbook", includeCold: true))
         XCTAssertTrue(cold.items.contains { $0.path == "archive/runbook.md" })
@@ -84,7 +85,7 @@ final class MemoryMigrationPrereqTests: XCTestCase {
         let engine = try await ready(vault)
         for _ in 0..<MemoryLifecyclePolicy.runbookSkillProposalHits { await engine.recordHits([V.ulid(108)]) }
         await engine.updateState { $0.pendingWrites.append("archive/interrupted.md") }
-        let review = await engine.review(limit: 200)
+        let review = await engine.review(limit: 200, includeWeaklyLinked: true)
         for category in MemoryReviewEntry.Category.allCases {
             XCTAssertNotNil(review.counts[category.rawValue], "\(category) is not filled: \(review.counts)")
         }

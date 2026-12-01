@@ -22,6 +22,9 @@ public struct MemoryNoteRecord: Codable, Hashable, Sendable {
     public var created: String?
     public var updated: String?
     public var tags: [String]
+    /// Obsidian `aliases` (§ 4). Records stored before this key existed
+    /// are rebuilt, not decoded: schema 2 replaced them.
+    public var aliases: [String]
     public var supersedes: [String]
     public var supersededBy: [String]
     public var contradicts: [String]
@@ -66,6 +69,7 @@ public struct MemoryNoteRecord: Codable, Hashable, Sendable {
         created = note.created
         updated = note.updated
         tags = note.tags
+        aliases = note.aliases
         supersedes = note.supersedes
         supersededBy = note.supersededBy
         contradicts = note.contradicts
@@ -89,10 +93,13 @@ public struct MemoryChunkHit: Hashable, Sendable {
 }
 
 /// `index.sqlite3`: notes, chunks, an FTS5 trigram table over chunk text and
-/// titles, and the link graph (§ 5). Owned by one `MemoryIndex` actor; not
+/// each note's names, a word/bigram FTS5 table for terms of two characters
+/// (which a trigram cannot match), and the link graph (§ 5). Owned by one `MemoryIndex` actor; not
 /// thread-safe on its own beyond SQLite's FULLMUTEX.
 final class MemoryIndexDatabase {
-    static let schemaVersion: Int32 = 1
+    /// 2: `chunk_bigram`, and the title column also holds aliases, entity
+    /// names and a hub's slug. A different version is rebuilt from the vault.
+    static let schemaVersion: Int32 = 2
     private let db: TimelineSQLite
     private let decoder = JSONDecoder()
     private let encoder = JSONEncoder()
@@ -145,6 +152,9 @@ final class MemoryIndexDatabase {
             CREATE INDEX IF NOT EXISTS chunks_path ON chunks(path);
             CREATE VIRTUAL TABLE IF NOT EXISTS chunk_fts USING fts5(
                 title, heading, text, tokenize = 'trigram'
+            );
+            CREATE VIRTUAL TABLE IF NOT EXISTS chunk_bigram USING fts5(
+                title, heading, text, tokenize = 'unicode61'
             );
             CREATE TABLE IF NOT EXISTS links (
                 src_path TEXT NOT NULL,
@@ -229,8 +239,10 @@ final class MemoryIndexDatabase {
         var chunks = MemoryMarkdown.chunks(body: note.body)
         if chunks.isEmpty { chunks = [MemoryChunk(ordinal: 0, heading: "", text: note.title)] }
         if let chunkInsert = db.prepare("INSERT INTO chunks (path, ordinal, heading, text) VALUES (?,?,?,?)"),
-           let ftsInsert = db.prepare("INSERT INTO chunk_fts (rowid, title, heading, text) VALUES (?,?,?,?)") {
-            let searchTitle = ([note.title] + note.tags).joined(separator: " ")
+           let ftsInsert = db.prepare("INSERT INTO chunk_fts (rowid, title, heading, text) VALUES (?,?,?,?)"),
+           let bigramInsert = db.prepare("INSERT INTO chunk_bigram (rowid, title, heading, text) VALUES (?,?,?,?)") {
+            let searchTitle = Self.searchNames(of: note)
+            let bigramTitle = MemoryQueryAnalyzer.bigramDocument(searchTitle)
             for chunk in chunks {
                 sqlite3_reset(chunkInsert)
                 db.bindText(chunkInsert, 1, note.relativePath)
@@ -245,9 +257,16 @@ final class MemoryIndexDatabase {
                 db.bindText(ftsInsert, 3, chunk.heading)
                 db.bindText(ftsInsert, 4, chunk.text)
                 sqlite3_step(ftsInsert)
+                sqlite3_reset(bigramInsert)
+                sqlite3_bind_int64(bigramInsert, 1, rowid)
+                db.bindText(bigramInsert, 2, bigramTitle)
+                db.bindText(bigramInsert, 3, MemoryQueryAnalyzer.bigramDocument(chunk.heading))
+                db.bindText(bigramInsert, 4, MemoryQueryAnalyzer.bigramDocument(chunk.text))
+                sqlite3_step(bigramInsert)
             }
             sqlite3_finalize(chunkInsert)
             sqlite3_finalize(ftsInsert)
+            sqlite3_finalize(bigramInsert)
         }
 
         if let linkInsert = db.prepare("INSERT INTO links (src_path, target_key) VALUES (?,?)") {
@@ -271,6 +290,7 @@ final class MemoryIndexDatabase {
             if !rowids.isEmpty {
                 let list = rowids.map(String.init).joined(separator: ",")
                 db.exec("DELETE FROM chunk_fts WHERE rowid IN (\(list))")
+                db.exec("DELETE FROM chunk_bigram WHERE rowid IN (\(list))")
                 db.exec("DELETE FROM embeddings WHERE chunk_rowid IN (\(list))")
             }
         }
@@ -310,6 +330,20 @@ final class MemoryIndexDatabase {
         // Enum raw values only, never caller text, so they are safe inline.
         let list = classes.map { "'\($0.rawValue)'" }.sorted().joined(separator: ",")
         return records("SELECT record FROM notes WHERE folder_class IN (\(list)) ORDER BY path")
+    }
+
+    /// Live (not archived or superseded) records of the given kinds, plus
+    /// the note at `path`, in the given classes: what `memory.context` reads
+    /// besides the ranking, without decoding the whole vault.
+    func liveRecords(kinds: [String], orPath path: String, classes: Set<MemoryFolderClass>) -> [MemoryNoteRecord] {
+        guard !classes.isEmpty else { return [] }
+        // Enum raw values only, never caller text, so they are safe inline.
+        let classList = classes.map { "'\($0.rawValue)'" }.sorted().joined(separator: ",")
+        let kindList = kinds.map { "'" + $0.replacingOccurrences(of: "'", with: "''") + "'" }.joined(separator: ",")
+        return records("""
+            SELECT record FROM notes WHERE folder_class IN (\(classList)) AND status NOT IN ('archived', 'superseded')
+            AND (kind IN (\(kindList)) OR path = ?) ORDER BY path
+            """) { self.db.bindText($0, 1, path) }
     }
 
     func record(path: String) -> MemoryNoteRecord? {
@@ -436,6 +470,75 @@ final class MemoryIndexDatabase {
         return hits
     }
 
+    /// The names a note is found by with title weight: its title, tags,
+    /// aliases, the hubs its `entities` name, and a hub's own slug.
+    static func searchNames(of note: MemoryParsedNote) -> String {
+        let entityNames = note.entities.compactMap { MemoryMarkdown.frontMatterLink($0)?.key ?? MemoryMarkdown.linkKey($0) }
+        return ([note.title] + note.tags + note.aliases + entityNames + (note.isHub ? [note.basename] : []))
+            .joined(separator: " ")
+    }
+
+    /// The notes containing one analysed term, with whether they contain it
+    /// in the title column (title, tags, aliases, entities). A term of three
+    /// or more characters is a trigram substring; a shorter one a token of
+    /// the word/bigram table. Filters apply in SQL, as in `lexical`.
+    /// `cap` stops counting there: a term in more notes than that is common
+    /// (§ 6), and its exact count and full set are not needed — so a word in
+    /// half the vault costs no more than one in `cap` notes.
+    func notesMatching(
+        term: MemoryQueryTerm,
+        classes: Set<MemoryFolderClass>,
+        statuses: Set<MemoryNoteStatus>,
+        kind: String?,
+        cap: Int? = nil
+    ) -> (all: Set<String>, inTitle: Set<String>) {
+        guard !classes.isEmpty, !statuses.isEmpty, term.text.count >= 2 else { return ([], []) }
+        let table = term.usesTrigram ? "chunk_fts" : "chunk_bigram"
+        let phrase = "\"" + term.text.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        // Enum raw values only, never caller text, so they are safe inline.
+        let classList = classes.map { "'\($0.rawValue)'" }.sorted().joined(separator: ",")
+        let statusList = statuses.map { "'\($0.rawValue)'" }.sorted().joined(separator: ",")
+        let kindClause = kind == nil ? "" : " AND n.kind = ?"
+        func paths(_ match: String) -> Set<String> {
+            let sql = """
+                SELECT DISTINCT c.path FROM \(table) JOIN chunks c ON c.rowid = \(table).rowid
+                JOIN notes n ON n.path = c.path
+                WHERE \(table) MATCH ? AND n.folder_class IN (\(classList)) AND n.status IN (\(statusList))\(kindClause)
+                \(cap.map { " LIMIT \(max(1, $0))" } ?? "")
+                """
+            guard let statement = db.prepare(sql) else { return [] }
+            defer { sqlite3_finalize(statement) }
+            db.bindText(statement, 1, match)
+            if let kind { db.bindText(statement, 2, kind) }
+            var result = Set<String>()
+            while sqlite3_step(statement) == SQLITE_ROW {
+                if let path = db.columnText(statement, 0) { result.insert(path) }
+            }
+            return result
+        }
+        let all = paths(phrase)
+        guard !all.isEmpty else { return ([], []) }
+        // A common term (count reached the cap) cannot make a note relevant;
+        // its title set would only refine an estimate, so it is not read.
+        if let cap, all.count >= cap { return (all, []) }
+        return (all, paths("title : " + phrase))
+    }
+
+    /// Notes of the given classes and statuses: the corpus document
+    /// frequencies are measured against.
+    func noteCount(classes: Set<MemoryFolderClass>, statuses: Set<MemoryNoteStatus>) -> Int {
+        guard !classes.isEmpty, !statuses.isEmpty else { return 0 }
+        let classList = classes.map { "'\($0.rawValue)'" }.sorted().joined(separator: ",")
+        let statusList = statuses.map { "'\($0.rawValue)'" }.sorted().joined(separator: ",")
+        guard let statement = db.prepare(
+            "SELECT COUNT(*) FROM notes WHERE folder_class IN (\(classList)) AND status IN (\(statusList))"
+        ) else { return 0 }
+        defer { sqlite3_finalize(statement) }
+        return sqlite3_step(statement) == SQLITE_ROW ? Int(sqlite3_column_int64(statement, 0)) : 0
+    }
+
+    /// Whitespace terms of three or more characters. The write pipeline's
+    /// neighbour lookup still uses it; retrieval uses `MemoryQueryAnalyzer`.
     static func ftsTerms(_ query: String) -> [String] {
         query.split(whereSeparator: { $0.isWhitespace })
             .map { String($0).trimmingCharacters(in: .punctuationCharacters) }

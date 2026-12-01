@@ -1,0 +1,387 @@
+import Foundation
+
+/// One term retrieval looks for (`docs/memory-engine.md` § 6, query analysis).
+struct MemoryQueryTerm: Hashable, Sendable {
+    /// Lower-cased.
+    let text: String
+    /// The concept (one word or one CJK segment of the query) it came from.
+    let concept: Int
+    /// Its order within the concept, for merging matched pieces back into
+    /// the words they came from when an answer names them.
+    let position: Int
+    let isCJK: Bool
+    /// A bigram cut from a CJK segment of four or more characters, or a part
+    /// of a hyphenated word: kept after whole words when terms are capped.
+    let isPiece: Bool
+
+    /// Three characters or more: the trigram index can match it. Shorter
+    /// terms go through the word/bigram index.
+    var usesTrigram: Bool { text.count >= 3 }
+}
+
+/// A query cut into terms, grouped by the concept each came from.
+struct MemoryQueryAnalysis: Sendable {
+    let terms: [MemoryQueryTerm]
+    /// Display text per concept, by concept index.
+    let concepts: [String]
+    /// How many words each concept stands for: 1 for a word or a CJK
+    /// segment of up to three characters; half the length of a longer CJK
+    /// segment (Chinese words are mostly two characters), so 记忆系统召回
+    /// weighs like the three words it is, not like one.
+    let conceptSizes: [Double]
+
+    var isEmpty: Bool { terms.isEmpty }
+
+    func size(ofConcept concept: Int) -> Double {
+        concept < conceptSizes.count ? conceptSizes[concept] : 1
+    }
+}
+
+/// Deterministic query analysis for retrieval without a model.
+///
+/// A query (often a whole sentence, Chinese or English) is cut into the
+/// words that can tell notes apart:
+///
+/// 1. Lower-case. Split on whitespace and every punctuation or symbol
+///    character, ASCII and CJK full-width alike, and wherever CJK and
+///    non-CJK text meet. `-`, `_` and `.` stay inside a Latin word
+///    (`re-login`, `subsystem-3`, `agents.md`); its parts of three or more
+///    characters are added as pieces of the same concept.
+/// 2. Latin words: English stopwords and generic request words
+///    (`englishStopwords`) are dropped; words of two or more characters are
+///    kept (`ci`, `ui`, `mba`).
+/// 3. CJK runs: cut at function characters (`cjkFunctionCharacters`) and
+///    filler words (`cjkFillers`), except inside a protected word
+///    (`cjkProtectedWords`, e.g. 会话 or 功能, which contain 会 and 能).
+///    A segment of two or three characters is one term; a longer one becomes
+///    its overlapping bigrams (记忆系统 → 记忆, 忆系, 系统), since Chinese
+///    words are mostly two characters and a long run rarely occurs verbatim.
+///    Single characters are dropped.
+/// 4. Duplicates are dropped; at most `analysisCap` terms are returned,
+///    whole words first. Retrieval drops terms no note contains and keeps
+///    the `MemoryRetrievalOptions.maxTerms` most specific (lowest document
+///    frequency) of the rest.
+enum MemoryQueryAnalyzer {
+    static let analysisCap = 32
+
+    /// Single characters that glue words together in Chinese and carry no
+    /// topic on their own. Reviewed list; a word that contains one of them
+    /// and must survive goes in `cjkProtectedWords`.
+    static let cjkFunctionCharacters: Set<Character> = [
+        "的", "了", "是", "在", "和", "与", "及", "或", "把", "被", "给", "我", "你", "他", "她", "它", "们",
+        "这", "那", "吗", "呢", "吧", "啊", "也", "都", "就", "还", "要", "会", "能", "让", "为", "对", "从",
+        "到", "并", "而", "但", "又", "很", "再", "等", "不", "没", "请", "嘛", "呀", "哦"
+    ]
+
+    /// Filler words of two or more characters: request phrasing, pronouns and
+    /// connectives. Reviewed list; matched longest first.
+    static let cjkFillers: [String] = [
+        "为什么", "有没有", "是不是", "能不能", "要不要", "怎么样", "一下子",
+        "怎么", "什么", "为啥", "一下", "看看", "看下", "一个", "这个", "那个", "是否", "现在", "然后",
+        "还是", "可以", "需要", "我们", "你们", "检查", "确认", "帮我", "如何", "哪些", "哪个", "哪里",
+        "一些", "如果", "因为", "所以", "但是", "已经", "应该", "之后", "之前", "时候", "这些", "那些",
+        "这样", "那样", "这里", "那里", "里面", "一起", "一直", "其实", "比如", "以及", "或者", "并且",
+        "而且", "然而", "麻烦", "告诉", "知道", "觉得", "好像", "似乎", "目前", "当前", "相关"
+    ].sorted { $0.count > $1.count }
+
+    /// Words that contain a function character and must not be cut there
+    /// (会话 holds 会, 功能 holds 能). Reviewed list; matched longest first,
+    /// before fillers and function characters.
+    static let cjkProtectedWords: [String] = [
+        "会话", "会议", "会员", "机会", "社会", "学会", "开会", "对话", "对比", "对齐", "对象", "对应", "相对",
+        "绝对", "针对", "面对", "反对", "功能", "性能", "能力", "智能", "可能", "技能", "效能", "能耗", "能源",
+        "本能", "并发", "并行", "合并", "其他", "他人", "重要", "主要", "要求", "要点", "摘要", "概要", "必要",
+        "要素", "存在", "在线", "行为", "作为", "认为", "成为", "视为", "为止", "等待", "等级", "平等",
+        "相等", "到期", "达到", "得到", "收到", "到位", "做到", "直到", "到达", "遇到", "用到", "找到", "看到",
+        "提到", "拿到", "回到", "了解", "还原", "退还", "偿还", "就绪", "成就", "首都", "参与", "给定", "交给",
+        "发给", "从属", "自从", "和解", "总和", "柔和", "不同", "不足", "再次", "再生", "而言",
+        "进而", "因而", "从而", "自我", "他们", "它们", "其它", "对外", "对内", "不变", "不可用"
+    ].sorted { $0.count > $1.count }
+
+    /// English stopwords and generic request words. Reviewed list.
+    static let englishStopwords: Set<String> = [
+        "a", "an", "the", "and", "or", "but", "nor", "for", "with", "without", "to", "of", "in", "on", "at", "by",
+        "from", "into", "onto", "about", "as", "is", "are", "was", "were", "be", "been", "being", "am", "it", "its",
+        "this", "that", "these", "those", "there", "here", "why", "how", "what", "when", "where", "which", "who",
+        "whom", "whose", "check", "look", "please", "task", "need", "needs", "want", "wants", "make", "do", "does",
+        "did", "done", "doing", "can", "could", "should", "would", "will", "shall", "may", "might", "must", "get",
+        "got", "let", "see", "try", "me", "my", "mine", "we", "our", "us", "you", "your", "he", "she", "they",
+        "them", "their", "his", "her", "not", "no", "yes", "if", "then", "than", "so", "also", "just", "only",
+        "all", "any", "some", "more", "most", "very", "again", "now", "up", "out", "find", "show", "tell", "help",
+        "such", "each", "every", "other", "else", "one", "ones", "thing", "things", "stuff", "way", "ok",
+        "okay", "hi", "hey", "thanks", "thank", "i", "im", "ive", "dont", "doesnt", "isnt", "via", "per"
+    ]
+
+    // MARK: Characters
+
+    static func isCJK(_ character: Character) -> Bool {
+        guard let scalar = character.unicodeScalars.first else { return false }
+        switch scalar.value {
+        case 0x4E00...0x9FFF, 0x3400...0x4DBF, 0x20000...0x2A6DF, 0x2A700...0x2EBEF, 0xF900...0xFAFF,
+             0x3040...0x309F, 0x30A0...0x30FF, 0xAC00...0xD7AF:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// A letter or digit outside the CJK blocks.
+    static func isWordCharacter(_ character: Character) -> Bool {
+        (character.isLetter || character.isNumber) && !isCJK(character)
+    }
+
+    private static let connectors: Set<Character> = ["-", "_", "."]
+
+    // MARK: Analysis
+
+    static func analyze(_ query: String) -> MemoryQueryAnalysis {
+        var terms: [MemoryQueryTerm] = []
+        var concepts: [String] = []
+        var sizes: [Double] = []
+        var seen = Set<String>()
+
+        func addConcept(display: String, pieces: [(String, Bool, Bool)], size: Double = 1) {
+            let concept = concepts.count
+            var added = false
+            for (position, (text, isCJK, isPiece)) in pieces.enumerated() where !seen.contains(text) {
+                seen.insert(text)
+                terms.append(MemoryQueryTerm(text: text, concept: concept, position: position, isCJK: isCJK, isPiece: isPiece))
+                added = true
+            }
+            if added {
+                concepts.append(display)
+                sizes.append(size)
+            }
+        }
+
+        for token in tokens(query.lowercased()) {
+            if token.isCJK {
+                for segment in segments(ofCJKRun: token.text) {
+                    let characters = Array(segment)
+                    if characters.count <= 3 {
+                        addConcept(display: segment, pieces: [(segment, true, false)])
+                    } else {
+                        let bigrams = (0..<(characters.count - 1)).map { String(characters[$0...$0 + 1]) }
+                        addConcept(
+                            display: segment, pieces: bigrams.map { ($0, true, true) }, size: Double(characters.count) / 2
+                        )
+                    }
+                }
+            } else {
+                let word = token.text
+                guard word.count >= 2, !englishStopwords.contains(word) else { continue }
+                var pieces: [(String, Bool, Bool)] = [(word, false, false)]
+                if word.contains(where: { connectors.contains($0) }) {
+                    for part in word.split(whereSeparator: { connectors.contains($0) }).map(String.init)
+                    where part.count >= 3 && !englishStopwords.contains(part) && part != word {
+                        pieces.append((part, false, true))
+                    }
+                }
+                addConcept(display: word, pieces: pieces)
+            }
+        }
+        // Whole words before pieces when the list is too long.
+        if terms.count > analysisCap {
+            let whole = terms.filter { !$0.isPiece }
+            let pieces = terms.filter(\.isPiece)
+            let kept = Set((whole + pieces).prefix(analysisCap).map(\.text))
+            terms = terms.filter { kept.contains($0.text) }
+        }
+        return MemoryQueryAnalysis(terms: terms, concepts: concepts, conceptSizes: sizes)
+    }
+
+    private struct Token {
+        var text: String
+        var isCJK: Bool
+    }
+
+    /// Maximal runs of CJK characters or of Latin word characters (with
+    /// inner connectors); everything else separates.
+    private static func tokens(_ text: String) -> [Token] {
+        var result: [Token] = []
+        var current = ""
+        var currentIsCJK = false
+        func flush() {
+            while let last = current.last, connectors.contains(last) { current.removeLast() }
+            if !current.isEmpty { result.append(Token(text: current, isCJK: currentIsCJK)) }
+            current = ""
+        }
+        let characters = Array(text)
+        for (offset, character) in characters.enumerated() {
+            if isCJK(character) {
+                if !currentIsCJK { flush() }
+                currentIsCJK = true
+                current.append(character)
+            } else if isWordCharacter(character) {
+                if currentIsCJK { flush() }
+                currentIsCJK = false
+                current.append(character)
+            } else if connectors.contains(character), !currentIsCJK, !current.isEmpty,
+                      offset + 1 < characters.count, isWordCharacter(characters[offset + 1]) {
+                current.append(character)
+            } else {
+                flush()
+            }
+        }
+        flush()
+        return result
+    }
+
+    /// A CJK run cut at fillers and function characters, protected words
+    /// kept whole. Segments shorter than two characters are dropped.
+    static func segments(ofCJKRun run: String) -> [String] {
+        let characters = Array(run)
+        var result: [String] = []
+        var current = ""
+        func flush() {
+            if current.count >= 2 { result.append(current) }
+            current = ""
+        }
+        func word(_ list: [String], at index: Int) -> String? {
+            list.first { candidate in
+                let length = candidate.count
+                guard index + length <= characters.count else { return false }
+                return String(characters[index..<index + length]) == candidate
+            }
+        }
+        var index = 0
+        while index < characters.count {
+            if let protected = word(cjkProtectedWords, at: index) {
+                current += protected
+                index += protected.count
+            } else if let filler = word(cjkFillers, at: index) {
+                flush()
+                index += filler.count
+            } else if cjkFunctionCharacters.contains(characters[index]) {
+                flush()
+                index += 1
+            } else {
+                current.append(characters[index])
+                index += 1
+            }
+        }
+        flush()
+        return result
+    }
+
+    // MARK: Index side
+
+    /// What the word/bigram index stores for a text: every overlapping
+    /// bigram of each CJK run and every two-character Latin word, space
+    /// separated, lower-cased. Terms of three or more characters are found
+    /// through the trigram index instead, so they are not repeated here.
+    static func bigramDocument(_ text: String) -> String {
+        var out: [String] = []
+        var run: [Character] = []
+        var word = ""
+        func flushRun() {
+            if run.count >= 2 {
+                for index in 0..<(run.count - 1) { out.append(String(run[index...index + 1])) }
+            }
+            run.removeAll(keepingCapacity: true)
+        }
+        func flushWord() {
+            if word.count == 2 { out.append(word) }
+            word = ""
+        }
+        for character in text.lowercased() {
+            if isCJK(character) {
+                flushWord()
+                run.append(character)
+            } else if isWordCharacter(character) {
+                flushRun()
+                word.append(character)
+            } else {
+                flushRun()
+                flushWord()
+            }
+        }
+        flushRun()
+        flushWord()
+        return out.joined(separator: " ")
+    }
+
+    // MARK: Matching
+
+    /// Whether `term` occurs in `text` (already lower-cased): CJK terms as
+    /// substrings; Latin terms only where a word starts, and a two-character
+    /// Latin term only as a whole word (so `ci` does not match `decision`).
+    static func matches(_ term: MemoryQueryTerm, in text: String) -> Bool {
+        matches(term, inUTF8: Array(text.utf8))
+    }
+
+    /// The same on the text's UTF-8 bytes: a byte search (`memmem`), since
+    /// a lower-cased term occurs in a lower-cased text exactly where its
+    /// bytes do. Callers convert a long text once and test every term on it.
+    static func matches(_ term: MemoryQueryTerm, inUTF8 text: [UInt8]) -> Bool {
+        let needle = Array(term.text.utf8)
+        guard !needle.isEmpty, needle.count <= text.count else { return false }
+        return text.withUnsafeBytes { haystack -> Bool in
+            needle.withUnsafeBytes { pattern -> Bool in
+                guard let base = haystack.baseAddress, let patternBase = pattern.baseAddress else { return false }
+                var offset = 0
+                while offset + needle.count <= text.count {
+                    guard let found = memmem(base + offset, text.count - offset, patternBase, needle.count) else { return false }
+                    let start = base.distance(to: UnsafeRawPointer(found))
+                    if term.isCJK { return true }
+                    let end = start + needle.count
+                    let startsWord = start == 0 || !isWordCharacter(characterEnding: start, in: text)
+                    let endsWord = end == text.count || !isWordCharacter(characterStarting: end, in: text)
+                    if startsWord && (needle.count > 2 || endsWord) { return true }
+                    offset = start + 1
+                }
+                return false
+            }
+        }
+    }
+
+    /// The character whose last byte is just before `index`.
+    private static func isWordCharacter(characterEnding index: Int, in bytes: [UInt8]) -> Bool {
+        let last = bytes[index - 1]
+        if last < 0x80 { return isASCIIWordByte(last) }
+        var lead = index - 1
+        while lead > 0, bytes[lead] & 0xC0 == 0x80 { lead -= 1 }
+        return isWordCharacter(String(decoding: bytes[lead..<index], as: UTF8.self).first ?? " ")
+    }
+
+    /// The character starting at `index`.
+    private static func isWordCharacter(characterStarting index: Int, in bytes: [UInt8]) -> Bool {
+        let first = bytes[index]
+        if first < 0x80 { return isASCIIWordByte(first) }
+        var end = index + 1
+        while end < bytes.count, bytes[end] & 0xC0 == 0x80 { end += 1 }
+        return isWordCharacter(String(decoding: bytes[index..<end], as: UTF8.self).first ?? " ")
+    }
+
+    private static func isASCIIWordByte(_ byte: UInt8) -> Bool {
+        (byte >= 0x30 && byte <= 0x39) || (byte >= 0x41 && byte <= 0x5A) || (byte >= 0x61 && byte <= 0x7A)
+    }
+
+    /// The matched terms of each concept, adjacent pieces merged back into
+    /// the text they came from (墨水 + 水屏 → 墨水屏), in query order.
+    static func display(matched: Set<String>, analysis: MemoryQueryAnalysis) -> [String] {
+        var out: [String] = []
+        var byConcept: [Int: [MemoryQueryTerm]] = [:]
+        for term in analysis.terms where matched.contains(term.text) { byConcept[term.concept, default: []].append(term) }
+        for concept in byConcept.keys.sorted() {
+            let terms = byConcept[concept]!.sorted { $0.position < $1.position }
+            if !terms[0].isCJK || !terms[0].isPiece {
+                out += terms.map(\.text)
+                continue
+            }
+            var merged = terms[0].text
+            var last = terms[0].position
+            for term in terms.dropFirst() {
+                if term.position == last + 1, let tail = term.text.last {
+                    merged.append(tail)
+                } else {
+                    out.append(merged)
+                    merged = term.text
+                }
+                last = term.position
+            }
+            out.append(merged)
+        }
+        return out
+    }
+}

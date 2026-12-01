@@ -468,15 +468,18 @@ public actor MemoryEngine {
         MemoryFormatting.obsidianLink(vaultID: configuration.vaultID, path: path)
     }
 
-    func item(record: MemoryNoteRecord, chunk: MemoryChunk?, score: Double, extraFlags: [String] = []) -> MemorySearchItem {
+    func item(
+        record: MemoryNoteRecord, chunk: MemoryChunk?, score: Double, extraFlags: [String] = [], matched: [String] = []
+    ) -> MemorySearchItem {
         let trust = MemoryFormatting.trust(for: record, clock: clock)
         var flags = extraFlags
+        if record.folderClass == .cold { flags.append("archive") }
         if trust.stale { flags.append("stale") }
         if record.statusValue == .candidate { flags.append("candidate") }
         if record.statusValue == .superseded { flags.append("superseded") }
         if record.pinned { flags.append("pinned") }
         if record.isHub { flags.append("hub") }
-        return MemorySearchItem(
+        var result = MemorySearchItem(
             id: record.handle,
             title: record.title,
             path: record.path,
@@ -490,6 +493,8 @@ public actor MemoryEngine {
             flags: flags,
             score: score
         )
+        result.matched = matched
+        return result
     }
 
     func recordHits(_ handles: [String]) {
