@@ -304,6 +304,22 @@ final class MemoryRecallBehaviourTests: XCTestCase {
                        "the decoys do not make v2.0 common")
     }
 
+    func testCompoundVerificationIsBoundedAndThenCommon() async throws {
+        let vault = try V()
+        for n in 0..<30 {
+            try vault.write("notes/2026/q\(n).md", V.note(id: V.ulid(100 + n), title: "Queue \(n)", body: "Status v2: 0 pending, queue \(n).\n"))
+        }
+        let engine = try await ready(vault)
+        _ = await engine.noteCount()
+        let db = try XCTUnwrap(MemoryIndexDatabase(url: vault.sidecar.appendingPathComponent("index.sqlite3")))
+        let term = try XCTUnwrap(MemoryQueryAnalyzer.analyze("v2.0").terms.first)
+        let bounded = db.notesMatching(term: term, classes: [.normal], statuses: [.active], kind: nil, cap: 5, compoundRowBound: 10)
+        XCTAssertTrue(bounded.common, "ten unverified rows and no end: common")
+        XCTAssertTrue(bounded.all.isEmpty)
+        let unbounded = db.notesMatching(term: term, classes: [.normal], statuses: [.active], kind: nil, cap: 5, compoundRowBound: 1_000)
+        XCTAssertFalse(unbounded.common, "every row read, none verified")
+    }
+
     func testWeakWarmHitsDoNotCrowdOutTheArchiveFallback() async throws {
         let vault = try V()
         for n in 0..<25 {
@@ -370,6 +386,25 @@ final class MemoryRecallBehaviourTests: XCTestCase {
         XCTAssertEqual(MemoryVaultPaths.candidateSlugs(forWorkingDirectory: standalone.path), ["xiaoq"])
         XCTAssertEqual(MemoryVaultPaths.candidateSlugs(forWorkingDirectory: "/Users/example/Code/vibe-bar/.claude/worktrees/x"),
                        ["x", "vibe-bar"], "a worktree path resolves lexically when it is not on disk")
+    }
+
+    func testShallowCheckoutsCountAndOnlyHomeLevelRootsAreSkipped() {
+        func probe(_ repos: Set<String>) -> (String) -> MemoryVaultPaths.GitMarker? {
+            { repos.contains($0) ? .directory : nil }
+        }
+        let home = "/Users/example"
+        XCTAssertEqual(MemoryVaultPaths.candidateSlugs(
+            forWorkingDirectory: "/opt/my-project/src", gitMarker: probe(["/opt/my-project"]), home: home
+        ), ["src", "my-project"])
+        XCTAssertEqual(MemoryVaultPaths.candidateSlugs(
+            forWorkingDirectory: "/Users/example/Documents/Codex/task", gitMarker: probe(["/Users/example"]), home: home
+        ), ["task"], "a dotfiles repository in the home folder is no project")
+        XCTAssertEqual(MemoryVaultPaths.candidateSlugs(
+            forWorkingDirectory: "/srv/home/me/notes/x", gitMarker: probe(["/srv/home/me"]), home: "/srv/home/me"
+        ), ["x"], "the home directory, wherever it is")
+        XCTAssertEqual(MemoryVaultPaths.candidateSlugs(
+            forWorkingDirectory: "/x/y", gitMarker: probe(["/"]), home: home
+        ), ["y"])
     }
 
     // MARK: memory.save names and memory.tag
@@ -488,6 +523,21 @@ final class MemoryRecallBehaviourTests: XCTestCase {
         let after = vault.read("notes/2026/plain.md")
         XCTAssertTrue(after.contains("tags: [a, b, c]"), after)
         XCTAssertTrue(after.contains("aliases: [two]"), after)
+    }
+
+    func testTagRefusesAKeyItCannotReadAsAList() async throws {
+        let vault = try taggingVault()
+        let wrapped = vault.read("notes/2026/plain.md")
+            .replacingOccurrences(of: "source: user-stated\n", with: "source: user-stated\ntags: [infra,\n  deploy]\n")
+        try vault.write("notes/2026/plain.md", wrapped)
+        let engine = try await ready(vault)
+        let result = await engine.tag(MemoryTagRequest(handle: V.ulid(4), addTags: ["ops"]))
+        XCTAssertEqual(result.action, .refused, result.message)
+        XCTAssertTrue(result.message.contains("'tags'") && result.message.contains("Nothing was changed"), result.message)
+        XCTAssertEqual(vault.read("notes/2026/plain.md"), wrapped, "the wrapped list is left as written")
+        let aliases = await engine.tag(MemoryTagRequest(handle: V.ulid(4), addAliases: ["x"]))
+        XCTAssertEqual(aliases.action, .tagged, "a key the call does not touch does not block it: \(aliases.message)")
+        XCTAssertTrue(vault.read("notes/2026/plain.md").contains("tags: [infra,\n  deploy]"))
     }
 
     func testTagToolIsAWriteToolUnderBothSpellingsAndReviewNamesIt() async throws {

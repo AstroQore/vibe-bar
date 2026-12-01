@@ -165,6 +165,24 @@ extension MemoryEngine {
             return tagRefusal("\(record.handle) could not be read (\(error.localizedDescription)). Nothing was changed.")
         }
         let document = MemoryNoteDocument(text: original)
+        // A key this call would change must read as a list (or be absent):
+        // YAML this reader keeps raw (a wrapped flow list, a block scalar) is
+        // never taken for an empty list and rewritten.
+        let touched: [(String, Bool)] = [
+            ("tags", !(request.addTags + request.removeTags).isEmpty),
+            ("aliases", !(request.addAliases + request.removeAliases).isEmpty),
+            ("entities", !(request.addEntities + request.removeEntities).isEmpty),
+            ("evidence", !request.evidence.isEmpty)
+        ]
+        for (key, changes) in touched where changes {
+            guard let value = document.value(key) else { continue }
+            switch value {
+            case .list, .null, .string: continue
+            default:
+                return tagRefusal("'\(key)' in \(record.handle) is written in a form this tool cannot edit safely (for example "
+                    + "a list wrapped over several lines); fix it in Obsidian as a one-line [a, b] or a '- item' list. Nothing was changed.")
+            }
+        }
         func list(_ key: String) -> [String] {
             document.value(key)?.listValue?.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } ?? []
         }

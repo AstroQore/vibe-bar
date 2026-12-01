@@ -321,9 +321,11 @@ extension MemoryEngine {
         let cap = corpus >= MemoryRetrievalOptions.commonTermMinimumCorpus
             ? Int(Double(corpus) * MemoryRetrievalOptions.commonTermShare) + 1 : nil
         var found: [(term: MemoryQueryTerm, all: Set<String>, title: Set<String>)] = []
+        var saturated = Set<String>()
         for term in analysis.terms {
             let matched = index.notesMatching(term: term, classes: classes, statuses: statuses, kind: nil, cap: cap)
-            if !matched.all.isEmpty { found.append((term, matched.all, matched.inTitle)) }
+            if matched.common { saturated.insert(term.text) }
+            if !matched.all.isEmpty || matched.common { found.append((term, matched.all, matched.inTitle)) }
         }
         // Whole words before pieces, then the rarest; the query's order
         // breaks ties and is kept for the answer.
@@ -339,9 +341,12 @@ extension MemoryEngine {
         var titleNotes: [String: Set<String>] = [:]
         var conceptTerms: [Int: [MemoryQueryTerm]] = [:]
         for entry in found {
-            let df = Double(entry.all.count)
+            // A saturated term (its count stopped at the cap, or a compound's
+            // verification bound) counts as at least the cap.
+            let isSaturated = saturated.contains(entry.term.text)
+            let df = Double(max(1, isSaturated ? max(entry.all.count, cap ?? 1) : entry.all.count))
             idf[entry.term.text] = log(1 + Double(corpus) / df)
-            if let cap, entry.all.count >= cap {
+            if isSaturated || (cap.map { entry.all.count >= $0 } ?? false) {
                 common.insert(entry.term.text)
             }
             notes[entry.term.text] = entry.all

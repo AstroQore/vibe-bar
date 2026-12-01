@@ -205,23 +205,28 @@ public enum MemoryVaultPaths {
     /// leaving out dot folders and the folder right below one. A worktree
     /// (a `.git` file) under a dot folder of an enclosing repository
     /// (`<repo>/.agents/worktrees/<task>`, `<repo>/.claude/worktrees/<task>`)
-    /// resolves to that repository. A checkout root at the top of the file
-    /// system or a home folder (`/`, `/Users`, `/Users/<name>`) does not count.
+    /// resolves to that repository. A checkout root at `/`, `/Users`,
+    /// `/Users/<name>` or the home directory (a dotfiles repository) does not
+    /// count; any other root does, however shallow (`/opt/my-project`).
     /// Outside a checkout only the cwd's own folder counts — a parent named
     /// like a hub (a `Codex` documents folder) says nothing about the task;
     /// a path that names `<repo>/.agents/worktrees/<x>` or
     /// `<repo>/.claude/worktrees/<x>` still resolves to `<repo>` lexically.
     public static func candidateSlugs(
         forWorkingDirectory cwd: String,
-        gitMarker probe: (String) -> GitMarker? = { gitMarker(inDirectory: $0) }
+        gitMarker probe: (String) -> GitMarker? = { gitMarker(inDirectory: $0) },
+        home: String = RealHomeDirectory.path
     ) -> [String] {
         let components = (cwd as NSString).standardizingPath.split(separator: "/").map(String.init)
         guard !components.isEmpty else { return [] }
         func path(_ depth: Int) -> String { "/" + components[0..<depth].joined(separator: "/") }
-        let minimumRootDepth = 3
+        let homePath = (home as NSString).standardizingPath
+        func excludedRoot(_ depth: Int) -> Bool {
+            (components[0] == "Users" && depth <= 2) || path(depth) == homePath
+        }
         var root: Int?
         var worktree: Int?
-        for depth in stride(from: components.count, through: minimumRootDepth, by: -1) {
+        for depth in stride(from: components.count, through: 1, by: -1) where !excludedRoot(depth) {
             switch probe(path(depth)) {
             case .directory?:
                 // An enclosing repository counts for a worktree below one of

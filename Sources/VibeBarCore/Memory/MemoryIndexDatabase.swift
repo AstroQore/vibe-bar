@@ -529,9 +529,10 @@ final class MemoryIndexDatabase {
         classes: Set<MemoryFolderClass>,
         statuses: Set<MemoryNoteStatus>,
         kind: String?,
-        cap: Int? = nil
-    ) -> (all: Set<String>, inTitle: Set<String>) {
-        guard !classes.isEmpty, !statuses.isEmpty, term.text.count >= 2 else { return ([], []) }
+        cap: Int? = nil,
+        compoundRowBound: Int? = nil
+    ) -> (all: Set<String>, inTitle: Set<String>, common: Bool) {
+        guard !classes.isEmpty, !statuses.isEmpty, term.text.count >= 2 else { return ([], [], false) }
         let table = term.usesTrigram ? "chunk_fts" : "chunk_bigram"
         let phrase = term.matchExpression
         // Enum raw values only, never caller text, so they are safe inline.
@@ -539,8 +540,9 @@ final class MemoryIndexDatabase {
         let statusList = statuses.map { "'\($0.rawValue)'" }.sorted().joined(separator: ",")
         let kindClause = kind == nil ? "" : " AND n.kind = ?"
         if term.isCompound {
+            let bound = compoundRowBound ?? cap.map { max($0 * Self.compoundRowsPerNote, Self.compoundMinimumRows) }
             return verifiedNotes(term: term, phrase: phrase, classList: classList, statusList: statusList,
-                                 kindClause: kindClause, kind: kind, cap: cap)
+                                 kindClause: kindClause, kind: kind, cap: cap, rowBound: bound)
         }
         func paths(_ match: String) -> Set<String> {
             let sql = """
@@ -560,12 +562,19 @@ final class MemoryIndexDatabase {
             return result
         }
         let all = paths(phrase)
-        guard !all.isEmpty else { return ([], []) }
+        guard !all.isEmpty else { return ([], [], false) }
         // A common term (count reached the cap) cannot make a note relevant;
         // its title set would only refine an estimate, so it is not read.
-        if let cap, all.count >= cap { return (all, []) }
-        return (all, paths("title : " + phrase))
+        if let cap, all.count >= cap { return (all, [], true) }
+        return (all, paths("title : " + phrase), false)
     }
+
+    /// A compound term's verification reads at most `cap × this` hit rows
+    /// (at least `compoundMinimumRows`); a term with more unverified hits
+    /// than that is common, so a flood of separator-blind phrase hits costs
+    /// bounded work.
+    static let compoundRowsPerNote = 10
+    static let compoundMinimumRows = 500
 
     /// A compound term's notes, each word-index hit checked against the
     /// chunk's literal names, heading and text with the coverage matcher, so
@@ -573,24 +582,27 @@ final class MemoryIndexDatabase {
     /// verified notes, as for any term.
     private func verifiedNotes(
         term: MemoryQueryTerm, phrase: String, classList: String, statusList: String,
-        kindClause: String, kind: String?, cap: Int?
-    ) -> (all: Set<String>, inTitle: Set<String>) {
+        kindClause: String, kind: String?, cap: Int?, rowBound: Int?
+    ) -> (all: Set<String>, inTitle: Set<String>, common: Bool) {
         let sql = """
             SELECT c.path, f.title, f.heading, f.text FROM chunk_bigram
             JOIN chunks c ON c.rowid = chunk_bigram.rowid
             JOIN chunk_fts f ON f.rowid = chunk_bigram.rowid
             JOIN notes n ON n.path = c.path
             WHERE chunk_bigram MATCH ? AND n.folder_class IN (\(classList)) AND n.status IN (\(statusList))\(kindClause)
+            \(rowBound.map { " LIMIT \(max(1, $0))" } ?? "")
             """
-        guard let statement = db.prepare(sql) else { return ([], []) }
+        guard let statement = db.prepare(sql) else { return ([], [], false) }
         defer { sqlite3_finalize(statement) }
         db.bindText(statement, 1, phrase)
         if let kind { db.bindText(statement, 2, kind) }
         var all = Set<String>()
         var inTitle = Set<String>()
+        var rows = 0
         while sqlite3_step(statement) == SQLITE_ROW {
+            rows += 1
             guard let path = db.columnText(statement, 0) else { continue }
-            if let cap, all.count >= cap { break }
+            if let cap, all.count >= cap { return (all, inTitle, true) }
             if all.contains(path) && inTitle.contains(path) { continue }
             func has(_ column: Int32) -> Bool {
                 MemoryQueryAnalyzer.matches(term, inUTF8: Array((db.columnText(statement, column) ?? "").lowercased().utf8))
@@ -602,7 +614,11 @@ final class MemoryIndexDatabase {
                 all.insert(path)
             }
         }
-        return (all, inTitle)
+        if let cap, all.count >= cap { return (all, inTitle, true) }
+        // The row bound was reached before the hits ran out: too many to
+        // verify cheaply, so the term is common.
+        if let rowBound, rows >= rowBound { return (all, inTitle, true) }
+        return (all, inTitle, false)
     }
 
     /// The notes holding one term that a request may return, with every
