@@ -75,6 +75,45 @@ final class XSubscriptionPolicyTests: XCTestCase {
                        "The inferred RPC field is read only when the JSON did not answer")
     }
 
+    /// The pre-bundle monthly credits shape has no `isUnifiedBillingUser`
+    /// key: no answer, not "legacy".
+    private let legacyShapedCredits =
+        #"{"config":{"monthlyLimit":{"val":0},"used":{"val":0},"billingPeriodStart":"2026-10-01T00:00:00+00:00","billingPeriodEnd":"2026-11-01T00:00:00+00:00","history":[]}}"#
+
+    func testLegacyShapedCreditsDoNotOverrideAPositiveRPCFlag() throws {
+        let credits = try GrokCreditsBillingFetcher.parse(Data(legacyShapedCredits.utf8))
+        XCTAssertNil(credits.unifiedBillingFlag, "The key was absent")
+        XCTAssertFalse(credits.isUnifiedBillingUser)
+
+        let rpcUnified = GrokWebBillingSnapshot(usedPercent: 59, resetsAt: reset, isUnified: true)
+        XCTAssertEqual(GrokQuotaAdapter.xSubscriptionFlag(credits: credits, subscription: nil, snapshot: rpcUnified), true)
+        let rpcSilent = GrokWebBillingSnapshot(usedPercent: 59, resetsAt: reset)
+        XCTAssertNil(GrokQuotaAdapter.xSubscriptionFlag(credits: credits, subscription: nil, snapshot: rpcSilent))
+
+        let quota = GrokQuotaAdapter.makeQuota(snapshot: rpcUnified, account: account("oauth-grok", .grok), plan: nil,
+                                               email: nil, credits: credits, now: reset)
+        XCTAssertEqual(quota.xSubscription, true)
+    }
+
+    @MainActor
+    func testLegacyShapedCreditsKeepThePreviouslyKnownUnifiedState() async throws {
+        let grok = account("oauth-grok", .grok)
+        let credits = try GrokCreditsBillingFetcher.parse(Data(legacyShapedCredits.utf8))
+        let silent = GrokQuotaAdapter.makeQuota(snapshot: GrokWebBillingSnapshot(usedPercent: 60, resetsAt: reset),
+                                                account: grok, plan: nil, email: nil, credits: credits, now: reset)
+        XCTAssertNil(silent.xSubscription, "No flag supplied anywhere: unknown, not false")
+
+        let service = QuotaService(
+            adapters: [.grok: GrokQuotaSequence(quotas: [grokQuota(flag: true, shares: shares), silent])],
+            mockProvider: { false }
+        )
+        _ = await service.refresh(grok)
+        _ = await service.refresh(grok)
+        XCTAssertEqual(service.cachedQuota(for: grok.id)?.weeklyBucket?.usedPercent, 60, "The new reading landed")
+        XCTAssertEqual(service.cachedQuota(for: grok.id)?.xSubscription, true, "The known unified state is kept")
+        XCTAssertTrue(XSubscriptionPolicy.isUnified(grok: service.cachedQuota(for: grok.id)))
+    }
+
     func testFlagSurvivesTheQuotaCache() throws {
         let data = try JSONEncoder().encode(grokQuota(flag: true))
         XCTAssertEqual(try JSONDecoder().decode(AccountQuota.self, from: data).xSubscription, true)
@@ -202,5 +241,17 @@ final class XSubscriptionPolicyTests: XCTestCase {
         sqlite3_bind_text(statement, 1, "cursorAuth/accessToken", -1, transient)
         sqlite3_bind_text(statement, 2, token, -1, transient)
         XCTAssertEqual(sqlite3_step(statement), SQLITE_DONE)
+    }
+}
+
+private final class GrokQuotaSequence: QuotaAdapter, @unchecked Sendable {
+    let tool: ToolType = .grok
+    private var quotas: [AccountQuota]
+
+    init(quotas: [AccountQuota]) { self.quotas = quotas }
+
+    func fetch(for account: AccountIdentity) async throws -> AccountQuota {
+        guard !quotas.isEmpty else { throw QuotaError.unknown("empty sequence") }
+        return quotas.removeFirst()
     }
 }
