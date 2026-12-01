@@ -84,7 +84,9 @@ targets the definition cannot be shared into, with the code the share would
 fail with, from the same validation and conversion the write uses.
 `AgentMCPGroup.groups` and `AgentLibraryShareState.instructionStates` turn
 an inventory into per-target switch states (shared, linked, differs, off,
-unavailable) for the UI.
+unavailable) for the UI. `shareBlockers` itemises every refusal, and
+`endpointID` / `endpointLabel`, `differences` and `sameEndpointNames` feed
+the identity classification (below).
 Summaries contain target, transport, redacted descriptive counts, same-name
 peers, equal-content peers and projection ownership. Commands, arguments,
 environment values, endpoints, headers and unknown-field values are absent.
@@ -343,6 +345,97 @@ removed, and no other target takes a lock. The wait blocks only the
 Selected targets are processed individually. Results report changed targets,
 unchanged targets, per-target error codes and backups. A partial failure
 does not masquerade as an all-target success.
+
+### Header helpers
+
+A remote server may name a *header helper*: a command the agent runs to get
+request headers. Three agents have one with the same contract — run through
+`sh -c`, standard output one JSON object of string header names and values,
+at most 10 seconds, a helper header replacing a static one of that name —
+and the definition reads all three into one neutral `headersHelper` field:
+
+| Agent | Key | Transports | Variables it sets | `${VAR}` in the command |
+| --- | --- | --- | --- | --- |
+| Codex 0.172.0 | `http_headers_helper` (non-empty string) | Streamable HTTP | none found | left to the shell |
+| Claude Code 2.1.332 | `headersHelper` | `http`, `sse` | `CLAUDE_CODE_MCP_SERVER_NAME`, `_URL` | expanded first |
+| Grok Build 1.0.92 | `headers_helper` | HTTP, SSE | `GROK_MCP_SERVER_*`, `CLAUDE_CODE_MCP_SERVER_*` | expanded first |
+
+Cursor, Gemini CLI, Antigravity, Mistral Vibe and Muse Code have none (Muse's
+bundled import guide lists both spellings as unsupported). A share converts
+the key and nothing else: an unchanged command keeps its bytes, the round
+trip Codex → Claude → Codex is a no-op, and `same()` compares the neutral
+field, so `{url, http_headers_helper}` and `{type, url, headersHelper}` with
+one URL and command are one definition in sync — unless the same text runs
+differently in the two agents (`${…}` expanded by only one, or a variable
+only one sets), which is a different setting (`.headerHelper`, `.kind`). A share is refused — never
+written without the helper, never emulated by resolving its output — when
+the target has no helper, when the command holds `${…}` and only one side
+expands it, or when it names a variable only the source sets. A helper on a
+command server or a blank one makes the entry read-only (`unknown`). The
+command is shown and moved as written; Vibe Bar never runs it.
+
+Checked locally on 2026-12-01: `codex mcp get --json` against a throwaway
+`CODEX_HOME` (string accepted; array, table, empty and stdio refused),
+Codex and Claude Code binary strings, Grok's bundled user guide ("Headers
+from a command"), the cursor-agent bundle, agy and the Antigravity app, the
+Mistral Vibe package and Muse's bundled import guide. Magpie keeps
+`http_headers_helper` as a Codex-only key and does not convert it.
+
+### Identity: endpoint first, then settings
+
+`AgentMCPEndpoint.of` fingerprints a definition independent of its name. A
+remote server is its URL with scheme and host case-folded, the default port,
+trailing slashes, an empty query, user info and fragment dropped, path case
+kept. A command server is its program's file name plus what it starts: the
+package after `npx`/`bunx`/`pnpx` (`-y`, version pins dropped), `uvx` (with
+`--from`), `pipx run`, the script after `node`, the module after
+`python -m`, the image after `docker run`; any other program is its file
+name, its arguments being settings. Shells, generic launchers, unknown
+runner options that may take a value, or a `$` reference make the endpoint
+unknown, and an unknown endpoint matches nothing. The label shown is the
+host or command and package, redacted; the normalised key is only digested.
+
+Rows of one name are split by endpoint (`AgentMCPGroup.identity`):
+
+- same endpoint, `same()` → in sync;
+- same endpoint, settings differ → `differentSettings`, with
+  `differences[target]` naming transport, URL or command, arguments,
+  authentication method (helper, written-out or referenced `Authorization`,
+  agent sign-in keys, none), helper, each header (case-folded) and
+  environment variable by presence, value or literal-vs-reference, timeouts,
+  on/off and other agent keys — values compared, never carried;
+- another endpoint (or an unknown one that is not equal) → `isNameClash`:
+  one group per endpoint, the other agents' circles `unavailable`
+  (`sameNameConflict`, which takes precedence over any share blocker), never
+  an overwrite; `renameMCPDefinition` renames one agent's entry in a single
+  write. Inside each such group `identity` is still single, in sync or
+  different settings, and alignment within the group stays available;
+- another name, same endpoint → `sameServerNames`, a hint; nothing is merged.
+
+"Use this agent's version everywhere" is `planMCPAlignment` → shown →
+`applyMCPAlignment`: per agent with the same name and endpoint, the changes
+the write makes (from the converted entry it would write), or the blockers
+that refuse it. It replaces: settings only the target holds (an
+`enabled = false`, a timeout, another agent key) are removed, the target's
+own spellings of converted settings are kept, and the preview lists exactly
+that. Apply plans again and refuses the whole plan
+(`confirmationMismatch`) unless nothing changed; each write backs up first
+and records a receipt as a share does. An equal copy is left unchanged; one
+whose endpoint differs or is unknown is never written.
+
+### Share blockers
+
+`AgentMCPShareBlocker` names the setting (server name, transport, helper,
+a header or environment variable by name, an agent key by name, `enabled`,
+Vibe's command line), the reason (`targetLacksFeature`,
+`targetDoesNotExpand`, `targetWouldExpand`, `referenceShapeUnsupported`,
+`helperExpansionDiffers`, `helperContextDiffers`, `unknownSetting`,
+`nameRules`, `unreadable`, `shellCommand`, `conflictingAuth`, `other`), the
+source and target agents, the error code, and `affectsAuthentication` —
+sharing without such a setting is never offered. The inventory carries them
+per target (`shareBlockers`, the same keys as `unsupportedTargets`) and a
+refused share returns them on its `AgentLibraryProblem`. No value is part of
+a blocker. Vibe Bar has no agent-facing (MCP tool) Library inventory.
 
 ## Instruction source and ownership
 

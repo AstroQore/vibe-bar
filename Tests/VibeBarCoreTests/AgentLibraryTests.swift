@@ -881,7 +881,9 @@ final class AgentLibraryTests: XCTestCase {
     func testMCPGroupStatesReflectEqualDifferentOwnedAndUnsupportedTargets() async throws {
         try write(".claude.json", #"{"mcpServers":{"tool":{"command":"synthetic-tool","args":["a"]},"remote":{"type":"sse","url":"https://example.invalid/sse"}}}"#)
         try write(".cursor/mcp.json", #"{"mcpServers":{"tool":{"command":"synthetic-tool","args":["a"]}}}"#)
-        try write(".grok/config.toml", "[mcp_servers.tool]\ncommand = \"other-tool\"\nargs = []\n")
+        // Same program, other arguments: the same server with different
+        // settings. (Another program under this name is a name clash, its own row.)
+        try write(".grok/config.toml", "[mcp_servers.tool]\ncommand = \"synthetic-tool\"\nargs = [\"b\"]\n")
         try write(".gemini/settings.json", "{ not json")
         var groups = AgentMCPGroup.groups(await service.mcpInventory())
         var tool = try XCTUnwrap(groups.first { $0.name == "tool" })
@@ -889,6 +891,8 @@ final class AgentLibraryTests: XCTestCase {
         XCTAssertEqual(tool.states[.claude], .shared(managed: false))
         XCTAssertEqual(tool.states[.cursor], .shared(managed: false))
         XCTAssertEqual(tool.states[.grok], .differs)
+        XCTAssertEqual(tool.identity, .differentSettings)
+        XCTAssertEqual(tool.differences[.grok], [.init(setting: .arguments, change: .value)])
         XCTAssertEqual(tool.states[.codex], .off)
         XCTAssertEqual(tool.states[.gemini], .unavailable(code: AgentLibraryError.invalidDocument.code))
         let remote = try XCTUnwrap(groups.first { $0.name == "remote" })
