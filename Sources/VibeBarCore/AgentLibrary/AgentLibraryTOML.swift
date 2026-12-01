@@ -149,7 +149,8 @@ struct AgentLibraryTOML {
     /// The order an agent writes a server table's keys in (`codex mcp add`,
     /// `grok mcp add`, Vibe's model fields); other keys follow alphabetically.
     static let keyOrder = ["name", "transport", "command", "args", "env", "env_vars", "cwd", "url", "type",
-                           "bearer_token_env_var", "http_headers", "headers", "env_http_headers", "auth", "enabled",
+                           "bearer_token_env_var", "http_headers", "headers", "env_http_headers", "http_headers_helper",
+                           "headers_helper", "auth", "enabled",
                            "required", "prompt", "startup_timeout_sec", "tool_timeout_sec", "enabled_tools", "disabled_tools"]
     static func ordered<S: Sequence>(_ keys: S) -> [String] where S.Element == String {
         keys.sorted { a, b in
