@@ -35,12 +35,20 @@ final class AgentLibraryManagerModel: ObservableObject {
             }
             mcpCounts = counts
             mcpSearchText = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0.name.lowercased()) })
-            mcpNotes = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, LibraryMCPIdentityText.notes($0)) })
+            mcpNotesCache = nil
         }
     }
     /// Per row: refusal reasons and setting differences as text, derived
-    /// once per inventory change, never in a view body.
-    private(set) var mcpNotes: [String: LibraryMCPIdentityText.Notes] = [:]
+    /// once per inventory change and per language (the text is localized,
+    /// so a language change is a cache miss), never per render.
+    private var mcpNotesCache: (language: LanguageStamp, notes: [String: LibraryMCPIdentityText.Notes])?
+    func mcpNotes(_ id: String) -> LibraryMCPIdentityText.Notes? {
+        let language = LanguageStamp.current
+        if let cache = mcpNotesCache, cache.language == language { return cache.notes[id] }
+        let notes = Dictionary(uniqueKeysWithValues: mcpGroups.map { ($0.id, LibraryMCPIdentityText.notes($0)) })
+        mcpNotesCache = (language, notes)
+        return notes[id]
+    }
     /// "Use this version everywhere", waiting for the user's confirmation.
     @Published var alignmentPlan: AgentMCPAlignmentPlan?
     /// A server waiting for its new name (two servers share one name).

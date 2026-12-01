@@ -284,7 +284,7 @@ private struct MCPServerRow: View {
     @State private var showsDetail = false
 
     var body: some View {
-        let notes = model.mcpNotes[group.id]
+        let notes = model.mcpNotes(group.id)
         VStack(alignment: .leading, spacing: 6) {
             mainLine(notes: notes)
             if showsDetail, let notes, !notes.lines.isEmpty {
