@@ -403,7 +403,8 @@ public struct AgentMCPEndpoint: Hashable, Sendable {
         var spec = found.value
         // A URL, git or file spec can carry a credential in its query and
         // names no registry package: unknown, never shown.
-        if spec.contains("://") || spec.contains(":") && !spec.hasPrefix("@") { return nil }
+        // A registry name or version never contains a colon, scoped or not.
+        if spec.contains(":") { return nil }
         if spec.hasPrefix(".") || spec.hasPrefix("/") || spec.hasPrefix("~") { return (spec as NSString).lastPathComponent }
         if let at = spec.lastIndex(of: "@"), at != spec.startIndex { spec = String(spec[..<at]) }
         return spec.isEmpty ? nil : spec

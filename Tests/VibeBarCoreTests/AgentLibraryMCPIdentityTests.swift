@@ -502,6 +502,10 @@ final class AgentLibraryMCPIdentityTests: XCTestCase {
         XCTAssertFalse(tarball.label?.contains("ticket") ?? false)
         XCTAssertFalse(tarball.matches(tarball), "a URL spec is unknown and matches nothing")
         XCTAssertFalse(endpoint("npx", ["github:example/mcp"]).matches(endpoint("npx", ["github:example/mcp"])))
+        for spec in ["@scope/mcp@github:example/mcp", "@scope/mcp@npm:other", "@scope/mcp@file:../mcp"] {
+            XCTAssertFalse(endpoint("npx", [spec]).matches(endpoint("npx", ["@scope/mcp"])), spec)
+        }
+        XCTAssertTrue(endpoint("npx", ["-y", "@scope/mcp@1.2.3"]).matches(endpoint("npx", ["@scope/mcp"])))
         let a = endpoint("node", ["--env-file", "/tmp/shared.env", "/srv/server-a.js"])
         let b = endpoint("node", ["--env-file", "/tmp/shared.env", "/srv/server-b.js"])
         XCTAssertFalse(a.matches(b), "a valued option without = leaves the script unknown")
