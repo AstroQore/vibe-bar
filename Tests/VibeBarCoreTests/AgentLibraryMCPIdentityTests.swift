@@ -497,6 +497,18 @@ final class AgentLibraryMCPIdentityTests: XCTestCase {
 
     /// Replacement semantics: settings only the target has are removed, and
     /// the preview lists exactly what the write changes.
+    func testURLPackageSpecsAndValuedNodeOptionsAreUnknown() {
+        let tarball = endpoint("npx", ["-y", "https://packages.example.invalid/mcp.tgz?ticket=private-ticket"])
+        XCTAssertFalse(tarball.label?.contains("ticket") ?? false)
+        XCTAssertFalse(tarball.matches(tarball), "a URL spec is unknown and matches nothing")
+        XCTAssertFalse(endpoint("npx", ["github:example/mcp"]).matches(endpoint("npx", ["github:example/mcp"])))
+        let a = endpoint("node", ["--env-file", "/tmp/shared.env", "/srv/server-a.js"])
+        let b = endpoint("node", ["--env-file", "/tmp/shared.env", "/srv/server-b.js"])
+        XCTAssertFalse(a.matches(b), "a valued option without = leaves the script unknown")
+        XCTAssertTrue(endpoint("node", ["--env-file=/tmp/a.env", "/srv/s.js"])
+            .matches(endpoint("node", ["--no-warnings", "/srv/s.js"])))
+    }
+
     func testHeadersDifferingOnlyByCaseAreAllCompared() {
         let source = AgentMCPDefinition(name: "a", transport: .http, url: "https://x.invalid", headers: ["X-Auth": "a"])
         let target = AgentMCPDefinition(name: "a", transport: .http, url: "https://x.invalid",

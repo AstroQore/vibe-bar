@@ -401,6 +401,9 @@ public struct AgentMCPEndpoint: Hashable, Sendable {
                                                                  "--prefer-offline", "--no"],
                                           valued: [], refused: ["-p", "--package", "-c", "--call"]) else { return nil }
         var spec = found.value
+        // A URL, git or file spec can carry a credential in its query and
+        // names no registry package: unknown, never shown.
+        if spec.contains("://") || spec.contains(":") && !spec.hasPrefix("@") { return nil }
         if spec.hasPrefix(".") || spec.hasPrefix("/") || spec.hasPrefix("~") { return (spec as NSString).lastPathComponent }
         if let at = spec.lastIndex(of: "@"), at != spec.startIndex { spec = String(spec[..<at]) }
         return spec.isEmpty ? nil : spec
@@ -438,11 +441,24 @@ public struct AgentMCPEndpoint: Hashable, Sendable {
     }
 
     /// The script a runtime starts, by file name.
+    /// Node options known to take no value. Any other option written without
+    /// `=` may take the next argument as its value (`--env-file a.env`), so
+    /// the script cannot be located safely and the endpoint is unknown.
+    static let nodeFlagOptions: Set<String> = [
+        "--no-warnings", "--enable-source-maps", "--trace-warnings", "--no-deprecation", "--trace-deprecation",
+        "--inspect", "--inspect-brk", "--experimental-modules", "--experimental-vm-modules",
+        "--experimental-specifier-resolution", "--no-experimental-fetch", "--expose-gc", "--preserve-symlinks",
+        "--harmony", "--abort-on-uncaught-exception", "--watch", "--use-strict", "--pending-deprecation",
+        "--experimental-strip-types", "--experimental-transform-types", "--no-addons"
+    ]
+
     static func scriptArgument(_ args: [String], refused: Set<String>) -> String? {
         var index = 0
         while index < args.count, args[index].hasPrefix("-") {
-            let name = args[index].split(separator: "=", maxSplits: 1).first.map(String.init) ?? args[index]
+            let parts = args[index].split(separator: "=", maxSplits: 1).map(String.init)
+            let name = parts.first ?? args[index]
             if refused.contains(name) { return nil }
+            if parts.count == 1, !nodeFlagOptions.contains(name) { return nil }
             index += 1
         }
         guard index < args.count, !args[index].isEmpty else { return nil }
