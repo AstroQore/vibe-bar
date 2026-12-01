@@ -29,6 +29,9 @@ public struct MemoryParsedNote: Sendable, Equatable {
     public let evidence: [String]
     public let pinned: Bool
     public let tags: [String]
+    /// Obsidian's `aliases`: other names for the note (another language, an
+    /// abbreviation). Searched with title weight (§ 6).
+    public let aliases: [String]
     public let body: String
     public let headings: [MemoryHeading]
     public let links: [MemoryWikilink]
@@ -160,6 +163,7 @@ public enum MemoryNoteParser {
             evidence: list("evidence"),
             pinned: document.value("pinned")?.boolValue ?? false,
             tags: list("tags"),
+            aliases: list("aliases"),
             body: body,
             headings: headings,
             links: links,

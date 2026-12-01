@@ -834,7 +834,7 @@ name>` within 64 characters — the test checks it.
 
 **The memory tools are their own surface.** `memory.context`,
 `memory.search`, `memory.read`, `memory.review` (read) and `memory.save`,
-`memory.verify`, `memory.supersede`, `memory.forget`, `memory.rehome` (write) live in
+`memory.verify`, `memory.supersede`, `memory.forget`, `memory.rehome`, `memory.tag` (write) live in
 `Sources/VibeBarCore/Memory/MemoryMCPSurface.swift`, not in
 `MCPToolCatalog`: `MCPServer.memory` is set by `MCPController` when the app
 has a `MemoryController`, `tools/list` appends them, and `tools/call`
