@@ -35,19 +35,15 @@ final class AgentLibraryManagerModel: ObservableObject {
             }
             mcpCounts = counts
             mcpSearchText = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0.name.lowercased()) })
-            mcpNotesCache = nil
+            mcpGroupsByID = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0) })
         }
     }
-    /// Per row: refusal reasons and setting differences as text, derived
-    /// once per inventory change and per language (the text is localized,
-    /// so a language change is a cache miss), never per render.
-    private var mcpNotesCache: (language: LanguageStamp, notes: [String: LibraryMCPIdentityText.Notes])?
+    /// Each group by id: structured identity, differences and blockers,
+    /// cached per inventory change. Their text is localized, so it is
+    /// derived when shown (`mcpNotes`), never cached.
+    private var mcpGroupsByID: [String: AgentMCPGroup] = [:]
     func mcpNotes(_ id: String) -> LibraryMCPIdentityText.Notes? {
-        let language = LanguageStamp.current
-        if let cache = mcpNotesCache, cache.language == language { return cache.notes[id] }
-        let notes = Dictionary(uniqueKeysWithValues: mcpGroups.map { ($0.id, LibraryMCPIdentityText.notes($0)) })
-        mcpNotesCache = (language, notes)
-        return notes[id]
+        mcpGroupsByID[id].map(LibraryMCPIdentityText.notes)
     }
     /// "Use this version everywhere", waiting for the user's confirmation.
     @Published var alignmentPlan: AgentMCPAlignmentPlan?

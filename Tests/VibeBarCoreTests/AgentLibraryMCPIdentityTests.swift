@@ -162,6 +162,17 @@ final class AgentLibraryMCPIdentityTests: XCTestCase {
         XCTAssertEqual(plain.shareBlockers[.codex]?.first?.reason, .helperContextDiffers)
     }
 
+    func testHelperVariableOnlyTheTargetSetsIsRefused() async throws {
+        try write(".claude.json", """
+        {"mcpServers": {
+          "profiled": {"type": "http", "url": "https://d.example.invalid/mcp", "headersHelper": "mint --profile \\"$GROK_MCP_SERVER_NAME\\""}
+        }}
+        """)
+        let profiled = try await row(.claude, "profiled")
+        XCTAssertEqual(profiled.shareBlockers[.grok]?.first?.reason, .helperContextDiffers,
+                       "Grok sets GROK_MCP_SERVER_NAME, so the helper would see a different value there")
+    }
+
     func testHelperOnACommandServerOrBlankIsReadOnly() async throws {
         try write(".codex/config.toml", """
         [mcp_servers.local]

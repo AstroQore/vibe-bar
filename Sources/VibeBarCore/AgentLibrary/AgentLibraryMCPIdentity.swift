@@ -58,8 +58,10 @@ extension AgentLibraryService {
         if source.expandsHelperReferences != target.expandsHelperReferences, helper.contains("${") {
             return .helperExpansionDiffers
         }
-        let missing = Set(source.helperContextVariables).subtracting(target.helperContextVariables)
-        if missing.contains(where: { helper.contains($0) }) { return .helperContextDiffers }
+        // A variable only one side sets changes what the helper sees, in
+        // either direction: lost in the target, or newly set by it.
+        let differing = Set(source.helperContextVariables).symmetricDifference(target.helperContextVariables)
+        if differing.contains(where: { helper.contains($0) }) { return .helperContextDiffers }
         return nil
     }
 }
