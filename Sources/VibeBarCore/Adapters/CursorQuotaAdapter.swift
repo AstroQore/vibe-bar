@@ -69,7 +69,7 @@ public struct CursorQuotaAdapter: QuotaAdapter {
         let queriedAt = now()
         let plan = resolutionPlanProvider?(account, queriedAt)
             ?? CursorSessionResolver.plan(account: account, now: queriedAt)
-        guard !plan.isEmpty else { throw QuotaError.noCredential }
+        guard !plan.isEmpty else { throw plan.exhaustedError }
 
         if let preferred = plan.preferred {
             do {
@@ -79,7 +79,7 @@ public struct CursorQuotaAdapter: QuotaAdapter {
             }
         }
 
-        guard !plan.fallbacks.isEmpty else { throw QuotaError.noCredential }
+        guard !plan.fallbacks.isEmpty else { throw plan.exhaustedError }
         let results = await MiscCookieAutoImporter.shared.gatherSlotResults(
             spec: CursorQuotaAdapter.cookieSpec,
             account: account,

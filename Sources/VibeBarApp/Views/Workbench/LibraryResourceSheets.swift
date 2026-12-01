@@ -78,6 +78,13 @@ struct LibraryResourceEditor: View {
             } else {
                 TextField(L10n.Workbench.Library.url, text: Binding(get: { definition.url ?? "" }, set: { definition.url = $0 }))
                 jsonField(L10n.Workbench.Library.headers, text: $headers)
+                // The agent's own key name is the label (an identifier); the
+                // command is kept as written and never run by Vibe Bar.
+                if let key = target.headerHelperKey {
+                    TextField(key, text: Binding(get: { definition.headersHelper ?? "" },
+                                                 set: { definition.headersHelper = $0.isEmpty ? nil : $0 }))
+                        .font(.system(.body, design: .monospaced))
+                }
             }
         }.textFieldStyle(.roundedBorder)
     }
@@ -98,10 +105,11 @@ struct LibraryResourceEditor: View {
                 guard let args = Self.decode([String].self, text: arguments) else { invalid(L10n.Workbench.Library.arguments); return }
                 guard let env = Self.decode([String: String].self, text: environment) else { invalid(L10n.Workbench.Library.environment); return }
                 submitted.args = args; submitted.environment = env
-                submitted.url = nil; submitted.headers = [:]
+                submitted.url = nil; submitted.headers = [:]; submitted.headersHelper = nil
             } else {
                 guard let values = Self.decode([String: String].self, text: headers) else { invalid(L10n.Workbench.Library.headers); return }
                 submitted.headers = values; submitted.command = nil; submitted.args = []; submitted.environment = [:]
+                if target.headerHelperKey == nil { submitted.headersHelper = nil }
             }
             // rawFields and sourceTarget come unchanged from the explicit
             // read; neither appears in the form the user edits.

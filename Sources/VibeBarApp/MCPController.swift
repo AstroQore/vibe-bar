@@ -149,9 +149,13 @@ final class MCPController: ObservableObject, MCPDataSource {
     func quotaAccounts(tools: [ToolType]?, includeForecast: Bool) async throws -> [MCPQuotaAccountDTO] {
         guard let environment else { throw MCPToolFailure("Vibe Bar is shutting down.") }
         let quotaService = environment.quotaService
-        let wanted = tools.map(Set.init)
-        let identities = environment.accountStore.accounts
-            .filter { wanted?.contains($0.tool) ?? true }
+        // On The X Subscription Cursor's account duplicates Grok's pool and
+        // is no longer polled: left out unless `tools` names `cursor`.
+        let identities = XSubscriptionPolicy.mcpQuotaAccounts(
+            environment.accountStore.accounts,
+            requestedTools: tools,
+            grok: environment.grokQuotaForXSubscription
+        )
 
         return identities.map { identity in
             let quota = quotaService.cachedQuota(for: identity.id)

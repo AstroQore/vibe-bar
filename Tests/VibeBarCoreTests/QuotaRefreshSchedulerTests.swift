@@ -188,6 +188,46 @@ final class QuotaRefreshSchedulerTests: XCTestCase {
         XCTAssertFalse(scheduler.triggerRefreshForStaleCacheIfNeeded(now: now))
     }
 
+    /// The X Subscription stops *polling* Cursor's account, never a refresh
+    /// a caller asked for by name: MCP `quota.refresh` with `tools: ["cursor"]`
+    /// must still reach a missing or expired Cursor cache.
+    func testAutomaticFilterSparesARefreshThatNamesTheTool() async {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let grok = AccountIdentity(id: "oauth-grok", tool: .grok, source: .oauthCLI)
+        let cursor = AccountIdentity(id: "misc-cursor", tool: .cursor, source: .cliDetected)
+        let unifiedGrok = AccountQuota(
+            accountId: grok.id, tool: .grok,
+            buckets: [QuotaBucket(id: "weekly", title: "Weekly", shortLabel: "Weekly", usedPercent: 59,
+                                  resetAt: now.addingTimeInterval(86_400), rawWindowSeconds: 604_800)],
+            queriedAt: now, xSubscription: true)
+        let cursorQuota = AccountQuota(accountId: cursor.id, tool: .cursor, buckets: [], queriedAt: now)
+        let service = QuotaService(
+            adapters: [
+                .grok: SequenceAdapter(tool: .grok, results: [.success(unifiedGrok)]),
+                .cursor: SequenceAdapter(tool: .cursor, results: [.success(cursorQuota)])
+            ],
+            mockProvider: { false }
+        )
+        _ = await service.refresh(grok)
+        let scheduler = QuotaRefreshScheduler(
+            service: service,
+            accountsProvider: { [grok, cursor] },
+            automaticAccountFilter: { candidates in
+                XSubscriptionPolicy.automaticallyPolledAccounts(candidates, grok: service.cachedQuota(for: grok.id))
+            },
+            intervalProvider: { 600 }
+        )
+
+        XCTAssertFalse(scheduler.triggerRefreshForStaleCacheIfNeeded(now: now),
+                       "An unnamed stale sweep leaves Cursor to the pool Grok already reports")
+        XCTAssertNil(service.cachedQuota(for: cursor.id))
+
+        XCTAssertTrue(scheduler.triggerRefreshForStaleCacheIfNeeded(tools: [.cursor], now: now),
+                      "Naming cursor refreshes its missing cache")
+        await scheduler.waitUntilIdle()
+        XCTAssertNotNil(service.cachedQuota(for: cursor.id))
+    }
+
     func testFullRefreshQueuesAccountsMissingFromActiveStaleWalk() async {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let stale = AccountIdentity(id: "stale-a", tool: .antigravity, source: .localProbe)

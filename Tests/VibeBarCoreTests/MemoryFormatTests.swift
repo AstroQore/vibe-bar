@@ -167,8 +167,8 @@ final class MemoryMarkdownTests: XCTestCase {
         XCTAssertEqual(MemoryVaultPaths.kebab("中文 标题"), "中文-标题")
         XCTAssertEqual(MemoryVaultPaths.noteFileName(day: "2026-11-30", title: "A b", suffix: "0f3a"), "2026-11-30-a-b-0f3a.md")
         XCTAssertEqual(
-            Array(MemoryVaultPaths.candidateSlugs(forWorkingDirectory: "/Users/example/Code/vibe-bar/.agents/worktrees/memory").prefix(4)),
-            ["memory", "worktrees", "agents", "vibe-bar"]
+            MemoryVaultPaths.candidateSlugs(forWorkingDirectory: "/Users/example/Code/vibe-bar/.agents/worktrees/memory"),
+            ["memory", "vibe-bar"]
         )
     }
 }

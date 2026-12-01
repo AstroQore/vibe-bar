@@ -187,9 +187,82 @@ public enum MemoryVaultPaths {
         String(format: "%04x", UInt16.random(in: 0...UInt16.max))
     }
 
-    /// The project slug for a `cwd`, from the deepest component up, so a
-    /// worktree under `<repo>/.agents/worktrees/<x>` still finds `<repo>`.
-    public static func candidateSlugs(forWorkingDirectory cwd: String) -> [String] {
-        cwd.split(separator: "/").reversed().map { kebab(String($0)) }.filter { $0 != "note" }
+    /// What marks a git checkout's root: a `.git` directory (a repository)
+    /// or a `.git` file (a worktree or submodule).
+    public enum GitMarker: Sendable { case directory, file }
+
+    /// A read-only stat of `<directory>/.git`; no git process.
+    public static func gitMarker(inDirectory directory: String) -> GitMarker? {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: directory + "/.git", isDirectory: &isDirectory) else { return nil }
+        return isDirectory.boolValue ? .directory : .file
+    }
+
+    /// The project slugs a `cwd` may belong to, most specific first.
+    ///
+    /// Inside a git checkout (found by walking up to a `.git`): the checkout
+    /// root's name and the folders between it and `cwd`, deepest first,
+    /// leaving out dot folders and the folder right below one. A worktree
+    /// (a `.git` file) under a dot folder of an enclosing repository
+    /// (`<repo>/.agents/worktrees/<task>`, `<repo>/.claude/worktrees/<task>`)
+    /// resolves to that repository. A checkout root at `/`, `/Users`,
+    /// `/Users/<name>` or the home directory (a dotfiles repository) does not
+    /// count; any other root does, however shallow (`/opt/my-project`).
+    /// Outside a checkout only the cwd's own folder counts — a parent named
+    /// like a hub (a `Codex` documents folder) says nothing about the task;
+    /// a path that names `<repo>/.agents/worktrees/<x>` or
+    /// `<repo>/.claude/worktrees/<x>` still resolves to `<repo>` lexically.
+    public static func candidateSlugs(
+        forWorkingDirectory cwd: String,
+        gitMarker probe: (String) -> GitMarker? = { gitMarker(inDirectory: $0) },
+        home: String = RealHomeDirectory.path
+    ) -> [String] {
+        let components = (cwd as NSString).standardizingPath.split(separator: "/").map(String.init)
+        guard !components.isEmpty else { return [] }
+        func path(_ depth: Int) -> String { "/" + components[0..<depth].joined(separator: "/") }
+        let homePath = (home as NSString).standardizingPath
+        func excludedRoot(_ depth: Int) -> Bool {
+            (components[0] == "Users" && depth <= 2) || path(depth) == homePath
+        }
+        var root: Int?
+        var worktree: Int?
+        for depth in stride(from: components.count, through: 1, by: -1) where !excludedRoot(depth) {
+            switch probe(path(depth)) {
+            case .directory?:
+                // An enclosing repository counts for a worktree below one of
+                // its dot folders; a nested repository is its own project.
+                if let worktree {
+                    let between = components[(depth)..<worktree]
+                    root = between.contains(where: { $0.hasPrefix(".") }) ? depth - 1 : worktree
+                } else {
+                    root = depth - 1
+                }
+            case .file?:
+                if worktree == nil { worktree = depth - 1 }
+                continue
+            case nil:
+                continue
+            }
+            break
+        }
+        if root == nil { root = worktree }
+        if root == nil,
+           let marker = components.lastIndex(where: { $0 == ".agents" || $0 == ".claude" }),
+           marker >= 1, marker + 1 < components.count, components[marker + 1] == "worktrees" {
+            root = marker - 1
+        }
+        var picked: [String] = []
+        if let root {
+            for index in stride(from: components.count - 1, through: root, by: -1) {
+                let name = components[index]
+                if name.hasPrefix(".") { continue }
+                if index > 0, components[index - 1].hasPrefix("."), index != root { continue }
+                picked.append(name)
+            }
+        } else {
+            picked = [components[components.count - 1]]
+        }
+        var seen = Set<String>()
+        return picked.map { kebab($0) }.filter { $0 != "note" && seen.insert($0).inserted }
     }
 }

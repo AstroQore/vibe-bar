@@ -46,7 +46,10 @@ extension MemoryEngine {
     /// `scope` narrows by domain (`company`, `-company`) or front-matter scope.
     /// Notes in a cold folder (`archive/`) are never reviewed: the engine
     /// never rewrites them, so they take part in no bucket, comparison or count.
-    public func review(limit: Int = 50, scope: String? = nil) -> MemoryReviewResult {
+    /// `includeWeaklyLinked` adds the `weakly-linked` category (the
+    /// `memory.review` tool asks for it; the Workbench queue and its counts
+    /// leave it out).
+    public func review(limit: Int = 50, scope: String? = nil, includeWeaklyLinked: Bool = false) -> MemoryReviewResult {
         let usageCounts = usageCounts()
         let now = configuration.now()
         let filter = MemoryScopeFilter.parse(scope, domains: vaultConfig.restricted)
@@ -95,6 +98,10 @@ extension MemoryEngine {
             }
             if (basenames[DomainKey(domain: record.domain, key: record.basename.lowercased())]?.count ?? 0) > 1 {
                 add(.duplicate, record, "another note shares the basename \(record.basename); [[links]] are ambiguous")
+            }
+            if includeWeaklyLinked, record.statusValue == .active, record.folderClass == .normal, !record.isHub,
+               record.scope == MemoryScope.global.raw, record.entities.isEmpty, record.tags.isEmpty, record.aliases.isEmpty {
+                add(.weaklyLinked, record, "global, with no tags, entities or aliases; only its body can be matched")
             }
             if record.kind == MemoryNoteKind.runbook.rawValue,
                usageCounts[record.handle, default: 0] >= MemoryLifecyclePolicy.runbookSkillProposalHits {

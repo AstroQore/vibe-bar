@@ -88,7 +88,8 @@ final class MemoryEngineTests: XCTestCase {
         let vault = try populated()
         let engine = try vault.engine()
         await engine.reconcile()
-        let normal = await engine.search(MemorySearchRequest(query: "socket server"))
+        // Without the archive fallback (the MCP tool's includeCold: false).
+        let normal = await engine.search(MemorySearchRequest(query: "socket server", coldFallback: false))
         XCTAssertFalse(normal.items.contains { $0.path.hasPrefix("archive/") })
         let company = try XCTUnwrap(normal.items.first { $0.id == V.ulid(6) })
         XCTAssertTrue(company.trust.hasPrefix("[company · "), company.trust)
@@ -304,7 +305,7 @@ final class MemoryEngineTests: XCTestCase {
         let only = await engine.search(MemorySearchRequest(query: "Pelican launch", scope: "team"))
         XCTAssertEqual(only.items.map(\.id), [V.ulid(40)])
 
-        let warm = await engine.search(MemorySearchRequest(query: "wombat importer"))
+        let warm = await engine.search(MemorySearchRequest(query: "wombat importer", coldFallback: false))
         XCTAssertTrue(warm.items.isEmpty, "a newly cold folder needs includeCold")
         let cold = await engine.search(MemorySearchRequest(query: "wombat importer", includeCold: true))
         XCTAssertEqual(cold.items.first?.id, V.ulid(41))

@@ -16,6 +16,11 @@ public struct AccountQuota: Codable, Hashable, Sendable {
     /// How the account's use split by feature, surface and model, from the
     /// provider's per-day analytics (Codex today). Nil when there is none.
     public var usageBreakdown: QuotaUsageBreakdown?
+    /// Grok only: whether xAI bills this account on The X Subscription — one
+    /// weekly pool shared by Grok (Chat, Imagine, Voice, Bot, Build) and
+    /// Cursor. `nil` when this refresh carried no signal either way (see
+    /// `GrokQuotaAdapter.xSubscriptionFlag`); `XSubscriptionPolicy` reads it.
+    public var xSubscription: Bool?
 
     public init(
         accountId: String,
@@ -28,7 +33,8 @@ public struct AccountQuota: Codable, Hashable, Sendable {
         providerExtras: ProviderExtras? = nil,
         resetCredits: ResetCredits? = nil,
         chatGPTChat: ChatGPTChatSummary? = nil,
-        usageBreakdown: QuotaUsageBreakdown? = nil
+        usageBreakdown: QuotaUsageBreakdown? = nil,
+        xSubscription: Bool? = nil
     ) {
         self.accountId = accountId
         self.tool = tool
@@ -41,6 +47,7 @@ public struct AccountQuota: Codable, Hashable, Sendable {
         self.resetCredits = resetCredits
         self.chatGPTChat = chatGPTChat
         self.usageBreakdown = usageBreakdown
+        self.xSubscription = xSubscription
     }
 
     public var ollamaCredits: OllamaCreditUsage? {
@@ -67,6 +74,7 @@ public struct AccountQuota: Codable, Hashable, Sendable {
     enum CodingKeys: String, CodingKey {
         case accountId, tool, buckets, plan, email, queriedAt, error, providerExtras, resetCredits, chatGPTChat
         case usageBreakdown
+        case xSubscription
     }
 
     public init(from decoder: Decoder) throws {
@@ -83,6 +91,7 @@ public struct AccountQuota: Codable, Hashable, Sendable {
         // Optional analytics: a copy this build cannot read must never cost
         // the quota it rides on.
         usageBreakdown = (try? c.decodeIfPresent(QuotaUsageBreakdown.self, forKey: .usageBreakdown)) ?? nil
+        xSubscription = (try? c.decodeIfPresent(Bool.self, forKey: .xSubscription)) ?? nil
         error = nil
     }
 
@@ -98,5 +107,6 @@ public struct AccountQuota: Codable, Hashable, Sendable {
         try c.encodeIfPresent(resetCredits, forKey: .resetCredits)
         try c.encodeIfPresent(chatGPTChat, forKey: .chatGPTChat)
         try c.encodeIfPresent(usageBreakdown, forKey: .usageBreakdown)
+        try c.encodeIfPresent(xSubscription, forKey: .xSubscription)
     }
 }

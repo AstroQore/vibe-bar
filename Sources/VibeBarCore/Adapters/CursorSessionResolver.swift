@@ -3,8 +3,17 @@ import Foundation
 struct CursorSessionResolutionPlan: Sendable {
     let preferred: MiscCookieResolver.Resolution?
     let fallbacks: [MiscCookieResolver.Resolution]
+    /// Cursor.app is signed in but stores its token encrypted, so it gave
+    /// no `preferred` session (`CursorAppStoredSession.encrypted`).
+    var appSessionEncrypted: Bool = false
 
     var isEmpty: Bool { preferred == nil && fallbacks.isEmpty }
+
+    /// The error for a plan with nothing left to try: the specific
+    /// encrypted-token state when that is why, otherwise "no account".
+    var exhaustedError: QuotaError {
+        appSessionEncrypted ? .cursorSessionEncrypted : .noCredential
+    }
 }
 
 /// Resolves one Cursor account without mixing identities.
@@ -38,7 +47,8 @@ enum CursorSessionResolver {
             )
         }
 
-        if let session = try? CursorAppAuthStore(homeDirectory: homeDirectory).loadSession(now: now),
+        let stored = (try? CursorAppAuthStore(homeDirectory: homeDirectory).loadStoredSession(now: now)) ?? .unavailable
+        if case .usable(let session) = stored,
            let header = try? session.cookieHeader() {
             let preferred = MiscCookieResolver.Resolution(
                 slotID: nil,
@@ -50,7 +60,11 @@ enum CursorSessionResolver {
                 fallbacks: fallbacks.filter { $0.header != header }
             )
         }
-        return CursorSessionResolutionPlan(preferred: nil, fallbacks: fallbacks)
+        return CursorSessionResolutionPlan(
+            preferred: nil,
+            fallbacks: fallbacks,
+            appSessionEncrypted: stored == .encrypted
+        )
     }
 
     static func accountIdentity(

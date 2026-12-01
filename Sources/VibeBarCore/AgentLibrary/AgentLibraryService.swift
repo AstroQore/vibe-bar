@@ -50,12 +50,36 @@ public actor AgentLibraryService {
                                        revision: "unavailable", status: Self.status(error), errorCode: code))
             }
         }
-        let definitions = found.map { target, snapshot, definition in
+        // Computed once per inventory, never in a view.
+        let endpoints = found.map { AgentMCPEndpoint.of($0.2) }
+        let definitions = found.indices.map { index in
+            let (target, snapshot, definition) = found[index]
+            let endpoint = endpoints[index]
             let peers = found.filter { $0.0 != target && $0.2.name == definition.name }
             let error = Self.validationError(definition, target: target)
             let token = Self.operationToken(target: target, name: definition.name)
             let receipt = receipts?[token]
             let owned = receipt?.fingerprint == Self.definitionFingerprint(definition.rawFields)
+            var blockers: [AgentLibraryTarget: [AgentMCPShareBlocker]] = [:]
+            var unsupported: [AgentLibraryTarget: String] = [:]
+            for other in AgentLibraryTarget.allCases where other != target {
+                let items = Self.shareBlockers(definition, to: other)
+                guard !items.isEmpty else { continue }
+                blockers[other] = items
+                unsupported[other] = Self.shareProblem(definition, to: other)?.code ?? items[0].code
+            }
+            var differences: [AgentLibraryTarget: [AgentMCPSettingDifference]] = [:]
+            var aliases = Set<String>()
+            for other in found.indices where other != index && endpoints[other].matches(endpoint) {
+                let (peerTarget, _, peer) = found[other]
+                if peer.name == definition.name {
+                    if !Self.same(definition, peer) {
+                        differences[peerTarget] = Self.differences(base: definition, compared: peer)
+                    }
+                } else {
+                    aliases.insert(VisibleSecretRedactor.redact(peer.name) ?? "<redacted>")
+                }
+            }
             return AgentMCPDefinitionSummary(
                 id: token,
                 name: VisibleSecretRedactor.redact(definition.name) ?? "<redacted>", operationName: token, target: target,
@@ -69,9 +93,9 @@ public actor AgentLibraryService {
                 status: error == nil ? .ready : .unsupported, errorCode: error?.code,
                 projectionOwned: owned, sharedSourceTarget: owned ? receipt?.source : nil,
                 groupID: "mcp-name:" + AgentLibraryFiles.digest(Data(definition.name.utf8)),
-                unsupportedTargets: Dictionary(uniqueKeysWithValues: AgentLibraryTarget.allCases
-                    .filter { $0 != target }
-                    .compactMap { other in Self.shareProblem(definition, to: other).map { (other, $0.code) } }))
+                unsupportedTargets: unsupported, shareBlockers: blockers,
+                endpointID: endpoint.id, endpointLabel: endpoint.label,
+                differences: differences, sameEndpointNames: aliases.sorted())
         }
         return .init(files: summaries, definitions: definitions)
     }
@@ -166,11 +190,13 @@ public actor AgentLibraryService {
     /// `env.<key>`), written as typed; empty for every share.
     func writeMCPDefinition(target: AgentLibraryTarget, definition: AgentMCPDefinition,
                             expectedRevision: String, replaceExisting: Bool,
-                            typed: [String: String] = [:]) throws -> AgentLibraryMutationResult {
+                            typed: [String: String] = [:],
+                            replaceSettings: Bool = false) throws -> AgentLibraryMutationResult {
         if let error = Self.validationError(definition, target: target) { throw error }
         let document = try mcpFile(target, expectedRevision: expectedRevision)
         let old = document.entries[definition.name]
-        let desired = try Self.fields(definition, target: target, existing: old, typed: typed)
+        let desired = try Self.fields(definition, target: target,
+                                      existing: replaceSettings ? old.map(Self.replacementBase(target)) : old, typed: typed)
         if let old {
             if old == desired { return .init(unchanged: [target]) }
             guard replaceExisting else { throw AgentLibraryError.sameNameConflict }
@@ -217,6 +243,8 @@ public actor AgentLibraryService {
         var result = AgentLibraryMutationResult()
         for target in AgentLibraryTarget.allCases where targets[target] != nil {
             if target == source { result.unchanged.append(target); continue }
+            // Every refusal says which setting and why; nothing is dropped.
+            let blockers = Self.shareBlockers(sourceDocument.definition, to: target)
             do {
                 // A source changed during a multi-target operation must not
                 // be copied into the next target using its stale content.
@@ -228,11 +256,18 @@ public actor AgentLibraryService {
                         result.unchanged.append(target)
                         continue
                     }
+                    // What the target cannot carry is the reason, before ownership.
+                    if let first = blockers.first {
+                        throw AgentLibraryError(rawValue: first.code) ?? .unsupportedConversion
+                    }
                     let receipt = try mcpReceipts()[Self.operationToken(target: target, name: name)]
                     guard receipt?.source == source, receipt?.fingerprint == Self.definitionFingerprint(old) else {
                         throw AgentLibraryError.sameNameConflict
                     }
                     replaceExisting = true
+                }
+                if let first = blockers.first {
+                    throw AgentLibraryError(rawValue: first.code) ?? .unsupportedConversion
                 }
                 let change = try writeMCPDefinition(target: target, definition: sourceDocument.definition,
                                                     expectedRevision: targets[target]!, replaceExisting: replaceExisting)
@@ -247,7 +282,11 @@ public actor AgentLibraryService {
                 receipts[token] = .init(source: source, target: target, name: name,
                                         fingerprint: Self.definitionFingerprint(fields))
                 try saveMCPReceipts(receipts)
-            } catch { result.problems.append(.init(target: target, code: Self.code(error))) }
+            } catch {
+                let code = Self.code(error)
+                result.problems.append(.init(target: target, code: code,
+                                             blockers: blockers.contains { $0.code == code } ? blockers : []))
+            }
         }
         return result
     }
@@ -334,18 +373,22 @@ public actor AgentLibraryService {
     }
 
     static let commonKeys: Set<String> = ["type", "transport", "command", "args", "env", "url", "httpUrl", "serverUrl",
-                                          "headers", "http_headers"]
+                                          "headers", "http_headers", "headersHelper", "http_headers_helper", "headers_helper"]
     static func nativeKeys(_ target: AgentLibraryTarget) -> Set<String> {
         let base: Set<String> = ["command", "args", "env"]
         switch target {
         // Codex's variable-naming keys are written from the headers and
         // environment (`AgentMCPReferences`).
-        case .codex: return base.union(["url", "http_headers", "type", "bearer_token_env_var", "env_http_headers", "env_vars"])
+        case .codex: return base.union(["url", "http_headers", "type", "bearer_token_env_var", "env_http_headers", "env_vars",
+                                        "http_headers_helper"])
         // `type` (`http` / `sse`) beside `url` is Gemini CLI's own transport name.
         case .gemini: return base.union(["url", "httpUrl", "headers", "type"])
         // No `type`: Antigravity's `url` (or legacy `serverUrl`) is always Streamable HTTP.
         case .antigravity: return base.union(["url", "serverUrl", "headers"])
-        case .claude, .cursor, .grok: return base.union(["type", "url", "headers"])
+        // The header helper is one of the agent's own keys (`headerHelperKey`).
+        case .claude: return base.union(["type", "url", "headers", "headersHelper"])
+        case .grok: return base.union(["type", "url", "headers", "headers_helper"])
+        case .cursor: return base.union(["type", "url", "headers"])
         // `transport` is required by Vibe and names Muse's transport.
         case .mistralVibe, .muse: return base.union(["transport", "url", "headers"])
         }
@@ -406,25 +449,24 @@ public actor AgentLibraryService {
         if target == .antigravity, let serverURL = fields["serverUrl"], let url = fields["url"], serverURL != url {
             definition.transport = .unknown
         }
+        if let key = target.headerHelperKey, let raw = fields[key] {
+            // A helper that is not a non-blank command, or one on a command
+            // server, is something the agent itself refuses or ignores: shown
+            // read-only, never rewritten.
+            if let helper = raw.string, !helper.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               definition.transport == .http || definition.transport == .sse {
+                definition.headersHelper = helper
+            } else {
+                definition.transport = .unknown
+            }
+        }
         if definition.transport != .unknown { AgentMCPReferences.decode(&definition, fields: fields, target: target) }
         return definition
     }
     static func validationError(_ definition: AgentMCPDefinition, target: AgentLibraryTarget) -> AgentLibraryError? {
-        guard !definition.name.isEmpty, definition.name.count <= 128,
-              !definition.name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
-            return .invalidDefinition
-        }
-        if target == .grok {
-            guard definition.name.range(of: #"^[A-Za-z_][A-Za-z0-9_-]*$"#, options: .regularExpression) != nil,
-                  !definition.name.contains("__"), !definition.name.hasSuffix("_") else { return .invalidDefinition }
-        }
-        // Vibe rewrites any other name (`normalize_mcp_server_name`), so only
-        // a name that is already its own normal form is written there.
-        if target == .mistralVibe {
-            guard definition.name.count <= 256,
-                  definition.name.range(of: #"^[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?$"#,
-                                        options: .regularExpression) != nil else { return .invalidDefinition }
-        }
+        // Grok's confirmed name rules; Vibe rewrites any other name
+        // (`normalize_mcp_server_name`), so only its own normal form is written there.
+        if nameError(definition.name, target: target) { return .invalidDefinition }
         if definition.transport == .unknown { return .unsupportedTransport }
         // Codex has no SSE; Antigravity, Vibe and Muse accept only Streamable HTTP remotes.
         if definition.transport == .sse && [.codex, .antigravity, .mistralVibe, .muse].contains(target) {
@@ -432,11 +474,15 @@ public actor AgentLibraryService {
         }
         if definition.transport == .stdio {
             if definition.command?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
-                || definition.url != nil || !definition.headers.isEmpty { return .invalidDefinition }
+                || definition.url != nil || !definition.headers.isEmpty
+                || definition.headersHelper != nil { return .invalidDefinition }
         } else {
             guard definition.command == nil, definition.args.isEmpty, definition.environment.isEmpty,
                   let url = definition.url, let components = URLComponents(string: url),
                   ["http", "https"].contains(components.scheme?.lowercased() ?? ""), components.host != nil else {
+                return .invalidDefinition
+            }
+            if let helper = definition.headersHelper, helper.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return .invalidDefinition
             }
         }
@@ -497,6 +543,17 @@ public actor AgentLibraryService {
             fields[target == .gemini && definition.transport == .http && !keepGeminiType ? "httpUrl" : "url"] = .string(definition.url!)
             if keepGeminiType { fields["type"] = .string(definition.transport.rawValue) }
             if !encoded.headers.isEmpty { fields[target.headerKey] = .object(encoded.headers.mapValues(AgentLibraryValue.string)) }
+            if let helper = definition.headersHelper {
+                // Written in the target's own key; refused where the target
+                // has none or would not run it the same way. Never dropped.
+                guard let key = target.headerHelperKey else { throw AgentLibraryError.unsupportedConversion }
+                if let source = definition.sourceTarget, source != target,
+                   let reason = helperPortability(helper, from: source, to: target) {
+                    throw reason == .helperExpansionDiffers ? AgentLibraryError.unsupportedReference
+                        : AgentLibraryError.unsupportedConversion
+                }
+                fields[key] = .string(helper)
+            }
         }
         // `type` only where the agent needs it to tell the transport: Claude
         // Code reads an entry without one as stdio, Grok and Cursor a `url`
@@ -520,12 +577,29 @@ public actor AgentLibraryService {
         }
         return fields
     }
+    /// For a replacement ("use this version everywhere"): only the target's
+    /// own spellings of the settings the Library converts stay as a base,
+    /// so their bytes are kept where the meaning is unchanged; every other
+    /// key the target holds and the source does not is removed.
+    static func replacementBase(_ target: AgentLibraryTarget) -> ([String: AgentLibraryValue]) -> [String: AgentLibraryValue] {
+        { old in old.filter { nativeKeys(target).contains($0.key) } }
+    }
     static func same(_ left: AgentMCPDefinition, _ right: AgentMCPDefinition) -> Bool {
         left.transport == right.transport && left.command == right.command && left.args == right.args
             && left.environment == right.environment && left.url == right.url
+            && sameHelper(left, right)
             && sameHeaders(left.headers, right.headers)
             && sameLiterals(left.literalValues, right.literalValues)
             && comparableExtras(left) == comparableExtras(right)
+    }
+    /// The same helper text is the same helper only where both agents run it
+    /// the same way: `${VAR}` expanded by one and left to the shell by the
+    /// other, or a variable only one of them sets, makes it a different
+    /// setting (`helperPortability`, both directions).
+    static func sameHelper(_ left: AgentMCPDefinition, _ right: AgentMCPDefinition) -> Bool {
+        guard left.headersHelper == right.headersHelper else { return false }
+        guard let helper = left.headersHelper, let l = left.sourceTarget, let r = right.sourceTarget, l != r else { return true }
+        return helperPortability(helper, from: l, to: r) == nil && helperPortability(helper, from: r, to: l) == nil
     }
     /// HTTP header names are case-insensitive; only comparison folds them.
     /// Two names that differ only in case stay two entries (nothing is

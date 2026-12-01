@@ -19,6 +19,14 @@ public struct MemorySaveRequest: Sendable, Equatable {
     /// With `kind: .hub`: replace the lead paragraph of the existing hub
     /// named by `project` instead of creating one (`docs/memory-engine.md` § 4).
     public var replaceLead: Bool
+    /// Obsidian tags for the new note (§ 4); normalised, at most
+    /// `MemoryEngine.maxListValues`.
+    public var tags: [String]
+    /// Slugs of existing hubs (same domain) the new note links in
+    /// `entities`, besides its scope's hub.
+    public var entities: [String]
+    /// Other names for the new note: another language, an abbreviation.
+    public var aliases: [String]
 
     public init(
         text: String,
@@ -31,9 +39,15 @@ public struct MemorySaveRequest: Sendable, Equatable {
         scope: String? = nil,
         cwd: String? = nil,
         author: String = "unknown",
-        replaceLead: Bool = false
+        replaceLead: Bool = false,
+        tags: [String] = [],
+        entities: [String] = [],
+        aliases: [String] = []
     ) {
         self.replaceLead = replaceLead
+        self.tags = tags
+        self.entities = entities
+        self.aliases = aliases
         self.scope = scope
         self.cwd = cwd
         self.text = text
@@ -81,6 +95,7 @@ extension MemoryEngine {
         // as its title and H1.
         if let kind = MemorySecretScanner.finding(
             in: [text, request.title ?? "", request.why ?? "", request.project ?? ""] + request.evidence
+                + request.tags + request.entities + request.aliases
         ) {
             return refusal("The text looks like it contains a credential (\(kind)). Nothing was stored; save the fact without the secret.")
         }
@@ -94,6 +109,8 @@ extension MemoryEngine {
         if request.replaceLead {
             return refusal("'replaceLead' applies only to kind 'hub' (it replaces an existing hub's lead paragraph). Nothing was written.")
         }
+        let tags = Self.normalisedTags(request.tags)
+        let aliases = Self.normalisedNames(request.aliases)
 
         // 2. Classify.
         let judge = configuration.judge
@@ -133,6 +150,16 @@ extension MemoryEngine {
                 action: .notKept, id: nil, title: nil, path: nil, link: nil, related: [],
                 message: classification.reason ?? "The decision model judged this not worth keeping."
             )
+        }
+
+        // Requested entities: existing, current hubs of the note's own
+        // domain, never created here and never across a domain boundary.
+        var entities = entityLinks(for: classification.scope, domain: domain)
+        switch resolveEntityLinks(request.entities, domain: domain, excludingPath: nil) {
+        case let .failure(error): return refusal(error.message + " Nothing was written.")
+        case let .success(links):
+            let present = Set(entities.map(Self.entityKey))
+            entities += links.filter { !present.contains(Self.entityKey($0)) }
         }
 
         // 3. Find neighbours in the same scope and the same domain.
@@ -214,7 +241,9 @@ extension MemoryEngine {
             kind: classification.kind,
             status: status,
             scope: classification.scope,
-            entities: entityLinks(for: classification.scope, domain: domain),
+            entities: entities,
+            tags: tags,
+            aliases: aliases,
             author: request.author,
             volatility: classification.volatility,
             confidence: confidence,
@@ -375,6 +404,11 @@ extension MemoryEngine {
         }
         let givenTitle = request.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let title = givenTitle.isEmpty ? project : givenTitle
+        let hubEntities: [String]
+        switch resolveEntityLinks(request.entities, domain: domain, excludingPath: nil) {
+        case let .failure(error): return refusal(error.message + " Nothing was written.")
+        case let .success(links): hubEntities = links.filter { Self.entityKey($0) != key }
+        }
         let now = configuration.now()
         let timestamp = clock.timestamp(now)
         var fields: [(String, MemoryYAMLValue)] = [
@@ -383,8 +417,9 @@ extension MemoryEngine {
             ("title", .string(title)),
             ("status", .string(MemoryNoteStatus.active.rawValue)),
             ("scope", .string(scope.raw)),
-            // § 4: a project-scoped note links its hub, which is this one.
-            ("entities", .list(["[[\(slug)]]"])),
+            // § 4: a project-scoped note links its hub, which is this one;
+            // requested entities follow it.
+            ("entities", .list(["[[\(slug)]]"] + hubEntities)),
             ("origin", .string(MemoryOrigin.agent.rawValue)),
             ("author", .string(Self.cleanAuthor(request.author))),
             ("created", .string(timestamp)),
@@ -397,6 +432,10 @@ extension MemoryEngine {
             ("source", .string(source.rawValue))
         ]
         if !request.evidence.isEmpty { fields.append(("evidence", .list(request.evidence))) }
+        let hubTags = Self.normalisedTags(request.tags)
+        let hubAliases = Self.normalisedNames(request.aliases)
+        if !hubTags.isEmpty { fields.append(("tags", .list(hubTags))) }
+        if !hubAliases.isEmpty { fields.append(("aliases", .list(hubAliases))) }
         var body = "# \(title)\n\n\(text)\n\n"
             + MemoryMarkdown.managedBlockBegin + "\n" + hubBlockContent(linked: []) + "\n" + MemoryMarkdown.managedBlockEnd + "\n"
         if let why = request.why?.trimmingCharacters(in: .whitespacesAndNewlines), !why.isEmpty {
@@ -496,6 +535,8 @@ extension MemoryEngine {
         var status: MemoryNoteStatus
         var scope: MemoryScope
         var entities: [String]
+        var tags: [String] = []
+        var aliases: [String] = []
         var author: String
         var volatility: MemoryVolatility
         var confidence: MemoryConfidence
@@ -610,6 +651,8 @@ extension MemoryEngine {
             ("scope", .string(draft.scope.raw))
         ]
         if !draft.entities.isEmpty { fields.append(("entities", .list(draft.entities))) }
+        if !draft.tags.isEmpty { fields.append(("tags", .list(draft.tags))) }
+        if !draft.aliases.isEmpty { fields.append(("aliases", .list(draft.aliases))) }
         fields += [
             ("origin", .string(MemoryOrigin.agent.rawValue)),
             ("author", .string(Self.cleanAuthor(draft.author))),
@@ -667,8 +710,10 @@ extension MemoryEngine {
 
     /// Re-reads the note, changes only the named keys, and writes the whole
     /// file back atomically (§ 12: "from the copy read just before the write").
-    func updateFrontMatter(_ record: MemoryNoteRecord, _ updates: [(String, MemoryYAMLValue)]) throws {
-        let text = try files.read(record.path)
+    /// `from`: the text the caller read and computed `updates` from, so the
+    /// read-modify-write starts from what it saw (memory.tag).
+    func updateFrontMatter(_ record: MemoryNoteRecord, _ updates: [(String, MemoryYAMLValue)], from read: String? = nil) throws {
+        let text = try read ?? files.read(record.path)
         let updated = MemoryNoteDocument(text: text).setting(updates).render()
         guard updated != text else { return }
         updateState { $0.pendingWrites.append(record.path) }
@@ -1063,12 +1108,16 @@ extension MemoryEngine {
             }
         }
         let source: MemorySource = evidence.isEmpty ? .unverified : .verified
+        // Tags and aliases carry over too, so the replacement stays findable
+        // by the names the old notes were found by.
         let draft = NoteDraft(
             title: Self.derivedTitle(statement),
             kind: first.kindValue ?? .fact,
             status: .active,
             scope: first.scopeValue,
             entities: entities,
+            tags: Self.normalisedTags(olds.flatMap(\.tags), limit: Self.maxListValues * 2),
+            aliases: Self.normalisedNames(olds.flatMap(\.aliases), limit: Self.maxListValues * 2),
             author: author,
             volatility: first.volatility.flatMap(MemoryVolatility.init(rawValue:)) ?? .slow,
             confidence: evidence.isEmpty ? .medium : .high,

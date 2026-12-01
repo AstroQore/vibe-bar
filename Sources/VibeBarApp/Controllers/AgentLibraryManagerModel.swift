@@ -35,8 +35,20 @@ final class AgentLibraryManagerModel: ObservableObject {
             }
             mcpCounts = counts
             mcpSearchText = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0.name.lowercased()) })
+            mcpGroupsByID = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0) })
         }
     }
+    /// Each group by id: structured identity, differences and blockers,
+    /// cached per inventory change. Their text is localized, so it is
+    /// derived when shown (`mcpNotes`), never cached.
+    private var mcpGroupsByID: [String: AgentMCPGroup] = [:]
+    func mcpNotes(_ id: String) -> LibraryMCPIdentityText.Notes? {
+        mcpGroupsByID[id].map(LibraryMCPIdentityText.notes)
+    }
+    /// "Use this version everywhere", waiting for the user's confirmation.
+    @Published var alignmentPlan: AgentMCPAlignmentPlan?
+    /// A server waiting for its new name (two servers share one name).
+    @Published var pendingRename: AgentMCPDefinitionSummary?
     /// Derived once per inventory change, never in a view body.
     @Published private(set) var mcpGroups: [AgentMCPGroup] = []
     /// Per agent, how many servers it has — the MCP toolbar's pills.
@@ -243,7 +255,46 @@ final class AgentLibraryManagerModel: ObservableObject {
             message = nil
             pendingDelete = group.rows[target]
         case .unavailable(let code):
-            message = Self.message(code: code)
+            // That agent holds a different server under this name: that is
+            // the reason, whatever a share would otherwise trip over.
+            // Otherwise say which setting blocks it and why.
+            if code != AgentLibraryError.sameNameConflict.code,
+               let blockers = group.blockers[target], !blockers.isEmpty, group.rows[target] == nil {
+                message = target.libraryDisplayName + ": " + LibraryMCPIdentityText.refusal(blockers)
+            } else {
+                message = Self.message(code: code)
+            }
+        }
+    }
+
+    /// Plans "use this agent's version everywhere" for a row whose agents
+    /// define one server with different settings; nothing is written until
+    /// the user confirms the preview (`applyAlignment`).
+    func planAlignment(_ group: AgentMCPGroup, source target: AgentLibraryTarget) {
+        guard let row = group.rows[target] else { return }
+        perform {
+            self.alignmentPlan = try await self.service.planMCPAlignment(source: row.target, name: row.operationName,
+                                                                         sourceRevision: row.revision)
+        }
+    }
+
+    func applyAlignment(_ plan: AgentMCPAlignmentPlan) {
+        perform {
+            self.alignmentPlan = nil
+            let result = try await self.service.applyMCPAlignment(plan)
+            self.report(result)
+            await self.refresh(.mcp)
+        }
+    }
+
+    func rename(_ row: AgentMCPDefinitionSummary, to newName: String) {
+        let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        perform {
+            self.pendingRename = nil
+            let result = try await self.service.renameMCPDefinition(target: row.target, name: row.operationName,
+                                                                    newName: name, expectedRevision: row.revision)
+            self.report(result)
+            await self.refresh(.mcp)
         }
     }
 
@@ -294,7 +345,7 @@ final class AgentLibraryManagerModel: ObservableObject {
                          + ": " + result.unchanged.map(\.libraryDisplayName).joined(separator: ", "))
         }
         parts += result.problems.map {
-            let reason = Self.message(code: $0.code)
+            let reason = $0.blockers.isEmpty ? Self.message(code: $0.code) : LibraryMCPIdentityText.refusal($0.blockers)
             // A server name is shown redacted, as in the inventory.
             let name = $0.name.map { " · " + (VisibleSecretRedactor.redact($0) ?? "<redacted>") } ?? ""
             return $0.target.map { $0.libraryDisplayName + name + ": " + reason } ?? reason
