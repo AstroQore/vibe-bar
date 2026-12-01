@@ -330,8 +330,12 @@ extension MemoryEngine {
         // Whole words before pieces, then the rarest; the query's order
         // breaks ties and is kept for the answer.
         let keptTexts = Set(found.enumerated()
-            .sorted { ($0.element.term.isPiece ? 1 : 0, $0.element.all.count, $0.offset)
-                < ($1.element.term.isPiece ? 1 : 0, $1.element.all.count, $1.offset) }
+            // A saturated term's count stopped early: it is the commonest,
+            // never the rarest.
+            .sorted { ($0.element.term.isPiece ? 1 : 0,
+                       saturated.contains($0.element.term.text) ? Int.max : $0.element.all.count, $0.offset)
+                < ($1.element.term.isPiece ? 1 : 0,
+                   saturated.contains($1.element.term.text) ? Int.max : $1.element.all.count, $1.offset) }
             .prefix(MemoryRetrievalOptions.maxTerms)
             .map(\.element.term.text))
         found = found.filter { keptTexts.contains($0.term.text) }
@@ -649,7 +653,11 @@ extension MemoryEngine {
                 var vector = index.embedding(
                     chunkPath: candidate.record.path, ordinal: candidate.chunk.ordinal, model: embedder.modelIdentifier
                 )
-                if vector == nil, let fresh = try? await embedder.embed([candidate.chunk.text]).first {
+                // The indexed chunk's own text, never a combined excerpt: the
+                // vector is cached under this chunk's path and ordinal.
+                let indexedText = index.chunks(path: candidate.record.path)
+                    .first { $0.ordinal == candidate.chunk.ordinal }?.text ?? candidate.chunk.text
+                if vector == nil, let fresh = try? await embedder.embed([indexedText]).first {
                     index.storeEmbedding(
                         chunkPath: candidate.record.path, ordinal: candidate.chunk.ordinal,
                         model: embedder.modelIdentifier, vector: fresh
