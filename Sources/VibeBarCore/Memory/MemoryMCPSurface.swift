@@ -304,7 +304,7 @@ public final class MemoryMCPSurface: @unchecked Sendable {
                 "removeEntities": stringArray("Hub slugs to unlink."),
                 "addAliases": stringArray("Aliases to add."),
                 "removeAliases": stringArray("Aliases to remove."),
-                "evidence": evidence,
+                "evidence": stringArray("Why these names are right; appended alongside a change. Evidence alone is memory.verify's job."),
                 "format": format
             ],
             required: ["id"]

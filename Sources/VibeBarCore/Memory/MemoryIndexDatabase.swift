@@ -135,7 +135,7 @@ final class MemoryIndexDatabase {
     /// word-start match), and `links` every `entities` value, bare slugs
     /// included. 4: one-character Latin words too, so compound terms such
     /// as `v2.0` match. A different version is rebuilt from the vault.
-    static let schemaVersion: Int32 = 4
+    static let schemaVersion: Int32 = 5
     private let db: TimelineSQLite
     private let decoder = JSONDecoder()
     private let encoder = JSONEncoder()
@@ -190,7 +190,7 @@ final class MemoryIndexDatabase {
                 title, heading, text, tokenize = 'trigram'
             );
             CREATE VIRTUAL TABLE IF NOT EXISTS chunk_bigram USING fts5(
-                title, heading, text, tokenize = 'unicode61'
+                title, heading, text, tokenize = 'unicode61 remove_diacritics 0'
             );
             CREATE TABLE IF NOT EXISTS links (
                 src_path TEXT NOT NULL,

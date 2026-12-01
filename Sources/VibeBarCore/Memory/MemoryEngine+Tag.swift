@@ -132,7 +132,7 @@ extension MemoryEngine {
     private func performTag(_ request: MemoryTagRequest) -> MemoryWriteResult {
         guard !request.isEmpty else {
             return tagRefusal("Pass at least one of addTags, removeTags, addEntities, removeEntities, addAliases, removeAliases. "
-                + "Nothing was changed.")
+                + "Evidence alone is added with memory.verify. Nothing was changed.")
         }
         let inputs = request.addTags + request.removeTags + request.addEntities + request.removeEntities
             + request.addAliases + request.removeAliases + request.evidence
