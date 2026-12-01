@@ -155,18 +155,35 @@ extension MemoryEngine {
             return tagRefusal(crossing)
         }
 
+        // The lists as they are on disk now (Obsidian or Sync may have changed
+        // them since the last index pass), read once; the write below starts
+        // from this same text, so nothing added meanwhile is lost.
+        let original: String
+        do {
+            original = try files.read(record.path)
+        } catch {
+            return tagRefusal("\(record.handle) could not be read (\(error.localizedDescription)). Nothing was changed.")
+        }
+        let document = MemoryNoteDocument(text: original)
+        func list(_ key: String) -> [String] {
+            document.value(key)?.listValue?.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } ?? []
+        }
+        let currentTags = list("tags")
+        let currentAliases = list("aliases")
+        let currentEntities = list("entities")
+
         // Tags.
         let removeTags = Set(Self.normalisedTags(request.removeTags, limit: Int.max).map { $0.lowercased() })
-        var tags = record.tags.filter { !removeTags.contains(Self.normalisedTags([$0]).first?.lowercased() ?? $0.lowercased()) }
-        let removedTags = record.tags.filter { !tags.contains($0) }
+        var tags = currentTags.filter { !removeTags.contains(Self.normalisedTags([$0]).first?.lowercased() ?? $0.lowercased()) }
+        let removedTags = currentTags.filter { !tags.contains($0) }
         let presentTags = Set(tags.map { $0.lowercased() })
         let addedTags = Self.normalisedTags(request.addTags).filter { !presentTags.contains($0.lowercased()) }
         tags += addedTags
 
         // Aliases.
         let removeAliases = Set(Self.normalisedNames(request.removeAliases, limit: Int.max).map { $0.lowercased() })
-        var aliases = record.aliases.filter { !removeAliases.contains($0.lowercased()) }
-        let removedAliases = record.aliases.filter { !aliases.contains($0) }
+        var aliases = currentAliases.filter { !removeAliases.contains($0.lowercased()) }
+        let removedAliases = currentAliases.filter { !aliases.contains($0) }
         let presentAliases = Set(aliases.map { $0.lowercased() })
         let addedAliases = Self.normalisedNames(request.addAliases).filter { !presentAliases.contains($0.lowercased()) }
         aliases += addedAliases
@@ -181,8 +198,8 @@ extension MemoryEngine {
             return tagRefusal("[[\(scopeKey)]] is the hub of the note's scope (\(record.scope)); memory.rehome files it under "
                 + "another hub. Nothing was changed.")
         }
-        var entities = record.entities.filter { !removeKeys.contains(Self.entityKey($0)) }
-        let removedEntities = record.entities.filter { !entities.contains($0) }
+        var entities = currentEntities.filter { !removeKeys.contains(Self.entityKey($0)) }
+        let removedEntities = currentEntities.filter { !entities.contains($0) }
         let newLinks: [String]
         switch resolveEntityLinks(request.addEntities, domain: record.domain, excludingPath: record.path) {
         case let .failure(error): return tagRefusal(error.message + " Nothing was changed.")
@@ -193,7 +210,7 @@ extension MemoryEngine {
         entities += addedEntities
 
         // Evidence is appended, like a merge.
-        let existingEvidence = record.evidenceList(in: self)
+        let existingEvidence = list("evidence")
         // Evidence is kept whole (paths, commands and URLs run long):
         // trimmed and deduplicated only, as memory.save and memory.verify do.
         var seenEvidence = Set(existingEvidence)
@@ -202,9 +219,9 @@ extension MemoryEngine {
             .filter { !$0.isEmpty && seenEvidence.insert($0).inserted }
 
         var updates: [(String, MemoryYAMLValue)] = []
-        if tags != record.tags { updates.append(("tags", .list(tags))) }
-        if entities != record.entities { updates.append(("entities", .list(entities))) }
-        if aliases != record.aliases { updates.append(("aliases", .list(aliases))) }
+        if tags != currentTags { updates.append(("tags", .list(tags))) }
+        if entities != currentEntities { updates.append(("entities", .list(entities))) }
+        if aliases != currentAliases { updates.append(("aliases", .list(aliases))) }
         if !addedEvidence.isEmpty { updates.append(("evidence", .list(existingEvidence + addedEvidence))) }
         var changes: [String] = []
         func describe(_ name: String, added: [String], removed: [String]) {
@@ -225,7 +242,7 @@ extension MemoryEngine {
         }
         updates.append(("updated", .string(clock.timestamp())))
         do {
-            try updateFrontMatter(record, updates)
+            try updateFrontMatter(record, updates, from: original)
         } catch {
             return tagRefusal(error.localizedDescription)
         }

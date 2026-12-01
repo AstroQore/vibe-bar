@@ -538,6 +538,10 @@ final class MemoryIndexDatabase {
         let classList = classes.map { "'\($0.rawValue)'" }.sorted().joined(separator: ",")
         let statusList = statuses.map { "'\($0.rawValue)'" }.sorted().joined(separator: ",")
         let kindClause = kind == nil ? "" : " AND n.kind = ?"
+        if term.isCompound {
+            return verifiedNotes(term: term, phrase: phrase, classList: classList, statusList: statusList,
+                                 kindClause: kindClause, kind: kind, cap: cap)
+        }
         func paths(_ match: String) -> Set<String> {
             let sql = """
                 SELECT DISTINCT c.path FROM \(table) JOIN chunks c ON c.rowid = \(table).rowid
@@ -561,6 +565,44 @@ final class MemoryIndexDatabase {
         // its title set would only refine an estimate, so it is not read.
         if let cap, all.count >= cap { return (all, []) }
         return (all, paths("title : " + phrase))
+    }
+
+    /// A compound term's notes, each word-index hit checked against the
+    /// chunk's literal names, heading and text with the coverage matcher, so
+    /// `v2: 0 pending` does not count for `v2.0`. Counting stops at `cap`
+    /// verified notes, as for any term.
+    private func verifiedNotes(
+        term: MemoryQueryTerm, phrase: String, classList: String, statusList: String,
+        kindClause: String, kind: String?, cap: Int?
+    ) -> (all: Set<String>, inTitle: Set<String>) {
+        let sql = """
+            SELECT c.path, f.title, f.heading, f.text FROM chunk_bigram
+            JOIN chunks c ON c.rowid = chunk_bigram.rowid
+            JOIN chunk_fts f ON f.rowid = chunk_bigram.rowid
+            JOIN notes n ON n.path = c.path
+            WHERE chunk_bigram MATCH ? AND n.folder_class IN (\(classList)) AND n.status IN (\(statusList))\(kindClause)
+            """
+        guard let statement = db.prepare(sql) else { return ([], []) }
+        defer { sqlite3_finalize(statement) }
+        db.bindText(statement, 1, phrase)
+        if let kind { db.bindText(statement, 2, kind) }
+        var all = Set<String>()
+        var inTitle = Set<String>()
+        while sqlite3_step(statement) == SQLITE_ROW {
+            guard let path = db.columnText(statement, 0) else { continue }
+            if let cap, all.count >= cap { break }
+            if all.contains(path) && inTitle.contains(path) { continue }
+            func has(_ column: Int32) -> Bool {
+                MemoryQueryAnalyzer.matches(term, inUTF8: Array((db.columnText(statement, column) ?? "").lowercased().utf8))
+            }
+            if !inTitle.contains(path), has(1) {
+                inTitle.insert(path)
+                all.insert(path)
+            } else if !all.contains(path), has(2) || has(3) {
+                all.insert(path)
+            }
+        }
+        return (all, inTitle)
     }
 
     /// The notes holding one term that a request may return, with every

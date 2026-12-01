@@ -710,8 +710,10 @@ extension MemoryEngine {
 
     /// Re-reads the note, changes only the named keys, and writes the whole
     /// file back atomically (§ 12: "from the copy read just before the write").
-    func updateFrontMatter(_ record: MemoryNoteRecord, _ updates: [(String, MemoryYAMLValue)]) throws {
-        let text = try files.read(record.path)
+    /// `from`: the text the caller read and computed `updates` from, so the
+    /// read-modify-write starts from what it saw (memory.tag).
+    func updateFrontMatter(_ record: MemoryNoteRecord, _ updates: [(String, MemoryYAMLValue)], from read: String? = nil) throws {
+        let text = try read ?? files.read(record.path)
         let updated = MemoryNoteDocument(text: text).setting(updates).render()
         guard updated != text else { return }
         updateState { $0.pendingWrites.append(record.path) }

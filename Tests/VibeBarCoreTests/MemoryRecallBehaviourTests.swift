@@ -288,6 +288,22 @@ final class MemoryRecallBehaviourTests: XCTestCase {
         XCTAssertEqual(MemoryQueryAnalyzer.analyze("a").terms, [], "a one-character query term stays out")
     }
 
+    func testCompoundTermsCountOnlyLiteralMatches() async throws {
+        let vault = try V()
+        for n in 0..<19 {
+            try vault.write("notes/2026/q\(n).md", V.note(id: V.ulid(100 + n), title: "Queue \(n)", extra: ["tags: [queue]"],
+                                                          body: "Status v2: 0 pending jobs on queue \(n).\n"))
+        }
+        try vault.write("notes/2026/real.md", V.note(id: V.ulid(1), title: "Importer upgrade", extra: ["tags: [importer]"],
+                                                    body: "The importer moved to v2.0 last week.\n"))
+        let engine = try await ready(vault)
+        let search = await engine.search(MemorySearchRequest(query: "v2.0"))
+        XCTAssertEqual(search.items.first?.id, V.ulid(1))
+        let context = await engine.context(cwd: "/Users/example/scratch", task: "v2.0")
+        XCTAssertEqual(context.sections.first { $0.title == "Relevant to the task" }?.items.map(\.id), [V.ulid(1)],
+                       "the decoys do not make v2.0 common")
+    }
+
     func testWeakWarmHitsDoNotCrowdOutTheArchiveFallback() async throws {
         let vault = try V()
         for n in 0..<25 {
@@ -454,6 +470,24 @@ final class MemoryRecallBehaviourTests: XCTestCase {
         let empty = await engine.tag(MemoryTagRequest(handle: V.ulid(4)))
         XCTAssertEqual(empty.action, .refused)
         XCTAssertEqual(vault.read("notes/2026/plain.md"), final, "refusals write nothing")
+    }
+
+    func testTagStartsFromTheFrontMatterOnDiskNotTheIndex() async throws {
+        let vault = try taggingVault()
+        let engine = try await ready(vault)
+        let first = await engine.tag(MemoryTagRequest(handle: V.ulid(4), addTags: ["a"], addAliases: ["one"]))
+        XCTAssertEqual(first.action, .tagged, first.message)
+        // Obsidian adds a tag and an alias; the index has not seen it yet.
+        let edited = vault.read("notes/2026/plain.md")
+            .replacingOccurrences(of: "tags: [a]", with: "tags: [a, b]")
+            .replacingOccurrences(of: "aliases: [one]", with: "aliases: [one, two]")
+        XCTAssertNotEqual(edited, vault.read("notes/2026/plain.md"))
+        try vault.write("notes/2026/plain.md", edited)
+        let second = await engine.tag(MemoryTagRequest(handle: V.ulid(4), addTags: ["c"], removeAliases: ["one"]))
+        XCTAssertEqual(second.action, .tagged, second.message)
+        let after = vault.read("notes/2026/plain.md")
+        XCTAssertTrue(after.contains("tags: [a, b, c]"), after)
+        XCTAssertTrue(after.contains("aliases: [two]"), after)
     }
 
     func testTagToolIsAWriteToolUnderBothSpellingsAndReviewNamesIt() async throws {

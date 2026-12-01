@@ -21,6 +21,12 @@ struct MemoryQueryTerm: Hashable, Sendable {
     /// frequencies never count `dot` inside `anecdote`.
     var usesTrigram: Bool { isCJK && text.count >= 3 }
 
+    /// A Latin term whose words are joined by `-`, `_` or `.` (`v2.0`,
+    /// `re-login`): the word index matches it as a phrase, blind to the
+    /// separator, so its hits are checked against the literal text before
+    /// they count (`MemoryIndexDatabase.notesMatching`).
+    var isCompound: Bool { !isCJK && text.contains { $0 == "-" || $0 == "_" || $0 == "." } }
+
     /// The FTS5 query for this term in its table. A Latin term is its words
     /// (split where `-`, `_`, `.` join them) as one phrase, the last word a
     /// prefix when the term has three or more characters (a word start), and
