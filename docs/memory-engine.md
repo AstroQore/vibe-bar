@@ -202,9 +202,10 @@ tie to a note is dropped before the block is written.
   paragraphs to a target of ~1,200 characters), an FTS5 trigram table over
   chunk text, headings and each note's **names** (title, tags, aliases, the
   hubs its `entities` link, and a hub's own slug), a word/bigram FTS5 table
-  over the same columns for two-character terms (every overlapping bigram of
-  CJK text and every two-letter Latin word; a trigram cannot match them), the
-  link graph, and optional chunk embeddings. Schema version 2; an index of
+  over the same columns (every overlapping bigram of CJK text, which a trigram
+  cannot match, and every Latin word, for word-start matches), the link graph
+  (body links and every `entities` value, `"[[slug]]"` or a bare slug), and
+  optional chunk embeddings. Schema version 3; an index of
   another version is deleted and rebuilt from the vault when it opens.
 - `usage.sqlite3` — per-note hit count and last hit time, per device.
   Usage is never written into a note.
@@ -247,9 +248,11 @@ English or both) is cut into terms (`MemoryQueryAnalyzer`):
   note contains are dropped, then at most 16 are kept: whole words before
   pieces, the rarest first.
 
-Terms of three or more characters are matched through the trigram table,
-shorter ones through the word/bigram table — both indexed lookups, no scan of
-chunk text. Latin terms match only where a word starts (`dot` matches
+CJK terms of three or more characters are matched through the trigram table,
+two-character CJK terms and every Latin term through the word/bigram table
+(a Latin term as its words, the last a prefix) — both indexed lookups, no
+scan of chunk text, and counted with the same word-start rule the coverage
+check applies, so `anecdote` never makes `dot` look common. Latin terms match only where a word starts (`dot` matches
 `Dot.` and `dotfiles`, not `anecdote`); a two-letter Latin term only as a whole
 word (`ci` does not match `decision`).
 
@@ -329,7 +332,8 @@ query works, and it orders by coverage.
 **Archive fallback.** Without `includeCold`, when fewer than three (or
 `limit`, if smaller) warm notes pass the floor, the same query runs over the
 cold folders and at most three cold notes that pass the same floor are added,
-merged by score with a tie going to the warm note, each tagged
+merged by score with the warm notes that pass the floor (a tie going to the
+warm note) and ahead of every warm note below the floor, each tagged
 `[archive · …]` and flagged `archive`. A cold note whose normalised title or
 basename equals that of a warm note the query matched is skipped: the archive
 adds only what the warm notes lack. `memory.context` does the same in its

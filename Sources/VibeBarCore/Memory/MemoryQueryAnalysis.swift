@@ -14,9 +14,23 @@ struct MemoryQueryTerm: Hashable, Sendable {
     /// of a hyphenated word: kept after whole words when terms are capped.
     let isPiece: Bool
 
-    /// Three characters or more: the trigram index can match it. Shorter
-    /// terms go through the word/bigram index.
-    var usesTrigram: Bool { text.count >= 3 }
+    /// A CJK term of three or more characters goes through the trigram
+    /// index (substring). Every other term goes through the word/bigram
+    /// index: a two-character CJK term as a bigram, a Latin term as words —
+    /// the same word-start rule the coverage matcher applies, so document
+    /// frequencies never count `dot` inside `anecdote`.
+    var usesTrigram: Bool { isCJK && text.count >= 3 }
+
+    /// The FTS5 query for this term in its table. A Latin term is its words
+    /// (split where `-`, `_`, `.` join them) as one phrase, the last word a
+    /// prefix when the term has three or more characters (a word start), and
+    /// whole when it has two (`ci`).
+    var matchExpression: String {
+        if usesTrigram || isCJK { return "\"" + text.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
+        let words = text.split(whereSeparator: { !MemoryQueryAnalyzer.isWordCharacter($0) }).map(String.init)
+        let phrase = "\"" + words.joined(separator: " ").replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        return text.count > 2 ? phrase + "*" : phrase
+    }
 }
 
 /// A query cut into terms, grouped by the concept each came from.
@@ -267,9 +281,9 @@ enum MemoryQueryAnalyzer {
     // MARK: Index side
 
     /// What the word/bigram index stores for a text: every overlapping
-    /// bigram of each CJK run and every two-character Latin word, space
-    /// separated, lower-cased. Terms of three or more characters are found
-    /// through the trigram index instead, so they are not repeated here.
+    /// bigram of each CJK run and every Latin word of two or more
+    /// characters, space separated, lower-cased. CJK terms of three or more
+    /// characters are found through the trigram index instead.
     static func bigramDocument(_ text: String) -> String {
         var out: [String] = []
         var run: [Character] = []
@@ -281,7 +295,7 @@ enum MemoryQueryAnalyzer {
             run.removeAll(keepingCapacity: true)
         }
         func flushWord() {
-            if word.count == 2 { out.append(word) }
+            if word.count >= 2 { out.append(word) }
             word = ""
         }
         for character in text.lowercased() {

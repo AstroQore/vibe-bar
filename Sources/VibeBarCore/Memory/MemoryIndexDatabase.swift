@@ -126,13 +126,15 @@ public struct MemoryChunkHit: Hashable, Sendable {
 }
 
 /// `index.sqlite3`: notes, chunks, an FTS5 trigram table over chunk text and
-/// each note's names, a word/bigram FTS5 table for terms of two characters
-/// (which a trigram cannot match), and the link graph (§ 5). Owned by one `MemoryIndex` actor; not
+/// each note's names, a word/bigram FTS5 table (CJK bigrams and Latin words,
+/// for two-character terms and word-start matches), and the link graph (§ 5). Owned by one `MemoryIndex` actor; not
 /// thread-safe on its own beyond SQLite's FULLMUTEX.
 final class MemoryIndexDatabase {
     /// 2: `chunk_bigram`, and the title column also holds aliases, entity
-    /// names and a hub's slug. A different version is rebuilt from the vault.
-    static let schemaVersion: Int32 = 2
+    /// names and a hub's slug. 3: `chunk_bigram` holds every Latin word (the
+    /// word-start match), and `links` every `entities` value, bare slugs
+    /// included. A different version is rebuilt from the vault.
+    static let schemaVersion: Int32 = 3
     private let db: TimelineSQLite
     private let decoder = JSONDecoder()
     private let encoder = JSONEncoder()
@@ -303,7 +305,10 @@ final class MemoryIndexDatabase {
         }
 
         if let linkInsert = db.prepare("INSERT INTO links (src_path, target_key) VALUES (?,?)") {
-            for key in Set(note.links.map(\.key)) {
+            // Every `entities` value links its hub, written `"[[slug]]"` or as
+            // a bare slug, as `MemoryNoteRecord.entityKeys` reads them.
+            let entityKeys = note.entities.compactMap { MemoryMarkdown.frontMatterLink($0)?.key ?? MemoryMarkdown.linkKey($0) }
+            for key in Set(note.links.map(\.key) + entityKeys) where !key.isEmpty {
                 sqlite3_reset(linkInsert)
                 db.bindText(linkInsert, 1, note.relativePath)
                 db.bindText(linkInsert, 2, key)
@@ -527,7 +532,7 @@ final class MemoryIndexDatabase {
     ) -> (all: Set<String>, inTitle: Set<String>) {
         guard !classes.isEmpty, !statuses.isEmpty, term.text.count >= 2 else { return ([], []) }
         let table = term.usesTrigram ? "chunk_fts" : "chunk_bigram"
-        let phrase = "\"" + term.text.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        let phrase = term.matchExpression
         // Enum raw values only, never caller text, so they are safe inline.
         let classList = classes.map { "'\($0.rawValue)'" }.sorted().joined(separator: ",")
         let statusList = statuses.map { "'\($0.rawValue)'" }.sorted().joined(separator: ",")
@@ -568,7 +573,7 @@ final class MemoryIndexDatabase {
     ) -> (all: Set<String>, inTitle: Set<String>) {
         guard !filter.classes.isEmpty, !filter.statuses.isEmpty, term.text.count >= 2 else { return ([], []) }
         let table = term.usesTrigram ? "chunk_fts" : "chunk_bigram"
-        let phrase = "\"" + term.text.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        let phrase = term.matchExpression
         // Enum raw values only, never caller text, so they are safe inline.
         let classList = filter.classes.map { "'\($0.rawValue)'" }.sorted().joined(separator: ",")
         let statusList = filter.statuses.map { "'\($0.rawValue)'" }.sorted().joined(separator: ",")

@@ -31,7 +31,10 @@ final class MemoryRecallBehaviourTests: XCTestCase {
         XCTAssertEqual(terms("re-login"), ["re-login", "login"])
         XCTAssertEqual(terms("看看为什么"), [], "a filler-only query has no terms")
         XCTAssertEqual(MemoryQueryAnalyzer.display(matched: ["墨水", "水屏"], analysis: MemoryQueryAnalyzer.analyze("墨水屏同步")), ["墨水屏"])
-        XCTAssertEqual(MemoryQueryAnalyzer.bigramDocument("记忆召回 for CI"), "记忆 忆召 召回 ci")
+        XCTAssertEqual(MemoryQueryAnalyzer.bigramDocument("记忆召回 for CI, re-login"), "记忆 忆召 召回 for ci re login")
+        XCTAssertEqual(MemoryQueryAnalyzer.analyze("dot").terms[0].matchExpression, "\"dot\"*")
+        XCTAssertEqual(MemoryQueryAnalyzer.analyze("ci").terms[0].matchExpression, "\"ci\"")
+        XCTAssertEqual(MemoryQueryAnalyzer.analyze("re-login").terms[0].matchExpression, "\"re login\"*")
     }
 
     func testLatinTermsMatchAtWordStartsAndTwoLetterTermsAsWholeWords() {
@@ -253,6 +256,60 @@ final class MemoryRecallBehaviourTests: XCTestCase {
         XCTAssertEqual(result.action, .tagged, result.message)
         XCTAssertTrue(vault.read("notes/2026/plain.md").contains(long))
         XCTAssertTrue(result.message.contains("evidence +1"), result.message)
+    }
+
+    func testDocumentFrequencyCountsWordStartsOnly() async throws {
+        let vault = try V()
+        for n in 0..<19 {
+            try vault.write("notes/2026/a\(n).md", V.note(id: V.ulid(100 + n), title: "Story \(n)", extra: ["tags: [story]"],
+                                                          body: "An anecdote about trip \(n).\n"))
+        }
+        try vault.write("notes/2026/dot.md", V.note(id: V.ulid(1), title: "Dot configuration", extra: ["tags: [panel]"],
+                                                   body: "The Dot panel reads its configuration once a day.\n"))
+        let engine = try await ready(vault)
+        let search = await engine.search(MemorySearchRequest(query: "dot"))
+        XCTAssertEqual(search.items.map(\.id), [V.ulid(1)], "anecdote is no word starting with dot")
+        let context = await engine.context(cwd: "/Users/example/scratch", task: "Dot")
+        XCTAssertEqual(context.sections.first { $0.title == "Relevant to the task" }?.items.map(\.id), [V.ulid(1)])
+    }
+
+    func testWeakWarmHitsDoNotCrowdOutTheArchiveFallback() async throws {
+        let vault = try V()
+        for n in 0..<25 {
+            try vault.write("notes/2026/alpha\(n).md", V.note(id: V.ulid(100 + n), title: "Alpha \(n)", extra: ["tags: [alpha]"],
+                                                              body: "Alpha entry \(n).\n"))
+        }
+        try vault.write("archive/zebra.md", V.note(id: V.ulid(1), title: "Alpha zebra crossing", body: "The alpha zebra crossing rule.\n"))
+        let engine = try await ready(vault)
+        let result = await engine.search(MemorySearchRequest(query: "alpha zebra", limit: 2))
+        XCTAssertEqual(result.items.first?.path, "archive/zebra.md", "\(result.items.map(\.path))")
+    }
+
+    func testProjectFilterAcceptsBareEntitySlugs() async throws {
+        let vault = try V()
+        try vault.write("hubs/alpha.md", V.note(id: V.ulid(1), title: "Alpha", kind: "hub", scope: "project:alpha",
+                                                entities: ["alpha"], body: "# Alpha\n"))
+        try vault.write("notes/2026/bare.md", """
+            ---
+            id: \(V.ulid(2))
+            kind: fact
+            title: Rollout plan
+            status: active
+            scope: global
+            entities: [alpha]
+            origin: user
+            author: tester
+            created: 2026-11-01T09:00:00+08:00
+            updated: 2026-11-01T09:00:00+08:00
+            volatility: stable
+            confidence: high
+            source: user-stated
+            ---
+            The kiwi rollout goes region by region.
+            """)
+        let engine = try await ready(vault)
+        let found = await engine.search(MemorySearchRequest(query: "kiwi", project: "alpha"))
+        XCTAssertEqual(found.items.first?.id, V.ulid(2), "\(found.items.map(\.path))")
     }
 
     // MARK: cwd → project

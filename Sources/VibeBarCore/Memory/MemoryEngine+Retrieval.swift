@@ -233,10 +233,14 @@ extension MemoryEngine {
                 let cold = Self.withoutCopies(await rankedRetrieval(request, classes: [.cold]), of: warm)
                 let coldItems = Self.floored(cold, limit: MemoryRetrievalOptions.coldSearchItems)
                 if !coldItems.isEmpty {
-                    // Merged by score; a tie goes to the warm item.
-                    ranked = (ranked.map { ($0, 0) } + coldItems.map { ($0, 1) })
+                    // Relevant warm and cold items merged by score (a tie goes
+                    // to the warm one); warm items below the floor come after,
+                    // so they never crowd out what the fallback found.
+                    let relevantWarm = ranked.filter { warm.isRelevant($0) }
+                    let weakWarm = ranked.filter { !warm.isRelevant($0) }
+                    ranked = (relevantWarm.map { ($0, 0) } + coldItems.map { ($0, 1) })
                         .sorted { ($0.0.score, -$0.1) > ($1.0.score, -$1.1) }
-                        .map(\.0)
+                        .map(\.0) + weakWarm
                 }
             }
         }
