@@ -4,7 +4,7 @@
         <title>Vibe Bar</title>
         <item>
             <title>1.10.3</title>
-            <pubDate>Tue, 01 Dec 2026 11:32:56 +0000</pubDate>
+            <pubDate>Wed, 02 Dec 2026 17:01:28 +0000</pubDate>
             <link>https://github.com/AstroQore/vibe-bar/releases/tag/v1.10.3-dev.111</link>
             <sparkle:channel>dev</sparkle:channel>
             <sparkle:version>111</sparkle:version>
@@ -19,7 +19,7 @@ See the [full release notes](https://github.com/AstroQore/vibe-bar/releases/tag/
         </item>
         <item>
             <title>1.10.2</title>
-            <pubDate>Tue, 01 Dec 2026 11:32:54 +0000</pubDate>
+            <pubDate>Wed, 02 Dec 2026 17:01:27 +0000</pubDate>
             <link>https://github.com/AstroQore/vibe-bar/releases/tag/v1.10.2</link>
             <sparkle:version>110</sparkle:version>
             <sparkle:shortVersionString>1.10.2</sparkle:shortVersionString>
