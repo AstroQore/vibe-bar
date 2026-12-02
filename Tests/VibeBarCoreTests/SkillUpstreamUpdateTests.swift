@@ -48,7 +48,7 @@ final class SkillUpstreamUpdateTests: XCTestCase {
         let lossy = try JSONDecoder().decode(SkillsStore.Storage.self, from: Data(garbled.utf8))
         XCTAssertEqual(lossy.skills.count, 1)
         XCTAssertNil(lossy.skills[0].upstream)
-        XCTAssertEqual(SkillsStore.currentSchemaVersion, 3)
+        XCTAssertGreaterThanOrEqual(SkillsStore.currentSchemaVersion, 3)
     }
 
     // MARK: - Legacy rows

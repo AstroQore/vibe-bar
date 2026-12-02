@@ -73,6 +73,7 @@ Single SwiftPM package, two product targets and one test target:
 │   │   └── Views/                 # SwiftUI view tree
 │   └── VibeBarCore/               # Pure-Swift testable library
 │       ├── Adapters/              # Provider quota + response parsers
+│       ├── CompanionSkills/       # vibe-bar + vibe-bar-memory skills the app installs (§ 7)
 │       ├── Compat/                # agent-session-kit re-export + host defaults
 │       ├── Credentials/           # CLI credential readers + Keychain store
 │       ├── MCP/                   # MCP dispatch, tools, DTOs (see § 5.1)
@@ -103,8 +104,7 @@ Single SwiftPM package, two product targets and one test target:
 │   ├── DESIGN.md
 │   ├── screenshots/               # README images; regenerated, never hand-edited (§ 6.5)
 │   └── agent-setup/               # One-line MCP setup an agent runs on itself
-│       ├── prompt.md              # Addressed to the agent, not to a human
-│       └── skill/vibe-bar/SKILL.md
+│       └── prompt.md              # Addressed to the agent, not to a human
 ├── .github/
 │   ├── ISSUE_TEMPLATE/
 │   └── pull_request_template.md
@@ -1397,7 +1397,8 @@ capture against § 8 before committing it — a screenshot is source content.
   *Records:* each repository-backed row carries an optional `upstream`
   (`SkillUpstreamRecord`: repo path, commit from the archive's zip comment,
   hash of the upstream tree as installed) written at install and update;
-  `skills.json` (schema 3) also keeps `updateCheckedAt`. This baseline is not
+  `skills.json` (schema 3) also keeps `updateCheckedAt`; schema 4 adds
+  the companion receipt and `companionOptOuts` (below). This baseline is not
   `contentHash`, which moves on Accept Local Changes or a copy merge. Rows
   from before schema 3 are back-filled by a check only when provable (copy
   equals upstream, or the recorded `contentHash` equals upstream); otherwise
@@ -1409,7 +1410,37 @@ capture against § 8 before committing it — a screenshot is source content.
   `SkillBackupManager` first and re-materializes copy projections (links
   follow on their own). **Update All** takes only `updateAvailable` rows.
   Linked and source-less skills never take part. There is no automatic
-  update and no MCP tool that checks or updates.
+  update and no MCP tool that checks or updates — with one exception, the
+  companion skills below.
+
+  **Companion skills** (`SkillsService+Companions.swift`) are the skills
+  the app ships as `VibeBarCore` resources
+  (`Sources/VibeBarCore/CompanionSkills/<name>/`, the only copy in the
+  repository; `CompanionSkillCatalog` lists them and finds them in the
+  embedded resource bundle before `Bundle.module`). Once per launch,
+  detached at utility priority a few seconds after start-up and never in
+  demo mode, `syncCompanionSkills()` makes sure each is in
+  `~/.agents/skills/<name>/`. Its ownership receipt is the row's
+  `companion` record in `skills.json` (schema 4): the
+  `SkillDirectoryHasher` hash of the shared copy as Vibe Bar last wrote it
+  from the bundle, which, unlike `contentHash`, Accept Local Changes does
+  not move. A copy that still hashes to the receipt is replaced silently
+  when the bundle differs; an edited copy is never written and is
+  published as a `locallyModified` / `locallyModifiedWithUpdate` update
+  state, so the page's update (`update(_:overwritingLocalChanges:)`, which
+  routes companion rows to the bundle and backs up first) is the only way
+  over it. A row or unmanaged folder Vibe Bar never wrote is taken over
+  once, and only when both its directory name and its frontmatter `name`
+  match: backed up through `SkillBackupManager` first, and a same-name real
+  folder in a projection harness's own skills folder is backed up and
+  replaced by a link in the same step. Anything else under the name — a
+  link anywhere (Vibe Bar never writes through one), a different skill, a
+  file — is left alone and logged. A newly owned companion skill is linked
+  into Claude Code and AntiGravity only when their skills folder already
+  exists; the harnesses that read `~/.agents/skills` need nothing, and
+  native switches are never written. Uninstalling a companion skill on the
+  page records it in `companionOptOuts` and the sync leaves it uninstalled.
+  Update checks judge companion rows against the bundle with no request.
 - **The resource Library manages selected MCP entries and global instruction
   files through `AgentLibraryService`.** Its MCP write targets are
   `~/.codex/config.toml`, `~/.claude.json`, `~/.cursor/mcp.json`,

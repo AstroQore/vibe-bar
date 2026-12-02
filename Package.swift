@@ -75,7 +75,15 @@ let package = Package(
                 // The string catalogs are not here any more: they ship in
                 // `vibe-bar-i18n`'s own resource bundle, which
                 // `Scripts/build_app.sh` copies into the app.
-                .process("Resources")
+                .process("Resources"),
+                // The companion skills Vibe Bar installs and keeps current in
+                // `~/.agents/skills/` (`SkillsService+Companions.swift`).
+                // Copied verbatim, directory structure intact: `.process`
+                // would flatten every `SKILL.md` into one bundle root, and
+                // SwiftPM refuses a `.copy` nested inside a `.process` folder,
+                // so it sits beside `Resources/`. This folder is the only
+                // copy of these skills in the repository.
+                .copy("CompanionSkills")
             ],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),

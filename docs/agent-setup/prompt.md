@@ -4,9 +4,9 @@
 human. Read it end to end, then do the work.**
 
 Your job is to connect the agent you are running inside to Vibe Bar's local
-MCP server, install the companion skill, and verify that both work. Report
-back what you changed. Ask the user before writing to any file outside the
-ones named here.
+MCP server, check that its companion skills are in place, and verify that
+the connection works. Report back what you changed. Ask the user before
+writing to any file outside the ones named here.
 
 Vibe Bar is a macOS menu-bar app that tracks the user's AI subscription
 quota, token usage, spend, provider status and local agent sessions. Its MCP
@@ -201,65 +201,39 @@ Report the user's actual remaining quota back to them as proof it worked.
 
 ---
 
-## 4. Install the companion skill
+## 4. Check the companion skills
 
-The skill teaches an agent which tool answers which question and, more
-importantly, the naming rules that keep the answers correct. Install it.
+Vibe Bar ships two companion skills inside the app and keeps them current
+itself, so there is nothing to download or copy:
 
-The skill lives in this repository at `docs/agent-setup/skill/vibe-bar/`.
+- `vibe-bar` teaches an agent which tool answers which question and the
+  naming rules that keep the answers correct.
+- `vibe-bar-memory` teaches the `memory.*` tools: when to call them, how to
+  read trust tags, and what to tell the user when a write is not saved.
 
-**Preferred: ask Vibe Bar to install it.** Vibe Bar's Skills manager keeps one
-copy in `~/.agents/skills/` and projects it into each agent's own skills
-directory, and it is reachable over MCP — so this is one call:
+Shortly after launch, Vibe Bar writes both to `~/.agents/skills/<name>/`
+through its Skills manager and links them into the agent CLIs that need a
+link (Claude Code, AntiGravity) when their skills folder exists. Codex,
+Gemini CLI, Grok, Cursor, Muse Code and Mistral Vibe read `~/.agents/skills/`
+directly. When an app update brings a newer version, an untouched copy is
+replaced; a copy someone edited is kept, and the Skills page offers the update
+with a backup first.
 
-```json
-{"name": "skills.install",
- "arguments": {"source": "AstroQore/vibe-bar", "apps": ["claude"]}}
+Check, do not install:
+
+```sh
+ls ~/.agents/skills/vibe-bar/SKILL.md ~/.agents/skills/vibe-bar-memory/SKILL.md
 ```
 
-Put the agent CLIs the user actually wants it in into `apps` — `claude`,
-`codex`, `gemini`, `grok`, `hermes`, `opencode`, `antigravity` — starting with
-your own. Omitting `apps` installs the skill without switching it on for
-anyone. The result carries the SSOT `path` and a `projectedTo` map; report the
-path. If the tool answers that installing is switched off, the user turned it
-off in Settings → MCP Server — ask them, or fall back to the manual steps
-below. If `skills.install` is not in the tool list at all, the installed app
-predates it; use the UI or the manual steps.
+If a file is missing, the app has not finished launching yet, or the user
+uninstalled that skill on Workbench → Skills, which Vibe Bar respects. Tell the
+user rather than writing the files yourself. A hand-made copy is one the app
+will not manage. Your own client may need a restart to pick up a newly
+installed skill.
 
-Doing it through the app's own UI works too: Workbench → Skills → Discover,
-add `AstroQore/vibe-bar`, **Scan repos**, then press **Install** on the
-`vibe-bar` row. Scanning only *lists* what a repository contains — it downloads
-the zipball and shows the skills in it. Nothing is installed until Install is
-pressed, so "I scanned the repo" is not "I installed the skill".
-
-**Otherwise, install by hand.** Fetch it from
-
-```
-https://raw.githubusercontent.com/AstroQore/vibe-bar/main/docs/agent-setup/skill/vibe-bar/SKILL.md
-```
-
-and then:
-
-1. Write the skill to the shared location:
-   `~/.agents/skills/vibe-bar/SKILL.md`.
-2. Also place it in your own client's skills directory, if it has one:
-
-   | Client | Skills directory |
-   | --- | --- |
-   | Claude Code | `~/.claude/skills/vibe-bar/` |
-   | Codex CLI | `~/.codex/skills/vibe-bar/` |
-   | Gemini CLI | `~/.gemini/skills/vibe-bar/` |
-   | Grok | `~/.grok/skills/vibe-bar/` |
-   | Hermes | `~/.hermes/skills/vibe-bar/` |
-   | OpenCode | `~/.config/opencode/skills/vibe-bar/` |
-   | AntiGravity | `~/.gemini/config/skills/vibe-bar/` |
-
-   Cursor has no managed skills directory in this list. Rely on the MCP
-   server's own `vibebar://naming-spec` and `vibebar://tools` resources
-   there — read them at the start of any Vibe Bar question.
-
-3. Create only the directories you need, one component at a time. Do not
-   touch anything else under `~/.agents/` or the client directories.
+A client that does not load skills can still read the same rules from the MCP
+server's `vibebar://naming-spec` and `vibebar://tools` resources. Read them at
+the start of any Vibe Bar question.
 
 ---
 
@@ -305,5 +279,5 @@ Tell the user, in one short message:
 - which client you configured and which file you edited,
 - that verification succeeded, with one real number from `quota.get` as
   evidence,
-- where the skill was installed,
+- whether the companion skills are in `~/.agents/skills/`,
 - and that the connection only works while Vibe Bar is running.

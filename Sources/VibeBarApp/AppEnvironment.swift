@@ -539,6 +539,7 @@ final class AppEnvironment: ObservableObject {
         remoteProbeService.start()
         eink.start()
         skillUpdateCheckDriver = SkillUpdateCheckDriver(service: skillsService, settings: settings)
+        syncCompanionSkillsAfterLaunch()
         installEInkWakeObserver()
 
         // Kick off the cost scan loop: once at launch, then on its own slow
@@ -771,6 +772,20 @@ final class AppEnvironment: ObservableObject {
             registry: quotaService.fieldRegistry,
             quotaPriority: EInkDataAssembler.priority(includingSelected: selectedFieldIDs)
         )
+    }
+
+    /// Installs or updates the companion skills this build ships (the
+    /// `vibe-bar` and `vibe-bar-memory` skills) in `~/.agents/skills/`,
+    /// once per launch, off the main thread and after launch has settled.
+    /// An app update is a relaunch, so this is also how a new bundled
+    /// version reaches every Mac. Edited copies are left alone and surface
+    /// as an update on the Skills page (`SkillsService+Companions.swift`).
+    private func syncCompanionSkillsAfterLaunch() {
+        let service = skillsService
+        Task.detached(priority: .utility) {
+            try? await Task.sleep(for: .seconds(5))
+            _ = await service.syncCompanionSkills()
+        }
     }
 
     /// The panels were asleep with the Mac, so whatever they show is as stale

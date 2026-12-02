@@ -477,8 +477,9 @@ public enum MCPToolCatalog {
             repository / branch / archive URL, or an absolute path to a local directory containing \
             SKILL.md. Installing without 'apps' puts the skill on the machine without switching it on for \
             anyone — pass 'apps' to project it. Re-installing something already installed just enables the \
-            extra apps; it never overwrites the local copy. Vibe Bar's own companion skill is \
-            'AstroQore/vibe-bar'.
+            extra apps; it never overwrites the local copy. Vibe Bar's own companion skills ('vibe-bar', \
+            'vibe-bar-memory') ship inside the app, which installs and updates them itself; do not \
+            install them with this tool.
             """,
         inputSchema: object(
             properties: [

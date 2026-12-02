@@ -153,7 +153,7 @@ extension MemoryReviewEntry.Category {
 
 /// What a write tool did (§ 8: "answers with what it did … and why").
 public struct MemoryWriteResult: Sendable, Encodable, Equatable {
-    public enum Action: String, Sendable, Encodable {
+    public enum Action: String, Sendable, Encodable, CaseIterable {
         case created
         case merged
         case alreadyKnown = "already-known"

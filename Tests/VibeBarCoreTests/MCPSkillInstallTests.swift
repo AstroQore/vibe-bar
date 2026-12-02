@@ -16,7 +16,7 @@ final class MCPSkillInstallTests: XCTestCase {
         fetcher = FakeRepoFetcher()
         fetcher.repos["AstroQore/vibe-bar"] = FakeRepoFetcher.Repo(
             branch: "main",
-            skills: ["docs/agent-setup/skill/vibe-bar": [
+            skills: ["Sources/VibeBarCore/CompanionSkills/vibe-bar": [
                 "SKILL.md": "---\nname: vibe-bar\ndescription: Reads Vibe Bar\n---\n\n# vibe-bar\n"
             ]]
         )
