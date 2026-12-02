@@ -32,6 +32,20 @@ public struct MemorySearchItem: Hashable, Sendable, Encodable {
         return copy
     }
 
+    /// The same item as a one-line headline (no text): what `memory.context`
+    /// shows of an item its budget cannot hold whole, so the agent still
+    /// learns it exists and can `memory.read` its id.
+    func headline() -> MemorySearchItem {
+        var copy = MemorySearchItem(
+            id: id, title: title, path: path, kind: kind, scope: scope, status: status, heading: "",
+            text: "", trust: trust, link: link, flags: flags.contains("headline") ? flags : flags + ["headline"], score: score
+        )
+        copy.matched = matched
+        return copy
+    }
+
+    var isHeadline: Bool { flags.contains("headline") }
+
     /// The same item with another score.
     func rescored(_ score: Double) -> MemorySearchItem {
         var copy = MemorySearchItem(
@@ -237,6 +251,28 @@ public enum MemoryFormatting {
         return lines.joined(separator: "\n")
     }
 
+    /// An item as `memory.context` shows it: like `text(_:index:)` without
+    /// the `obsidian://` link (the id is what `memory.read` takes, and the
+    /// link cost a brief 100+ characters per item); a headline item is one
+    /// line.
+    public static func contextText(_ item: MemorySearchItem) -> String {
+        var header = "- " + item.title
+        var facets: [String] = []
+        if let kind = item.kind { facets.append(kind) }
+        facets.append(item.scope)
+        header += " · " + facets.joined(separator: " · ") + " " + item.trust
+        if item.isHeadline {
+            header += " · id \(item.id)"
+            if !item.matched.isEmpty { header += " · matched: " + item.matched.joined(separator: ", ") }
+            return header
+        }
+        var lines = [header, "  id \(item.id)"]
+        if !item.matched.isEmpty { lines.append("  matched: " + item.matched.joined(separator: ", ")) }
+        if !item.heading.isEmpty { lines.append("  § " + item.heading) }
+        lines.append(item.text)
+        return lines.joined(separator: "\n")
+    }
+
     public static func text(_ result: MemorySearchResult) -> String {
         guard !result.items.isEmpty else {
             return result.notice ?? "No memory matched."
@@ -253,11 +289,21 @@ public enum MemoryFormatting {
         var parts: [String] = []
         if let project = result.project { parts.append("Project: \(project)") }
         for section in result.sections where !section.items.isEmpty {
-            parts.append("## " + section.title + "\n\n" + section.items.map { text($0) }.joined(separator: "\n\n"))
+            // Headlines in a row read as a list: one line each.
+            var body = ""
+            for (offset, item) in section.items.enumerated() {
+                if offset > 0 { body += item.isHeadline && section.items[offset - 1].isHeadline ? "\n" : "\n\n" }
+                body += contextText(item)
+            }
+            parts.append("## " + section.title + "\n\n" + body)
         }
-        if parts.isEmpty { parts.append("No memory for this task yet.") }
+        let shownItems = result.sections.contains { !$0.items.isEmpty }
+        if !shownItems, result.omitted == 0 { parts.append("No memory for this task yet.") }
         if result.omitted > 0 {
-            parts.append("-- \(result.omitted) more relevant item(s) did not fit maxChars or a section's cap; memory.search finds them.")
+            parts.append(shownItems
+                ? "-- \(result.omitted) more relevant item(s) did not fit maxChars or a section's cap; memory.search finds them."
+                : "-- \(result.omitted) relevant item(s) did not fit maxChars. Omit maxChars (the default is sized for a "
+                    + "start-of-task brief) or call memory.search with 2–4 specific keywords.")
         }
         if let notice = result.notice { parts.append("-- note: " + notice) }
         return parts.joined(separator: "\n\n")

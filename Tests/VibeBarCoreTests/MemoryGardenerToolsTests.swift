@@ -326,7 +326,9 @@ final class MemoryGardenerToolsTests: XCTestCase {
             body: "# Vibe Bar\n\nThe menu-bar app.\n\n<!-- vibebar:begin state -->\n\(block)\n<!-- vibebar:end -->\n"))
         try vault.write("hubs/debug-agent.md", V.note(id: V.ulid(2), title: "Debug Agent", kind: "hub", scope: "project:debug-agent",
             body: "# Debug Agent\n\nAn agent that inspects other agents.\n"))
-        try vault.write("notes/2026/quota.md", V.note(id: V.ulid(3), title: "Quota refresh", scope: "project:vibe-bar", entities: ["vibe-bar"],
+        // "bug" in the title: a note matched only in its body must cover more
+        // than half of what the task names (`bodyOnlyMinimumConceptShare`).
+        try vault.write("notes/2026/quota.md", V.note(id: V.ulid(3), title: "Quota refresh bug", scope: "project:vibe-bar", entities: ["vibe-bar"],
             body: "The quota card refresh had a bug: a stale cookie was reused.\n"))
         let engine = try await ready(vault)
 
@@ -334,7 +336,7 @@ final class MemoryGardenerToolsTests: XCTestCase {
         XCTAssertEqual(result.project, "vibe-bar")
         let project = try XCTUnwrap(result.sections.first { $0.title == "Project" }, "the project's hub is never dropped")
         XCTAssertEqual(project.items.map(\.id), [V.ulid(1)])
-        XCTAssertTrue(project.items[0].text.contains("_Continues in [[vibe-bar]]"), project.items[0].text)
+        XCTAssertTrue(project.items[0].text.hasSuffix(MemoryEngine.contextPointer), project.items[0].text)
         let relevant = try XCTUnwrap(result.sections.first { $0.title == "Relevant to the task" })
         let ids = relevant.items.map(\.id)
         let own = try XCTUnwrap(ids.firstIndex(of: V.ulid(3)), "\(ids)")
@@ -555,7 +557,7 @@ final class MemoryGardenerToolsFollowUpTests: XCTestCase {
         try vault.write("hubs/vibe-bar.md", V.note(id: V.ulid(1), title: "Vibe Bar", kind: "hub", scope: "project:vibe-bar", body: "# Vibe Bar\n"))
         try vault.write("hubs/sub.md", V.note(id: V.ulid(2), title: "Sub", kind: "hub", scope: "project:sub", body: "# Sub\n"))
         try vault.write("hubs/debug-agent.md", V.note(id: V.ulid(3), title: "Debug Agent", kind: "hub", scope: "project:debug-agent", body: "# Debug Agent\n"))
-        try vault.write("notes/2026/a.md", V.note(id: V.ulid(4), title: "Mixed case", scope: "project:Vibe-Bar", entities: ["Vibe-Bar"],
+        try vault.write("notes/2026/a.md", V.note(id: V.ulid(4), title: "Mixed case bug", scope: "project:Vibe-Bar", entities: ["Vibe-Bar"],
                                                   body: "The quota card had a bug.\n"))
         let engine = try await ready(vault)
         let context = await engine.context(cwd: "/Users/example/Code/vibe-bar", task: "修复 bug")

@@ -117,7 +117,7 @@ final class MemoryRecallBehaviourTests: XCTestCase {
         XCTAssertTrue(task.contains("hubs/provider-web-session-contracts.md"), "\(task)")
         XCTAssertTrue(task.contains("notes/2026/claude-relogin-fix.md"), "\(task)")
         let hubItem = try XCTUnwrap(quota.sections.flatMap(\.items).first { $0.path == "hubs/provider-web-session-contracts.md" })
-        XCTAssertTrue(hubItem.text.contains("_Continues in [[provider-web-session-contracts]]"), "a long item is an excerpt")
+        XCTAssertTrue(hubItem.text.hasSuffix(MemoryEngine.contextPointer), "a long item is an excerpt")
     }
 
     func testArchiveCopiesOfWarmNotesAreSkipped() async throws {

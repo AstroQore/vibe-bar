@@ -93,15 +93,19 @@ enum MemoryQueryAnalyzer {
         "到", "并", "而", "但", "又", "很", "再", "等", "不", "没", "请", "嘛", "呀", "哦"
     ]
 
-    /// Filler words of two or more characters: request phrasing, pronouns and
-    /// connectives. Reviewed list; matched longest first.
+    /// Filler words of two or more characters: request phrasing, pronouns,
+    /// connectives and time deixis (今日, 昨天, 本周). Reviewed list; matched
+    /// longest first.
     static let cjkFillers: [String] = [
         "为什么", "有没有", "是不是", "能不能", "要不要", "怎么样", "一下子",
         "怎么", "什么", "为啥", "一下", "看看", "看下", "一个", "这个", "那个", "是否", "现在", "然后",
         "还是", "可以", "需要", "我们", "你们", "检查", "确认", "帮我", "如何", "哪些", "哪个", "哪里",
         "一些", "如果", "因为", "所以", "但是", "已经", "应该", "之后", "之前", "时候", "这些", "那些",
         "这样", "那样", "这里", "那里", "里面", "一起", "一直", "其实", "比如", "以及", "或者", "并且",
-        "而且", "然而", "麻烦", "告诉", "知道", "觉得", "好像", "似乎", "目前", "当前", "相关"
+        "而且", "然而", "麻烦", "告诉", "知道", "觉得", "好像", "似乎", "目前", "当前", "相关",
+        // Time deixis: says when the task is asked, not what it is about.
+        "今日", "今天", "昨天", "昨日", "明天", "明日", "刚刚", "刚才", "今晚", "今早", "今年", "本周",
+        "这周", "上周", "下周", "本月", "这个月", "上个月", "下个月"
     ].sorted { $0.count > $1.count }
 
     /// Words that contain a function character and must not be cut there

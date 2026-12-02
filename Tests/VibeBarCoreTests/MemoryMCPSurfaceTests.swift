@@ -103,6 +103,16 @@ final class MemoryMCPSurfaceTests: XCTestCase {
         XCTAssertTrue(text(read).contains("id \(id)"))
         let context = try T.decode(await server.handle(line: T.call(id: 6, tool: "memory.context", arguments: .object(["task": .string("socket permissions")]))))
         XCTAssertTrue(text(context).contains("## Relevant to the task"))
+        XCTAssertFalse(text(context).contains("obsidian://"), "a brief item carries its id, not the link")
+        // A Codex-sized budget is still accepted, and raised to the floor.
+        let small = try T.decode(await server.handle(line: T.call(id: 60, tool: "memory.context", arguments: .object([
+            "task": .string("socket permissions"), "maxChars": .int(300)
+        ]))))
+        XCTAssertFalse(T.isError(small), text(small))
+        XCTAssertTrue(text(small).contains("## Relevant to the task"), text(small))
+        XCTAssertTrue(text(small).contains("maxChars 300 raised to \(MemoryEngine.contextMinimumMaxChars)"), text(small))
+        let schema = MemoryMCPSurface.context.inputSchema["properties"]?["maxChars"]?["description"]?.stringValue ?? ""
+        XCTAssertTrue(schema.hasPrefix("Omit it"), schema)
         let review = try T.decode(await server.handle(line: T.call(id: 7, tool: "memory.review")))
         XCTAssertEqual(text(review), "The review queue is empty.")
         let missing = try T.decode(await server.handle(line: T.call(id: 8, tool: "memory.read", arguments: .object(["id": .string("nope")]))))
