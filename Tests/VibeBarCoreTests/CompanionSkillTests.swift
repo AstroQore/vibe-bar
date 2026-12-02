@@ -207,6 +207,89 @@ final class CompanionSkillTests: XCTestCase {
         XCTAssertEqual(try skillText(at: outside), before)
     }
 
+    func testAgentsFolderLinkedOutsideTheHomeIsNeverWrittenThrough() async throws {
+        // `~/.agents` kept elsewhere (a dotfiles checkout), holding a
+        // same-name skill that would otherwise be migrated.
+        let outsideRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VibeBarCompanionOutside-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: outsideRoot) }
+        let outsideSkill = try home.makeSkillDirectory(
+            at: outsideRoot.appendingPathComponent("skills/vibe-bar", isDirectory: true),
+            name: "vibe-bar",
+            extraFiles: ["mine.md": "keep me"]
+        )
+        let before = try SkillDirectoryHasher.hash(directory: outsideSkill)
+        try FileManager.default.createSymbolicLink(
+            at: home.url.appendingPathComponent(".agents"),
+            withDestinationURL: outsideRoot
+        )
+
+        let outcomes = await service().syncCompanionSkills()
+
+        XCTAssertEqual(outcomes, [.init(directory: "vibe-bar", action: .leftAlone)])
+        XCTAssertEqual(try SkillDirectoryHasher.hash(directory: outsideSkill), before)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: outsideRoot.path), ["skills"])
+        XCTAssertTrue(service().listBackups().isEmpty)
+        let row = await service().skill(with: .local(directory: "vibe-bar"))
+        XCTAssertNil(row)
+    }
+
+    func testHarnessFolderReachedThroughALinkIsNotWritten() async throws {
+        let outsideClaude = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VibeBarCompanionClaude-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: outsideClaude) }
+        try home.makeSkillDirectory(
+            at: outsideClaude.appendingPathComponent("skills/vibe-bar", isDirectory: true),
+            name: "vibe-bar"
+        )
+        try FileManager.default.createSymbolicLink(
+            at: home.url.appendingPathComponent(".claude"),
+            withDestinationURL: outsideClaude
+        )
+
+        let outcomes = await service().syncCompanionSkills()
+
+        XCTAssertEqual(outcomes, [.init(directory: "vibe-bar", action: .installed)])
+        let outsideEntry = outsideClaude.appendingPathComponent("skills/vibe-bar")
+        XCTAssertEqual(SkillFileSystem.kind(of: outsideEntry), .directory)
+        XCTAssertTrue(service().listBackups().isEmpty)
+        let row = try await XCTUnwrapAsync(await service().skill(with: .local(directory: "vibe-bar")))
+        XCTAssertNil(row.apps[.claude])
+    }
+
+    func testFailedLinkKeepsTheHarnessFolderInPlace() async throws {
+        let claudeCopy = try home.makeSkillDirectory(
+            at: home.appDirectory(.claude).appendingPathComponent("vibe-bar"),
+            name: "vibe-bar",
+            description: "My own copy",
+            extraFiles: ["mine.md": "keep me"]
+        )
+        let originalHash = try SkillDirectoryHasher.hash(directory: claudeCopy)
+        let service = service()
+        await service.setCompanionLinkStep { _, _, _ in
+            throw SkillError.writeOutsideAllowedRoots("forced by the test")
+        }
+
+        let outcomes = await service.syncCompanionSkills()
+
+        XCTAssertEqual(outcomes, [.init(directory: "vibe-bar", action: .installed)])
+        XCTAssertEqual(SkillFileSystem.kind(of: claudeCopy), .directory)
+        XCTAssertEqual(try SkillDirectoryHasher.hash(directory: claudeCopy), originalHash)
+        XCTAssertEqual(
+            try FileManager.default.contentsOfDirectory(atPath: home.appDirectory(.claude).path),
+            ["vibe-bar"],
+            "nothing is left aside"
+        )
+        let row = try await XCTUnwrapAsync(await service.skill(with: .local(directory: "vibe-bar")))
+        XCTAssertNil(row.apps[.claude])
+        // The backup describes the folder it holds, not the bundled skill.
+        let backups = service.listBackups()
+        XCTAssertEqual(backups.count, 1)
+        XCTAssertEqual(backups[0].skill?.contentHash, originalHash)
+        XCTAssertEqual(backups[0].skill?.description, "My own copy")
+        XCTAssertNil(backups[0].skill?.companion)
+    }
+
     // MARK: - Opt-out and checks
 
     func testUninstalledCompanionSkillStaysUninstalled() async throws {
@@ -217,6 +300,47 @@ final class CompanionSkillTests: XCTestCase {
 
         XCTAssertEqual(outcomes, [.init(directory: "vibe-bar", action: .optedOut)])
         XCTAssertEqual(SkillFileSystem.kind(of: home.ssot.appendingPathComponent("vibe-bar")), .missing)
+    }
+
+    func testRowLeftBehindByAFailedUninstallIsNotReinstalled() async throws {
+        await service().syncCompanionSkills()
+        let shared = home.ssot.appendingPathComponent("vibe-bar")
+        // The shared folder refuses the removal of its files, so the
+        // uninstall stops part-way and its row stays behind.
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: shared.path)
+        do {
+            try await service().uninstall(.local(directory: "vibe-bar"))
+            XCTFail("the removal was expected to fail")
+        } catch {}
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: shared.path)
+        let leftOver = await service().skill(with: .local(directory: "vibe-bar"))
+        XCTAssertNotNil(leftOver)
+        try writeBundled(version: "v2")
+
+        let outcomes = await service().syncCompanionSkills()
+
+        XCTAssertEqual(outcomes, [.init(directory: "vibe-bar", action: .optedOut)])
+        XCTAssertEqual(try skillText(at: shared), bundledText("v1"), "not updated either")
+
+        // Nor once its folder is gone.
+        try FileManager.default.removeItem(at: shared)
+        let again = await service().syncCompanionSkills()
+        XCTAssertEqual(again, [.init(directory: "vibe-bar", action: .optedOut)])
+        XCTAssertEqual(SkillFileSystem.kind(of: shared), .missing)
+    }
+
+    func testExplicitInstallEndsTheOptOut() async throws {
+        await service().syncCompanionSkills()
+        try await service().uninstall(.local(directory: "vibe-bar"))
+        let optedOut = await service().syncCompanionSkills()
+        XCTAssertEqual(optedOut, [.init(directory: "vibe-bar", action: .optedOut)])
+
+        try await service().installLocal(from: bundleRoot.appendingPathComponent("vibe-bar"), name: "vibe-bar")
+
+        let outcomes = await service().syncCompanionSkills()
+        XCTAssertNotEqual(outcomes, [.init(directory: "vibe-bar", action: .optedOut)])
+        let row = try await XCTUnwrapAsync(await service().skill(with: .local(directory: "vibe-bar")))
+        XCTAssertNotNil(row.companion)
     }
 
     func testUpdateCheckJudgesCompanionSkillsAgainstTheBundleWithoutTheNetwork() async throws {

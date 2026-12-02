@@ -1438,8 +1438,14 @@ capture against § 8 before committing it — a screenshot is source content.
   file — is left alone and logged. A newly owned companion skill is linked
   into Claude Code and AntiGravity only when their skills folder already
   exists; the harnesses that read `~/.agents/skills` need nothing, and
-  native switches are never written. Uninstalling a companion skill on the
-  page records it in `companionOptOuts` and the sync leaves it uninstalled.
+  native switches are never written. Nothing is read, backed up or written
+  while a folder between the home directory and the target is a link
+  (a linked `~/.agents` or `~/.claude` is left alone), and a same-name
+  harness folder is backed up as itself, moved aside and put back if the
+  link cannot be made. Uninstalling a companion skill records it in
+  `companionOptOuts` before anything moves (after any running sync
+  finishes); the sync then leaves it alone whatever its row state, and only
+  an explicit user install or update ends the opt-out.
   Update checks judge companion rows against the bundle with no request.
 - **The resource Library manages selected MCP entries and global instruction
   files through `AgentLibraryService`.** Its MCP write targets are

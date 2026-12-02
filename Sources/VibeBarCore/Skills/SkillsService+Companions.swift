@@ -53,7 +53,15 @@ public struct CompanionSkillSyncOutcome: Sendable, Hashable {
 ///
 /// Writes stay inside the Skills manager's allowlist and go through the same
 /// helpers as every other install; native harness switches are never
-/// touched, so a skill the user disabled in a harness stays disabled.
+/// touched, so a skill the user disabled in a harness stays disabled. No
+/// path is read, backed up or written while one of its folders below the
+/// home directory is a link (`hasNoLinkedAncestors`): the allowlist is
+/// lexical, and a linked `~/.agents` would carry every write elsewhere.
+///
+/// **Opt-out.** Uninstalling a companion skill records it before anything
+/// moves, waits for a running sync, and wins over every row state: the
+/// sync never reinstalls or updates it, and only an explicit user install
+/// or update ends the opt-out.
 extension SkillsService {
     /// The companion skills this build ships.
     func bundledCompanionSkills() -> [BundledCompanionSkill] {
@@ -66,8 +74,18 @@ extension SkillsService {
     /// Installs or updates every bundled companion skill. Cheap when nothing
     /// changed: two small directory hashes per skill and one registry read.
     /// Never throws; a failure is logged and reported for that skill only.
+    /// A second call while one runs joins it.
     @discardableResult
     public func syncCompanionSkills() async -> [CompanionSkillSyncOutcome] {
+        if let running = companionSyncTask { return await running.value }
+        let task = Task { await self.runCompanionSync() }
+        companionSyncTask = task
+        let outcomes = await task.value
+        if companionSyncTask == task { companionSyncTask = nil }
+        return outcomes
+    }
+
+    private func runCompanionSync() async -> [CompanionSkillSyncOutcome] {
         var outcomes: [CompanionSkillSyncOutcome] = []
         var states: [SkillUpdateState] = []
         for bundled in bundledCompanionSkills() {
@@ -106,12 +124,22 @@ extension SkillsService {
         }
         let bundledHash = try SkillDirectoryHasher.hash(directory: bundled.source)
         let bundledName = Self.frontmatterName(of: bundled.source) ?? directory
+        // The user's uninstall wins over every row state: no row, a row left
+        // behind by an uninstall that failed part-way, a row whose folder is
+        // gone.
+        if await isCompanionOptedOut(directory) { return (.optedOut, nil) }
         let ssot = ssotDirectory(for: directory)
+        // `~/.agents` or `~/.agents/skills` being a link elsewhere would make
+        // every write below land outside the allowlist, which is checked
+        // lexically. Nothing is read, backed up or written through one.
+        guard Self.hasNoLinkedAncestors(ssot, homeDirectory: homeDirectory) else {
+            SafeLog.warn("Companion skill \(directory): the shared skills folder is reached through a link; left alone.")
+            return (.leftAlone, nil)
+        }
         let kind = SkillFileSystem.kind(of: ssot)
         let row = await store.skill(directory: directory)
 
         guard let row else {
-            if await store.companionOptOuts().contains(directory) { return (.optedOut, nil) }
             switch kind {
             case .missing:
                 let skill = try await writeCompanion(bundled, over: nil, bundledName: bundledName, migrating: false)
@@ -183,6 +211,9 @@ extension SkillsService {
         let bundledHash = try SkillDirectoryHasher.hash(directory: bundled.source)
         let bundledName = Self.frontmatterName(of: bundled.source) ?? existing.directory
         let ssot = ssotDirectory(for: existing.directory)
+        guard Self.hasNoLinkedAncestors(ssot, homeDirectory: homeDirectory) else {
+            throw SkillError.writeOutsideAllowedRoots(ssot.path)
+        }
         switch SkillFileSystem.kind(of: ssot) {
         case .directory:
             if !overwritingLocalChanges {
@@ -196,7 +227,13 @@ extension SkillsService {
         case .symlink, .regularFile, .other:
             throw SkillError.sourceNotADirectory(existing.directory)
         }
-        let skill = try await writeCompanion(bundled, over: existing, bundledName: bundledName, migrating: true)
+        let skill = try await writeCompanion(
+            bundled,
+            over: existing,
+            bundledName: bundledName,
+            migrating: true,
+            explicitUserAction: true
+        )
         if let state = companionState(skill, local: skill.companion?.contentHash, remote: bundledHash) {
             publishCompanionStates([state])
         }
@@ -275,16 +312,23 @@ extension SkillsService {
         _ bundled: BundledCompanionSkill,
         over existing: Skill?,
         bundledName: String,
-        migrating: Bool
+        migrating: Bool,
+        explicitUserAction: Bool = false
     ) async throws -> Skill {
         let directory = bundled.directory
         let ssotRoot = SkillAppCatalog.ssotDirectory(homeDirectory: homeDirectory)
         let destination = ssotDirectory(for: directory)
         guard
             SkillAppCatalog.isPath(destination, under: ssotRoot),
-            SkillAppCatalog.isWriteAllowed(destination, homeDirectory: homeDirectory)
+            SkillAppCatalog.isWriteAllowed(destination, homeDirectory: homeDirectory),
+            Self.hasNoLinkedAncestors(destination, homeDirectory: homeDirectory)
         else {
             throw SkillError.writeOutsideAllowedRoots(destination.path)
+        }
+        // Checked again here, with no suspension before the files move: an
+        // uninstall that decided while this sync was waiting wins.
+        if !explicitUserAction, pendingCompanionOptOuts.contains(directory) {
+            throw SkillError.notInstalled(.local(directory: directory))
         }
         let kind = SkillFileSystem.kind(of: destination)
         guard kind == .directory || kind == .missing else {
@@ -331,6 +375,10 @@ extension SkillsService {
         // refreshed keeps its old record and is logged.
         for (app, materialization) in skill.apps where app.supportsProjection && materialization.method == .copy {
             do {
+                try SkillFileSystem.validateDirectoryAncestors(
+                    engine.destination(for: directory, app: app),
+                    homeDirectory: homeDirectory
+                )
                 skill.apps[app] = try engine.materialize(
                     skillDirectoryName: directory,
                     into: app,
@@ -347,7 +395,12 @@ extension SkillsService {
             projectCompanion(&skill)
         }
         try await store.upsert(skill)
-        try? await store.removeCompanionOptOut(directory)
+        // Only the user's own update brings an opted-out skill back under
+        // management; the launch sync never clears an opt-out.
+        if explicitUserAction {
+            pendingCompanionOptOuts.remove(directory)
+            try? await store.removeCompanionOptOut(directory)
+        }
         return skill
     }
 
@@ -365,38 +418,123 @@ extension SkillsService {
         for app in SkillAppTarget.managedHarnesses
         where app.supportsProjection && !app.discoversSharedSkillRoot && skill.apps[app] == nil {
             let appRoot = SkillAppCatalog.skillsDirectory(for: app, homeDirectory: homeDirectory)
-            guard SkillFileSystem.kind(of: appRoot) == .directory else { continue }
+            let target = engine.destination(for: directory, app: app)
+            // A harness folder reached through a link (`~/.claude` kept in a
+            // dotfiles checkout, say) is written through by nothing here.
+            guard
+                SkillFileSystem.kind(of: appRoot) == .directory,
+                Self.hasNoLinkedAncestors(target, homeDirectory: homeDirectory)
+            else { continue }
             if let adopted = engine.adoptionState(skillDirectoryName: directory, app: app) {
                 skill.apps[app] = adopted
                 continue
             }
-            let target = engine.destination(for: directory, app: app)
-            do {
-                switch SkillFileSystem.kind(of: target) {
-                case .missing:
-                    break
-                case .directory:
-                    guard
-                        Self.frontmatterName(of: target) == skill.name,
-                        SkillAppCatalog.isWriteAllowed(target, homeDirectory: homeDirectory)
-                    else {
-                        SafeLog.info("Companion skill \(directory): left \(app.rawValue)'s own folder alone.")
-                        continue
-                    }
-                    try SkillFileSystem.validateDirectoryAncestors(target, homeDirectory: homeDirectory)
-                    try backups.createBackup(ofCopy: target, app: app, skill: skill)
-                    try FileManager.default.removeItem(at: target)
-                case .symlink, .regularFile, .other:
-                    // A link elsewhere (adoptionState above took one into the
-                    // shared copy) or a file: not Vibe Bar's.
-                    SafeLog.info("Companion skill \(directory): left \(app.rawValue)'s entry alone.")
+            switch SkillFileSystem.kind(of: target) {
+            case .missing:
+                do {
+                    skill.apps[app] = try companionLinkStep(engine, directory, app)
+                } catch {
+                    SafeLog.warn("Companion skill \(directory): not linked into \(app.rawValue).")
+                }
+            case .directory:
+                guard
+                    Self.frontmatterName(of: target) == skill.name,
+                    SkillAppCatalog.isWriteAllowed(target, homeDirectory: homeDirectory)
+                else {
+                    SafeLog.info("Companion skill \(directory): left \(app.rawValue)'s own folder alone.")
                     continue
                 }
-                skill.apps[app] = try engine.materialize(skillDirectoryName: directory, into: app, method: .symlink)
-            } catch {
-                SafeLog.warn("Companion skill \(directory): not linked into \(app.rawValue).")
+                if let materialization = replaceSameNameCopy(at: target, app: app, directory: directory) {
+                    skill.apps[app] = materialization
+                }
+            case .symlink, .regularFile, .other:
+                // A link elsewhere (adoptionState above took one into the
+                // shared copy) or a file: not Vibe Bar's.
+                SafeLog.info("Companion skill \(directory): left \(app.rawValue)'s entry alone.")
             }
         }
+    }
+
+    /// Takes over a harness folder's own copy of this very skill: backed up
+    /// as the folder it is (its own name and hash), moved aside within the
+    /// same folder, then replaced by a link. If the link cannot be made the
+    /// folder is moved back, so a failure leaves it exactly where it was.
+    private func replaceSameNameCopy(at target: URL, app: SkillAppTarget, directory: String) -> SkillMaterialization? {
+        let aside = target.deletingLastPathComponent()
+            .appendingPathComponent(".\(directory).vibebar-replaced-\(UUID().uuidString)", isDirectory: true)
+        do {
+            var previous = Skill(
+                id: .local(directory: directory),
+                name: Self.frontmatterName(of: target) ?? directory,
+                directory: directory,
+                installedAt: now()
+            )
+            previous.description = SkillFrontmatterParser.parse(
+                contentsOf: target.appendingPathComponent("SKILL.md")
+            ).description
+            previous.contentHash = try? SkillDirectoryHasher.hash(directory: target)
+            try backups.createBackup(ofCopy: target, app: app, skill: previous)
+            try FileManager.default.moveItem(at: target, to: aside)
+        } catch {
+            SafeLog.warn("Companion skill \(directory): \(app.rawValue)'s own folder could not be backed up; left alone.")
+            return nil
+        }
+        do {
+            let materialization = try companionLinkStep(engine, directory, app)
+            try? FileManager.default.removeItem(at: aside)
+            return materialization
+        } catch {
+            // Put the folder back. A link the failed step may have left is
+            // removed first, and only if it is a link.
+            if SkillFileSystem.kind(of: target) == .symlink { try? FileManager.default.removeItem(at: target) }
+            if SkillFileSystem.kind(of: target) == .missing {
+                try? FileManager.default.moveItem(at: aside, to: target)
+            }
+            SafeLog.warn("Companion skill \(directory): not linked into \(app.rawValue); its own folder was kept.")
+            return nil
+        }
+    }
+
+    /// Whether every existing folder between the home directory and `url`
+    /// (exclusive) is a real directory. A missing one is fine — it will be
+    /// created, one component at a time — but a link, or anything that is not
+    /// a directory, means a write would land somewhere the lexical allowlist
+    /// never saw.
+    static func hasNoLinkedAncestors(_ url: URL, homeDirectory: String) -> Bool {
+        let home = URL(fileURLWithPath: homeDirectory).standardizedFileURL
+        var parent = url.standardizedFileURL.deletingLastPathComponent()
+        guard SkillAppCatalog.isPath(parent, under: home) else { return false }
+        while parent.path != home.path {
+            switch SkillFileSystem.kind(of: parent) {
+            case .directory, .missing: break
+            case .symlink, .regularFile, .other: return false
+            }
+            parent.deleteLastPathComponent()
+        }
+        return true
+    }
+
+    /// The user installed a skill under a companion skill's name by hand
+    /// (any source): that is the explicit request that ends an opt-out, and
+    /// the next launch manages it again.
+    func clearCompanionOptOutAfterUserInstall(_ directory: String) async {
+        guard CompanionSkillCatalog.directoryNames.contains(directory) || pendingCompanionOptOuts.contains(directory)
+        else { return }
+        pendingCompanionOptOuts.remove(directory)
+        try? await store.removeCompanionOptOut(directory)
+    }
+
+    func isCompanionOptedOut(_ directory: String) async -> Bool {
+        if pendingCompanionOptOuts.contains(directory) { return true }
+        return await store.companionOptOuts().contains(directory)
+    }
+
+    /// Test seam: replaces the step that links a companion skill into a
+    /// harness folder.
+    func setCompanionLinkStep(
+        _ step: @escaping @Sendable (SkillSyncEngine, String, SkillAppTarget) throws -> SkillMaterialization
+    ) {
+        companionLinkStep = step
     }
 
     static func frontmatterName(of directory: URL) -> String? {

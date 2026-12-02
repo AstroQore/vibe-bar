@@ -321,6 +321,7 @@ extension SkillsService {
             disableUnselected: true
         )
         try await store.upsert(skill)
+        await clearCompanionOptOutAfterUserInstall(skill.directory)
         return skill
     }
 
@@ -421,6 +422,7 @@ extension SkillsService {
             disableUnselected: true
         )
         try await store.upsert(skill)
+        await clearCompanionOptOutAfterUserInstall(skill.directory)
         return skill
     }
 
