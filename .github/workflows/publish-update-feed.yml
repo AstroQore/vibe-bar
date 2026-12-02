@@ -42,13 +42,20 @@ jobs:
           manifest="$feed_dir/releases.tsv"
           listed_json="$feed_dir/releases-listed.json"
           trigger_json="$feed_dir/release-trigger.json"
-          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$listed_json"
-          # The list endpoint can lag a just-published release by many
-          # minutes (v1.10.4-dev.112 was missing from it 30 minutes after
-          # publishing), while the by-tag endpoint is current at once.
-          # Merge the triggering release in, preferring the by-tag copy.
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TRIGGER_TAG" > "$trigger_json"
-          jq -s '.[1] as $t | [$t] + [.[0][] | select(.id != $t.id)]' \
+          # REST `GET /releases` can lag a just-published release by an
+          # hour (v1.10.4-dev.112 was missing from it ~60 minutes after
+          # publishing) while GraphQL, which `gh release list` uses, was
+          # current at once. List both channels from GraphQL so neither
+          # head is read from a stale list, then merge in the triggering
+          # release by tag as well, preferring that copy.
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 \
+            --json tagName,isDraft,isPrerelease,publishedAt \
+            --jq 'map({tag_name: .tagName, draft: .isDraft,
+                       prerelease: .isPrerelease, published_at: .publishedAt})' \
+            > "$listed_json"
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TRIGGER_TAG" \
+            --jq '{tag_name, draft, prerelease, published_at}' > "$trigger_json"
+          jq -s '.[1] as $t | [$t] + [.[0][] | select(.tag_name != $t.tag_name)]' \
             "$listed_json" "$trigger_json" > "$releases_json"
 
           main_tag="$(
