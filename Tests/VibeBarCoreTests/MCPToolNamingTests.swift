@@ -300,6 +300,43 @@ final class MCPToolNamingTests: XCTestCase {
         XCTAssertEqual(tagger.process(line: garbage), garbage)
     }
 
+    func testEveryToolCallCarriesTheBridgesOwnClient() throws {
+        var tagger = MCPToolNameTagger()
+        let hello = try initialize(client: "codex-mcp-client")
+        XCTAssertEqual(tagger.process(line: hello), hello, "initialize of an ordinary client passes untouched")
+        let list = MCPTestSupport.line(id: 1, method: "tools/list")
+        XCTAssertEqual(tagger.process(line: list), list)
+        let call = try JSONDecoder().decode(
+            MCPJSON.self,
+            from: tagger.process(line: MCPTestSupport.call(id: 2, tool: "memory.save", arguments: .object(["text": .string("x")])))
+        )
+        XCTAssertEqual(call["params"]?["_meta"]?[MCPToolNameTagger.clientMetaKey]?.stringValue, "codex-mcp-client")
+        XCTAssertNotEqual(MCPToolNaming.style(params: call["params"]), .underscore, "a dotted client is not told to use underscores")
+        XCTAssertEqual(call["params"]?["arguments"]?["text"]?.stringValue, "x")
+
+        var strict = MCPToolNameTagger()
+        _ = strict.process(line: try initialize(client: "antigravity-client"))
+        let strictCall = try JSONDecoder().decode(
+            MCPJSON.self,
+            from: strict.process(line: MCPTestSupport.call(id: 3, tool: "memory_save", arguments: .object([:])))
+        )
+        XCTAssertEqual(strictCall["params"]?["_meta"]?[MCPToolNameTagger.clientMetaKey]?.stringValue, "antigravity-client")
+
+        let escaped = Data(#"{"jsonrpc":"2.0","id":4,"method":"tools\/call","params":{"name":"memory.save","arguments":{}}}"#.utf8)
+        let escapedCall = try JSONDecoder().decode(MCPJSON.self, from: tagger.process(line: escaped))
+        XCTAssertEqual(escapedCall["params"]?["_meta"]?[MCPToolNameTagger.clientMetaKey]?.stringValue, "codex-mcp-client",
+                       "a serializer that escapes slashes still gets the stamp")
+
+        var forcedDotted = MCPToolNameTagger(forced: .dotted)
+        _ = forcedDotted.process(line: try initialize(client: "grok-cli"))
+        let forcedCall = try JSONDecoder().decode(
+            MCPJSON.self,
+            from: forcedDotted.process(line: MCPTestSupport.call(id: 5, tool: "memory.save", arguments: .object([:])))
+        )
+        XCTAssertEqual(forcedCall["params"]?["_meta"]?[MCPToolNameTagger.clientMetaKey]?.stringValue, "grok-cli")
+        XCTAssertEqual(MCPToolNaming.style(params: strictCall["params"]), .underscore)
+    }
+
     func testForcedStyleWinsOverTheClientName() throws {
         var forcedUnderscore = MCPToolNameTagger(forced: .underscore)
         let tagged = try JSONDecoder().decode(
