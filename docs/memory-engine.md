@@ -239,7 +239,8 @@ English or both) is cut into terms (`MemoryQueryAnalyzer`):
 - CJK runs are cut at function characters (的 了 是 在 和 与 及 或 把 被 给 我 你
   他 她 它 们 这 那 吗 呢 吧 啊 也 都 就 还 要 会 能 让 为 对 从 到 并 而 但 又 很 再 等 不 没 …)
   and filler words (怎么 什么 为什么 为啥 一下 看看 看下 一个 这个 那个 是否 有没有
-  现在 然后 还是 可以 需要 我们 你们 检查 确认 …), except inside a protected word
+  现在 然后 还是 可以 需要 我们 你们 检查 确认 …, and time deixis: 今日 今天 昨天
+  明天 刚刚 今晚 …; not week, month or year words, which prefix 周报/月报/年报), except inside a protected word
   that contains one of them (会话 对话 功能 性能 并发 其他 重要 存在 …). The three
   lists are reviewed constants in `MemoryQueryAnalysis.swift`. A segment of two
   or three characters is one term; a longer one becomes its overlapping bigrams
@@ -318,7 +319,16 @@ that matched only something generic.
 informative concepts (one, when the query has only one any note contains)
 covering at least a fifth of the query, or one informative concept in its
 names covering at least a third; and its score is at least 0.35 of the best
-relevant note's. `memory.context`'s task section admits only relevant notes,
+relevant note's. A common term counts as a concept here only when it is in
+the note's names and an informative term matched too (`grok` in the title of
+the Grok note of a vault full of Grok notes). A note whose informative
+matches are all in its body (none in its names or a heading) must also match
+more than half of the concepts the task names — common words and words no
+note holds included — so a long note that mentions a city and an office in
+passing is not about a four-concept task. A note of more than 12 chunks (a
+harness memory dump, a long log) is measured by its best single chunk plus
+its names, warm and cold alike, so terms scattered over unrelated sections do
+not add up. `memory.context`'s task section admits only relevant notes,
 at most 6, and uses a relative floor of 0.25 instead of 0.35 (its own-project
 boost would otherwise push shared hubs under the bar); a hub that passes the
 term test through its names is never cut by the relative floor. A note of a
@@ -357,7 +367,7 @@ Outside a checkout only the cwd's own folder counts, so a scratch folder under
 a parent named like a hub (`…/Codex/2026-12-01/task`) maps to nothing. A cwd
 that maps to a project hub always shows that hub's state block: a block longer
 than the section's share (a quarter of `maxChars`) is cut at a line with a
-pointer to the hub rather than left out. In its task section, notes of that
+pointer rather than left out. In its task section, notes of that
 project (the hub, a note scoped to it, or one linking it in `entities`) are
 scored up (×2), and notes or hubs scoped to another project down (×0.5) — a
 project whose slug extends the cwd's (`xiaoq-session-visibility` under
@@ -366,6 +376,20 @@ project whose slug extends the cwd's (`xiaoq-session-visibility` under
 They all still pass the floor first. Open workstreams are the hub's own;
 without a hub, only workstreams relevant to the task by the same floor (none
 without a task).
+
+`memory.context` is sized for harnesses that pass small budgets: a
+`maxChars` under 2,400 is raised to 2,400 and the answer says so once; the
+default stays 3,000 and the tool tells agents to omit it. Its text items
+carry the note id (what `memory.read` takes) but not the `obsidian://` link
+(JSON keeps it), and an item cut short ends in one short pointer to
+`memory.read`. An item that does not fit is shown as a one-line headline
+(title · kind · scope trust · id · matched terms) before it is left out, and
+an item with nothing but headings is always a headline. The user hub's title
+list stands in only when there are no preference notes to show, and a
+preference is never only a heading: its first paragraph is cut at a sentence
+instead. "No memory for this task yet." is never said when relevant items
+did not fit; the answer then says how many and to omit `maxChars` or use
+`memory.search`.
 
 Every result line carries a trust tag the agent can act on:
 `[verified 2026-11-20]`, `[unverified]`, `[volatile · verified 2026-09-01 ·
@@ -439,7 +463,7 @@ on by default; a vault is only ever bound by the user.
 
 | Tool | Does |
 | --- | --- |
-| `memory.context` | `{cwd?, task?, maxChars?}` → one brief for the start of a task: the user's standing preferences, the project hub's state block, open workstreams, and up to 6 notes relevant to `task` past the relevance floor (§ 6), each listing the terms it matched; when none passes, a notice suggests `memory.search` with 2–4 specific keywords. Pass `task` as a short phrase with its key nouns. Default 3,000 characters. A preference note enters whole (not its first chunk), sharing the section's budget; a longer one is cut at a paragraph and points to the note. |
+| `memory.context` | `{cwd?, task?, maxChars?}` → one brief for the start of a task: the user's standing preferences, the project hub's state block, open workstreams, and up to 6 notes relevant to `task` past the relevance floor (§ 6), each listing the terms it matched; when none passes, a notice suggests `memory.search` with 2–4 specific keywords. Pass `task` as a short phrase with its key nouns. Default 3,000 characters; a smaller `maxChars` is raised to 2,400 (say so once). Items carry an id, no link; one that does not fit is a one-line headline. A preference note enters whole (not its first chunk), sharing the section's budget; a longer one is cut at a paragraph (or its first paragraph at a sentence) with a pointer. |
 | `memory.search` | `{query, scope?, kind?, project?, includeCold?, limit?, maxChars?}` → chunks ranked by coverage of the query's terms (§ 6) with note id, title, trust tag, an `obsidian://` link and the terms each matched. Best with 2–4 specific keywords. `scope` is a note scope, a domain (`company`, searched alone) or an excluded domain (`-company`); without a domain in `scope`, segregated domains are left out (§ 7). Without `includeCold`, up to 3 `[archive · …]` notes are added when few warm notes pass the floor; `includeCold: true` mixes cold folders in, `false` turns that off. |
 | `memory.read` | `{id, section?, maxChars?}` → one note or one of its sections. |
 | `memory.save` | `{text, title?, kind?, project?, evidence?, source?, why?, scope?, cwd?, tags?, entities?, aliases?}` → runs the write pipeline (§ 9). `tags` (a leading `#` dropped, spaces as `-`), `entities` (slugs of existing, current hubs in the note's own domain, written as `"[[slug]]"` after the scope's hub; an unknown, ambiguous, retired or other-domain hub refuses the call — no hub is created) and `aliases` are trimmed, deduplicated case-insensitively and capped at 8 each, and go into the new note's front matter only (a merge into an existing note leaves its names alone; a hub created with `kind: "hub"` takes them too). Answers with what it did: created, merged into an existing note's evidence, recorded as superseding, or held as a candidate, and why. With `kind: "hub"` it creates a hub instead (§ 4): `project` is required, `scope` may only be a domain or `project:<slug>`, and an existing note with the hub's basename refuses it. |

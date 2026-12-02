@@ -63,8 +63,9 @@ final class MemoryReviewFollowUpTests: XCTestCase {
         let entry = try XCTUnwrap(context.sections.flatMap(\.items).first { $0.id == V.ulid(1) })
         XCTAssertTrue(entry.text.contains(paragraphs[0]))
         XCTAssertFalse(entry.text.contains(paragraphs[11]))
-        XCTAssertTrue(entry.text.contains("Continues in [[rules]] (\(V.ulid(1)))"), entry.text)
-        XCTAssertLessThanOrEqual(MemoryFormatting.text(context).count, 2_000 + 200)
+        XCTAssertTrue(entry.text.hasSuffix(MemoryEngine.contextPointer), entry.text)
+        // 2 000 is under the context floor, so the brief's budget is the floor.
+        XCTAssertLessThanOrEqual(MemoryFormatting.text(context).count, MemoryEngine.contextMinimumMaxChars + 200)
     }
 
     // MARK: 3 — a pinned user hub enters the brief

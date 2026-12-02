@@ -294,13 +294,14 @@ extension MemoryEngine {
     }
 
     /// A note's whole body as `pinnedParagraphs` gives it, within
-    /// `maxChars`: whole paragraphs while they fit, then `continuation`.
+    /// `maxChars`: whole paragraphs while they fit, then `continuation` (or
+    /// `pointer`).
     /// `nil` when not even the first paragraph fits.
-    func wholeBody(_ record: MemoryNoteRecord, maxChars: Int) -> String? {
+    func wholeBody(_ record: MemoryNoteRecord, maxChars: Int, pointer custom: String? = nil) -> String? {
         let paragraphs = pinnedParagraphs(record)
         let whole = paragraphs.joined(separator: "\n\n")
         if whole.count <= maxChars { return whole }
-        let pointer = continuation(record)
+        let pointer = custom ?? continuation(record)
         var kept: [String] = []
         for paragraph in paragraphs {
             guard (kept + [paragraph]).joined(separator: "\n\n").count + pointer.count <= maxChars else { break }

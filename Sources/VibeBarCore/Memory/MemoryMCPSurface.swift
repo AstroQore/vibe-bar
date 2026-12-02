@@ -68,6 +68,14 @@ public final class MemoryMCPSurface: @unchecked Sendable {
         MCPToolCatalog.integer("Character budget for the answer. Results are never cut mid-chunk.", minimum: 200, maximum: 40_000)
     }
 
+    private static var contextMaxChars: MCPJSON {
+        MCPToolCatalog.integer(
+            "Omit it: the default (\(MemoryEngine.contextDefaultMaxChars)) is sized for a start-of-task brief. "
+                + "Values below \(MemoryEngine.contextMinimumMaxChars) are raised to it.",
+            minimum: 200, maximum: 40_000
+        )
+    }
+
     private static var scope: MCPJSON {
         MCPToolCatalog.string("A segregated domain such as 'company' to search only it, '-company' to leave it out, or a note scope ('global', 'project:<slug>').")
     }
@@ -99,14 +107,14 @@ public final class MemoryMCPSurface: @unchecked Sendable {
         description: """
             Call once at the start of a task. Returns standing preferences, the cwd project hub's state, \
             open workstreams and up to 6 notes covering the task's key terms (no model needed). The task \
-            section may be empty; then use memory.search with 2–4 specific keywords. Items carry a trust tag, \
-            id, obsidian:// link and the terms they matched; [archive · …] items are older cold-folder \
-            material shown only when warm notes are few.
+            section may be empty; then use memory.search with 2–4 specific keywords. Omit maxChars. Items \
+            carry a trust tag, an id for memory.read and the terms they matched; [archive · …] items are \
+            older cold-folder material shown only when warm notes are few.
             """,
         inputSchema: MCPToolCatalog.object(properties: [
             "cwd": MCPToolCatalog.string("Absolute working directory; selects the project hub."),
             "task": MCPToolCatalog.string("What you are about to do: a short phrase with the key nouns (names, components, error words), any language."),
-            "maxChars": maxChars,
+            "maxChars": contextMaxChars,
             "format": format
         ])
     )
@@ -344,7 +352,7 @@ public final class MemoryMCPSurface: @unchecked Sendable {
             let result = await engine.context(
                 cwd: try arguments.optionalString("cwd"),
                 task: try arguments.optionalString("task"),
-                maxChars: try arguments.optionalInt("maxChars", minimum: 200, maximum: 40_000) ?? 3_000
+                maxChars: try arguments.optionalInt("maxChars", minimum: 200, maximum: 40_000) ?? MemoryEngine.contextDefaultMaxChars
             )
             return try Self.answer(result, json: json, text: MemoryFormatting.text(result))
         case "memory.search":
