@@ -177,6 +177,9 @@ struct MemoryTermCoverage: Sendable, Equatable {
     var matchedConcepts = 0
     /// The concepts (in words) the query names (`MemoryTermStatistics.queryWords`).
     var queryConcepts = 0
+    /// For a note measured by its best chunk (`proximityChunkThreshold`):
+    /// that chunk's ordinal, shown as the note's excerpt.
+    var chunkOrdinal: Int?
 
     /// What a body-only note must match: more than
     /// `bodyOnlyMinimumConceptShare` of the query's concepts, and at least
@@ -433,12 +436,13 @@ extension MemoryEngine {
         if chunks.count > MemoryRetrievalOptions.proximityChunkThreshold {
             var best: MemoryTermCoverage?
             for chunk in chunks {
-                let measured = Self.coverage(
+                var measured = Self.coverage(
                     fields: MatchFields(
                         names: names, headings: Array(chunk.heading.lowercased().utf8), body: Array(chunk.text.lowercased().utf8)
                     ),
                     statistics: statistics
                 )
+                measured.chunkOrdinal = chunk.ordinal
                 guard let current = best else { best = measured; continue }
                 // A chunk that passes the relevance floor wins over one that
                 // matches more terms but fails it (body-only, say).
@@ -602,8 +606,13 @@ extension MemoryEngine {
             }
             return (chunk, score)
         }
-        let ordered = scored.sorted { ($0.1, -$0.0.ordinal) > ($1.1, -$1.0.ordinal) }
-        guard let first = ordered.first, first.1 > 0 else { return [chunks[0]] }
+        // The chunk that qualified a long note leads, so the excerpt shows
+        // the section the relevance floor measured.
+        let qualified = coverage.chunkOrdinal
+        let ordered = scored.sorted {
+            ($0.0.ordinal == qualified ? 1 : 0, $0.1, -$0.0.ordinal) > ($1.0.ordinal == qualified ? 1 : 0, $1.1, -$1.0.ordinal)
+        }
+        guard let first = ordered.first, first.1 > 0 || first.0.ordinal == qualified else { return [chunks[0]] }
         return [first.0] + ordered.dropFirst().filter { $0.1 > 0 }.prefix(max(0, count - 1)).map(\.0)
     }
 

@@ -197,6 +197,8 @@ final class MemoryContextBudgetTests: XCTestCase {
         let engine = try await ready(vault)
         let result = await engine.context(cwd: cwd, task: "zephyrton quokka marimba tundra glacier falcon")
         XCTAssertEqual(relevantPaths(result), ["notes/2026/shift-log.md"], "the passing chunk is chosen")
+        let item = try XCTUnwrap(result.sections.first { $0.title == "Relevant to the task" }?.items.first)
+        XCTAssertEqual(item.heading.components(separatedBy: " › ").last, "Tundra handover", "the excerpt is the qualifying chunk")
     }
 
     func testACommonWordInTheNoteNamesCountsOnceAnInformativeTermMatched() async throws {
