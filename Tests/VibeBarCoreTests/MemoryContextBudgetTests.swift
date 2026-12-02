@@ -201,6 +201,21 @@ final class MemoryContextBudgetTests: XCTestCase {
         XCTAssertEqual(item.heading.components(separatedBy: " › ").last, "Tundra handover", "the excerpt is the qualifying chunk")
     }
 
+    func testAParentHeadingDoesNotAnchorEveryChildOfALargeNote() async throws {
+        let vault = try V()
+        let filler = String(repeating: "Routine maintenance log line without anything notable. ", count: 6)
+        let threads = (1...20).map { index -> String in
+            let word = index == 7 ? " The zephyrton came up here." : ""
+            return "### Thread \(index)\n\n\(filler)\(word)\n"
+        }
+        let body = "# Shift log\n\n## Tundra\n\n" + threads.joined(separator: "\n")
+        XCTAssertGreaterThan(MemoryMarkdown.chunks(body: body).count, MemoryRetrievalOptions.proximityChunkThreshold)
+        try vault.write("notes/2026/shift-log.md", V.note(id: V.ulid(1), title: "Shift log", kind: "reference", body: body))
+        let engine = try await ready(vault)
+        let result = await engine.context(cwd: cwd, task: "zephyrton quokka marimba tundra glacier falcon")
+        XCTAssertEqual(relevantPaths(result), [], "the parent heading 'Tundra' does not count as a heading match in Thread 7")
+    }
+
     func testACommonWordInTheNoteNamesCountsOnceAnInformativeTermMatched() async throws {
         let vault = try V()
         // `grokk` is in every note: common, so on its own it cannot make a
@@ -227,7 +242,9 @@ final class MemoryContextBudgetTests: XCTestCase {
         XCTAssertEqual(terms("今日猫照片"), ["猫照片"])
         XCTAssertFalse(terms("飞书 深圳 Office 群 今日猫照片").contains("今日"))
         XCTAssertEqual(terms("今天的日报"), ["日报"])
-        XCTAssertEqual(terms("昨天 明天 刚刚 现在 本周 今晚"), [], "time words alone are no query")
+        XCTAssertEqual(terms("昨天 明天 刚刚 现在 今晚"), [], "time words alone are no query")
+        XCTAssertFalse(terms("本周报").isEmpty, "a week word does not swallow 周报")
+        XCTAssertFalse(terms("本月报").isEmpty, "a month word does not swallow 月报")
         XCTAssertEqual(terms("会话今天中断"), ["会话", "中断"], "protected words still hold")
     }
 }

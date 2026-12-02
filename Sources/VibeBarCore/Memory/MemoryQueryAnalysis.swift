@@ -104,8 +104,10 @@ enum MemoryQueryAnalyzer {
         "这样", "那样", "这里", "那里", "里面", "一起", "一直", "其实", "比如", "以及", "或者", "并且",
         "而且", "然而", "麻烦", "告诉", "知道", "觉得", "好像", "似乎", "目前", "当前", "相关",
         // Time deixis: says when the task is asked, not what it is about.
-        "今日", "今天", "昨天", "昨日", "明天", "明日", "刚刚", "刚才", "今晚", "今早", "今年", "本周",
-        "这周", "上周", "下周", "本月", "这个月", "上个月", "下个月"
+        // Only words that do not start a common word (本周报, 本月报, 今年报
+        // and 明日方舟 would lose 周报, 月报, 年报, 明日), since fillers
+        // match as prefixes inside a CJK run.
+        "今日", "今天", "昨天", "明天", "刚刚", "刚才", "今晚", "今早"
     ].sorted { $0.count > $1.count }
 
     /// Words that contain a function character and must not be cut there

@@ -240,7 +240,7 @@ English or both) is cut into terms (`MemoryQueryAnalyzer`):
   他 她 它 们 这 那 吗 呢 吧 啊 也 都 就 还 要 会 能 让 为 对 从 到 并 而 但 又 很 再 等 不 没 …)
   and filler words (怎么 什么 为什么 为啥 一下 看看 看下 一个 这个 那个 是否 有没有
   现在 然后 还是 可以 需要 我们 你们 检查 确认 …, and time deixis: 今日 今天 昨天
-  明天 刚刚 本周 今晚 …), except inside a protected word
+  明天 刚刚 今晚 …; not week, month or year words, which prefix 周报/月报/年报), except inside a protected word
   that contains one of them (会话 对话 功能 性能 并发 其他 重要 存在 …). The three
   lists are reviewed constants in `MemoryQueryAnalysis.swift`. A segment of two
   or three characters is one term; a longer one becomes its overlapping bigrams

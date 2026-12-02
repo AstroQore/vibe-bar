@@ -427,6 +427,11 @@ extension MemoryEngine {
             .joined(separator: "\n").lowercased()
     }
 
+    /// The last part of a chunk's heading breadcrumb (`A › B › C` → `C`).
+    static func leafHeading(_ heading: String) -> String {
+        heading.components(separatedBy: " › ").last ?? heading
+    }
+
     /// Exact coverage of one note (§ 6), from its record and chunks. A note
     /// of more than `proximityChunkThreshold` chunks is measured by its best
     /// single chunk (with its names), so terms must occur near each other.
@@ -438,7 +443,10 @@ extension MemoryEngine {
             for chunk in chunks {
                 var measured = Self.coverage(
                     fields: MatchFields(
-                        names: names, headings: Array(chunk.heading.lowercased().utf8), body: Array(chunk.text.lowercased().utf8)
+                        // The chunk's own heading, not its breadcrumb: a parent
+                        // heading would anchor every child section of a dump.
+                        names: names, headings: Array(Self.leafHeading(chunk.heading).lowercased().utf8),
+                        body: Array(chunk.text.lowercased().utf8)
                     ),
                     statistics: statistics
                 )
