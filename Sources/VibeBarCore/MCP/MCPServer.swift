@@ -297,7 +297,11 @@ public final class MCPServer: @unchecked Sendable {
         // dotted name, and the caller's spelling is restored on the way out.
         let name = MCPToolNaming.canonicalName(for: requested) ?? requested
         if let memory, MemoryMCPSurface.handles(name) {
-            return try await memory.call(name: name, rawArguments: params?["arguments"], clientName: memoryClientName())
+            // The bridge stamps its own client on the call; a direct socket
+            // client without it falls back to the one-client-only guess.
+            let stamped = params?["_meta"]?[MCPToolNameTagger.clientMetaKey]?.stringValue
+            return try await memory.call(name: name, rawArguments: params?["arguments"],
+                                         clientName: stamped ?? memoryClientName())
         }
         guard let tool = MCPToolCatalog.tool(named: name) else {
             throw MCPRPCError.invalidParams("Unknown tool '\(name)'.")
