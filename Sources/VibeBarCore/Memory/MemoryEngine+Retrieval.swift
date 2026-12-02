@@ -440,8 +440,10 @@ extension MemoryEngine {
                     statistics: statistics
                 )
                 guard let current = best else { best = measured; continue }
-                if (measured.informativeConcepts, measured.fraction, measured.score)
-                    > (current.informativeConcepts, current.fraction, current.score) {
+                // A chunk that passes the relevance floor wins over one that
+                // matches more terms but fails it (body-only, say).
+                if (measured.isRelevant ? 1 : 0, measured.informativeConcepts, measured.fraction, measured.score)
+                    > (current.isRelevant ? 1 : 0, current.informativeConcepts, current.fraction, current.score) {
                     best = measured
                 }
             }

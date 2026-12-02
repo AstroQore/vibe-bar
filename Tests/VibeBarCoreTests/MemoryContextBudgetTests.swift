@@ -179,6 +179,26 @@ final class MemoryContextBudgetTests: XCTestCase {
         }
     }
 
+    func testLargeNotePrefersTheChunkThatPassesTheFloor() async throws {
+        let vault = try V()
+        let filler = String(repeating: "Routine maintenance log line without anything notable. ", count: 6)
+        let sections = (1...20).map { index -> String in
+            switch index {
+            // More terms, all in the body: fails the body-only floor (3 of 6).
+            case 4: return "## Thread 4\n\n\(filler) The zephyrton quokka marimba came up here.\n"
+            // Fewer terms, one in a heading: passes.
+            case 12: return "## Tundra handover\n\n\(filler) The glacier checklist lives here.\n"
+            default: return "## Thread \(index)\n\n\(filler)\n"
+            }
+        }
+        let body = "# Shift log\n\n" + sections.joined(separator: "\n")
+        XCTAssertGreaterThan(MemoryMarkdown.chunks(body: body).count, MemoryRetrievalOptions.proximityChunkThreshold)
+        try vault.write("notes/2026/shift-log.md", V.note(id: V.ulid(1), title: "Shift log", kind: "reference", body: body))
+        let engine = try await ready(vault)
+        let result = await engine.context(cwd: cwd, task: "zephyrton quokka marimba tundra glacier falcon")
+        XCTAssertEqual(relevantPaths(result), ["notes/2026/shift-log.md"], "the passing chunk is chosen")
+    }
+
     func testACommonWordInTheNoteNamesCountsOnceAnInformativeTermMatched() async throws {
         let vault = try V()
         // `grokk` is in every note: common, so on its own it cannot make a
