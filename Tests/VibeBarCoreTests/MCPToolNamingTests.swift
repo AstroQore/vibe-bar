@@ -321,6 +321,19 @@ final class MCPToolNamingTests: XCTestCase {
             from: strict.process(line: MCPTestSupport.call(id: 3, tool: "memory_save", arguments: .object([:])))
         )
         XCTAssertEqual(strictCall["params"]?["_meta"]?[MCPToolNameTagger.clientMetaKey]?.stringValue, "antigravity-client")
+
+        let escaped = Data(#"{"jsonrpc":"2.0","id":4,"method":"tools\/call","params":{"name":"memory.save","arguments":{}}}"#.utf8)
+        let escapedCall = try JSONDecoder().decode(MCPJSON.self, from: tagger.process(line: escaped))
+        XCTAssertEqual(escapedCall["params"]?["_meta"]?[MCPToolNameTagger.clientMetaKey]?.stringValue, "codex-mcp-client",
+                       "a serializer that escapes slashes still gets the stamp")
+
+        var forcedDotted = MCPToolNameTagger(forced: .dotted)
+        _ = forcedDotted.process(line: try initialize(client: "grok-cli"))
+        let forcedCall = try JSONDecoder().decode(
+            MCPJSON.self,
+            from: forcedDotted.process(line: MCPTestSupport.call(id: 5, tool: "memory.save", arguments: .object([:])))
+        )
+        XCTAssertEqual(forcedCall["params"]?["_meta"]?[MCPToolNameTagger.clientMetaKey]?.stringValue, "grok-cli")
         XCTAssertEqual(MCPToolNaming.style(params: strictCall["params"]), .underscore)
     }
 

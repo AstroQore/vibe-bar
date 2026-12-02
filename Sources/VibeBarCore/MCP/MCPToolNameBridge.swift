@@ -36,7 +36,8 @@ public struct MCPToolNameTagger: Sendable {
             clientName = (name?.isEmpty ?? true) ? nil : name.map { String($0.prefix(80)) }
             if style == nil { style = MCPToolNaming.style(clientName: clientName) ?? .dotted }
         }
-        let isToolCall = clientName != nil && line.range(of: Self.toolCallMarker) != nil
+        let isToolCall = clientName != nil
+            && (line.range(of: Self.toolCallMarker) != nil || line.range(of: Self.escapedToolCallMarker) != nil)
         if style == .dotted || style == nil {
             // Only a tool call is decoded, to carry the client name; every
             // other line of an ordinary client passes byte for byte.
@@ -47,6 +48,8 @@ public struct MCPToolNameTagger: Sendable {
     }
 
     private static let toolCallMarker = Data("\"tools/call\"".utf8)
+    /// The same method from a serializer that escapes slashes (`tools\/call`).
+    private static let escapedToolCallMarker = Data("\"tools\\/call\"".utf8)
     /// The `_meta` key carrying the bridge's client name on a `tools/call`.
     public static let clientMetaKey = "vibebar/client"
 
@@ -94,10 +97,8 @@ public enum MCPToolNameBridge {
         } catch {
             standardError.write(Data("\(error)\n".utf8))
         }
-        if forced == .dotted {
-            return MCPStdioBridge.run(socketPath: path, input: input, output: output, standardError: standardError)
-        }
-
+        // Even a forced-dotted bridge interposes the tagger: it still stamps
+        // each tool call with the client's name for a memory note's author.
         var fds: [Int32] = [0, 0]
         guard pipe(&fds) == 0 else {
             return MCPStdioBridge.run(socketPath: path, input: input, output: output, standardError: standardError)
