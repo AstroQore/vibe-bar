@@ -40,7 +40,16 @@ jobs:
           mkdir -p "$feed_dir"
           releases_json="$feed_dir/releases.json"
           manifest="$feed_dir/releases.tsv"
-          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$releases_json"
+          listed_json="$feed_dir/releases-listed.json"
+          trigger_json="$feed_dir/release-trigger.json"
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$listed_json"
+          # The list endpoint can lag a just-published release by many
+          # minutes (v1.10.4-dev.112 was missing from it 30 minutes after
+          # publishing), while the by-tag endpoint is current at once.
+          # Merge the triggering release in, preferring the by-tag copy.
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TRIGGER_TAG" > "$trigger_json"
+          jq -s '.[1] as $t | [$t] + [.[0][] | select(.id != $t.id)]' \
+            "$listed_json" "$trigger_json" > "$releases_json"
 
           main_tag="$(
             jq -r '
