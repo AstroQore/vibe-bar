@@ -146,6 +146,14 @@ if [[ ! -f "$(resource_root "$APP_DIR/Contents/Resources/VibeBar_VibeBarCore.bun
     echo "Packaged core resource bundle is incomplete." >&2
     exit 1
 fi
+# The companion skills the app installs into ~/.agents/skills on launch
+# (`CompanionSkillCatalog`). A bundle without them installs nothing.
+for skill in vibe-bar vibe-bar-memory; do
+    if [[ ! -f "$(resource_root "$APP_DIR/Contents/Resources/VibeBar_VibeBarCore.bundle")/CompanionSkills/$skill/SKILL.md" ]]; then
+        echo "Packaged core resource bundle is missing the $skill companion skill." >&2
+        exit 1
+    fi
+done
 for lang in en zh-Hans; do
     if [[ ! -f "$APP_DIR/Contents/Resources/$lang.lproj/Localizable.strings" ]]; then
         echo "Packaged localization for $lang is missing." >&2

@@ -11,9 +11,8 @@ description: >-
   CLI session by keyword, project or time and read its transcript — "find the
   session about …", "what was Codex doing in this repo", "what did that other
   agent already try", "show me that conversation". Also installs agent skills
-  through Vibe Bar's Skills manager ("install this skill", "set me up with the
-  Vibe Bar skill"). Requires the Vibe Bar app to be running with its MCP
-  server enabled.
+  through Vibe Bar's Skills manager ("install this skill"). Requires the Vibe
+  Bar app to be running with its MCP server enabled.
 ---
 
 # Vibe Bar
@@ -73,7 +72,7 @@ never infer a model that a log recorded as absent.
 | "what did that agent actually do?" / "show me the match in context" | `sessions.transcript` |
 | "is <provider> down?" | `status.get` |
 | "why is this model so expensive?" | `pricing.effective` |
-| "install this skill" / "set me up with the Vibe Bar skill" | `skills.install` |
+| "install this skill" | `skills.install` |
 
 `vibebar://tools` carries the same routing table plus the rules below, if you
 would rather read it than trust this copy.
@@ -113,6 +112,14 @@ would rather read it than trust this copy.
   nowhere else, and never over a folder a different skill already holds. Pass
   `apps` or the skill is on the machine switched on for nobody. It can be
   turned off in Settings → MCP Server, in which case it says so.
+
+## Shared memory
+
+The `memory.*` tools (`memory.context`, `memory.search`, `memory.save` and the
+rest) belong to Vibe Bar's memory engine. The companion skill
+`vibe-bar-memory` covers them: when to call each one, how to read trust tags,
+and what to tell the user when a write is not saved. Load it before using
+them.
 
 ## Sessions: the local session manager
 
@@ -286,8 +293,10 @@ prompts are the outline of what was attempted.
 current rather than pretending to have refreshed.
 
 **"Install the Vibe Bar skill for me."**
-`skills.install` with `source: "AstroQore/vibe-bar"` and `apps` set to the
-agent CLIs the user wants it in — yours at minimum. Report the `path` it came
-back with. Do not copy files by hand while this tool is available: the app
-keeps one copy and the projections in step, and a hand-made folder is one it
-will refuse to manage later.
+Nothing to install. This skill and `vibe-bar-memory` ship inside the app: at
+launch Vibe Bar puts both in `~/.agents/skills/` and replaces them when an app
+update brings a newer version. A copy someone edited is left alone and shown
+on Workbench → Skills with an update to review. If one is missing, it was
+uninstalled on the Skills page, which Vibe Bar respects. Do not copy files by
+hand: a hand-made folder is one the app will refuse to manage later. Use
+`skills.install` for *other* skills.

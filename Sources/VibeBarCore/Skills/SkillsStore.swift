@@ -21,7 +21,13 @@ public actor SkillsStore {
     /// 3 added the optional per-row `upstream` record (the update-check
     /// baseline) and the top-level `updateCheckedAt`. Both are optional: an
     /// older file decodes with neither, and an older build ignores them.
-    public static let currentSchemaVersion = 3
+    ///
+    /// 4 added the optional per-row `companion` receipt (the hash of a
+    /// bundled companion skill as Vibe Bar last wrote it) and the top-level
+    /// `companionOptOuts` (companion skills the user uninstalled, which the
+    /// launch sync then leaves uninstalled). Both optional, both ignored by
+    /// older builds.
+    public static let currentSchemaVersion = 4
 
     /// Repositories the discovery browser reads by default. These are *state*,
     /// not preferences — they live here rather than in `AppSettings` because
@@ -42,21 +48,36 @@ public actor SkillsStore {
         /// periodic check's 24-hour interval counts from here, so it has to
         /// survive a relaunch; per-skill results deliberately do not.
         var updateCheckedAt: Date?
+        /// Directory names of companion skills the user uninstalled.
+        var companionOptOuts: [String]
 
         init(
             schemaVersion: Int = SkillsStore.currentSchemaVersion,
             skills: [Skill],
             discoverRepos: [String] = SkillsStore.defaultDiscoverRepos,
-            updateCheckedAt: Date? = nil
+            updateCheckedAt: Date? = nil,
+            companionOptOuts: [String] = []
         ) {
             self.schemaVersion = schemaVersion
             self.skills = skills
             self.discoverRepos = discoverRepos
             self.updateCheckedAt = updateCheckedAt
+            self.companionOptOuts = companionOptOuts
         }
 
         private enum CodingKeys: String, CodingKey {
-            case schemaVersion, skills, discoverRepos, updateCheckedAt
+            case schemaVersion, skills, discoverRepos, updateCheckedAt, companionOptOuts
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(schemaVersion, forKey: .schemaVersion)
+            try c.encode(skills, forKey: .skills)
+            try c.encode(discoverRepos, forKey: .discoverRepos)
+            try c.encodeIfPresent(updateCheckedAt, forKey: .updateCheckedAt)
+            if !companionOptOuts.isEmpty {
+                try c.encode(companionOptOuts, forKey: .companionOptOuts)
+            }
         }
 
         private struct LossySkill: Decodable {
@@ -77,6 +98,7 @@ public actor SkillsStore {
             self.discoverRepos = try c.decodeIfPresent([String].self, forKey: .discoverRepos)
                 ?? SkillsStore.defaultDiscoverRepos
             self.updateCheckedAt = try? c.decodeIfPresent(Date.self, forKey: .updateCheckedAt)
+            self.companionOptOuts = (try? c.decodeIfPresent([String].self, forKey: .companionOptOuts)) ?? []
         }
     }
 
@@ -248,6 +270,29 @@ public actor SkillsStore {
         storage.skills[index].upstream = record
         try save(storage)
         return true
+    }
+
+    // MARK: - Companion skills
+
+    /// Companion skills the user uninstalled. The launch sync never puts
+    /// one of these back.
+    public func companionOptOuts() -> Set<String> {
+        Set(loaded().companionOptOuts)
+    }
+
+    public func addCompanionOptOut(_ directory: String) throws {
+        var storage = loaded()
+        guard !storage.companionOptOuts.contains(directory) else { return }
+        storage.companionOptOuts.append(directory)
+        storage.companionOptOuts.sort()
+        try save(storage)
+    }
+
+    public func removeCompanionOptOut(_ directory: String) throws {
+        var storage = loaded()
+        guard storage.companionOptOuts.contains(directory) else { return }
+        storage.companionOptOuts.removeAll { $0 == directory }
+        try save(storage)
     }
 
     @discardableResult

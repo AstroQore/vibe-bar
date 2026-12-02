@@ -360,9 +360,29 @@ public struct SkillUpstreamRecord: Codable, Hashable, Sendable {
     }
 }
 
+/// Vibe Bar's ownership receipt for a companion skill it ships inside the
+/// app (`CompanionSkillCatalog`): the hash of the shared copy exactly as Vibe
+/// Bar last wrote it from the app bundle.
+///
+/// Like `SkillUpstreamRecord`, and unlike `Skill.contentHash`, it moves only
+/// when Vibe Bar itself writes the bundled content. Accepting local edits
+/// moves `contentHash` and leaves this alone, so an accepted edit is still
+/// an edit here and is never replaced silently by the next bundled version.
+public struct SkillCompanionRecord: Codable, Hashable, Sendable {
+    /// `SkillDirectoryHasher` hash of the shared copy as Vibe Bar wrote it.
+    public var contentHash: String
+    public var recordedAt: Date
+
+    public init(contentHash: String, recordedAt: Date) {
+        self.contentHash = contentHash
+        self.recordedAt = recordedAt
+    }
+}
+
 /// Whether a registered skill takes part in upstream update checks at all.
 public enum SkillUpstreamEligibility: Hashable, Sendable {
-    /// Repository-backed and owned: checked and updatable.
+    /// Repository-backed and owned, or a companion skill whose source is
+    /// the app bundle: checked and updatable.
     case tracked
     /// Installed by hand, from a zip, or adopted without provenance.
     case noSource
@@ -408,6 +428,10 @@ public struct Skill: Codable, Hashable, Sendable, Identifiable {
     /// by the first check that can prove it (see
     /// `SkillsService.checkForUpdates`).
     public var upstream: SkillUpstreamRecord?
+    /// Companion skills only: what Vibe Bar last wrote from the app bundle.
+    /// Persisted as the optional `companion` key; `nil` on every other row,
+    /// including a same-name skill Vibe Bar never wrote.
+    public var companion: SkillCompanionRecord?
     /// Live native-harness state, derived on reload and omitted from
     /// `skills.json`.
     public var nativeDisabledApps: Set<SkillAppTarget>
@@ -438,6 +462,7 @@ public struct Skill: Codable, Hashable, Sendable, Identifiable {
     /// read it directly.
     public var upstreamEligibility: SkillUpstreamEligibility {
         if isLinked { return .linked }
+        if companion != nil { return .tracked }
         return id.isRepositoryBacked ? .tracked : .noSource
     }
 
@@ -544,6 +569,7 @@ public struct Skill: Codable, Hashable, Sendable, Identifiable {
         case id, name, description, directory, repoBranch, installedAt, contentHash, updatedAt, apps, link
         case retiredCopies
         case upstream
+        case companion
     }
 
     public init(from decoder: Decoder) throws {
@@ -585,6 +611,9 @@ public struct Skill: Codable, Hashable, Sendable, Identifiable {
         // Lossy on purpose: a record that does not decode only costs the
         // next check a content comparison.
         self.upstream = try? c.decodeIfPresent(SkillUpstreamRecord.self, forKey: .upstream)
+        // Lossy too: a receipt that does not decode reads as "Vibe Bar never
+        // wrote this", which only ever leads to a backed-up migration.
+        self.companion = try? c.decodeIfPresent(SkillCompanionRecord.self, forKey: .companion)
         self.nativeDisabledApps = []
         self.nativeStateUnknownApps = []
         self.localContentHash = nil
@@ -610,6 +639,7 @@ public struct Skill: Codable, Hashable, Sendable, Identifiable {
             try c.encode(rawRetired, forKey: .retiredCopies)
         }
         try c.encodeIfPresent(upstream, forKey: .upstream)
+        try c.encodeIfPresent(companion, forKey: .companion)
     }
 }
 

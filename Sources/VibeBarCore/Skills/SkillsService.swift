@@ -89,11 +89,29 @@ public actor SkillsService {
     var updateCheckInFlight: Task<[SkillUpdateState], Never>?
     /// The clock update checks read. Tests move it; nothing else should.
     var now: @Sendable () -> Date = { Date() }
+    /// The companion skills this build ships (`CompanionSkillCatalog`), read
+    /// from the resource bundle on first use. Tests inject their own.
+    var companionSkillsCache: [BundledCompanionSkill]?
+    /// The running companion sync, so an uninstall can wait for it rather
+    /// than race it (`SkillsService+Companions.swift`).
+    var companionSyncTask: Task<[CompanionSkillSyncOutcome], Never>?
+    /// Opt-outs recorded in memory the moment an uninstall decides, before
+    /// the store write lands: a sync checks these too, with no suspension
+    /// between its check and the write.
+    var pendingCompanionOptOuts: Set<String> = []
+    /// Links a newly owned companion skill into one harness. A seam only so a
+    /// test can make the link step fail; nothing else replaces it.
+    var companionLinkStep: @Sendable (SkillSyncEngine, String, SkillAppTarget) throws -> SkillMaterialization = {
+        engine, directory, app in
+        try engine.materialize(skillDirectoryName: directory, into: app, method: .symlink)
+    }
 
     public init(
         homeDirectory: String = RealHomeDirectory.path,
-        fetcher: SkillRepoFetching = SkillRepoFetcher()
+        fetcher: SkillRepoFetching = SkillRepoFetcher(),
+        companionSkills: [BundledCompanionSkill]? = nil
     ) {
+        self.companionSkillsCache = companionSkills
         self.homeDirectory = homeDirectory
         self.store = SkillsStore(homeDirectory: homeDirectory)
         self.engine = SkillSyncEngine(homeDirectory: homeDirectory)
@@ -585,6 +603,20 @@ public actor SkillsService {
         if let receipt = skill.linkReceipt {
             return try await unlinkLinkedSkill(skill, receipt: receipt)
         }
+        // The launch sync would otherwise put a companion skill straight
+        // back. Recorded before anything moves: an uninstall that fails
+        // half-way still means the user wants it gone. A sync already
+        // running finishes first, and the in-memory opt-out is set with no
+        // suspension after the wait, so no sync can write in between.
+        if skill.companion != nil || CompanionSkillCatalog.directoryNames.contains(skill.directory) {
+            var awaited: Set<Task<[CompanionSkillSyncOutcome], Never>> = []
+            while let running = companionSyncTask, !awaited.contains(running) {
+                awaited.insert(running)
+                _ = await running.value
+            }
+            pendingCompanionOptOuts.insert(skill.directory)
+            try await store.addCompanionOptOut(skill.directory)
+        }
         // A shared folder that is already gone has nothing to back up, and
         // its absence is no reason to keep the row: what is left of it — the
         // links into the shared root, Vibe Bar's unchanged copies, the
@@ -645,6 +677,10 @@ public actor SkillsService {
                 if merged.upstream == nil, existing.id == merged.id {
                     merged.upstream = existing.upstream
                 }
+                // Nor does it know what Vibe Bar wrote from the app bundle.
+                if merged.companion == nil, !merged.isLinked {
+                    merged.companion = existing.companion
+                }
                 merged.apps = existing.apps
                 for (app, materialization) in skill.apps { merged.apps[app] = materialization }
                 skill = merged
@@ -693,6 +729,7 @@ public actor SkillsService {
             disableUnselected: true
         )
         try await store.upsert(skill)
+        await clearCompanionOptOutAfterUserInstall(skill.directory)
         return skill
     }
 
@@ -716,6 +753,7 @@ public actor SkillsService {
             disableUnselected: true
         )
         try await store.upsert(skill)
+        await clearCompanionOptOutAfterUserInstall(skill.directory)
         return skill
     }
 

@@ -85,8 +85,17 @@ extension SkillsService {
         var states: [SkillID: SkillUpdateState] = [:]
         var localHashes: [SkillID: String] = [:]
         var groups: [String: UpdateGroup] = [:]
+        // Companion skills compare against the app bundle: no network.
+        let bundled = Dictionary(
+            bundledCompanionSkills().map { ($0.directory, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
 
         for skill in candidates {
+            if skill.companion != nil {
+                states[skill.id] = companionUpdateState(for: skill, bundled: bundled[skill.directory], at: checkedAt)
+                continue
+            }
             guard
                 case let .repo(owner, repo, _) = skill.id,
                 let ref = SkillRepoRef(owner: owner, repo: repo, branch: skill.repoBranch)
@@ -420,6 +429,10 @@ extension SkillsService {
         // Replacing a linked skill's shared entry would write into the
         // folder it links to.
         guard !existing.isLinked else { throw SkillError.linkedSkillUnsupported(existing.directory) }
+        // A companion skill's source is the app bundle, not a repository.
+        if existing.companion != nil {
+            return try await updateCompanionSkill(existing, overwritingLocalChanges: overwritingLocalChanges)
+        }
         guard
             case let .repo(owner, repo, _) = id,
             let ref = SkillRepoRef(owner: owner, repo: repo, branch: existing.repoBranch)
