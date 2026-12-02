@@ -3,23 +3,23 @@
     <channel>
         <title>Vibe Bar</title>
         <item>
-            <title>1.10.3</title>
-            <pubDate>Wed, 02 Dec 2026 17:01:28 +0000</pubDate>
-            <link>https://github.com/AstroQore/vibe-bar/releases/tag/v1.10.3-dev.111</link>
+            <title>1.10.4</title>
+            <pubDate>Wed, 02 Dec 2026 18:28:20 +0000</pubDate>
+            <link>https://github.com/AstroQore/vibe-bar/releases/tag/v1.10.4-dev.112</link>
             <sparkle:channel>dev</sparkle:channel>
-            <sparkle:version>111</sparkle:version>
-            <sparkle:shortVersionString>1.10.3</sparkle:shortVersionString>
+            <sparkle:version>112</sparkle:version>
+            <sparkle:shortVersionString>1.10.4</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <description sparkle:format="markdown"><![CDATA[# Vibe Bar 1.10.3 (dev)
+            <description sparkle:format="markdown"><![CDATA[# Vibe Bar 1.10.4 (dev)
 
-See the [full release notes](https://github.com/AstroQore/vibe-bar/releases/tag/v1.10.3-dev.111).
+See the [full release notes](https://github.com/AstroQore/vibe-bar/releases/tag/v1.10.4-dev.112).
 ]]></description>
-            <enclosure url="https://github.com/AstroQore/vibe-bar/releases/download/v1.10.3-dev.111/Vibe-Bar-1.10.3-dev.111-macOS-arm64.zip" length="25411453" type="application/octet-stream" sparkle:edSignature="a9Bm3NoCGI0bhwCCxGZkURkLM09irs/yAw2IMA9OEg6iB4C1L66F+pbkg8fRmEhD2JNryWs+cTLqhgkPGRBCDw=="/>
+            <enclosure url="https://github.com/AstroQore/vibe-bar/releases/download/v1.10.4-dev.112/Vibe-Bar-1.10.4-dev.112-macOS-arm64.zip" length="25422117" type="application/octet-stream" sparkle:edSignature="CnXFVNPlb7x35mep6U5b8piNDto3NVLKNzQgPos8bXPnCZQ8uDSoQyWdwYFaL4XAPF0aN54O+pAhNvpeJOhqBA=="/>
         </item>
         <item>
             <title>1.10.2</title>
-            <pubDate>Wed, 02 Dec 2026 17:01:27 +0000</pubDate>
+            <pubDate>Wed, 02 Dec 2026 18:28:19 +0000</pubDate>
             <link>https://github.com/AstroQore/vibe-bar/releases/tag/v1.10.2</link>
             <sparkle:version>110</sparkle:version>
             <sparkle:shortVersionString>1.10.2</sparkle:shortVersionString>
