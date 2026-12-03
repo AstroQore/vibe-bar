@@ -134,8 +134,11 @@ final class MemoryIndexDatabase {
     /// names and a hub's slug. 3: `chunk_bigram` holds every Latin word (the
     /// word-start match), and `links` every `entities` value, bare slugs
     /// included. 4: one-character Latin words too, so compound terms such
-    /// as `v2.0` match. A different version is rebuilt from the vault.
-    static let schemaVersion: Int32 = 5
+    /// as `v2.0` match. 5: the word index keeps diacritics (#507). 6: every
+    /// column also holds its joined CJK spans
+    /// (`MemoryQueryAnalyzer.cjkJoinedSpans`), so `家里群` finds `「家里」群`.
+    /// A different version is rebuilt from the vault.
+    static let schemaVersion: Int32 = 6
     private let db: TimelineSQLite
     private let decoder = JSONDecoder()
     private let encoder = JSONEncoder()
@@ -277,9 +280,14 @@ final class MemoryIndexDatabase {
         if let chunkInsert = db.prepare("INSERT INTO chunks (path, ordinal, heading, text) VALUES (?,?,?,?)"),
            let ftsInsert = db.prepare("INSERT INTO chunk_fts (rowid, title, heading, text) VALUES (?,?,?,?)"),
            let bigramInsert = db.prepare("INSERT INTO chunk_bigram (rowid, title, heading, text) VALUES (?,?,?,?)") {
-            let searchTitle = Self.searchNames(of: note)
+            // Each column carries its joined CJK spans after the text; a
+            // name's spans are cut per name, so a title and a tag never join.
+            let nameSpans = MemoryQueryAnalyzer.cjkJoinedSpans(Self.searchNameList(of: note).joined(separator: "\n"))
+            let searchTitle = Self.searchNames(of: note) + (nameSpans.isEmpty ? "" : "\n" + nameSpans)
             let bigramTitle = MemoryQueryAnalyzer.bigramDocument(searchTitle)
             for chunk in chunks {
+                let indexedHeading = MemoryQueryAnalyzer.withCJKJoinedSpans(chunk.heading)
+                let indexedText = MemoryQueryAnalyzer.withCJKJoinedSpans(chunk.text)
                 sqlite3_reset(chunkInsert)
                 db.bindText(chunkInsert, 1, note.relativePath)
                 sqlite3_bind_int(chunkInsert, 2, Int32(chunk.ordinal))
@@ -290,14 +298,14 @@ final class MemoryIndexDatabase {
                 sqlite3_reset(ftsInsert)
                 sqlite3_bind_int64(ftsInsert, 1, rowid)
                 db.bindText(ftsInsert, 2, searchTitle)
-                db.bindText(ftsInsert, 3, chunk.heading)
-                db.bindText(ftsInsert, 4, chunk.text)
+                db.bindText(ftsInsert, 3, indexedHeading)
+                db.bindText(ftsInsert, 4, indexedText)
                 sqlite3_step(ftsInsert)
                 sqlite3_reset(bigramInsert)
                 sqlite3_bind_int64(bigramInsert, 1, rowid)
                 db.bindText(bigramInsert, 2, bigramTitle)
-                db.bindText(bigramInsert, 3, MemoryQueryAnalyzer.bigramDocument(chunk.heading))
-                db.bindText(bigramInsert, 4, MemoryQueryAnalyzer.bigramDocument(chunk.text))
+                db.bindText(bigramInsert, 3, MemoryQueryAnalyzer.bigramDocument(indexedHeading))
+                db.bindText(bigramInsert, 4, MemoryQueryAnalyzer.bigramDocument(indexedText))
                 sqlite3_step(bigramInsert)
             }
             sqlite3_finalize(chunkInsert)
@@ -512,9 +520,13 @@ final class MemoryIndexDatabase {
     /// The names a note is found by with title weight: its title, tags,
     /// aliases, the hubs its `entities` name, and a hub's own slug.
     static func searchNames(of note: MemoryParsedNote) -> String {
+        searchNameList(of: note).joined(separator: " ")
+    }
+
+    /// The same names, one per element.
+    static func searchNameList(of note: MemoryParsedNote) -> [String] {
         let entityNames = note.entities.compactMap { MemoryMarkdown.frontMatterLink($0)?.key ?? MemoryMarkdown.linkKey($0) }
-        return ([note.title] + note.tags + note.aliases + entityNames + (note.isHub ? [note.basename] : []))
-            .joined(separator: " ")
+        return [note.title] + note.tags + note.aliases + entityNames + (note.isHub ? [note.basename] : [])
     }
 
     /// The notes containing one analysed term, with whether they contain it

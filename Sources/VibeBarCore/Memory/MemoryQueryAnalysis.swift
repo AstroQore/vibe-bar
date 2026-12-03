@@ -142,7 +142,11 @@ enum MemoryQueryAnalyzer {
 
     static func isCJK(_ character: Character) -> Bool {
         guard let scalar = character.unicodeScalars.first else { return false }
-        switch scalar.value {
+        return isCJK(scalar: scalar.value)
+    }
+
+    static func isCJK(scalar value: UInt32) -> Bool {
+        switch value {
         case 0x4E00...0x9FFF, 0x3400...0x4DBF, 0x20000...0x2A6DF, 0x2A700...0x2EBEF, 0xF900...0xFAFF,
              0x3040...0x309F, 0x30A0...0x30FF, 0xAC00...0xD7AF:
             return true
@@ -288,6 +292,128 @@ enum MemoryQueryAnalyzer {
         }
         flush()
         return result
+    }
+
+    // MARK: Joined CJK
+
+    /// Whether a Unicode scalar is one of the marks Chinese writing puts
+    /// inside a compound (`「家里」群`, `《三体》书`, `“小Q”网关`) or a space
+    /// between words: `「」『』“”‘’《》〈〉【】〔〕（）()"'`, space, tab, ideographic
+    /// and no-break space. Removed between two CJK characters when a text is
+    /// joined. Sentence punctuation (`，。；：！？、`, their ASCII forms) and
+    /// line breaks are not marks: they stay boundaries.
+    static func isCJKJoinMark(_ value: UInt32) -> Bool {
+        switch value {
+        case 0x300C, 0x300D, 0x300E, 0x300F, // 「」『』
+             0x201C, 0x201D, 0x2018, 0x2019, // “”‘’
+             0x300A, 0x300B, 0x3008, 0x3009, // 《》〈〉
+             0x3010, 0x3011, 0x3014, 0x3015, // 【】〔〕
+             0xFF08, 0xFF09, 0x28, 0x29,     // （）()
+             0x22, 0x27,                     // " '
+             0x2A, 0x60,                     // * ` (Markdown **bold**, `code`)
+             0x20, 0x09, 0x3000, 0xA0:       // space, tab, ideographic space, no-break space
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// How many CJK characters on each side of a join the joined spans keep:
+    /// enough for any query term (at most three CJK characters) that crosses
+    /// the join.
+    static let cjkJoinContext = 2
+
+    /// The joined CJK form of a text, as only the places it differs from the
+    /// text itself: wherever a run of join marks (`isCJKJoinMark`) stands
+    /// between two CJK characters, it is removed, and the joined characters
+    /// around it (up to `cjkJoinContext` on each side, windows that touch
+    /// merged) are emitted, one span per line. `微信「家里」群（wxId …）` gives
+    /// `微信家里群`; a text with no such join gives "". Every span is CJK only,
+    /// so it adds nothing a Latin term can match, and it repeats only the few
+    /// characters around each join, so term counts barely move. The index
+    /// appends it to each column and the coverage matcher to each field, so a
+    /// CJK term matches across the marks in both (`docs/memory-engine.md` § 6).
+    static func cjkJoinedSpans(_ text: String) -> String {
+        String(decoding: cjkJoinedSpans(utf8: Array(text.utf8)), as: UTF8.self)
+    }
+
+    /// `text` with its joined CJK spans after a line break, for an index
+    /// column; `text` itself when it has none.
+    static func withCJKJoinedSpans(_ text: String) -> String {
+        let spans = cjkJoinedSpans(text)
+        return spans.isEmpty ? text : text + "\n" + spans
+    }
+
+    /// The same on UTF-8 bytes, `text` itself followed by a line break and
+    /// its spans, for the coverage matcher's fields.
+    static func withCJKJoinedSpans(utf8 text: [UInt8]) -> [UInt8] {
+        let spans = cjkJoinedSpans(utf8: text)
+        return spans.isEmpty ? text : text + [0x0A] + spans
+    }
+
+    /// `cjkJoinedSpans` on UTF-8 bytes, decoded by hand: it runs over every
+    /// chunk when indexing and every measured note when searching, so it
+    /// skips ASCII outside a CJK run and never breaks graphemes.
+    static func cjkJoinedSpans(utf8 bytes: [UInt8]) -> [UInt8] {
+        var out: [UInt8] = []
+        // The CJK characters of the current run, as byte ranges of `bytes`.
+        var run: [Range<Int>] = []
+        // Positions in `run` a join falls before.
+        var joins: [Int] = []
+        var marksAfterRun = false
+        func flush() {
+            defer {
+                run.removeAll(keepingCapacity: true)
+                joins.removeAll(keepingCapacity: true)
+                marksAfterRun = false
+            }
+            guard !joins.isEmpty else { return }
+            var windows: [Range<Int>] = []
+            for join in joins {
+                let window = max(0, join - cjkJoinContext)..<min(run.count, join + cjkJoinContext)
+                if let last = windows.last, window.lowerBound <= last.upperBound {
+                    windows[windows.count - 1] = last.lowerBound..<max(last.upperBound, window.upperBound)
+                } else {
+                    windows.append(window)
+                }
+            }
+            for window in windows {
+                if !out.isEmpty { out.append(0x0A) }
+                for character in run[window] { out.append(contentsOf: bytes[character]) }
+            }
+        }
+        let count = bytes.count
+        var index = 0
+        while index < count {
+            let lead = bytes[index]
+            if lead < 0x80 {
+                if !run.isEmpty {
+                    if isCJKJoinMark(UInt32(lead)) { marksAfterRun = true } else { flush() }
+                }
+                index += 1
+                continue
+            }
+            let length = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1
+            guard length > 1, index + length <= count else {
+                flush()
+                index += 1
+                continue
+            }
+            var value = UInt32(lead) & (length == 2 ? 0x1F : length == 3 ? 0x0F : 0x07)
+            for offset in 1..<length { value = value << 6 | (UInt32(bytes[index + offset]) & 0x3F) }
+            if isCJK(scalar: value) {
+                if marksAfterRun {
+                    joins.append(run.count)
+                    marksAfterRun = false
+                }
+                run.append(index..<index + length)
+            } else if !run.isEmpty {
+                if isCJKJoinMark(value) { marksAfterRun = true } else { flush() }
+            }
+            index += length
+        }
+        flush()
+        return out
     }
 
     // MARK: Index side

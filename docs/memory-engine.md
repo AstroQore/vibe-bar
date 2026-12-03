@@ -206,7 +206,8 @@ tie to a note is dropped before the block is written.
   cannot match, and every Latin word, one-character words included so `v2.0` and `3.14`
   match as phrases, for word-start matches), the link graph
   (body links and every `entities` value, `"[[slug]]"` or a bare slug), and
-  optional chunk embeddings. Schema version 4; an index of
+  optional chunk embeddings. Every column of both FTS tables also holds the
+  text's joined CJK spans (§ 6). Schema version 6; an index of
   another version is deleted and rebuilt from the vault when it opens.
 - `usage.sqlite3` — per-note hit count and last hit time, per device.
   Usage is never written into a note.
@@ -256,7 +257,29 @@ two-character CJK terms and every Latin term through the word/bigram table
 scan of chunk text, and counted with the same word-start rule the coverage
 check applies, so `anecdote` never makes `dot` look common. A compound term (`v2.0`,
 `re-login`) matches the word index as a phrase, blind to its separator, so each
-hit is checked against the literal text before it counts (`v2: 0` does not). Latin terms match only where a word starts (`dot` matches
+hit is checked against the literal text before it counts (`v2: 0` does not).
+
+**Joined CJK.** Chinese writing puts quote marks and brackets inside a
+compound and spaces between words: `微信「家里」群`, `《三体》书`, `“小Q”网关`,
+`家里 群`. A CJK term also matches where its characters stand in order with
+only such marks between them: `「」『』“”‘’《》〈〉【】〔〕（）()"'`, Markdown `*` and backticks, space, tab,
+ideographic and no-break space. Sentence punctuation (`，。；：！？、` and the
+ASCII forms) and line breaks stay boundaries, so `家里群` does not match
+`在家里，群主说`. `MemoryQueryAnalyzer.cjkJoinedSpans` finds every run of
+those marks with a CJK character on both sides, removes it, and returns the
+joined characters around it (two on each side, enough for any term, since a
+CJK term has at most three characters; touching windows merged), one span per
+line: `微信「家里」群（wxId …）` gives `微信家里群`. The index appends a text's
+spans to each column of the trigram and word/bigram tables (a note's names
+are cut per name, so a title never joins a tag), and the coverage matcher
+appends them to the names, headings and body it measures, so a note the index
+finds also passes the floor. Spans hold CJK characters only, so Latin terms
+match exactly as before, and only the few characters around a join repeat, so
+term counts barely move. `matched` still names the query word (`家里群`).
+A three-character segment no note contains is not cut into its bigrams: that
+would match every note holding `家里`.
+
+Latin terms match only where a word starts (`dot` matches
 `Dot.` and `dotfiles`, not `anecdote`); a two-letter Latin term only as a whole
 word (`ci` does not match `decision`).
 
