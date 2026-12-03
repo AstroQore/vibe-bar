@@ -437,7 +437,9 @@ extension MemoryEngine {
     /// single chunk (with its names), so terms must occur near each other.
     func coverage(of record: MemoryNoteRecord, chunks: [MemoryChunk], statistics: MemoryTermStatistics) -> MemoryTermCoverage {
         guard !statistics.isEmpty else { return MemoryTermCoverage() }
-        let names = Array(Self.searchNames(record).utf8)
+        // Joined spans only serve CJK terms; a Latin-only query skips them.
+        let join = statistics.terms.contains(where: \.isCJK)
+        let names = Self.matchBytes(Self.searchNames(record), joinCJK: join)
         if chunks.count > MemoryRetrievalOptions.proximityChunkThreshold {
             var best: MemoryTermCoverage?
             for chunk in chunks {
@@ -445,8 +447,8 @@ extension MemoryEngine {
                     fields: MatchFields(
                         // The chunk's own heading, not its breadcrumb: a parent
                         // heading would anchor every child section of a dump.
-                        names: names, headings: Array(Self.leafHeading(chunk.heading).lowercased().utf8),
-                        body: Array(chunk.text.lowercased().utf8)
+                        names: names, headings: Self.matchBytes(Self.leafHeading(chunk.heading).lowercased(), joinCJK: join),
+                        body: Self.matchBytes(chunk.text.lowercased(), joinCJK: join)
                     ),
                     statistics: statistics
                 )
@@ -463,8 +465,8 @@ extension MemoryEngine {
         }
         let fields = MatchFields(
             names: names,
-            headings: Array(chunks.map(\.heading).joined(separator: "\n").lowercased().utf8),
-            body: Array(chunks.map(\.text).joined(separator: "\n").lowercased().utf8)
+            headings: Self.matchBytes(chunks.map(\.heading).joined(separator: "\n").lowercased(), joinCJK: join),
+            body: Self.matchBytes(chunks.map(\.text).joined(separator: "\n").lowercased(), joinCJK: join)
         )
         return Self.coverage(fields: fields, statistics: statistics)
     }
@@ -514,7 +516,17 @@ extension MemoryEngine {
         return result
     }
 
-    /// A note's lower-cased names, headings and body as UTF-8.
+    /// A lower-cased field as the coverage matcher reads it: its UTF-8 with
+    /// its joined CJK spans after it (`MemoryQueryAnalyzer.cjkJoinedSpans`,
+    /// as the index stores them), so a CJK term matches across quote marks
+    /// and spaces (`家里群` in `「家里」群`) here as it does in the index.
+    static func matchBytes(_ text: String, joinCJK: Bool = true) -> [UInt8] {
+        let bytes = Array(text.utf8)
+        return joinCJK ? MemoryQueryAnalyzer.withCJKJoinedSpans(utf8: bytes) : bytes
+    }
+
+    /// A note's lower-cased names, headings and body as UTF-8, each with its
+    /// joined CJK spans (`matchBytes`).
     struct MatchFields {
         let names: [UInt8]
         let headings: [UInt8]
@@ -607,8 +619,9 @@ extension MemoryEngine {
     ) -> [MemoryChunk] {
         guard !chunks.isEmpty else { return [MemoryChunk(ordinal: 0, heading: "", text: record.title)] }
         let matched = statistics.terms.filter { coverage.matchedTerms.contains($0.text) }
+        let join = matched.contains(where: \.isCJK)
         let scored = chunks.map { chunk -> (MemoryChunk, Double) in
-            let text = Array((chunk.heading + "\n" + chunk.text).lowercased().utf8)
+            let text = Self.matchBytes((chunk.heading + "\n" + chunk.text).lowercased(), joinCJK: join)
             let score = matched.reduce(0.0) { sum, term in
                 MemoryQueryAnalyzer.matches(term, inUTF8: text) ? sum + (statistics.idf[term.text] ?? 0) : sum
             }

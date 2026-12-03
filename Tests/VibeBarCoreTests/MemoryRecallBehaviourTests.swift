@@ -568,6 +568,86 @@ final class MemoryRecallBehaviourTests: XCTestCase {
         XCTAssertFalse(again.entries.contains { $0.category == .weaklyLinked && $0.id == V.ulid(7) })
     }
 
+    // MARK: Joined CJK
+
+    func testJoinedCJKSpansDropQuoteMarksAndSpacesBetweenCJKOnly() {
+        let spans: (String) -> String = MemoryQueryAnalyzer.cjkJoinedSpans
+        XCTAssertEqual(spans("微信「家里」群（wxId 0000@chatroom）称呼"), "微信家里群")
+        XCTAssertEqual(spans("读《三体》书"), "读三体书")
+        XCTAssertEqual(spans("“小Q”网关"), "", "Q is no CJK character: nothing joins")
+        XCTAssertEqual(spans("家里 群"), "家里群")
+        XCTAssertEqual(spans("家里\u{3000}「群」聊"), "家里群聊")
+        XCTAssertEqual(spans("在家里，群主说"), "", "a comma stays a boundary")
+        XCTAssertEqual(spans("家里\n群"), "", "a line break stays a boundary")
+        XCTAssertEqual(spans("家里。群"), "")
+        XCTAssertEqual(spans("甲乙丙丁「戊己」庚辛壬癸"), "丙丁戊己庚辛", "two characters each side, touching windows merged")
+        XCTAssertEqual(spans("甲乙「丙」丁戊己庚辛「壬」癸"), "甲乙丙丁戊\n庚辛壬癸")
+        XCTAssertEqual(spans("Release \"v2.0\" (ci) re-login"), "", "Latin text is never joined")
+        XCTAssertEqual(MemoryQueryAnalyzer.withCJKJoinedSpans("no cjk here"), "no cjk here")
+    }
+
+    func testCJKTermsMatchAcrossQuoteMarksAndSpacesButNotSentencePunctuation() {
+        func matches(_ query: String, _ text: String) -> Bool {
+            let analysis = MemoryQueryAnalyzer.analyze(query)
+            let bytes = MemoryEngine.matchBytes(text.lowercased())
+            return !analysis.terms.isEmpty && analysis.terms.allSatisfy { MemoryQueryAnalyzer.matches($0, inUTF8: bytes) }
+        }
+        XCTAssertTrue(matches("家里群", "微信「家里」群（wxId 0000@chatroom）称呼"))
+        XCTAssertTrue(matches("三体书", "他借走了《三体》书"))
+        XCTAssertTrue(matches("家里群", "这是 **家里**群 的规则"))
+        XCTAssertTrue(matches("家里群", "用 `家里`群 的称呼"))
+        XCTAssertTrue(matches("小q网关", "“小Q”网关的配置"))
+        XCTAssertTrue(matches("家里群", "家里 群的称呼"))
+        XCTAssertTrue(matches("网关助手", "“网关”助手"), "a bigram piece across a join")
+        XCTAssertTrue(matches("家里", "「家」里"))
+        XCTAssertFalse(matches("家里群", "在家里，群主说"))
+        XCTAssertFalse(matches("家里群", "在家里、群主说"))
+        XCTAssertFalse(matches("家里群", "在家里;群主说"))
+        XCTAssertFalse(matches("家里群", "在家里\n群主说"))
+        // Latin matching is unchanged next to joined CJK text.
+        let ci = MemoryQueryAnalyzer.analyze("ci").terms[0]
+        XCTAssertFalse(MemoryQueryAnalyzer.matches(ci, inUTF8: MemoryEngine.matchBytes("a decision 「家」里")))
+        XCTAssertTrue(MemoryQueryAnalyzer.matches(ci, inUTF8: MemoryEngine.matchBytes("「家」里 ci")))
+        let dot = MemoryQueryAnalyzer.analyze("dot").terms[0]
+        XCTAssertFalse(MemoryQueryAnalyzer.matches(dot, inUTF8: MemoryEngine.matchBytes("an anecdote 「家」里")))
+    }
+
+    func testSearchFindsCJKTermsAcrossQuoteMarksAndReportsTheQueryWord() async throws {
+        let vault = try V()
+        try vault.write("notes/2026/family.md", V.note(
+            id: V.ulid(1), title: "微信「家里」群（wxId 0000@chatroom）称呼", extra: ["tags: [wechat]"],
+            body: "微信「家里」群（wxId 0000@chatroom）称呼：甲=「夫人」，乙=「老爷」。\n"
+        ))
+        try vault.write("notes/2026/book.md", V.note(
+            id: V.ulid(2), title: "借书记录", extra: ["tags: [reading]"], body: "同事借走了《三体》书，下月归还。\n"
+        ))
+        try vault.write("notes/2026/gateway.md", V.note(
+            id: V.ulid(3), title: "网关部署", extra: ["tags: [ops]"], body: "“小Q”网关跑在家里的服务器上，“网关”助手负责重启。\n"
+        ))
+        try vault.write("notes/2026/spaced.md", V.note(
+            id: V.ulid(4), title: "称呼备忘", extra: ["tags: [memo]"], body: "家里 群的称呼另记。\n"
+        ))
+        try vault.write("notes/2026/comma.md", V.note(
+            id: V.ulid(5), title: "旧聊天", extra: ["tags: [chat]"], body: "那天在家里，群主说周末聚餐。\n"
+        ))
+        let engine = try await ready(vault)
+
+        let family = await engine.search(MemorySearchRequest(query: "家里群"))
+        let ids = family.items.map(\.id)
+        XCTAssertEqual(ids.first, V.ulid(1), "the note named 「家里」群 leads: \(ids)")
+        XCTAssertTrue(ids.contains(V.ulid(4)), "a space between the words joins too: \(ids)")
+        XCTAssertFalse(ids.contains(V.ulid(5)), "a comma is a boundary: \(ids)")
+        XCTAssertEqual(family.items.first?.matched, ["家里群"], "matched names the query word")
+
+        let book = await engine.search(MemorySearchRequest(query: "三体书"))
+        XCTAssertEqual(book.items.map(\.id), [V.ulid(2)])
+        let gateway = await engine.search(MemorySearchRequest(query: "小q网关"))
+        XCTAssertEqual(gateway.items.first?.id, V.ulid(3))
+        let helper = await engine.search(MemorySearchRequest(query: "网关助手"))
+        XCTAssertEqual(helper.items.first?.id, V.ulid(3), "bigrams across a join come from the word index")
+        XCTAssertEqual(helper.items.first?.matched, ["网关助手"])
+    }
+
     // MARK: Index schema
 
     func testAnOlderIndexSchemaIsRebuiltFromTheVault() async throws {
