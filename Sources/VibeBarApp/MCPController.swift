@@ -168,13 +168,7 @@ final class MCPController: ObservableObject, MCPDataSource {
                     email: identity.email,
                     queriedAt: Date(timeIntervalSince1970: 0)
                 )
-            if let remote = selection.preferredRemoteByLocalAccountID[identity.id],
-               remote.fetchedAt > quota.queriedAt || !quota.hasUsageData {
-                return MCPQuotaAccountDTO(synced: remote, localQuota: quota,
-                    lastAttempted: quotaService.lastAttemptedByAccount[identity.id],
-                    inFlight: quotaService.inFlightAccountIds.contains(identity.id),
-                    localError: quotaService.lastErrorByAccount[identity.id])
-            }
+            let selected = quotaService.selectedSyncSnapshot(for: identity.id)
             var forecasts: [String: QuotaPaceForecast] = [:]
             var capacity: [String: QuotaCapacityEstimate] = [:]
             if includeForecast {
@@ -182,7 +176,9 @@ final class MCPController: ObservableObject, MCPDataSource {
                 // refresh; never a ledger query on the request path.
                 for bucket in quota.buckets {
                     let key = SubscriptionHistoryKey(accountId: quota.accountId, bucketId: bucket.id)
-                    if let estimate = environment.capacityEstimates[key] { capacity[bucket.id] = estimate }
+                    if selected?.source.isRemote != true, let estimate = environment.capacityEstimates[key] {
+                        capacity[bucket.id] = estimate
+                    }
                 }
                 let snapshot = environment.costService.quotaActivitySnapshot(for: quota.tool)
                 for bucket in quota.buckets {
@@ -198,14 +194,15 @@ final class MCPController: ObservableObject, MCPDataSource {
                 quota: quota,
                 // A never-refreshed account has no timestamps at all; the
                 // sentinel `queriedAt` above would otherwise read as 1970.
-                lastUpdated: quotaService.lastUpdatedByAccount[identity.id],
+                lastUpdated: selected?.fetchedAt ?? quotaService.lastUpdatedByAccount[identity.id],
                 lastAttempted: quotaService.lastAttemptedByAccount[identity.id],
                 inFlight: quotaService.inFlightAccountIds.contains(identity.id),
                 error: quotaService.lastErrorByAccount[identity.id],
                 forecastsByBucketID: forecasts,
                 capacityByBucketID: capacity,
-                source: selection.localDevice.flatMap { quota.queriedAt.timeIntervalSince1970 > 0
-                    ? .init(device: $0, fetchedAt: quota.queriedAt) : nil }
+                source: selected.map { .init(device: $0.source, fetchedAt: $0.fetchedAt) }
+                    ?? selection.localDevice.flatMap { quota.queriedAt.timeIntervalSince1970 > 0
+                        ? .init(device: $0, fetchedAt: quota.queriedAt) : nil }
             )
         }
         return accounts + selection.remoteOnly.compactMap { remote in

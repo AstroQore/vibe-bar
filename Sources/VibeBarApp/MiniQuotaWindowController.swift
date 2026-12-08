@@ -161,7 +161,9 @@ final class MiniQuotaWindowController: NSObject, NSWindowDelegate {
                 guard let self, let environment else { return }
                 self.reconcile(settings: settings, environment: environment)
             }
-        quotaCancellable = environment.quotaService.$lastSuccessByAccount
+        let quota = environment.quotaService
+        quotaCancellable = Publishers.Merge(quota.$lastSuccessByAccount.map { _ in () },
+                                            quota.$deviceSyncQuotaRevision.map { _ in () })
             .receive(on: DispatchQueue.main)
             .sink { [weak self, weak environment] _ in
                 guard let self, let environment else { return }

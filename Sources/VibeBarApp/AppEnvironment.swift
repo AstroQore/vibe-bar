@@ -53,7 +53,7 @@ final class AppEnvironment: ObservableObject {
             localQuota: { [weak self] in
                 guard let self else { return [] }
                 return self.accountStore.accounts.map {
-                    DeviceSyncLocalQuota(identity: $0, snapshot: self.quotaService.cachedQuota(for: $0.id))
+                    self.quotaService.localQuotaForSync($0)
                 }
             },
             selectedProbes: { [weak self] in self?.settingsStore.settings.remoteCostIncludedMachineIDs ?? [] },
@@ -61,7 +61,8 @@ final class AppEnvironment: ObservableObject {
             usageChanged: { [weak self] in
                 guard let self else { return }
                 scheduleRemoteCostAggregation(machineIDs: settingsStore.settings.remoteCostIncludedMachineIDs)
-            })
+            },
+            forecastActivityChanged: { [weak self] activity in self?.quotaService.applyDeviceSyncActivity(activity) })
     }()
     private let deviceSyncDemo: DeviceSyncPresentation?
 
@@ -345,7 +346,7 @@ final class AppEnvironment: ObservableObject {
             // polled automatically there, still refreshed when a caller names
             // `cursor` (`XSubscriptionPolicy`).
             automaticAccountFilter: { [weak accounts, weak service] candidates in
-                let grokQuota = accounts?.accounts(for: .grok).first.flatMap { service?.cachedQuota(for: $0.id) }
+                let grokQuota = accounts?.accounts(for: .grok).first.flatMap { service?.localCachedQuota(for: $0.id) }
                 return XSubscriptionPolicy.automaticallyPolledAccounts(candidates, grok: grokQuota)
             },
             intervalProvider: { [weak settings] in
@@ -598,6 +599,10 @@ final class AppEnvironment: ObservableObject {
                 deviceSync.apply(preferences: current.deviceSync, privacyMode: current.costData.privacyModeEnabled)
                 deviceSync.requestRefresh()
             }
+            .store(in: &cancellables)
+        deviceSync.$presentation.map(\.quota)
+            .removeDuplicates()
+            .sink { [weak service] in service?.applyDeviceSyncQuota($0) }
             .store(in: &cancellables)
         deviceSync.startWhenConfigured()
         eink.start()
@@ -1734,7 +1739,7 @@ extension AppEnvironment {
         let accounts = XSubscriptionPolicy.presentedAccounts(accountStore.accounts, grok: grokQuotaForXSubscription)
         let countsByTool = Dictionary(grouping: accounts, by: \.tool).mapValues(\.count)
         let snapshots: [QuotaAlertSnapshot] = accounts.compactMap { account in
-            guard let quota = quotaService.cachedQuota(for: account.id) else { return nil }
+            guard let quota = quotaService.localCachedQuota(for: account.id) else { return nil }
             let label: String? = (countsByTool[account.tool] ?? 0) > 1
                 ? account.email.map(EmailMasker.mask)
                 : nil
@@ -1745,7 +1750,7 @@ extension AppEnvironment {
                 buckets: quota.buckets,
                 resetCredits: quota.resetCredits,
                 balanceUSD: quota.providerExtras?.creditsRemainingUSD ?? quota.ollamaCredits?.balanceUSD,
-                queriedAt: quotaService.lastUpdatedByAccount[account.id] ?? quota.queriedAt,
+                queriedAt: quota.queriedAt,
                 isRetainedAfterFailure: quotaService.lastErrorByAccount[account.id] != nil
             )
         }
@@ -1787,7 +1792,7 @@ extension AppEnvironment {
         var cache: [SubscriptionHistoryKey: CapacityUsageEntry] = [:]
         var nextProducts: [QuotaProductUsageKey: QuotaProductLocalUsage] = [:]
         var productCache: [QuotaProductUsageKey: CapacityUsageEntry] = [:]
-        let quotas = accountStore.accounts.compactMap { quotaService.cachedQuota(for: $0.id) }
+        let quotas = accountStore.accounts.compactMap { quotaService.localCachedQuota(for: $0.id) }
         for quota in quotas {
             for bucket in quota.buckets {
                 let products = QuotaProductHarnessTable.matches(tool: quota.tool, bucket: bucket)

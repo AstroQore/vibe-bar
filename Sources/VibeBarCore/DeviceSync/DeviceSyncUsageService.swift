@@ -33,6 +33,8 @@ public actor DeviceSyncUsageService {
     private var nextResultAt: Date = .distantPast
     private var resultRevision: UInt64?
     private var totals: [String: DeviceUsageTotals] = [:]
+    private var forecastActivityKey: (revision: UInt64, day: Date)?
+    private var cachedForecastActivity: [ToolType: QuotaActivityContext] = [:]
     private var lastCostKey: CostKey?
     private var cachedCost: DeviceSyncCostContribution = .empty
 
@@ -145,6 +147,24 @@ public actor DeviceSyncUsageService {
         return cachedCost
     }
 
+    /// The same deduplicated detail as the Usage page. Draw both the
+    /// weekly profile and the daily trend from absolute slots because
+    /// folded days have lost their time zone and cannot be shared faithfully.
+    public func quotaForecastActivity() async throws -> [ToolType: QuotaActivityContext] {
+        guard await ledger.usageDeviceIDs().count > 1 else { return [:] }
+        let day = QuotaActivityContext.synchronizedCalendar.startOfDay(for: clock())
+        let revision = await ledger.contentRevision()
+        if let key = forecastActivityKey, key.revision == revision, key.day == day {
+            return cachedForecastActivity
+        }
+        let range = DateInterval(start: day.addingTimeInterval(-29 * 86_400), end: day.addingTimeInterval(86_400))
+        let slots = try await ledger.dashboardFacts(.init(range: range, devices: .all)).slots
+        try Task.checkCancellation()
+        cachedForecastActivity = QuotaActivityContext.synchronizedUsage(slots)
+        forecastActivityKey = (revision, day)
+        return cachedForecastActivity
+    }
+
     public func detach() async {
         await publisher.pause()
         try? await ledger.attachSyncedUsage(nil)
@@ -152,6 +172,8 @@ public actor DeviceSyncUsageService {
         lastPricing = nil
         resultRevision = nil
         totals = [:]
+        forecastActivityKey = nil
+        cachedForecastActivity = [:]
         lastCostKey = nil
         cachedCost = .empty
     }

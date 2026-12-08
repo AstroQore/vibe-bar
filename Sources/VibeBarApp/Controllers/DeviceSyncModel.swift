@@ -110,6 +110,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     private let selectedProbes: () -> Set<String>
     private let writePreferences: (DeviceSyncPreferences) -> Void
     private let usageChanged: () -> Void
+    private let forecastActivityChanged: ([ToolType: QuotaActivityContext]) -> Void
     private var lastReportedCost: DeviceSyncCostContribution = .empty
     private var rangeErrors: [DeviceSyncRange: DeviceSyncFailure] = [:]
     private var bootstrapDraft: SyncBootstrapDraft?
@@ -143,7 +144,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
          localQuota: @escaping () -> [DeviceSyncLocalQuota] = { [] },
          selectedProbes: @escaping () -> Set<String> = { [] },
          writePreferences: @escaping (DeviceSyncPreferences) -> Void = { _ in },
-         usageChanged: @escaping () -> Void = {}) {
+         usageChanged: @escaping () -> Void = {},
+         forecastActivityChanged: @escaping ([ToolType: QuotaActivityContext]) -> Void = { _ in }) {
         self.engine = engine
         self.usage = usage
         self.quota = quota
@@ -163,6 +165,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         self.selectedProbes = selectedProbes
         self.writePreferences = writePreferences
         self.usageChanged = usageChanged
+        self.forecastActivityChanged = forecastActivityChanged
         deriveSurfaces(libraryChanged: true)
     }
 
@@ -210,6 +213,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             let costScopeChanged = preferences.excludedCostDevices != presentation.preferences.excludedCostDevices
             presentation.preferences = preferences
             if !preferences.syncQuota { presentation.quota = .init() }
+            if !preferences.syncUsage || !preferences.syncQuota { forecastActivityChanged([:]) }
             for range in presentation.ranges.keys {
                 presentation.ranges[range]?.enabled = preferences.isEnabled(range)
             }
@@ -232,6 +236,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         guard previousPrivacy != privacyMode else { return }
         if privacyMode {
             presentation.quota = .init()
+            forecastActivityChanged([:])
             updateLibrary(.init())
             let prior = privacyPause
             privacyPause = Task { [weak self] in
@@ -354,6 +359,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         await usage?.detach()
         await engine?.stop()
         presentation.usage = [:]
+        presentation.quota = .init()
+        forecastActivityChanged([:])
         updateLibrary(.init())
         rangeErrors = [:]
         presentation.ranges = DeviceSyncPresentation(preferences: presentation.preferences).ranges
@@ -430,6 +437,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             await sessions?.detach()
             await usage?.detach()
             presentation = DeviceSyncPresentation(preferences: presentation.preferences)
+            forecastActivityChanged([:])
             presentation.keyRemovalDeferred = outcome == .keyRemovalDeferred
             lastReportedCost = .empty
             rangeErrors = [:]
@@ -631,7 +639,11 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                 if !privacyMode, presentation.preferences.syncQuota == enabled, presentation.quota != selection {
                     presentation.quota = selection
                 }
-                if writable { try await quota.publish(local: local, enabled: presentation.preferences.syncQuota) }
+                if writable {
+                    try await quota.publish(local: local, enabled: enabled)
+                    try Task.checkCancellation()
+                    try await quota.publishForecast(local: local, enabled: enabled)
+                }
             }
         }
         if let sessions {
@@ -655,6 +667,11 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                 if cost != lastReportedCost {
                     lastReportedCost = cost
                     usageChanged()
+                }
+                if presentation.preferences.syncQuota && presentation.preferences.syncUsage {
+                    let activity = try await usage.quotaForecastActivity()
+                    try Task.checkCancellation()
+                    forecastActivityChanged(activity)
                 }
                 if writable { try await usage.publish(preferences: presentation.preferences) }
             }

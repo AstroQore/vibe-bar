@@ -89,14 +89,16 @@ extension SyncStore {
             """, [.int(Phase.visible.rawValue), .text(local)])
         return Dictionary(uniqueKeysWithValues: ranges.map { range in
             let enabled = preferences.isEnabled(range)
-            let stamps = times.first { $0[0].text == range.rawValue }
-            let size = enabled ? sizes.first { $0[0].text == range.rawValue } : nil
+            let collections = range == .quota ? [range.rawValue, SyncQuotaForecast.collection] : [range.rawValue]
+            let stamps = times.filter { row in collections.contains { $0 == row[0].text } }
+            let size = enabled ? sizes.filter { row in collections.contains { $0 == row[0].text } } : []
             let pendingRequest = range == .transcripts && pending.contains("request")
             return (range, DeviceSyncRangeStatus(enabled: enabled,
-                lastPublishedAt: stamps?[1].int.map { Date(timeIntervalSince1970: Double($0)) },
-                lastReceivedAt: stamps?[2].int.map { Date(timeIntervalSince1970: Double($0)) },
-                records: Int(size?[1].int ?? 0), bytes: size?[2].int ?? 0,
-                hasPendingPublication: pendingRequest || pending.contains(range.rawValue),
+                lastPublishedAt: stamps.compactMap { $0[1].int }.max().map { Date(timeIntervalSince1970: Double($0)) },
+                lastReceivedAt: stamps.compactMap { $0[2].int }.max().map { Date(timeIntervalSince1970: Double($0)) },
+                records: size.reduce(0) { $0 + Int($1[1].int ?? 0) },
+                bytes: size.reduce(0) { $0 + ($1[2].int ?? 0) },
+                hasPendingPublication: pendingRequest || collections.contains(where: pending.contains),
                 interval: DeviceSyncRange.builtIn.contains(range) ? .seconds(range == .transcripts ? 2 : 60) : nil))
         })
     }
