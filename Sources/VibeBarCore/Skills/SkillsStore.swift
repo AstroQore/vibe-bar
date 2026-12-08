@@ -237,6 +237,43 @@ public actor SkillsStore {
         return storage.skills
     }
 
+    func tidySkills() throws -> [Skill] {
+        try tidyRegistryData().map { try JSONDecoder().decode(Storage.self, from: $0).skills } ?? []
+    }
+
+    /// Keeps a tidy item's disk transaction and registry write in one actor
+    /// turn. It also checks the current file, since another process may have
+    /// updated the registry since the last inventory.
+    func tidyMutation<Result: Sendable>(
+        directory: String,
+        _ mutate: @Sendable (Skill?) throws -> (Result, Skill?)
+    ) throws -> Result {
+        let original = try tidyRegistryData()
+        var storage = try original.map { try JSONDecoder().decode(Storage.self, from: $0) } ?? Storage(skills: [])
+        let current = storage.skills.first { $0.directory == directory }
+        let (result, replacement) = try mutate(current)
+        guard try tidyRegistryData() == original else { throw SkillResolutionError.contentChanged }
+        if current != replacement {
+            storage.skills.removeAll { $0.directory == directory }
+            if let replacement { storage.skills.append(replacement) }
+            try save(storage)
+        } else {
+            cache = storage
+            mutationRevision &+= 1
+        }
+        return result
+    }
+
+    private func tidyRegistryData() throws -> Data? {
+        let home = baseDirectory.deletingLastPathComponent().path
+        try SkillFileSystem.validateExistingDirectoryAncestors(fileURL, homeDirectory: home)
+        switch SkillFileSystem.presence(of: fileURL) {
+        case .absent: return nil
+        case .present(.regularFile): return try Data(contentsOf: fileURL)
+        default: throw SkillTidyFailure.unavailable
+        }
+    }
+
     // MARK: - Update checks
 
     public func updateCheckedAt() -> Date? {

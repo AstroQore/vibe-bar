@@ -485,14 +485,17 @@ public struct MCPUsageSummaryDTO: Codable, Equatable, Sendable {
     public let groupBy: String?
     public let rows: [MCPUsageGroupRowDTO]?
 
+    public let devices: [String]?
+
     public init(
         generatedAt: Date,
         range: MCPRangeDTO,
         filters: MCPUsageFiltersDTO,
         metrics: UsageSummaryMetrics,
         groupBy: String?,
-        rows: [MCPUsageGroupRowDTO]?
+        rows: [MCPUsageGroupRowDTO]?, devices: [String]? = nil
     ) {
+        self.devices = devices
         self.generatedAt = generatedAt
         self.range = range
         self.filters = filters
@@ -546,12 +549,15 @@ public struct MCPUsageTrendDTO: Codable, Equatable, Sendable {
     public let bucket: String
     public let points: [MCPUsageTrendPointDTO]
 
+    public let devices: [String]?
+
     public init(
         generatedAt: Date,
         range: MCPRangeDTO,
         filters: MCPUsageFiltersDTO,
-        series: UsageTrendSeries
+        series: UsageTrendSeries, devices: [String]? = nil
     ) {
+        self.devices = devices
         self.generatedAt = generatedAt
         self.range = range
         self.filters = filters
@@ -591,9 +597,11 @@ public struct MCPUsageRequestRowDTO: Codable, Equatable, Sendable {
     /// `succeeded` / `failed` when the harness's log says how the request
     /// ended; absent when it does not.
     public let status: String?
+    public let deviceId: String?
 
     public init(row: UsageRequestRow) {
         self.status = row.status?.rawValue
+        self.deviceId = row.deviceID
         self.id = row.id
         self.date = row.date
         self.tool = row.tool.rawValue
@@ -626,12 +634,15 @@ public struct MCPUsageRequestsDTO: Codable, Equatable, Sendable {
     /// sequence ended.
     public let nextCursor: String?
 
+    public let devices: [String]?
+
     public init(
         generatedAt: Date,
         range: MCPRangeDTO,
         filters: MCPUsageFiltersDTO,
-        page: UsageRequestPage
+        page: UsageRequestPage, devices: [String]? = nil
     ) {
+        self.devices = devices
         self.generatedAt = generatedAt
         self.range = range
         self.filters = filters
@@ -724,7 +735,10 @@ public struct MCPCostSnapshotsDTO: Codable, Equatable, Sendable {
     public let privacyModeEnabled: Bool
     public let tools: [MCPCostToolSnapshotDTO]
 
-    public init(generatedAt: Date, privacyModeEnabled: Bool, tools: [MCPCostToolSnapshotDTO]) {
+    public let devices: [String]?
+
+    public init(generatedAt: Date, privacyModeEnabled: Bool, tools: [MCPCostToolSnapshotDTO], devices: [String]? = nil) {
+        self.devices = devices
         self.generatedAt = generatedAt
         self.privacyModeEnabled = privacyModeEnabled
         self.tools = tools
@@ -751,7 +765,10 @@ public struct MCPCostHistoryDTO: Codable, Equatable, Sendable {
     public let updatedAt: Date
     public let days: [MCPCostHistoryPointDTO]
 
-    public init(timeframe: String, history: CostHistory) {
+    public let devices: [String]?
+
+    public init(timeframe: String, history: CostHistory, devices: [String]? = nil) {
+        self.devices = devices
         self.tool = history.tool.rawValue
         self.timeframe = timeframe
         self.updatedAt = history.updatedAt

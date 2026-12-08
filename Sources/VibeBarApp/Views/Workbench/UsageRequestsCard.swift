@@ -106,7 +106,8 @@ struct UsageRequestsCard: View {
                         UsageRequestRowView(
                             row: row,
                             time: Self.timeFormatter.string(from: row.date),
-                            sessionTitle: row.sessionId.flatMap { model.requestSessions[$0]?.title }
+                            sessionTitle: row.sessionId.flatMap { model.requestSessions[$0]?.title },
+                            device: row.deviceID.flatMap { model.requestDeviceNames[$0] }
                         )
                         .equatable()
                     }
@@ -220,6 +221,8 @@ private struct UsageRequestRowView: View, Equatable {
     let row: UsageRequestRow
     let time: String
     let sessionTitle: String?
+    /// Which device it ran on, while more than one is in view.
+    let device: String?
 
     private var isFailed: Bool { row.status == .failed }
 
@@ -244,7 +247,16 @@ private struct UsageRequestRowView: View, Equatable {
                 .frame(width: 118, alignment: .leading)
             HStack(spacing: 5) {
                 HarnessBrandIconView(harness: row.harness, size: 11, brandColored: true)
-                Text(row.harness.displayName).lineLimit(1)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(row.harness.displayName)
+                    if let device {
+                        Text(device)
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.secondary)
+                            .help(device)
+                    }
+                }
+                .lineLimit(1)
             }
             .frame(width: 120, alignment: .leading)
             if isFailed {

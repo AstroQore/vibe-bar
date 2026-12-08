@@ -110,6 +110,14 @@ public enum MCPToolCatalog {
         )
     }
 
+    private static var deviceFilter: MCPJSON {
+        .object([
+            "type": .string("array"),
+            "description": .string("Workspace device IDs or 'local'. Omit to include all synchronized devices and this Mac."),
+            "items": .object(["type": .string("string")])
+        ])
+    }
+
     private static var rangeProperties: [String: MCPJSON] {
         [
             "from": string("Inclusive ISO-8601 start of the window. Overrides 'days' when both are given."),
@@ -121,6 +129,7 @@ public enum MCPToolCatalog {
             ),
             "tools": toolFilter,
             "harnesses": harnessFilter,
+            "devices": deviceFilter,
             "statuses": stringEnumList(
                 UsageRequestStatusFilter.allCases.map(\.rawValue),
                 description: "Request outcomes to list: 'succeeded', 'failed' (the harness logged the request "
@@ -230,8 +239,8 @@ public enum MCPToolCatalog {
         name: "usage.summary",
         title: "Summarize token usage and spend",
         description: """
-            Headline requests, tokens and cost over a window, from the local per-request usage ledger. \
-            This is the usage/cost axis: rows are attributed to the local harness that produced them \
+            Headline requests, tokens and cost over a window, from this Mac and all synchronized devices by default. \
+            This is the usage/cost axis: rows are attributed to the harness that produced them \
             (Codex, Claude Code, Gemini CLI, Grok Build, Devin, Mistral Vibe, DeepSeek Harness, OpenCode, \
             WorkBuddy, …). Use groupBy 'harness' for 'who used the most', 'provider' for company-level \
             totals, 'model' for a per-model ranking. Harnesses that draw on no tracked quota (DeepSeek \
@@ -254,7 +263,7 @@ public enum MCPToolCatalog {
         description: """
             A zero-filled time series of tokens and cost over the same window and filters as \
             usage.summary — every bucket is present, including the empty ones. Hourly buckets only \
-            exist inside the ledger's detail window (the last 30 days); an hourly request over an older \
+            exist where request details are retained; an hourly request over a folded local \
             range resolves down to daily, and the response says which bucket was actually used.
             """,
         inputSchema: object(properties: rangeProperties.merging([
@@ -270,8 +279,7 @@ public enum MCPToolCatalog {
         title: "List individual requests",
         description: """
             The per-request log, newest first, over the same window and filters as usage.summary. \
-            Only the ledger's detail window (about the last 30 days) has request-level rows; older \
-            history survives as daily totals and is visible through usage.summary and usage.trend only. \
+            Local request details cover about 30 days; synchronized request details may cover up to 400 days. \
             Codex and Claude Code rows (ChatGPT Work and Claude Cowork included) also carry 'durationMs', \
             'firstTokenMs' and 'outputTokensPerSecond', measured from the local log's own timestamps: \
             request sent to last / first content block written, so 'firstTokenMs' is an upper bound; other \
@@ -290,23 +298,24 @@ public enum MCPToolCatalog {
         title: "Cost and token totals per provider",
         description: """
             Today / last 7 days / last 30 days / all-time cost, tokens and request counts per provider, \
-            from Vibe Bar's last cost scan. Cheaper than usage.summary and already aggregated, so prefer \
+            from Vibe Bar's last cost scan and all synchronized devices by default. Cheaper than usage.summary and already aggregated, so prefer \
             it for 'what have I spent'. When 'privacyModeEnabled' is true every window is empty by \
             design — say so rather than reporting zero spend.
             """,
-        inputSchema: object(properties: ["tools": toolFilter])
+        inputSchema: object(properties: ["tools": toolFilter, "devices": deviceFilter])
     )
 
     public static let costHistory = MCPTool(
         name: "cost.history",
         title: "Daily cost history for one provider",
         description: """
-            Day-by-day cost and token totals for a single provider. Use it for 'how has my spend moved \
+            Day-by-day cost and token totals for a single provider across all synced devices by default. Use it for 'how has my spend moved \
             this month'; use cost.snapshot for the current totals.
             """,
         inputSchema: object(
             properties: [
                 "tool": string("Provider to report on.", enumValues: toolValues),
+                "devices": deviceFilter,
                 "timeframe": string(
                     "How far back to go. Default '30d'.",
                     enumValues: ["7d", "30d", "all"]

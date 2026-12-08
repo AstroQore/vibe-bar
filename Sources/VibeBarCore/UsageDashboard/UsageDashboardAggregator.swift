@@ -168,6 +168,7 @@ public actor UsageDashboardAggregator {
         var harnesses: [Harness]?
         var model: String?
         var project: String?
+        var devices: UsageDeviceSelection
     }
 
     public init(
@@ -194,11 +195,12 @@ public actor UsageDashboardAggregator {
         for range: UsageDashboardRange,
         harnesses: [Harness]?,
         custom: UsageCustomRange? = nil,
+        devices: UsageDeviceSelection = .all,
         now: Date = Date()
     ) async -> DateInterval {
         var earliest: Date?
         if range == .all, let ledger {
-            earliest = try? await ledger.earliestUsageDate(harnesses: harnesses)
+            earliest = try? await ledger.earliestUsageDate(harnesses: harnesses, devices: devices)
         }
         return range.interval(now: now, earliest: earliest, custom: custom, calendar: calendar)
     }
@@ -229,7 +231,7 @@ public actor UsageDashboardAggregator {
             if query.model != nil {
                 inputs.ledgerSessionIDsInQuery = await sessionIDs(for: query, key: key, ledger: ledger)
             }
-            inputs.availableModels = (try? await ledger.availableModels(harnesses: query.harnesses)) ?? []
+            inputs.availableModels = (try? await ledger.availableModels(harnesses: query.harnesses, devices: query.devices)) ?? []
             inputs.projectOptions = await projectVariants(for: query, ledger: ledger)
                 .mapValues { $0.values.reduce(0, +) }
         }
@@ -455,7 +457,8 @@ private extension UsageDashboardAggregator.FactsKey {
             end: Date(timeIntervalSince1970: (query.interval.end.timeIntervalSince1970 / 60).rounded(.down) * 60),
             harnesses: query.harnesses,
             model: query.model,
-            project: query.project
+            project: query.project,
+            devices: query.devices
         )
     }
 }
@@ -551,7 +554,8 @@ extension UsageDashboardAggregator {
             range: .custom,
             interval: DateInterval(start: interval.start, end: calendar.startOfDay(for: now).addingTimeInterval(86_400)),
             model: query.model,
-            project: query.project
+            project: query.project,
+            devices: query.devices
         )
         var cacheKey = FactsKey(year)
         cacheKey.harnesses = query.harnesses
@@ -559,7 +563,7 @@ extension UsageDashboardAggregator {
         var readQuery = year
         readQuery.interval = interval
         let facts = await facts(for: readQuery, ledger: ledger)
-        var coverage = try? await ledger.earliestUsageDate(harnesses: query.harnesses)
+        var coverage = try? await ledger.earliestUsageDate(harnesses: query.harnesses, devices: query.devices)
         if query.project != nil, let floor = facts.detailFloorDay {
             let formatter = DateFormatter()
             formatter.calendar = calendar

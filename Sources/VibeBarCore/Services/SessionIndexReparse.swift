@@ -99,14 +99,9 @@ public enum SessionIndexReparse {
     /// A gate that cannot be claimed leaves the stamp alone, so the next
     /// launch tries again.
     ///
-    /// Dropping a cursor only makes the next indexing pass re-read the file;
-    /// it does not run one. Nothing else may: the Workbench refreshes when it
-    /// is opened, and the MCP tools back-fill only an index that has never
-    /// held a row, so on a Mac where only agents read sessions the rows would
-    /// keep their old reading indefinitely. So when any step dropped a cursor,
-    /// `refreshAfterDrop` — one indexing pass — runs straight away, inside
-    /// the same hold of the gate, and owes nothing to the Workbench's own
-    /// rescan throttle.
+    /// Dropping a cursor makes the next indexing pass re-read the file; it
+    /// does not run one. App launch requests a full pass when any step
+    /// dropped a cursor (`refreshAfterPreparation`).
     @discardableResult
     public static func runIfNeededBehindGate(
         databaseURL: URL = VibeBarLocalStore.sessionIndexURL,

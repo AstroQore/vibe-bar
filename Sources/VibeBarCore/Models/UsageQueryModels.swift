@@ -40,6 +40,16 @@ public enum UsageRequestStatusFilter: String, Codable, Sendable, CaseIterable {
     }
 }
 
+public enum UsageDeviceSelection: Sendable, Hashable {
+    case all
+    case local
+    case devices(Set<String>)
+
+    /// The portable name of the local ledger for MCP and callers that have
+    /// no workspace device ID yet.
+    public static let localIdentifier = "local"
+}
+
 public struct UsageQueryFilter: Sendable, Equatable {
     public var range: DateInterval
     public var tools: [ToolType]?
@@ -55,19 +65,22 @@ public struct UsageQueryFilter: Sendable, Equatable {
     /// requests exist only within the ledger's detail window (about 30
     /// days); older days keep how many failed, not which ones.
     public var statuses: [UsageRequestStatusFilter]?
+    public var devices: UsageDeviceSelection
 
     public init(
         range: DateInterval,
         tools: [ToolType]? = nil,
         harnesses: [Harness]? = nil,
         models: [String]? = nil,
-        statuses: [UsageRequestStatusFilter]? = nil
+        statuses: [UsageRequestStatusFilter]? = nil,
+        devices: UsageDeviceSelection = .all
     ) {
         self.range = range
         self.tools = tools
         self.harnesses = harnesses
         self.models = models
         self.statuses = statuses
+        self.devices = devices
     }
 }
 
@@ -436,6 +449,8 @@ public struct UsageRequestRow: Sendable, Equatable, Identifiable {
     public let firstTokenMs: Int64?
     /// How the request ended, when the harness says; `nil` = unknown.
     public let status: UsageRequestStatus?
+    public let deviceID: String?
+    public let syncedProjectPath: String?
 
     public init(
         id: Int64,
@@ -453,9 +468,13 @@ public struct UsageRequestRow: Sendable, Equatable, Identifiable {
         sourceKey: String?,
         durationMs: Int64? = nil,
         firstTokenMs: Int64? = nil,
-        status: UsageRequestStatus? = nil
+        status: UsageRequestStatus? = nil,
+        deviceID: String? = nil,
+        syncedProjectPath: String? = nil
     ) {
         self.status = status
+        self.deviceID = deviceID
+        self.syncedProjectPath = syncedProjectPath
         self.id = id
         self.date = date
         self.tool = tool

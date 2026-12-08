@@ -2,6 +2,17 @@ import SwiftUI
 import VibeBarCore
 
 enum RemoteSyncStatusCopy {
+    static func configurationTitle(for state: RemoteProbeService.ConfigurationState) -> String? {
+        switch state {
+        case .credentialsUnavailable: return L10n.Settings.Remote.Sync.credentialsUnavailable
+        case .configurationUnavailable: return L10n.Settings.Remote.Sync.configurationUnavailable
+        case .ledgerUnavailable: return L10n.Settings.Remote.Sync.ledgerUnavailable
+        case .unconfigured, .ready: return nil
+        }
+    }
+
+    static var rejoinAction: String { L10n.Settings.Remote.rejoinWithCode }
+
     static func title(for code: String) -> String {
         switch code {
         case "network_offline": return L10n.Settings.Remote.Sync.offline
@@ -50,20 +61,26 @@ private var costFormat: FloatingPointFormatStyle<Double>.Currency {
     .currency(code: "USD").locale(AppLocale.current)
 }
 
+/// The popover's Devices page: the sync group's devices, then the machines of
+/// the previous remote feature.
 struct RemoteMachinesPage: View {
     let density: Theme.Density
 
+    @EnvironmentObject private var environment: AppEnvironment
     @EnvironmentObject private var service: RemoteProbeService
     @EnvironmentObject private var settingsStore: SettingsStore
 
     var body: some View {
         VStack(alignment: .leading, spacing: density.interSectionSpacing) {
-            if !service.isConfigured {
-                stateCard(
-                    icon: "lock.slash",
-                    title: L10n.Popover.Machines.notConfigured,
-                    detail: L10n.Popover.Machines.notConfiguredDetail
-                )
+            DeviceSyncDeviceCards(density: density, model: environment.deviceSync)
+            if let title = RemoteSyncStatusCopy.configurationTitle(for: service.configurationState) {
+                stateCard(icon: "exclamationmark.triangle", title: title, detail: nil) {
+                    environment.showSettings(.page(.remote))
+                }
+                machineGrid
+            } else if !service.hasConfiguration {
+                // Nothing to say: a page with no devices is not in the strip.
+                EmptyView()
             } else if service.machines.isEmpty {
                 stateCard(
                     icon: service.isRefreshing ? "arrow.triangle.2.circlepath" : "server.rack",
@@ -242,12 +259,14 @@ struct RemoteMachinesPage: View {
             Text(L10n.Popover.Machines.sequence(value: String(machine.lastSequence)))
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(.tertiary)
-            Toggle(L10n.Popover.Machines.includeInTotals, isOn: includedInTotals(machine))
-                .toggleStyle(.switch)
-                .controlSize(.mini)
-                .font(.system(size: max(9, density.subtitleFontSize - 1)))
-                .fixedSize()
-                .help(L10n.Popover.Machines.includeInTotalsHelp)
+            if !service.configurationState.isBlocked {
+                Toggle(L10n.Popover.Machines.includeInTotals, isOn: includedInTotals(machine))
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .font(.system(size: max(9, density.subtitleFontSize - 1)))
+                    .fixedSize()
+                    .help(L10n.Popover.Machines.includeInTotalsHelp)
+            }
         }
     }
 
@@ -274,7 +293,7 @@ struct RemoteMachinesPage: View {
     }
 
     private func freshness(_ machine: RemoteMachineSummary) -> some View {
-        let freshness = RemoteMachineFreshness.evaluate(
+        let freshness: RemoteMachineFreshness = service.configurationState.isBlocked ? .stale : .evaluate(
             lastSeenAt: machine.lastSeenAt,
             expectedReportIntervalSeconds: machine.expectedReportIntervalSeconds
         )
@@ -346,18 +365,26 @@ struct RemoteMachinesPage: View {
         )
     }
 
-    private func stateCard(icon: String, title: String, detail: String) -> some View {
+    private func stateCard(
+        icon: String, title: String, detail: String?, openRemoteSettings: (() -> Void)? = nil
+    ) -> some View {
         VStack(spacing: density.cardSpacing) {
             Image(systemName: icon)
                 .font(.system(size: density.titleFontSize + 8, weight: .light))
                 .foregroundStyle(.secondary)
             Text(title)
                 .font(.system(size: density.titleFontSize, weight: .semibold))
-            Text(detail)
-                .font(.system(size: density.subtitleFontSize))
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 430)
+            if let detail {
+                Text(detail)
+                    .font(.system(size: density.subtitleFontSize))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 430)
+            }
+            if let openRemoteSettings {
+                Button(RemoteSyncStatusCopy.rejoinAction, action: openRemoteSettings)
+                    .buttonStyle(.vibeBar)
+            }
         }
         .frame(maxWidth: .infinity)
         .padding(.horizontal, density.cardPadding)

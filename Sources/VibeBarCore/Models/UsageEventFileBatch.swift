@@ -24,11 +24,7 @@ public struct PricedUsageEvent: Sendable, Equatable {
 
     static func micros(fromUSD usd: Double) -> Int64? {
         let scaled = (usd * 1_000_000).rounded()
-        guard scaled.isFinite,
-              scaled >= Double(Int64.min),
-              scaled <= Double(Int64.max)
-        else { return nil }
-        return Int64(scaled)
+        return Int64(exactly: scaled)
     }
 
     public static func == (lhs: PricedUsageEvent, rhs: PricedUsageEvent) -> Bool {
@@ -41,6 +37,8 @@ public struct PricedUsageEvent: Sendable, Equatable {
             && lhs.event.cacheCreation == rhs.event.cacheCreation
             && lhs.event.messageId == rhs.event.messageId
             && lhs.event.requestId == rhs.event.requestId
+            && lhs.event.nativeIdentity == rhs.event.nativeIdentity
+            && lhs.event.nativeSessionId == rhs.event.nativeSessionId
             && lhs.event.projectPath == rhs.event.projectPath
             && lhs.event.durationMs == rhs.event.durationMs
             && lhs.event.firstTokenMs == rhs.event.firstTokenMs
@@ -67,6 +65,9 @@ public struct UsageEventFileBatch: Sendable {
     /// left out on purpose, not because the source lost them. Source
     /// replacement never deletes a stored row older than this.
     public let retainedSince: Date?
+    /// Revision actually used to parse this source. Legacy cached batches
+    /// have no stamp and use revision 1.
+    public let usageParserVersion: Int?
 
     /// Sentinel `size` for a batch whose events came from a stale cache
     /// fallback rather than from the file on disk (the AntiGravity `.pb`
@@ -83,7 +84,8 @@ public struct UsageEventFileBatch: Sendable {
         size: Int64,
         events: [PricedUsageEvent],
         sourceKey: String? = nil,
-        retainedSince: Date? = nil
+        retainedSince: Date? = nil,
+        usageParserVersion: Int? = nil
     ) {
         self.tool = tool
         self.filePath = filePath
@@ -92,6 +94,7 @@ public struct UsageEventFileBatch: Sendable {
         self.events = events
         self.sourceKey = sourceKey
         self.retainedSince = retainedSince
+        self.usageParserVersion = usageParserVersion
     }
 }
 

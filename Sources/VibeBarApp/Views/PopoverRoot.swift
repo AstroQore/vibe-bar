@@ -21,6 +21,10 @@ struct PopoverRoot: View {
     @State private var overviewPage: OverviewPage = .overview
     @State private var staleCacheCheckedPage: OverviewPage?
     @State private var hasAppliedInitialPage = false
+    /// Whether this Mac is in a sync group. Mirrored rather than observed:
+    /// the model publishes far more than this, and the root need not redraw
+    /// for it.
+    @State private var isInSyncGroup = false
 
     var body: some View {
         let shellDensity = shellDensity
@@ -35,8 +39,8 @@ struct PopoverRoot: View {
                 isRefreshing: isRefreshing,
                 titleFontSize: shellDensity.titleFontSize + 2,
                 subtitleFontSize: shellDensity.subtitleFontSize,
-                accessory: AnyView(OverviewPageSwitch(selection: pageSelection, density: shellDensity)),
-                onRefresh: { environment.refreshAll() },
+                accessory: AnyView(OverviewPageSwitch(selection: pageSelection, density: shellDensity, isInSyncGroup: isInSyncGroup)),
+                onRefresh: refresh,
                 onToggleMiniWindow: onToggleMiniWindow,
                 onShowWorkbench: { environment.showWorkbench() },
                 onShowSettings: { environment.showSettingsWindow() }
@@ -97,7 +101,7 @@ struct PopoverRoot: View {
                 // a tab that is not in the strip leaves nothing selected.
                 let pages = OverviewPage.visiblePages(
                     settings: settingsStore.settings,
-                    remoteConfigured: remoteProbeService.isConfigured
+                    hasDevices: remoteProbeService.hasConfiguration || environment.deviceSync.presentation.isMember
                 )
                 overviewPage = pages.contains(initialPage) ? initialPage : .overview
             }
@@ -106,6 +110,12 @@ struct PopoverRoot: View {
         .onChange(of: overviewPage) { _, _ in
             refreshStaleCacheForCurrentPage()
         }
+        .onReceive(environment.deviceSync.$presentation.map(\.isMember).removeDuplicates()) { isInSyncGroup = $0 }
+    }
+
+    private func refresh() {
+        environment.refreshAll()
+        if overviewPage == .machines, isInSyncGroup { environment.deviceSync.perform(.syncNow) }
     }
 
     private var pageSelection: Binding<OverviewPage> {
@@ -186,7 +196,7 @@ struct PopoverRoot: View {
         case .cognition: return "Cognition"
         case .mistralAI: return "Mistral AI"
         case .misc: return L10n.Popover.Tab.misc
-        case .machines: return L10n.Popover.Tab.machines
+        case .machines: return L10n.Popover.Tab.devices
         }
     }
 
@@ -195,7 +205,7 @@ struct PopoverRoot: View {
         case .overview: return L10n.Popover.Header.overviewSubtitle
         case .openAI, .claude, .googleAI, .grok, .metaAI, .cognition, .mistralAI: return nil
         case .misc: return L10n.Popover.Header.miscSubtitle
-        case .machines: return L10n.Popover.Header.machinesSubtitle
+        case .machines: return L10n.Popover.Header.devicesSubtitle
         }
     }
 
@@ -233,7 +243,9 @@ struct PopoverRoot: View {
     }
 
     private var latestUpdated: Date? {
-        if overviewPage == .machines { return remoteProbeService.lastUpdated }
+        if overviewPage == .machines {
+            return [remoteProbeService.lastUpdated, environment.deviceSync.presentation.lastSync].compactMap { $0 }.max()
+        }
         return visibleAccounts
             .compactMap { quotaService.lastUpdatedByAccount[$0.id] }
             .max()
@@ -323,18 +335,19 @@ enum OverviewPage: String, CaseIterable, Identifiable {
 
     /// Tabs currently visible in the popover, in strip order.
     ///
-    /// Remote machines is experimental and appears only once a workspace is
-    /// connected. There is no separate opt-in switch because connecting one
+    /// Devices appears once this Mac is in a sync group or bound to a
+    /// workspace of the previous remote feature, including while either is
+    /// blocked. There is no separate opt-in switch because connecting one
     /// *is* the opt-in — and an empty tab that every user carries is a worse
     /// answer than no tab, since the strip's width is shared by every
     /// provider the user actually has.
     static func visiblePages(
         settings: AppSettings,
-        remoteConfigured: Bool
+        hasDevices: Bool
     ) -> [OverviewPage] {
         [.overview]
             + settings.visibleCoreProviderList.compactMap(OverviewPage.page(for:))
-            + (remoteConfigured ? [.machines] : [])
+            + (hasDevices ? [.machines] : [])
             + [.misc]
     }
 
@@ -369,7 +382,7 @@ enum OverviewPage: String, CaseIterable, Identifiable {
         case .cognition: return "Cognition"
         case .mistralAI: return "Mistral AI"
         case .misc:     return L10n.Popover.Tab.miscShort
-        case .machines: return L10n.Popover.Tab.machines
+        case .machines: return L10n.Popover.Tab.devices
         }
     }
 
@@ -403,6 +416,7 @@ enum OverviewPage: String, CaseIterable, Identifiable {
 private struct OverviewPageSwitch: View {
     @Binding var selection: OverviewPage
     let density: Theme.Density
+    let isInSyncGroup: Bool
 
     @EnvironmentObject var settingsStore: SettingsStore
     @EnvironmentObject var remoteProbeService: RemoteProbeService
@@ -410,11 +424,11 @@ private struct OverviewPageSwitch: View {
     private var visiblePages: [OverviewPage] {
         OverviewPage.visiblePages(
             settings: settingsStore.settings,
-            remoteConfigured: remoteProbeService.isConfigured
+            hasDevices: remoteProbeService.hasConfiguration || isInSyncGroup
         )
     }
 
-    /// Marks only, in three groups — Overview, the companies, then Machines
+    /// Marks only, in three groups — Overview, the companies, then Devices
     /// and Misc. The header title beside the strip already names the page, so
     /// a label on the selected tab said it twice and cost the width a
     /// seventh or eighth company needs; every tab keeps its name in the
@@ -435,7 +449,7 @@ private struct OverviewPageSwitch: View {
         }
         // Disconnecting a workspace removes a tab while the user is standing
         // on it, so the same fallback has to watch configuration too.
-        .onChange(of: remoteProbeService.isConfigured) { _, _ in
+        .onChange(of: remoteProbeService.hasConfiguration || isInSyncGroup) { _, _ in
             fallBackIfSelectionVanished()
         }
     }
@@ -581,7 +595,7 @@ private struct OverviewSwitchIcon: View {
                 Image(systemName: "square.grid.2x2")
                     .font(.system(size: Self.iconSize, weight: .medium))
             case .machines:
-                Image(systemName: "server.rack")
+                Image(systemName: "laptopcomputer")
                     .font(.system(size: Self.iconSize, weight: .medium))
             case .openAI:
                 CompanyBrandIconView(tool: .codex, size: Self.iconSize)

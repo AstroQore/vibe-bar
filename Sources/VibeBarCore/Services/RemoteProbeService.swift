@@ -4,16 +4,66 @@ import Combine
 @MainActor
 public final class RemoteProbeService: ObservableObject {
     @Published public private(set) var machines: [RemoteMachineSummary] = []
-    @Published public private(set) var isConfigured = false
+    @Published public private(set) var configurationState: ConfigurationState = .unconfigured
+    public enum ConfigurationState: Equatable, Sendable {
+        case unconfigured, ready, credentialsUnavailable, configurationUnavailable, ledgerUnavailable
+
+        public var isBlocked: Bool {
+            switch self {
+            case .credentialsUnavailable, .configurationUnavailable, .ledgerUnavailable: return true
+            case .unconfigured, .ready: return false
+            }
+        }
+    }
     @Published public private(set) var isRefreshing = false
     @Published public private(set) var lastUpdated: Date?
     @Published public private(set) var lastErrorCode: String?
 
+    public var hasConfiguration: Bool { configurationState != .unconfigured }
+    public var isConfigured: Bool { configurationState == .ready }
+
     private var config: RemoteCoreConfig?
-    private var identity: RemoteCoreIdentity?
-    private var client: RemoteRelayClient?
+    private var connection: Connection?
     private var ledger: RemoteUsageLedger?
     private var refreshLoop: Task<Void, Never>?
+    private var needsConfigurationLoad = true
+    private let configurationSource: ConfigurationSource?
+    private let isDemo: Bool
+    private let credentialRetryDelays: [Duration]
+
+    /// Provisioning reads are injectable independently of Relay requests.
+    struct ConfigurationSource: Sendable {
+        var loadConfig: @Sendable () throws -> RemoteCoreConfig?
+        var loadIdentity: @Sendable () throws -> RemoteCoreIdentity
+        var makeClient: @Sendable (RemoteCoreConfig) throws -> RemoteRelayClient
+        var openLedger: @Sendable (_ readOnly: Bool) throws -> RemoteUsageLedger
+        var updateProbeRoster: @Sendable (RemoteCoreConfig) throws -> Void = { _ in }
+
+        static let live = Self(
+            loadConfig: { try RemoteCoreConfigStore.loadIfPresent() },
+            loadIdentity: { try RemoteCoreIdentityStore.load() },
+            makeClient: { config in
+                let bearer = try RemoteCoreIdentityStore.relayBearerToken(workspaceID: config.workspaceID)
+                return RemoteRelayClient(config: config, bearerToken: bearer)
+            },
+            openLedger: { try RemoteUsageLedger(readOnly: $0) },
+            updateProbeRoster: { try RemoteCoreConfigStore.updateProbeRoster($0) }
+        )
+    }
+
+    private struct Connection: Sendable {
+        let identity: RemoteCoreIdentity
+        let client: RemoteRelayClient
+    }
+
+    private struct ConfigurationRead: Sendable {
+        let state: ConfigurationState
+        var config: RemoteCoreConfig?
+        var connection: Connection?
+        var ledger: RemoteUsageLedger?
+        var history: [RemoteMachineSummary]?
+    }
+
     /// Identity wrapper for the one sync currently executing. Callers join the
     /// same run instead of queueing another pass, and identity comparison keeps
     /// a late completion from clearing a newer run.
@@ -26,7 +76,7 @@ public final class RemoteProbeService: ObservableObject {
     }
 
     private var activeRefresh: RefreshRun?
-    /// Bumped by every (re)load. An in-flight refresh() captured the previous
+    /// Bumped when a load starts or the service stops. A refresh captured the previous
     /// configuration; it must stop publishing (and acknowledging) the moment
     /// this no longer matches the generation it started under.
     private var configurationGeneration = 0
@@ -47,14 +97,16 @@ public final class RemoteProbeService: ObservableObject {
     /// failure keeps the ordinary local snapshots usable.
     public func costSnapshots(
         includingMachineIDs machineIDs: Set<String>,
-        now: Date = Date()
+        now: Date = Date(),
+        replacements: [String: Date] = [:]
     ) async -> [ToolType: CostSnapshot] {
-        guard let config, let ledger, !machineIDs.isEmpty else { return [:] }
+        guard !needsConfigurationLoad, let config, let ledger, !machineIDs.isEmpty else { return [:] }
         do {
             return try await ledger.costSnapshots(
                 workspaceID: config.workspaceID,
                 selectedMachineIDs: machineIDs,
-                now: now
+                now: now,
+                replacements: replacements
             )
         } catch {
             SafeLog.warn("remote cost aggregation skipped: invalid local ledger state")
@@ -62,13 +114,22 @@ public final class RemoteProbeService: ObservableObject {
         }
     }
 
-    public init() {
-        loadConfiguration()
+    public convenience init() {
+        self.init(configurationSource: .live, isDemo: DemoMode.isEnabled)
     }
 
-    /// Test seam: build a service already bound to an in-memory configuration
-    /// and stubbed relay/ledger, bypassing the Keychain and `~/.vibebar` reads
-    /// the production initializer performs. Not used by product code.
+    init(
+        configurationSource: ConfigurationSource,
+        isDemo: Bool = false,
+        credentialRetryDelays: [Duration] = [.seconds(5), .seconds(15), .seconds(60), .seconds(300)]
+    ) {
+        self.configurationSource = configurationSource
+        self.isDemo = isDemo
+        self.credentialRetryDelays = credentialRetryDelays
+    }
+
+    /// Test seam for a service already bound to a stubbed Relay and a
+    /// temporary ledger.
     init(
         config: RemoteCoreConfig,
         identity: RemoteCoreIdentity,
@@ -76,124 +137,148 @@ public final class RemoteProbeService: ObservableObject {
         ledger: RemoteUsageLedger,
         relayRetryDelays: [Duration] = [.seconds(1), .seconds(2)]
     ) {
+        configurationSource = nil
+        isDemo = false
+        credentialRetryDelays = []
+        needsConfigurationLoad = false
         self.config = config
-        self.identity = identity
-        self.client = client
+        self.connection = Connection(identity: identity, client: client)
         self.ledger = ledger
         self.relayRetryDelays = relayRetryDelays
-        self.isConfigured = true
+        configurationState = .ready
     }
 
-    private func loadConfiguration() {
+    private func loadConfiguration() async {
+        guard let configurationSource else { return }
         configurationGeneration += 1
-        if DemoMode.isEnabled {
-            loadDemoConfiguration()
-            return
-        }
-        do {
-            let config = try RemoteCoreConfigStore.load()
-            let identity = try RemoteCoreIdentityStore.loadOrCreate()
-            let bearer = try RemoteCoreIdentityStore.relayBearerToken(
-                workspaceID: config.workspaceID
-            )
-            let ledger = try RemoteUsageLedger()
-            self.config = config
-            self.identity = identity
-            self.client = RemoteRelayClient(config: config, bearerToken: bearer)
-            self.ledger = ledger
-            self.isConfigured = true
-            self.lastErrorCode = nil
-        } catch {
-            self.config = nil
-            self.identity = nil
-            self.client = nil
-            self.ledger = nil
-            self.isConfigured = false
-            self.machines = []
-            self.lastUpdated = nil
-            self.lastErrorCode = (error as? RemoteSyncError)?.code
-        }
-    }
-
-    /// Demo mode reads the demo home's `remote_core.json` and ledger and
-    /// nothing else: no Keychain identity, no bearer token, no Relay client.
-    /// `performRefresh` then has nothing to sync with and returns at its
-    /// guard, so the machines shown are exactly the ledger's last import.
-    private func loadDemoConfiguration() {
         let generation = configurationGeneration
-        do {
-            let config = try RemoteCoreConfigStore.load()
-            let ledger = try RemoteUsageLedger()
-            self.config = config
-            self.identity = nil
-            self.client = nil
-            self.ledger = ledger
-            self.isConfigured = true
-            self.lastErrorCode = nil
-            Task { @MainActor [weak self] in
-                let summaries = try? await ledger.machineSummaries(workspaceID: config.workspaceID)
-                guard let self, generation == self.configurationGeneration else { return }
-                self.machines = summaries ?? []
-                self.lastUpdated = summaries?.map(\.lastSeenAt).max()
-            }
-        } catch {
-            self.config = nil
-            self.identity = nil
-            self.client = nil
-            self.ledger = nil
-            self.isConfigured = false
-            self.machines = []
-            self.lastUpdated = nil
-            self.lastErrorCode = (error as? RemoteSyncError)?.code
+        let demo = isDemo
+        let result = await Task.detached(priority: .utility) {
+            await Self.readConfiguration(configurationSource, isDemo: demo)
+        }.value
+        guard !Task.isCancelled, generation == configurationGeneration else { return }
+
+        let sameBinding = config?.workspaceID == result.config?.workspaceID
+            && config?.coreDeviceID == result.config?.coreDeviceID
+            && result.state != .unconfigured
+        let updatedMachines = result.history ?? (sameBinding ? machines : [])
+        let blockedChanged = configurationState.isBlocked != result.state.isBlocked
+        config = result.config
+        connection = result.connection
+        ledger = result.ledger
+        needsConfigurationLoad = false
+        configurationState = result.state
+        lastErrorCode = nil
+        if demo {
+            lastUpdated = result.history?.map(\.lastSeenAt).max()
+        } else if !sameBinding {
+            lastUpdated = nil
+        }
+        if updatedMachines != machines || blockedChanged {
+            machines = updatedMachines
         }
     }
 
-    /// Re-read provisioning from disk after the settings pane installs or
-    /// removes it, so a restart is never required. Cancels and awaits the old
-    /// refresh loop before reloading, so a sync captured under the previous
-    /// configuration can never interleave with the new one; stray refreshes
-    /// started outside the loop are fenced by `configurationGeneration`.
+    private nonisolated static func readConfiguration(
+        _ source: ConfigurationSource, isDemo: Bool
+    ) async -> ConfigurationRead {
+        let config: RemoteCoreConfig
+        do {
+            guard let installed = try source.loadConfig() else {
+                return ConfigurationRead(state: .unconfigured)
+            }
+            config = installed
+        } catch {
+            return await readHistory(source, state: .configurationUnavailable, config: nil)
+        }
+
+        if isDemo {
+            return await readHistory(source, state: .ready, config: config)
+        }
+        let identity: RemoteCoreIdentity
+        let client: RemoteRelayClient
+        do {
+            identity = try source.loadIdentity()
+            client = try source.makeClient(config)
+        } catch {
+            return await readHistory(source, state: .credentialsUnavailable, config: config)
+        }
+        do {
+            let ledger = try source.openLedger(false)
+            return ConfigurationRead(
+                state: .ready, config: config,
+                connection: Connection(identity: identity, client: client), ledger: ledger
+            )
+        } catch {
+            return await readHistory(source, state: .ledgerUnavailable, config: config)
+        }
+    }
+
+    private nonisolated static func readHistory(
+        _ source: ConfigurationSource, state: ConfigurationState, config: RemoteCoreConfig?
+    ) async -> ConfigurationRead {
+        do {
+            let ledger = try source.openLedger(true)
+            let history = try await ledger.historicalMachineSummaries(workspaceID: config?.workspaceID)
+            return ConfigurationRead(
+                state: state, config: config, ledger: state == .ready ? ledger : nil, history: history
+            )
+        } catch {
+            return ConfigurationRead(state: state == .ready ? .ledgerUnavailable : state, config: config)
+        }
+    }
+
+    /// Re-read provisioning after an explicit install or disconnect.
+    /// Fence the old binding immediately and drain its work before loading.
     public func reconfigure() {
         let oldLoop = refreshLoop
-        refreshLoop?.cancel()
-        refreshLoop = nil
-        Task { [weak self] in
-            await oldLoop?.value
-            // Also drain refreshes launched outside the loop (Sync now,
-            // AppEnvironment.refreshAll) so the restarted loop's first pass
-            // runs immediately instead of skipping and sleeping 60s.
-            while let active = self?.activeRefresh {
-                await active.task.value
-                guard let self else { return }
-                if self.activeRefresh === active {
-                    self.activeRefresh = nil
-                }
-            }
-            guard let self else { return }
-            self.loadConfiguration()
-            if self.isConfigured {
-                self.start()
-            }
-        }
+        stop()
+        needsConfigurationLoad = true
+        start(after: oldLoop)
     }
 
     public func start() {
-        guard refreshLoop == nil, isConfigured else { return }
-        refreshLoop = Task { [weak self] in
-            while !Task.isCancelled {
-                await self?.refresh()
+        start(after: nil)
+    }
+
+    private func start(after oldLoop: Task<Void, Never>?) {
+        guard refreshLoop == nil else { return }
+        refreshLoop = Task(priority: .utility) { [weak self] in
+            await oldLoop?.value
+            if let active = self?.activeRefresh {
+                await active.task.value
+                if self?.activeRefresh === active { self?.activeRefresh = nil }
+            }
+            guard !Task.isCancelled else { return }
+            if self?.needsConfigurationLoad == true { await self?.loadConfiguration() }
+
+            var attempt = 0
+            while !Task.isCancelled, let state = self?.configurationState, self?.isDemo == false {
                 do {
-                    try await Task.sleep(for: .seconds(60))
+                    switch state {
+                    case .credentialsUnavailable, .configurationUnavailable, .ledgerUnavailable:
+                        guard let delays = self?.credentialRetryDelays, !delays.isEmpty else { return }
+                        try await Task.sleep(for: delays[attempt])
+                        attempt = min(attempt + 1, delays.count - 1)
+                        await self?.loadConfiguration()
+                    case .ready:
+                        await self?.refresh()
+                        try await Task.sleep(for: .seconds(60))
+                    case .unconfigured:
+                        return
+                    }
                 } catch {
-                    break
+                    return
                 }
             }
         }
     }
 
     public func stop() {
+        configurationGeneration += 1
         refreshLoop?.cancel()
         refreshLoop = nil
+        activeRefresh?.task.cancel()
     }
 
     public func refresh() async {
@@ -237,11 +322,12 @@ public final class RemoteProbeService: ObservableObject {
                     "remote roster: skipped \(resolution.skipped) active probe(s) with an unusable signing key"
                 )
             }
-            guard let updated = try RemoteProbeRoster.updatedConfiguration(
+            guard let configurationSource,
+                  let updated = try RemoteProbeRoster.updatedConfiguration(
                 for: config,
                 resolution: resolution
             ) else { return config }
-            try RemoteCoreConfigStore.updateProbeRoster(updated)
+            try configurationSource.updateProbeRoster(updated)
             self.config = updated
             SafeLog.net("remote roster updated: \(updated.probeSigningPublicKeys.count) authorized probe(s)")
             return updated
@@ -286,6 +372,7 @@ public final class RemoteProbeService: ObservableObject {
         generation: Int,
         _ request: () async throws -> T
     ) async throws -> T {
+        guard !Task.isCancelled, generation == configurationGeneration else { throw RefreshSuperseded() }
         for delay in relayRetryDelays {
             do {
                 return try await request()
@@ -316,6 +403,7 @@ public final class RemoteProbeService: ObservableObject {
         try await withRelayRetry(generation: generation) {
             try await client.acknowledge(cursor: cursor)
         }
+        guard generation == configurationGeneration else { throw RefreshSuperseded() }
         try await ledger.recordSync(
             workspaceID: config.workspaceID,
             coreDeviceID: config.coreDeviceID,
@@ -325,10 +413,10 @@ public final class RemoteProbeService: ObservableObject {
     }
 
     private func performRefresh() async {
-        guard !isRefreshing,
-              var config = self.config,
-              let identity, let client, let ledger
+        guard !Task.isCancelled, !isRefreshing, !needsConfigurationLoad,
+              var config = self.config, let connection, let ledger
         else { return }
+        let (identity, client) = (connection.identity, connection.client)
         let generation = configurationGeneration
         isRefreshing = true
         defer { isRefreshing = false }
@@ -368,6 +456,7 @@ public final class RemoteProbeService: ObservableObject {
                 var processed: String?
                 do {
                     for batch in page.batches {
+                        guard generation == configurationGeneration else { return }
                         do {
                             let opened = try RemoteProtocolCrypto.openIngestEnvelope(
                                 batch.envelope,

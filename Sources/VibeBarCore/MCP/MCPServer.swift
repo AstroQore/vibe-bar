@@ -113,8 +113,11 @@ public protocol MCPDataSource: AnyObject, Sendable {
         pageSize: Int
     ) async throws -> UsageRequestPage
 
+    func usageDeviceIDs(_ selection: UsageDeviceSelection) async -> [String]?
     func costSnapshots(tools: [ToolType]?) async throws -> MCPCostSnapshotsDTO
     func costHistory(tool: ToolType, timeframe: MCPCostHistoryTimeframe) async throws -> CostHistory
+    func costSnapshots(tools: [ToolType]?, devices: UsageDeviceSelection) async throws -> MCPCostSnapshotsDTO
+    func costHistory(tool: ToolType, timeframe: MCPCostHistoryTimeframe, devices: UsageDeviceSelection) async throws -> CostHistory
 
     func searchSessions(
         query: String,
@@ -146,6 +149,18 @@ public protocol MCPDataSource: AnyObject, Sendable {
         apps: [SkillAppTarget],
         method: SkillSyncMethod
     ) async throws -> MCPSkillInstallDTO
+}
+
+public extension MCPDataSource {
+    func usageDeviceIDs(_ selection: UsageDeviceSelection) async -> [String]? { nil }
+
+    func costSnapshots(tools: [ToolType]?, devices: UsageDeviceSelection) async throws -> MCPCostSnapshotsDTO {
+        try await costSnapshots(tools: tools)
+    }
+
+    func costHistory(tool: ToolType, timeframe: MCPCostHistoryTimeframe, devices: UsageDeviceSelection) async throws -> CostHistory {
+        try await costHistory(tool: tool, timeframe: timeframe)
+    }
 }
 
 // MARK: - Server
@@ -418,7 +433,8 @@ public final class MCPServer: @unchecked Sendable {
             filters: filter.mcpFilters,
             metrics: metrics,
             groupBy: grouping?.rawValue,
-            rows: rows
+            rows: rows,
+            devices: await dataSource.usageDeviceIDs(filter.devices)
         )
     }
 
@@ -430,7 +446,8 @@ public final class MCPServer: @unchecked Sendable {
             generatedAt: now(),
             range: MCPRangeDTO(from: filter.range.start, to: filter.range.end),
             filters: filter.mcpFilters,
-            series: series
+            series: series,
+            devices: await dataSource.usageDeviceIDs(filter.devices)
         )
     }
 
@@ -451,20 +468,23 @@ public final class MCPServer: @unchecked Sendable {
             generatedAt: now(),
             range: MCPRangeDTO(from: filter.range.start, to: filter.range.end),
             filters: filter.mcpFilters,
-            page: page
+            page: page,
+            devices: await dataSource.usageDeviceIDs(filter.devices)
         )
     }
 
     private func costSnapshot(_ arguments: MCPArguments) async throws -> MCPCostSnapshotsDTO {
         let tools = try arguments.optionalEnumList("tools", ToolType.self)
-        return try await dataSource.costSnapshots(tools: tools)
+        return try await dataSource.costSnapshots(tools: tools, devices: arguments.deviceSelection())
     }
 
     private func costHistory(_ arguments: MCPArguments) async throws -> MCPCostHistoryDTO {
         let tool = try arguments.requiredEnum("tool", ToolType.self)
         let timeframe = try arguments.optionalEnum("timeframe", MCPCostHistoryTimeframe.self) ?? .thirtyDays
-        let history = try await dataSource.costHistory(tool: tool, timeframe: timeframe)
-        return MCPCostHistoryDTO(timeframe: timeframe.rawValue, history: history)
+        let devices = try arguments.deviceSelection()
+        let history = try await dataSource.costHistory(tool: tool, timeframe: timeframe, devices: devices)
+        return MCPCostHistoryDTO(timeframe: timeframe.rawValue, history: history,
+                                 devices: await dataSource.usageDeviceIDs(devices))
     }
 
     /// The narrowing both session tools share. `since` is `sessions.list`'s
@@ -804,6 +824,18 @@ enum MCPResponseFormat: String, CaseIterable {
 extension MCPArguments {
     /// `from` / `to` / `days` collapsed into the half-open interval every
     /// ledger query takes, plus the three list filters.
+    func deviceSelection() throws -> UsageDeviceSelection {
+        guard let list = try optionalStringList("devices") else { return .all }
+        guard list.count <= 256 else { throw MCPRPCError.invalidParams("'devices' accepts up to 256 IDs.") }
+        return try .devices(Set(list.map { value in
+            if value == UsageDeviceSelection.localIdentifier { return value }
+            guard value.utf8.count == 36, let uuid = UUID(uuidString: value) else {
+                throw MCPRPCError.invalidParams("'devices' takes workspace device UUIDs or 'local'.")
+            }
+            return uuid.uuidString.lowercased()
+        }))
+    }
+
     func usageFilter(now: Date) throws -> UsageQueryFilter {
         let end = try optionalDate("to") ?? now
         let start: Date
@@ -823,7 +855,8 @@ extension MCPArguments {
             tools: try optionalEnumList("tools", ToolType.self),
             harnesses: try optionalEnumList("harnesses", Harness.self),
             models: try optionalStringList("models"),
-            statuses: try optionalEnumList("statuses", UsageRequestStatusFilter.self)
+            statuses: try optionalEnumList("statuses", UsageRequestStatusFilter.self),
+            devices: try deviceSelection()
         )
     }
 }

@@ -23,6 +23,18 @@ final class MCPToolCallTests: XCTestCase {
         return try MCPTestSupport.structured(response)
     }
 
+    func testUsageDeviceFilterReachesTheLedgerAndPreservesTheOldResponse() async throws {
+        let baseline = try await call("usage.summary")
+        XCTAssertNil(baseline["devices"])
+        let reply = try await call("usage.summary", .object(["devices": .array([.string("local")])]))
+        XCTAssertEqual(reply["totalTokens"], baseline["totalTokens"])
+        XCTAssertEqual(source.lastUsageFilter?.devices, .devices(["local"]))
+        let bad = try MCPTestSupport.decode(await server.handle(line: MCPTestSupport.call(
+            id: 2, tool: "cost.history", arguments: .object(["tool": .string("codex"), "devices": .array([.string("bad")])])
+        )))
+        XCTAssertEqual(bad["error"]?["code"]?.intValue, -32_602)
+    }
+
     // MARK: - quota
 
     func testQuotaGetProjectsBothAxesAndMasksTheEmail() async throws {

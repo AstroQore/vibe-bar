@@ -30,28 +30,41 @@ public enum RemoteCoreIdentityStore {
         }
     }
 
-    public static func loadOrCreate() throws -> RemoteCoreIdentity {
+    /// Read the installed identity. Never generates a replacement: a new key
+    /// could open nothing the workspace already holds.
+    public static func load() throws -> RemoteCoreIdentity {
+        let data = try VibeBarCredentialVault.readData(
+            service: service,
+            account: identityAccount
+        )
+        let payload = try JSONDecoder().decode(Payload.self, from: data)
+        guard payload.schema == 1 else { throw RemoteSyncError.invalidConfiguration }
+        return RemoteCoreIdentity(
+            signingPrivateKey: try P256.Signing.PrivateKey(
+                rawRepresentation: payload.signingPrivateKey
+            ),
+            recipientPrivateKey: try P256.KeyAgreement.PrivateKey(
+                rawRepresentation: payload.recipientPrivateKey
+            )
+        )
+    }
+
+    /// The first step of manual pairing may create an identity if this Mac
+    /// has no binding. A missing identity for an existing binding must fail.
+    static func loadOrCreateForManualPairing(
+        isUnconfigured: () throws -> Bool,
+        loadIdentity: () throws -> RemoteCoreIdentity = load,
+        storeIdentity: (RemoteCoreIdentity) throws -> Void = store
+    ) throws -> RemoteCoreIdentity {
         do {
-            let data = try VibeBarCredentialVault.readData(
-                service: service,
-                account: identityAccount
-            )
-            let payload = try JSONDecoder().decode(Payload.self, from: data)
-            guard payload.schema == 1 else { throw RemoteSyncError.invalidConfiguration }
-            return RemoteCoreIdentity(
-                signingPrivateKey: try P256.Signing.PrivateKey(
-                    rawRepresentation: payload.signingPrivateKey
-                ),
-                recipientPrivateKey: try P256.KeyAgreement.PrivateKey(
-                    rawRepresentation: payload.recipientPrivateKey
-                )
-            )
+            return try loadIdentity()
         } catch KeychainStore.KeychainError.itemNotFound {
+            guard try isUnconfigured() else { throw KeychainStore.KeychainError.itemNotFound }
             let identity = RemoteCoreIdentity(
                 signingPrivateKey: P256.Signing.PrivateKey(),
                 recipientPrivateKey: P256.KeyAgreement.PrivateKey()
             )
-            try store(identity)
+            try storeIdentity(identity)
             return identity
         }
     }
@@ -164,16 +177,18 @@ public enum RemoteCoreIdentityStore {
     // MARK: - Relay credential
 
     public static func relayBearerToken(workspaceID: UUID) throws -> String {
-        try VibeBarCredentialVault.readString(
+        let data = try VibeBarCredentialVault.readData(
             service: service,
             account: relayAccount(workspaceID)
         )
+        guard let token = String(data: data, encoding: .utf8), isValidBearerToken(token) else {
+            throw RemoteSyncError.invalidConfiguration
+        }
+        return token
     }
 
     static func storeRelayBearerToken(_ token: String, workspaceID: UUID) throws {
-        guard (32...512).contains(token.utf8.count),
-              token.unicodeScalars.allSatisfy({ !$0.properties.isWhitespace })
-        else { throw RemoteSyncError.invalidConfiguration }
+        guard isValidBearerToken(token) else { throw RemoteSyncError.invalidConfiguration }
         try VibeBarCredentialVault.writeString(
             service: service,
             account: relayAccount(workspaceID),
@@ -190,6 +205,11 @@ public enum RemoteCoreIdentityStore {
         } catch KeychainStore.KeychainError.itemNotFound {
             // Already gone — deletion is idempotent.
         }
+    }
+
+    private static func isValidBearerToken(_ token: String) -> Bool {
+        (32...512).contains(token.utf8.count)
+            && token.unicodeScalars.allSatisfy { !$0.properties.isWhitespace }
     }
 
     private static func relayAccount(_ workspaceID: UUID) -> String {

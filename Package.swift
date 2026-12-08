@@ -91,7 +91,8 @@ let package = Package(
             name: "VibeBarCoreTests",
             dependencies: ["VibeBarCore"],
             resources: [
-                .copy("Fixtures/RemoteSync")
+                .copy("Fixtures/RemoteSync"),
+                .copy("Fixtures/device-sync-v2")
             ],
             swiftSettings: [.swiftLanguageMode(.v5)]
         )

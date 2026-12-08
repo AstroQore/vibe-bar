@@ -55,6 +55,7 @@ struct UsageFiltersBar: View {
                     .help(L10n.Usage.Filters.editCustomRange)
                 }
                 Spacer(minLength: 8)
+                if model.deviceFilter.isVisible { devicePicker }
                 modelPicker
                 projectPicker
                 if model.hasActiveFilters {
@@ -168,6 +169,59 @@ struct UsageFiltersBar: View {
                 selectNone: {}
             )
         }
+    }
+
+    private var devicePicker: some View {
+        let filter = model.deviceFilter
+        let selected = model.selectedDevices
+        return FilterPickerButton(
+            density: density,
+            systemImage: "laptopcomputer",
+            title: L10n.Workbench.Usage.Filter.device,
+            detail: filter.title(for: selected),
+            prominent: selected != .all,
+            accessibilityLabel: L10n.Workbench.Usage.Filter.device
+        ) {
+            FilterPickerList(
+                density: density,
+                sections: [
+                    FilterPickerSection(
+                        id: "devices",
+                        rows: filter.devices.map { device in
+                            FilterPickerRow(
+                                id: device.id,
+                                title: device.name,
+                                detail: device.isLocal ? L10n.Settings.DeviceSync.thisMac : nil,
+                                accent: .accentColor,
+                                icon: AnyView(
+                                    Image(systemName: device.platform == .linux ? "server.rack" : "desktopcomputer")
+                                        .font(.system(size: density.segmentedFontSize - 1))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 18)
+                                ),
+                                searchKeys: [device.name]
+                                    + (device.isLocal ? [L10n.Settings.DeviceSync.thisMac] : [])
+                            )
+                        }
+                    )
+                ],
+                searchPlaceholder: L10n.Workbench.Usage.Filter.searchDevices,
+                showsNone: false,
+                isSelected: { id in filter.devices.contains { $0.id == id && filter.includes($0, in: selected) } },
+                toggle: { id in selectDevice(id) },
+                solo: { id in selectDevice(id) },
+                toggleGroup: { _ in },
+                selectAll: { model.selectDevices(.all) },
+                selectNone: {}
+            )
+        }
+    }
+
+    /// One device, or all of them again when it was the one selected.
+    private func selectDevice(_ id: String) {
+        guard let device = model.deviceFilter.devices.first(where: { $0.id == id }) else { return }
+        let selection = model.deviceFilter.selection(for: device)
+        model.selectDevices(model.selectedDevices == selection ? .all : selection)
     }
 
     private var projectPicker: some View {

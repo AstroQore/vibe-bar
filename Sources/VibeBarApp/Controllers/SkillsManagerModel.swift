@@ -25,6 +25,7 @@ final class SkillsManagerModel: ObservableObject {
         static let importing = "import"
         static let zip = "zip"
         static let bulk = "bulk"
+        static let tidy = "tidy"
 
         static func skill(_ id: SkillID) -> String { "skill:\(id.rawValue)" }
         static func install(_ id: SkillID) -> String { "install:\(id.rawValue)" }
@@ -93,6 +94,7 @@ final class SkillsManagerModel: ObservableObject {
     @Published var isImportSheetPresented = false
     @Published var isDiscoverSheetPresented = false
     @Published var isBackupsSheetPresented = false
+    @Published var isTidySheetPresented = false
     /// The skill whose copies and differences sheet is open. The sheet looks
     /// the live row up by id on every reload, so it follows the disk.
     @Published var copiesSheet: SkillCopiesRequest?
@@ -669,6 +671,51 @@ final class SkillsManagerModel: ObservableObject {
         SkillCopiesDetailModel(service: service)
     }
 
+    // MARK: - Tidy up
+
+    func makeTidyModel() -> SkillTidyModel { SkillTidyModel(manager: self) }
+
+    /// Read-only, off the main actor, and stopped by cancelling the caller.
+    func tidyPlan() async throws -> SkillTidyPlan {
+        try await service.tidyPlan(syncMethod: settingsStore.settings.skillsSyncMethod)
+    }
+
+    func tidyBatches() async -> [SkillTidyBatch] {
+        let service = self.service
+        return await Task.detached { service.tidyBatches() }.value
+    }
+
+    func applyTidy(_ selections: [SkillTidySelection]) async throws -> SkillTidyBatchResult {
+        try await runTidy { [service] in try await service.applyTidy(selections) }
+    }
+
+    func undoTidy(_ batchID: UUID) async throws -> SkillTidyBatchResult {
+        try await runTidy { [service] in try await service.undoTidy(batchID) }
+    }
+
+    /// `perform`'s busy key and reload, with the result and the error going
+    /// back to the sheet that asked instead of to a toast behind it.
+    private func runTidy(
+        _ body: () async throws -> SkillTidyBatchResult
+    ) async throws -> SkillTidyBatchResult {
+        guard !busy.contains(BusyKey.tidy) else { throw SkillTidyFailure.busy }
+        busy.insert(BusyKey.tidy)
+        let before = Dictionary(uniqueKeysWithValues: skills.map { ($0.id, $0.localContentHash) })
+        let outcome: Result<SkillTidyBatchResult, any Error>
+        do {
+            outcome = .success(try await body())
+        } catch {
+            outcome = .failure(error)
+        }
+        await reloadSkills()
+        // An update verdict about content that was just replaced is stale.
+        for skill in skills {
+            if let hash = before[skill.id], hash != skill.localContentHash { updateStates[skill.id] = nil }
+        }
+        busy.remove(BusyKey.tidy)
+        return try outcome.get()
+    }
+
     // MARK: - Discovery
 
     var isDiscovering: Bool { isBusy(BusyKey.discover) }
@@ -1000,6 +1047,7 @@ final class SkillsManagerModel: ObservableObject {
     }
 
     private var didPresentDemoCopies = false
+    private var didPresentDemoTidy = false
     private var seenUpdateCheckRevision = -1
 
     private func reloadSkills() async {
@@ -1022,6 +1070,11 @@ final class SkillsManagerModel: ObservableObject {
            let skill = skills.first(where: { $0.directory == name }) {
             didPresentDemoCopies = true
             presentCopies(skill)
+        }
+        if DemoMode.isEnabled, !didPresentDemoTidy,
+           ProcessInfo.processInfo.environment["VIBEBAR_DEMO_SKILL_TIDY"] != nil {
+            didPresentDemoTidy = true
+            isTidySheetPresented = true
         }
         let modified = latest.installed.count { $0.isLocallyModified }
         if modified != locallyModifiedCount { locallyModifiedCount = modified }

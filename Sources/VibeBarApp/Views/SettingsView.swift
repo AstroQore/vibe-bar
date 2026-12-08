@@ -47,7 +47,7 @@ enum SettingsSectionID: String {
         case .pricing: L10n.Onboarding.Step.Pricing.title
         case .permissions: L10n.Platform.Macos.Permissions.title
         case .privacy: L10n.Settings.Section.privacy
-        case .remote: L10n.Settings.Section.remoteProbes
+        case .remote: L10n.Settings.Section.deviceSync
         case .mcp: L10n.Settings.Mcp.title
         case .models: L10n.Settings.Section.models
         case .quotaAlerts: L10n.Settings.Section.quotaAlerts
@@ -74,7 +74,7 @@ enum SettingsSectionID: String {
         case .pricing: "dollarsign.circle"
         case .permissions: "checkmark.shield"
         case .privacy: "hand.raised.fill"
-        case .remote: "antenna.radiowaves.left.and.right"
+        case .remote: "arrow.triangle.2.circlepath"
         case .mcp: "point.3.connected.trianglepath.dotted"
         case .models: "cpu"
         case .quotaAlerts: "bell.badge"
@@ -851,7 +851,7 @@ struct SettingsView: View {
                     }
 
                     if selectedSection == .remote {
-                    RemoteSettingsSection(density: density, service: environment.remoteProbeService)
+                    DeviceSyncSettingsSection(density: density, model: environment.deviceSync)
                         .id(SettingsSectionID.remote.id)
                     }
 

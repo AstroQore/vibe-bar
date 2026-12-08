@@ -479,6 +479,16 @@ public struct Skill: Codable, Hashable, Sendable, Identifiable {
     /// `SkillsService.installedSkills()`. Transient like the native state:
     /// it describes the disk right now and is never written to `skills.json`.
     public var otherCopies: [SkillCopy] = []
+
+    var managedTidyConflictCount = 0
+
+    /// Harness copies with a confirmed content difference that the user has
+    /// not chosen to keep. This includes conflicts under a managed copy
+    /// receipt, which remain outside the independent copies inventory.
+    public var actionableCopyCount: Int {
+        managedTidyConflictCount + otherCopies.count(where: \.requiresTidyResolution)
+    }
+
     /// The shared copy's live metadata, attached alongside `otherCopies` and
     /// only when there is something to compare it with.
     public var sharedCopy: SkillCopy?

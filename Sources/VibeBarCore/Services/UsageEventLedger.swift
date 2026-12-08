@@ -20,9 +20,8 @@ public enum UsageLedgerError: Error, Sendable {
 ///
 /// Shape mirrors `RemoteUsageLedger`: raw `sqlite3` C API, WAL, a 5 s busy
 /// timeout, `CREATE TABLE IF NOT EXISTS` with a version stamp in a meta
-/// table. Unlike the remote ledger, a schema-version mismatch here simply
-/// drops and recreates every table: the authoritative copy of this data is
-/// the scan cache on disk, so the next refresh re-ingests it for free.
+/// table. Additive migrations preserve detail and daily rollups in place,
+/// including rollups whose source logs are no longer available.
 ///
 /// # Token column semantics
 ///
@@ -79,6 +78,8 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// In-process change token for cheap view-model cache invalidation. It
     /// advances only after a batch mutation or erase commits successfully.
     private var contentRevisionValue: UInt64 = 0
+    private var syncRevision: UInt64 = 0
+    private var syncAttachment: SyncUsageAttachment?
     /// See `optimizeStorage`.
     private var didOptimizeStorage = false
     /// Picker inputs the Usage Stats page re-asks for on every reload. Both
@@ -100,12 +101,10 @@ public actor UsageEventLedger: CostUsageEventSink {
     private let calendar: Calendar
     private let dayFormatter: DateFormatter
 
-    /// Bumping this drops and rebuilds every table on the next open. Cursor's
-    /// L2 migration is intentionally in-place below so retained rollups are
-    /// never discarded merely to change request-source attribution.
-    /// v4 adds the nullable request-level `project` dimension. The ledger is
-    /// reconstructible, so opening an older database rebuilds it and the next
-    /// cost scan replays the source logs with their harness-reported cwd.
+    /// Number of local days kept as individual events before folding.
+    public static let defaultDetailDays = 30
+
+    /// v4 adds the nullable request-level `project` dimension in place.
     /// v5 adds the nullable request-timing columns `duration_ms` and
     /// `first_token_ms` (`UsageRequestTiming`), in place: see
     /// `migrateTimingColumns`.
@@ -303,7 +302,10 @@ public actor UsageEventLedger: CostUsageEventSink {
                 first_token_ms INTEGER,
                 cost_source TEXT,
                 cache_creation_1h INTEGER,
-                status TEXT
+                status TEXT,
+                native_identity TEXT,
+                native_session_id TEXT,
+                usage_parser_version INTEGER NOT NULL DEFAULT 1
             );
             CREATE INDEX IF NOT EXISTS usage_events_tool_ts_idx ON usage_events(tool, ts);
             CREATE INDEX IF NOT EXISTS usage_events_ts_id_idx ON usage_events(ts DESC, id DESC);
@@ -330,6 +332,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                 file_key TEXT NOT NULL,
                 mtime REAL NOT NULL,
                 size INTEGER NOT NULL,
+                usage_parser_version INTEGER NOT NULL DEFAULT 1,
                 PRIMARY KEY(tool, file_key)
             );
             CREATE TABLE IF NOT EXISTS usage_rollup_rebuild (
@@ -407,6 +410,10 @@ public actor UsageEventLedger: CostUsageEventSink {
         for (table, column, type) in [
             ("usage_events", "cache_creation_1h", "INTEGER"),
             ("usage_events", "status", "TEXT"),
+            ("usage_events", "native_identity", "TEXT"),
+            ("usage_events", "native_session_id", "TEXT"),
+            ("usage_events", "usage_parser_version", "INTEGER NOT NULL DEFAULT 1"),
+            ("ingested_files", "usage_parser_version", "INTEGER NOT NULL DEFAULT 1"),
             // A day's failed requests outlive its detail rows here.
             ("usage_daily_rollups", "failed", "INTEGER NOT NULL DEFAULT 0"),
             // The one-hour part of a folded day's cache writes, so a
@@ -990,7 +997,82 @@ public actor UsageEventLedger: CostUsageEventSink {
     }
 
     public func contentRevision() -> UInt64 {
-        contentRevisionValue
+        contentRevisionValue &+ syncRevision
+    }
+
+    func localContentRevision() -> UInt64 { contentRevisionValue }
+
+    func attachSyncedUsage(_ attachment: SyncUsageAttachment?, indexChanged: Bool = false) throws {
+        if attachment != syncAttachment {
+            if attachment?.url != syncAttachment?.url {
+                if syncAttachment != nil {
+                    try execute("DETACH DATABASE device_usage")
+                    syncAttachment = nil
+                }
+                if let attachment {
+                    try run("ATTACH DATABASE ? AS device_usage", [.text(attachment.url.path)])
+                }
+            }
+            syncAttachment = attachment
+            syncRevision &+= 1
+        } else if indexChanged {
+            syncRevision &+= 1
+        }
+    }
+
+    /// Screenshots of several devices: a demo home may ship the projection a
+    /// real group would have produced. Never reached outside demo mode.
+    public func attachDemoDevices(local: String, peers: Set<String>) throws {
+        let url = URL(fileURLWithPath: RealHomeDirectory.path).appendingPathComponent(".vibebar/sync/sync.sqlite3")
+        guard DemoMode.isEnabled, FileManager.default.fileExists(atPath: url.path) else { return }
+        try attachSyncedUsage(SyncUsageAttachment(url: url, localDevice: local, devices: peers))
+    }
+
+    public func usageDeviceIDs(_ selection: UsageDeviceSelection = .all) -> [String] {
+        let peers = selectedPeers(selection)
+        return (includesLocal(selection) ? [syncAttachment?.localDevice ?? UsageDeviceSelection.localIdentifier] : []) + peers
+    }
+
+    private func includesLocal(_ selection: UsageDeviceSelection) -> Bool {
+        guard case let .devices(ids) = selection else { return true }
+        return ids.contains(UsageDeviceSelection.localIdentifier) ||
+            syncAttachment.map { ids.contains($0.localDevice) } == true
+    }
+
+    private func selectedPeers(_ selection: UsageDeviceSelection) -> [String] {
+        guard let syncAttachment else { return [] }
+        switch selection {
+        case .all: return syncAttachment.devices.sorted()
+        case .local: return []
+        case let .devices(ids): return syncAttachment.devices.intersection(ids).sorted()
+        }
+    }
+
+    // When disabled this returns the literal table name used by the existing
+    // queries. The remote index has one materialized winner per portable ID.
+    private func detailTable(_ selection: UsageDeviceSelection) -> String {
+        let hasLocal = includesLocal(selection)
+        let peers = selectedPeers(selection)
+        guard !peers.isEmpty else {
+            return hasLocal ? "usage_events" : "(SELECT * FROM usage_events WHERE 0)"
+        }
+        let columns = """
+            tool,ts,day,harness,model,project,fresh_input,output,cache_read,cache_creation,
+            cost_micros,service_tier,session_id,status
+            """
+        // Device IDs in this set come from a verified roster (canonical UUIDs).
+        let peerList = peers.map { "'\($0)'" }.joined(separator: ",")
+        let remote = """
+            SELECT -id AS id,\(columns),NULL AS source_key,NULL AS duration_ms,NULL AS first_token_ms,
+                   device AS sync_device,project AS sync_project
+              FROM device_usage.usage_remote_events WHERE winner=1 AND device IN (\(peerList))
+            """
+        guard hasLocal else { return "(\(remote))" }
+        let local = syncAttachment!.localDevice
+        return """
+            (SELECT id,\(columns),source_key,duration_ms,first_token_ms,'\(local)' AS sync_device,NULL AS sync_project
+               FROM main.usage_events UNION ALL \(remote))
+            """
     }
 
     /// Tools whose rows are replaced per source, and what their source is.
@@ -1030,28 +1112,37 @@ public actor UsageEventLedger: CostUsageEventSink {
         try runReingestMigrationsIfNeeded()
         // Source replacement looks rows up by source; never without its index.
         optimizeStorage()
-        if let stored = try storedFingerprint(tool: batch.tool, fileKey: fileKey),
-           stored.size == batch.size,
-           abs(stored.mtime - batch.mtime.timeIntervalSince1970) <= 1.0 {
-            return
-        }
+        let parserVersion = batch.usageParserVersion ?? 1
+        let stored = try storedFingerprint(tool: batch.tool, fileKey: fileKey)
+        let metadataOnly = stored.map {
+            $0.size == batch.size && abs($0.mtime - batch.mtime.timeIntervalSince1970) <= 1.0
+        } ?? false
+        if metadataOnly, let stored, stored.usageParserVersion >= parserVersion { return }
         let floor = try detailFloorDay(for: batch.tool)
         let replacesSourceRows = Self.sourceReplacedTools.contains(batch.tool)
         let batchSource = batch.sourceKey ?? fileKey
         // While a rollup rebuild is pending, the events below the floor —
         // the days already folded into rollups — are collected per source
         // instead of being dropped.
-        let stagesRollups = try replacesSourceRows && isRollupRebuildPending(batch.tool)
+        let stagesRollups = try !metadataOnly && replacesSourceRows && isRollupRebuildPending(batch.tool)
         var coveredSources: Set<String> = replacesSourceRows ? [batchSource] : []
         var writtenKeys: Set<String> = []
         var staged: [StagedRollupKey: StagedRollup] = [:]
         // A source of a tool whose sources still change after their day was
         // folded (`foldedSourceTools`) re-applies its folded share instead.
-        let tracksFoldedShare = !stagesRollups && Self.foldedSourceTools.contains(batch.tool)
+        let tracksFoldedShare = !metadataOnly && !stagesRollups && Self.foldedSourceTools.contains(batch.tool)
         try execute("BEGIN IMMEDIATE")
         do {
-            let statement = try prepare(Self.insertEventSQL)
+            let statement = metadataOnly ? nil : try prepare(Self.insertEventSQL)
             defer { sqlite3_finalize(statement) }
+            let metadataUpdate = parserVersion > 1 ? try prepare(Self.updateUsageMetadataSQL) : nil
+            defer { sqlite3_finalize(metadataUpdate) }
+            let identityEncoder = JSONEncoder()
+            // Codex and Muse use positional keys. A retention cutoff can
+            // move the batch indexes even with the same file fingerprint.
+            let positionalKeys = metadataOnly && (batch.tool == .codex || batch.tool == .muse)
+                ? try positionalMetadataKeys(batch: batch, fileKey: fileKey, sourceKey: batchSource)
+                : nil
             for (index, priced) in batch.events.enumerated() {
                 // The scan that feeds this can be abandoned by
                 // `AsyncTimeout`, and a batch can be hundreds of thousands of
@@ -1089,55 +1180,81 @@ public actor UsageEventLedger: CostUsageEventSink {
                     continue
                 }
                 let timestamp = Int64(event.date.timeIntervalSince1970.rounded(.down))
-                let key = dedupeKey(
-                    event: event,
-                    tool: batch.tool,
-                    fileKey: fileKey,
-                    sourceKey: sourceKey,
-                    index: index,
-                    timestamp: timestamp,
-                    freshInput: freshInput,
-                    output: output,
-                    cacheRead: cacheRead,
-                    cacheCreation: cacheCreation
-                )
-                if replacesSourceRows { writtenKeys.insert(key) }
-                let bindings: [Binding] = [
-                    .text(batch.tool.rawValue),
-                    .integer(timestamp),
-                    .text(day),
-                    .text(event.model),
-                    harness.map { Binding.text($0.rawValue) } ?? .null,
-                    event.projectPath.map(Binding.text) ?? .null,
-                    .integer(freshInput),
-                    .integer(output),
-                    .integer(cacheRead),
-                    .integer(cacheCreation),
-                    priced.costMicros.map(Binding.integer) ?? .null,
-                    event.sessionId.map(Binding.text) ?? .null,
-                    event.messageId.map(Binding.text) ?? .null,
-                    event.requestId.map(Binding.text) ?? .null,
-                    event.serviceTier.map(Binding.text) ?? .null,
-                    event.isSidechain.map { Binding.integer($0 ? 1 : 0) } ?? .null,
-                    event.pathRole.map { Binding.text($0.rawValue) } ?? .null,
-                    sourceKey.map(Binding.text) ?? .null,
-                    .text(key),
-                    event.durationMs.map(Binding.integer) ?? .null,
-                    event.firstTokenMs.map(Binding.integer) ?? .null,
-                    event.reportedCostUSD == nil ? .null : .text(Self.reportedCostSource),
-                    event.cacheCreation1h.map { Binding.integer(Int64($0)) } ?? .null,
-                    event.requestStatus.map { Binding.text($0.rawValue) } ?? .null
-                ]
-                sqlite3_reset(statement)
-                sqlite3_clear_bindings(statement)
-                for (offset, value) in bindings.enumerated() {
-                    bind(value, at: Int32(offset + 1), to: statement)
+                let key: String
+                if let positionalKeys {
+                    guard let savedKey = positionalKeys[index] else { continue }
+                    key = savedKey
+                } else {
+                    key = dedupeKey(
+                        event: event,
+                        tool: batch.tool,
+                        fileKey: fileKey,
+                        sourceKey: sourceKey,
+                        index: index,
+                        timestamp: timestamp,
+                        freshInput: freshInput,
+                        output: output,
+                        cacheRead: cacheRead,
+                        cacheCreation: cacheCreation
+                    )
                 }
-                guard sqlite3_step(statement) == SQLITE_DONE else {
-                    throw UsageLedgerError.statement
+                let identity = try event.nativeIdentity.map {
+                    String(decoding: try identityEncoder.encode($0), as: UTF8.self)
+                }
+                let metadata: [Binding] = [
+                    identity.map(Binding.text) ?? .null,
+                    event.nativeSessionId.map(Binding.text) ?? .null,
+                    .integer(Int64(parserVersion))
+                ]
+                if let statement {
+                    if replacesSourceRows { writtenKeys.insert(key) }
+                    let bindings: [Binding] = [
+                        .text(batch.tool.rawValue),
+                        .integer(timestamp),
+                        .text(day),
+                        .text(event.model),
+                        harness.map { Binding.text($0.rawValue) } ?? .null,
+                        event.projectPath.map(Binding.text) ?? .null,
+                        .integer(freshInput),
+                        .integer(output),
+                        .integer(cacheRead),
+                        .integer(cacheCreation),
+                        priced.costMicros.map(Binding.integer) ?? .null,
+                        event.sessionId.map(Binding.text) ?? .null,
+                        event.messageId.map(Binding.text) ?? .null,
+                        event.requestId.map(Binding.text) ?? .null,
+                        event.serviceTier.map(Binding.text) ?? .null,
+                        event.isSidechain.map { Binding.integer($0 ? 1 : 0) } ?? .null,
+                        event.pathRole.map { Binding.text($0.rawValue) } ?? .null,
+                        sourceKey.map(Binding.text) ?? .null,
+                        .text(key),
+                        event.durationMs.map(Binding.integer) ?? .null,
+                        event.firstTokenMs.map(Binding.integer) ?? .null,
+                        event.reportedCostUSD == nil ? .null : .text(Self.reportedCostSource),
+                        event.cacheCreation1h.map { Binding.integer(Int64($0)) } ?? .null,
+                        event.requestStatus.map { Binding.text($0.rawValue) } ?? .null
+                    ] + metadata
+                    sqlite3_reset(statement)
+                    sqlite3_clear_bindings(statement)
+                    bindAll(bindings, to: statement)
+                    guard sqlite3_step(statement) == SQLITE_DONE else {
+                        throw UsageLedgerError.statement
+                    }
+                }
+                // A fingerprint match or a losing upsert may enrich only
+                // the existing winner from the same source. Keep all local
+                // counting and conflict preferences on their original path.
+                if let metadataUpdate, metadataOnly || sqlite3_changes(database) == 0 {
+                    sqlite3_reset(metadataUpdate)
+                    sqlite3_clear_bindings(metadataUpdate)
+                    bindAll(metadata + [
+                        .text(key), .text(batch.tool.rawValue), sourceKey.map(Binding.text) ?? .null,
+                        harness.map { .text($0.rawValue) } ?? .null
+                    ], to: metadataUpdate)
+                    guard sqlite3_step(metadataUpdate) == SQLITE_DONE else { throw UsageLedgerError.statement }
                 }
             }
-            if replacesSourceRows {
+            if !metadataOnly, replacesSourceRows {
                 try deleteSourceRowsMissing(
                     from: writtenKeys,
                     tool: batch.tool,
@@ -1160,18 +1277,19 @@ public actor UsageEventLedger: CostUsageEventSink {
             }
             try run(
                 """
-                INSERT INTO ingested_files(tool, file_key, mtime, size) VALUES(?, ?, ?, ?)
+                INSERT INTO ingested_files(tool, file_key, mtime, size, usage_parser_version) VALUES(?, ?, ?, ?, ?)
                    ON CONFLICT(tool, file_key) DO UPDATE SET
                        mtime = excluded.mtime,
-                       size = excluded.size
+                       size = excluded.size,
+                       usage_parser_version = excluded.usage_parser_version
                 """,
                 [
                     .text(batch.tool.rawValue), .text(fileKey),
-                    .real(batch.mtime.timeIntervalSince1970), .integer(batch.size)
+                    .real(batch.mtime.timeIntervalSince1970), .integer(batch.size), .integer(Int64(parserVersion))
                 ]
             )
             try execute("COMMIT")
-            contentRevisionValue &+= 1
+            if !metadataOnly { contentRevisionValue &+= 1 }
         } catch {
             try? execute("ROLLBACK")
             throw error
@@ -1222,8 +1340,8 @@ public actor UsageEventLedger: CostUsageEventSink {
                tool, ts, day, model, harness, project, fresh_input, output, cache_read, cache_creation,
                cost_micros, session_id, message_id, request_id, service_tier,
                is_sidechain, path_role, source_key, dedupe_key, duration_ms, first_token_ms,
-               cost_source, cache_creation_1h, status
-           ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               cost_source, cache_creation_1h, status, native_identity, native_session_id, usage_parser_version
+           ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(dedupe_key) DO UPDATE SET
                tool = excluded.tool,
                ts = excluded.ts,
@@ -1247,7 +1365,10 @@ public actor UsageEventLedger: CostUsageEventSink {
                first_token_ms = excluded.first_token_ms,
                cost_source = excluded.cost_source,
                cache_creation_1h = excluded.cache_creation_1h,
-               status = excluded.status
+               status = excluded.status,
+               native_identity = excluded.native_identity,
+               native_session_id = excluded.native_session_id,
+               usage_parser_version = excluded.usage_parser_version
            WHERE
                (
                    excluded.tool = 'cursor'
@@ -1316,6 +1437,82 @@ public actor UsageEventLedger: CostUsageEventSink {
                )
              )
             )
+        """
+
+    private struct PositionalUsageFields: Hashable {
+        let timestamp: Int64
+        let model: String
+        let freshInput: Int64
+        let output: Int64
+        let cacheRead: Int64
+        let cacheCreation: Int64
+    }
+
+    /// Unique field matches survive a shifted retained prefix. Identical
+    /// rows within a second require the whole group of original keys to
+    /// match; a partial match could assign a response ID to the wrong row.
+    private func positionalMetadataKeys(
+        batch: UsageEventFileBatch, fileKey: String, sourceKey: String
+    ) throws -> [Int: String] {
+        let statement = try prepare("""
+            SELECT ts, model, fresh_input, output, cache_read, cache_creation, dedupe_key
+              FROM usage_events WHERE tool = ? AND source_key = ?
+            """)
+        defer { sqlite3_finalize(statement) }
+        bindAll([.text(batch.tool.rawValue), .text(sourceKey)], to: statement)
+        var existing: [PositionalUsageFields: Set<String>] = [:]
+        while true {
+            try Task.checkCancellation()
+            let step = sqlite3_step(statement)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW, let model = columnText(statement, 1), let key = columnText(statement, 6)
+            else { throw UsageLedgerError.statement }
+            let fields = PositionalUsageFields(
+                timestamp: sqlite3_column_int64(statement, 0), model: model,
+                freshInput: sqlite3_column_int64(statement, 2), output: sqlite3_column_int64(statement, 3),
+                cacheRead: sqlite3_column_int64(statement, 4), cacheCreation: sqlite3_column_int64(statement, 5)
+            )
+            existing[fields, default: []].insert(key)
+        }
+
+        var incoming: [PositionalUsageFields: [(index: Int, key: String)]] = [:]
+        for (index, priced) in batch.events.enumerated() {
+            try Task.checkCancellation()
+            let event = priced.event
+            let creation = Int64(max(0, event.cacheCreation ?? 0))
+            let fields = PositionalUsageFields(
+                timestamp: Int64(event.date.timeIntervalSince1970.rounded(.down)), model: event.model,
+                freshInput: Int64(max(0, event.input)), output: Int64(max(0, event.output)),
+                cacheRead: max(0, Int64(event.cache) - creation), cacheCreation: creation
+            )
+            guard existing[fields] != nil else { continue }
+            let key = dedupeKey(
+                event: event, tool: batch.tool, fileKey: fileKey, sourceKey: sourceKey, index: index,
+                timestamp: fields.timestamp, freshInput: fields.freshInput, output: fields.output,
+                cacheRead: fields.cacheRead, cacheCreation: fields.cacheCreation
+            )
+            incoming[fields, default: []].append((index, key))
+        }
+
+        var matches: [Int: String] = [:]
+        for (fields, rows) in incoming {
+            try Task.checkCancellation()
+            guard let keys = existing[fields], keys.count == rows.count else { continue }
+            if rows.count == 1 {
+                matches[rows[0].index] = keys.first
+            } else if keys == Set(rows.map(\.key)) {
+                for row in rows { matches[row.index] = row.key }
+            }
+        }
+        return matches
+    }
+
+    private static let updateUsageMetadataSQL = """
+        UPDATE usage_events
+           SET native_identity = ?1, native_session_id = ?2, usage_parser_version = ?3
+         WHERE dedupe_key = ?4 AND tool = ?5 AND source_key IS ?6 AND harness IS ?7
+           AND usage_parser_version <= ?3
+           AND (native_identity IS NOT ?1 OR native_session_id IS NOT ?2 OR usage_parser_version IS NOT ?3)
         """
 
     /// A Claude request is uniquely identified by
@@ -1389,9 +1586,9 @@ public actor UsageEventLedger: CostUsageEventSink {
     private func storedFingerprint(
         tool: ToolType,
         fileKey: String
-    ) throws -> (mtime: TimeInterval, size: Int64)? {
+    ) throws -> (mtime: TimeInterval, size: Int64, usageParserVersion: Int)? {
         let statement = try prepare(
-            "SELECT mtime, size FROM ingested_files WHERE tool = ? AND file_key = ?"
+            "SELECT mtime, size, usage_parser_version FROM ingested_files WHERE tool = ? AND file_key = ?"
         )
         defer { sqlite3_finalize(statement) }
         bind(.text(tool.rawValue), at: 1, to: statement)
@@ -1399,7 +1596,8 @@ public actor UsageEventLedger: CostUsageEventSink {
         let result = sqlite3_step(statement)
         if result == SQLITE_DONE { return nil }
         guard result == SQLITE_ROW else { throw UsageLedgerError.statement }
-        return (sqlite3_column_double(statement, 0), sqlite3_column_int64(statement, 1))
+        return (sqlite3_column_double(statement, 0), sqlite3_column_int64(statement, 1),
+                Int(sqlite3_column_int(statement, 2)))
     }
 
     /// Make a re-read source's rows *replace* the ones it produced before,
@@ -2194,7 +2392,7 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// floor advances past the pruned window for the same reason.
     public func rollupAndPrune(
         now: Date = Date(),
-        detailDays: Int = 30,
+        detailDays: Int = UsageEventLedger.defaultDetailDays,
         retentionDays: Int
     ) throws {
         let today = calendar.startOfDay(for: now)
@@ -2655,40 +2853,49 @@ public actor UsageEventLedger: CostUsageEventSink {
     }
 
     private func costMicros(for row: RepricingRow) -> Int64? {
-        guard row.freshInput >= 0, row.output >= 0,
-              row.cacheRead >= 0, row.cacheCreation >= 0,
-              let freshInput = Int(exactly: row.freshInput),
-              let output = Int(exactly: row.output),
-              let cacheRead = Int(exactly: row.cacheRead),
-              let cacheCreation = Int(exactly: row.cacheCreation)
+        Self.syncCostMicros(tool: row.tool, model: row.model, freshInput: row.freshInput,
+                            output: row.output, cacheRead: row.cacheRead, cacheCreation: row.cacheCreation,
+                            cacheCreation1h: row.cacheCreation1h ?? 0, serviceTier: row.serviceTier)
+    }
+
+    static func syncCostMicros(tool: ToolType, model: String, freshInput rawFreshInput: Int64,
+                               output rawOutput: Int64, cacheRead rawCacheRead: Int64,
+                               cacheCreation rawCacheCreation: Int64, cacheCreation1h: Int64,
+                               serviceTier: String?) -> Int64? {
+        guard rawFreshInput >= 0, rawOutput >= 0,
+              rawCacheRead >= 0, rawCacheCreation >= 0,
+              let freshInput = Int(exactly: rawFreshInput),
+              let output = Int(exactly: rawOutput),
+              let cacheRead = Int(exactly: rawCacheRead),
+              let cacheCreation = Int(exactly: rawCacheCreation)
         else { return nil }
         let inputSum = freshInput.addingReportingOverflow(cacheRead)
         guard !inputSum.overflow else { return nil }
         let inputWithCache = inputSum.partialValue
 
-        let isFast = row.serviceTier == "fast" || row.serviceTier == "priority"
-        let cost: Double? = switch row.tool {
+        let isFast = serviceTier == "fast" || serviceTier == "priority"
+        let cost: Double? = switch tool {
         case .codex:
             CostUsagePricing.codexCostUSD(
-                model: row.model,
+                model: model,
                 inputTokens: inputWithCache,
                 cachedInputTokens: cacheRead,
                 outputTokens: output,
-                serviceTier: row.serviceTier
+                serviceTier: serviceTier
             )
         case .claude:
             CostUsagePricing.claudeCostUSD(
-                model: row.model,
+                model: model,
                 inputTokens: freshInput,
                 cacheReadInputTokens: cacheRead,
                 cacheCreationInputTokens: cacheCreation,
                 outputTokens: output,
                 isFast: isFast,
-                cacheCreation1hInputTokens: Int(clamping: row.cacheCreation1h ?? 0)
+                cacheCreation1hInputTokens: Int(clamping: cacheCreation1h)
             )
         case .gemini:
             CostUsagePricing.geminiCostUSD(
-                model: row.model,
+                model: model,
                 inputTokens: inputWithCache,
                 cacheReadInputTokens: cacheRead,
                 outputTokens: output
@@ -2696,14 +2903,14 @@ public actor UsageEventLedger: CostUsageEventSink {
         case .grok:
             // Cache writes are uncached input; only reads take the cached rate.
             CostUsagePricing.grokCostUSD(
-                model: row.model,
+                model: model,
                 inputTokens: inputWithCache + cacheCreation,
                 cachedInputTokens: cacheRead,
                 outputTokens: output
             )
         case .antigravity:
             CostUsagePricing.antigravityCostUSD(
-                model: row.model,
+                model: model,
                 inputTokens: freshInput,
                 cacheReadInputTokens: cacheRead,
                 cacheCreationInputTokens: cacheCreation,
@@ -2711,21 +2918,21 @@ public actor UsageEventLedger: CostUsageEventSink {
             )
         case .muse:
             CostUsagePricing.museCostUSD(
-                model: row.model,
+                model: model,
                 inputTokens: inputWithCache,
                 cachedInputTokens: cacheRead,
                 outputTokens: output
             )
         case .mistralVibe:
             CostUsagePricing.mistralCostUSD(
-                model: row.model,
+                model: model,
                 inputTokens: inputWithCache,
                 cachedInputTokens: cacheRead,
                 outputTokens: output
             )
         case .devin:
             CostUsagePricing.devinCostUSD(
-                model: row.model,
+                model: model,
                 inputTokens: freshInput,
                 cacheTokens: cacheRead + cacheCreation,
                 cacheCreationTokens: cacheCreation,
@@ -2733,7 +2940,7 @@ public actor UsageEventLedger: CostUsageEventSink {
             )
         case .noQuotaHarness:
             CostUsagePricing.noQuotaHarnessCostUSD(
-                model: row.model,
+                model: model,
                 inputTokens: freshInput,
                 cacheReadTokens: cacheRead,
                 cacheWriteTokens: cacheCreation,
@@ -2742,7 +2949,7 @@ public actor UsageEventLedger: CostUsageEventSink {
         case .chatgptChat, .museAgent, .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi,
              .cursor, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan,
              .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo,
-             .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
+             .kilo, .kiro, .ollama, .openRouter, .warp:
             nil
         }
         return cost.flatMap(PricedUsageEvent.micros(fromUSD:))
@@ -2755,6 +2962,35 @@ public actor UsageEventLedger: CostUsageEventSink {
             "SELECT value FROM ledger_meta WHERE key = ?",
             [.text(Self.floorKeyPrefix + tool.rawValue)]
         )
+    }
+
+    func syncSourceStates() -> [Harness: SyncDeviceSourceState] {
+        let witnessed = try? availableLocalSyncHarnesses()
+        return Dictionary(uniqueKeysWithValues: Harness.allCases.map { harness in
+            if harness == .cursor || harness == .grokBot { return (harness, .unsupported) }
+            guard let witnessed else { return (harness, .error) }
+            return (harness, witnessed.contains(harness) ? .ok : .absent)
+        })
+    }
+
+    private func availableLocalSyncHarnesses() throws -> Set<Harness> {
+        let query = try prepare("SELECT DISTINCT harness FROM usage_events UNION SELECT DISTINCT harness FROM usage_daily_rollups")
+        defer { sqlite3_finalize(query) }
+        var result: Set<Harness> = []
+        while sqlite3_step(query) == SQLITE_ROW {
+            if let raw = columnText(query, 0), let harness = Harness(rawValue: raw) { result.insert(harness) }
+        }
+        return result
+    }
+
+    func syncDetailFloors() throws -> [ToolType: Date] {
+        var floors: [ToolType: Date] = [:]
+        for tool in ToolType.allCases {
+            if let day = try detailFloorDay(for: tool), let date = dayFormatter.date(from: day) {
+                floors[tool] = calendar.date(byAdding: .day, value: 1, to: date)
+            }
+        }
+        return floors
     }
 
     private func ingestedTools() throws -> [ToolType] {
@@ -2791,7 +3027,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                    COALESCE(SUM(cache_read), 0), COALESCE(SUM(cache_creation), 0),
                    COALESCE(SUM(cost_micros), 0),
                    COALESCE(SUM(CASE WHEN cost_micros IS NULL THEN 1 ELSE 0 END), 0)
-              FROM usage_events WHERE \(detail.sql)
+              FROM \(detailTable(filter.devices)) WHERE \(detail.sql)
             """
         )
         defer { sqlite3_finalize(detailStatement) }
@@ -2841,7 +3077,7 @@ public actor UsageEventLedger: CostUsageEventSink {
         var failedFilter = filter
         failedFilter.statuses = [.failed]
         let failed = detailPredicate(failedFilter, listing: true)
-        let failedStatement = try prepare("SELECT COUNT(*) FROM usage_events WHERE \(failed.sql)")
+        let failedStatement = try prepare("SELECT COUNT(*) FROM \(detailTable(filter.devices)) WHERE \(failed.sql)")
         defer { sqlite3_finalize(failedStatement) }
         bindAll(failed.bindings, to: failedStatement)
         var failedRequests = wantsFailed && sqlite3_step(failedStatement) == SQLITE_ROW
@@ -2992,7 +3228,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                 """
                 SELECT ts, tool, fresh_input, output, cache_read, cache_creation,
                        COALESCE(cost_micros, 0)
-                  FROM usage_events WHERE \(detail.sql)
+                  FROM \(detailTable(filter.devices)) WHERE \(detail.sql)
                 """
             )
             defer { sqlite3_finalize(statement) }
@@ -3012,7 +3248,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                 SELECT day, tool, COALESCE(SUM(fresh_input), 0), COALESCE(SUM(output), 0),
                        COALESCE(SUM(cache_read), 0), COALESCE(SUM(cache_creation), 0),
                        COALESCE(SUM(cost_micros), 0)
-                  FROM usage_events WHERE \(detail.sql) GROUP BY day, tool
+                  FROM \(detailTable(filter.devices)) WHERE \(detail.sql) GROUP BY day, tool
                 """
             )
             defer { sqlite3_finalize(detailStatement) }
@@ -3094,6 +3330,7 @@ public actor UsageEventLedger: CostUsageEventSink {
         requested: UsageTrendBucket
     ) throws -> UsageTrendBucket {
         guard requested == .hour || requested == .sixHours else { return requested }
+        guard includesLocal(filter.devices) else { return .hour }
 
         let selected = Self.floorCheckTools(
             tools: filter.tools, harnesses: filter.harnesses
@@ -3180,7 +3417,7 @@ public actor UsageEventLedger: CostUsageEventSink {
         var total: Int?
         if includeTotal {
             let countStatement = try prepare(
-                "SELECT COUNT(*) FROM usage_events WHERE \(detail.sql)"
+                "SELECT COUNT(*) FROM \(detailTable(filter.devices)) WHERE \(detail.sql)"
             )
             defer { sqlite3_finalize(countStatement) }
             bindAll(detail.bindings, to: countStatement)
@@ -3193,12 +3430,14 @@ public actor UsageEventLedger: CostUsageEventSink {
         // ordering — so this stays a range scan on an index that already
         // sorts by (ts DESC, id DESC) instead of a filter applied after one.
         let keyset = cursor == nil ? "" : " AND (ts, id) < (?, ?)"
+        let includesRemote = !selectedPeers(filter.devices).isEmpty
+        let attribution = includesRemote ? ", sync_device, sync_project" : ""
         let statement = try prepare(
             """
             SELECT id, tool, ts, model, fresh_input, output, cache_read, cache_creation,
                    cost_micros, service_tier, session_id, source_key, harness,
-                   duration_ms, first_token_ms, status
-              FROM usage_events WHERE \(detail.sql)\(keyset)
+                   duration_ms, first_token_ms, status\(attribution)
+              FROM \(detailTable(filter.devices)) WHERE \(detail.sql)\(keyset)
              ORDER BY ts DESC, id DESC LIMIT ?
             """
         )
@@ -3249,13 +3488,15 @@ public actor UsageEventLedger: CostUsageEventSink {
                     costMicros: sqlite3_column_type(statement, 8) == SQLITE_NULL
                         ? nil : sqlite3_column_int64(statement, 8),
                     serviceTier: columnText(statement, 9),
-                    sessionId: columnText(statement, 10),
+                    sessionId: sqlite3_column_int64(statement, 0) > 0 ? columnText(statement, 10) : nil,
                     sourceKey: columnText(statement, 11),
                     durationMs: sqlite3_column_type(statement, 13) == SQLITE_NULL
                         ? nil : sqlite3_column_int64(statement, 13),
                     firstTokenMs: sqlite3_column_type(statement, 14) == SQLITE_NULL
                         ? nil : sqlite3_column_int64(statement, 14),
-                    status: columnText(statement, 15).flatMap(UsageRequestStatus.init(rawValue:))
+                    status: columnText(statement, 15).flatMap(UsageRequestStatus.init(rawValue:)),
+                    deviceID: includesRemote ? columnText(statement, 16) : syncAttachment?.localDevice,
+                    syncedProjectPath: includesRemote ? columnText(statement, 17) : nil
                 )
             )
         }
@@ -3267,6 +3508,78 @@ public actor UsageEventLedger: CostUsageEventSink {
             // A short page is the end of the sequence; a full one may not be.
             nextCursor: stepped == size ? lastKey : nil
         )
+    }
+
+    /// Per-device detail in the half-open interval [start, end), at the
+    /// ledger's whole-second precision. Cursor and Grok Bot are account-wide.
+    /// Each page uses the existing time index on this actor; no total count,
+    /// UI cache, rollup, or open transaction is carried across pages.
+    public func usageSyncPage(
+        from start: Date, to end: Date, after cursor: UsageRequestCursor? = nil, pageSize: Int
+    ) throws -> UsageSyncPage {
+        try Task.checkCancellation()
+        guard let lower = Int64(exactly: start.timeIntervalSince1970.rounded(.up)),
+              let upper = Int64(exactly: end.timeIntervalSince1970.rounded(.up)),
+              lower < upper else { return UsageSyncPage(events: [], nextCursor: nil) }
+
+        let limit = min(max(1, pageSize), 1_000)
+        let keyset = cursor == nil ? "" : " AND (ts, id) < (?, ?)"
+        let statement = try prepare(
+            """
+            SELECT id, ts, tool, harness, model, COALESCE(native_session_id, session_id),
+                   fresh_input, output, cache_read, cache_creation, COALESCE(cache_creation_1h, 0),
+                   CASE WHEN cost_source = 'reported' THEN cost_micros END, service_tier,
+                   status, project, native_identity, usage_parser_version
+              FROM usage_events
+             WHERE ts >= ? AND ts < ?\(keyset)
+             ORDER BY ts DESC, id DESC LIMIT ?
+            """
+        )
+        defer { sqlite3_finalize(statement) }
+        var bindings: [Binding] = [.integer(lower), .integer(upper)]
+        if let cursor { bindings += [.integer(cursor.ts), .integer(cursor.id)] }
+        bindings.append(.integer(Int64(limit + 1)))
+        bindAll(bindings, to: statement)
+
+        let decoder = JSONDecoder()
+        var events: [UsageSyncEvent] = []
+        var last: UsageRequestCursor?
+        var stepped = 0
+        while true {
+            try Task.checkCancellation()
+            let step = sqlite3_step(statement)
+            if step == SQLITE_DONE { return UsageSyncPage(events: events, nextCursor: nil) }
+            guard step == SQLITE_ROW else { throw UsageLedgerError.statement }
+            if stepped == limit { return UsageSyncPage(events: events, nextCursor: last) }
+            stepped += 1
+            let timestamp = sqlite3_column_int64(statement, 1)
+            last = UsageRequestCursor(ts: timestamp, id: sqlite3_column_int64(statement, 0))
+            // Count the physical row against the limit, so account-wide
+            // traffic cannot turn a page into an unbounded scan.
+            guard let tool = columnText(statement, 2).flatMap(ToolType.init(rawValue:)),
+                  tool != .cursor,
+                  let harness = columnText(statement, 3).flatMap(Harness.init(rawValue:))
+                    ?? Harness.defaultHarness(for: tool),
+                  let model = columnText(statement, 4)
+            else { continue }
+            if harness == .cursor || harness == .grokBot { continue }
+            let identity = columnText(statement, 15).flatMap {
+                try? decoder.decode(UsageNativeIdentity.self, from: Data($0.utf8))
+            }
+            events.append(UsageSyncEvent(
+                date: Date(timeIntervalSince1970: TimeInterval(timestamp)), harness: harness, model: model,
+                sessionId: columnText(statement, 5),
+                freshInput: sqlite3_column_int64(statement, 6), output: sqlite3_column_int64(statement, 7),
+                cacheRead: sqlite3_column_int64(statement, 8), cacheCreation: sqlite3_column_int64(statement, 9),
+                cacheCreation1h: sqlite3_column_int64(statement, 10),
+                reportedCostMicros: sqlite3_column_type(statement, 11) == SQLITE_NULL
+                    ? nil : sqlite3_column_int64(statement, 11),
+                serviceTier: columnText(statement, 12),
+                status: columnText(statement, 13).flatMap(UsageRequestStatus.init(rawValue:)),
+                projectPath: columnText(statement, 14), nativeIdentity: identity,
+                parserVersion: Int(sqlite3_column_int(statement, 16))
+            ))
+        }
     }
 
     /// Per-provider totals, detail ∪ rollups, heaviest first.
@@ -3418,7 +3731,7 @@ public actor UsageEventLedger: CostUsageEventSink {
             SELECT project, COUNT(*),
                    COALESCE(SUM(fresh_input + output + cache_read + cache_creation), 0),
                    COALESCE(SUM(cost_micros), 0)
-              FROM usage_events
+              FROM \(detailTable(filter.devices))
              WHERE \(detail.sql) AND project IS NOT NULL AND TRIM(project) <> ''
              GROUP BY project
             """
@@ -3449,11 +3762,12 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// date range.
     public func availableModels(
         tools: [ToolType]? = nil,
-        harnesses: [Harness]? = nil
+        harnesses: [Harness]? = nil,
+        devices: UsageDeviceSelection = .all
     ) throws -> [String] {
         if let tools, tools.isEmpty { return [] }
         if let harnesses, harnesses.isEmpty { return [] }
-        let key = Self.pickerCacheKey(tools: tools, harnesses: harnesses)
+        let key = Self.pickerCacheKey(tools: tools, harnesses: harnesses) + String(describing: devices)
         prunePickerCacheIfStale()
         if let cached = availableModelsCache[key] { return cached }
         var clauses = ["TRIM(model) <> ''"]
@@ -3469,9 +3783,9 @@ public actor UsageEventLedger: CostUsageEventSink {
         let clause = " WHERE " + clauses.joined(separator: " AND ")
         let statement = try prepare(
             """
-            SELECT model FROM usage_events\(clause) AND \(Self.succeededOrUnknownSQL)
+            SELECT model FROM \(detailTable(devices))\(clause) AND \(Self.succeededOrUnknownSQL)
             UNION
-            SELECT model FROM usage_daily_rollups\(clause) AND requests > 0
+            SELECT model FROM usage_daily_rollups\(clause) \(includesLocal(devices) ? "" : "AND 0 ")AND requests > 0
             ORDER BY 1
             """
         )
@@ -3495,8 +3809,8 @@ public actor UsageEventLedger: CostUsageEventSink {
 
     /// Drop the picker caches when the ledger's content has moved under them.
     private func prunePickerCacheIfStale() {
-        guard pickerCacheRevision != contentRevisionValue else { return }
-        pickerCacheRevision = contentRevisionValue
+        guard pickerCacheRevision != contentRevision() else { return }
+        pickerCacheRevision = contentRevision()
         availableModelsCache.removeAll(keepingCapacity: true)
         earliestUsageCache.removeAll(keepingCapacity: true)
     }
@@ -3572,11 +3886,12 @@ public actor UsageEventLedger: CostUsageEventSink {
 
     public func earliestUsageDate(
         tools: [ToolType]? = nil,
-        harnesses: [Harness]? = nil
+        harnesses: [Harness]? = nil,
+        devices: UsageDeviceSelection = .all
     ) throws -> Date? {
         if let tools, tools.isEmpty { return nil }
         if let harnesses, harnesses.isEmpty { return nil }
-        let key = Self.pickerCacheKey(tools: tools, harnesses: harnesses)
+        let key = Self.pickerCacheKey(tools: tools, harnesses: harnesses) + String(describing: devices)
         prunePickerCacheIfStale()
         if let cached = earliestUsageCache[key] { return cached }
         var clauses: [String] = []
@@ -3591,7 +3906,7 @@ public actor UsageEventLedger: CostUsageEventSink {
         }
         let clause = clauses.isEmpty ? "" : " WHERE " + clauses.joined(separator: " AND ")
 
-        let detail = try prepare("SELECT MIN(ts) FROM usage_events\(clause)")
+        let detail = try prepare("SELECT MIN(ts) FROM \(detailTable(devices))\(clause)")
         defer { sqlite3_finalize(detail) }
         bindAll(bindings, to: detail)
         let detailStart: Date? = if sqlite3_step(detail) == SQLITE_ROW,
@@ -3604,7 +3919,7 @@ public actor UsageEventLedger: CostUsageEventSink {
         let rollup = try prepare("SELECT MIN(day) FROM usage_daily_rollups\(clause)")
         defer { sqlite3_finalize(rollup) }
         bindAll(bindings, to: rollup)
-        let rollupStart: Date? = if sqlite3_step(rollup) == SQLITE_ROW,
+        let rollupStart: Date? = if includesLocal(devices), sqlite3_step(rollup) == SQLITE_ROW,
                                     let raw = columnText(rollup, 0) {
             dayFormatter.date(from: raw)
         } else {
@@ -3658,7 +3973,7 @@ public actor UsageEventLedger: CostUsageEventSink {
             SELECT \(keyList), COUNT(*),
                    COALESCE(SUM(fresh_input + output + cache_read + cache_creation), 0),
                    COALESCE(SUM(cost_micros), 0)
-              FROM usage_events WHERE \(detail.sql) GROUP BY \(keyList)
+              FROM \(detailTable(filter.devices)) WHERE \(detail.sql) GROUP BY \(keyList)
             """
         )
         defer { sqlite3_finalize(detailStatement) }
@@ -3754,6 +4069,7 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// does not see that day's rollup — which is correct, because a partial
     /// day cannot be reconstructed from a daily total.
     private func rollupPredicate(_ filter: UsageQueryFilter, keepingFailedOnlyDays: Bool = false) -> Predicate? {
+        guard includesLocal(filter.devices) else { return nil }
         // A rollup holds no failed requests; it answers for totals, which
         // never depend on `statuses` (see `detailPredicate`).
         if filter.tools?.isEmpty == true
@@ -3952,14 +4268,8 @@ extension UsageEventLedger {
         var harnessByPair: [Int: Harness?] = [:]
         var speed: [DashboardGroupKey: UsageSpeedSamples] = [:]
         let bucketWidth = UsageLedgerDashboardFacts.promptBucketTokens
-        try forEachDashboardRow(
-            """
-            SELECT ts, tool, harness, model, project, fresh_input, output, cache_read, cache_creation, cost_micros, day,
-                   duration_ms, first_token_ms
-              FROM usage_events WHERE \(detail.sql)
-            """,
-            detail.bindings
-        ) { statement in
+        let columns = "ts, tool, harness, model, project, fresh_input, output, cache_read, cache_creation, cost_micros, day"
+        func collect(_ statement: OpaquePointer, weighted: Bool) {
             let toolID = interner.id(statement, 1)
             let harnessID = interner.id(statement, 2)
             let pair = toolID &* 4_096 &+ harnessID
@@ -3974,19 +4284,20 @@ extension UsageEventLedger {
             let tokens = dashboardSplit(statement, from: 5)
             let priced = sqlite3_column_type(statement, 9) != SQLITE_NULL
             let cost = priced ? sqlite3_column_int64(statement, 9) : 0
-            let unpriced = priced ? 0 : 1
+            let requests = weighted ? Int(sqlite3_column_int64(statement, 13)) : 1
+            let unpriced = weighted ? Int(sqlite3_column_int64(statement, 14)) : (priced ? 0 : 1)
 
             let slotStart = (sqlite3_column_int64(statement, 0) / slot) * slot
             let slotKey = DashboardSlotKey(start: slotStart, harness: harness)
             if var row = slots[slotKey] {
-                row.requests += 1
+                row.requests += requests
                 row.tokens += tokens
                 row.costMicros += cost
                 row.unpriced += unpriced
                 slots[slotKey] = row
             } else {
                 slots[slotKey] = UsageLedgerDashboardFacts.SlotRow(
-                    start: slotStart, harness: harness, requests: 1, tokens: tokens, costMicros: cost, unpriced: unpriced
+                    start: slotStart, harness: harness, requests: requests, tokens: tokens, costMicros: cost, unpriced: unpriced
                 )
             }
 
@@ -3996,14 +4307,14 @@ extension UsageEventLedger {
             let dayID = interner.id(statement, 10)
             let dayKey = DashboardGroupKey(id: Int64(dayID), harness: harness)
             if var row = detailDays[dayKey] {
-                row.requests += 1
+                row.requests += requests
                 row.tokens += tokens
                 row.costMicros += cost
                 row.unpriced += unpriced
                 detailDays[dayKey] = row
             } else if let day = interner.text(dayID) {
                 detailDays[dayKey] = UsageLedgerDashboardFacts.DayRow(
-                    day: day, harness: harness, requests: 1, tokens: tokens, costMicros: cost, unpriced: unpriced
+                    day: day, harness: harness, requests: requests, tokens: tokens, costMicros: cost, unpriced: unpriced
                 )
             }
 
@@ -4015,14 +4326,14 @@ extension UsageEventLedger {
                 guard let id = interner.nonBlankID(statement, column, blank: blank) else { return }
                 let key = DashboardGroupKey(id: Int64(id), harness: harness)
                 if var row = table[key] {
-                    row.requests += 1
+                    row.requests += requests
                     row.tokens += tokens.total
                     row.costMicros += cost
                     row.unpriced += unpriced
                     table[key] = row
                 } else if let text = interner.text(id) {
                     table[key] = UsageLedgerDashboardFacts.GroupRow(
-                        key: text, harness: harness, requests: 1, tokens: tokens.total, costMicros: cost, unpriced: unpriced
+                        key: text, harness: harness, requests: requests, tokens: tokens.total, costMicros: cost, unpriced: unpriced
                     )
                 }
             }
@@ -4045,18 +4356,49 @@ extension UsageEventLedger {
                 )
             }
 
-            let prompt = tokens.prompt
+            let prompt = weighted ? sqlite3_column_int64(statement, 15) : tokens.prompt
             if prompt > 0 {
                 let key = DashboardGroupKey(id: prompt / bucketWidth, harness: harness)
                 if var row = buckets[key] {
-                    row.requests += 1
+                    row.requests += requests
                     row.maxPrompt = max(row.maxPrompt, prompt)
                     buckets[key] = row
                 } else {
                     buckets[key] = UsageLedgerDashboardFacts.PromptBucketRow(
-                        harness: harness, bucket: prompt / bucketWidth, requests: 1, maxPrompt: prompt
+                        harness: harness, bucket: prompt / bucketWidth, requests: requests, maxPrompt: prompt
                     )
                 }
+            }
+        }
+
+        if includesLocal(filter.devices) {
+            try forEachDashboardRow("""
+                SELECT \(columns), duration_ms, first_token_ms FROM usage_events WHERE \(detail.sql)
+                """, detail.bindings) { collect($0, weighted: false) }
+        }
+        let peers = selectedPeers(filter.devices)
+        if !peers.isEmpty {
+            let lower = Int64(filter.range.start.timeIntervalSince1970.rounded(.down))
+            let upper = Int64(filter.range.end.timeIntervalSince1970.rounded(.up))
+            let firstFull = ((lower + slot - 1) / slot) * slot
+            let afterFull = (upper / slot) * slot
+            let bounds: [Binding] = [.integer(firstFull), .integer(afterFull)]
+            let peerList = peers.map { "'\($0)'" }.joined(separator: ",")
+            let remote = "(SELECT * FROM device_usage.usage_remote_events WHERE winner=1 AND device IN (\(peerList)))"
+            if firstFull < afterFull {
+                try forEachDashboardRow("""
+                    SELECT \(columns),NULL,NULL,requests,unpriced,max_prompt
+                    FROM device_usage.usage_remote_slots
+                    WHERE \(detail.sql) AND device IN (\(peerList)) AND ts>=? AND ts<?
+                    """, detail.bindings + bounds) { collect($0, weighted: true) }
+                try forEachDashboardRow("""
+                    SELECT \(columns),NULL,NULL FROM \(remote)
+                    WHERE \(detail.sql) AND (ts<? OR ts>=?)
+                    """, detail.bindings + bounds) { collect($0, weighted: false) }
+            } else {
+                try forEachDashboardRow("""
+                    SELECT \(columns),NULL,NULL FROM \(remote) WHERE \(detail.sql)
+                    """, detail.bindings) { collect($0, weighted: false) }
             }
         }
         facts.slots = Array(slots.values)
@@ -4123,7 +4465,7 @@ extension UsageEventLedger {
         let failedDetail = dashboardDetailPredicate(failedFilter, projects: projectScope, listing: true)
         var failed: [Harness: UsageLedgerDashboardFacts.FailedRow] = [:]
         try forEachDashboardRow(
-            "SELECT tool, harness, COUNT(*) FROM usage_events WHERE \(failedDetail.sql) GROUP BY 1, 2",
+            "SELECT tool, harness, COUNT(*) FROM \(detailTable(filter.devices)) WHERE \(failedDetail.sql) GROUP BY 1, 2",
             failedDetail.bindings
         ) { statement in
             guard let harness = dashboardHarness(statement, tool: 0, harness: 1) else { return }
@@ -4156,6 +4498,7 @@ extension UsageEventLedger {
     /// Session ids with at least one detail row inside `filter` (and
     /// `project`). The caller joins these against `dashboardSessionTotals`.
     public func dashboardSessionIDs(_ filter: UsageQueryFilter, projects: [String]? = nil) throws -> Set<String> {
+        guard includesLocal(filter.devices) else { return [] }
         let detail = dashboardDetailPredicate(filter, projects: projects)
         var ids: Set<String> = []
         try forEachDashboardRow(

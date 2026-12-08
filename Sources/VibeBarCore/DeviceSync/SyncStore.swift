@@ -1,0 +1,618 @@
+import Darwin
+import Foundation
+import SQLite3
+
+public actor SyncStore {
+    private typealias Value = SyncDatabase.Value
+
+    enum Phase: Int64 { case staged, visible, writer }
+
+    struct Pending: Sendable {
+        let collection: String
+        let body: Data
+        let plaintext: Data
+    }
+
+    private let directory: URL
+    var databaseURL: URL { directory.appendingPathComponent("sync.sqlite3") }
+    private var database: SyncDatabase?
+    private var lock: SyncIdentityLock?
+    private static let version: Int32 = 1
+
+    public init(homeDirectory: String = RealHomeDirectory.path) {
+        directory = VibeBarLocalStore.baseDirectory(homeDirectory: homeDirectory)
+            .appendingPathComponent("sync", isDirectory: true)
+    }
+
+    func exists() -> Bool {
+        FileManager.default.fileExists(atPath: directory.appendingPathComponent("sync.sqlite3").path)
+    }
+
+    func open() throws {
+        guard !DemoMode.isEnabled else { throw SyncStoreError.disabled }
+        guard database == nil else { return }
+        let url = directory.appendingPathComponent("sync.sqlite3")
+        let fm = FileManager.default
+        if fm.fileExists(atPath: url.path) {
+            let reader = try SyncDatabase(url: url, flags: SQLITE_OPEN_READONLY)
+            let version = Int32(try reader.all("PRAGMA user_version").first?.first?.int ?? -1)
+            if version != Self.version {
+                let empty = try version == 0 && reader.all("SELECT name FROM sqlite_master LIMIT 1").isEmpty
+                guard empty else { throw SyncStoreError.schema(version) }
+            }
+        }
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try Self.ownerOnly(directory, mode: 0o700, flags: O_RDONLY | O_DIRECTORY)
+        let lock = try SyncIdentityLock(directory.appendingPathComponent("identity.lock"))
+        try Self.ownerOnly(url, mode: 0o600, flags: O_RDWR | O_CREAT)
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = directory.appendingPathComponent(url.lastPathComponent + suffix)
+            try Self.ownerOnly(sidecar, mode: 0o600, flags: O_RDONLY, optional: true)
+        }
+        let db = try SyncDatabase(url: url, flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
+        let version = Int32(try db.all("PRAGMA user_version").first?.first?.int ?? -1)
+        if version == 0 {
+            guard try db.all("SELECT name FROM sqlite_master LIMIT 1").isEmpty else { throw SyncStoreError.schema(version) }
+            try db.transaction {
+                try db.exec(Self.schema)
+                try db.exec("PRAGMA user_version = \(Self.version)")
+            }
+        } else if version != Self.version {
+            throw SyncStoreError.schema(version)
+        }
+        // SQLite inherits the database mode when it creates WAL sidecars.
+        try db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA secure_delete=ON")
+        try db.exec(Self.usageIndexSchema)
+        try db.exec("""
+            CREATE TABLE IF NOT EXISTS usage_published (
+              id TEXT PRIMARY KEY, digest BLOB NOT NULL, acknowledged_at INTEGER NOT NULL
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS usage_published_projects (
+              id TEXT PRIMARY KEY, body BLOB NOT NULL
+            ) WITHOUT ROWID
+            """)
+        self.lock = lock
+        database = db
+    }
+
+    private static func ownerOnly(_ url: URL, mode: mode_t, flags: Int32, optional: Bool = false) throws {
+        let descriptor = Darwin.open(url.path, flags | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, mode)
+        if descriptor < 0, optional, errno == ENOENT { return }
+        guard descriptor >= 0 else { throw SyncStoreError.sqlite(errno) }
+        defer { Darwin.close(descriptor) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0 else { throw SyncStoreError.sqlite(errno) }
+        let expected = flags & O_DIRECTORY == 0 ? S_IFREG : S_IFDIR
+        guard info.st_mode & S_IFMT == expected else { throw SyncStoreError.sqlite(EINVAL) }
+        guard fchmod(descriptor, mode) == 0 else { throw SyncStoreError.sqlite(errno) }
+    }
+
+    func close() {
+        database = nil
+        lock = nil
+    }
+
+    func db() throws -> SyncDatabase {
+        try open()
+        guard let database else { throw SyncStoreError.disabled }
+        return database
+    }
+
+    private static let schema = """
+        CREATE TABLE metadata (key TEXT PRIMARY KEY, body BLOB NOT NULL) WITHOUT ROWID;
+        CREATE TABLE rosters (version INTEGER PRIMARY KEY, body BLOB NOT NULL);
+        CREATE TABLE packets (
+          collection TEXT, generation INTEGER, recipient TEXT, body BLOB NOT NULL,
+          PRIMARY KEY (collection,generation,recipient)
+        ) WITHOUT ROWID;
+        CREATE TABLE streams (
+          collection TEXT, owner TEXT, candidate BLOB, verified BLOB, visible BLOB,
+          state TEXT, dirty INTEGER NOT NULL DEFAULT 1,
+          PRIMARY KEY (collection,owner)
+        ) WITHOUT ROWID;
+        CREATE INDEX dirty_streams ON streams(dirty) WHERE dirty=1;
+        CREATE TABLE records (
+          phase INTEGER, collection TEXT, owner TEXT, bucket INTEGER, key BLOB,
+          head INTEGER NOT NULL, generation INTEGER NOT NULL, digest_entry BLOB NOT NULL,
+          body BLOB NOT NULL, payload BLOB, dirty INTEGER NOT NULL,
+          PRIMARY KEY (phase,collection,owner,bucket,key)
+        ) WITHOUT ROWID;
+        CREATE INDEX staged_pending_digest ON records(phase,collection,owner,bucket) WHERE dirty=2;
+        CREATE INDEX staged_pending_visibility ON records(phase,collection,owner,bucket) WHERE dirty=1;
+        CREATE INDEX record_heads ON records(phase,collection,owner,head);
+        CREATE TABLE buckets (
+          phase INTEGER, collection TEXT, owner TEXT, bucket INTEGER, hash BLOB NOT NULL, count INTEGER NOT NULL,
+          PRIMARY KEY (phase,collection,owner,bucket)
+        ) WITHOUT ROWID;
+        CREATE TABLE writers (collection TEXT PRIMARY KEY, head BLOB NOT NULL) WITHOUT ROWID;
+        CREATE TABLE outbox (collection TEXT PRIMARY KEY, body BLOB NOT NULL, plaintext BLOB NOT NULL) WITHOUT ROWID;
+        """
+
+    func metadata(_ key: String) throws -> SyncJSON? {
+        try Self.metadata(db(), key)
+    }
+
+    func setMetadata(_ key: String, _ value: SyncJSON?) throws {
+        try Self.setMetadata(db(), key, value)
+    }
+
+    func setMetadata(_ values: [(String, SyncJSON?)]) throws {
+        let db = try db()
+        try db.transaction {
+            for (key, value) in values { try Self.setMetadata(db, key, value) }
+        }
+    }
+
+    private static func metadata(_ db: SyncDatabase, _ key: String) throws -> SyncJSON? {
+        try db.all("SELECT body FROM metadata WHERE key=?", [.text(key)]).first?.first?.bytes.map(SyncJSON.parse)
+    }
+
+    private static func setMetadata(_ db: SyncDatabase, _ key: String, _ value: SyncJSON?) throws {
+        if let value {
+            try db.run("INSERT OR REPLACE INTO metadata VALUES (?,?)", [.text(key), .bytes(value.encoded())])
+        } else {
+            try db.run("DELETE FROM metadata WHERE key=?", [.text(key)])
+        }
+    }
+
+    private static let retiredKey = "retired_identities"
+
+    private static func retiredAccounts(_ db: SyncDatabase) throws -> Set<String> {
+        let value = try metadata(db, retiredKey)
+        return try Set((value?.list("invalid_identity") ?? []).map { try $0.uuid() })
+    }
+
+    private static func setRetiredAccounts(_ accounts: Set<String>, in db: SyncDatabase) throws {
+        let value: SyncJSON? = accounts.isEmpty ? nil : .array(accounts.sorted().map(SyncJSON.string))
+        try setMetadata(db, retiredKey, value)
+    }
+
+    func retiredAccounts() throws -> Set<String> { try Self.retiredAccounts(db()) }
+
+    /// Mark a newly allocated account for cleanup before touching the vault.
+    /// The marker is removed in the same transaction that installs its configuration.
+    func stageNewAccount(_ account: String) throws {
+        let db = try db()
+        try db.transaction {
+            var retired = try Self.retiredAccounts(db)
+            retired.insert(account)
+            try Self.setRetiredAccounts(retired, in: db)
+        }
+    }
+
+    func activateAccount(_ account: String, metadata: [(String, SyncJSON?)]) throws {
+        let db = try db()
+        try db.transaction {
+            for (key, value) in metadata { try Self.setMetadata(db, key, value) }
+            var retired = try Self.retiredAccounts(db)
+            retired.remove(account)
+            try Self.setRetiredAccounts(retired, in: db)
+        }
+    }
+
+    /// The old account is unreachable from this store after a single
+    /// transaction, even if the vault is locked or the process exits.
+    func leaveWorkspace() throws {
+        let db = try db()
+        try db.transaction {
+            var retired = try Self.retiredAccounts(db)
+            if let value = try Self.metadata(db, "configuration")?["account"], let account = try? value.uuid() {
+                retired.insert(account)
+            }
+            try db.exec("""
+                DELETE FROM metadata;
+                DELETE FROM rosters;
+                DELETE FROM packets;
+                DELETE FROM streams;
+                DELETE FROM records;
+                DELETE FROM buckets;
+                DELETE FROM writers;
+                DELETE FROM outbox;
+                DELETE FROM usage_published;
+                DELETE FROM usage_published_projects;
+                DELETE FROM usage_index_heads;
+                DELETE FROM usage_remote_events;
+                DELETE FROM usage_remote_slots;
+                DELETE FROM usage_local_ids;
+                DELETE FROM usage_replacements;
+                """)
+            try Self.setRetiredAccounts(retired, in: db)
+        }
+    }
+
+    func purgeRetiredWAL() throws {
+        let row = try db().all("PRAGMA wal_checkpoint(TRUNCATE)").first
+        guard row?.first?.int == 0 else { throw SyncStoreError.sqlite(SQLITE_BUSY) }
+    }
+
+    func didRemoveRetiredAccount(_ account: String) throws {
+        let db = try db()
+        try db.transaction {
+            var retired = try Self.retiredAccounts(db)
+            retired.remove(account)
+            try Self.setRetiredAccounts(retired, in: db)
+        }
+    }
+
+    func pin(genesis: String) throws -> SyncRosterPin {
+        let db = try db()
+        var pin = try SyncRosterPin(genesis: genesis)
+        for row in try db.all("SELECT body FROM rosters ORDER BY version") {
+            _ = try pin.observe(SyncJSON.parse(row[0].bytes!))
+        }
+        try syncRequire(try Self.metadata(db, "roster_fork") != .bool(true), "roster_fork")
+        return pin
+    }
+
+    func install(_ pin: SyncRosterPin, metadata: [(String, SyncJSON?)]) throws {
+        let db = try db()
+        try db.transaction {
+            for roster in pin.history.values {
+                try db.run("INSERT OR IGNORE INTO rosters VALUES (?,?)", [.int(roster.version), .bytes(roster.wire.encoded())])
+            }
+            for (key, value) in metadata { try Self.setMetadata(db, key, value) }
+        }
+    }
+
+    func persist(_ roster: SyncRoster) throws {
+        let db = try db()
+        try db.run("INSERT OR IGNORE INTO rosters VALUES (?,?)", [.int(roster.version), .bytes(roster.wire.encoded())])
+    }
+
+    func packets(recipient: String) throws -> [SyncKeyPacket] {
+        try db().all("SELECT body FROM packets WHERE recipient=?", [.text(recipient)]).map {
+            try SyncKeyPacket(SyncJSON.parse($0[0].bytes!))
+        }
+    }
+
+    func cursor() throws -> String { try metadata("cursor")?.text ?? "0" }
+
+    func apply(_ page: SyncFeedPage, workspace: String, device: String, pin suppliedPin: SyncRosterPin,
+               floors: [String: [String: SyncCheckpoint]], canRead: Bool = true,
+               decode: @Sendable (SyncRecord) throws -> SyncJSON?) throws -> SyncRosterPin {
+        let db = try db()
+        var pin = suppliedPin
+        var rewinding = false
+        do {
+            return try db.transaction {
+                for change in page.changes {
+                    switch change.kind {
+                    case .roster:
+                        let previous = pin.latest
+                        let roster = try SyncRoster(change.object)
+                        try syncRequire(roster.workspace == workspace, "wrong_workspace")
+                        if try pin.observe(change.object) == .pinned {
+                            try db.run("INSERT OR IGNORE INTO rosters VALUES (?,?)",
+                                       [.int(roster.version), .bytes(roster.wire.encoded())])
+                        }
+                        if let before = previous?.devices[device], let after = pin.latest?.devices[device] {
+                            rewinding = rewinding || after.grants.keys.contains { after.reads($0) && !before.reads($0) }
+                        }
+                    case .keyPacket:
+                        let packet = try SyncKeyPacket(change.object)
+                        try syncRequire(packet.workspace == workspace && packet.index.recipient == device, "wrong_recipient")
+                        try db.run("INSERT OR REPLACE INTO packets VALUES (?,?,?,?)",
+                                   [.text(packet.index.collection), .int(packet.index.generation),
+                                    .text(packet.index.recipient), .bytes(packet.wire.encoded())])
+                    case .head:
+                        let head = try SyncHead(change.object)
+                        try syncRequire(head.scope.workspace == workspace, "wrong_workspace")
+                        let scope = Self.scope(head.scope)
+                        try db.run("""
+                            INSERT INTO streams(collection,owner,candidate) VALUES (?,?,?)
+                            ON CONFLICT(collection,owner) DO UPDATE SET candidate=excluded.candidate,dirty=1
+                            """, scope + [.bytes(head.wire.encoded())])
+                    case .record:
+                        let record = try SyncRecord(change.object)
+                        try syncRequire(record.scope.workspace == workspace, "wrong_workspace")
+                        try syncRequire(canRead, "read_grant")
+                        try db.run("INSERT OR IGNORE INTO streams(collection,owner) VALUES (?,?)", Self.scope(record.scope))
+                        try db.run("UPDATE streams SET dirty=1 WHERE collection=? AND owner=?", Self.scope(record.scope))
+                        try Self.put(db, phase: .staged, record: record)
+                    }
+                }
+                if page.drained && canRead {
+                    for (owner, scopes) in floors {
+                        for collection in scopes.keys where pin.latest?.devices[device]?.reads(collection) == true {
+                            try db.run("INSERT OR IGNORE INTO streams(collection,owner) VALUES (?,?)",
+                                       [.text(collection), .text(owner)])
+                        }
+                    }
+                    let dirty = try db.all("SELECT collection,owner,candidate,verified,visible FROM streams WHERE dirty=1")
+                    for row in dirty {
+                        let scope = SyncScope(workspace: workspace, collection: row[0].text!, owner: row[1].text!)
+                        guard pin.latest?.devices[device]?.reads(scope.collection) == true else { continue }
+                        try Self.drain(db, scope: scope, candidate: row[2].bytes, verified: row[3].bytes,
+                                       visible: row[4].bytes, floor: floors[scope.owner]?[scope.collection],
+                                       pin: pin, decode: decode)
+                    }
+                }
+                try Self.setMetadata(db, "cursor", .string(rewinding ? "0" : page.next))
+                return pin
+            }
+        } catch let error as SyncProtocolError where error.code == "roster_fork" {
+            try Self.setMetadata(db, "roster_fork", .bool(true))
+            throw error
+        }
+    }
+
+    private static func scope(_ scope: SyncScope) -> [Value] { [.text(scope.collection), .text(scope.owner)] }
+
+    private static func put(_ db: SyncDatabase, phase: Phase, record: SyncRecord) throws {
+        try db.run("INSERT OR REPLACE INTO records VALUES (?,?,?,?,?,?,?,?,?,NULL,?)",
+                   [.int(phase.rawValue)] + scope(record.scope) + [.int(Int64(record.bucket)), .bytes(record.key),
+                    .int(record.number), .int(record.generation), .bytes(record.commitment), .bytes(record.bytes),
+                    .int(phase == .staged ? 2 : 0)])
+    }
+
+    private static func digest(_ db: SyncDatabase, phase: Phase, scope: SyncScope, dirty: Set<Int>,
+                               replacing: [SyncRecord] = [], reset: Bool = false, base: Int64 = 0,
+                               save: Bool = true) throws -> SyncBucketDigest {
+        let prefix: [Value] = [.int(phase.rawValue)] + Self.scope(scope)
+        var result = SyncBucketDigest()
+        if !reset {
+            for row in try db.all("SELECT bucket,hash,count FROM buckets WHERE phase=? AND collection=? AND owner=?", prefix) {
+                result.set(bucket: Int(row[0].int!), hash: row[1].bytes!, count: Int(row[2].int!))
+            }
+        }
+        let replacements = Dictionary(grouping: replacing, by: \.bucket)
+        for bucket in dirty {
+            var entries: [Data: Data] = [:]
+            let keys = prefix + [.int(Int64(bucket))]
+            if !reset {
+                let rows = try db.all("""
+                    SELECT key,digest_entry FROM records
+                    WHERE phase=? AND collection=? AND owner=? AND bucket=? AND head>=? ORDER BY key
+                    """, keys + [.int(base)])
+                for row in rows { entries[row[0].bytes!] = row[1].bytes! }
+            }
+            for record in replacements[bucket] ?? [] { entries[record.key] = record.commitment }
+            let ordered = entries.sorted { $0.key.lexicographicallyPrecedes($1.key) }.map(\.value)
+            result.refresh(bucket: bucket, entries: ordered)
+            if save {
+                try db.run("INSERT OR REPLACE INTO buckets VALUES (?,?,?,?,?,?)",
+                           keys + [.bytes(result.hashes[bucket]), .int(Int64(ordered.count))])
+            }
+        }
+        return result
+    }
+
+    private static func drain(_ db: SyncDatabase, scope: SyncScope, candidate: Data?, verified: Data?, visible: Data?,
+                              floor: SyncCheckpoint?, pin: SyncRosterPin,
+                              decode: (SyncRecord) throws -> SyncJSON?) throws {
+        let keys = Self.scope(scope)
+        let staged: [Value] = [.int(Phase.staged.rawValue)] + keys
+        let previous = try verified.map { try SyncHead(SyncJSON.parse($0)) }
+        let visibleBase = try visible.map { try SyncHead(SyncJSON.parse($0)).base } ?? 0
+        do {
+            guard let candidate else { throw SyncProtocolError("missing_head") }
+            let head = try SyncHead(SyncJSON.parse(candidate))
+            try head.verifyCheckpoint(pin: pin, scope: scope, verified: previous, floor: floor)
+            let changedBuckets = try db.all("""
+                SELECT DISTINCT bucket FROM records WHERE phase=? AND collection=? AND owner=? AND dirty=2
+                """, staged)
+            var dirty = Set(changedBuckets.map { Int($0[0].int!) })
+            if head.base > (previous?.base ?? 0) {
+                let dropped = try db.all("""
+                    SELECT DISTINCT bucket FROM records WHERE phase=? AND collection=? AND owner=? AND head<?
+                    """, staged + [.int(head.base)])
+                dirty.formUnion(dropped.map { Int($0[0].int!) })
+            }
+            let calculated = try digest(db, phase: .staged, scope: scope, dirty: dirty, base: head.base, save: false)
+            try syncRequire(calculated.count == head.count, "count_mismatch")
+            let tooNew = try db.all("""
+                SELECT 1 FROM records WHERE phase=? AND collection=? AND owner=? AND head>? LIMIT 1
+                """, staged + [.int(head.number)])
+            try syncRequire(tooNew.isEmpty, "record_head")
+            let generation = pin.latest?.collections[scope.collection]?.count ?? 0
+            // The head index also satisfies this range predicate. Force the
+            // partial index so validation visits only records in this delta.
+            let changed = try db.all("""
+                SELECT body,bucket,key FROM records INDEXED BY staged_pending_digest
+                WHERE phase=? AND collection=? AND owner=? AND dirty=2 AND head>=?
+                """, staged + [.int(head.base)])
+            let records = try changed.map { row in
+                let record = try SyncRecord(SyncJSON.parse(row[0].bytes!))
+                try syncRequire(record.generation <= generation, "unknown_generation")
+                return (record, row[1], row[2])
+            }
+            try calculated.verify(head)
+            if scope.collection == "device" {
+                try syncRequire(head.count <= 1, "device_record_count")
+            }
+            let decoded = try records.map { record, bucket, key in
+                let payload = try decode(record)
+                return (try payload?.encoded(), bucket, key)
+            }
+
+            for i in dirty {
+                try db.run("INSERT OR REPLACE INTO buckets VALUES (?,?,?,?,?,?)",
+                           staged + [.int(Int64(i)), .bytes(calculated.hashes[i]), .int(Int64(calculated.counts[i]))])
+            }
+            if head.base > 0 {
+                try db.run("DELETE FROM records WHERE phase=? AND collection=? AND owner=? AND head<?",
+                           staged + [.int(head.base)])
+            }
+            for (payload, bucket, key) in decoded {
+                try db.run("UPDATE records SET payload=?,dirty=1 WHERE phase=? AND collection=? AND owner=? AND bucket=? AND key=?",
+                           [payload.map(Value.bytes) ?? .null] + staged + [bucket, key])
+            }
+            try db.run("UPDATE streams SET verified=?,state=?,dirty=0 WHERE collection=? AND owner=?",
+                       [.bytes(candidate), .text(head.complete ? "current" : "incomplete")] + keys)
+            guard head.complete else { return }
+            if head.base > visibleBase {
+                try db.run("DELETE FROM records WHERE phase=? AND collection=? AND owner=? AND head<?",
+                           [.int(Phase.visible.rawValue)] + keys + [.int(head.base)])
+            }
+            try db.run("""
+                INSERT OR REPLACE INTO records
+                SELECT ?,collection,owner,bucket,key,head,generation,digest_entry,body,payload,0
+                FROM records INDEXED BY staged_pending_visibility
+                WHERE phase=? AND collection=? AND owner=? AND dirty=1
+                """, [.int(Phase.visible.rawValue)] + staged)
+            try db.run("""
+                UPDATE records INDEXED BY staged_pending_visibility SET dirty=0
+                WHERE phase=? AND collection=? AND owner=? AND dirty=1
+                """, staged)
+            try db.run("UPDATE streams SET visible=? WHERE collection=? AND owner=?", [.bytes(candidate)] + keys)
+        } catch let error as SyncProtocolError {
+            if error.code == "keys_unavailable" { return }
+            let conflict = ["head_rollback", "head_fork", "roster_fork"].contains(error.code)
+            try db.run("UPDATE streams SET state=?,dirty=0 WHERE collection=? AND owner=?",
+                       [.text(conflict ? "conflict" : "incomplete")] + keys)
+        }
+    }
+
+    func head(_ scope: SyncScope, phase: Phase) throws -> SyncHead? {
+        let db = try db()
+        let data: Data?
+        if phase == .writer {
+            data = try db.all("SELECT head FROM writers WHERE collection=?", [.text(scope.collection)]).first?.first?.bytes
+        } else {
+            let column = phase == .visible ? "visible" : "verified"
+            data = try db.all("SELECT \(column) FROM streams WHERE collection=? AND owner=?", Self.scope(scope)).first?.first?.bytes
+        }
+        return try data.map { try SyncHead(SyncJSON.parse($0)) }
+    }
+
+    func candidateHeads() throws -> [SyncHead] {
+        try db().all("SELECT candidate FROM streams WHERE candidate IS NOT NULL").map {
+            try SyncHead(SyncJSON.parse($0[0].bytes!))
+        }
+    }
+
+    func checkpoints(candidate: Bool = false) throws -> [String: [String: SyncCheckpoint]] {
+        let column = candidate ? "candidate" : "verified"
+        let db = try db()
+        var result: [String: [String: SyncCheckpoint]] = [:]
+        for row in try db.all("SELECT collection,owner,\(column) FROM streams WHERE \(column) IS NOT NULL") {
+            let head = try SyncHead(SyncJSON.parse(row[2].bytes!))
+            result[row[1].text!, default: [:]][row[0].text!] = head.checkpoint
+        }
+        return result
+    }
+
+    func streamStates() throws -> [String: [String: String]] {
+        var states: [String: [String: String]] = [:]
+        for row in try db().all("SELECT collection,owner,state FROM streams WHERE state IS NOT NULL") {
+            states[row[1].text!, default: [:]][row[0].text!] = row[2].text!
+        }
+        return states
+    }
+
+    func writerHeads() throws -> [String: Int64] {
+        var heads: [String: Int64] = [:]
+        for row in try db().all("SELECT collection,head FROM writers") {
+            heads[row[0].text!] = try SyncHead(SyncJSON.parse(row[1].bytes!)).number
+        }
+        return heads
+    }
+
+    func visible(owner: String, collection: String) throws -> [SyncJSON] {
+        try db().all("SELECT payload FROM records WHERE phase=? AND collection=? AND owner=? AND payload IS NOT NULL",
+                     [.int(Phase.visible.rawValue), .text(collection), .text(owner)]).compactMap {
+            guard let data = $0[0].bytes else { return nil }
+            let value = try SyncJSON.parse(data)
+            return value == .object([:]) ? nil : value
+        }
+    }
+
+    func proposedDigest(scope: SyncScope, records: [SyncRecord], reset: Bool) throws -> SyncBucketDigest {
+        try Self.digest(db(), phase: .writer, scope: scope, dirty: Set(records.map(\.bucket)),
+                        replacing: records, reset: reset, save: false)
+    }
+
+    func pending(_ collection: String? = nil) throws -> [Pending] {
+        let db = try db()
+        let rows = try collection.map {
+            try db.all("SELECT collection,body,plaintext FROM outbox WHERE collection=?", [.text($0)])
+        } ?? db.all("SELECT collection,body,plaintext FROM outbox ORDER BY collection")
+        return rows.map { Pending(collection: $0[0].text!, body: $0[1].bytes!, plaintext: $0[2].bytes!) }
+    }
+
+    func save(_ pending: Pending) throws {
+        try db().run("INSERT OR REPLACE INTO outbox VALUES (?,?,?)",
+                     [.text(pending.collection), .bytes(pending.body), .bytes(pending.plaintext)])
+    }
+
+    func publishedUsage(now: Int64) throws -> [String: SyncUsageReceipt] {
+        let db = try db()
+        try db.run("DELETE FROM usage_published WHERE length(digest)=0 AND acknowledged_at<=?", [.int(now - 300)])
+        return try Dictionary(uniqueKeysWithValues: db.all(
+            "SELECT id,digest,acknowledged_at FROM usage_published"
+        ).map { row in
+            guard let id = row[0].text, let digest = row[1].bytes, let at = row[2].int else {
+                throw SyncProtocolError("usage_receipt")
+            }
+            return (id, SyncUsageReceipt(digest: digest, acknowledgedAt: at))
+        })
+    }
+
+    func usageArchivePart(id: String, key: Data, owner: String) throws -> (SyncRecord, SyncJSON)? {
+        let db = try db()
+        guard let own = try db.all("SELECT body FROM usage_published_projects WHERE id=?", [.text(id)]).first?.first?.bytes,
+              let bytes = try db.all("""
+                  SELECT body FROM records WHERE phase=? AND collection='usage' AND owner=? AND bucket=? AND key=?
+                  """, [.int(Phase.writer.rawValue), .text(owner), .int(Int64(key.first ?? 0)), .bytes(key)]).first?.first?.bytes
+        else { return nil }
+        return try (SyncRecord(SyncJSON.parse(bytes)), SyncJSON.parse(own))
+    }
+
+    func updateLocalUsageProjects(_ changes: [SyncMutation], rules: String?) throws {
+        let db = try db()
+        try db.transaction {
+            for change in changes {
+                try Self.writeProjects(db, id: change.identifier, projects: change.originalProjects)
+            }
+            if let rules { try Self.setMetadata(db, "usage_project_rules", .string(rules)) }
+        }
+    }
+
+    private static func writeProjects(_ db: SyncDatabase, id: String, projects: SyncJSON?) throws {
+        if let projects, projects.dictionary?.isEmpty == false {
+            try db.run("""
+                INSERT INTO usage_published_projects VALUES (?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body
+                WHERE usage_published_projects.body<>excluded.body
+                """, [.text(id), .bytes(projects.encoded())])
+        } else {
+            try db.run("DELETE FROM usage_published_projects WHERE id=?", [.text(id)])
+        }
+    }
+
+    func acknowledge(_ pending: Pending, head: SyncHead, records: [SyncRecord], at: Int64 = 0) throws {
+        let db = try db()
+        try db.transaction {
+            let prefix: [Value] = [.int(Phase.writer.rawValue)] + Self.scope(head.scope)
+            if head.base == head.number {
+                try db.run("DELETE FROM records WHERE phase=? AND collection=? AND owner=?", prefix)
+                try db.run("DELETE FROM buckets WHERE phase=? AND collection=? AND owner=?", prefix)
+            }
+            for record in records { try Self.put(db, phase: .writer, record: record) }
+            if pending.collection == "usage" {
+                if head.base == head.number {
+                    try db.run("DELETE FROM usage_published")
+                    try db.run("DELETE FROM usage_published_projects")
+                }
+                let changes = try SyncJSON.parse(pending.plaintext)["changes"]?.items ?? []
+                for change in changes {
+                    guard let id = change["id"]?.text else { continue }
+                    if change["deleted"] == .bool(true) {
+                        // Keep the current-hour throttle after removing its last part.
+                        try db.run("UPDATE usage_published SET digest=X'',acknowledged_at=? WHERE id=?",
+                                   [.int(at), .text(id)])
+                        try Self.writeProjects(db, id: id, projects: nil)
+                    } else if let payload = change["payload"], payload["kind"] == .string("usage_hour") {
+                        let digest = try SyncCrypto.sha(payload.encoded())
+                        try db.run("INSERT OR REPLACE INTO usage_published VALUES (?,?,?)",
+                                   [.text(id), .bytes(digest), .int(at)])
+                        try Self.writeProjects(db, id: id, projects: change["local_projects"])
+                    }
+                }
+            }
+            let calculated = try Self.digest(db, phase: .writer, scope: head.scope, dirty: Set(records.map(\.bucket)))
+            try calculated.verify(head)
+            try db.run("INSERT OR REPLACE INTO writers VALUES (?,?)", [.text(head.scope.collection), .bytes(head.wire.encoded())])
+            try db.run("DELETE FROM outbox WHERE collection=? AND body=?", [.text(pending.collection), .bytes(pending.body)])
+        }
+    }
+}

@@ -1,0 +1,613 @@
+import AppKit
+import SwiftUI
+import VibeBarCore
+
+/// Settings › Device Sync: what this Mac shares with the user's other
+/// devices, and with which. The older remote feature is folded under it.
+///
+/// The sheets hang off the outermost container, so a state change behind an
+/// open sheet never rebuilds it or the text typed into it.
+struct DeviceSyncSettingsSection: View {
+    let density: Theme.Density
+    @ObservedObject var model: DeviceSyncModel
+
+    @EnvironmentObject private var settingsStore: SettingsStore
+    @EnvironmentObject private var environment: AppEnvironment
+
+    @State private var sheet: DeviceSyncFlow?
+    @State private var removing: DeviceSyncDevice?
+    @State private var isRemoving = false
+    @State private var isLeaving = false
+    @State private var isStopping = false
+
+    private var presentation: DeviceSyncPresentation { model.presentation }
+
+    private var issue: DeviceSyncIssue? { DeviceSyncIssue(presentation.status.local) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: density.interSectionSpacing) {
+            switch DeviceSyncStage(presentation, privacyMode: settingsStore.settings.costData.privacyModeEnabled) {
+            case .paused: pausedCard
+            case .notSetUp: introCard
+            case .joining: joiningCard
+            case .recovering: recoveringCard
+            case .member:
+                thisMacCard
+                if !model.devices.isEmpty { devicesCard }
+                foldersCard
+                leaveCard
+            }
+            PreviousRemoteSection(density: density, service: environment.remoteProbeService)
+        }
+        .sheet(item: $sheet) { flow in
+            DeviceSyncSheet(flow: flow, density: density, model: model)
+                .vibeBarNoInitialFocus()
+                .vibeBarSystemControlFocus()
+        }
+        .onAppear { sheet = sheet ?? DeviceSyncDemo.takeSheet() }
+    }
+
+    // MARK: - Not set up
+
+    private var introCard: some View {
+        SettingsSectionCard(title: L10n.Settings.Section.deviceSync, density: density) {
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(L10n.Settings.DeviceSync.intro)
+                        .font(.callout)
+                    Text(L10n.Settings.DeviceSync.privacy)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                if presentation.keyRemovalDeferred {
+                    DeviceSyncNotice(
+                        systemImage: "key", tint: .secondary,
+                        title: L10n.Settings.DeviceSync.leftKeysBehind
+                    )
+                }
+                failureNotice
+                HStack(spacing: 10) {
+                    Button(L10n.Settings.DeviceSync.joinButton) { sheet = .join }
+                        .buttonStyle(.borderedProminent)
+                    Button(L10n.Settings.DeviceSync.firstButton) { sheet = .first }
+                    Button(L10n.Settings.DeviceSync.recoverButton) { sheet = .recover }
+                        .buttonStyle(.link)
+                }
+            }
+        }
+    }
+
+    private var pausedCard: some View {
+        SettingsSectionCard(title: L10n.Settings.Section.deviceSync, density: density) {
+            DeviceSyncNotice(
+                systemImage: "pause.circle", tint: .secondary,
+                title: L10n.Settings.DeviceSync.Paused.title,
+                detail: L10n.Settings.DeviceSync.Paused.detail
+            ) {
+                Button(L10n.Settings.Section.costData) { environment.showSettings(.page(.costData)) }
+            }
+        }
+    }
+
+    // MARK: - Part way in
+
+    private var joiningCard: some View {
+        SettingsSectionCard(title: L10n.Settings.Section.deviceSync, density: density) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(L10n.Settings.DeviceSync.Joining.title)
+                    .font(.callout.weight(.semibold))
+                Text(L10n.Settings.DeviceSync.Join.check)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if let number = presentation.verification {
+                    DeviceSyncNumberView(number: number, size: 26)
+                }
+                failureNotice
+                HStack(spacing: 10) {
+                    Button(L10n.Settings.DeviceSync.Joining.resume) { sheet = .join }
+                        .buttonStyle(.borderedProminent)
+                    stopButton(L10n.Settings.DeviceSync.Joining.stop)
+                }
+            }
+        }
+    }
+
+    private var recoveringCard: some View {
+        SettingsSectionCard(title: L10n.Settings.Section.deviceSync, density: density) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(L10n.Settings.DeviceSync.Recovering.title)
+                    .font(.callout.weight(.semibold))
+                Text(L10n.Settings.DeviceSync.Recovering.detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 10) {
+                    Button(L10n.Settings.DeviceSync.Recovering.resume) { sheet = .recover }
+                        .buttonStyle(.borderedProminent)
+                    Button(L10n.Settings.DeviceSync.Recovering.stop) { model.abandonEnrollment() }
+                }
+            }
+        }
+    }
+
+    private func stopButton(_ title: String) -> some View {
+        Button(title) { isStopping = true }
+            .confirmationDialog(
+                L10n.Settings.DeviceSync.Joining.stopTitle, isPresented: $isStopping, titleVisibility: .visible
+            ) {
+                Button(L10n.Settings.DeviceSync.Joining.stop, role: .destructive) { model.abandonEnrollment() }
+                Button(L10n.Common.cancel, role: .cancel) {}
+            } message: {
+                Text(L10n.Settings.DeviceSync.Joining.stopDetail)
+            }
+    }
+
+    // MARK: - This Mac
+
+    private var thisMacCard: some View {
+        SettingsSectionCard(title: L10n.Settings.DeviceSync.thisMac, density: density) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    DeviceSyncIcon(platform: .mac, size: 28)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(model.devices.first(where: \.isLocal)?.name ?? DeviceSyncModel.computerName)
+                            .font(.callout.weight(.semibold))
+                            .lineLimit(1)
+                        HStack(spacing: 8) {
+                            localStatus
+                            PageClock(interval: 30) { now in
+                                Text(lastSyncText(now))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    Spacer(minLength: 8)
+                    Button {
+                        model.perform(.syncNow)
+                    } label: {
+                        Label(L10n.Settings.Remote.syncNow, systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .disabled(presentation.operation != nil || issue == .removed)
+                }
+                if let issue {
+                    DeviceSyncIssueNotice(issue: issue) {
+                        switch issue.remedy {
+                        case .none, .retry: EmptyView()
+                        case .leave: Button(L10n.Settings.DeviceSync.Leave.button) { isLeaving = true }
+                        }
+                    }
+                } else {
+                    failureNotice
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var localStatus: some View {
+        if presentation.operation == .syncing {
+            HStack(spacing: 5) {
+                ProgressView().controlSize(.mini)
+                Text(L10n.Settings.DeviceSync.State.syncing)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        } else {
+            DeviceSyncStatusLabel(
+                status: model.devices.first(where: \.isLocal)?.status
+                    ?? .init(presentation.status.local, isLocal: true),
+                fontSize: 11
+            )
+        }
+    }
+
+    private func lastSyncText(_ now: Date) -> String {
+        presentation.lastSync.map { L10n.Settings.DeviceSync.lastSynced(when: DeviceSyncText.when($0, now: now)) }
+            ?? L10n.Settings.DeviceSync.neverSynced
+    }
+
+    // MARK: - Devices
+
+    private var canManageDevices: Bool { issue.map { !$0.needsAttention } ?? true }
+
+    private var devicesCard: some View {
+        SettingsSectionCard(title: L10n.Popover.Tab.devices, density: density) {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(model.devices) { device in
+                    deviceRow(device)
+                    if device.id != model.devices.last?.id { Divider().opacity(0.5) }
+                }
+                if model.devices.count == 1 {
+                    Text(L10n.Settings.DeviceSync.onlyThisMac)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                HStack(spacing: 8) {
+                    Button(L10n.Settings.DeviceSync.Add.button) { sheet = .add }
+                        .disabled(!canManageDevices)
+                    if presentation.operation == .removing { ProgressView().controlSize(.small) }
+                }
+            }
+        }
+        .confirmationDialog(
+            L10n.Settings.DeviceSync.Remove.title(device: removing?.name ?? ""),
+            isPresented: $isRemoving, titleVisibility: .visible, presenting: removing
+        ) { device in
+            Button(L10n.Common.remove, role: .destructive) { model.perform(.remove(device: device.id)) }
+            Button(L10n.Common.cancel, role: .cancel) {}
+        } message: { _ in
+            Text(L10n.Settings.DeviceSync.Remove.detail)
+        }
+    }
+
+    private func deviceRow(_ device: DeviceSyncDevice) -> some View {
+        HStack(spacing: 10) {
+            DeviceSyncIcon(platform: device.platform, size: 24)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(device.name)
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
+                    if device.isLocal { DeviceSyncLocalTag() }
+                }
+                if let detail = device.detail {
+                    Text(detail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            // Recovering asks about devices by this identifier.
+            .help(device.id)
+            Spacer(minLength: 8)
+            // This Mac's is in its own card, right above.
+            if !device.isLocal {
+                VStack(alignment: .trailing, spacing: 2) {
+                    DeviceSyncStatusLabel(status: device.status, fontSize: 11)
+                    if let lastSeen = device.lastSeen {
+                        DeviceSyncLastSeen(date: lastSeen, fontSize: 10)
+                    }
+                }
+            }
+            if !device.isLocal, device.status != .removed {
+                BorderlessIconButton(
+                    systemImage: "minus.circle",
+                    help: L10n.Settings.DeviceSync.Remove.label(device: device.name)
+                ) {
+                    removing = device
+                    isRemoving = true
+                }
+                .disabled(!canManageDevices || presentation.operation != nil)
+            } else {
+                Color.clear.frame(width: 22, height: 22)
+            }
+        }
+        .opacity(device.status == .removed ? 0.6 : 1)
+    }
+
+    // MARK: - Folders
+
+    private var foldersCard: some View {
+        SettingsSectionCard(title: L10n.Settings.DeviceSync.Folders.title, density: density) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(L10n.Settings.DeviceSync.Folders.detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                ForEach(presentation.preferences.excludedDirectories, id: \.self) { path in
+                    HStack(spacing: 8) {
+                        Image(systemName: "folder")
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                        Text(DeviceSyncText.path(path))
+                            .font(.callout)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(path)
+                        BorderlessIconButton(
+                            systemImage: "minus.circle",
+                            help: L10n.Settings.DeviceSync.Folders.remove(folder: DeviceSyncText.path(path))
+                        ) {
+                            model.setExcludedDirectories(presentation.preferences.excludedDirectories.filter { $0 != path })
+                        }
+                        Spacer(minLength: 0)
+                    }
+                }
+                Button(L10n.Settings.DeviceSync.Folders.add) { addFolders() }
+            }
+        }
+    }
+
+    private func addFolders() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = true
+        panel.message = L10n.Settings.DeviceSync.Folders.detail
+        panel.prompt = L10n.Settings.DeviceSync.Folders.choose
+        guard panel.runModal() == .OK else { return }
+        var paths = model.presentation.preferences.excludedDirectories
+        for url in panel.urls where !paths.contains(url.path) { paths.append(url.path) }
+        model.setExcludedDirectories(paths)
+    }
+
+    // MARK: - Leaving
+
+    private var leaveCard: some View {
+        SettingsSectionCard(title: L10n.Settings.DeviceSync.Leave.title, density: density) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(L10n.Settings.DeviceSync.Leave.detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Button(L10n.Settings.DeviceSync.Leave.button, role: .destructive) { isLeaving = true }
+                        .disabled(presentation.operation != nil && presentation.operation != .syncing)
+                    if presentation.operation == .leaving { ProgressView().controlSize(.small) }
+                }
+            }
+        }
+        .confirmationDialog(
+            L10n.Settings.DeviceSync.Leave.confirmTitle, isPresented: $isLeaving, titleVisibility: .visible
+        ) {
+            Button(L10n.Settings.DeviceSync.Leave.confirm, role: .destructive) { model.leave() }
+            Button(L10n.Common.cancel, role: .cancel) {}
+        } message: {
+            Text(isLastDevice ? L10n.Settings.DeviceSync.Leave.confirmLast : L10n.Settings.DeviceSync.Leave.confirmDetail)
+        }
+    }
+
+    private var isLastDevice: Bool {
+        model.devices.contains(where: \.isLocal) && !model.devices.contains { !$0.isLocal && $0.status != .removed }
+    }
+
+    @ViewBuilder
+    private var failureNotice: some View {
+        // An error a sheet is showing is the sheet's to explain.
+        if sheet == nil, let error = presentation.error {
+            DeviceSyncNotice(systemImage: "exclamationmark.triangle.fill", tint: .orange, title: error.message())
+        }
+    }
+}
+
+/// The older remote feature, unchanged, folded away unless it is in use.
+private struct PreviousRemoteSection: View {
+    let density: Theme.Density
+    @ObservedObject var service: RemoteProbeService
+
+    @State private var isExpanded: Bool?
+
+    private var expanded: Bool { isExpanded ?? service.hasConfiguration }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: density.interSectionSpacing) {
+            Divider().padding(.top, 8)
+            Button {
+                isExpanded = !expanded
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                        .accessibilityHidden(true)
+                    Text(L10n.Settings.DeviceSync.probes)
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .foregroundStyle(.secondary)
+                .padding(.vertical, 4)
+            }
+            .buttonStyle(.vibeBar)
+            .accessibilityValue(expanded ? L10n.Common.on : L10n.Common.off)
+            if expanded { RemoteSettingsSection(density: density, service: service) }
+        }
+    }
+}
+
+// MARK: - Shared pieces
+
+enum DeviceSyncText {
+    /// "3 hours ago", and "just now" under a minute or for a clock ahead of
+    /// this one.
+    static func when(_ date: Date, now: Date) -> String {
+        guard now.timeIntervalSince(date) >= 60 else { return L10n.Settings.DeviceSync.justNow }
+        return AppLocale.relativeDateTimeFormatter(unitsStyle: .full).localizedString(for: date, relativeTo: now)
+    }
+
+    static func path(_ path: String) -> String {
+        let home = RealHomeDirectory.path
+        return path == home || path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
+    }
+}
+
+struct DeviceSyncIcon: View {
+    let platform: DeviceSyncDevice.Platform?
+    let size: CGFloat
+
+    private var systemImage: String {
+        switch platform {
+        case .linux, .other: "server.rack"
+        case .windows: "pc"
+        case .mac, nil: "desktopcomputer"
+        }
+    }
+
+    var body: some View {
+        Image(systemName: systemImage)
+            .font(.system(size: size * 0.5, weight: .medium))
+            .foregroundStyle(Color.accentColor)
+            .frame(width: size, height: size)
+            .background(Circle().fill(Color.accentColor.opacity(0.14)))
+            .accessibilityHidden(true)
+    }
+}
+
+struct DeviceSyncLocalTag: View {
+    var body: some View {
+        Text(L10n.Settings.DeviceSync.thisMac)
+            .font(.system(size: 9.5, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1.5)
+            .background(Capsule(style: .continuous).fill(Color.primary.opacity(0.07)))
+            .fixedSize()
+    }
+}
+
+struct DeviceSyncLastSeen: View {
+    let date: Date
+    let fontSize: CGFloat
+
+    var body: some View {
+        PageClock(interval: 30) { now in
+            Text(L10n.Settings.DeviceSync.lastSeen(when: DeviceSyncText.when(date, now: now)))
+                .font(.system(size: fontSize))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+    }
+}
+
+/// A dot and a word. Only what needs the user is orange: a laptop that is
+/// shut is grey.
+struct DeviceSyncStatusLabel: View {
+    let status: DeviceSyncDevice.Status
+    let fontSize: CGFloat
+    var showsCapsule = false
+
+    private var color: Color {
+        switch status {
+        case .upToDate: .green
+        case .needsAttention: .orange
+        case .catchingUp: .accentColor
+        case .asleep, .notSeenLately, .removed, .unheard, .offline, .waiting: .secondary
+        }
+    }
+
+    var body: some View {
+        if let label = status.label {
+            HStack(spacing: 5) {
+                Circle().fill(color).frame(width: 6, height: 6)
+                    .accessibilityHidden(true)
+                Text(label)
+                    .font(.system(size: fontSize, weight: .medium))
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+            .foregroundStyle(status == .upToDate || status == .needsAttention ? color : Color.secondary)
+            .padding(.horizontal, showsCapsule ? 8 : 0)
+            .padding(.vertical, showsCapsule ? 4 : 0)
+            .background { if showsCapsule { Capsule().fill(color.opacity(0.10)) } }
+        }
+    }
+}
+
+/// Something to read, and at most one thing to do about it.
+struct DeviceSyncNotice<Action: View>: View {
+    let systemImage: String
+    let tint: Color
+    let title: String
+    var detail: String?
+    @ViewBuilder var action: () -> Action
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: systemImage)
+                .foregroundStyle(tint)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(detail == nil ? .caption : .callout.weight(.medium))
+                if let detail {
+                    Text(detail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            action()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(tint.opacity(0.10)))
+        .accessibilityElement(children: .contain)
+    }
+}
+
+extension DeviceSyncNotice where Action == EmptyView {
+    init(systemImage: String, tint: Color, title: String, detail: String? = nil) {
+        self.init(systemImage: systemImage, tint: tint, title: title, detail: detail) { EmptyView() }
+    }
+}
+
+struct DeviceSyncIssueNotice<Action: View>: View {
+    let issue: DeviceSyncIssue
+    @ViewBuilder var action: () -> Action
+
+    private var systemImage: String {
+        switch issue {
+        case .catchingUp: "arrow.down.circle"
+        case .relayUnreachable: "wifi.slash"
+        case .keysUnreadable: "key.slash"
+        case .removed, .identityInUse, .conflict: "exclamationmark.triangle.fill"
+        }
+    }
+
+    var body: some View {
+        DeviceSyncNotice(
+            systemImage: systemImage,
+            tint: issue.needsAttention ? .orange : .secondary,
+            title: issue.title,
+            detail: issue.detail,
+            action: action
+        )
+    }
+}
+
+/// The six digits two people compare, read out one by one.
+struct DeviceSyncNumberView: View {
+    let number: String
+    var size: CGFloat = 48
+
+    var body: some View {
+        HStack(spacing: size * 0.35) {
+            Text(number.prefix(3))
+            Text(number.dropFirst(3))
+        }
+        .font(.system(size: size, weight: .semibold, design: .rounded).monospacedDigit())
+        .tracking(size * 0.06)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(number.map(String.init).joined(separator: " "))
+    }
+}
+
+/// Copies, and says so for a moment.
+struct DeviceSyncCopyButton: View {
+    let title: String
+    let text: String
+    /// Keys and codes: clipboard managers are asked not to keep them.
+    var concealed = false
+
+    @State private var copied = false
+
+    var body: some View {
+        Button {
+            copy()
+        } label: {
+            Label(copied ? L10n.Common.copied : title, systemImage: copied ? "checkmark" : "doc.on.doc")
+        }
+        .task(id: copied) {
+            guard copied else { return }
+            try? await Task.sleep(for: .seconds(2))
+            copied = false
+        }
+    }
+
+    private func copy() {
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
+        if concealed { item.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")) }
+        NSPasteboard.general.clearContents()
+        copied = NSPasteboard.general.writeObjects([item])
+    }
+}

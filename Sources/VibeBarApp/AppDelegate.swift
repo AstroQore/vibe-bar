@@ -39,7 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // longer tell a fresh install from an upgrade. See `OnboardingGate`.
         let hadSettingsFile = FileManager.default.fileExists(atPath: VibeBarLocalStore.settingsURL.path)
 
-        let env = AppEnvironment()
+        let env = AppEnvironment(deviceSyncDemo: DeviceSyncDemo.presentation)
         self.environment = env
         if let demo = DemoMode.configuration {
             // A demo launch registers nothing with the system and refreshes
@@ -235,7 +235,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         environment?.serviceStatus.stop()
         environment?.remoteProbeService.stop()
         CookieRefreshScheduler.shared.stop()
-        return .terminateNow
+        guard let environment, environment.deviceSync.isRunning else { return .terminateNow }
+        // Everything sync has to keep is already on disk, so a slow network
+        // may not hold up quitting, logging out or an update.
+        Task { @MainActor in
+            let stopping = Task { @MainActor in await environment.deviceSync.stop() }
+            let deadline = Task {
+                try? await Task.sleep(for: .seconds(2))
+                stopping.cancel()
+            }
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { await stopping.value }
+                group.addTask { await deadline.value }
+                await group.next()
+                group.cancelAll()
+                sender.reply(toApplicationShouldTerminate: true)
+            }
+        }
+        return .terminateLater
     }
 
     /// Fold each timeline database's WAL back into its main file on the way

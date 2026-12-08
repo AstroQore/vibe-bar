@@ -88,6 +88,11 @@ struct SkillsManagerPage: View {
                 .vibeBarNoInitialFocus()
                 .vibeBarSystemControlFocus()
         }
+        .sheet(isPresented: $model.isTidySheetPresented) {
+            SkillTidySheet(density: density, manager: model)
+                .vibeBarNoInitialFocus()
+                .vibeBarSystemControlFocus()
+        }
         .sheet(item: $model.copiesSheet) { request in
             SkillCopiesSheet(density: density, skillID: request.id, model: model)
                 .vibeBarNoInitialFocus()
@@ -276,6 +281,21 @@ struct SkillsManagerPage: View {
                 .porcelainToolbarButton()
             }
             .buttonStyle(.vibeBar(cornerRadius: 11))
+
+            Button {
+                model.isTidySheetPresented = true
+            } label: {
+                buttonLabel(
+                    systemImage: "wand.and.sparkles",
+                    title: L10n.Workbench.Skills.Tidy.open,
+                    busy: model.isBusy(SkillsManagerModel.BusyKey.tidy)
+                )
+                .porcelainToolbarButton()
+            }
+            .buttonStyle(.vibeBar(cornerRadius: 11))
+            // Both rewrite the same folders row by row.
+            .disabled(isBulkRunning || model.isBusy(SkillsManagerModel.BusyKey.updates))
+            .help(L10n.Workbench.Skills.Tidy.openHelp)
 
             if !model.builtIns.isEmpty {
                 builtInToggle

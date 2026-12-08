@@ -5,15 +5,17 @@ public actor RemoteUsageLedger {
     private var database: OpaquePointer?
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
-    public init(url: URL = VibeBarLocalStore.remoteUsageLedgerURL) throws {
-        if url == VibeBarLocalStore.remoteUsageLedgerURL {
+    public init(url: URL? = nil, readOnly: Bool = false) throws {
+        if url == nil, !readOnly {
             try VibeBarLocalStore.ensureBaseDirectory()
         }
+        let location = url ?? VibeBarLocalStore.remoteUsageLedgerURL
+        let access = readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
         var handle: OpaquePointer?
         guard sqlite3_open_v2(
-            url.path,
+            location.path,
             &handle,
-            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
+            access | SQLITE_OPEN_FULLMUTEX,
             nil
         ) == SQLITE_OK, let handle
         else {
@@ -22,7 +24,7 @@ public actor RemoteUsageLedger {
         }
         sqlite3_busy_timeout(handle, 5_000)
         do {
-            try Self.initialize(handle)
+            if !readOnly { try Self.initialize(handle) }
             database = handle
         } catch {
             sqlite3_close_v2(handle)
@@ -419,6 +421,25 @@ public actor RemoteUsageLedger {
         )
     }
 
+    /// If the binding is unreadable, workspace attribution comes from the
+    /// ledger itself. This view is for historical display only.
+    func historicalMachineSummaries(workspaceID: UUID?, now: Date = Date()) throws -> [RemoteMachineSummary] {
+        if let workspaceID { return try machineSummaries(workspaceID: workspaceID, now: now) }
+
+        let statement = try prepare("SELECT DISTINCT workspace_id FROM remote_machines ORDER BY workspace_id")
+        defer { sqlite3_finalize(statement) }
+        var workspaces: [UUID] = []
+        while true {
+            let result = sqlite3_step(statement)
+            if result == SQLITE_DONE { break }
+            guard result == SQLITE_ROW, let raw = columnText(statement, 0),
+                  let workspace = UUID(uuidString: raw)
+            else { throw RemoteSyncError.invalidPayload }
+            workspaces.append(workspace)
+        }
+        return try workspaces.flatMap { try machineSummaries(workspaceID: $0, now: now) }
+    }
+
     public func machineSummaries(
         workspaceID: UUID,
         now: Date = Date()
@@ -439,8 +460,10 @@ public actor RemoteUsageLedger {
         defer { sqlite3_finalize(statement) }
         bind(.text(workspace), at: 1, to: statement)
         var summaries: [RemoteMachineSummary] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
-            guard let producerRaw = columnText(statement, 0),
+        while true {
+            let result = sqlite3_step(statement)
+            if result == SQLITE_DONE { break }
+            guard result == SQLITE_ROW, let producerRaw = columnText(statement, 0),
                   let producerID = UUID(uuidString: producerRaw),
                   let alias = columnText(statement, 1),
                   let platform = columnText(statement, 2),
@@ -489,7 +512,8 @@ public actor RemoteUsageLedger {
     public func costSnapshots(
         workspaceID: UUID,
         selectedMachineIDs: Set<String>,
-        now: Date = Date()
+        now: Date = Date(),
+        replacements: [String: Date] = [:]
     ) throws -> [ToolType: CostSnapshot] {
         let workspace = workspaceID.uuidString.lowercased()
         let prefix = workspace + ":"
@@ -524,7 +548,8 @@ public actor RemoteUsageLedger {
             let occurredAt = Date(
                 timeIntervalSince1970: TimeInterval(sqlite3_column_int64(statement, 2))
             )
-            guard occurredAt <= now else { continue }
+            let replacement = replacements[prefix + producer] ?? replacements[producer]
+            guard occurredAt <= now, replacement.map({ occurredAt < $0 }) ?? true else { continue }
             let row = UsageRow(
                 tool: rawTool,
                 model: columnText(statement, 3),

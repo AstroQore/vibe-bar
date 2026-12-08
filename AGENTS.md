@@ -424,6 +424,8 @@ Vibe Bar persists derived data under the user's **real** home directory:
 ├── scan_cache/
 ├── service_status.json
 ├── cost_history.json
+├── usage_events.sqlite3        (local usage ledger)
+├── sync/                       (opt-in device sync state)
 ├── mini_window_geometry.json
 ├── quota_alert_state.json      (what quota alerts were already sent, see below)
 ├── session_structure.sqlite3   (derived turn/step outline + stats, see below)
@@ -432,7 +434,13 @@ Vibe Bar persists derived data under the user's **real** home directory:
 │   ├── device_id     (random per-Mac id for the § 12 generator rule)
 │   └── <vault id>/   (index.sqlite3, usage.sqlite3, state.json)
 ├── model_usage.json            (model layer's daily counts and last error category, § 7)
+├── remote_core.json             (workspace binding and public roster; no credentials)
+├── remote_usage.sqlite3         (decrypted remote usage and relay cursor)
 ├── session_insights.json       (session intelligence: per-purpose daily counts, work-category verdicts, accepted/ignored project suggestions, announced turns, § 7)
+├── skills.json      (registered skills and projection receipts)
+├── skill_tidy_keep_both.json (dismissed copy/shared fingerprint pairs)
+├── skill_backups/
+│   └── tidy/<batchID>/ (undo manifest and original directories)
 └── mcp.sock          (socket, 0600, only while the app runs — see § 5.1)
 ```
 
@@ -609,6 +617,112 @@ adapters open the SQLite stores through the package's
 opens the real file `SQLITE_OPEN_READONLY` and falls back to a private
 temp-directory snapshot it deletes again.
 
+### Device sync v2 Core
+
+`Sources/VibeBarCore/DeviceSync/` implements the v2 client. `SyncJSON`,
+`SyncCrypto`, `SyncRoster`, `SyncKeyPacket`, `SyncRecords`, `SyncPairing`,
+and `SyncUsage` hold the deterministic wire and verification rules.
+`SyncStore` writes under `VibeBarLocalStore` in `sync/sync.sqlite3`.
+Stage feed pages and advance their opaque cursor in one transaction.
+Advance visible records only after a drained page verifies the head and
+its bucket commitments. Keep exact pending commit bytes and plaintext
+before sending. Unknown SQLite schema versions are read-only errors.
+
+`SyncIdentityStore` uses the existing non-interactive credential vault.
+A configured identity with unavailable keys must fail closed. Hold the
+identity lock while the engine is active. `SyncRelayClient` accepts HTTPS
+origins and disables redirects. Test injection permits loopback HTTP.
+Keep credential material, encrypted bodies, and payloads out of logs.
+`DeviceSyncEngine` performs network, cryptographic, and database work
+away from the main actor and stays disabled in demo mode. Foreground
+operations and feed application take a cancellable FIFO permit. Network
+long polls and retry sleeps release the permit. A startup fetch failure
+leaves polling active. Wake and network restoration reset the device
+presence baseline. `poke()` interrupts local backoff and preserves
+server-imposed cooldowns, including the ten-minute wait after a 401.
+
+`leave()` clears local membership transactionally and never changes the
+Relay roster. A durable retirement marker allows deletion of the old
+vault entry after a locked vault becomes accessible or the process
+restarts. The sync directory is owner-only and its database and WAL
+sidecars are mode 0600. UI callers use `DeviceSyncControlling` and
+`SyncDeviceInfo`. Device timestamps are display metadata.
+
+Tests use temporary homes, synthetic credentials, injected transport and
+clock, and a loopback Relay when `VIBEBAR_RELAY_SOURCE` is set.
+
+`SyncUsagePublisher` reads `usageSyncPage` in UTC hours, commits changed
+parts, and retains acknowledged parts for 400 days. Acknowledgement, content
+digest, private directory attribution and outbox removal share one transaction.
+A backfill publishes an incomplete head until all parts are acknowledged. The
+directory settings belong to the normal `AppSettings.deviceSync` merged write
+contract. Project exclusions withhold the project field while keeping the
+event's tokens and cost. The local writer keeps enough directory attribution
+to change the exclusion on a previously published detail hour after the
+original ledger folded it.
+
+The inbound projection lives in the sync database under `sync/` and advances
+only to verified visible heads. It maintains separate event, winner and
+15-minute dashboard data. The local ledger `usage_events.sqlite3` stores
+local usage. Revocation keeps the last visible history. The index persists
+prices when records arrive or active pricing content changes. This Mac's ledger
+wins for a matching native usage ID. Without a native ID, copies count on
+each reporting device.
+
+`DeviceSyncModeling` is the typed presentation and operation contract.
+`DeviceSyncModel` is the App's observable implementation and its demo
+initializer accepts a synthetic presentation. The App starts Relay work only
+for an enrolled or resuming identity. Cost Privacy Mode and demo mode stop
+the sync runtime. Leaving deletes this Mac's membership projection, while
+revoking a peer retains its last verified contribution.
+
+The surfaces are Settings › Device Sync (`DeviceSyncSettingsSection`, sheets in
+`DeviceSyncSheets`), the popover's Devices page (`DeviceSyncDeviceCards`, above
+the previous remote feature's machines) and the Usage page's device filter.
+Which state shows what, every failure's sentence, and the parsing of pasted
+codes live in Core's `DeviceSyncDisplay`, tested. Two rules: a device that is
+merely shut is never alarming, and the recovery key and pairing codes exist in
+the model only while their sheet is open (`closeFlow()`), are copied with the
+concealed-pasteboard marker, and are never written or logged.
+`VIBEBAR_DEMO_DEVICE_SYNC=<scenario>` (`DeviceSyncDemo`) gives a demo launch an
+invented group or opens one of the sheets.
+
+Usage reader scope:
+
+| Reader | Scope and reason |
+| --- | --- |
+| `UsageStatsViewModel`, `UsageDashboardAggregator`, `OverviewUsageMixCard`, `usage.*` | All devices by default. The selected scope governs usage, project/model/harness totals, heatmaps and exports. |
+| `UsageDashboardAggregator` session rows, `SessionDetailStatsService`, `WorkbenchServices`, `sessions.*` | Local session IDs, statistics, tool activity and transcripts come from this Mac's session stores. |
+| `AppEnvironment` capacity and shared-quota product estimates, `quotaWindowUsage` | Local ledger only, because account attribution is to this Mac's subscription accounts. |
+| `CostUsageService` ingestion, model-history backfill, repricing, retention and Claude request reconciliation | Local ledger only, to maintain locally derived scan data. |
+| Popover token headline and cost snapshot | Start with the local ledger or local cost cache, then add selected sync devices and eligible legacy Probe contributions. |
+| `cost.snapshot`, `cost.history` | All synchronized devices by default, with an optional device filter. |
+| `EInkUsageSource` and E-ink cost fallback | The E-ink publication scope excludes v2 device data. |
+| `SyncUsagePublisher`, local identity projection, `DeviceSyncUsageService` device totals | Publish and derive native IDs from local detail. Per-device totals use the deduplicated projection. |
+
+### Remote sync configuration and recovery
+
+An absent `remote_core.json` means this Mac has no workspace binding.
+A failed configuration read, an unavailable Core identity or Relay bearer,
+and a ledger that cannot open for syncing have distinct states. Machines
+stays in the popover and Remote settings surfaces the failure and the
+explicit workspace-join flow.
+
+Sync and its credential retries read the existing identity and bearer
+non-interactively from the credential Vault. A read never creates a Core
+identity. The refresh loop retries a blocked state (credentials,
+configuration or ledger) after 5, 15, and 60 seconds, then every 5 minutes. It starts the
+ordinary Relay cycle as soon as the binding opens successfully. Pairing
+creates keys only through a user-initiated join or the initial manual
+pairing step when no binding exists.
+
+When sync is blocked, Machines can display existing history from a SQLite
+read-only connection, with all rows marked stale and inclusion in live
+totals unavailable. A readable binding scopes those rows to its workspace.
+With an unreadable binding, existing workspace IDs come from the ledger
+for historical display only. There is no ledger creation, migration,
+cursor write, or Relay request on this fallback path.
+
 ### Quota alerts (system notifications)
 
 Optional, off by default (`AppSettings.quotaAlerts.enabled`). Four kinds:
@@ -738,14 +852,19 @@ kit's nonisolated query methods, so provider discovery and source parsing can
 be in progress at the same time.
 
 `SessionIndexRefreshCoordinator` owns the index work for the process.
-Sessions and Usage subscribe while visible. A manual refresh, MCP backfill
-and launch reparse share the same queue and the compactor's maintenance
-gate. Closing the Workbench ends its subscriptions and sidecar work. A
-committed batch advances the index generation when it changes indexed data.
+Sessions and Usage subscribe while visible. Scheduled passes, manual
+refresh and MCP backfill share the same queue and the compactor's
+maintenance gate. Launch parser preparation also uses the gate. Closing
+the Workbench ends its subscriptions and sidecar work. A committed batch
+advances the index generation when it changes indexed data.
 
-Opening Sessions or Usage first enables an app-lifetime utility task. It
-checks recent indexed sources every two minutes and starts full discovery
-when the last completed discovery is at least ten minutes old. The
+After a short launch delay, the app joins as an independent consumer of
+the coordinator's app-lifetime utility task, even with no pages open or
+turn-end notifications enabled. It opens the shared store off the main
+actor. Demo mode skips this and indexes only for a page on screen. Pages and notifications can
+still start the existing loop earlier, and app termination stops it. The
+loop checks recent indexed sources every two minutes and starts full
+discovery when the last completed discovery is at least ten minutes old. The
 directory walk runs separately from candidate processing. A batch may
 check up to 512 sources and read up to 32 changed sources within a 16 MiB
 estimated read budget and a 250 ms soft time budget checked between sources.
@@ -831,6 +950,13 @@ for a strict client the bridge does not recognise (`--tool-names=dotted`
 forces the default); the Library and the setup snippets never write it, so no
 user config entry changes. A new tool must keep `mcp_vibebar_<underscore
 name>` within 64 characters — the test checks it.
+
+**Usage and cost devices.** `usage.summary`, `usage.trend`, `usage.requests`,
+`cost.snapshot` and `cost.history` include all synchronized devices by
+default. Their optional `devices` array accepts workspace device UUIDs and
+`"local"`. Response `devices` identifies the selected scope when configured
+or explicitly filtered. A synchronized request can carry `deviceId`.
+Existing totals, bucket and cursor fields keep their meanings.
 
 **The memory tools are their own surface.** `memory.context`,
 `memory.search`, `memory.read`, `memory.review` (read) and `memory.save`,
@@ -1135,9 +1261,10 @@ gate reads. With it on:
   misc instances still come from `settings.json`.
 - `QuotaService.refresh` returns the cached snapshot and never calls an
   adapter; `CostUsageService.refreshAll` returns before scanning;
-  `RemoteProbeService` reads `remote_core.json` and the ledger but builds
-  no Relay client. `AppEnvironment` starts neither the quota scheduler,
-  status polling, pricing loop, route-health probes nor any cookie import,
+  `RemoteProbeService` reads `remote_core.json` and opens the ledger read-only
+  without reading credentials or building a Relay client. `AppEnvironment`
+  starts neither the quota scheduler, status polling, pricing loop,
+  route-health probes nor any cookie import,
   and `AppUpdateController` leaves Sparkle unstarted. The MCP socket *is*
   created — inside the demo home.
 - `KeychainStore` reports every item missing and swallows writes at its
@@ -1295,6 +1422,18 @@ capture against § 8 before committing it — a screenshot is source content.
   symlinks — so a skill entry linked anywhere else is labelled and never
   opened, and links *inside* a skill are shown as their target string,
   never followed.
+
+  **Batch skill tidying** uses a read-only, cancellable off-actor plan and
+  revalidates each confirmed path and strict fingerprint before applying.
+  The comparison includes executable bits and hidden entries other than
+  .DS_Store; the two-second inventory reuses cached fingerprints while tree
+  metadata is unchanged. Keep Both records the exact copy/shared pair in
+  `~/.vibebar/skill_tidy_keep_both.json` through `LastGoodStateFile`. Each batch
+  journals originals before mutation under `~/.vibebar/skill_backups/tidy/<batchID>/`,
+  using a same-volume rename where possible. Undo checks live output and
+  restores its registry fields alongside the files. Ordinary backup listing
+  and pruning exclude tidy batches. Tidy keeps the newest five and protects
+  interrupted originals until recovery.
 
   Projection is not activation. Codex, Gemini CLI, Grok Build, Cursor, Muse
   Code and Mistral Vibe all discover `~/.agents/skills` directly; AntiGravity also discovers the Gemini
@@ -1675,16 +1814,19 @@ capture against § 8 before committing it — a screenshot is source content.
   (Claude Code's `<system-reminder>`, `<task-notification>`), so a tag the
   user merely types stays part of their message. The result dialog states how many of each. The work runs off
   the main actor.
-- **E-ink displays are one of the two paths that write off this Mac** (the
-  other is the model layer, next bullet). Every other feature reads the
-  network and writes the local disk; this one
-  sends the user's numbers *out* — the panel has no local API, so every
+- **Device sync sends encrypted usage and presence to the workspace Relay.**
+  Membership is off by default. The encrypted records carry device name,
+  platform, app version, time zone, source state, request time, harness, model,
+  token counts, source-reported cost, tier, status, native usage hash, session
+  identifier and allowed project directories. The Relay sees transport metadata
+  and uses a scoped device bearer. Signing and recovery private keys, provider
+  credentials, logs and session contents stay on the device. Pairing and
+  recovery follow the v2 protocol. Demo data stays local.
+- **E-ink displays send opt-in slides off this Mac.** The panel has no
+  local API, so every
   slide is posted to `dot.mindreset.tech` with the user's key and
-  rendered onto the device by the vendor's service. It is the only path
-  that sends the user's quota or usage figures anywhere (Skills search,
-  remote enrollment and remote sync each send their own narrow payload,
-  and are listed separately in the READMEs' privacy section), it
-  happens only after the user adds a key and switches the feature on,
+  rendered onto the device by the vendor's service. This happens only after
+  the user adds a key and switches the feature on,
   and both READMEs say so in those words; any change that widens what a
   slide carries widens that disclosure too. The boundaries are therefore narrow and none of them
   is optional. The only code that reaches a panel is
@@ -1781,7 +1923,7 @@ capture against § 8 before committing it — a screenshot is source content.
   preview is `EInkPreviewPlanner.planGroup` — the engine's own
   `EInkScreenGroupRenderer.boxes`. `EInkGroupLayoutTests` audits every
   template on both arrangements; `VIBEBAR_EINK_PNG_DIR` makes it draw them.
-- **The model layer is the other path that writes off this Mac.** It sends
+- **The opt-in model layer sends feature requests off this Mac.** It sends
   text a feature chose to a model endpoint the user configured, so its
   boundaries are as narrow as E-ink's and none of them is optional.
   - *One code path.* `ModelGateway` (`Sources/VibeBarCore/Intelligence/`)
@@ -2117,7 +2259,8 @@ so a pass that is already walking those files cannot skip one on a cursor
 being deleted, and a refusal is retried on the next launch rather than
 recorded as done. A dropped cursor only marks a file for re-reading, so when
 any step dropped one, the launch requests a full pass through the shared
-coordinator. Every pass waits for the cursor preparation, so an overlapping
+coordinator (the budgeted background slices skip oversized whole-file
+sources). Every pass waits for the cursor preparation, so an overlapping
 manual refresh can satisfy that re-read. An agents-only Mac also gets the
 repair.
 

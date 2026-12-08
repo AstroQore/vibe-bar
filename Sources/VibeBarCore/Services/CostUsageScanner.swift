@@ -108,6 +108,7 @@ public enum CostUsageScanner {
             homeDirectory: homeDirectory, tool: .codex, retentionDays: retentionDays
         )
         let cutoff = retentionCutoff(now: now, retentionDays: retentionDays)
+        let projection = UsageIdentityProjection(.codex, now: now)
         // A cache cooked by an older rollout parser is replayed by nothing:
         // every file is re-read once. The old entries stay in place until
         // each file is re-stored, so the tier lookup below still sees them.
@@ -135,10 +136,10 @@ public enum CostUsageScanner {
             // to that rollout's requests and reprice them at today's config.
             let cacheKey = CodexRolloutFile.canonicalPath(file.path)
             if !shouldReparseRollouts,
-               let cached = cache.reusable(for: cacheKey, mtime: mtime, size: size) {
+               let entry = cache.reusableEntry(for: cacheKey, mtime: mtime, size: size, projection: projection) {
                 let priced: [PricedUsageEvent] = autoreleasepool {
-                    let retained = retainedEvents(cached, cutoff: cutoff)
-                    if retained.count != cached.count {
+                    let retained = retainedEvents(entry.events, cutoff: cutoff)
+                    if retained.count != entry.events.count {
                         cache.store(retained, for: cacheKey, mtime: mtime, size: size)
                     }
                     var priced: [PricedUsageEvent] = []
@@ -156,21 +157,21 @@ public enum CostUsageScanner {
                     }
                     return priced
                 }
-                coverage.record(file: file, lastWrite: mtime, eventDates: cached.lazy.map(\.date))
+                coverage.record(file: file, lastWrite: mtime, eventDates: entry.events.lazy.map(\.date))
                 await emit(eventSink, tool: .codex, file: file, mtime: mtime, size: size, events: priced,
-                           retainedSince: cutoff)
+                           retainedSince: cutoff, usageParserVersion: entry.usageParserVersion)
                 continue
             }
 
             let outcome: (priced: [PricedUsageEvent], didRead: Bool) = autoreleasepool {
-                let (raw, originator, projectPath, didRead) = parseCodexFile(file: file)
-                let harness = codexHarness(originator: originator)
+                let rollout = parseCodexFile(file: file)
+                let harness = codexHarness(originator: rollout.originator)
                 // Each event already carries the tokens of the one request it
                 // reports (`CodexUsageTracker`); duplicates are empty.
                 var parsed: [CostUsageScanCache.ParsedEvent] = []
                 var priced: [PricedUsageEvent] = []
-                parsed.reserveCapacity(raw.count)
-                for event in raw {
+                parsed.reserveCapacity(rollout.events.count)
+                for event in rollout.events {
                     let delta = event.delta
                     if delta.isEmpty { continue }
                     // The tier the thread actually ran on; `nil` when the
@@ -197,10 +198,12 @@ public enum CostUsageScanner {
                         cache: delta.cached,
                         serviceTier: serviceTier,
                         harness: harness,
-                        projectPath: projectPath,
+                        projectPath: rollout.projectPath,
                         requestStartedAt: event.requestStartedAt,
                         firstBlockAt: event.firstBlockAt,
-                        completedAt: event.completedAt
+                        completedAt: event.completedAt,
+                        nativeIdentity: event.nativeIdentity,
+                        nativeSessionId: rollout.nativeSessionId
                     )
                     guard isRetained(parsedEvent.date, cutoff: cutoff) else { continue }
                     parsed.append(parsedEvent)
@@ -217,19 +220,23 @@ public enum CostUsageScanner {
                 // session permanently: the next pass sees a matching
                 // fingerprint and replays the empty result. `scanGemini` has
                 // always guarded this; codex now does too.
-                if didRead {
-                    cache.store(parsed, for: cacheKey, mtime: mtime, size: size)
-                    coverage.record(file: file, lastWrite: mtime, eventDates: raw.lazy.map(\.date))
+                if rollout.didRead {
+                    cache.store(parsed, for: cacheKey, mtime: mtime, size: size, usageParserVersion: projection.version)
+                    coverage.record(file: file, lastWrite: mtime, eventDates: rollout.events.lazy.map(\.date))
                 }
-                return (priced, didRead)
+                return (priced, rollout.didRead)
             }
             if outcome.didRead {
                 await emit(eventSink, tool: .codex, file: file, mtime: mtime, size: size, events: outcome.priced,
-                           retainedSince: cutoff)
+                           retainedSince: cutoff, usageParserVersion: projection.version)
             } else {
                 // Its old entry is still cached; stamping the version now
                 // would let the next pass replay it as current.
                 allRolloutsRead = false
+                if !shouldReparseRollouts,
+                   let entry = cache.reusableEntry(for: cacheKey, mtime: mtime, size: size) {
+                    addCachedUsage(entry.events, tool: .codex, cutoff: cutoff, pricing: pricing, to: &aggregator)
+                }
             }
         }
         // A partial listing is no evidence that the rollouts it missed are
@@ -490,16 +497,23 @@ public enum CostUsageScanner {
         var completedAt: Date? = nil
         /// A `token_count` written before any turn started in its file.
         var beforeFirstTurn = false
+        var nativeIdentity: UsageNativeIdentity? = nil
     }
 
-    /// Returns the file's token events plus its `session_meta` originator,
-    /// project cwd, and whether the file could actually be read.
-    /// The first three come out of the *same* single pass — the header is the
-    /// first line, so reading it costs nothing and keeps the scan O(n).
-    private static func parseCodexFile(file: URL) -> ([CodexEvent], String?, String?, Bool) {
+    private struct CodexRolloutUsage {
+        let events: [CodexEvent]
+        let originator: String?
+        let projectPath: String?
+        let nativeSessionId: String?
+        let didRead: Bool
+    }
+
+    /// The header and usage records come from the same pass.
+    private static func parseCodexFile(file: URL) -> CodexRolloutUsage {
         var events: [CodexEvent] = []
         var originator: String?
         var projectPath: String?
+        var nativeSessionId: String?
         var currentModel = "gpt-5"
         var currentTier: String?
         var usage = CodexUsageTracker()
@@ -552,6 +566,7 @@ public enum CostUsageScanner {
                    let payload = obj["payload"] as? [String: Any] {
                     sawMeta = true
                     originator = normalizedNonEmpty(payload["originator"] as? String)
+                    nativeSessionId = payload["id"] as? String
                     projectPath = UsageProjectIdentity.normalizedPath(payload["cwd"] as? String)
                     inheritedBelowOrdinal = codexInheritedHistoryCut(meta: payload)
                 }
@@ -599,6 +614,7 @@ public enum CostUsageScanner {
                     event.requestStartedAt = closed.start
                     event.firstBlockAt = closed.firstBlock
                     event.completedAt = closed.completed
+                    event.nativeIdentity = UsageNativeIdentity("response", payload["response_id"] as? String)
                     records.append(event)
                     return
                 }
@@ -644,6 +660,9 @@ public enum CostUsageScanner {
                 )
                 var event = CodexEvent(date: timestamp, model: currentModel, delta: delta,
                                        serviceTier: explicitTier ?? currentTier)
+                // Legacy snapshots have no response ID. A thread can
+                // resume in a new file with its own prefix, so the position
+                // of this record cannot identify a request across files.
                 event.explicitServiceTier = explicitTier
                 event.beforeFirstTurn = !sawTurn
                 let closed = timing.close()
@@ -654,7 +673,10 @@ public enum CostUsageScanner {
             }
         }
         let counted = codexMergeUsage(records: records, snapshots: events)
-        return didRead ? (counted, originator, projectPath, true) : ([], originator, projectPath, false)
+        return CodexRolloutUsage(
+            events: didRead ? counted : [], originator: originator, projectPath: projectPath,
+            nativeSessionId: nativeSessionId, didRead: didRead
+        )
     }
 
     /// One rollout's requests from its two readings. A response with a
@@ -750,6 +772,7 @@ public enum CostUsageScanner {
             homeDirectory: homeDirectory, tool: .claude, retentionDays: retentionDays
         )
         let cutoff = retentionCutoff(now: now, retentionDays: retentionDays)
+        let projection = UsageIdentityProjection(.claude, now: now)
         var allEvents: [CostUsageScanCache.ParsedEvent] = []
         let shouldReparse = cache.parserVersion != claudeParserVersion
         // Same completeness record as the other corrected scanners: the
@@ -768,17 +791,31 @@ public enum CostUsageScanner {
                 return partial
             }
             let (mtime, size) = fileFingerprint(file)
-            if !shouldReparse, let cached = cache.reusable(for: file.path, mtime: mtime, size: size) {
-                coverage.record(eventDates: cached.lazy.map(\.date), lastWrite: mtime)
+            if !shouldReparse, var entry = cache.reusableEntry(for: file.path, mtime: mtime, size: size) {
+                // A cached Claude event already holds both of the ids its
+                // identity is made of, so an entry from before the identity
+                // existed is completed in place. Transcripts are the largest
+                // logs there are; none is re-read for this.
+                if (entry.usageParserVersion ?? 1) < projection.version {
+                    cache.store(
+                        entry.events.map {
+                            $0.withNativeIdentity(UsageNativeIdentity("message-request", $0.messageId, $0.requestId))
+                        },
+                        for: file.path, mtime: mtime, size: size, usageParserVersion: projection.version
+                    )
+                    entry = cache.reusableEntry(for: file.path, mtime: mtime, size: size) ?? entry
+                }
+                coverage.record(eventDates: entry.events.lazy.map(\.date), lastWrite: mtime)
                 let retained: [CostUsageScanCache.ParsedEvent] = autoreleasepool {
-                    let retained = retainedEvents(cached, cutoff: cutoff)
-                    if retained.count != cached.count {
+                    let retained = retainedEvents(entry.events, cutoff: cutoff)
+                    if retained.count != entry.events.count {
                         cache.store(retained, for: file.path, mtime: mtime, size: size)
                     }
                     allEvents.append(contentsOf: retained)
                     return retained
                 }
-                await emitClaude(eventSink, file: file, mtime: mtime, size: size, events: retained, pricing: pricing)
+                await emitClaude(eventSink, file: file, mtime: mtime, size: size, events: retained, pricing: pricing,
+                                 usageParserVersion: entry.usageParserVersion)
                 continue
             }
 
@@ -871,7 +908,8 @@ public enum CostUsageScanner {
                             harness: harness,
                             projectPath: UsageProjectIdentity.normalizedPath(obj["cwd"] as? String),
                             cacheCreation1h: (oneHourWrites ?? 0) > 0 ? oneHourWrites : nil,
-                            requestStatus: failed ? .failed : .succeeded
+                            requestStatus: failed ? .failed : .succeeded,
+                            nativeIdentity: UsageNativeIdentity("message-request", messageId, requestId)
                         )
                         guard isRetained(parsedEvent.date, cutoff: cutoff) else { return }
                         if failed {
@@ -899,17 +937,20 @@ public enum CostUsageScanner {
                         completedAt: measured.completed
                     )
                 } + unkeyedRows
-                cache.store(parsed, for: file.path, mtime: mtime, size: size)
+                cache.store(parsed, for: file.path, mtime: mtime, size: size, usageParserVersion: projection.version)
                 allEvents.append(contentsOf: parsed)
                 return (parsed, true)
             }
             if outcome.didRead {
                 await emitClaude(
                     eventSink, file: file, mtime: mtime, size: size,
-                    events: outcome.parsed, pricing: pricing
+                    events: outcome.parsed, pricing: pricing, usageParserVersion: projection.version
                 )
             } else {
                 allFilesRead = false
+                if !shouldReparse, let entry = cache.reusableEntry(for: file.path, mtime: mtime, size: size) {
+                    allEvents.append(contentsOf: retainedEvents(entry.events, cutoff: cutoff))
+                }
             }
         }
         if discovery.isComplete { cache.prune(known: Set(files.map(\.path))) }
@@ -1423,6 +1464,7 @@ public enum CostUsageScanner {
             homeDirectory: homeDirectory, tool: .grok, retentionDays: retentionDays
         )
         let cutoff = retentionCutoff(now: now, retentionDays: retentionDays)
+        let projection = UsageIdentityProjection(.grok, now: now)
         let shouldReparse = cache.parserVersion != grokParserVersion
         // Whether every session was read; it decides both the parser-version
         // stamp and `CostScanCoverage.isComplete`. The whole-history
@@ -1447,14 +1489,19 @@ public enum CostUsageScanner {
             let sourceKey = grokSourceKey(for: file)
             var events: [CostUsageScanCache.ParsedEvent]
             var emitBatch = true
-            if !shouldReparse, let cached = cache.reusable(for: file.path, mtime: mtime, size: size) {
-                events = retainedEvents(cached, cutoff: cutoff)
-                if events.count != cached.count {
+            var usageParserVersion: Int?
+            if !shouldReparse, let entry = cache.reusableEntry(for: file.path, mtime: mtime, size: size, projection: projection) {
+                usageParserVersion = entry.usageParserVersion
+                events = retainedEvents(entry.events, cutoff: cutoff)
+                if events.count != entry.events.count {
                     cache.store(events, for: file.path, mtime: mtime, size: size)
                 }
             } else if let parsed = autoreleasepool(invoking: { parseGrokUpdatesFile(file: file, cutoff: cutoff) }) {
+                usageParserVersion = projection.version
                 events = parsed
-                cache.store(parsed, for: file.path, mtime: mtime, size: size)
+                cache.store(
+                    parsed, for: file.path, mtime: mtime, size: size, usageParserVersion: projection.version
+                )
             } else {
                 // Unreadable right now (locked, vanished mid-pass). Nothing
                 // is cached against the live fingerprint and nothing reaches
@@ -1487,7 +1534,7 @@ public enum CostUsageScanner {
             }
             if emitBatch {
                 await emit(eventSink, tool: .grok, file: file, mtime: mtime, size: size, events: priced,
-                           sourceKey: sourceKey, retainedSince: cutoff)
+                           sourceKey: sourceKey, retainedSince: cutoff, usageParserVersion: usageParserVersion)
             }
         }
         if discovery.isComplete { cache.prune(known: Set(files.map(\.path))) }
@@ -1557,6 +1604,7 @@ public enum CostUsageScanner {
             homeDirectory: homeDirectory, tool: .muse, retentionDays: retentionDays
         )
         let cutoff = retentionCutoff(now: now, retentionDays: retentionDays)
+        let projection = UsageIdentityProjection(.muse, now: now)
 
         for file in files {
             if Task.isCancelled {
@@ -1567,10 +1615,10 @@ public enum CostUsageScanner {
                 return aggregator.snapshot(jsonlFilesFound: files.count)
             }
             let (mtime, size) = fileFingerprint(file)
-            if let cached = cache.reusable(for: file.path, mtime: mtime, size: size) {
+            if let entry = cache.reusableEntry(for: file.path, mtime: mtime, size: size, projection: projection) {
                 let priced: [PricedUsageEvent] = autoreleasepool {
-                    let retained = retainedEvents(cached, cutoff: cutoff)
-                    if retained.count != cached.count {
+                    let retained = retainedEvents(entry.events, cutoff: cutoff)
+                    if retained.count != entry.events.count {
                         cache.store(retained, for: file.path, mtime: mtime, size: size)
                     }
                     var priced: [PricedUsageEvent] = []
@@ -1586,7 +1634,7 @@ public enum CostUsageScanner {
                     return priced
                 }
                 await emit(eventSink, tool: .muse, file: file, mtime: mtime, size: size, events: priced,
-                           retainedSince: cutoff)
+                           retainedSince: cutoff, usageParserVersion: entry.usageParserVersion)
                 continue
             }
 
@@ -1603,13 +1651,15 @@ public enum CostUsageScanner {
                                    output: event.output, cache: event.cache, costUSD: optionalCost ?? 0)
                 }
                 if didRead {
-                    cache.store(parsed, for: file.path, mtime: mtime, size: size)
+                    cache.store(parsed, for: file.path, mtime: mtime, size: size, usageParserVersion: projection.version)
                 }
                 return (priced, didRead)
             }
             if outcome.1 {
                 await emit(eventSink, tool: .muse, file: file, mtime: mtime, size: size, events: outcome.0,
-                           retainedSince: cutoff)
+                           retainedSince: cutoff, usageParserVersion: projection.version)
+            } else if let entry = cache.reusableEntry(for: file.path, mtime: mtime, size: size) {
+                addCachedUsage(entry.events, tool: .muse, cutoff: cutoff, pricing: pricing, to: &aggregator)
             }
         }
         cache.prune(known: Set(files.map(\.path)))
@@ -1648,27 +1698,38 @@ public enum CostUsageScanner {
             homeDirectory: homeDirectory, tool: .devin, retentionDays: retentionDays
         )
         let cutoff = retentionCutoff(now: now, retentionDays: retentionDays)
+        let projection = UsageIdentityProjection(.devin, now: now)
         let (mtime, size) = sqliteDatabaseFingerprint(database)
 
         let events: [CostUsageScanCache.ParsedEvent]
         var didRead = true
+        var usageParserVersion: Int?
         // A cache cooked before each session became its own ledger source
         // (`devinParserVersion` 1) is not replayed: its events carry no
         // `sourceKey`, and their rows would land on the database's key.
         if cache.parserVersion == devinParserVersion,
-           let cached = cache.reusable(for: database.path, mtime: mtime, size: size) {
-            events = retainedEvents(cached, cutoff: cutoff)
-            if events.count != cached.count {
+           let entry = cache.reusableEntry(for: database.path, mtime: mtime, size: size, projection: projection) {
+            usageParserVersion = entry.usageParserVersion
+            events = retainedEvents(entry.events, cutoff: cutoff)
+            if events.count != entry.events.count {
                 cache.store(events, for: database.path, mtime: mtime, size: size)
             }
         } else if let parsed = parseDevinDatabase(database, cutoff: cutoff) {
+            usageParserVersion = projection.version
             events = parsed
-            cache.store(parsed, for: database.path, mtime: mtime, size: size)
+            cache.store(
+                parsed, for: database.path, mtime: mtime, size: size, usageParserVersion: projection.version
+            )
             cache.parserVersion = devinParserVersion
         } else {
-            // A locked or unreadable database is a skipped pass, not an
-            // empty history: nothing is stored or emitted.
-            events = []
+            // A failed metadata refresh can keep the numerics of a
+            // matching cache from the current costing parser.
+            if cache.parserVersion == devinParserVersion,
+               let entry = cache.reusableEntry(for: database.path, mtime: mtime, size: size) {
+                events = retainedEvents(entry.events, cutoff: cutoff)
+            } else {
+                events = []
+            }
             didRead = false
         }
 
@@ -1684,13 +1745,13 @@ public enum CostUsageScanner {
         }
         if didRead {
             await emit(eventSink, tool: .devin, file: database, mtime: mtime, size: size, events: priced,
-                       retainedSince: cutoff)
+                       retainedSince: cutoff, usageParserVersion: usageParserVersion)
         }
         cache.prune(known: [database.path])
         CostUsageScanCacheStore.shared.checkin(
             cache, homeDirectory: homeDirectory, tool: .devin, retentionDays: retentionDays
         )
-        return aggregator.snapshot(jsonlFilesFound: didRead ? 1 : 0)
+        return aggregator.snapshot(jsonlFilesFound: didRead || !events.isEmpty ? 1 : 0)
     }
 
     static func devinDatabaseURL(homeDirectory: String) -> URL {
@@ -1776,7 +1837,8 @@ public enum CostUsageScanner {
                     // own source in the ledger, replaced as a set.
                     sourceKey: devinSourceKey(sessionID: sessionID),
                     harness: .devin,
-                    projectPath: LiveSQLiteReader.text(statement, 10).flatMap { $0.isEmpty ? nil : $0 }
+                    projectPath: LiveSQLiteReader.text(statement, 10).flatMap { $0.isEmpty ? nil : $0 },
+                    nativeIdentity: UsageNativeIdentity("session-request", sessionID, requestID)
                 ))
             }
             return events
@@ -1847,6 +1909,7 @@ public enum CostUsageScanner {
             homeDirectory: homeDirectory, tool: .noQuotaHarness, retentionDays: retentionDays
         )
         let cutoff = retentionCutoff(now: now, retentionDays: retentionDays)
+        let projection = UsageIdentityProjection(.noQuotaHarness, now: now)
         let shouldReparse = cache.parserVersion != noQuotaHarnessParserVersion
         var allSessionsRead = discovery.isComplete
         var coverage = ScanCoverageRecorder(now: now, trackedDays: nil)
@@ -1863,21 +1926,28 @@ public enum CostUsageScanner {
             }
             var events: [CostUsageScanCache.ParsedEvent]
             var emitBatch = true
+            var usageParserVersion: Int?
             var sessionSourceKey: String?
             var fingerprint: (mtime: Date, size: Int64)?
             if let print = adapter.changeFingerprint(fileURL: file) {
                 fingerprint = (Date(timeIntervalSince1970: TimeInterval(print.mtimeNanos) / 1_000_000_000), print.size)
             }
             if let fingerprint, !shouldReparse,
-               let cached = cache.reusable(for: file.path, mtime: fingerprint.mtime, size: fingerprint.size) {
-                events = retainedEvents(cached, cutoff: cutoff)
-                if events.count != cached.count {
+               let entry = cache.reusableEntry(
+                   for: file.path, mtime: fingerprint.mtime, size: fingerprint.size, projection: projection
+               ) {
+                usageParserVersion = entry.usageParserVersion
+                events = retainedEvents(entry.events, cutoff: cutoff)
+                if events.count != entry.events.count {
                     cache.store(events, for: file.path, mtime: fingerprint.mtime, size: fingerprint.size)
                 }
             } else if let fingerprint, let parsed = parseNoQuotaHarnessSessionKeyed(adapter: adapter, file: file, cutoff: cutoff) {
+                usageParserVersion = projection.version
                 events = parsed.events
                 sessionSourceKey = parsed.sourceKey
-                cache.store(parsed.events, for: file.path, mtime: fingerprint.mtime, size: fingerprint.size)
+                cache.store(
+                    parsed.events, for: file.path, mtime: fingerprint.mtime, size: fingerprint.size, usageParserVersion: projection.version
+                )
             } else {
                 // Unreadable, locked or gone: never cache an empty result and
                 // never tell the ledger the session is empty.
@@ -1905,7 +1975,7 @@ public enum CostUsageScanner {
                     ?? noQuotaHarnessSourceKey(adapter: adapter, file: file)
                 await emit(eventSink, tool: .noQuotaHarness, file: file, mtime: fingerprint.mtime,
                            size: fingerprint.size, events: priced,
-                           sourceKey: sourceKey, retainedSince: cutoff)
+                           sourceKey: sourceKey, retainedSince: cutoff, usageParserVersion: usageParserVersion)
             }
         }
         if discovery.isComplete { cache.prune(known: Set(files.map(\.url.path))) }
@@ -2014,13 +2084,14 @@ public enum CostUsageScanner {
         // A reply with no id cannot be matched to its raw line; when any such
         // line of the log is implausible (`""`), every id-less reply is
         // dropped too.
-        let implausible: Set<String>
+        let workBuddy: WorkBuddyUsageProjection?
         if adapter.provider == .workBuddy, file.pathExtension == "jsonl" {
-            guard let replies = workBuddyImplausibleReplies(in: file) else { return nil }
-            implausible = replies
+            guard let replies = workBuddyUsageProjection(in: file) else { return nil }
+            workBuddy = replies
         } else {
-            implausible = []
+            workBuddy = nil
         }
+        let implausible = workBuddy?.implausible ?? []
         var events: [CostUsageScanCache.ParsedEvent] = []
         for (index, record) in records.enumerated() {
             if !implausible.isEmpty {
@@ -2042,6 +2113,16 @@ public enum CostUsageScanner {
             guard let date = stamped else { continue }
             if let cutoff, date < cutoff { continue }
             let requestID = record.requestID ?? (record.isSessionTotal ? summary.sessionID : "record-\(index)")
+            let rawWorkBuddySession = record.requestID.flatMap { workBuddy?.sessionsByReply[$0] }
+            let nativeSession = workBuddy == nil ? summary.sessionID : rawWorkBuddySession
+            let nativeIdentity: UsageNativeIdentity?
+            switch harness {
+            case .openCode, .workBuddy, .codeBuddy:
+                nativeIdentity = record.isSessionTotal ? nil
+                    : UsageNativeIdentity("session-reply", nativeSession, record.requestID)
+            default:
+                nativeIdentity = nil
+            }
             events.append(CostUsageScanCache.ParsedEvent(
                 date: date,
                 model: modelLabel(record, harness),
@@ -2054,7 +2135,9 @@ public enum CostUsageScanner {
                 requestId: record.requestID,
                 sourceKey: sourceKey,
                 harness: harness,
-                projectPath: summary.projectDir.flatMap { $0.isEmpty ? nil : $0 }
+                projectPath: summary.projectDir.flatMap { $0.isEmpty ? nil : $0 },
+                nativeIdentity: nativeIdentity,
+                nativeSessionId: rawWorkBuddySession
             ))
         }
         return KitUsageSession(events: events, sourceKey: sourceKey, recordCount: records.count)
@@ -2084,20 +2167,26 @@ public enum CostUsageScanner {
     /// Ceiling on one WorkBuddy log read for the plausibility check.
     static let workBuddyMaxLogBytes: Int64 = 512 * 1_048_576
 
-    /// The `providerData.messageId`s of WorkBuddy replies whose raw usage
+    private struct WorkBuddyUsageProjection {
+        let implausible: Set<String>
+        let sessionsByReply: [String: String]
+    }
+
+    /// The native session IDs and the `providerData.messageId`s whose usage
     /// does not add up, or `nil` when the log could not be read. The kit's
     /// token mapping for WorkBuddy is unverified, so a shape that cannot be
     /// a real bill is left out rather than priced: cached plus written input
     /// above the whole input, a `totalTokens` that matches neither
     /// `input + output` nor the parts summed, or a negative count. A
     /// reply without an id that is implausible is reported under `""`.
-    static func workBuddyImplausibleReplies(in file: URL) -> Set<String>? {
+    private static func workBuddyUsageProjection(in file: URL) -> WorkBuddyUsageProjection? {
         guard let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.int64Value,
               size <= workBuddyMaxLogBytes
         else { return nil }
         // The kit keeps the last usage line of a reply, so that line is the
         // one judged.
         var lastPlausible: [String: Bool] = [:]
+        var sessionsByReply: [String: String] = [:]
         var implausibleWithoutID = false
         let completed = forEachJSONLLine(in: file) { line in
             guard let object = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
@@ -2107,6 +2196,7 @@ public enum CostUsageScanner {
             let plausible = workBuddyUsageIsPlausible(usage)
             if let id = providerData["messageId"] as? String, !id.isEmpty {
                 lastPlausible[id] = plausible
+                sessionsByReply[id] = object["sessionId"] as? String
             } else if !plausible {
                 implausibleWithoutID = true
             }
@@ -2114,7 +2204,7 @@ public enum CostUsageScanner {
         guard completed else { return nil }
         var implausible = Set(lastPlausible.filter { !$0.value }.keys)
         if implausibleWithoutID { implausible.insert("") }
-        return implausible
+        return WorkBuddyUsageProjection(implausible: implausible, sessionsByReply: sessionsByReply)
     }
 
     static func workBuddyUsageIsPlausible(_ usage: [String: Any]) -> Bool {
@@ -2616,6 +2706,8 @@ public enum CostUsageScanner {
         let cached = max(anyInt(usage["cached_tokens"]), anyInt(usage["cache_read_tokens"]))
         let output = anyInt(usage["output_tokens"])
         guard inputTotal > 0 || output > 0 else { return nil }
+        let stream = record["stream"] as? [String: Any]
+        let nativeSessionId = stream?["kind"] as? String == "session" ? stream?["id"] as? String : nil
         return CostUsageScanCache.ParsedEvent(
             date: Date(timeIntervalSince1970: recordedAt.doubleValue / 1_000_000),
             model: (event["model"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "muse-unknown",
@@ -2625,7 +2717,9 @@ public enum CostUsageScanner {
             sessionId: sessionId,
             messageId: record["id"] as? String,
             harness: .museCode,
-            projectPath: projectPath
+            projectPath: projectPath,
+            nativeIdentity: UsageNativeIdentity("stream-record", nativeSessionId, record["id"] as? String),
+            nativeSessionId: nativeSessionId
         )
     }
 
@@ -2780,7 +2874,9 @@ public enum CostUsageScanner {
                     return
                 }
                 let rows: [(String, [String: Any])]
-                if let perModel = usage["modelUsage"] as? [String: Any], !perModel.isEmpty {
+                let perModel = usage["modelUsage"] as? [String: Any]
+                let hasNativeModels = perModel?.isEmpty == false
+                if let perModel, hasNativeModels {
                     rows = perModel.keys.sorted().compactMap { name in
                         (perModel[name] as? [String: Any]).map { (name, $0) }
                     }
@@ -2791,7 +2887,10 @@ public enum CostUsageScanner {
                     let model = normalizedNonEmpty(name) ?? fallbackModel()
                     guard let event = grokUsageEvent(
                         counts, date: date, model: model, eventId: eventId,
-                        sessionId: sessionId, projectPath: projectPath
+                        sessionId: sessionId, projectPath: projectPath,
+                        nativeIdentity: UsageNativeIdentity(
+                            "event-model", meta?["eventId"] as? String, hasNativeModels ? name : nil
+                        )
                     ) else { continue }
                     if let eventId, !seen.insert("\(eventId)\u{0}\(model)").inserted { continue }
                     events.append(event)
@@ -2811,7 +2910,8 @@ public enum CostUsageScanner {
         model: String,
         eventId: String?,
         sessionId: String,
-        projectPath: String?
+        projectPath: String?,
+        nativeIdentity: UsageNativeIdentity?
     ) -> CostUsageScanCache.ParsedEvent? {
         let prompt = max(0, anyInt(counts["inputTokens"]))
         let cacheRead = min(prompt, max(0, anyInt(counts["cachedReadTokens"])))
@@ -2831,7 +2931,8 @@ public enum CostUsageScanner {
             harness: .grokBuild,
             projectPath: projectPath,
             reportedCostUSD: ticks > 0 ? Double(ticks) / grokCostTicksPerUSD : nil,
-            requestStatus: .succeeded
+            requestStatus: .succeeded,
+            nativeIdentity: nativeIdentity
         )
     }
 
@@ -3462,6 +3563,22 @@ public enum CostUsageScanner {
 
     /// Compatibility helper for existing callers. Ultrafast has a separate
     /// rate card and must never be collapsed into the Fast boolean.
+    /// A failed identity-only reread still has the original matching cache
+    /// to answer the local snapshot. The source remains pending for sync.
+    private static func addCachedUsage(
+        _ events: [CostUsageScanCache.ParsedEvent], tool: ToolType, cutoff: Date?,
+        pricing: CostPricingContext, to aggregator: inout CostAggregator
+    ) {
+        autoreleasepool {
+            for event in events where isRetained(event.date, cutoff: cutoff) {
+                aggregator.add(
+                    at: event.date, model: event.model, input: event.input, output: event.output,
+                    cache: event.cache, costUSD: costUSD(tool: tool, event: event, pricing: pricing)
+                )
+            }
+        }
+    }
+
     static func codexFastServiceTier(homeDirectory: String) -> Bool {
         let tier = codexServiceTier(homeDirectory: homeDirectory)
         return tier == "fast" || tier == "priority"
@@ -3639,13 +3756,14 @@ public enum CostUsageScanner {
         size: Int64,
         events: [PricedUsageEvent],
         sourceKey: String? = nil,
-        retainedSince: Date? = nil
+        retainedSince: Date? = nil,
+        usageParserVersion: Int? = nil
     ) async {
         guard let sink else { return }
         await sink.consume(
             UsageEventFileBatch(
                 tool: tool, filePath: file.path, mtime: mtime, size: size, events: events,
-                sourceKey: sourceKey, retainedSince: retainedSince
+                sourceKey: sourceKey, retainedSince: retainedSince, usageParserVersion: usageParserVersion
             )
         )
     }
@@ -3660,7 +3778,8 @@ public enum CostUsageScanner {
         mtime: Date,
         size: Int64,
         events: [CostUsageScanCache.ParsedEvent],
-        pricing: CostPricingContext
+        pricing: CostPricingContext,
+        usageParserVersion: Int?
     ) async {
         guard let sink else { return }
         let priced = events.map {
@@ -3669,7 +3788,8 @@ public enum CostUsageScanner {
                 costUSD: costUSDIfPriceable(tool: .claude, event: $0, pricing: pricing)
             )
         }
-        await emit(sink, tool: .claude, file: file, mtime: mtime, size: size, events: priced)
+        await emit(sink, tool: .claude, file: file, mtime: mtime, size: size, events: priced,
+                   usageParserVersion: usageParserVersion)
     }
 
     private static func claudePathRole(file: URL) -> CostUsageScanCache.PathRole {

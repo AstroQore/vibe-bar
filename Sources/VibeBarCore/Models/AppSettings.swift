@@ -164,6 +164,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
     /// here: this group changes only when the user edits it.
     public var quotaAlerts: QuotaAlertSettings = .default
 
+    public var deviceSync: DeviceSyncPreferences = .default
+
     /// The Workbench Usage page's display choices (used or remaining in its
     /// quota section, cards or table, masked account names). Changed only
     /// from that page's controls.
@@ -600,6 +602,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case modelEndpoints
         case quotaAlerts
         case usagePage
+        case deviceSync
     }
 
     public init(from decoder: Decoder) throws {
@@ -864,6 +867,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.quotaAlerts =
             (try? c.decodeIfPresent(QuotaAlertSettings.self, forKey: .quotaAlerts))
             ?? Self.default.quotaAlerts
+        self.deviceSync = (try? c.decodeIfPresent(DeviceSyncPreferences.self, forKey: .deviceSync)) ?? .default
         self.usagePage =
             (try? c.decodeIfPresent(UsagePageSettings.self, forKey: .usagePage))
             ?? .default
@@ -940,6 +944,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         try c.encode(modelEndpoints.sanitized, forKey: .modelEndpoints)
         try c.encode(quotaAlerts, forKey: .quotaAlerts)
         try c.encode(usagePage, forKey: .usagePage)
+        try c.encode(deviceSync, forKey: .deviceSync)
     }
 
     public func menuBarItem(_ kind: MenuBarItemKind) -> MenuBarItemSettings {

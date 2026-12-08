@@ -40,8 +40,10 @@ struct RemoteSettingsSection: View {
         VStack(alignment: .leading, spacing: density.interSectionSpacing) {
             statusSection
             provisioningSection
-            if service.isConfigured {
+            if service.isConfigured || !service.machines.isEmpty {
                 aggregationSection
+            }
+            if service.hasConfiguration {
                 disconnectSection
             }
         }
@@ -52,7 +54,9 @@ struct RemoteSettingsSection: View {
 
     private var aggregationSection: some View {
         section(L10n.Settings.Remote.costAggregation) {
-            Text(L10n.Settings.Remote.costAggregationIntro)
+            Text(service.configurationState.isBlocked
+                 ? L10n.Popover.Machines.Freshness.stale
+                 : L10n.Settings.Remote.costAggregationIntro)
                 .font(.caption)
                 .foregroundStyle(.secondary)
             if service.machines.isEmpty {
@@ -72,6 +76,7 @@ struct RemoteSettingsSection: View {
                     }
                     .toggleStyle(.switch)
                     .controlSize(.small)
+                    .disabled(service.configurationState.isBlocked)
                 }
             }
         }
@@ -90,12 +95,19 @@ struct RemoteSettingsSection: View {
             Text(L10n.Settings.Remote.experimentalNote)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
-            if service.isConfigured {
+            if let title = RemoteSyncStatusCopy.configurationTitle(for: service.configurationState) {
+                Label(title, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+            if service.workspaceID != nil {
                 infoRow(L10n.Settings.Remote.workspace, service.workspaceID?.uuidString.lowercased() ?? "—")
                 infoRow(L10n.Settings.Remote.relay, service.relayURL?.absoluteString ?? "—")
                 infoRow(L10n.Settings.Remote.registeredProbes, AppLocale.number(service.registeredProbeCount))
                 infoRow(L10n.Settings.Remote.machinesSynced, AppLocale.number(service.machines.count))
                 infoRow(L10n.Settings.Remote.lastSync, lastSyncText)
+            }
+            if service.isConfigured {
                 if let code = service.lastErrorCode {
                     Text(L10n.Settings.Remote.statusWithCode(title: RemoteSyncStatusCopy.title(for: code), code: code))
                         .font(.caption2)
@@ -107,7 +119,7 @@ struct RemoteSettingsSection: View {
                     Label(L10n.Settings.Remote.syncNow, systemImage: "arrow.triangle.2.circlepath")
                 }
                 .disabled(service.isRefreshing)
-            } else {
+            } else if !service.hasConfiguration {
                 Text(L10n.Settings.Remote.notConnected)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -116,7 +128,7 @@ struct RemoteSettingsSection: View {
     }
 
     private var lastSyncText: String {
-        guard let date = service.lastUpdated else { return "never" }
+        guard let date = service.lastUpdated else { return L10n.Common.Updated.never }
         return AppLocale.string(date, dateStyle: .medium, timeStyle: .short)
     }
 
@@ -176,7 +188,7 @@ struct RemoteSettingsSection: View {
     /// persisted or logged.
     private var joinWithCode: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(L10n.Settings.Remote.joinWithCode)
+            Text(service.configurationState.isBlocked ? RemoteSyncStatusCopy.rejoinAction : L10n.Settings.Remote.joinWithCode)
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.secondary)
             Text(L10n.Settings.Remote.joinIntro(device: deviceName))

@@ -1,0 +1,114 @@
+import Foundation
+import SQLite3
+import XCTest
+@testable import VibeBarCore
+
+final class DeviceSyncQueryTests: XCTestCase {
+    private let local = "00000000-0000-4000-8000-000000000010"
+    private let peer = "00000000-0000-4000-8000-000000000011"
+
+    func testDisabledLedgerMatchesBaselineAndMeasuresHundredThousandRemoteRows() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let ledger = try UsageEventLedger(url: root.appendingPathComponent("local.sqlite3"))
+        let remoteURL = root.appendingPathComponent("sync.sqlite3")
+        let db = try SyncDatabase(url: remoteURL, flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
+        try db.exec(SyncStore.usageIndexSchema)
+        let now = Date(timeIntervalSince1970: 1_796_787_600)
+        let start = now.addingTimeInterval(-7 * 86_400)
+        let filter = UsageQueryFilter(range: DateInterval(start: start, end: now))
+        let ts = Int64(start.timeIntervalSince1970)
+        let events = (0..<10_000).map { n in
+            PricedUsageEvent(event: .init(date: start.addingTimeInterval(Double(n) * 43), model: "gpt-5",
+                                         input: 15, output: 3, cache: 10, harness: .codex,
+                                         projectPath: "/example/local"), costMicros: 12)
+        }
+        try await ledger.ingest(UsageEventFileBatch(tool: .codex, filePath: root.appendingPathComponent("synthetic.jsonl").path,
+                                                   mtime: now, size: 1, events: events))
+        let baseline = try await facts(ledger, filter: filter)
+        let baselineTiming = try await benchmark(ledger, filter: filter)
+        try db.exec("""
+            WITH RECURSIVE positions(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM positions WHERE i<99999)
+            INSERT INTO usage_remote_events (
+                device,record_key,wire_id,rank,parser,position,native_id,tool,harness,ts,day,model,project,
+                fresh_input,output,cache_read,cache_creation,cache_1h,cost_micros,winner
+            )
+            SELECT '\(peer)',X'AA','test',0,1,i,printf('identity-%06d',i),'codex','codex',\(ts)+i*6,
+                   strftime('%Y-%m-%d',\(ts)+i*6,'unixepoch','localtime'),'gpt-5','/example/remote',
+                   2,1,3,0,0,12,1 FROM positions
+            """)
+        try SyncStore.rebuildUsageSlots(db, all: true)
+        try await ledger.attachSyncedUsage(.init(url: remoteURL, localDevice: local, devices: [peer]), indexChanged: true)
+        let combined = try await ledger.summary(filter)
+        XCTAssertEqual(combined.requests, baseline.summary.requests + 100_000)
+        var remote = filter
+        remote.devices = .devices([peer])
+        let remoteOnly = try await ledger.summary(remote)
+        XCTAssertEqual(remoteOnly.realTotalTokens, 600_000)
+        XCTAssertEqual(remoteOnly.costMicros, 1_200_000)
+        let dashboard = try await ledger.dashboardFacts(remote)
+        XCTAssertEqual(dashboard.slots.reduce(0) { $0 + $1.requests }, remoteOnly.requests)
+        XCTAssertEqual(dashboard.slots.reduce(0) { $0 + $1.tokens.total }, remoteOnly.realTotalTokens)
+        var partial = remote
+        partial.range = DateInterval(start: start.addingTimeInterval(33), end: now.addingTimeInterval(-4_081))
+        let partialSummary = try await ledger.summary(partial)
+        let partialDashboard = try await ledger.dashboardFacts(partial)
+        XCTAssertEqual(partialDashboard.slots.reduce(0) { $0 + $1.requests }, partialSummary.requests)
+
+        let page1 = try await ledger.requestPage(filter, pageSize: 100)
+        let page2 = try await ledger.requestPage(filter, after: page1.nextCursor, pageSize: 100, includeTotal: false)
+        XCTAssertTrue(Set(page1.rows.map(\.id)).isDisjoint(with: page2.rows.map(\.id)))
+        XCTAssertTrue(page1.rows.allSatisfy { $0.deviceID == peer || $0.deviceID == local })
+        let timing = try await benchmark(ledger, filter: filter)
+        for name in baselineTiming.keys.sorted() {
+            print(String(format: "Device sync query %@: %.2f ms local; %.2f ms with 100k remote rows",
+                         name, baselineTiming[name] ?? 0, timing[name] ?? 0))
+        }
+
+        try await ledger.attachSyncedUsage(nil)
+        let disabled = try await facts(ledger, filter: filter)
+        XCTAssertEqual(disabled, baseline)
+        let disabledRemote = try await ledger.summary(remote)
+        XCTAssertEqual(disabledRemote, .empty)
+    }
+
+    private struct Facts: Equatable {
+        let summary: UsageSummaryMetrics
+        let trend: UsageTrendSeries
+        let harnesses: [UsageHarnessStat]
+        let models: [UsageModelStat]
+        let projects: [UsageProjectStat]
+        let requests: UsageRequestPage
+        let heatmap: [UsageLedgerDashboardFacts.SlotRow]
+    }
+
+    private func facts(_ ledger: UsageEventLedger, filter: UsageQueryFilter) async throws -> Facts {
+        try await Facts(summary: ledger.summary(filter), trend: ledger.trend(filter, bucket: .day),
+                        harnesses: ledger.harnessStats(filter), models: ledger.modelStats(filter),
+                        projects: ledger.projectStats(filter), requests: ledger.requestPage(filter, pageSize: 100),
+                        heatmap: ledger.dashboardFacts(filter).slots.sorted { $0.start < $1.start })
+    }
+
+    private func benchmark(_ ledger: UsageEventLedger, filter: UsageQueryFilter) async throws -> [String: Double] {
+        var values: [String: [Double]] = [:]
+        for _ in 0..<3 {
+            values["summary", default: []].append(try await time { _ = try await ledger.summary(filter) })
+            values["trend", default: []].append(try await time { _ = try await ledger.trend(filter, bucket: .day) })
+            values["harnesses", default: []].append(try await time { _ = try await ledger.harnessStats(filter) })
+            values["models", default: []].append(try await time { _ = try await ledger.modelStats(filter) })
+            values["projects", default: []].append(try await time { _ = try await ledger.projectStats(filter) })
+            values["requests + count", default: []].append(try await time { _ = try await ledger.requestPage(filter, pageSize: 100) })
+            values["dashboard / heatmap", default: []].append(try await time { _ = try await ledger.dashboardFacts(filter) })
+        }
+        return values.mapValues { $0.sorted()[1] }
+    }
+
+    private func time(_ body: () async throws -> Void) async throws -> Double {
+        let clock = ContinuousClock()
+        let began = clock.now
+        try await body()
+        let elapsed = began.duration(to: clock.now).components
+        return Double(elapsed.seconds) * 1000 + Double(elapsed.attoseconds) / 1e15
+    }
+}

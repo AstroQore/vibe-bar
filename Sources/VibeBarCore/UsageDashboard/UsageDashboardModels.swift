@@ -129,19 +129,22 @@ public struct UsageDashboardQuery: Hashable, Sendable {
     public var harnesses: [Harness]?
     public var model: String?
     public var project: String?
+    public var devices: UsageDeviceSelection
 
     public init(
         range: UsageDashboardRange,
         interval: DateInterval,
         harnesses: [Harness]? = nil,
         model: String? = nil,
-        project: String? = nil
+        project: String? = nil,
+        devices: UsageDeviceSelection = .all
     ) {
         self.range = range
         self.interval = interval
         self.harnesses = harnesses.map { $0.sorted { $0.rawValue < $1.rawValue } }
         self.model = model
         self.project = project
+        self.devices = devices
     }
 
     public func includes(_ harness: Harness) -> Bool {
@@ -155,14 +158,14 @@ public struct UsageDashboardQuery: Hashable, Sendable {
     /// The ledger filter this query reads with. The project dimension is
     /// applied separately because `UsageQueryFilter` predates it.
     public var ledgerFilter: UsageQueryFilter {
-        UsageQueryFilter(range: interval, harnesses: harnesses, models: model.map { [$0] })
+        UsageQueryFilter(range: interval, harnesses: harnesses, models: model.map { [$0] }, devices: devices)
     }
 
     /// The same filter with every harness: every ledger row is keyed by its
     /// harness, so the chips narrow the reading in memory and toggling one
     /// costs no query.
     public var ledgerFilterAllHarnesses: UsageQueryFilter {
-        UsageQueryFilter(range: interval, models: model.map { [$0] })
+        UsageQueryFilter(range: interval, models: model.map { [$0] }, devices: devices)
     }
 }
 
@@ -179,6 +182,7 @@ public struct UsageRequestLogKey: Hashable, Sendable {
     public var harnesses: [Harness]?
     public var model: String?
     public var project: String?
+    public var devices: UsageDeviceSelection
     public var ledgerRevision: UInt64?
     /// A custom range's last local day. Its end is the user's choice, not the
     /// clock's, so moving it changes rows; a custom range that runs through
@@ -194,6 +198,7 @@ public struct UsageRequestLogKey: Hashable, Sendable {
         harnesses = snapshot.query.harnesses
         model = snapshot.query.model
         project = snapshot.query.project
+        devices = snapshot.query.devices
         ledgerRevision = snapshot.ledgerRevision
     }
 

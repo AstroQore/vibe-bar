@@ -410,7 +410,7 @@ struct SkillListRow: View, Equatable {
                     if let updateState {
                         updateStatusBadge(updateState)
                     }
-                    if !skill.otherCopies.isEmpty {
+                    if skill.actionableCopyCount > 0 {
                         copiesBadge
                     }
                 }
@@ -538,13 +538,15 @@ struct SkillListRow: View, Equatable {
         }
     }
 
+    /// Only for copies the user has something to decide about: an identical
+    /// copy, a harness's built-in and a difference kept on purpose draw none.
     private var copiesBadge: some View {
         Button(action: actions.showCopies) {
-            WorkbenchTag(title: L10n.Workbench.Skills.Badge.copies(count: skill.otherCopies.count),
-                         tint: .accentColor, density: density)
+            WorkbenchTag(title: L10n.Workbench.Skills.Badge.copiesDiffer(count: skill.actionableCopyCount),
+                         tint: .orange, density: density)
         }
         .buttonStyle(.vibeBar)
-        .help(L10n.Workbench.Skills.Badge.copiesHelp)
+        .help(L10n.Workbench.Skills.Badge.copiesDifferHelp)
     }
 
     private var overflowMenu: some View {
