@@ -626,15 +626,8 @@ final class MCPController: ObservableObject, MCPDataSource {
         window: TranscriptWindowRequest
     ) async throws -> SessionTranscriptResult {
         if let device = locator.deviceID {
-            let result: DeviceSyncTranscriptResult
-            if let sync = environment?.deviceSync, sync.canReadSyncedTranscripts, let service = sync.transcripts {
-                let summary = try? await sync.sessions?.remoteSummary(sessionID: locator.sessionID, provider: locator.provider, device: device)
-                let read = await service.remoteTranscript(sessionID: locator.sessionID, device: device, waitUpTo: .seconds(20),
-                                                          provider: locator.provider, summary: summary)
-                result = sync.canReadSyncedTranscripts ? read : .unavailable
-            } else {
-                result = .unavailable
-            }
+            let result = await environment?.deviceSync.remoteTranscript(sessionID: locator.sessionID, device: device,
+                provider: locator.provider, waitUpTo: .seconds(20)) ?? .unavailable
             return SessionTranscriptResult(remote: result, locator: locator, request: window)
         }
         let found = try await readingSessions(isEmpty: { $0 == nil }) { index in

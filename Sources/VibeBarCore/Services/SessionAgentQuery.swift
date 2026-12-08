@@ -501,6 +501,7 @@ public struct SessionTranscriptResult: Sendable {
     public let syncedRow: DeviceSyncSessionRow?
     public let remoteStatus: MCPRemoteTranscriptStatusDTO?
     public let remoteExcerpt: Bool?
+    public let remoteCoverage: DeviceSyncTranscriptCoverage?
     /// Codex: the session's Auto Reviews, oldest first, at most
     /// `autoReviewListLimit`; `autoReviewCount` is all of them.
     public let autoReviews: [SessionSummary]
@@ -513,13 +514,15 @@ public struct SessionTranscriptResult: Sendable {
         autoReviewCount: Int? = nil,
         syncedRow: DeviceSyncSessionRow? = nil,
         remoteStatus: MCPRemoteTranscriptStatusDTO? = nil,
-        remoteExcerpt: Bool? = nil
+        remoteExcerpt: Bool? = nil,
+        remoteCoverage: DeviceSyncTranscriptCoverage? = nil
     ) {
         self.summary = summary
         self.window = window
         self.syncedRow = syncedRow
         self.remoteStatus = remoteStatus
         self.remoteExcerpt = remoteExcerpt
+        self.remoteCoverage = remoteCoverage
         self.autoReviews = autoReviews
         self.autoReviewCount = max(autoReviewCount ?? autoReviews.count, autoReviews.count)
     }

@@ -360,7 +360,7 @@ public actor DeviceSyncTranscriptService {
         let row = summary ?? SessionSummary(provider: body.key.provider, sessionID: body.key.id,
             lastActiveAt: Date(timeIntervalSince1970: Double(body.active)), sourcePath: "remote/\(peer.id)")
         return .init(session: .init(summary: row, source: source, hasTranscript: true),
-                     messages: body.messages, isExcerpt: body.excerpt)
+                     messages: body.messages, isExcerpt: body.excerpt, coverage: body.coverage)
     }
 
     private static func localBody(_ summary: SessionSummary, homeDirectory: String) async throws -> TranscriptWindow? {
@@ -377,9 +377,19 @@ public actor DeviceSyncTranscriptService {
             let metadata = try SessionIndexingBounds.boundedRegistry(registry, scratchDirectory: scratch)
                 .adapter(for: summary.provider)?.extractMetadata(fileURL: url)
             guard metadata?.sessionID == summary.sessionID else { return nil }
-            return try SessionIndexingBounds.readTranscriptWindow(adapter: adapter, fileURL: url,
-                request: .init(limit: SyncTranscript.maxMessages, full: true),
-                byteCeiling: TranscriptWindowRequest.findScanByteLimit, scratchDirectory: scratch)
+            let limit = TranscriptWindowRequest.findScanByteLimit
+            if SessionParsing.fileSize(url) > limit {
+                return try SessionIndexingBounds.readTranscriptWindow(adapter: adapter, fileURL: url,
+                    request: .init(limit: SyncTranscript.maxMessages, full: true),
+                    byteCeiling: limit, scratchDirectory: scratch)
+            }
+            let read = try SessionIndexingBounds.readTranscript(adapter: adapter, fileURL: url,
+                                                                headByteLimit: limit, scratchDirectory: scratch)
+            let messages = read.document.messages
+            let truncated = read.isHeadTruncated || read.document.truncated
+            return TranscriptWindow(messages: messages, textTruncated: Array(repeating: false, count: messages.count),
+                textBytes: messages.map { $0.text.utf8.count }, totalMessageCount: truncated ? nil : messages.count,
+                nextFrom: nil, reasons: [], bytesRead: min(read.fileByteSize, limit), fileBytes: read.fileByteSize)
         }
         return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
     }

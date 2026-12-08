@@ -10,11 +10,12 @@ public struct DeviceSyncPreferences: Codable, Equatable, Sendable {
     public var syncSessions: Bool
     public var shareTranscripts: Bool
     public var prepushTranscripts: Bool
+    public var library: DeviceSyncLibraryPreferences
     public var additionalRanges: [String: Bool]
 
     public init(excludedDirectories: [String] = [], excludedCostDevices: Set<String> = [], syncQuota: Bool = true, syncSessions: Bool = true,
                 shareTranscripts: Bool = false, prepushTranscripts: Bool = false,
-                syncUsage: Bool = true, additionalRanges: [String: Bool] = [:]) {
+                syncUsage: Bool = true, additionalRanges: [String: Bool] = [:], library: DeviceSyncLibraryPreferences = .init()) {
         self.excludedDirectories = excludedDirectories
         self.excludedCostDevices = excludedCostDevices
         self.syncUsage = syncUsage
@@ -23,11 +24,12 @@ public struct DeviceSyncPreferences: Codable, Equatable, Sendable {
         self.shareTranscripts = shareTranscripts
         self.prepushTranscripts = prepushTranscripts
         self.additionalRanges = additionalRanges
+        self.library = library
     }
 
     private enum CodingKeys: String, CodingKey {
         case excludedDirectories, excludedCostDevices, syncUsage, syncQuota, syncSessions, shareTranscripts, prepushTranscripts
-        case additionalRanges
+        case additionalRanges, library
     }
 
     public init(from decoder: Decoder) throws {
@@ -37,6 +39,7 @@ public struct DeviceSyncPreferences: Codable, Equatable, Sendable {
         prepushTranscripts = try values.decodeIfPresent(Bool.self, forKey: .prepushTranscripts) ?? false
         syncSessions = try values.decodeIfPresent(Bool.self, forKey: .syncSessions) ?? true
         syncUsage = try values.decodeIfPresent(Bool.self, forKey: .syncUsage) ?? true
+        library = try values.decodeIfPresent(DeviceSyncLibraryPreferences.self, forKey: .library) ?? .init()
         additionalRanges = try values.decodeIfPresent([String: Bool].self, forKey: .additionalRanges) ?? [:]
         syncQuota = try values.decodeIfPresent(Bool.self, forKey: .syncQuota) ?? true
         excludedCostDevices = Set(try values.decodeIfPresent([String].self, forKey: .excludedCostDevices) ?? [])
@@ -46,6 +49,7 @@ public struct DeviceSyncPreferences: Codable, Equatable, Sendable {
         var values = encoder.container(keyedBy: CodingKeys.self)
         try values.encode(excludedDirectories, forKey: .excludedDirectories)
         try values.encode(excludedCostDevices.sorted(), forKey: .excludedCostDevices)
+        try values.encode(library, forKey: .library)
         try values.encode(syncUsage, forKey: .syncUsage)
         try values.encode(additionalRanges, forKey: .additionalRanges)
         try values.encode(syncQuota, forKey: .syncQuota)
@@ -60,6 +64,9 @@ public struct DeviceSyncPreferences: Codable, Equatable, Sendable {
         case .quota: syncQuota
         case .sessions: syncSessions
         case .transcripts: shareTranscripts
+        case .skills: library.skills
+        case .instructions: library.instructions
+        case .settings: library.settings
         default: additionalRanges[range.rawValue] ?? false
         }
     }
@@ -70,6 +77,9 @@ public struct DeviceSyncPreferences: Codable, Equatable, Sendable {
         case .quota: syncQuota = enabled
         case .sessions: syncSessions = enabled
         case .transcripts: shareTranscripts = enabled
+        case .skills: library.skills = enabled
+        case .instructions: library.instructions = enabled
+        case .settings: library.settings = enabled
         default: additionalRanges[range.rawValue] = enabled
         }
     }

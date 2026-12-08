@@ -33,13 +33,18 @@ final class AppEnvironment: ObservableObject {
         }
         let engine = DeviceSyncEngine()
         let usage = usageLedger.map { DeviceSyncUsageService(ledger: $0, engine: engine) }
-        return DeviceSyncModel(engine: engine, usage: usage, presentation: .init(preferences: preferences),
+        let library = DeviceSyncLibraryService(engine: engine, skills: skillsService,
+            ensureCollections: { _ in try await engine.ensureCurrentCollections() })
+        return DeviceSyncModel(engine: engine, usage: usage, library: library, presentation: .init(preferences: preferences),
             quota: DeviceSyncQuotaService(engine: engine),
             sessions: DeviceSyncSessionService(engine: engine, ledger: usageLedger),
             transcripts: DeviceSyncTranscriptService(engine: engine),
             localSessionIndex: { [weak self] in
                 guard let index = self?.sessionIndexStorage else { return (nil, 0) }
                 return (index.store, index.refreshes?.state.generation ?? 0)
+            },
+            overview: { [weak self] tools in
+                self?.deviceSyncOverview(tools: tools) ?? .init(total: .empty, byDevice: [:])
             },
             localQuota: { [weak self] in
                 guard let self else { return [] }

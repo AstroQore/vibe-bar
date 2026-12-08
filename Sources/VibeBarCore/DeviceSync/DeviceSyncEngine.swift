@@ -101,6 +101,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     let timing: SyncPollTiming
     private let systemEvents: (@Sendable () -> AsyncStream<SyncSystemEvent>)?
     var context: Context?
+    private var libraryWriterCache: (owner: String, head: Int64?, records: [String: SyncJSON])?
 
     private struct QueuedOperation {
         let id: UUID
@@ -868,6 +869,42 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         }
     }
 
+    func libraryWriterRecords(_ membership: LibraryMembership) async throws -> [String: SyncJSON] {
+        try await exclusive {
+            let current = try await member(writing: true)
+            guard current.workspace == membership.workspace, current.device == membership.owner else {
+                throw DeviceSyncLibraryError.changed
+            }
+            try await flush(SyncLibraryRecords.collection)
+            let scope = SyncScope(workspace: current.workspace, collection: SyncLibraryRecords.collection, owner: current.device)
+            let head = try await store.head(scope, phase: .writer)?.number
+            if let cache = libraryWriterCache, cache.owner == current.device, cache.head == head { return cache.records }
+            let records = try await store.libraryWriterBodies(owner: current.device)
+            var decoded: [String: SyncJSON] = [:]
+            for record in records {
+                if let payload = try current.identity.decrypt(record), let id = payload["id"]?.text {
+                    decoded[id] = payload
+                }
+            }
+            libraryWriterCache = (current.device, head, decoded)
+            return decoded
+        }
+    }
+
+    func submitLibrary(_ changes: [SyncMutation], in membership: LibraryMembership) async throws {
+        try await exclusive {
+            let current = try await member(writing: true)
+            guard current.workspace == membership.workspace, current.device == membership.owner else {
+                throw DeviceSyncLibraryError.changed
+            }
+            let collection = SyncLibraryRecords.collection
+            try await flush(collection)
+            let pending = try await makeCommit(collection, work: Self.plaintext(changes, reset: false, complete: true))
+            try await store.save(pending)
+            try await send(pending)
+        }
+    }
+
     private static func plaintext(_ changes: [SyncMutation], reset: Bool, complete: Bool) -> SyncJSON {
         .object(["reset": .bool(reset), "complete": .bool(complete), "changes": .array(changes.map {
             let change = SyncJSON.object(["id": .string($0.identifier), "deleted": .bool($0.payload == nil),
@@ -901,7 +938,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             }
             let header = scope.fields.merging(.object(["head": .int(number), "generation": .int(Int64(keys.count)),
                 "key": .string(key), "deleted": change["deleted"]!]))
-            let compress = try (collection == "transcript" && change["deleted"] != .bool(true)) || payload.encoded().count > 48_000
+            let compress = try collection == SyncLibraryRecords.collection || (collection == "transcript" && change["deleted"] != .bool(true)) || payload.encoded().count > 48_000
             let record = try SyncRecord.make(header, recipient: recipient, payload: payload, compress: compress)
             serializedRecordBytes += record.bytes.count + 1
             try syncRequire(serializedRecordBytes < SyncRelayClient.maximum, "commit_size")

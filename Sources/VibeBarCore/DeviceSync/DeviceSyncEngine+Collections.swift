@@ -1,4 +1,10 @@
-extension DeviceSyncEngine {
+extension DeviceSyncEngine: DeviceSyncLibraryCollectionEnsuring {
+    public static let currentCollections: Set<String> = ["quota", "session", "transcript", "request", "library"]
+
+    public func ensureCurrentCollections() async throws {
+        try await ensureCollections(Self.currentCollections)
+    }
+
     /// Add missing v2 collections with historical grants and keys intact.
     /// A competing roster publication is resolved against the verified feed.
     public func ensureCollections(_ names: Set<String>) async throws {

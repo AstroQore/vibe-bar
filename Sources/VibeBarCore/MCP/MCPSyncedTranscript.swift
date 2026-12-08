@@ -42,7 +42,7 @@ extension SessionTranscriptResult {
         let status = MCPRemoteTranscriptStatusDTO(result)
         if case let .available(payload) = result {
             self.init(summary: payload.session.summary, window: payload.window(request), syncedRow: payload.session,
-                      remoteStatus: status, remoteExcerpt: payload.isExcerpt)
+                      remoteStatus: status, remoteExcerpt: payload.isExcerpt, remoteCoverage: payload.coverage)
         } else {
             let device = locator.deviceID ?? ""
             let row = SessionSummary(provider: locator.provider, sessionID: locator.sessionID, sourcePath: "remote/\(device)")

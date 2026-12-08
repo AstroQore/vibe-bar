@@ -685,7 +685,9 @@ audit metadata only. Derived state stays under:
   withholds the entire session from session sync. Transcript sharing and
   pre-push are separate opt-ins. Shared excerpts contain redacted text and
   brief tool previews and expire after 90 days. Provider credentials,
-  recovery keys and raw logs stay local. The Relay sees transport metadata
+  recovery keys and raw logs stay local. Separate opt-ins allow eligible skills,
+  shared global instruction sections and allowlisted display preferences.
+  A new skill requires confirmation before installation. The Relay sees transport metadata
   and authenticates the device with its workspace bearer. Usage detail is
   retained for up to 400 days. Requests without a native usage ID count on
   each reporting device. Privacy Mode and demo mode pause device sync.

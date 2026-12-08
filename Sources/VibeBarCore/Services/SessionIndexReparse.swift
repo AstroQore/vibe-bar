@@ -168,7 +168,7 @@ public enum SessionIndexReparse {
         // No index yet is the good case: whatever is scanned next is scanned
         // by the new parser. Stamp it so this never runs on that database.
         guard FileManager.default.fileExists(atPath: databaseURL.path) else {
-            try? VibeBarLocalStore.writeJSON(Stamp(version: target), to: stampURL)
+            try? VibeBarLocalStore.writeJSON(Stamp(version: target), to: stampURL, base: stampURL.deletingLastPathComponent())
             return nil
         }
         var handle: OpaquePointer?
@@ -191,7 +191,7 @@ public enum SessionIndexReparse {
             reached = step.version
             // Every delete of this step ran, so its stamp is earned. A
             // provider with nothing indexed drops nothing and is equally done.
-            try? VibeBarLocalStore.writeJSON(Stamp(version: step.version), to: stampURL)
+            try? VibeBarLocalStore.writeJSON(Stamp(version: step.version), to: stampURL, base: stampURL.deletingLastPathComponent())
             let what = (step.providers + step.targeted.map(\.rawValue)).joined(separator: ", ")
             SafeLog.info("Session index reparse v\(step.version): dropped \(stepDropped) cursor(s) for \(what)")
         }

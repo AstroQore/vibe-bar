@@ -90,6 +90,13 @@ resets the transcript collection. A receiving UI renders content as
 untrusted data only. MCP can page and search the compact copy. Its `full`
 option does not expand the shared excerpt into the original log.
 
+When the bounded source read reaches the end but the compact copy exceeds
+its message or text budget, retain up to 100 eligible messages and 48 KiB
+of text at each end. The optional `coverage` object carries `mode`
+(`headAndTail` or `headOnly`), `head`, `tail`, and `omitted` (null when
+the bounded parser could not reach EOF). Excerpt indices remain contiguous
+across the omission. MCP returns that metadata under `remoteCoverage`.
+
 ## `request`
 
 A request has kind `transcript_request` and identifier `request/<nonce>`.

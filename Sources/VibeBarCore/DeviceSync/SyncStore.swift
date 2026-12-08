@@ -74,6 +74,7 @@ public actor SyncStore {
               id TEXT PRIMARY KEY, body BLOB NOT NULL
             ) WITHOUT ROWID
             """)
+        try db.exec("CREATE TABLE IF NOT EXISTS library_state (key TEXT PRIMARY KEY, bytes BLOB NOT NULL) WITHOUT ROWID")
         self.lock = lock
         database = db
     }
@@ -204,6 +205,7 @@ public actor SyncStore {
             }
             try db.exec("""
                 DELETE FROM metadata;
+                DELETE FROM library_state;
                 DELETE FROM rosters;
                 DELETE FROM packets;
                 DELETE FROM streams;
@@ -532,6 +534,33 @@ public actor SyncStore {
             guard let data = $0[0].bytes else { return nil }
             let value = try SyncJSON.parse(data)
             return value == .object([:]) ? nil : value
+        }
+    }
+
+    func libraryState(_ key: String) throws -> Data? {
+        try db().all("SELECT bytes FROM library_state WHERE key=?", [.text(key)]).first?.first?.bytes
+    }
+
+    func writeLibraryState(_ bytes: Data, key: String) throws {
+        try db().run("INSERT OR REPLACE INTO library_state VALUES (?,?)", [.text(key), .bytes(bytes)])
+    }
+
+    func libraryVisibleRows(owner: String) throws -> [(Data?, Data)] {
+        try db().all("""
+            SELECT payload, CASE WHEN payload IS NULL THEN body ELSE X'' END
+            FROM records WHERE phase=? AND collection=? AND owner=?
+            """, [.int(Phase.visible.rawValue), .text(SyncLibraryRecords.collection), .text(owner)]).compactMap {
+            guard let body = $0[1].bytes else { return nil }
+            return ($0[0].bytes, body)
+        }
+    }
+
+    func libraryWriterBodies(owner: String) throws -> [SyncRecord] {
+        try db().all("SELECT body FROM records WHERE phase=? AND collection=? AND owner=?",
+                     [.int(Phase.writer.rawValue), .text(SyncLibraryRecords.collection), .text(owner)]).compactMap {
+            guard let data = $0[0].bytes else { return nil }
+            let record = try SyncRecord(SyncJSON.parse(data))
+            return record.deleted ? nil : record
         }
     }
 

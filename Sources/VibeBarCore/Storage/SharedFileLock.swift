@@ -32,6 +32,15 @@ public enum SharedFileLock {
         return try body()
     }
 
+    static func withRequiredLock<T>(named name: String, in directory: URL, _ body: () throws -> T) throws -> T {
+        guard let descriptor = acquire(named: name, in: directory) else { throw POSIXError(.EIO) }
+        defer {
+            flock(descriptor, LOCK_UN)
+            close(descriptor)
+        }
+        return try body()
+    }
+
     private static func acquire(named name: String, in directory: URL) -> Int32? {
         let runDirectory = directory.appendingPathComponent("run", isDirectory: true)
         try? FileManager.default.createDirectory(
@@ -39,7 +48,7 @@ public enum SharedFileLock {
             attributes: [.posixPermissions: 0o700]
         )
         let path = runDirectory.appendingPathComponent("\(name).lock").path
-        let descriptor = open(path, O_CREAT | O_RDWR, 0o600)
+        let descriptor = open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard descriptor >= 0 else { return nil }
         // Blocking: the other holder has a file read, a merge and a rename to
         // do, and waiting for that is the entire point.

@@ -94,9 +94,23 @@ final class LocalDeviceSyncRelay {
         try process.run()
         self.process = process
         self.exited = exited
-        let ready = String(decoding: pipe.fileHandleForReading.availableData, as: UTF8.self)
-            .split(whereSeparator: \.isWhitespace)
-        guard ready.count == 2, let port = Int(ready[0]) else { throw SyncProtocolError("relay_start_failed") }
+        var readiness = Data()
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(5))
+        while readiness.count < 128, !readiness.contains(0x0a), clock.now < deadline {
+            var descriptor = pollfd(fd: pipe.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0)
+            let ready = Darwin.poll(&descriptor, 1, 100)
+            if ready < 0 { break }
+            if ready == 0 { continue }
+            let chunk = pipe.fileHandleForReading.availableData
+            if chunk.isEmpty { break }
+            readiness.append(chunk)
+        }
+        let ready = String(decoding: readiness, as: UTF8.self).split(whereSeparator: \.isWhitespace)
+        guard readiness.contains(0x0a), ready.count == 2, let port = Int(ready[0]) else {
+            kill()
+            throw SyncProtocolError("relay_start_failed")
+        }
         self.port = port
         workspace = String(ready[1])
     }
@@ -583,6 +597,22 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         XCTAssertEqual(localCount, 1)
         await first.stop()
         await second.stop()
+    }
+
+    func testLongTranscriptPreservesBothEndsAndPublishesOmissionCounts() throws {
+        let now: Int64 = 1_800_000_000
+        let source = (0..<300).map { SessionMessage(seq: $0, role: .user, text: "Message \($0)", timestamp: nil) }
+        let window = TranscriptWindow(messages: source, textTruncated: Array(repeating: false, count: source.count),
+            textBytes: source.map { $0.text.utf8.count }, totalMessageCount: source.count, nextFrom: nil,
+            reasons: [], bytesRead: 4_000, fileBytes: 4_000)
+        let body = SyncTranscript.Body(key: .init(provider: .codex, id: "example"), active: now, window: window)
+        let received = try XCTUnwrap(SyncTranscript.Body(body.wire, now: now))
+        XCTAssertEqual(received.coverage, .init(mode: .headAndTail, headCount: 100, tailCount: 100, omittedCount: 100))
+        XCTAssertEqual(received.messages.first?.text, "Message 0")
+        XCTAssertEqual(received.messages[99].text, "Message 99")
+        XCTAssertEqual(received.messages[100].text, "Message 200")
+        XCTAssertEqual(received.messages.last?.text, "Message 299")
+        XCTAssertLessThan(try body.wire.encoded().count, SyncTranscript.maxPayloadBytes)
     }
 
     func testTranscriptPrepushBudgetRequestResultsAndUntrustedBodyThroughLoopbackRelay() async throws {

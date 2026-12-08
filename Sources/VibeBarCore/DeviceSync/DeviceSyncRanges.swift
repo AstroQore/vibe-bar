@@ -10,7 +10,11 @@ public struct DeviceSyncRange: RawRepresentable, Hashable, Sendable {
     public static let quota = Self(rawValue: "quota")
     public static let sessions = Self(rawValue: "session")
     public static let transcripts = Self(rawValue: "transcript")
-    public static let builtIn: [Self] = [.usage, .quota, .sessions, .transcripts]
+    public static let skills = Self(rawValue: "skills")
+    public static let instructions = Self(rawValue: "instructions")
+    public static let settings = Self(rawValue: "settings")
+    public static let library: [Self] = [.skills, .instructions, .settings]
+    public static let builtIn: [Self] = [.usage, .quota, .sessions, .transcripts] + library
 }
 
 public struct DeviceSyncRangeStatus: Equatable, Sendable {
@@ -19,18 +23,20 @@ public struct DeviceSyncRangeStatus: Equatable, Sendable {
     public var lastReceivedAt: Date?
     public var records: Int
     public var bytes: Int64
+    public var pendingCount: Int
     public var hasPendingPublication: Bool
     public var interval: Duration?
     public var lastError: DeviceSyncFailure?
 
     public init(enabled: Bool, lastPublishedAt: Date? = nil, lastReceivedAt: Date? = nil, records: Int = 0,
-                bytes: Int64 = 0, hasPendingPublication: Bool = false, interval: Duration? = nil,
+                bytes: Int64 = 0, pendingCount: Int = 0, hasPendingPublication: Bool = false, interval: Duration? = nil,
                 lastError: DeviceSyncFailure? = nil) {
         self.enabled = enabled
         self.lastPublishedAt = lastPublishedAt
         self.lastReceivedAt = lastReceivedAt
         self.records = records
         self.bytes = bytes
+        self.pendingCount = pendingCount
         self.hasPendingPublication = hasPendingPublication
         self.interval = interval
         self.lastError = lastError
@@ -116,5 +122,15 @@ extension DeviceSyncEngine {
         }
         // A reset removes the writer's live records and all previous tombstones.
         if needsReset { try await submit(collection: name, changes: [], reset: true) }
+    }
+}
+
+public extension DeviceSyncLibraryScope {
+    var range: DeviceSyncRange {
+        switch self {
+        case .skills: .skills
+        case .instructions: .instructions
+        case .settings: .settings
+        }
     }
 }

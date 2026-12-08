@@ -30,6 +30,11 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     let transcripts: DeviceSyncTranscriptService?
     private let localSessionIndex: () -> (SessionIndexStore?, UInt64)
     private let localQuota: () -> [DeviceSyncLocalQuota]
+    private let library: DeviceSyncLibraryService?
+    private let libraryPreview: (any DeviceSyncLibraryControlling)?
+    private let overview: ([ToolType]) -> DeviceSyncCostOverview
+    private let previewTranscript: ((String, String, SessionProvider, Duration) async -> DeviceSyncTranscriptResult)?
+    private let previewSessions: ((String?, SessionQueryFilter, Int, Int) async throws -> DeviceSyncSessionPage)?
     private let selectedProbes: () -> Set<String>
     private let writePreferences: (DeviceSyncPreferences) -> Void
     private let usageChanged: () -> Void
@@ -53,12 +58,16 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     /// Leaving waits for the running operation, and nothing starts in between.
     private var isLeaving = false
 
-    init(engine: DeviceSyncEngine?, usage: DeviceSyncUsageService?,
+    init(engine: DeviceSyncEngine?, usage: DeviceSyncUsageService?, library: DeviceSyncLibraryService? = nil,
          presentation: DeviceSyncPresentation = .init(),
          quota: DeviceSyncQuotaService? = nil,
          sessions: DeviceSyncSessionService? = nil,
          transcripts: DeviceSyncTranscriptService? = nil,
          localSessionIndex: @escaping () -> (SessionIndexStore?, UInt64) = { (nil, 0) },
+         overview: @escaping ([ToolType]) -> DeviceSyncCostOverview = { _ in .init(total: .empty, byDevice: [:]) },
+         libraryPreview: (any DeviceSyncLibraryControlling)? = nil,
+         previewTranscript: ((String, String, SessionProvider, Duration) async -> DeviceSyncTranscriptResult)? = nil,
+         previewSessions: ((String?, SessionQueryFilter, Int, Int) async throws -> DeviceSyncSessionPage)? = nil,
          localQuota: @escaping () -> [DeviceSyncLocalQuota] = { [] },
          selectedProbes: @escaping () -> Set<String> = { [] },
          writePreferences: @escaping (DeviceSyncPreferences) -> Void = { _ in },
@@ -70,6 +79,11 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         self.transcripts = transcripts
         self.localSessionIndex = localSessionIndex
         self.localQuota = localQuota
+        self.library = library
+        self.libraryPreview = libraryPreview
+        self.overview = overview
+        self.previewSessions = previewSessions
+        self.previewTranscript = previewTranscript
         self.presentation = presentation
         let devices = DeviceSyncDevice.list(presentation.status)
         self.devices = devices
@@ -133,6 +147,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             if costScopeChanged || previousPreferences.syncUsage != preferences.syncUsage { usageChanged() }
             if previousPreferences.syncUsage != preferences.syncUsage || previousPreferences.syncQuota != preferences.syncQuota
                 || previousPreferences.syncSessions != preferences.syncSessions
+                || previousPreferences.library != preferences.library
                 || previousPreferences.shareTranscripts != preferences.shareTranscripts
                 || previousPreferences.excludedDirectories != preferences.excludedDirectories {
                 refreshTask?.cancel()
@@ -143,6 +158,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         guard previousPrivacy != privacyMode else { return }
         if privacyMode {
             presentation.quota = .init()
+            updateLibrary(.init())
             let prior = privacyPause
             privacyPause = Task { [weak self] in
                 await prior?.value
@@ -257,12 +273,14 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         refreshTask = nil
         pendingRefresh = false
         lastPresence = nil
+        await library?.suspend()
         await quota?.detach()
         await sessions?.detach()
         await transcripts?.detach()
         await usage?.detach()
         await engine?.stop()
         presentation.usage = [:]
+        updateLibrary(.init())
         rangeErrors = [:]
         presentation.ranges = DeviceSyncPresentation(preferences: presentation.preferences).ranges
         if lastReportedCost != .empty {
@@ -281,7 +299,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                 agreementPublicKey: draft.agreementPublicKey, recoveryCode: draft.recoveryCode)
         case let .createWorkspace(credential, origin, confirmed):
             guard let bootstrapDraft else { throw DeviceSyncFailure.invalidInput }
-            try await engine.bootstrap(bootstrapDraft, credential: credential, origin: origin, recoverySaved: confirmed)
+            try await engine.bootstrap(bootstrapDraft, credential: credential, origin: origin, recoverySaved: confirmed,
+                                       collections: DeviceSyncEngine.currentCollections.union(["device", "usage"]))
             self.bootstrapDraft = nil
             presentation.bootstrap = nil
             try await startMember(engine)
@@ -324,6 +343,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             await transcriptLoop?.value
             transcriptLoop = nil
             await transcripts?.detach()
+            await library?.suspend()
             let outcome = try await engine.leave()
             observations?.cancel()
             refreshLoop?.cancel()
@@ -447,6 +467,57 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         }
     }
 
+    func querySessions(text: String?, filter: SessionQueryFilter, offset: Int, limit: Int) async throws -> DeviceSyncSessionPage {
+        if let previewSessions { return try await previewSessions(text, filter, offset, limit) }
+        guard canReadSyncedSessions, let sessions else {
+            return .init(rows: [], totalCount: 0, offset: offset, hasMore: false)
+        }
+        let (index, generation) = localSessionIndex()
+        let page = try await sessions.query(index: index, generation: generation, text: text, filter: filter,
+                                            offset: offset, limit: limit)
+        guard canReadSyncedSessions else { throw CancellationError() }
+        return page
+    }
+
+    func remoteTranscript(sessionID: String, device: String, provider: SessionProvider,
+                          waitUpTo: Duration) async -> DeviceSyncTranscriptResult {
+        if let previewTranscript { return await previewTranscript(sessionID, device, provider, waitUpTo) }
+        guard canReadSyncedTranscripts, let transcripts else { return .unavailable }
+        let summary = try? await sessions?.remoteSummary(sessionID: sessionID, provider: provider, device: device)
+        guard canReadSyncedTranscripts else { return .unavailable }
+        let result = await transcripts.remoteTranscript(sessionID: sessionID, device: device,
+                                                        waitUpTo: waitUpTo, provider: provider, summary: summary)
+        return canReadSyncedTranscripts ? result : .unavailable
+    }
+
+    func costOverview(tools: [ToolType]) -> DeviceSyncCostOverview {
+        privacyMode || stopped ? .init(total: .empty, byDevice: [:]) : overview(tools)
+    }
+
+    func performLibrary(_ action: DeviceSyncLibraryAction) async throws {
+        if case let .preferences(value) = action {
+            var next = presentation.preferences
+            next.library = value
+            setPreferences(next)
+            return
+        }
+        if let libraryPreview {
+            try await libraryPreview.perform(action)
+            return
+        }
+        guard !privacyMode, !stopped, !isLeaving, presentation.operation != .leaving,
+              let library else { throw DeviceSyncLibraryError.unavailable }
+        try await library.perform(action, preferences: presentation.preferences.library)
+        guard !privacyMode, !stopped, !isLeaving else { return }
+        updateLibrary(await library.status)
+    }
+
+    private func updateLibrary(_ status: DeviceSyncLibraryStatus) {
+        var next = presentation
+        next.updateLibrary(status)
+        if next != presentation { presentation = next }
+    }
+
     func costContribution(excludingMirrorsOf probes: Set<String>) async throws -> DeviceSyncCostContribution {
         guard !privacyMode, !stopped, presentation.preferences.syncUsage, let usage else { return .empty }
         return try await usage.costContribution(excludingMirrorsOf: probes)
@@ -473,7 +544,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         guard state.details.contains(where: \.isLocal) else { return }
         let writable = ![.relayUnreachable, .rejected, .revoked, .identityInUse, .conflict, .keysUnavailable].contains(state.local)
         if writable {
-            try await engine.ensureCollections(["quota", "session", "transcript", "request"])
+            try await engine.ensureCurrentCollections()
             try Task.checkCancellation()
             guard !privacyMode, !stopped else { return }
         }
@@ -514,6 +585,13 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                 if writable { try await usage.publish(preferences: presentation.preferences) }
             }
         }
+        if let library, writable {
+            do { try await library.refresh(preferences: presentation.preferences.library) }
+            catch is CancellationError { throw CancellationError() }
+            catch { /* The service includes the issue in its status. */ }
+            try Task.checkCancellation()
+            updateLibrary(await library.status)
+        }
         var ranges = try await engine.rangeStatus(preferences: presentation.preferences,
             registered: Set(presentation.preferences.additionalRanges.keys.map(DeviceSyncRange.init(rawValue:))))
         let pendingRequests = await transcripts?.hasPendingPublication() ?? false
@@ -527,6 +605,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             ranges[range]?.enabled = presentation.preferences.isEnabled(range)
             ranges[range]?.lastError = rangeErrors[range]
         }
+        for scope in DeviceSyncLibraryScope.allCases { ranges[scope.range] = presentation.ranges[scope.range] }
         if ranges != presentation.ranges { presentation.ranges = ranges }
         guard writable else { return }
         let sources = await usage?.harnessSourceStates() ?? [:]

@@ -94,6 +94,7 @@ public struct DeviceSyncPresentation: Sendable, Equatable {
     public var status: SyncDeviceSnapshot
     public var usage: [String: DeviceUsageTotals]
     public var quota: DeviceSyncQuotaSelection
+    public var library: DeviceSyncLibraryStatus
     public var ranges: [DeviceSyncRange: DeviceSyncRangeStatus]
     public var preferences: DeviceSyncPreferences
     public var operation: DeviceSyncOperation?
@@ -110,15 +111,28 @@ public struct DeviceSyncPresentation: Sendable, Equatable {
     public init(status: SyncDeviceSnapshot = .init(local: .notConfigured),
                 usage: [String: DeviceUsageTotals] = [:], preferences: DeviceSyncPreferences = .default,
                 quota: DeviceSyncQuotaSelection = .init(),
-                ranges: [DeviceSyncRange: DeviceSyncRangeStatus] = [:]) {
+                ranges: [DeviceSyncRange: DeviceSyncRangeStatus] = [:], library: DeviceSyncLibraryStatus = .init()) {
         self.status = status
         self.usage = usage
         self.quota = quota
         self.ranges = ranges
+        self.library = library
         for range in DeviceSyncRange.builtIn where self.ranges[range] == nil {
             self.ranges[range] = .init(enabled: preferences.isEnabled(range))
         }
         self.preferences = preferences
+        if !library.scopes.isEmpty { updateLibrary(library) }
+    }
+
+    public mutating func updateLibrary(_ status: DeviceSyncLibraryStatus) {
+        library = status
+        for scope in DeviceSyncLibraryScope.allCases {
+            let state = status.scopes[scope]
+            ranges[scope.range] = .init(enabled: preferences.library[scope], lastPublishedAt: state?.lastPublished,
+                lastReceivedAt: state?.lastReceived, records: state?.itemCount ?? 0,
+                pendingCount: state?.pendingCount ?? 0, interval: .seconds(60),
+                lastError: state?.issue.map(DeviceSyncFailure.init))
+        }
     }
 }
 
@@ -137,9 +151,21 @@ public protocol DeviceSyncModeling: AnyObject {
     func setExcludedDirectories(_ paths: [String])
     func setRange(_ range: DeviceSyncRange, enabled: Bool)
     func setPrepushTranscripts(_ enabled: Bool)
+    func querySessions(text: String?, filter: SessionQueryFilter, offset: Int, limit: Int) async throws -> DeviceSyncSessionPage
+    func remoteTranscript(sessionID: String, device: String, provider: SessionProvider,
+                          waitUpTo: Duration) async -> DeviceSyncTranscriptResult
+    func costOverview(tools: [ToolType]) -> DeviceSyncCostOverview
+    func performLibrary(_ action: DeviceSyncLibraryAction) async throws
 }
 
 public extension DeviceSyncModeling {
     func setRange(_ range: DeviceSyncRange, enabled: Bool) {}
     func setPrepushTranscripts(_ enabled: Bool) {}
+    func querySessions(text: String?, filter: SessionQueryFilter, offset: Int, limit: Int) async throws -> DeviceSyncSessionPage {
+        .init(rows: [], totalCount: 0, offset: offset, hasMore: false)
+    }
+    func remoteTranscript(sessionID: String, device: String, provider: SessionProvider,
+                          waitUpTo: Duration) async -> DeviceSyncTranscriptResult { .unavailable }
+    func costOverview(tools: [ToolType]) -> DeviceSyncCostOverview { .init(total: .empty, byDevice: [:]) }
+    func performLibrary(_ action: DeviceSyncLibraryAction) async throws { throw DeviceSyncLibraryError.unavailable }
 }

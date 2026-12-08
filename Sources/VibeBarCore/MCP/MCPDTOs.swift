@@ -971,6 +971,7 @@ public struct MCPTranscriptDTO: Codable, Equatable, Sendable {
     public let session: MCPSessionSummaryDTO
     public let remoteStatus: MCPRemoteTranscriptStatusDTO?
     public let remoteExcerpt: Bool?
+    public let remoteCoverage: DeviceSyncTranscriptCoverage?
     public let messages: [MCPTranscriptMessageDTO]
     public let firstSeq: Int?
     public let lastSeq: Int?
@@ -1015,6 +1016,7 @@ public struct MCPTranscriptDTO: Codable, Equatable, Sendable {
         self.session = MCPSessionSummaryDTO(summary: result.summary, syncedRow: result.syncedRow)
         self.remoteStatus = result.remoteStatus
         self.remoteExcerpt = result.remoteExcerpt
+        self.remoteCoverage = result.remoteCoverage
         self.messages = zip(
             window.messages,
             zip(window.textTruncated, window.textBytes)
@@ -1028,7 +1030,13 @@ public struct MCPTranscriptDTO: Codable, Equatable, Sendable {
         self.nextFrom = window.nextFrom
         self.truncated = window.isTruncated
         self.truncationReasons = window.reasons.map(\.rawValue)
-        let notices = [result.remoteStatus?.message, window.notice { Self.megabytes($0) }].compactMap { $0 }
+        let coverageNotice = result.remoteCoverage.map { coverage in
+            if let omitted = coverage.omittedCount {
+                return "Long transcript: first \(coverage.headCount) and last \(coverage.tailCount) messages are available. \(omitted) messages in the middle are omitted."
+            }
+            return "The source read was bounded. Only the first \(coverage.headCount) messages are available."
+        }
+        let notices = [result.remoteStatus?.message, coverageNotice, window.notice { Self.megabytes($0) }].compactMap { $0 }
         self.notice = notices.isEmpty ? nil : notices.joined(separator: " ")
         self.bytesRead = window.bytesRead
         self.fileBytes = window.fileBytes

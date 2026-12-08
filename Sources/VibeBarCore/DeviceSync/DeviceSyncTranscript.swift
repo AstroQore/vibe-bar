@@ -1,14 +1,32 @@
 import Foundation
 
+public struct DeviceSyncTranscriptCoverage: Codable, Equatable, Sendable {
+    public enum Mode: String, Codable, Sendable { case headAndTail, headOnly }
+
+    public let mode: Mode
+    public let headCount: Int
+    public let tailCount: Int
+    public let omittedCount: Int?
+
+    public init(mode: Mode, headCount: Int, tailCount: Int, omittedCount: Int? = nil) {
+        self.mode = mode
+        self.headCount = headCount
+        self.tailCount = tailCount
+        self.omittedCount = omittedCount
+    }
+}
+
 public struct DeviceSyncTranscript: Equatable, Sendable {
     public let session: DeviceSyncSessionRow
     public let messages: [SessionMessage]
     public let isExcerpt: Bool
+    public let coverage: DeviceSyncTranscriptCoverage?
 
-    public init(session: DeviceSyncSessionRow, messages: [SessionMessage], isExcerpt: Bool) {
+    public init(session: DeviceSyncSessionRow, messages: [SessionMessage], isExcerpt: Bool, coverage: DeviceSyncTranscriptCoverage? = nil) {
         self.session = session
         self.messages = messages
         self.isExcerpt = isExcerpt
+        self.coverage = coverage
     }
 
     public func window(_ request: TranscriptWindowRequest) -> TranscriptWindow {
@@ -48,38 +66,62 @@ enum SyncTranscript {
         let active: Int64
         let messages: [SessionMessage]
         let excerpt: Bool
+        let coverage: DeviceSyncTranscriptCoverage?
 
         var wire: SyncJSON {
-            .object(["schema": .int(1), "kind": .string("transcript"), "provider": .string(key.provider.rawValue),
+            let value = SyncJSON.object(["schema": .int(1), "kind": .string("transcript"), "provider": .string(key.provider.rawValue),
                      "session_id": .string(key.id), "active_at": .int(active), "excerpt": .bool(excerpt),
                      "messages": .array(messages.map { message in
                 .object(["role": .string(message.role.rawValue), "text": .string(message.text),
                          "at": message.timestamp.flatMap(SyncQuota.seconds).map(SyncJSON.int) ?? .null])
             })])
+            guard let coverage else { return value }
+            return value.setting("coverage", .object([
+                "mode": .string(coverage.mode.rawValue), "head": .int(Int64(coverage.headCount)),
+                "tail": .int(Int64(coverage.tailCount)), "omitted": coverage.omittedCount.map { .int(Int64($0)) } ?? .null
+            ]))
         }
 
         init(key: Key, active: Int64, window: TranscriptWindow) {
             self.key = key
             self.active = active
-            var bytes = 0
-            var excerpt = window.hasMore || window.isTruncated
-            var messages: [SessionMessage] = []
-            for message in window.messages {
-                guard Self.allows(message.role) else { continue }
-                let clean = SyncTranscript.clean(MCPSessionText.withoutThinking(message.text))
-                let text = MCPSessionText.withToolCallsShortened(clean)
-                if text != clean { excerpt = true }
-                let limit = message.role == .tool ? maxToolBytes : maxMessageBytes
-                let clipped = SyncTranscript.prefix(text, bytes: min(limit, maxTextBytes - bytes))
-                if clipped != text { excerpt = true }
-                if !clipped.isEmpty {
-                    messages.append(.init(seq: messages.count, role: message.role, text: clipped, timestamp: message.timestamp))
-                    bytes += clipped.utf8.count
+            var clippedText = false
+            let candidates = window.messages.filter { Self.allows($0.role) }
+            func collect(_ candidates: some Sequence<SessionMessage>, count: Int, bytes: Int) -> [SessionMessage] {
+                var remaining = bytes
+                var output: [SessionMessage] = []
+                for message in candidates {
+                    let clean = SyncTranscript.clean(MCPSessionText.withoutThinking(message.text))
+                    let text = MCPSessionText.withToolCallsShortened(clean)
+                    let limit = message.role == .tool ? maxToolBytes : maxMessageBytes
+                    let clipped = SyncTranscript.prefix(text, bytes: min(limit, remaining))
+                    clippedText = clippedText || clipped != message.text
+                    guard !clipped.isEmpty else { continue }
+                    output.append(.init(seq: message.seq, role: message.role, text: clipped, timestamp: message.timestamp))
+                    remaining -= clipped.utf8.count
+                    if output.count >= count || remaining == 0 { break }
                 }
-                if bytes >= maxTextBytes || messages.count == maxMessages { excerpt = true; break }
+                return output
             }
-            self.messages = messages
-            self.excerpt = excerpt
+            let complete = window.totalMessageCount == window.messages.count && !window.hasMore
+            var selected = collect(candidates, count: maxMessages, bytes: maxTextBytes)
+            if complete && Set(selected.map(\.seq)).count < candidates.count {
+                let head = collect(candidates, count: maxMessages / 2, bytes: maxTextBytes / 2)
+                let lastHead = head.last?.seq ?? -1
+                let tail = collect(candidates.reversed().prefix(while: { $0.seq > lastHead }),
+                                   count: maxMessages / 2, bytes: maxTextBytes / 2).reversed()
+                selected = head + tail
+                coverage = .init(mode: .headAndTail, headCount: head.count, tailCount: tail.count,
+                                 omittedCount: max(0, candidates.count - selected.count))
+            } else if !complete {
+                coverage = .init(mode: .headOnly, headCount: selected.count, tailCount: 0)
+            } else {
+                coverage = nil
+            }
+            messages = selected.enumerated().map {
+                .init(seq: $0.offset, role: $0.element.role, text: $0.element.text, timestamp: $0.element.timestamp)
+            }
+            excerpt = coverage != nil || clippedText || window.isTruncated
         }
 
         init?(_ payload: SyncJSON, now: Int64) {
@@ -106,6 +148,18 @@ enum SyncTranscript {
             self.active = active
             self.messages = output
             self.excerpt = excerpt
+            if let info = payload["coverage"] {
+                guard excerpt, let mode = info["mode"]?.text.flatMap(DeviceSyncTranscriptCoverage.Mode.init(rawValue:)),
+                      let first = info["head"]?.number, let last = info["tail"]?.number,
+                      (0...Int64(output.count)).contains(first), (0...Int64(output.count)).contains(last),
+                      first + last == output.count, mode != .headOnly || last == 0 else { return nil }
+                let omitted = info["omitted"]?.number
+                guard omitted.map((0...10_000_000).contains) ?? (info["omitted"] == .null),
+                      (mode == .headAndTail) == (omitted != nil) else { return nil }
+                coverage = .init(mode: mode, headCount: Int(first), tailCount: Int(last), omittedCount: omitted.map(Int.init))
+            } else {
+                coverage = nil
+            }
         }
 
         private static func allows(_ role: SessionRole) -> Bool {
