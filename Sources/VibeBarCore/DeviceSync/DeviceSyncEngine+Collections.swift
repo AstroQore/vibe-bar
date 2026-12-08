@@ -1,5 +1,5 @@
 extension DeviceSyncEngine: DeviceSyncLibraryCollectionEnsuring {
-    public static let currentCollections: Set<String> = ["quota", "session", "transcript", "request", "library"]
+    public static let currentCollections: Set<String> = ["quota", "session", "transcript", "request", "library", SyncQuotaForecast.collection]
 
     public func ensureCurrentCollections() async throws {
         try await ensureCollections(Self.currentCollections)

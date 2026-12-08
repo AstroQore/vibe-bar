@@ -248,6 +248,15 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         try await b.mergeVisibleUsage()
         let copied = try await secondLedger.summary(filter)
         XCTAssertEqual(copied, aLocal)
+        try await b.publish()
+        try await first.pull()
+        try await a.mergeVisibleUsage()
+        let firstActivity = try await a.quotaForecastActivity()
+        let secondActivity = try await b.quotaForecastActivity()
+        XCTAssertEqual(firstActivity, secondActivity)
+        XCTAssertEqual(firstActivity[.codex]?.heatmap?.totalTokens, Int(aLocal.realTotalTokens))
+        XCTAssertEqual(firstActivity[.codex]?.dailyActivity.map(\.totalTokens), [Int(aLocal.realTotalTokens)])
+
         try await secondLedger.ingest(batch(tokens: 19, revision: 3))
         try await b.mergeVisibleUsage()
         let localCopy = try await secondLedger.summary(filter)
@@ -511,6 +520,152 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         let deleted = try await firstQuota.read(local: [local], enabled: true, now: afterThrottle)
         XCTAssertTrue(deleted.remoteOnly.isEmpty)
         XCTAssertTrue(deleted.preferredRemoteByLocalAccountID.isEmpty)
+        await first.stop()
+        await second.stop()
+    }
+
+
+    func testQuotaForecastConvergesThroughLoopbackRelay() async throws {
+        let root = try temporaryRoot()
+        let relay = try LocalDeviceSyncRelay(root: root)
+        try relay.start()
+        defer { relay.kill() }
+        let first = engine(root, "first", vault: DeviceSyncTestVault())
+        let second = engine(root, "second", vault: DeviceSyncTestVault())
+        let draft = try await first.prepareBootstrap()
+        let credential = try await relay.provision(draft)
+        try await first.bootstrap(draft, credential: credential, origin: relay.origin, recoverySaved: true)
+        let code = try await first.announcePairing()
+        let check = try await second.join(code: code, name: "Second")
+        let secondID = try await first.approvePairing(code: code, matchingCheck: check)
+        try await second.completeJoin()
+        try await first.ensureCollections([SyncQuota.collection, SyncQuotaForecast.collection])
+        try await second.pull()
+        let firstQuota = DeviceSyncQuotaService(engine: first)
+        let secondQuota = DeviceSyncQuotaService(engine: second)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let reset = now.addingTimeInterval(2 * 86_400)
+        let week = 7 * 86_400
+        let bucket = QuotaBucket(id: "weekly", title: "Weekly", shortLabel: "Weekly", usedPercent: 55,
+                                 resetAt: reset, rawWindowSeconds: week)
+
+        func local(_ id: String, snapshot bucket: QuotaBucket, lag: TimeInterval, offsets: [Int],
+                   point: (Int) -> Double, cyclesAgo: [Int]) -> DeviceSyncLocalQuota {
+            let samples = offsets.map { offset in
+                let time = now.addingTimeInterval(Double(offset * 3_600 - 60))
+                return FillTimelinePoint(accountId: id, tool: .codex, bucketId: bucket.id,
+                    slotStart: time, usedPercent: point(offset), sampledAt: time, resetAt: reset,
+                    rawWindowSeconds: week)
+            }
+            let cycles = cyclesAgo.map { cycleAgo in
+                let reportedEnd = reset.addingTimeInterval(Double(-cycleAgo * week))
+                let observedEnd = reportedEnd.addingTimeInterval(60 + lag)
+                let start = reportedEnd.addingTimeInterval(Double(-week))
+                return SubscriptionWindowSample(accountId: id, tool: .codex, bucketId: bucket.id,
+                    windowEnd: observedEnd, windowStart: start, rawWindowSeconds: week, peakUsedPercent: 70,
+                    lastUsedPercent: 70, firstSeenAt: start, lastSeenAt: reportedEnd, completedAt: observedEnd)
+            }
+            return .init(identity: .init(id: id, tool: .codex, accountId: "synthetic-portable-account", source: .oauthCLI),
+                         snapshot: .init(accountId: id, tool: .codex, buckets: [bucket], queriedAt: now.addingTimeInterval(lag)),
+                         evidence: [bucket.id: .init(observations: samples, cycles: cycles)])
+        }
+
+        var newerBucket = bucket
+        newerBucket.usedPercent = 56
+        let a = local("first-local", snapshot: bucket, lag: -40, offsets: [-10, -8, -6, -4, -2, 0],
+                      point: { 55 + Double($0) * 0.1 }, cyclesAgo: [1, 2])
+        let b = local("second-local", snapshot: newerBucket, lag: -20, offsets: [-9, -7, -5, -3, -1, 0],
+                      point: { 55 + Double($0) * 4 }, cyclesAgo: [1])
+        let calendar = QuotaActivityContext.synchronizedCalendar
+
+        func forecast(_ local: DeviceSyncLocalQuota, _ read: DeviceSyncQuotaSelection,
+                      activity: QuotaActivityContext = .empty, equalBucket: Bool = false) throws -> QuotaPaceForecast {
+            let selected = read.sharedSnapshots[local.identity.id]
+            let shown = selected?.overlay(on: local.snapshot, accountID: local.identity.id)
+            let used = try XCTUnwrap(equalBucket ? bucket : shown?.buckets.first ?? local.snapshot?.buckets.first)
+            let key = SubscriptionHistoryKey(accountId: local.identity.id, bucketId: used.id)
+            let inputs = try XCTUnwrap(read.forecastEvidence[key] ?? local.evidence[used.id])
+            return try XCTUnwrap(QuotaPaceForecast.compute(bucket: used, observations: inputs.observations,
+                cycles: inputs.cycles, activityHeatmap: activity.heatmap, dailyActivity: activity.dailyActivity,
+                now: selected?.fetchedAt ?? now, calendar: calendar))
+        }
+
+        let beforeA = try forecast(a, .init(), equalBucket: true)
+        let beforeB = try forecast(b, .init(), equalBucket: true)
+        XCTAssertNotEqual(beforeA.verdict, beforeB.verdict)
+
+        try await firstQuota.publish(local: [a], enabled: true, now: now)
+        try await secondQuota.publish(local: [b], enabled: true, now: now)
+        try await firstQuota.publishForecast(local: [a], enabled: true, now: now)
+        let deviceOnly = DeviceSyncLocalQuota(identity: .init(id: b.identity.id, tool: .codex, source: .oauthCLI),
+                                             snapshot: b.snapshot, evidence: b.evidence)
+        try await secondQuota.publishForecast(local: [b, deviceOnly], enabled: true, now: now)
+        let unchangedHead = try await second.store.writerHeads()[SyncQuotaForecast.collection]
+        try await secondQuota.publishForecast(local: [b], enabled: true, now: now)
+        let repeatedHead = try await second.store.writerHeads()[SyncQuotaForecast.collection]
+        XCTAssertEqual(repeatedHead, unchangedHead)
+
+        try await first.pull()
+        try await second.pull()
+        let firstRead = try await firstQuota.read(local: [a], enabled: true, now: now)
+        let secondRead = try await secondQuota.read(local: [b], enabled: true, now: now)
+        let aKey = SubscriptionHistoryKey(accountId: a.identity.id, bucketId: bucket.id)
+        let shared = try XCTUnwrap(firstRead.sharedSnapshots[a.identity.id])
+        XCTAssertEqual(shared.source.deviceID, secondID)
+        XCTAssertEqual(shared.buckets.first?.usedPercent, 56)
+        XCTAssertEqual(firstRead.forecastEvidence[aKey]?.observations.count, 11)
+        XCTAssertEqual(firstRead.forecastEvidence[aKey]?.cycles.count, 2)
+        let converged = try forecast(a, firstRead)
+        XCTAssertEqual(converged, try forecast(b, secondRead))
+        XCTAssertGreaterThan(converged.confidenceScore, beforeA.confidenceScore)
+        XCTAssertGreaterThan(converged.confidenceScore, beforeB.confidenceScore)
+
+        // Disable the read scope before any Relay exchange, then remove both
+        // collections' local writer records and verify the peer sees the removal.
+        let disabled = try await firstQuota.read(local: [a], enabled: false, now: now)
+        XCTAssertEqual(try forecast(a, disabled), try forecast(a, .init()))
+        XCTAssertTrue(disabled.sharedSnapshots.isEmpty)
+
+        let wire = try await first.visibleRecords(owner: secondID, collection: SyncQuotaForecast.collection)
+        XCTAssertEqual(wire.count, 1)
+        let payload = try XCTUnwrap(wire.first)
+        XCTAssertFalse(String(decoding: try payload.encoded(), as: UTF8.self).contains(b.identity.id))
+        let time = Int64(now.timeIntervalSince1970)
+        let invalid: [SyncJSON] = [
+            .array([.int(time + 1), .int(999_999), .int(0), .int(Int64(week))]),
+            .array([.int(time - 100), .int(1_000_001), .int(0), .int(Int64(week))]),
+            .array([.int(time - 200), .int(100_000), .int(32_504_000_000), .int(Int64(week))]),
+        ]
+        let oversized = payload.setting("points", .array(Array(repeating: invalid[0], count: 578)))
+        try await second.submit(collection: SyncQuotaForecast.collection, changes: [
+            .init(identifier: "invalid-points", payload: payload.setting("points", .array(invalid)).setting("cycles", .array([]))),
+            .init(identifier: "oversized-lane", payload: oversized)
+        ])
+        try await first.pull()
+        let attacked = try await firstQuota.read(local: [a], enabled: true, now: now)
+        XCTAssertEqual(try forecast(a, attacked), converged)
+        XCTAssertEqual(attacked.forecastEvidence[aKey], firstRead.forecastEvidence[aKey])
+
+        let later = now.addingTimeInterval(61)
+        var riskySnapshot = try XCTUnwrap(b.snapshot)
+        riskySnapshot.buckets[0].usedPercent = 95
+        riskySnapshot.queriedAt = later
+        let risky = DeviceSyncLocalQuota(identity: b.identity, snapshot: riskySnapshot, evidence: b.evidence)
+        try await secondQuota.publish(local: [risky], enabled: true, now: later)
+        try await first.pull()
+        let riskyFirst = try await firstQuota.read(local: [a], enabled: true, now: later)
+        let riskySecond = try await secondQuota.read(local: [risky], enabled: true, now: later)
+        let expiry = try forecast(a, riskyFirst)
+        XCTAssertNotNil(expiry.runOutAt)
+        XCTAssertEqual(expiry, try forecast(risky, riskySecond))
+
+        try await secondQuota.publish(local: [], enabled: false, now: later)
+        try await secondQuota.publishForecast(local: [], enabled: false, now: later)
+        try await first.pull()
+        let removed = try await first.visibleRecords(owner: secondID, collection: SyncQuotaForecast.collection)
+        XCTAssertTrue(removed.isEmpty)
+        let afterRemoval = try await firstQuota.read(local: [a], enabled: true, now: later)
+        XCTAssertEqual(try forecast(a, afterRemoval), try forecast(a, .init()))
         await first.stop()
         await second.stop()
     }

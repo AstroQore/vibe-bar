@@ -668,12 +668,22 @@ competing publication is retried against the verified chain. Unknown
 collections keep their roster grants and keys and their payloads are ignored.
 
 A joined device enables usage, quotas and the session index by default.
-Quota snapshots share percentages, reset and fetch times, and plan and
-bucket labels. A workspace-keyed HMAC identifies an account. This Mac's
-quota refresh, alert and forecast state still use the local cache. The
-display and `quota.get` select the newest matching snapshot and identify
-its source device and fetch time. Accounts without a portable provider ID
-or email are scoped to their reporting device.
+Quota snapshots share percentages, reset and fetch times, plan and bucket
+labels, and the flags needed by the estimator. A workspace-keyed HMAC
+identifies an account. Refresh, alerts and capacity attribution use the
+local cache. The menu bar, popover, mini windows, E-ink assembly and
+`quota.get` share the latest matching display snapshot. Accounts without
+a portable provider ID or email remain scoped to their reporting device.
+
+The quota scope includes `quota-forecast`, an incremental collection of
+bounded sampling and completed-cycle lanes for the same account and bucket.
+Validate input and merge and cache the lanes off the main actor. Shared
+forecasts use the selected snapshot's fetch time and a UTC calendar. Their
+activity profile and daily trend use deduplicated all-device usage detail
+when usage sync is enabled. Changing the quota evidence, selected snapshot
+or usage revision invalidates the memo. Clock ticks only check whether the
+shared window expired. Without quota sync, preserve the local inputs and
+existing five-minute memo. See [Device Sync collections](docs/device-sync-collections.md).
 
 Session metadata comes from the shared index and is published in recent
 UTC-day partitions. A session whose project or indexed source is in an
@@ -728,6 +738,7 @@ Usage reader scope:
 | `UsageStatsViewModel`, `UsageDashboardAggregator`, `OverviewUsageMixCard`, `usage.*` | All devices by default. The selected scope governs usage, project/model/harness totals, heatmaps and exports. |
 | `UsageDashboardAggregator` session rows, `SessionDetailStatsService`, `WorkbenchServices` | Local session IDs, statistics, tool activity and transcripts come from this Mac's session stores. |
 | `sessions.*` | Local session index plus the independent device-sync index. Remote transcript requests are scoped to the originating device. |
+| Shared quota forecast activity | Deduplicated all-device detail in UTC when usage sync is enabled. |
 | `AppEnvironment` capacity and shared-quota product estimates, `quotaWindowUsage` | Local ledger only, because account attribution is to this Mac's subscription accounts. |
 | `CostUsageService` ingestion, model-history backfill, repricing, retention and Claude request reconciliation | Local ledger only, to maintain locally derived scan data. |
 | Popover token headline and cost snapshot | Start with the local ledger or local cost cache, then add selected sync devices and eligible legacy Probe contributions. |
@@ -739,8 +750,8 @@ Library synchronization publishes each device's own `library` records.
 `DeviceSyncLibraryService` exposes typed scope states, candidates, file
 diffs, Markdown conflict sections, actions, and an injectable preview.
 Skills, global instructions and settings are separately opt-in.
-Existing groups add `library` in the same roster update as the quota,
-session, transcript and request collections. A disabled scope deletes this device's published records.
+Existing groups add `library` and `quota-forecast` in the same roster update
+as other missing collections. A disabled scope deletes this device's published records.
 Skill removals are visible markers and leave peer copies intact.
 [The library payload contract](docs/device-sync-library.md) specifies
 archive bounds, version ancestry, and the settings allowlist.

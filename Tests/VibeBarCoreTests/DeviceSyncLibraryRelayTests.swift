@@ -28,7 +28,7 @@ final class DeviceSyncLibraryRelayTests: XCTestCase {
         let upgraded = try XCTUnwrap(firstRoster)
         XCTAssertEqual(upgraded, secondRoster)
         XCTAssertEqual(upgraded.version, original.version + 1)
-        XCTAssertEqual(Set(upgraded.collections.keys), ["device", "usage", "quota", "session", "transcript", "request", "library"])
+        XCTAssertEqual(Set(upgraded.collections.keys), ["device", "usage", "quota", "quota-forecast", "session", "transcript", "request", "library"])
         for name in DeviceSyncEngine.currentCollections {
             XCTAssertEqual(upgraded.collections[name]?.count, 1)
         }

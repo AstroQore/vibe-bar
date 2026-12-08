@@ -26,9 +26,10 @@ public struct DeviceSyncQuotaBucket: Equatable, Sendable {
     public let resetAt: Date?
     public let windowSeconds: Int?
     public let notStarted: Bool
+    public let hasRollingReset: Bool
 
     public init(id: String, title: String, shortLabel: String, groupTitle: String? = nil, usedPercent: Double?,
-                resetAt: Date? = nil, windowSeconds: Int? = nil, notStarted: Bool = false) {
+                resetAt: Date? = nil, windowSeconds: Int? = nil, notStarted: Bool = false, hasRollingReset: Bool = false) {
         self.id = id
         self.title = title
         self.shortLabel = shortLabel
@@ -37,6 +38,7 @@ public struct DeviceSyncQuotaBucket: Equatable, Sendable {
         self.resetAt = resetAt
         self.windowSeconds = windowSeconds
         self.notStarted = notStarted
+        self.hasRollingReset = hasRollingReset
     }
 }
 
@@ -57,6 +59,39 @@ public struct DeviceSyncQuotaSnapshot: Equatable, Sendable {
         self.fetchedAt = fetchedAt
         self.source = source
     }
+
+    /// Preserve local account metadata while drawing the selected wire buckets.
+    public func overlay(on local: AccountQuota?, accountID: String) -> AccountQuota {
+        var quota = local ?? AccountQuota(accountId: accountID, tool: tool, buckets: [])
+        let localBuckets = Dictionary(quota.buckets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        quota.queriedAt = fetchedAt
+        quota.plan = plan ?? quota.plan
+        quota.buckets = buckets.map { remote in
+            var bucket = localBuckets[remote.id] ?? QuotaBucket(
+                id: remote.id, title: remote.title, shortLabel: remote.shortLabel, usedPercent: 0,
+                groupTitle: remote.groupTitle
+            )
+            bucket.usedPercent = remote.usedPercent ?? 0
+            bucket.resetAt = remote.resetAt
+            bucket.rawWindowSeconds = remote.windowSeconds
+            bucket.notStarted = remote.notStarted
+            bucket.hasRollingReset = remote.hasRollingReset
+            let quantity = bucket.quantity
+            if source.isRemote || quantity?.usedPercent.map({ abs($0 - bucket.usedPercent) > 0.00005 }) == true {
+                bucket.shares = nil
+                bucket.quantity = nil
+            }
+            if remote.usedPercent == nil {
+                bucket.quantity = bucket.quantity.flatMap { $0.usedPercent == nil ? $0 : nil }
+                    ?? QuotaQuantity(coverageComplete: false)
+            } else if bucket.quantity?.usedPercent == nil {
+                bucket.quantity = nil
+            }
+            return bucket
+        }
+        return quota
+    }
+
 }
 
 /// Read-side overlay for the existing local quota cache. Known local accounts
@@ -65,23 +100,31 @@ public struct DeviceSyncQuotaSelection: Equatable, Sendable {
     public let localDevice: DeviceSyncOrigin?
     public let preferredRemoteByLocalAccountID: [String: DeviceSyncQuotaSnapshot]
     public let remoteOnly: [DeviceSyncQuotaSnapshot]
+    public let sharedSnapshots: [String: DeviceSyncQuotaSnapshot]
+    public let forecastEvidence: [SubscriptionHistoryKey: DeviceSyncQuotaEvidence]
 
     public init(localDevice: DeviceSyncOrigin? = nil,
                 preferredRemoteByLocalAccountID: [String: DeviceSyncQuotaSnapshot] = [:],
-                remoteOnly: [DeviceSyncQuotaSnapshot] = []) {
+                remoteOnly: [DeviceSyncQuotaSnapshot] = [],
+                sharedSnapshots: [String: DeviceSyncQuotaSnapshot] = [:],
+                forecastEvidence: [SubscriptionHistoryKey: DeviceSyncQuotaEvidence] = [:]) {
         self.localDevice = localDevice
         self.preferredRemoteByLocalAccountID = preferredRemoteByLocalAccountID
         self.remoteOnly = remoteOnly
+        self.sharedSnapshots = sharedSnapshots
+        self.forecastEvidence = forecastEvidence
     }
 }
 
 public struct DeviceSyncLocalQuota: Equatable, Sendable {
     public let identity: AccountIdentity
     public let snapshot: AccountQuota?
+    public let evidence: [String: DeviceSyncQuotaEvidence]
 
-    public init(identity: AccountIdentity, snapshot: AccountQuota?) {
+    public init(identity: AccountIdentity, snapshot: AccountQuota?, evidence: [String: DeviceSyncQuotaEvidence] = [:]) {
         self.identity = identity
         self.snapshot = snapshot
+        self.evidence = evidence
     }
 }
 
@@ -106,10 +149,6 @@ enum SyncQuota {
         let buckets: [DeviceSyncQuotaBucket]
 
         var key: Key { .init(tool: tool, accountHash: accountHash) }
-
-        func sameValues(as other: Self) -> Bool {
-            plan == other.plan && buckets == other.buckets
-        }
 
         func snapshot(source: DeviceSyncOrigin) -> DeviceSyncQuotaSnapshot {
             .init(accountHash: accountHash, tool: tool, plan: plan, buckets: buckets,
@@ -150,19 +189,18 @@ enum SyncQuota {
         }
     }
 
-    static func accountHash(_ local: DeviceSyncLocalQuota, scalar: Data, device: String) -> String {
-        let identity = local.identity
-        let providerID = identity.accountId.flatMap { $0.isEmpty ? nil : $0 }
-        let email = (local.snapshot?.email ?? identity.email)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let material: [SyncCrypto.Field]
-        if let providerID {
-            material = [.text("provider-id"), .text(providerID)]
-        } else if let email, email.contains("@") {
-            material = [.text("email"), .text(email)]
-        } else {
-            material = [.text("device-local"), .text(device), .text(identity.id)]
+    static func portableAccountFields(_ local: DeviceSyncLocalQuota) -> [SyncCrypto.Field]? {
+        if let providerID = local.identity.accountId, !providerID.isEmpty {
+            return [.text("provider-id"), .text(providerID)]
         }
-        let label: [SyncCrypto.Field] = [.text("vibebar/v2/quota-account"), .text(identity.tool.rawValue)]
+        let email = (local.snapshot?.email ?? local.identity.email)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let email, email.contains("@") { return [.text("email"), .text(email)] }
+        return nil
+    }
+
+    static func accountHash(_ local: DeviceSyncLocalQuota, scalar: Data, device: String) -> String {
+        let material = portableAccountFields(local) ?? [.text("device-local"), .text(device), .text(local.identity.id)]
+        let label: [SyncCrypto.Field] = [.text("vibebar/v2/quota-account"), .text(local.identity.tool.rawValue)]
         let tag = HMAC<SHA256>.authenticationCode(for: SyncCrypto.fields(label + material), using: SymmetricKey(data: scalar))
         return SyncCrypto.b64(Data(tag))
     }
@@ -180,7 +218,7 @@ enum SyncQuota {
             return .init(id: id, title: title, shortLabel: shortLabel, groupTitle: safeLabel(bucket.groupTitle, limit: 160),
                          usedPercent: percent, resetAt: bucket.resetAt.flatMap(seconds).map { Date(timeIntervalSince1970: Double($0)) },
                          windowSeconds: bucket.rawWindowSeconds.flatMap { (1...63_072_000).contains($0) ? $0 : nil },
-                         notStarted: bucket.notStarted)
+                         notStarted: bucket.notStarted, hasRollingReset: bucket.hasRollingReset)
         }
         return Entry(tool: quota.tool, accountHash: accountHash(local, scalar: scalar, device: device),
                      fetchedAt: fetchedAt, plan: safeLabel(quota.plan ?? local.identity.plan, limit: 96), buckets: buckets)
@@ -206,7 +244,7 @@ enum SyncQuota {
                  "used_ppm": bucket.usedPercent.map { .int(Int64(($0 * 10_000).rounded())) } ?? .null,
                  "reset_at": bucket.resetAt.flatMap(seconds).map(SyncJSON.int) ?? .null,
                  "window_seconds": bucket.windowSeconds.map { .int(Int64($0)) } ?? .null,
-                 "not_started": .bool(bucket.notStarted)])
+                 "not_started": .bool(bucket.notStarted), "rolling_reset": .bool(bucket.hasRollingReset)])
     }
 
     private static func decodeBucket(_ wire: SyncJSON) -> DeviceSyncQuotaBucket? {
@@ -222,12 +260,12 @@ enum SyncQuota {
               window.map((1...63_072_000).contains) ?? (wire["window_seconds"] == .null) else { return nil }
         return .init(id: id, title: title, shortLabel: shortLabel, groupTitle: safeLabel(wire["group_title"]?.text, limit: 160),
                      usedPercent: ppm.map { Double($0) / 10_000 }, resetAt: reset.map { Date(timeIntervalSince1970: Double($0)) },
-                     windowSeconds: window.map(Int.init), notStarted: notStarted)
+                     windowSeconds: window.map(Int.init), notStarted: notStarted, hasRollingReset: wire["rolling_reset"]?.boolean ?? false)
     }
 
     private static let uuid = try! NSRegularExpression(pattern: #"(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"#)
 
-    private static func safeLabel(_ raw: String?, limit: Int) -> String? {
+    static func safeLabel(_ raw: String?, limit: Int) -> String? {
         guard let raw, raw.utf8.count <= limit, !raw.contains("@"),
               !raw.unicodeScalars.contains(where: {
                   CharacterSet.controlCharacters.contains($0) || $0.properties.generalCategory == .format

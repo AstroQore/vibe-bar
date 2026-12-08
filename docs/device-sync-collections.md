@@ -29,6 +29,7 @@ One logical identifier, `quota`, per device. Kind `quota_snapshot`:
 | `buckets[].used_ppm` | Used fraction in parts per million, 0–1,000,000, or null |
 | `buckets[].reset_at`, `window_seconds` | Reported reset time and duration, or null |
 | `buckets[].not_started` | Boolean |
+| `buckets[].rolling_reset` | Optional boolean, defaults to false |
 
 The HMAC key is the generation-1 quota scalar. The message uses v2
 length-prefixed fields: `vibebar/v2/quota-account`, provider ID and one of
@@ -40,11 +41,53 @@ identity nor provider credentials are sent. Labels with email addresses,
 UUIDs or recognizable credentials are dropped. Provider extras and error
 strings stay local. Plaintext is capped at 400 KiB.
 
-The newest fetch time wins within a matching provider and account. A local
-copy wins a tie and device UUID breaks remaining ties. Publishing an
-unchanged set is a no-op. A timestamp alone does not trigger publication.
+The newest fetch time wins within a matching provider and account. The
+lexically lower device UUID breaks ties at wire-second resolution. A
+new fetch time is a change even if the percentages are unchanged.
 Ordinary updates wait at least 60 seconds since publication. Removed
 accounts bypass that wait. Disabling quota publishing deletes its record.
+
+## `quota-forecast`
+
+Kind `quota_forecast_lane`. Each writer owns at most 256 live records.
+The identifier is the unpadded base64url SHA-256 of the v2 length-prefixed
+provider, quota account HMAC and bucket ID. The separate collection allows
+older clients to keep reading the single-record `quota` collection.
+It uses the existing quota scope for publication, reads, status and removal.
+Accounts without a portable provider ID or email do not publish lanes.
+
+| Field | Shape |
+| --- | --- |
+| `provider`, `account`, `bucket` | Same provider, account HMAC and bucket ID as `quota` |
+| `points` | Rows of sampled time, used ppm, reported reset time or 0, window seconds or 0 |
+| `cycles` | Rows of observed end, start or 0, first and last read times, completion time, peak ppm, window seconds or 0, and the last advertised reset time |
+
+Writers send only changed lanes, up to eight per commit, and tombstone
+removed lanes. Disabling quota sync also resets the writer's forecast
+collection. Each lane is capped at 48 KiB, 577 point rows and 64 completed
+cycles. Sample slots are UTC and use the fill timeline's window classes.
+Retain 2 days at 5-minute density for windows up to 6 hours, 21 days at
+hourly density for windows up to 8 days, 90 days at 6-hour density for
+windows up to 45 days, and 112 days at daily density for other windows.
+Cutoffs are aligned to UTC midnight. Cycles retain up to 112 previous UTC
+days and the current day, within the row cap. Local retention can shorten
+what a writer has available.
+
+Readers cap record sizes and counts, reject invalid percentages, dates
+and durations, and discard future sample and completion times. The latest
+read wins a slot, with a stable value tie-breaker. An overlapping
+completion from the same advertised window is one cycle. Longer observed
+coverage, then peak usage and stable value order choose its representative.
+Merged evidence is cached by verified collection revisions, membership
+and local input. Only a matching quota account and bucket can use a lane.
+
+Shared forecasts use the selected snapshot's fetch time and a UTC calendar.
+They expire at the existing reset boundary, including the surface's existing
+grace policy. When the usage scope is also enabled, both activity inputs
+come from the Usage page's deduplicated all-device detail slots over 30 UTC
+days, cached by ledger revision and UTC day. Folded daily rollups lack the
+timestamps needed by that projection. Disabling quota sync restores the
+local snapshot, sampling, cycles, activity and calendar.
 
 ## `session`
 

@@ -92,7 +92,7 @@ struct SyncRecord: Sendable {
         return try Self.validatePayload(SyncJSON.parse(raw), collection: scope.collection, deleted: deleted)
     }
 
-    static func known(_ collection: String) -> Bool { ["device", "usage", "quota", "session", "transcript", "request", SyncLibraryRecords.collection].contains(collection) }
+    static func known(_ collection: String) -> Bool { ["device", "usage", "quota", SyncQuotaForecast.collection, "session", "transcript", "request", SyncLibraryRecords.collection].contains(collection) }
 
     private static func validatePayload(_ value: SyncJSON, collection: String, deleted: Bool) throws -> SyncJSON? {
         if deleted {
@@ -103,6 +103,8 @@ struct SyncRecord: Sendable {
         case "device": return try SyncUsage.validateDevice(value)
         case "usage": return try SyncUsage.validatePayload(value)
         case "quota": return value["kind"] == .string("quota_snapshot") && value["schema"] == .int(1) ? value : nil
+        case SyncQuotaForecast.collection:
+            return value["kind"] == .string("quota_forecast_lane") && value["schema"] == .int(1) ? value : nil
         case "session": return value["kind"] == .string("session_block") && value["schema"] == .int(1) ? value : nil
         case "transcript":
             return value["schema"] == .int(1) && value["kind"] == .string("transcript") ? value : nil

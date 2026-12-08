@@ -528,9 +528,10 @@ public actor SyncStore {
         return heads
     }
 
-    func visible(owner: String, collection: String) throws -> [SyncJSON] {
-        try db().all("SELECT payload FROM records WHERE phase=? AND collection=? AND owner=? AND payload IS NOT NULL",
-                     [.int(Phase.visible.rawValue), .text(collection), .text(owner)]).compactMap {
+    func visible(owner: String, collection: String, limit: Int = -1, maximumPayloadBytes: Int = Int.max) throws -> [SyncJSON] {
+        try db().all("SELECT payload FROM records WHERE phase=? AND collection=? AND owner=? AND payload IS NOT NULL AND LENGTH(payload)<=? LIMIT ?",
+                     [.int(Phase.visible.rawValue), .text(collection), .text(owner),
+                      .int(Int64(maximumPayloadBytes)), .int(Int64(limit))]).compactMap {
             guard let data = $0[0].bytes else { return nil }
             let value = try SyncJSON.parse(data)
             return value == .object([:]) ? nil : value

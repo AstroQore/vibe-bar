@@ -237,7 +237,9 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         // resolver that reads those inputs — see
         // `MenuBarStripResolver.inputPublishers`, which the Settings preview
         // subscribes to as well.
-        let renderTriggers = MenuBarStripResolver.inputPublishers(environment: environment)
+        let syncQuotaChanges = environment.quotaService.$deviceSyncQuotaRevision
+            .map { _ in () }.eraseToAnyPublisher()
+        let renderTriggers = MenuBarStripResolver.inputPublishers(environment: environment) + [syncQuotaChanges]
         Publishers.MergeMany(renderTriggers)
             .throttle(for: .milliseconds(120), scheduler: RunLoop.main, latest: true)
             .sink { [weak self] _ in self?.renderMenuBar() }
