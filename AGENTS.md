@@ -708,10 +708,15 @@ for the fields and exact limits.
 The inbound projection lives in the sync database under `sync/` and advances
 only to verified visible heads. It maintains separate event, winner and
 15-minute dashboard data. The local ledger `usage_events.sqlite3` stores
-local usage. Revocation keeps the last visible history. The index persists
-prices when records arrive or active pricing content changes. This Mac's ledger
-wins for a matching native usage ID. Without a native ID, copies count on
-each reporting device.
+local usage. Revocation keeps the last visible history. A verified usage
+coverage record selects the shared projection for all-device reads, which
+includes the local device's published records. Deduplicate portable IDs
+with the same protocol ordering on every reader and use the winning
+writer's reported or estimated cost. Local and peer prices stay in their
+own databases. Folded civil-day history contributes by default after
+subtracting that writer's archived detail. The per-device history
+preference omits those residuals. See
+[Device Sync collections](docs/device-sync-collections.md).
 
 `DeviceSyncModeling` is the typed presentation and operation contract.
 `DeviceSyncModel` is the App's observable implementation and its demo
@@ -757,10 +762,10 @@ Usage reader scope:
 | Shared quota forecast activity | Deduplicated all-device detail in UTC when usage sync is enabled. |
 | `AppEnvironment` capacity and shared-quota product estimates, `quotaWindowUsage` | Local ledger only, because account attribution is to this Mac's subscription accounts. |
 | `CostUsageService` ingestion, model-history backfill, repricing, retention and Claude request reconciliation | Local ledger only, to maintain locally derived scan data. |
-| Popover token headline and cost snapshot | Start with the local ledger or local cost cache, then add selected sync devices and eligible legacy Probe contributions. |
+| Popover token headline and cost snapshot | Use the cached verified sync projection when available. This Mac keeps the local ledger and cost history. |
 | `cost.snapshot`, `cost.history` | All synchronized devices by default, with an optional device filter. |
 | `EInkUsageSource` and E-ink cost fallback | The E-ink publication scope excludes v2 device data. |
-| `SyncUsagePublisher`, local identity projection, `DeviceSyncUsageService` device totals | Publish and derive native IDs from local detail. Per-device totals use the deduplicated projection. |
+| `SyncUsagePublisher`, local identity projection, `DeviceSyncUsageService` device totals | Publish local detail and folded history. With coverage, per-device totals use the shared projection. |
 
 Library synchronization publishes each device's own `library` records.
 `DeviceSyncLibraryService` exposes typed scope states, candidates, file

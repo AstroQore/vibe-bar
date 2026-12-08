@@ -5,6 +5,7 @@ public struct DeviceSyncPreferences: Codable, Equatable, Sendable {
 
     public var excludedDirectories: [String]
     public var excludedCostDevices: Set<String>
+    public var excludedLegacyDevices: Set<String>
     public var syncUsage: Bool
     public var syncQuota: Bool
     public var syncSessions: Bool
@@ -15,9 +16,10 @@ public struct DeviceSyncPreferences: Codable, Equatable, Sendable {
 
     public init(excludedDirectories: [String] = [], excludedCostDevices: Set<String> = [], syncQuota: Bool = true, syncSessions: Bool = true,
                 shareTranscripts: Bool = false, prepushTranscripts: Bool = false,
-                syncUsage: Bool = true, additionalRanges: [String: Bool] = [:], library: DeviceSyncLibraryPreferences = .init()) {
+                syncUsage: Bool = true, excludedLegacyDevices: Set<String> = [], additionalRanges: [String: Bool] = [:], library: DeviceSyncLibraryPreferences = .init()) {
         self.excludedDirectories = excludedDirectories
         self.excludedCostDevices = excludedCostDevices
+        self.excludedLegacyDevices = excludedLegacyDevices
         self.syncUsage = syncUsage
         self.syncQuota = syncQuota
         self.syncSessions = syncSessions
@@ -29,7 +31,7 @@ public struct DeviceSyncPreferences: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case excludedDirectories, excludedCostDevices, syncUsage, syncQuota, syncSessions, shareTranscripts, prepushTranscripts
-        case additionalRanges, library
+        case additionalRanges, library, excludedLegacyDevices
     }
 
     public init(from decoder: Decoder) throws {
@@ -43,12 +45,14 @@ public struct DeviceSyncPreferences: Codable, Equatable, Sendable {
         additionalRanges = try values.decodeIfPresent([String: Bool].self, forKey: .additionalRanges) ?? [:]
         syncQuota = try values.decodeIfPresent(Bool.self, forKey: .syncQuota) ?? true
         excludedCostDevices = Set(try values.decodeIfPresent([String].self, forKey: .excludedCostDevices) ?? [])
+        excludedLegacyDevices = Set(try values.decodeIfPresent([String].self, forKey: .excludedLegacyDevices) ?? [])
     }
 
     public func encode(to encoder: Encoder) throws {
         var values = encoder.container(keyedBy: CodingKeys.self)
         try values.encode(excludedDirectories, forKey: .excludedDirectories)
         try values.encode(excludedCostDevices.sorted(), forKey: .excludedCostDevices)
+        try values.encode(excludedLegacyDevices.sorted(), forKey: .excludedLegacyDevices)
         try values.encode(library, forKey: .library)
         try values.encode(syncUsage, forKey: .syncUsage)
         try values.encode(additionalRanges, forKey: .additionalRanges)

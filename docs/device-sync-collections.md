@@ -158,6 +158,68 @@ tombstones consumed or expired requests, and the responder tombstones
 expired replies. Blocking calls wait at most 20 seconds and reuse the
 same outstanding request until it resolves or expires.
 
+## `usage`
+
+The v2 `usage_hour` ID and native identity rules follow protocol §12. A
+writer publishes UTC hours, retains verified detail for up to 400 days,
+and adds the following optional event fields. Prices are integer USD
+micros. A reported `cost` takes priority over an estimate.
+
+| Field | Shape |
+| --- | --- |
+| `est` | Object with `micros` (integer from 0 to 10,000,000,000, or null) and `revision` (bounded pricing revision identifier), or null |
+| `source_day` | Original ledger civil date, `YYYY-MM-DD`. Used only to reconcile folded history with the writer's own archived detail |
+| `basis` | Optional original fold price in micros or null when revising an archived estimate |
+
+The writer publishes its accounted estimates and changes affected live
+hours through the ledger's change journal. Archived prices are updated by
+the writer in bounded batches when its pricing revision changes. Readers
+never price a peer's events with their catalog. Older records without
+either price and records with an invalid estimate contribute tokens and
+an unpriced request. An invalid reported cost discards the event.
+Incoming prices are confined to the sync projection.
+
+`usage_legacy` has identifier `legacy/<harness>/<YYYY-MM-DD>`. The counts
+and optional cost in `totals` are compatible with §12. The optional
+`models` array carries rows in the order model, requests, fresh input,
+output, cache reads, cache writes, one-hour cache writes, USD micros,
+unpriced requests and failed requests. Local ledger rollups supply values
+and any available model dimension. A historical cost snapshot can fill
+an older tool/day with no ledger data. It sets `tool_total: true`, uses an
+unknown model and carries no request count or token breakdown. The
+residual subtracts the total tokens of the writer's retained detail
+for that tool and civil day across its harnesses. Only whole civil days are available for folded history.
+
+Readers subtract the writer's overlapping retained detail from its
+day and model total, using the source day and fold price even if another
+device won the native identity. Subtraction is bounded below by zero.
+Already folded prices without request-level evidence retain the amount
+the owner recorded. A log copied to another device can count twice if
+either copy has lost its identity or never carried one. Use the
+per-device history switch to omit that device's identity-less daily
+history while keeping its request detail. Identical scope settings are
+required for cross-device comparisons.
+
+An authenticated `usage_coverage` record with ID `coverage/usage` marks
+the upgraded publication after the writer's initial backfill is ready.
+The reader then includes its own verified publication in the sync
+projection just like a peer's. Eligible native IDs use the protocol
+rank, parser version, device ID, identifier and event position.
+Unacknowledged local writes can still be seen under This Mac. The
+`local` selector reads the local ledger or local cost history. Workspace
+device IDs select the common projection. The older local-first reading
+path remains available until this Mac has a verified coverage record.
+
+All-device totals use the same verified facts in the Overview, Devices,
+Usage and MCP usage and cost readers. Legacy Probe mirrors in the group
+follow the replacement boundary. Independent Probe and account-wide
+sources remain outside that group's total. Request timestamps are
+bucketed in the viewer's calendar for every owner, including across
+daylight saving changes. Folded history keeps its original civil-date
+label because its event times no longer exist. Today, yesterday, 7 days
+and 30 days compare exactly at the same instant, verified heads, viewer
+time zone and device selections.
+
 ## Range status and aggregation
 
 The presentation exposes enabled ranges and their last verified receipt,
@@ -167,11 +229,11 @@ schedule and typed error. New ranges can be identified by strings through
 live inside the existing `deviceSync` top-level settings object under the
 shared settings writer contract.
 
-`CostUsageService.deviceSyncOverview` returns the same cached total
-as the existing cost overview and splits its included inputs using the
-same aggregation machinery. The device split keeps the current Mac,
-deduplicated sync peers and the legacy Probe contribution distinct.
-Usage source-hour tracking starts lazily for an enrolled, active
-publisher. A first pass or a directory-policy change still checks the
-whole retained detail window. Ordinary changes revisit only affected UTC
-hours. The hour journal is connection-local and a restart rebuilds it.
+The usage index advances by verified head and caches derived cost snapshots
+by projection revision and viewer day. The shared Overview and MCP cost
+readers use those snapshots, including their day series and independent
+token and cost peaks. Usage summaries and per-device cards read the
+same winners and daily residuals. Projection work runs outside the main
+actor. Feed verification decodes staged records in bounded batches
+inside the existing atomic transaction. The publication hour journal is
+connection-local and a restart rebuilds it.

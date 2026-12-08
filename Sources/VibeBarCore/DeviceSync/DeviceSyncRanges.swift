@@ -47,11 +47,13 @@ public struct DeviceSyncCostOverview: Equatable, Sendable {
     public let total: CostTotals
     public let byDevice: [String: CostTotals]
     public let legacyProbes: CostTotals
+    public let local: CostTotals?
 
-    public init(total: CostTotals, byDevice: [String: CostTotals], legacyProbes: CostTotals = .empty) {
+    public init(total: CostTotals, byDevice: [String: CostTotals], legacyProbes: CostTotals = .empty, local: CostTotals? = nil) {
         self.total = total
         self.byDevice = byDevice
         self.legacyProbes = legacyProbes
+        self.local = local
     }
 }
 

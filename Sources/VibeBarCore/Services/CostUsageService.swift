@@ -57,6 +57,8 @@ public final class CostUsageService: ObservableObject {
     private var directRemoteSnapshots: [ToolType: CostSnapshot] = [:]
     private var remoteSnapshots: [ToolType: CostSnapshot] = [:]
     private var syncedSnapshots: [String: [ToolType: CostSnapshot]] = [:]
+    private var publishedDeviceTotal: [ToolType: CostSnapshot]?
+    public var hasPublishedDeviceUsage: Bool { publishedDeviceTotal != nil }
     private let deviceLocalAggregation = CostAggregationCache()
     private let deviceProbeAggregation = CostAggregationCache()
     private var syncedDeviceAggregations: [String: CostAggregationCache] = [:]
@@ -144,6 +146,9 @@ public final class CostUsageService: ObservableObject {
         guard !costDataSettingsProvider().privacyModeEnabled else { return .init(total: .empty, byDevice: [:]) }
         if mockProvider() { return .init(total: totals(of: tools), byDevice: [:]) }
         var devices = syncedDeviceAggregations.mapValues { $0.totals(of: tools) }
+        if hasPublishedDeviceUsage {
+            return .init(total: totals(of: tools), byDevice: devices, local: deviceLocalAggregation.totals(of: tools))
+        }
         devices[localDeviceID ?? UsageDeviceSelection.localIdentifier] = deviceLocalAggregation.totals(of: tools)
         return .init(total: totals(of: tools), byDevice: devices, legacyProbes: deviceProbeAggregation.totals(of: tools))
     }
@@ -176,8 +181,11 @@ public final class CostUsageService: ObservableObject {
     }
 
     public func setRemoteSnapshots(_ probes: [ToolType: CostSnapshot],
-                                   synced: [String: [ToolType: CostSnapshot]], excluding: Set<String>) {
-        guard remoteSnapshots != probes || syncedSnapshots != synced || excludedSyncDevices != excluding else { return }
+                                   synced: [String: [ToolType: CostSnapshot]], excluding: Set<String>,
+                                   publishedTotal: [ToolType: CostSnapshot]? = nil) {
+        guard remoteSnapshots != probes || syncedSnapshots != synced || excludedSyncDevices != excluding
+                || publishedDeviceTotal != publishedTotal else { return }
+        publishedDeviceTotal = publishedTotal
         remoteSnapshots = probes
         syncedSnapshots = synced
         excludedSyncDevices = excluding
@@ -188,6 +196,15 @@ public final class CostUsageService: ObservableObject {
                                      localID: String?, now: Date = Date()) -> CostSnapshot? {
         guard !costDataSettingsProvider().privacyModeEnabled else { return nil }
         if mockProvider() { return snapshot(for: tool) }
+        if hasPublishedDeviceUsage, !devices.usesLocalLedger {
+            if devices == .all { return aggregations.snapshot(for: tool, now: now) }
+            if case let .devices(ids) = devices {
+                let deviceIDs = Set(ids.map { $0 == UsageDeviceSelection.localIdentifier ? localID ?? $0 : $0 })
+                let parts = deviceIDs.sorted().compactMap { syncedSnapshots[$0]?[tool] }
+                if parts.isEmpty { return nil }
+                return CostSnapshotAggregator.combinedSnapshot(tool: tool, snapshots: parts, now: now)
+            }
+        }
         let local: Bool
         let probes: Bool
         let remote: [String: [ToolType: CostSnapshot]]
@@ -448,6 +465,22 @@ public final class CostUsageService: ObservableObject {
                                     devices: UsageDeviceSelection, localID: String?, now: Date = Date()) async -> CostHistory {
         let base = CostHistory(tool: tool, days: [], updatedAt: now)
         guard !costDataSettingsProvider().privacyModeEnabled else { return base }
+        if hasPublishedDeviceUsage, !devices.usesLocalLedger {
+            let snapshot = deviceScopedSnapshot(for: tool, devices: devices, localID: localID, now: now)
+            let calendar = Calendar.current
+            let today = calendar.startOfDay(for: now)
+            let offset: Int? = switch timeframe {
+            case .today: 0
+            case .yesterday: -1
+            case .week: -6
+            case .month: -29
+            case .all: nil
+            }
+            let start = offset.flatMap { calendar.date(byAdding: .day, value: $0, to: today) } ?? .distantPast
+            let end = timeframe == .yesterday ? today : now
+            return CostHistory(tool: tool, days: (snapshot?.dailyHistory ?? []).filter { $0.date >= start && $0.date < end },
+                               updatedAt: snapshot?.updatedAt ?? now)
+        }
         let includeLocal: Bool
         let remote: [String: [ToolType: CostSnapshot]]
         switch devices {
@@ -547,8 +580,9 @@ public final class CostUsageService: ObservableObject {
         })
         let synced = included.flatMap { Array(syncedSnapshots[$0] ?? [:]) }
         if !syncedSnapshots.isEmpty { preSyncAggregations.setSource(base) }
-        remoteAggregations.setSource(synced.isEmpty ? remoteSnapshots : merged(remoteSnapshots, with: synced))
-        snapshots = synced.isEmpty ? base : merged(base, with: synced)
+        remoteAggregations.setSource(hasPublishedDeviceUsage || synced.isEmpty ? remoteSnapshots
+                                     : merged(remoteSnapshots, with: synced))
+        snapshots = publishedDeviceTotal ?? (synced.isEmpty ? base : merged(base, with: synced))
     }
 
     struct PersistedPartition {

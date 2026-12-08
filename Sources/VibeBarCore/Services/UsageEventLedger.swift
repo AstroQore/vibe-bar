@@ -80,6 +80,9 @@ public actor UsageEventLedger: CostUsageEventSink {
     private var contentRevisionValue: UInt64 = 0
     private var syncRevision: UInt64 = 0
     private var trackingSyncHours = false
+    private var repricingForSync = false
+    private var legacyPublication: (revision: Int64, retention: Int64, hours: [Int64: Int64],
+                                    fallback: [CostHistoryStore.SyncDay], records: [SyncMutation])?
     private var syncAttachment: SyncUsageAttachment?
     /// See `optimizeStorage`.
     private var didOptimizeStorage = false
@@ -137,12 +140,13 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// buckets. A filter wider than this is a caller bug, not a chart.
     private static let maximumTrendBuckets = 50_000
 
-    public init(url: URL = VibeBarLocalStore.usageEventsLedgerURL) throws {
+    public init(url: URL = VibeBarLocalStore.usageEventsLedgerURL, timeZone: TimeZone = .current) throws {
         if url == VibeBarLocalStore.usageEventsLedgerURL {
             try VibeBarLocalStore.ensureBaseDirectory()
         }
         var gregorian = Calendar(identifier: .gregorian)
         gregorian.locale = Locale(identifier: "en_US_POSIX")
+        gregorian.timeZone = timeZone
         self.calendar = gregorian
         let formatter = DateFormatter()
         formatter.calendar = gregorian
@@ -165,6 +169,7 @@ public actor UsageEventLedger: CostUsageEventSink {
         sqlite3_busy_timeout(handle, 5_000)
         do {
             try Self.initialize(handle)
+            try ViewerDay.install(on: handle, calendar: gregorian, formatter: formatter)
             database = handle
         } catch {
             sqlite3_close_v2(handle)
@@ -1010,6 +1015,14 @@ public actor UsageEventLedger: CostUsageEventSink {
         if !trackingSyncHours {
             try execute("""
                 CREATE TEMP TABLE IF NOT EXISTS sync_hour_versions (hour INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
+                CREATE TEMP TABLE IF NOT EXISTS sync_legacy_revision (revision INTEGER NOT NULL);
+                INSERT INTO sync_legacy_revision VALUES (0);
+                CREATE TEMP TRIGGER sync_legacy_insert AFTER INSERT ON main.usage_daily_rollups
+                BEGIN UPDATE sync_legacy_revision SET revision=revision+1; END;
+                CREATE TEMP TRIGGER sync_legacy_update AFTER UPDATE ON main.usage_daily_rollups
+                BEGIN UPDATE sync_legacy_revision SET revision=revision+1; END;
+                CREATE TEMP TRIGGER sync_legacy_delete AFTER DELETE ON main.usage_daily_rollups
+                BEGIN UPDATE sync_legacy_revision SET revision=revision+1; END;
                 CREATE TEMP TRIGGER IF NOT EXISTS sync_hour_insert AFTER INSERT ON main.usage_events
                 BEGIN
                     INSERT INTO sync_hour_versions VALUES (NEW.ts - NEW.ts % 3600, 1)
@@ -1028,8 +1041,8 @@ public actor UsageEventLedger: CostUsageEventSink {
                   OR OLD.output IS NOT NEW.output OR OLD.cache_read IS NOT NEW.cache_read
                   OR OLD.cache_creation IS NOT NEW.cache_creation OR OLD.cache_creation_1h IS NOT NEW.cache_creation_1h
                   OR OLD.service_tier IS NOT NEW.service_tier OR OLD.status IS NOT NEW.status
-                  OR (CASE WHEN OLD.cost_source='reported' THEN OLD.cost_micros END)
-                    IS NOT (CASE WHEN NEW.cost_source='reported' THEN NEW.cost_micros END)
+                  OR OLD.cost_source IS NOT NEW.cost_source OR OLD.cost_micros IS NOT NEW.cost_micros
+                  OR OLD.day IS NOT NEW.day
                 BEGIN
                     INSERT INTO sync_hour_versions VALUES (OLD.ts - OLD.ts % 3600, 1)
                     ON CONFLICT(hour) DO UPDATE SET revision=revision+1;
@@ -1054,8 +1067,13 @@ public actor UsageEventLedger: CostUsageEventSink {
             DROP TRIGGER IF EXISTS temp.sync_hour_delete;
             DROP TRIGGER IF EXISTS temp.sync_hour_update;
             DROP TABLE IF EXISTS temp.sync_hour_versions;
+            DROP TRIGGER IF EXISTS temp.sync_legacy_insert;
+            DROP TRIGGER IF EXISTS temp.sync_legacy_update;
+            DROP TRIGGER IF EXISTS temp.sync_legacy_delete;
+            DROP TABLE IF EXISTS temp.sync_legacy_revision;
             """)
         trackingSyncHours = false
+        legacyPublication = nil
     }
 
     func attachSyncedUsage(_ attachment: SyncUsageAttachment?, indexChanged: Bool = false) throws {
@@ -1084,24 +1102,51 @@ public actor UsageEventLedger: CostUsageEventSink {
         try attachSyncedUsage(SyncUsageAttachment(url: url, localDevice: local, devices: peers))
     }
 
+    func usageCalendar() -> Calendar { calendar }
+
+    func publishedUsageRevision() -> UInt64 {
+        syncAttachment?.published == true ? syncRevision : contentRevision()
+    }
+
+    func publishedUsageScope() -> SyncUsageAttachment? {
+        syncAttachment?.published == true ? syncAttachment : nil
+    }
+
     public func usageDeviceIDs(_ selection: UsageDeviceSelection = .all) -> [String] {
-        let peers = selectedPeers(selection)
-        return (includesLocal(selection) ? [syncAttachment?.localDevice ?? UsageDeviceSelection.localIdentifier] : []) + peers
+        (includesLocal(selection) ? [syncAttachment?.localDevice ?? UsageDeviceSelection.localIdentifier] : [])
+            + selectedPeers(selection)
     }
 
     private func includesLocal(_ selection: UsageDeviceSelection) -> Bool {
+        if selection.usesLocalLedger { return true }
+        if syncAttachment?.published == true { return false }
         guard case let .devices(ids) = selection else { return true }
         return ids.contains(UsageDeviceSelection.localIdentifier) ||
             syncAttachment.map { ids.contains($0.localDevice) } == true
     }
 
     private func selectedPeers(_ selection: UsageDeviceSelection) -> [String] {
-        guard let syncAttachment else { return [] }
+        guard let syncAttachment, !selection.usesLocalLedger else { return [] }
+        var devices = syncAttachment.devices
+        if syncAttachment.published { devices.insert(syncAttachment.localDevice) }
         switch selection {
-        case .all: return syncAttachment.devices.sorted()
+        case .all: return devices.subtracting(syncAttachment.excludedDevices).sorted()
         case .local: return []
-        case let .devices(ids): return syncAttachment.devices.intersection(ids).sorted()
+        case var .devices(ids):
+            if ids.contains(UsageDeviceSelection.localIdentifier) { ids.insert(syncAttachment.localDevice) }
+            return devices.intersection(ids).sorted()
         }
+    }
+
+    private func rollupTable(_ selection: UsageDeviceSelection) -> String {
+        let local = includesLocal(selection)
+        guard let syncAttachment, syncAttachment.published else {
+            return local ? "usage_daily_rollups" : "(SELECT * FROM usage_daily_rollups WHERE 0)"
+        }
+        if local { return "usage_daily_rollups" }
+        let devices = Set(selectedPeers(selection)).subtracting(syncAttachment.excludedLegacyDevices)
+        let ids = devices.sorted().map { "'\($0)'" }.joined(separator: ",")
+        return "(SELECT * FROM device_usage.usage_legacy_residual_v2 WHERE device IN (\(ids)))"
     }
 
     // When disabled this returns the literal table name used by the existing
@@ -1119,7 +1164,8 @@ public actor UsageEventLedger: CostUsageEventSink {
         // Device IDs in this set come from a verified roster (canonical UUIDs).
         let peerList = peers.map { "'\($0)'" }.joined(separator: ",")
         let remote = """
-            SELECT -id AS id,\(columns),NULL AS source_key,NULL AS duration_ms,NULL AS first_token_ms,
+            SELECT -id AS id,\(columns.replacingOccurrences(of: "ts,day", with: "ts,viewer_day(ts) AS day")),
+                   NULL AS source_key,NULL AS duration_ms,NULL AS first_token_ms,
                    device AS sync_device,project AS sync_project
               FROM device_usage.usage_remote_events WHERE winner=1 AND device IN (\(peerList))
             """
@@ -2617,6 +2663,9 @@ public actor UsageEventLedger: CostUsageEventSink {
     public func repriceForPricingRevision(
         _ revision: String
     ) async throws -> [PricingRevisionCostChange]? {
+        guard !repricingForSync else { return nil }
+        repricingForSync = true
+        defer { repricingForSync = false }
         // A migration may forget the last revision so every row is priced
         // again under new rules; it has to run before the revision is read.
         try runReingestMigrationsIfNeeded()
@@ -3061,6 +3110,114 @@ public actor UsageEventLedger: CostUsageEventSink {
         return tools
     }
 
+    func syncPricingState() throws -> (ready: Bool, revision: String?) {
+        (ready: !repricingForSync, revision: try scalarText(
+            "SELECT value FROM ledger_meta WHERE key = ?", [.text(Self.pricingRevisionKey)]))
+    }
+
+    func syncDayLabels(_ seconds: [Int64]) -> [String] {
+        seconds.map { dayString(for: Date(timeIntervalSince1970: Double($0))) }
+    }
+
+    /// Daily evidence whose original event identities are unavailable.
+    /// Events outside the wire retention window have the same granularity.
+    func syncLegacyDays(before retention: Int64, fallback: [CostHistoryStore.SyncDay],
+                        hours: [Int64: Int64]) throws -> [SyncMutation] {
+        let legacyRevision = try scalarText("SELECT CAST(revision AS TEXT) FROM temp.sync_legacy_revision", []).flatMap(Int64.init) ?? 0
+        // A raw event may claim a civil day previously supplied only by
+        // snapshot history. Include the adjacent UTC day of that boundary.
+        let lastFallback = fallback.map(\.day).max().flatMap(dayFormatter.date(from:))
+        let cutoff = max(retention, lastFallback.map { Int64($0.timeIntervalSince1970) + 2 * 86_400 } ?? retention)
+        let historicalHours = hours.filter { $0.key < cutoff }
+        if let cached = legacyPublication, cached.revision == legacyRevision, cached.retention == retention,
+           cached.hours == historicalHours, cached.fallback == fallback { return cached.records }
+        let sql = """
+            SELECT day,harness,model,requests,fresh_input,output,cache_read,cache_creation,
+                   cache_creation_1h,cost_micros,unpriced,failed
+              FROM usage_daily_rollups WHERE tool!='cursor' AND harness NOT IN ('cursor','grokBot')
+             UNION ALL
+            SELECT day,COALESCE(harness, \(Self.defaultHarnessCaseSQL())),model,
+                   SUM(\(Self.succeededOrUnknownSQL)),SUM(fresh_input),SUM(output),
+                   SUM(cache_read),SUM(cache_creation),SUM(COALESCE(cache_creation_1h,0)),
+                   COALESCE(SUM(cost_micros),0),
+                   SUM(cost_micros IS NULL AND \(Self.succeededOrUnknownSQL)),
+                   SUM(NOT \(Self.succeededOrUnknownSQL))
+              FROM usage_events WHERE ts<? AND tool!='cursor'
+               AND COALESCE(harness, '') NOT IN ('cursor','grokBot')
+             GROUP BY day,tool,harness,model
+            """
+        var days: [String: [String: [Int64]]] = [:]
+        try forEachDashboardRow(sql, [.integer(retention)]) { row in
+            guard let day = columnText(row, 0), let harness = columnText(row, 1),
+                  Harness(rawValue: harness) != nil, let model = columnText(row, 2),
+                  SyncUsage.validDay(day) else { return }
+            let id = "legacy/\(harness)/\(day)"
+            let key = SyncUsage.validModel(model) ? model : "unknown"
+            var metrics = days[id]?[key] ?? Array(repeating: 0, count: SyncUsage.legacyMetrics.count)
+            for index in metrics.indices {
+                metrics[index] += sqlite3_column_int64(row, Int32(index + 3))
+            }
+            days[id, default: [:]][key] = metrics
+        }
+        var toolTotals: Set<String> = []
+        if !fallback.isEmpty {
+            var represented: [ToolType: Set<String>] = [:]
+            try forEachDashboardRow("""
+                SELECT DISTINCT tool,day FROM usage_daily_rollups
+                UNION SELECT DISTINCT tool,day FROM usage_events
+                """, []) { row in
+                if let tool = columnText(row, 0).flatMap(ToolType.init(rawValue:)), let day = columnText(row, 1) {
+                    represented[tool, default: []].insert(day)
+                }
+            }
+            for row in fallback where represented[row.tool]?.contains(row.day) != true {
+                guard let harness = Harness.defaultHarness(for: row.tool), SyncUsage.validDay(row.day) else { continue }
+                let id = "legacy/\(harness.rawValue)/\(row.day)"
+                days[id] = ["unknown": [0, row.tokens, 0, 0, 0, 0, row.micros, 0, 0]]
+                toolTotals.insert(id)
+            }
+        }
+        let records = days.keys.sorted().map { id in
+            let parts = id.split(separator: "/")
+            return SyncUsage.legacyMutation(id: id, harness: String(parts[1]), day: String(parts[2]),
+                                            models: days[id]!, toolTotal: toolTotals.contains(id))
+        }
+        legacyPublication = (legacyRevision, retention, historicalHours, fallback, records)
+        return records
+    }
+
+    /// SQLite's localtime modifier uses the process zone captured by SQLite.
+    /// This cache uses the ledger's viewer calendar, including DST boundaries.
+    private final class ViewerDay {
+        let calendar: Calendar
+        let formatter: DateFormatter
+        var day: DateInterval?
+        var label = ""
+
+        init(calendar: Calendar, formatter: DateFormatter) {
+            self.calendar = calendar
+            self.formatter = formatter
+        }
+
+        static func install(on database: OpaquePointer, calendar: Calendar, formatter: DateFormatter) throws {
+            let state = Unmanaged.passRetained(ViewerDay(calendar: calendar, formatter: formatter))
+            let result = sqlite3_create_function_v2(database, "viewer_day", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC,
+                state.toOpaque(), { context, _, args in
+                    guard let context, let pointer = sqlite3_user_data(context), let args else { return }
+                    let state = Unmanaged<ViewerDay>.fromOpaque(pointer).takeUnretainedValue()
+                    let date = Date(timeIntervalSince1970: Double(sqlite3_value_int64(args[0])))
+                    if state.day.map({ date >= $0.start && date < $0.end }) != true {
+                        state.day = state.calendar.dateInterval(of: .day, for: date)
+                        state.label = state.formatter.string(from: date)
+                    }
+                    sqlite3_result_text(context, state.label, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+                }, nil, nil, { pointer in
+                    if let pointer { Unmanaged<ViewerDay>.fromOpaque(pointer).release() }
+                })
+            guard result == SQLITE_OK else { throw UsageLedgerError.statement }
+        }
+    }
+
     // MARK: - Queries
 
     /// Headline totals over `filter`, stitched across the detail/rollup
@@ -3107,7 +3264,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                        COALESCE(SUM(output), 0), COALESCE(SUM(cache_read), 0),
                        COALESCE(SUM(cache_creation), 0), COALESCE(SUM(cost_micros), 0),
                        COALESCE(SUM(unpriced), 0)
-                  FROM usage_daily_rollups WHERE \(rollup.sql)
+                  FROM \(rollupTable(filter.devices)) WHERE \(rollup.sql)
                 """
             )
             defer { sqlite3_finalize(statement) }
@@ -3142,7 +3299,7 @@ public actor UsageEventLedger: CostUsageEventSink {
         var foldedFilter = filter
         foldedFilter.statuses = nil
         if wantsFailed, let folded = rollupPredicate(foldedFilter, keepingFailedOnlyDays: true) {
-            let statement = try prepare("SELECT COALESCE(SUM(failed), 0) FROM usage_daily_rollups WHERE \(folded.sql)")
+            let statement = try prepare("SELECT COALESCE(SUM(failed), 0) FROM \(rollupTable(filter.devices)) WHERE \(folded.sql)")
             defer { sqlite3_finalize(statement) }
             bindAll(folded.bindings, to: statement)
             if sqlite3_step(statement) == SQLITE_ROW {
@@ -3153,7 +3310,7 @@ public actor UsageEventLedger: CostUsageEventSink {
         return UsageSummaryMetrics(
             requests: requests,
             unpricedRequests: unpriced,
-            costMicros: priced > 0 ? cost : nil,
+            costMicros: priced > 0 || cost > 0 ? cost : nil,
             freshInput: freshInput,
             output: output,
             cacheRead: cacheRead,
@@ -3324,7 +3481,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                     SELECT day, tool, COALESCE(SUM(fresh_input), 0), COALESCE(SUM(output), 0),
                            COALESCE(SUM(cache_read), 0), COALESCE(SUM(cache_creation), 0),
                            COALESCE(SUM(cost_micros), 0)
-                      FROM usage_daily_rollups WHERE \(rollup.sql) GROUP BY day, tool
+                      FROM \(rollupTable(filter.devices)) WHERE \(rollup.sql) GROUP BY day, tool
                     """
                 )
                 defer { sqlite3_finalize(statement) }
@@ -3386,6 +3543,13 @@ public actor UsageEventLedger: CostUsageEventSink {
         requested: UsageTrendBucket
     ) throws -> UsageTrendBucket {
         guard requested == .hour || requested == .sixHours else { return requested }
+        if syncAttachment?.published == true, !filter.devices.usesLocalLedger {
+            if let rollup = rollupPredicate(filter),
+               try scalarText("SELECT day FROM \(rollupTable(filter.devices)) WHERE \(rollup.sql) LIMIT 1", rollup.bindings) != nil {
+                return .day
+            }
+            return requested
+        }
         guard includesLocal(filter.devices) else { return .hour }
 
         let selected = Self.floorCheckTools(
@@ -3585,7 +3749,7 @@ public actor UsageEventLedger: CostUsageEventSink {
             SELECT id, ts, tool, harness, model, COALESCE(native_session_id, session_id),
                    fresh_input, output, cache_read, cache_creation, COALESCE(cache_creation_1h, 0),
                    CASE WHEN cost_source = 'reported' THEN cost_micros END, service_tier,
-                   status, project, native_identity, usage_parser_version
+                   status, project, native_identity, usage_parser_version, cost_micros, day
               FROM usage_events
              WHERE ts >= ? AND ts < ?\(keyset)
              ORDER BY ts DESC, id DESC LIMIT ?
@@ -3630,6 +3794,9 @@ public actor UsageEventLedger: CostUsageEventSink {
                 cacheCreation1h: sqlite3_column_int64(statement, 10),
                 reportedCostMicros: sqlite3_column_type(statement, 11) == SQLITE_NULL
                     ? nil : sqlite3_column_int64(statement, 11),
+                accountedCostMicros: sqlite3_column_type(statement, 17) == SQLITE_NULL
+                    ? nil : sqlite3_column_int64(statement, 17),
+                sourceDay: columnText(statement, 18) ?? "",
                 serviceTier: columnText(statement, 12),
                 status: columnText(statement, 13).flatMap(UsageRequestStatus.init(rawValue:)),
                 projectPath: columnText(statement, 14), nativeIdentity: identity,
@@ -3841,7 +4008,7 @@ public actor UsageEventLedger: CostUsageEventSink {
             """
             SELECT model FROM \(detailTable(devices))\(clause) AND \(Self.succeededOrUnknownSQL)
             UNION
-            SELECT model FROM usage_daily_rollups\(clause) \(includesLocal(devices) ? "" : "AND 0 ")AND requests > 0
+            SELECT model FROM \(rollupTable(devices))\(clause) AND requests > 0
             ORDER BY 1
             """
         )
@@ -3972,10 +4139,10 @@ public actor UsageEventLedger: CostUsageEventSink {
             nil
         }
 
-        let rollup = try prepare("SELECT MIN(day) FROM usage_daily_rollups\(clause)")
+        let rollup = try prepare("SELECT MIN(day) FROM \(rollupTable(devices))\(clause)")
         defer { sqlite3_finalize(rollup) }
         bindAll(bindings, to: rollup)
-        let rollupStart: Date? = if includesLocal(devices), sqlite3_step(rollup) == SQLITE_ROW,
+        let rollupStart: Date? = if sqlite3_step(rollup) == SQLITE_ROW,
                                     let raw = columnText(rollup, 0) {
             dayFormatter.date(from: raw)
         } else {
@@ -4043,7 +4210,7 @@ public actor UsageEventLedger: CostUsageEventSink {
             SELECT \(keyList), COALESCE(SUM(requests), 0),
                    COALESCE(SUM(fresh_input + output + cache_read + cache_creation), 0),
                    COALESCE(SUM(cost_micros), 0)
-              FROM usage_daily_rollups WHERE \(rollup.sql) GROUP BY \(keyList)
+              FROM \(rollupTable(filter.devices)) WHERE \(rollup.sql) GROUP BY \(keyList)
             """
         )
         defer { sqlite3_finalize(statement) }
@@ -4125,7 +4292,7 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// does not see that day's rollup — which is correct, because a partial
     /// day cannot be reconstructed from a daily total.
     private func rollupPredicate(_ filter: UsageQueryFilter, keepingFailedOnlyDays: Bool = false) -> Predicate? {
-        guard includesLocal(filter.devices) else { return nil }
+        guard includesLocal(filter.devices) || syncAttachment?.published == true else { return nil }
         // A rollup holds no failed requests; it answers for totals, which
         // never depend on `statuses` (see `detailPredicate`).
         if filter.tools?.isEmpty == true
@@ -4143,7 +4310,10 @@ public actor UsageEventLedger: CostUsageEventSink {
         var clauses = ["day >= ?", "day <= ?"]
         // A day that held only failed requests folds to a row of no
         // requests; it is in no total, model list or breakdown.
-        if !keepingFailedOnlyDays { clauses.append("requests > 0") }
+        if !keepingFailedOnlyDays {
+            let legacy = syncAttachment?.published == true && !filter.devices.usesLocalLedger
+            clauses.append(legacy ? "(requests>0 OR cost_micros>0 OR fresh_input+output+cache_read+cache_creation>0)" : "requests > 0")
+        }
         var bindings: [Binding] = [.text(dayString(for: firstFull)), .text(dayString(for: lastFull))]
         if let tools = filter.tools {
             clauses.append("tool IN (\(placeholders(tools.count)))")
@@ -4325,6 +4495,7 @@ extension UsageEventLedger {
         var speed: [DashboardGroupKey: UsageSpeedSamples] = [:]
         let bucketWidth = UsageLedgerDashboardFacts.promptBucketTokens
         let columns = "ts, tool, harness, model, project, fresh_input, output, cache_read, cache_creation, cost_micros, day"
+        let remoteColumns = columns.replacingOccurrences(of: ", day", with: ", viewer_day(ts)")
         func collect(_ statement: OpaquePointer, weighted: Bool) {
             let toolID = interner.id(statement, 1)
             let harnessID = interner.id(statement, 2)
@@ -4443,17 +4614,17 @@ extension UsageEventLedger {
             let remote = "(SELECT * FROM device_usage.usage_remote_events WHERE winner=1 AND device IN (\(peerList)))"
             if firstFull < afterFull {
                 try forEachDashboardRow("""
-                    SELECT \(columns),NULL,NULL,requests,unpriced,max_prompt
+                    SELECT \(remoteColumns),NULL,NULL,requests,unpriced,max_prompt
                     FROM device_usage.usage_remote_slots
                     WHERE \(detail.sql) AND device IN (\(peerList)) AND ts>=? AND ts<?
                     """, detail.bindings + bounds) { collect($0, weighted: true) }
                 try forEachDashboardRow("""
-                    SELECT \(columns),NULL,NULL FROM \(remote)
+                    SELECT \(remoteColumns),NULL,NULL FROM \(remote)
                     WHERE \(detail.sql) AND (ts<? OR ts>=?)
                     """, detail.bindings + bounds) { collect($0, weighted: false) }
             } else {
                 try forEachDashboardRow("""
-                    SELECT \(columns),NULL,NULL FROM \(remote) WHERE \(detail.sql)
+                    SELECT \(remoteColumns),NULL,NULL FROM \(remote) WHERE \(detail.sql)
                     """, detail.bindings) { collect($0, weighted: false) }
             }
         }
@@ -4477,7 +4648,7 @@ extension UsageEventLedger {
                        COALESCE(SUM(fresh_input), 0), COALESCE(SUM(output), 0),
                        COALESCE(SUM(cache_read), 0), COALESCE(SUM(cache_creation), 0),
                        COALESCE(SUM(cost_micros), 0), COALESCE(SUM(unpriced), 0)
-                  FROM usage_daily_rollups WHERE \(rollup.sql)
+                  FROM \(rollupTable(filter.devices)) WHERE \(rollup.sql)
                  GROUP BY 1, 2, 3
                 """,
                 rollup.bindings
@@ -4501,7 +4672,7 @@ extension UsageEventLedger {
                 """
                 SELECT model, tool, harness, COALESCE(SUM(requests), 0), COALESCE(SUM(\(tokensSQL)), 0),
                        COALESCE(SUM(cost_micros), 0), COALESCE(SUM(unpriced), 0)
-                  FROM usage_daily_rollups WHERE \(rollup.sql)
+                  FROM \(rollupTable(filter.devices)) WHERE \(rollup.sql)
                  GROUP BY 1, 2, 3
                 """,
                 rollup.bindings
@@ -4532,7 +4703,7 @@ extension UsageEventLedger {
         if projectScope == nil, let folded = rollupPredicate(foldedFilter, keepingFailedOnlyDays: true) {
             try forEachDashboardRow(
                 """
-                SELECT tool, harness, COALESCE(SUM(failed), 0) FROM usage_daily_rollups
+                SELECT tool, harness, COALESCE(SUM(failed), 0) FROM \(rollupTable(filter.devices))
                  WHERE \(folded.sql) AND failed > 0 GROUP BY 1, 2
                 """,
                 folded.bindings

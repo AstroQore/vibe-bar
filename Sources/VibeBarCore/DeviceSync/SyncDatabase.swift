@@ -71,7 +71,7 @@ final class SyncDatabase {
         return result
     }
 
-    private func rows(_ sql: String, _ values: [Value], receive: ([Value]) -> Void) throws {
+    func rows(_ sql: String, _ values: [Value], receive: ([Value]) throws -> Void) throws {
         var opened: OpaquePointer?
         let status = sqlite3_prepare_v2(handle, sql, -1, &opened, nil)
         guard status == SQLITE_OK, let statement = opened else {
@@ -111,7 +111,7 @@ final class SyncDatabase {
                     default: return .null
                     }
                 }
-                receive(columns)
+                try receive(columns)
             default: throw SyncStoreError.sqlite(status)
             }
         }

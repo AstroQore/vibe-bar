@@ -62,7 +62,7 @@ public actor SyncStore {
         }
         // SQLite inherits the database mode when it creates WAL sidecars.
         try db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA secure_delete=ON")
-        try db.exec(Self.usageIndexSchema)
+        try Self.prepareUsageIndex(db)
         try db.exec(Self.sessionIndexSchema)
         try db.exec(Self.transcriptIndexSchema)
         try db.exec(Self.rangeTimeSchema)
@@ -223,6 +223,8 @@ public actor SyncStore {
                 DELETE FROM sync_range_times;
                 DELETE FROM usage_remote_events;
                 DELETE FROM usage_remote_slots;
+                DELETE FROM usage_legacy;
+                DELETE FROM usage_coverage;
                 DELETE FROM usage_local_ids;
                 DELETE FROM usage_replacements;
                 """)
@@ -421,30 +423,43 @@ public actor SyncStore {
                 """, staged + [.int(head.number)])
             try syncRequire(tooNew.isEmpty, "record_head")
             let generation = pin.latest?.collections[scope.collection]?.count ?? 0
-            // The head index also satisfies this range predicate. Force the
-            // partial index so validation visits only records in this delta.
-            let changed = try db.all("""
-                SELECT body,bucket,key FROM records INDEXED BY staged_pending_digest
-                WHERE phase=? AND collection=? AND owner=? AND dirty=2 AND head>=?
-                """, staged + [.int(head.base)])
-            let records = try changed.map { row in
-                let record = try SyncRecord(SyncJSON.parse(row[0].bytes!))
-                try syncRequire(record.generation <= generation, "unknown_generation")
-                return (record, row[1], row[2])
-            }
             try calculated.verify(head)
             if scope.collection == "device" { try syncRequire(head.count <= 1, "device_record_count") }
             if scope.collection == "quota" { try syncRequire(head.count <= 1, "quota_record_count") }
-            var decodedBytes = 0
-            let decoded = try records.map { record, bucket, key in
-                let payload = try decode(record)?.encoded()
-                decodedBytes += payload?.count ?? 0
-                if ["session", "transcript", "request", "quota"].contains(scope.collection) {
-                    try syncRequire(decodedBytes <= 96 * 1024 * 1024, "collection_batch_size")
+            // The feed transaction can span many pages. Decode a bounded
+            // batch into staged rows and roll all validation writes back on
+            // error, including a key that only becomes unavailable midway.
+            try db.run("SAVEPOINT decode_sync_delta")
+            do {
+                var decodedBytes = 0
+                while true {
+                    try Task.checkCancellation()
+                    let changed = try db.all("""
+                        SELECT body,bucket,key FROM records INDEXED BY staged_pending_digest
+                        WHERE phase=? AND collection=? AND owner=? AND dirty=2 AND head>=?
+                        LIMIT 8
+                        """, staged + [.int(head.base)])
+                    if changed.isEmpty { break }
+                    for row in changed {
+                        let record = try SyncRecord(SyncJSON.parse(row[0].bytes!))
+                        try syncRequire(record.generation <= generation, "unknown_generation")
+                        let payload = try decode(record)?.encoded()
+                        decodedBytes += payload?.count ?? 0
+                        if ["session", "transcript", "request", "quota"].contains(scope.collection) {
+                            try syncRequire(decodedBytes <= 96 * 1024 * 1024, "collection_batch_size")
+                        }
+                        try db.run("""
+                            UPDATE records SET payload=?,dirty=1
+                            WHERE phase=? AND collection=? AND owner=? AND bucket=? AND key=?
+                            """, [payload.map(Value.bytes) ?? .null] + staged + [row[1], row[2]])
+                    }
                 }
-                return (payload, bucket, key)
+                try db.run("RELEASE decode_sync_delta")
+            } catch {
+                try db.run("ROLLBACK TO decode_sync_delta")
+                try db.run("RELEASE decode_sync_delta")
+                throw error
             }
-
             for i in dirty {
                 try db.run("INSERT OR REPLACE INTO buckets VALUES (?,?,?,?,?,?)",
                            staged + [.int(Int64(i)), .bytes(calculated.hashes[i]), .int(Int64(calculated.counts[i]))])
@@ -452,10 +467,6 @@ public actor SyncStore {
             if head.base > 0 {
                 try db.run("DELETE FROM records WHERE phase=? AND collection=? AND owner=? AND head<?",
                            staged + [.int(head.base)])
-            }
-            for (payload, bucket, key) in decoded {
-                try db.run("UPDATE records SET payload=?,dirty=1 WHERE phase=? AND collection=? AND owner=? AND bucket=? AND key=?",
-                           [payload.map(Value.bytes) ?? .null] + staged + [bucket, key])
             }
             try db.run("UPDATE streams SET verified=?,state=?,dirty=0 WHERE collection=? AND owner=?",
                        [.bytes(candidate), .text(head.complete ? "current" : "incomplete")] + keys)
@@ -598,12 +609,12 @@ public actor SyncStore {
 
     func usageArchivePart(id: String, key: Data, owner: String) throws -> (SyncRecord, SyncJSON)? {
         let db = try db()
-        guard let own = try db.all("SELECT body FROM usage_published_projects WHERE id=?", [.text(id)]).first?.first?.bytes,
-              let bytes = try db.all("""
+        guard let bytes = try db.all("""
                   SELECT body FROM records WHERE phase=? AND collection='usage' AND owner=? AND bucket=? AND key=?
                   """, [.int(Phase.writer.rawValue), .text(owner), .int(Int64(key.first ?? 0)), .bytes(key)]).first?.first?.bytes
         else { return nil }
-        return try (SyncRecord(SyncJSON.parse(bytes)), SyncJSON.parse(own))
+        let projects = try db.all("SELECT body FROM usage_published_projects WHERE id=?", [.text(id)]).first?.first?.bytes
+        return try (SyncRecord(SyncJSON.parse(bytes)), projects.map(SyncJSON.parse) ?? .object([:]))
     }
 
     func updateLocalUsageProjects(_ changes: [SyncMutation], rules: String?) throws {
@@ -649,7 +660,7 @@ public actor SyncStore {
                         try db.run("UPDATE usage_published SET digest=X'',acknowledged_at=? WHERE id=?",
                                    [.int(at), .text(id)])
                         try Self.writeProjects(db, id: id, projects: nil)
-                    } else if let payload = change["payload"], payload["kind"] == .string("usage_hour") {
+                    } else if let payload = change["payload"], ["usage_hour", "usage_legacy", "usage_coverage"].contains(payload["kind"]?.text ?? "") {
                         let digest = try SyncCrypto.sha(payload.encoded())
                         try db.run("INSERT OR REPLACE INTO usage_published VALUES (?,?,?)",
                                    [.text(id), .bytes(digest), .int(at)])

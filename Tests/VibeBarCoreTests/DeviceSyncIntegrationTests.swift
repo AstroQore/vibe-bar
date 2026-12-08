@@ -223,7 +223,7 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         try await a.publish()
         let receiptState = try await first.usagePublicationState()
         XCTAssertTrue(receiptState.complete)
-        XCTAssertEqual(receiptState.receipts.count, 1)
+        XCTAssertEqual(receiptState.receipts.keys.filter { $0.hasPrefix("-/") }.count, 1)
         try await a.publish()
         let unchanged = try await first.usagePublicationState()
         XCTAssertEqual(unchanged.receipts.mapValues(\.digest), receiptState.receipts.mapValues(\.digest))
@@ -243,7 +243,8 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         let localBefore = try await secondLedger.summary(onlyLocal)
         XCTAssertEqual(localBefore.requests, 0)
 
-        // The same native response on this Mac wins, even if the other Mac reruns its parser.
+        // Before this Mac has published, its local ledger supplies the live fallback.
+        // Once both publish, the negotiated ranking is identical on both readers.
         try await secondLedger.ingest(batch(tokens: 11, revision: 2))
         try await b.mergeVisibleUsage()
         let copied = try await secondLedger.summary(filter)
@@ -251,6 +252,8 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         try await b.publish()
         try await first.pull()
         try await a.mergeVisibleUsage()
+        try await second.pull()
+        try await b.mergeVisibleUsage()
         let firstActivity = try await a.quotaForecastActivity()
         let secondActivity = try await b.quotaForecastActivity()
         XCTAssertEqual(firstActivity, secondActivity)
@@ -259,11 +262,21 @@ final class DeviceSyncIntegrationTests: XCTestCase {
 
         try await secondLedger.ingest(batch(tokens: 19, revision: 3))
         try await b.mergeVisibleUsage()
-        let localCopy = try await secondLedger.summary(filter)
-        let suppressed = try await secondLedger.summary(onlyA)
+        let unpublished = try await secondLedger.summary(filter)
+        let localCopy = try await secondLedger.summary(onlyLocal)
+        XCTAssertEqual(unpublished.realTotalTokens, 15)
         XCTAssertEqual(localCopy.realTotalTokens, 23)
-        XCTAssertEqual(suppressed.requests, 0)
+        try await b.publish()
+        try await first.pull()
+        try await second.pull()
+        try await a.mergeVisibleUsage()
+        try await b.mergeVisibleUsage()
+        let winnerA = try await firstLedger.summary(filter)
+        let winnerB = try await secondLedger.summary(filter)
+        XCTAssertEqual(winnerA, winnerB)
+        XCTAssertEqual(winnerA.realTotalTokens, 23)
         try await secondLedger.eraseAll()
+        try await b.publish()
 
         try await firstLedger.ingest(batch(tokens: 31, revision: 3))
         try await a.publish(preferences: .init(excludedDirectories: ["/example/private"]))
@@ -287,6 +300,12 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         let archive = try await secondLedger.requestPage(onlyA, pageSize: 5)
         XCTAssertEqual(archive.rows.first?.syncedProjectPath, "/example/private/work")
         XCTAssertEqual(archive.rows.first?.totalTokens, 35)
+        let archiveDay = Calendar.current.startOfDay(for: eventTime)
+        let archiveEnd = try XCTUnwrap(Calendar.current.date(byAdding: .day, value: 1, to: archiveDay))
+        let archiveSummary = try await secondLedger.summary(.init(range: .init(start: archiveDay, end: archiveEnd),
+                                                                devices: onlyA.devices))
+        XCTAssertEqual(archiveSummary.realTotalTokens, 35)
+        XCTAssertEqual(archiveSummary.costMicros, 12_000)
         try await a.publish(preferences: .init(excludedDirectories: ["/example/private"]))
         try await second.pull()
         try await b.mergeVisibleUsage()
@@ -294,7 +313,7 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         XCTAssertNil(privateArchive.rows.first?.syncedProjectPath)
         XCTAssertEqual(privateArchive.rows.first?.totalTokens, 35)
         let record = try await first.usagePublicationState()
-        let id = try XCTUnwrap(record.receipts.keys.first)
+        let id = try XCTUnwrap(record.receipts.keys.first { $0.hasPrefix("-/") })
         let original = try await first.usageArchivedPart(id)?.payload
         let part = try XCTUnwrap(original)
         let invalid = try XCTUnwrap(part["events"]?.items?.first)
@@ -323,6 +342,176 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         await b.detach()
         let detached = try await secondLedger.summary(filter)
         XCTAssertEqual(detached, localBefore)
+        await second.stop()
+    }
+
+    func testDeviceTotalsConvergeWithDifferentEstimatesAndFoldedHistory() async throws {
+        let root = try temporaryRoot()
+        let relay = try LocalDeviceSyncRelay(root: root)
+        try relay.start()
+        defer { relay.kill() }
+
+        let first = engine(root, "first", vault: DeviceSyncTestVault())
+        let second = engine(root, "second", vault: DeviceSyncTestVault())
+        let draft = try await first.prepareBootstrap()
+        try await first.bootstrap(draft, credential: relay.provision(draft), origin: relay.origin, recoverySaved: true)
+        let code = try await first.announcePairing()
+        let check = try await second.join(code: code, name: "Other")
+        _ = try await first.approvePairing(code: code, matchingCheck: check)
+        try await second.completeJoin()
+
+        let utc = TimeZone(secondsFromGMT: 0)!
+        let now = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970 / 86_400) * 86_400 + 8 * 3600 + 60)
+        let recent = now.addingTimeInterval(-120)
+        let old = now.addingTimeInterval(-45 * 86_400)
+        func prepare(_ name: String, engine: DeviceSyncEngine, rate: Int64, oldCount: Int) async throws
+            -> (UsageEventLedger, DeviceSyncUsageService) {
+            let home = root.appendingPathComponent(name)
+            let ledger = try UsageEventLedger(url: VibeBarLocalStore.baseDirectory(homeDirectory: home.path)
+                .appendingPathComponent("usage_events.sqlite3"), timeZone: utc)
+            func event(_ time: Date, _ id: String, _ tokens: Int) -> PricedUsageEvent {
+                .init(event: .init(date: time, model: "gpt-5", input: tokens, output: 0, cache: 0,
+                                   harness: .codex, nativeIdentity: .init("response", id)),
+                      costMicros: rate * Int64(tokens))
+            }
+            try await ledger.ingest(.init(tool: .codex, filePath: home.appendingPathComponent("fixture.jsonl").path,
+                mtime: now, size: 1,
+                events: [event(old, name + "-old", oldCount), event(recent, name + "-recent", 11)],
+                usageParserVersion: 1))
+            try await ledger.rollupAndPrune(now: now, retentionDays: 0)
+            return (ledger, DeviceSyncUsageService(ledger: ledger, engine: engine, homeDirectory: home.path, clock: { now }))
+        }
+        let (firstLedger, a) = try await prepare("first", engine: first, rate: 1_000, oldCount: 70)
+        let (secondLedger, b) = try await prepare("second", engine: second, rate: 2_000, oldCount: 210)
+        try await a.publish()
+        try await b.publish()
+        try await first.pull()
+        try await second.pull()
+        try await a.mergeVisibleUsage()
+        try await b.mergeVisibleUsage()
+
+        let lastHour = UsageQueryFilter(range: .init(start: recent.addingTimeInterval(-600), end: now))
+        let firstRecent = try await firstLedger.summary(lastHour)
+        let secondRecent = try await secondLedger.summary(lastHour)
+        XCTAssertEqual(firstRecent, secondRecent)
+        XCTAssertEqual(firstRecent.costMicros, 33_000)
+        XCTAssertEqual(firstRecent.realTotalTokens, 22)
+
+        let lifetime = UsageQueryFilter(range: .init(start: old.addingTimeInterval(-86_400), end: now))
+        let firstTotal = try await firstLedger.summary(lifetime)
+        let secondTotal = try await secondLedger.summary(lifetime)
+        XCTAssertEqual(firstTotal, secondTotal)
+        XCTAssertEqual(firstTotal.costMicros, 523_000)
+        XCTAssertEqual(firstTotal.realTotalTokens, 302)
+
+        let firstCost = try await a.costContribution()
+        let secondCost = try await b.costContribution()
+        let aSnapshot = try XCTUnwrap(firstCost.publishedTotal?[.codex])
+        let bSnapshot = try XCTUnwrap(secondCost.publishedTotal?[.codex])
+        XCTAssertEqual(aSnapshot.dailyHistory, bSnapshot.dailyHistory)
+        XCTAssertEqual(aSnapshot.allTimeCostUSD, 0.523, accuracy: 1e-9)
+        XCTAssertEqual(aSnapshot.allTimeTokens, 302)
+        XCTAssertEqual(aSnapshot.dailyHistory.map(\.totalTokens).max(), 280)
+        XCTAssertEqual(try XCTUnwrap(aSnapshot.dailyHistory.map(\.costUSD).max()), 0.49, accuracy: 1e-9)
+        let calendar = await firstLedger.usageCalendar()
+        let firstOverview = CostAggregationCache(calendar: calendar)
+        let secondOverview = CostAggregationCache(calendar: calendar)
+        firstOverview.setSource(try XCTUnwrap(firstCost.publishedTotal))
+        secondOverview.setSource(try XCTUnwrap(secondCost.publishedTotal))
+        let headline = firstOverview.totals(of: [.codex], now: now)
+        XCTAssertEqual(headline, secondOverview.totals(of: [.codex], now: now))
+        XCTAssertEqual([headline.allTimeTokens, headline.peakDayTokens, headline.todayTokens, headline.yesterdayTokens,
+                        headline.last7DaysTokens, headline.last30DaysTokens], [302, 280, 22, 0, 22, 22])
+        for (actual, expected) in zip([headline.allTimeCostUSD, headline.peakDayCostUSD, headline.todayCostUSD,
+                                      headline.yesterdayCostUSD, headline.last7DaysCostUSD, headline.last30DaysCostUSD],
+                                     [0.523, 0.49, 0.033, 0, 0.033, 0.033]) {
+            XCTAssertEqual(actual, expected, accuracy: 1e-9)
+        }
+        // These requests are today in UTC but yesterday for the UTC-8
+        // viewer. Both owners use that viewer's calendar boundary.
+        let otherZone = try XCTUnwrap(TimeZone(secondsFromGMT: -8 * 3600))
+        let viewerLedger = try UsageEventLedger(url: root.appendingPathComponent("viewer.sqlite3"), timeZone: otherZone)
+        let publishedScope = await firstLedger.publishedUsageScope()
+        let scope = try XCTUnwrap(publishedScope)
+        try await viewerLedger.attachSyncedUsage(scope)
+        let viewerCalendar = await viewerLedger.usageCalendar()
+        let viewerToday = viewerCalendar.startOfDay(for: now)
+        let viewerYesterday = try XCTUnwrap(viewerCalendar.date(byAdding: .day, value: -1, to: viewerToday))
+        let inYesterday = try await viewerLedger.summary(.init(range: .init(start: viewerYesterday, end: viewerToday)))
+        let inToday = try await viewerLedger.summary(.init(range: .init(start: viewerToday, end: now)))
+        XCTAssertEqual(inYesterday.realTotalTokens, 22)
+        XCTAssertEqual(inToday.realTotalTokens, 0)
+        let viewerTrend = try await viewerLedger.trend(.init(range: .init(start: viewerYesterday, end: now)), bucket: .day)
+        XCTAssertEqual(viewerTrend.points.first?.freshInput, 22)
+        let viewerCost = try await first.indexedCostContribution(now: now, calendar: viewerCalendar, scope: scope,
+                                                                excludingMirrorsOf: [])
+        XCTAssertEqual(viewerCost.publishedTotal?[.codex]?.todayTokens, 0)
+        XCTAssertEqual(viewerCost.publishedTotal?[.codex]?.dailyHistory.first(where: {
+            $0.date == viewerYesterday
+        })?.totalTokens, 22)
+
+        let firstDeviceTotals = try await a.deviceTotals()
+        let secondDeviceTotals = try await b.deviceTotals()
+        XCTAssertEqual(firstDeviceTotals, secondDeviceTotals)
+        let firstFacts = try await firstLedger.dashboardFacts(lifetime)
+        let secondFacts = try await secondLedger.dashboardFacts(lifetime)
+        XCTAssertEqual(firstFacts.days.reduce(0) { $0 + $1.tokens.total }, firstTotal.realTotalTokens)
+        XCTAssertEqual(secondFacts.days.reduce(0) { $0 + $1.costMicros }, 523_000)
+        let firstLocal = try await firstLedger.summary(.init(range: lifetime.range, devices: .local))
+        let secondLocal = try await secondLedger.summary(.init(range: lifetime.range, devices: .local))
+        XCTAssertEqual(firstLocal.costMicros, 81_000)
+        XCTAssertEqual(secondLocal.costMicros, 442_000)
+
+        let firstDevices = await first.devices()
+        let firstID = try XCTUnwrap(firstDevices.first(where: \.isLocal)?.id)
+        let preferences = DeviceSyncPreferences(excludedLegacyDevices: [firstID])
+        try await a.mergeVisibleUsage(preferences: preferences)
+        try await b.mergeVisibleUsage(preferences: preferences)
+        let aWithoutHistory = try await firstLedger.summary(lifetime)
+        let bWithoutHistory = try await secondLedger.summary(lifetime)
+        XCTAssertEqual(aWithoutHistory, bWithoutHistory)
+        XCTAssertEqual(aWithoutHistory.realTotalTokens, 232)
+        let filteredCost = try await a.costContribution()
+        XCTAssertEqual(filteredCost.publishedTotal?[.codex]?.allTimeTokens, 232)
+
+        let revised = CostUsageScanCache.ParsedEvent(date: recent, model: "gpt-5", input: 11,
+            output: 0, cache: 0, harness: .codex, nativeIdentity: .init("response", "second-recent"))
+        try await secondLedger.ingest(.init(tool: .codex,
+            filePath: root.appendingPathComponent("second/fixture.jsonl").path,
+            mtime: now.addingTimeInterval(1), size: 2, events: [.init(event: revised, costMicros: 33_000)],
+            usageParserVersion: 1))
+        try await b.publish()
+        try await first.pull()
+        try await second.pull()
+        try await a.mergeVisibleUsage(preferences: preferences)
+        try await b.mergeVisibleUsage(preferences: preferences)
+        let repriceA = try await firstLedger.summary(lastHour)
+        let repriceB = try await secondLedger.summary(lastHour)
+        XCTAssertEqual(repriceA, repriceB)
+        XCTAssertEqual(repriceA.costMicros, 44_000)
+
+        let visible = try await second.visibleRecords(owner: firstID, collection: "usage")
+        let hour = try XCTUnwrap(visible.first { $0["kind"] == .string("usage_hour") })
+        let event = try XCTUnwrap(hour["events"]?.items?.first)
+        let invalid = event.setting("est", .object(["revision": .string("fixture"),
+                                                    "micros": .int(SyncUsage.maximumCost + 1)]))
+        let hourID = try XCTUnwrap(hour["id"]?.text)
+        try await first.submit(collection: "usage", changes: [
+            .init(identifier: hourID, payload: hour.setting("events", .array([invalid])))
+        ])
+        try await first.pull()
+        try await second.pull()
+        try await a.mergeVisibleUsage(preferences: preferences)
+        try await b.mergeVisibleUsage(preferences: preferences)
+        let untrustedA = try await firstLedger.summary(lastHour)
+        let untrustedB = try await secondLedger.summary(lastHour)
+        XCTAssertEqual(untrustedA, untrustedB)
+        XCTAssertEqual(untrustedA.realTotalTokens, 22)
+        XCTAssertEqual(untrustedA.costMicros, 33_000)
+        XCTAssertEqual(untrustedA.unpricedRequests, 1)
+        let stillLocal = try await firstLedger.summary(.init(range: lastHour.range, devices: .local))
+        XCTAssertEqual(stillLocal.costMicros, 11_000)
+        await first.stop()
         await second.stop()
     }
 

@@ -271,6 +271,15 @@ struct DeviceSyncSettingsSection: View {
             // Recovering asks about devices by this identifier.
             .help(device.id)
             Spacer(minLength: 8)
+            if presentation.preferences.syncUsage {
+                Toggle(L10n.Settings.DeviceSync.includeOlderDailyHistory, isOn: Binding(
+                    get: { !presentation.preferences.excludedLegacyDevices.contains(device.id) },
+                    set: { model.setDevice(device.id, includeLegacyHistory: $0) }
+                ))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .font(.caption)
+            }
             // This Mac's is in its own card, right above.
             if !device.isLocal {
                 VStack(alignment: .trailing, spacing: 2) {

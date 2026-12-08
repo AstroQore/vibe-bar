@@ -811,13 +811,19 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         return try await store.visible(owner: owner, collection: collection)
     }
 
-    func indexedCostContribution(now: Date, excludingMirrorsOf probeIDs: Set<String>) async throws -> DeviceSyncCostContribution {
+    func indexedCostContribution(now: Date, calendar: Calendar, scope: SyncUsageAttachment?, excludingMirrorsOf probeIDs: Set<String>) async throws -> DeviceSyncCostContribution {
         guard context?.configuration.phase == .member else { return .empty }
-        return try await store.costContribution(now: now, excludingMirrorsOf: probeIDs)
+        return try await store.costContribution(now: now, calendar: calendar, scope: scope, excludingMirrorsOf: probeIDs)
+    }
+
+    func hasVisibleUsageCoverage() async throws -> Bool {
+        guard let current = context, current.configuration.phase == .member else { return false }
+        let key = try SyncCrypto.binary(.string(SyncCrypto.recordKey(current.identity.recordSecret, SyncUsage.coverageID)), 32)
+        return try await store.hasVisibleUsageCoverage(owner: current.device, key: key)
     }
 
     func indexVisibleUsage(identityBatch: [SyncLocalUsageID]?, floors: [ToolType: Date],
-                           pricingRevision: String?, now: Date) async throws -> (SyncUsageAttachment?, Bool) {
+                           now: Date) async throws -> (SyncUsageAttachment?, Bool) {
         guard let current = context, current.configuration.phase == .member,
               let latest = current.pin?.latest,
               latest.devices[current.device]?.reads("usage") == true else { return (nil, false) }
@@ -825,8 +831,10 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         let peers = Set(devices.keys).subtracting([current.device])
         guard !peers.isEmpty else { return (nil, false) }
         let changed = try await store.updateUsageIndex(local: current.device, devices: devices, identityBatch: identityBatch,
-                                                      floors: floors, pricingRevision: pricingRevision, now: now)
-        return (SyncUsageAttachment(url: await store.databaseURL, localDevice: current.device, devices: peers), changed)
+                                                      floors: floors, now: now)
+        let published = try await store.usesPublishedUsage(local: current.device)
+        return (SyncUsageAttachment(url: await store.databaseURL, localDevice: current.device,
+                                    devices: peers, published: published), changed)
     }
 
     func usagePublicationState() async throws -> SyncUsagePublicationState {
@@ -836,8 +844,13 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             let scope = SyncScope(workspace: current.workspace, collection: "usage", owner: current.device)
             let complete = try await store.head(scope, phase: .writer)?.complete ?? false
             return try await SyncUsagePublicationState(complete: complete, receipts: store.publishedUsage(now: timing.wallSeconds()),
-                                                       rulesDigest: store.metadata("usage_project_rules")?.text)
+                                                       rulesDigest: store.metadata("usage_project_rules")?.text,
+                                                       archivePricing: store.metadata("usage_archive_pricing")?.text)
         }
+    }
+
+    func recordUsageArchivePricing(_ revision: String) async throws {
+        try await store.setMetadata("usage_archive_pricing", .string(revision))
     }
 
     func usageArchivedPart(_ id: String) async throws -> SyncMutation? {

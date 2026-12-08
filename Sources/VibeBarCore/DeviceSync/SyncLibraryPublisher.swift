@@ -66,6 +66,20 @@ struct SyncLibraryPublisher {
     ) async throws -> Set<DeviceSyncLibraryScope> {
         let current = try await engine.libraryWriterRecords(membership)
         var changes: Set<DeviceSyncLibraryScope> = []
+        var pending: [SyncMutation] = []
+        func append(_ mutations: [SyncMutation]) async throws {
+            // Small skills can share an atomic commit with their chunks.
+            // A large archive still publishes all chunks before its manifest.
+            if pending.count + mutations.count > 4 {
+                try await commit(pending, membership)
+                pending.removeAll(keepingCapacity: true)
+            }
+            if mutations.count > 4 {
+                try await commit(mutations, membership)
+            } else {
+                pending.append(contentsOf: mutations)
+            }
+        }
         let active = Set(local.keys.compactMap { item -> String? in
             guard case let .skill(name) = item else { return nil }
             return name
@@ -74,46 +88,50 @@ struct SyncLibraryPublisher {
             guard id.hasPrefix("skill/"), !id.dropFirst(6).contains("/") else { return nil }
             return String(id.dropFirst(6))
         })
-        let partial = Set(current.keys.compactMap { id -> String? in
-            guard id.hasPrefix("skill/"), let slash = id.dropFirst(6).firstIndex(of: "/") else { return nil }
-            return String(id[id.index(id.startIndex, offsetBy: 6)..<slash])
-        })
-        for name in active.union(published).union(partial).sorted() where !enabled.skills || !unavailable.contains(.skills) {
+        var parts: [String: [String]] = [:]
+        for id in current.keys {
+            guard id.hasPrefix("skill/"), let slash = id.dropFirst(6).firstIndex(of: "/") else { continue }
+            let name = String(id[id.index(id.startIndex, offsetBy: 6)..<slash])
+            parts[name, default: []].append(id)
+        }
+        let recordIDs = Set(current.keys)
+        for name in active.union(published).union(parts.keys).sorted() where !enabled.skills || !unavailable.contains(.skills) {
             try Task.checkCancellation()
             let item = DeviceSyncLibraryItemID.skill(name)
             let id = item.identifier
             let old = current[id]
-            let oldParts = current.keys.filter { $0.hasPrefix(id + "/part/") }
+            let oldParts = (parts[name] ?? []).filter { $0.hasPrefix(id + "/part/") }.sorted()
             if enabled.skills, !excluded.contains(name), !blocked.contains(item), let value = local[item] {
                 let count = (value.content.count + SyncLibraryRecords.chunkSize - 1) / SyncLibraryRecords.chunkSize
                 let needed = Set((0..<count).map { SyncLibraryRecords.partID(id, value.version.hash, $0) })
-                if old?["hash"] != .string(value.version.hash) || !needed.isSubset(of: current.keys) {
+                if old?["hash"] != .string(value.version.hash) || !needed.isSubset(of: recordIDs) {
                     let manifest = old?["hash"] == nil ? SyncLibraryValue(value.content) : value
                     let records = SyncLibraryRecords.skill(id, manifest)
-                    try await commit(needed.filter { records[$0] != current[$0] }.sorted().map {
+                    let chunks = needed.filter { records[$0] != current[$0] }.sorted().map {
                         SyncMutation(identifier: $0, payload: records[$0])
-                    }, membership)
-                    try await commit([SyncMutation(identifier: id, payload: records[id])], membership)
+                    }
+                    try await append(chunks + [SyncMutation(identifier: id, payload: records[id])])
                     changes.insert(.skills)
                 }
                 let orphaned = oldParts.filter { !needed.contains($0) }
                 if !orphaned.isEmpty {
-                    try await commit(orphaned.map { SyncMutation(identifier: $0, payload: nil) }, membership)
+                    try await append(orphaned.map { SyncMutation(identifier: $0, payload: nil) })
                     changes.insert(.skills)
                 }
             } else {
                 let removeRecord = !enabled.skills || excluded.contains(name) || blocked.contains(item)
                 let marker = removeRecord ? nil : SyncLibraryRecords.record(id, kind: "skill", fields: ["removed": .bool(true)])
                 if old != nil, old != marker {
-                    try await commit([SyncMutation(identifier: id, payload: marker)], membership)
+                    try await append([SyncMutation(identifier: id, payload: marker)])
                     changes.insert(.skills)
                 }
                 if !oldParts.isEmpty {
-                    try await commit(oldParts.map { SyncMutation(identifier: $0, payload: nil) }, membership)
+                    try await append(oldParts.map { SyncMutation(identifier: $0, payload: nil) })
                     changes.insert(.skills)
                 }
             }
         }
+        try await commit(pending, membership)
         let previousInstructions = current["instructions"]
         let instructions = enabled.instructions && !blocked.contains(.instructions) ? local[.instructions].map { value in
             SyncLibraryRecords.instructions(previousInstructions == nil ? SyncLibraryValue(value.content) : value)

@@ -451,7 +451,7 @@ public struct OverviewDeviceBreakdown: Sendable, Equatable {
                                  platform: .linux, totals: overview.legacyProbes))
         }
         self.entries = entries
-        self.local = localKey.flatMap { overview.byDevice[$0] } ?? .empty
+        self.local = overview.local ?? localKey.flatMap { overview.byDevice[$0] } ?? .empty
         self.remote = entries.filter { !$0.isLocal }.map(\.totals).reduce(.empty, CostTotals.summing)
         self.total = overview.total
     }

@@ -10,6 +10,9 @@ struct SyncUsageAttachment: Sendable, Equatable {
     let url: URL
     let localDevice: String
     let devices: Set<String>
+    var published = false
+    var excludedLegacyDevices: Set<String> = []
+    var excludedDevices: Set<String> = []
 }
 
 extension SyncStore {
@@ -29,7 +32,7 @@ extension SyncStore {
             session_id TEXT, status TEXT, project TEXT, service_tier TEXT,
             fresh_input INTEGER NOT NULL, output INTEGER NOT NULL, cache_read INTEGER NOT NULL,
             cache_creation INTEGER NOT NULL, cache_1h INTEGER NOT NULL, reported_cost INTEGER, cost_micros INTEGER,
-            winner INTEGER NOT NULL
+            winner INTEGER NOT NULL, source_day TEXT, basis_cost INTEGER
         );
         CREATE INDEX IF NOT EXISTS usage_remote_record ON usage_remote_events(device,record_key);
         CREATE INDEX IF NOT EXISTS usage_remote_rank ON usage_remote_events(
@@ -48,10 +51,77 @@ extension SyncStore {
             max_prompt INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS usage_remote_slots_ts ON usage_remote_slots(ts);
+        CREATE TABLE IF NOT EXISTS usage_coverage (device TEXT PRIMARY KEY, record_key BLOB NOT NULL) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS usage_legacy (
+            device TEXT NOT NULL, record_key BLOB NOT NULL, day TEXT NOT NULL, tool TEXT NOT NULL,
+            harness TEXT NOT NULL, model TEXT NOT NULL, requests INTEGER NOT NULL, fresh_input INTEGER NOT NULL,
+            output INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_creation INTEGER NOT NULL,
+            cost_micros INTEGER NOT NULL, unpriced INTEGER NOT NULL, failed INTEGER NOT NULL,
+            tool_total INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(device,record_key,model)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS usage_legacy_day ON usage_legacy(day);
         CREATE TEMP TABLE IF NOT EXISTS usage_slot_dirty (ts INTEGER PRIMARY KEY) WITHOUT ROWID;
         CREATE TEMP TABLE IF NOT EXISTS usage_dirty (id TEXT PRIMARY KEY) WITHOUT ROWID;
         CREATE TEMP TABLE IF NOT EXISTS usage_local_stage (id TEXT PRIMARY KEY, tool TEXT NOT NULL, ts INTEGER NOT NULL) WITHOUT ROWID;
         """
+
+    static func prepareUsageIndex(_ db: SyncDatabase) throws {
+        try db.exec(usageIndexSchema)
+        if try !db.all("PRAGMA table_info(usage_remote_events)").contains(where: { $0[1].text == "source_day" }) {
+            try db.transaction {
+                try db.exec("""
+                    ALTER TABLE usage_remote_events ADD COLUMN source_day TEXT;
+                    ALTER TABLE usage_remote_events ADD COLUMN basis_cost INTEGER;
+                    DELETE FROM usage_remote_events;
+                    DELETE FROM usage_index_heads;
+                    DELETE FROM usage_remote_slots;
+                    """)
+            }
+        }
+        if try !db.all("PRAGMA table_info(usage_legacy)").contains(where: { $0[1].text == "tool_total" }) {
+            try db.run("ALTER TABLE usage_legacy ADD COLUMN tool_total INTEGER NOT NULL DEFAULT 0")
+        }
+        try db.exec("""
+            CREATE INDEX IF NOT EXISTS usage_remote_tool_day ON usage_remote_events(device,source_day,tool);
+            CREATE INDEX IF NOT EXISTS usage_remote_source_day ON usage_remote_events(device,harness,source_day,model);
+            CREATE VIEW IF NOT EXISTS usage_legacy_residual_v2 AS
+            WITH residual AS (
+                SELECT l.device,l.day,l.tool,l.harness,l.model,l.requests=0 AND l.failed=0 AS snapshot_only,
+                       MAX(0,l.requests-COUNT(CASE WHEN COALESCE(e.status,'')!='failed' THEN e.id END)) AS requests,
+                       MAX(0,l.fresh_input-COALESCE(SUM(e.fresh_input + CASE WHEN l.tool_total=1
+                           THEN e.output+e.cache_read+e.cache_creation ELSE 0 END),0)) AS fresh_input,
+                       MAX(0,l.output-COALESCE(SUM(e.output),0)) AS output,
+                       MAX(0,l.cache_read-COALESCE(SUM(e.cache_read),0)) AS cache_read,
+                       MAX(0,l.cache_creation-COALESCE(SUM(e.cache_creation),0)) AS cache_creation,
+                       MAX(0,l.cost_micros-COALESCE(SUM(e.basis_cost),0)) AS cost_micros,
+                       MAX(0,l.unpriced-COUNT(CASE WHEN e.basis_cost IS NULL AND COALESCE(e.status,'')!='failed' THEN e.id END)) AS unpriced,
+                       MAX(0,l.failed-COUNT(CASE WHEN e.status='failed' THEN e.id END)) AS failed
+                FROM usage_legacy l LEFT JOIN usage_remote_events e
+                 ON e.device=l.device AND e.source_day=l.day AND e.via IS NULL
+                AND ((l.tool_total=1 AND e.tool=l.tool) OR
+                     (l.tool_total=0 AND e.harness=l.harness
+                      AND (e.model=l.model OR (l.requests=0 AND l.failed=0))))
+                GROUP BY l.device,l.record_key,l.model
+            )
+            SELECT device,day,tool,harness,model,requests,fresh_input,output,cache_read,cache_creation,
+                   cost_micros,
+                   MIN(requests,unpriced) AS unpriced,failed
+            FROM residual WHERE requests>0 OR failed>0 OR (snapshot_only AND (cost_micros>0 OR fresh_input+output+cache_read+cache_creation>0));
+            """)
+    }
+
+    func hasVisibleUsageCoverage(owner: String, key: Data) throws -> Bool {
+        let row = try db().all("""
+            SELECT payload FROM records WHERE phase=? AND collection='usage' AND owner=? AND bucket=? AND key=?
+            """, [.int(Phase.visible.rawValue), .text(owner), .int(Int64(key.first ?? 0)), .bytes(key)])
+        guard let payload = row.first?.first?.bytes else { return false }
+        return try SyncJSON.parse(payload)["kind"] == .string("usage_coverage")
+    }
+
+    func usesPublishedUsage(local: String) throws -> Bool {
+        try !db().all("SELECT 1 FROM usage_coverage WHERE device=?", [.text(local)]).isEmpty
+    }
 
     private static let slotSize = UsageLedgerDashboardFacts.slotSeconds
     private static let promptSize = UsageLedgerDashboardFacts.promptBucketTokens
@@ -90,15 +160,15 @@ extension SyncStore {
 
     func updateUsageIndex(local: String, devices: [String: SyncDeviceKind],
                           identityBatch: [SyncLocalUsageID]?, floors: [ToolType: Date],
-                          pricingRevision: String?, now: Date) throws -> Bool {
+                          now: Date) throws -> Bool {
         let db = try db()
-        let retention = Int64(now.timeIntervalSince1970) - 400 * 86_400
-        let owners = devices.filter { $0.key != local }
+        let second = Int64(now.timeIntervalSince1970)
+        let retention = second - second % 3600 - 400 * 86_400
         var changed = false
         try db.transaction {
             try db.run("DELETE FROM usage_dirty")
             try db.run("DELETE FROM usage_slot_dirty")
-            for (owner, kind) in owners {
+            for (owner, kind) in devices {
                 try Task.checkCancellation()
                 if try Self.updateRemote(owner: owner, kind: kind, db: db) { changed = true }
             }
@@ -129,7 +199,20 @@ extension SyncStore {
                 try db.run("UPDATE usage_remote_events AS e SET winner=\(Self.eligible) WHERE native_id IS NULL AND via=?", [.text(via)])
             }
 
-            if let identityBatch {
+            let published = try usesPublishedUsage(local: local)
+            let mode = published ? local : ""
+            if try metadata("usage_published_mode")?.text != mode {
+                try db.run("INSERT OR IGNORE INTO usage_dirty SELECT native_id FROM usage_remote_events WHERE native_id IS NOT NULL")
+                try Self.markSlots(db, where: "device=?", [.text(local)])
+                try setMetadata("usage_published_mode", .string(mode))
+                changed = true
+            }
+            try db.run("""
+                UPDATE usage_remote_events AS e SET winner=\(published ? Self.eligible : "0")
+                WHERE device=? AND native_id IS NULL
+                  AND ts/\(Self.slotSize)*\(Self.slotSize) IN (SELECT ts FROM usage_slot_dirty)
+                """, [.text(local)])
+            if !published, let identityBatch {
                 changed = true
                 try Self.replaceLocalIDs(identityBatch, floors: floors, retention: retention, db: db)
             }
@@ -145,15 +228,9 @@ extension SyncStore {
                 try db.run("DELETE FROM usage_remote_events WHERE ts<?", [.int(retention)])
             }
 
-            if let pricingRevision, try metadata("usage_index_pricing") != .string(pricingRevision) {
-                try Self.reprice(db)
-                try Self.markSlots(db, where: "reported_cost IS NULL AND winner=1")
-                try setMetadata("usage_index_pricing", .string(pricingRevision))
-                changed = true
-            }
             if changed {
                 try Self.markSlots(db, where: "native_id IN (SELECT id FROM usage_dirty)")
-                try Self.chooseWinners(db)
+                try Self.chooseWinners(db, unpublishedLocal: published ? nil : local)
             }
             let coldSlots = try metadata("usage_slots_v1") == nil
             if changed || coldSlots {
@@ -164,32 +241,93 @@ extension SyncStore {
         return changed
     }
 
-    func costContribution(now: Date, excludingMirrorsOf probeIDs: Set<String>) throws -> DeviceSyncCostContribution {
+    func costContribution(now: Date, calendar: Calendar, scope: SyncUsageAttachment?,
+                          excludingMirrorsOf probeIDs: Set<String>) throws -> DeviceSyncCostContribution {
         let db = try db()
-        let rows = try db.all("""
-            SELECT device,tool,ts,model,via,COUNT(*),
-                   SUM(fresh_input+output+cache_read+cache_creation),COALESCE(SUM(cost_micros),0)
-            FROM usage_remote_events WHERE winner=1 AND ts<=? AND COALESCE(status,'')!='failed'
-            GROUP BY device,tool,ts,model,via
-            """, [.int(Int64(now.timeIntervalSince1970))])
         var builders: [String: [ToolType: RemoteCostSnapshotBuilder]] = [:]
-        for row in rows {
-            guard let device = row[0].text, let tool = row[1].text.flatMap(ToolType.init(rawValue:)),
-                  let time = row[2].int, row[4].text.map({ !probeIDs.contains($0) }) ?? true,
-                  let count = row[5].int, let tokens = row[6].int, let micros = row[7].int
-            else { continue }
-            builders[device, default: [:]][tool, default: RemoteCostSnapshotBuilder(tool: tool, now: now)].add(
-                occurredAt: Date(timeIntervalSince1970: Double(time)), model: row[3].text,
-                tokens: Int(tokens), costUSD: Double(micros) / 1_000_000, requestCount: Int(count)
-            )
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        let cutoff = Int64(now.timeIntervalSince1970.rounded(.up))
+        let firstToday = Int64(calendar.startOfDay(for: now).timeIntervalSince1970)
+        let slot = Self.slotSize
+        let fullCutoff = cutoff / slot * slot
+
+        func add(_ device: String, _ tool: ToolType, _ date: Date, _ model: String?,
+                 _ count: Int64, _ tokens: Int64, _ micros: Int64, dailyOnly: Bool) {
+            builders[device, default: [:]][tool,
+                default: RemoteCostSnapshotBuilder(tool: tool, now: now, calendar: calendar)].add(
+                    occurredAt: date, model: model, tokens: Int(tokens), costUSD: Double(micros) / 1_000_000,
+                    requestCount: Int(count), dailyOnly: dailyOnly)
+        }
+
+        if let scope {
+            // Complete materialized slots reuse the same winners as the Usage
+            // dashboard. The open edge uses actual request timestamps.
+            try db.rows("""
+                SELECT device,tool,ts,model,SUM(requests),
+                       SUM(fresh_input+output+cache_read+cache_creation),COALESCE(SUM(cost_micros),0)
+                  FROM usage_remote_slots WHERE ts<? GROUP BY device,tool,ts,model
+                UNION ALL
+                SELECT device,tool,ts,model,COUNT(*),
+                       SUM(fresh_input+output+cache_read+cache_creation),COALESCE(SUM(cost_micros),0)
+                  FROM usage_remote_events WHERE winner=1 AND ts>=? AND ts<? AND COALESCE(status,'')!='failed'
+                GROUP BY device,tool,ts,model
+                ORDER BY 1,2,3,4
+                """, [.int(fullCutoff), .int(fullCutoff), .int(cutoff)]) { row in
+                guard let device = row[0].text, let tool = row[1].text.flatMap(ToolType.init(rawValue:)),
+                      let time = row[2].int, let count = row[4].int, let tokens = row[5].int, let micros = row[6].int
+                else { return }
+                add(device, tool, Date(timeIntervalSince1970: Double(time)), row[3].text, count, tokens, micros, dailyOnly: false)
+            }
+            try db.rows("""
+                SELECT device,tool,day,model,requests,fresh_input+output+cache_read+cache_creation,cost_micros
+                  FROM usage_legacy_residual_v2 WHERE requests>0 OR cost_micros>0 OR fresh_input+output+cache_read+cache_creation>0
+                 ORDER BY device,tool,day,model
+                """, []) { row in
+                guard let device = row[0].text, !scope.excludedLegacyDevices.contains(device),
+                      let tool = row[1].text.flatMap(ToolType.init(rawValue:)),
+                      let date = row[2].text.flatMap(formatter.date(from:)),
+                      date.timeIntervalSince1970 < Double(firstToday),
+                      let count = row[4].int, let tokens = row[5].int, let micros = row[6].int else { return }
+                add(device, tool, date, row[3].text, count, tokens, micros, dailyOnly: true)
+            }
+            for device in scope.devices.union([scope.localDevice]) where builders[device] == nil {
+                builders[device] = [:]
+            }
+        } else {
+            let local = try metadata("usage_published_mode")?.text
+            try db.rows("""
+                SELECT device,tool,ts,model,via,COUNT(*),
+                       SUM(fresh_input+output+cache_read+cache_creation),COALESCE(SUM(cost_micros),0)
+                  FROM usage_remote_events WHERE winner=1 AND ts<? AND COALESCE(status,'')!='failed'
+                GROUP BY device,tool,ts,model,via
+                ORDER BY device,tool,ts,model,via
+                """, [.int(cutoff)]) { row in
+                guard let device = row[0].text, device != local, let tool = row[1].text.flatMap(ToolType.init(rawValue:)),
+                      let time = row[2].int, row[4].text.map({ !probeIDs.contains($0) }) ?? true,
+                      let count = row[5].int, let tokens = row[6].int, let micros = row[7].int else { return }
+                add(device, tool, Date(timeIntervalSince1970: Double(time)), row[3].text, count, tokens, micros, dailyOnly: false)
+            }
+        }
+        let snapshots = builders.mapValues { $0.mapValues { $0.snapshot(sourceCount: 1) } }
+        let total = scope.map { scope in
+            let sources = snapshots.keys.sorted().filter { !scope.excludedDevices.contains($0) }
+            let entries = Dictionary(grouping: sources.flatMap { snapshots[$0] ?? [:] }, by: \.key)
+            return entries.mapValues { values in
+                CostSnapshotAggregator.combinedSnapshot(tool: values[0].key, snapshots: values.map(\.value),
+                                                        now: now, calendar: calendar)
+            }
         }
         let replacements = try db.all("SELECT via,ts FROM usage_replacements")
         return DeviceSyncCostContribution(
-            snapshots: builders.mapValues { $0.mapValues { $0.snapshot(sourceCount: 1) } },
+            snapshots: snapshots,
             replacements: Dictionary(uniqueKeysWithValues: replacements.compactMap { row in
                 guard let via = row[0].text, let ts = row[1].int else { return nil }
                 return (via, Date(timeIntervalSince1970: Double(ts)))
-            })
+            }), publishedTotal: total
         )
     }
 
@@ -207,13 +345,14 @@ extension SyncStore {
                 WHERE device=? AND native_id IS NOT NULL
                 """, [ownerValue])
             try db.run("DELETE FROM usage_remote_events WHERE device=?", [ownerValue])
+            try db.run("DELETE FROM usage_legacy WHERE device=?", [ownerValue])
+            try db.run("DELETE FROM usage_coverage WHERE device=?", [ownerValue])
         }
-        let rows = try db.all("""
+        try db.rows("""
             SELECT key,payload FROM records WHERE phase=? AND collection='usage' AND owner=? AND head>?
-            """, [.int(Phase.visible.rawValue), ownerValue, .int(old)])
-        for row in rows {
+            """, [.int(Phase.visible.rawValue), ownerValue, .int(old)]) { row in
             try Task.checkCancellation()
-            guard let key = row[0].bytes else { continue }
+            guard let key = row[0].bytes else { return }
             let binding: [SyncDatabase.Value] = [ownerValue, .bytes(key)]
             try markSlots(db, where: "device=? AND record_key=?", binding)
             try db.run("""
@@ -221,23 +360,34 @@ extension SyncStore {
                 WHERE device=? AND record_key=? AND native_id IS NOT NULL
                 """, binding)
             try db.run("DELETE FROM usage_remote_events WHERE device=? AND record_key=?", binding)
-            guard let payload = row[1].bytes, let stored = try? SyncJSON.parse(payload),
-                  stored["kind"] == .string("usage_hour"), let wireID = stored["id"]?.text,
+            try db.run("DELETE FROM usage_legacy WHERE device=? AND record_key=?", binding)
+            try db.run("DELETE FROM usage_coverage WHERE device=? AND record_key=?", binding)
+            guard let payload = row[1].bytes, let stored = try? SyncJSON.parse(payload) else { return }
+            if stored["kind"] == .string("usage_coverage"), kind == .full {
+                try db.run("INSERT OR REPLACE INTO usage_coverage VALUES (?,?)", binding)
+                return
+            }
+            if stored["kind"] == .string("usage_legacy"), kind == .full {
+                try Self.insertLegacy(stored, binding: binding, db: db)
+                return
+            }
+            guard stored["kind"] == .string("usage_hour"), let wireID = stored["id"]?.text,
                   wireID.utf8.count <= 256, let parser = stored["parser"]?.number,
                   let harness = stored["harness"]?.text.flatMap(Harness.init(rawValue:)),
                   let events = stored["events"]?.items
-            else { continue }
+            else { return }
             let via = stored["via"]?.text
-            if let via, !SyncUsageIndexedEvent.validText(via, limit: 128) { continue }
+            if let via, !SyncUsageIndexedEvent.validText(via, limit: 128) { return }
             let rank: Int64 = via == nil ? (kind == .full ? 0 : 1) : 2
+            let sourceDays = Set(events.compactMap { $0["source_day"]?.text }).filter(SyncUsage.validDay)
             for (position, event) in events.enumerated() {
-                guard let event = SyncUsageIndexedEvent(event, harness: harness) else { continue }
+                guard let event = SyncUsageIndexedEvent(event, harness: harness, sourceDays: sourceDays) else { continue }
                 try db.run("""
                     INSERT INTO usage_remote_events(
                         device,record_key,wire_id,rank,parser,position,via,native_id,tool,harness,ts,day,model,
                         session_id,status,project,service_tier,fresh_input,output,cache_read,cache_creation,cache_1h,
-                        reported_cost,cost_micros,winner
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,strftime('%Y-%m-%d',?,'unixepoch','localtime'),?,?,?,?,?,?,?,?,?,?,?,?,0)
+                        reported_cost,cost_micros,winner,source_day,basis_cost
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,strftime('%Y-%m-%d',?,'unixepoch','localtime'),?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)
                     """, binding + [.text(wireID), .int(rank), .int(parser), .int(Int64(position)), via.map(SyncDatabase.Value.text) ?? .null] +
                          event.values)
                 if let id = event.nativeID {
@@ -279,41 +429,50 @@ extension SyncStore {
         }
     }
 
-    private static func chooseWinners(_ db: SyncDatabase) throws {
+    private static func chooseWinners(_ db: SyncDatabase, unpublishedLocal: String?) throws {
+        let fallback = unpublishedLocal == nil ? "" : """
+            AND e.device!=?
+            AND NOT EXISTS (SELECT 1 FROM usage_local_ids WHERE id=d.id)
+            """
+        let args = unpublishedLocal.map { [SyncDatabase.Value.text($0)] } ?? []
         try db.run("UPDATE usage_remote_events SET winner=0 WHERE native_id IN (SELECT id FROM usage_dirty) AND winner=1")
         try db.run("""
             UPDATE usage_remote_events SET winner=1 WHERE id IN (
                 SELECT (SELECT e.id FROM usage_remote_events AS e
-                        WHERE e.native_id=d.id AND \(eligible)
+                        WHERE e.native_id=d.id AND \(eligible) \(fallback)
                         ORDER BY e.rank,e.parser DESC,e.device,e.wire_id DESC,e.position DESC,e.record_key LIMIT 1)
-                FROM usage_dirty AS d WHERE NOT EXISTS (SELECT 1 FROM usage_local_ids WHERE id=d.id)
+                FROM usage_dirty AS d
             )
-            """)
+            """, args)
     }
 
-    private static func reprice(_ db: SyncDatabase) throws {
-        var last: Int64 = 0
-        while true {
-            try Task.checkCancellation()
-            let rows = try db.all("""
-                SELECT id,tool,model,fresh_input,output,cache_read,cache_creation,cache_1h,service_tier,cost_micros
-                FROM usage_remote_events WHERE id>? AND reported_cost IS NULL ORDER BY id LIMIT 1000
-                """, [.int(last)])
-            guard !rows.isEmpty else { return }
-            for row in rows {
-                guard let id = row[0].int else { continue }
-                last = id
-                guard let tool = row[1].text.flatMap(ToolType.init(rawValue:)), let model = row[2].text,
-                      let input = row[3].int, let output = row[4].int, let cr = row[5].int,
-                      let cw = row[6].int, let long = row[7].int else { continue }
-                let cost = SyncUsageIndexedEvent.price(tool: tool, model: model, input: input, output: output,
-                                                      cr: cr, cw: cw, long: long, tier: row[8].text)
-                if cost != row[9].int {
-                    try db.run("UPDATE usage_remote_events SET cost_micros=? WHERE id=?", [cost.map(SyncDatabase.Value.int) ?? .null, .int(id)])
-                }
-            }
+    private static func insertLegacy(_ record: SyncJSON, binding: [SyncDatabase.Value], db: SyncDatabase) throws {
+        guard let day = record["day"]?.text, SyncUsage.validDay(day),
+              let harness = record["harness"]?.text.flatMap(Harness.init(rawValue:)) else { return }
+        let rows: [SyncJSON]
+        if let models = record["models"] {
+            guard let entries = models.items, entries.count <= 2048 else { return }
+            rows = entries
+        } else if let totals = record["totals"] {
+            rows = [.array([.string("unknown")] + SyncUsage.legacyMetrics.map { totals[$0.text]?.number.map(SyncJSON.int) ?? .int(0) })]
+        } else {
+            return
+        }
+        for row in rows {
+            guard let fields = row.items, fields.count == 10, let model = fields[0].text,
+                  SyncUsage.validModel(model) else { continue }
+            let metrics = fields.dropFirst().compactMap { $0.number }
+            guard metrics.count == 9, metrics.allSatisfy({ (0...10_000_000_000_000).contains($0) }),
+                  metrics[0] <= 100_000_000, metrics[7] <= metrics[0], metrics[5] <= metrics[4] else { continue }
+            let toolTotal = record["tool_total"] == .bool(true) && rows.count == 1 && model == "unknown"
+                && metrics[0] == 0 && metrics[2...5].allSatisfy { $0 == 0 } && metrics[7] == 0 && metrics[8] == 0
+            try db.run("""
+                INSERT OR IGNORE INTO usage_legacy VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """, binding + [.text(day), .text(harness.ledgerTool.rawValue), .text(harness.rawValue), .text(model)]
+                    + [0,1,2,3,4,6,7,8].map { .int(metrics[$0]) } + [.int(toolTotal ? 1 : 0)])
         }
     }
+
 }
 
 private struct SyncUsageIndexedEvent {
@@ -328,7 +487,7 @@ private struct SyncUsageIndexedEvent {
             })
     }
 
-    init?(_ event: SyncJSON, harness: Harness) {
+    init?(_ event: SyncJSON, harness: Harness, sourceDays: Set<String>) {
         let tokenLimit: Int64 = 1_000_000_000
         guard let timestamp = event["t"]?.number,
               (0...253_402_214_399).contains(timestamp),
@@ -352,23 +511,20 @@ private struct SyncUsageIndexedEvent {
         let status = text("status", limit: 16).flatMap(UsageRequestStatus.init(rawValue:))
         let project = text("project", limit: 4096).flatMap { $0.hasPrefix("/") ? $0 : nil }
         let session = text("s", limit: 256).flatMap { $0.contains("/") ? nil : $0 }
-        let cost = reported ?? Self.price(tool: tool, model: model, input: input, output: output, cr: cr, cw: cw,
-                                         long: long, tier: tier)
+        let cost = reported ?? SyncUsage.estimateCost(event["est"])
+        let basis = event["basis"].map { $0.number.flatMap { (0...SyncUsage.maximumCost).contains($0) ? $0 : nil } }
+            ?? cost
+        let sourceDay = event["source_day"]?.text.flatMap { sourceDays.contains($0) ? $0 : nil }
         nativeID = text("id", limit: 43)
         values = [
             nativeID.map(Value.text) ?? .null, .text(tool.rawValue), .text(harness.rawValue), .int(timestamp),
             .int(timestamp), .text(model), session.map(Value.text) ?? .null, status.map { .text($0.rawValue) } ?? .null,
             project.map(Value.text) ?? .null, tier.map(Value.text) ?? .null, .int(input), .int(output), .int(cr),
-            .int(cw), .int(long), reported.map(Value.int) ?? .null, cost.map(Value.int) ?? .null
+            .int(cw), .int(long), reported.map(Value.int) ?? .null, cost.map(Value.int) ?? .null,
+            sourceDay.map(Value.text) ?? .null, basis.map(Value.int) ?? .null
         ]
     }
 
     private static let maximumCost: Int64 = 10_000_000_000
 
-    static func price(tool: ToolType, model: String, input: Int64, output: Int64, cr: Int64, cw: Int64,
-                      long: Int64, tier: String?) -> Int64? {
-        UsageEventLedger.syncCostMicros(tool: tool, model: model, freshInput: input, output: output,
-                                      cacheRead: cr, cacheCreation: cw, cacheCreation1h: long, serviceTier: tier)
-            .flatMap { (0...maximumCost).contains($0) ? $0 : nil }
-    }
 }

@@ -48,6 +48,10 @@ public enum UsageDeviceSelection: Sendable, Hashable {
     /// The portable name of the local ledger for MCP and callers that have
     /// no workspace device ID yet.
     public static let localIdentifier = "local"
+
+    var usesLocalLedger: Bool {
+        self == .local || self == .devices([Self.localIdentifier])
+    }
 }
 
 public struct UsageQueryFilter: Sendable, Equatable {

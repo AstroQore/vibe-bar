@@ -12,6 +12,8 @@ public struct UsageSyncEvent: Sendable, Equatable {
     public let cacheCreation: Int64
     public let cacheCreation1h: Int64
     public let reportedCostMicros: Int64?
+    let accountedCostMicros: Int64?
+    let sourceDay: String
     public let serviceTier: String?
     public let status: UsageRequestStatus?
     public let projectPath: String?

@@ -211,6 +211,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         if preferences != presentation.preferences {
             let previousPreferences = presentation.preferences
             let costScopeChanged = preferences.excludedCostDevices != presentation.preferences.excludedCostDevices
+                || preferences.excludedLegacyDevices != presentation.preferences.excludedLegacyDevices
             presentation.preferences = preferences
             if !preferences.syncQuota { presentation.quota = .init() }
             if !preferences.syncUsage || !preferences.syncQuota { forecastActivityChanged([:]) }
@@ -309,6 +310,13 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         var next = presentation.preferences
         if includedInCostTotal { next.excludedCostDevices.remove(id) }
         else { next.excludedCostDevices.insert(id) }
+        setPreferences(next)
+    }
+
+    func setDevice(_ id: String, includeLegacyHistory: Bool) {
+        var next = presentation.preferences
+        if includeLegacyHistory { next.excludedLegacyDevices.remove(id) }
+        else { next.excludedLegacyDevices.insert(id) }
         setPreferences(next)
     }
 
@@ -658,7 +666,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         }
         if let usage {
             try await runRange(.usage) {
-                if presentation.preferences.syncUsage { try await usage.mergeVisibleUsage() }
+                if presentation.preferences.syncUsage { try await usage.mergeVisibleUsage(preferences: presentation.preferences) }
                 else { await usage.detach() }
                 let totals = try await usage.deviceTotals()
                 let cost = try await usage.costContribution(excludingMirrorsOf: selectedProbes())

@@ -3,9 +3,57 @@ import Foundation
 public enum SyncUsage {
     private static let counts: [SyncJSONKey] = ["in", "out", "cr", "cw", "cw1h"]
     private static let eventFields: [SyncJSONKey] = ["id", "t", "m", "s"] + counts
-    private static let optionalEventFields: [SyncJSONKey] = ["cost", "tier", "status", "project"]
+    private static let optionalEventFields: [SyncJSONKey] = ["cost", "tier", "status", "project", "est", "source_day", "basis"]
     private static let hourFields: [SyncJSONKey] = ["schema", "kind", "id", "harness", "hour", "parser", "via", "events"]
     private static let legacyFields: [SyncJSONKey] = ["schema", "kind", "id", "harness", "day", "totals"]
+    static let maximumCost: Int64 = 10_000_000_000
+    static let legacyMetrics: [SyncJSONKey] = ["requests", "in", "out", "cr", "cw", "cw1h", "cost", "unpriced", "failed"]
+    static let coverageID = "coverage/usage"
+    static let coverage = SyncMutation(identifier: coverageID, payload: .object([
+        "schema": .int(1), "kind": .string("usage_coverage"), "id": .string(coverageID)
+    ]))
+
+    static func validDay(_ value: String) -> Bool {
+        guard let time = try? calendarTime(value, isHour: false) else { return false }
+        return (0...253_402_214_399).contains(time)
+    }
+
+    static func validModel(_ text: String) -> Bool {
+        !text.isEmpty && text.utf8.count <= 256 && !text.hasPrefix("/") && !text.contains("\\")
+            && text.unicodeScalars.contains(where: CharacterSet.alphanumerics.contains)
+            && !text.unicodeScalars.contains(where: {
+                CharacterSet.controlCharacters.contains($0) || $0.properties.generalCategory == .format
+            })
+    }
+
+    static func estimate(_ cost: Int64?, revision: String) -> SyncJSON {
+        .object(["micros": cost.flatMap { (0...maximumCost).contains($0) ? .int($0) : nil } ?? .null,
+                 "revision": .string(revision)])
+    }
+
+    static func estimateCost(_ estimate: SyncJSON?) -> Int64? {
+        guard let revision = estimate?["revision"]?.text, !revision.isEmpty, revision.utf8.count <= 128,
+              revision.utf8.allSatisfy({ $0 == 45 || $0 == 95 || (48...57).contains($0)
+                  || (65...90).contains($0) || (97...122).contains($0) }),
+              let cost = estimate?["micros"]?.number, (0...maximumCost).contains(cost) else { return nil }
+        return cost
+    }
+
+    static func legacyMutation(id: String, harness: String, day: String, models: [String: [Int64]], toolTotal: Bool) -> SyncMutation {
+        var total = Array(repeating: Int64(0), count: legacyMetrics.count)
+        let rows = models.keys.sorted().map { model -> SyncJSON in
+            let metrics = models[model]!
+            for index in total.indices { total[index] += metrics[index] }
+            return .array([.string(model)] + metrics.map(SyncJSON.int))
+        }
+        return SyncMutation(identifier: id, payload: .object([
+            "schema": .int(1), "kind": .string("usage_legacy"), "id": .string(id),
+            "harness": .string(harness), "day": .string(day), "models": .array(rows),
+            "totals": .object(Dictionary(uniqueKeysWithValues: zip(legacyMetrics, total.map(SyncJSON.int)))),
+            "tool_total": toolTotal ? .bool(true) : .null
+        ]))
+    }
+
     private static let deviceFields: [SyncJSONKey] = ["name", "platform", "app_version", "time_zone", "sources",
                                                        "roster", "sleep", "interval", "heads"]
 
@@ -74,6 +122,9 @@ public enum SyncUsage {
     static func validatePayload(_ object: SyncJSON) throws -> SyncJSON? {
         try object.shape(["kind"], open: true)
         let kind = try object["kind"]!.nonempty()
+        if kind == "usage_coverage" {
+            return object["id"] == .string(coverageID) && object["schema"] == .int(1) ? coverage.payload : nil
+        }
         guard kind == "usage_hour" || kind == "usage_legacy" else { return nil }
         let hourly = kind == "usage_hour"
         try object.shape(hourly ? hourFields : legacyFields, open: true)
@@ -88,7 +139,7 @@ public enum SyncUsage {
             let totals = object["totals"]!
             try totals.shape(counts, open: true)
             try validateCounts(totals)
-            return pick(object, legacyFields).setting("totals", pick(totals, counts + ["cost"]))
+            return pick(object, legacyFields + ["models", "tool_total"]).setting("totals", pick(totals, legacyMetrics))
         }
         let hour = object["hour"]?.text ?? ""
         let start = try calendarTime(hour, isHour: true)

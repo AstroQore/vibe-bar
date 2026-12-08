@@ -1402,10 +1402,10 @@ private struct OverviewCostSummaryCard: View {
         )
         let thisMacOnly = breakdown != nil && deviceScope == .thisMac
         let totals = breakdown.map { thisMacOnly ? $0.local : $0.total } ?? costService.totals(of: visibleCostProviders)
-        let remoteTotals = thisMacOnly ? .empty
+        let remoteTotals = thisMacOnly || costService.hasPublishedDeviceUsage ? .empty
             : breakdown?.remote ?? costService.remoteTotals(of: visibleCostProviders)
         let headlineTokens = UsageTokenHeadlineTotals.merging(
-            localLedger: ledgerTokens,
+            localLedger: costService.hasPublishedDeviceUsage && !thisMacOnly ? nil : ledgerTokens,
             selectedRemote: remoteTotals,
             mergedSnapshot: totals
         )

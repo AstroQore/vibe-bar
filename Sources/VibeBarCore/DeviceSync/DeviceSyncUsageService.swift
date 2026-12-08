@@ -4,6 +4,8 @@ public struct DeviceSyncCostContribution: Sendable, Equatable {
     public let snapshots: [String: [ToolType: CostSnapshot]]
     public let replacements: [String: Date]
 
+    public var publishedTotal: [ToolType: CostSnapshot]? = nil
+
     public static let empty = Self(snapshots: [:], replacements: [:])
 }
 
@@ -29,7 +31,7 @@ public actor DeviceSyncUsageService {
     private let clock: @Sendable () -> Date
     private var lastLocalRevision: UInt64?
     private var merging = false
-    private var lastPricing: PricingDataSet?
+    private var published = false
     private var nextResultAt: Date = .distantPast
     private var resultRevision: UInt64?
     private var totals: [String: DeviceUsageTotals] = [:]
@@ -42,6 +44,7 @@ public actor DeviceSyncUsageService {
         let revision: UInt64
         let day: Date
         let probes: Set<String>
+        let calendar: Calendar
     }
 
     public init(ledger: UsageEventLedger, engine: DeviceSyncEngine,
@@ -63,7 +66,7 @@ public actor DeviceSyncUsageService {
     }
 
     @discardableResult
-    public func mergeVisibleUsage() async throws -> Bool {
+    public func mergeVisibleUsage(preferences: DeviceSyncPreferences = .default) async throws -> Bool {
         guard !DemoMode.isEnabled, !merging else { return false }
         merging = true
         defer { merging = false }
@@ -71,13 +74,14 @@ public actor DeviceSyncUsageService {
         guard state.details.contains(where: \.isLocal), state.details.contains(where: { !$0.isLocal }) else {
             try await ledger.attachSyncedUsage(nil)
             lastLocalRevision = nil
+            published = false
             return false
         }
         let revision = await ledger.localContentRevision()
         let now = clock()
         var local: [SyncLocalUsageID]?
         var floors: [ToolType: Date] = [:]
-        if lastLocalRevision != revision {
+        if !published, lastLocalRevision != revision, !(try await engine.hasVisibleUsageCoverage()) {
             var ids: [SyncLocalUsageID] = []
             var cursor: UsageRequestCursor?
             let start = now.addingTimeInterval(-400 * 86_400)
@@ -96,15 +100,15 @@ public actor DeviceSyncUsageService {
             guard await ledger.localContentRevision() == revision else { return false }
             local = ids
         }
-        let pricing = PricingResolver.active
-        let pricingRevision = pricing == lastPricing ? nil : PricingResolver.activeRevision
         try Task.checkCancellation()
-        let (attachment, changed) = try await engine.indexVisibleUsage(identityBatch: local, floors: floors,
-                                                                       pricingRevision: pricingRevision, now: now)
+        let (attachment, changed) = try await engine.indexVisibleUsage(identityBatch: local, floors: floors, now: now)
+        var configured = attachment
+        configured?.excludedLegacyDevices = preferences.excludedLegacyDevices
+        configured?.excludedDevices = preferences.excludedCostDevices
         try Task.checkCancellation()
-        try await ledger.attachSyncedUsage(attachment, indexChanged: changed)
+        try await ledger.attachSyncedUsage(configured, indexChanged: changed)
         lastLocalRevision = attachment == nil ? nil : revision
-        lastPricing = attachment == nil ? nil : pricing
+        published = attachment?.published == true
         return changed
     }
 
@@ -114,16 +118,16 @@ public actor DeviceSyncUsageService {
 
     public func deviceTotals() async throws -> [String: DeviceUsageTotals] {
         let now = clock()
-        let revision = await ledger.contentRevision()
+        let revision = await ledger.publishedUsageRevision()
         if revision == resultRevision, now < nextResultAt { return totals }
-        let calendar = Calendar.current
+        let calendar = await ledger.usageCalendar()
         let today = calendar.startOfDay(for: now)
         let week = calendar.date(byAdding: .day, value: -6, to: today) ?? today
         let month = calendar.date(byAdding: .day, value: -29, to: today) ?? today
         var next: [String: DeviceUsageTotals] = [:]
         for device in await engine.devices() {
             try Task.checkCancellation()
-            let selection: UsageDeviceSelection = device.isLocal ? .local : .devices([device.id])
+            let selection: UsageDeviceSelection = device.isLocal && !published ? .local : .devices([device.id])
             next[device.id] = try await DeviceUsageTotals(
                 today: ledger.summary(UsageQueryFilter(range: DateInterval(start: today, end: now), devices: selection)),
                 last7Days: ledger.summary(UsageQueryFilter(range: DateInterval(start: week, end: now), devices: selection)),
@@ -140,9 +144,13 @@ public actor DeviceSyncUsageService {
         guard lastLocalRevision != nil else { return .empty }
         let now = clock()
         let probeIDs = Set(selectedProbes.flatMap { [$0, String($0.split(separator: ":").last ?? "")] })
-        let key = await CostKey(revision: ledger.contentRevision(), day: Calendar.current.startOfDay(for: now), probes: probeIDs)
+        let calendar = await ledger.usageCalendar()
+        let key = await CostKey(revision: ledger.publishedUsageRevision(), day: calendar.startOfDay(for: now), probes: probeIDs,
+                                calendar: calendar)
         if lastCostKey == key { return cachedCost }
-        cachedCost = try await engine.indexedCostContribution(now: now, excludingMirrorsOf: probeIDs)
+        let scope = await ledger.publishedUsageScope()
+        cachedCost = try await engine.indexedCostContribution(now: now, calendar: calendar,
+            scope: scope, excludingMirrorsOf: probeIDs)
         lastCostKey = key
         return cachedCost
     }
@@ -153,7 +161,7 @@ public actor DeviceSyncUsageService {
     public func quotaForecastActivity() async throws -> [ToolType: QuotaActivityContext] {
         guard await ledger.usageDeviceIDs().count > 1 else { return [:] }
         let day = QuotaActivityContext.synchronizedCalendar.startOfDay(for: clock())
-        let revision = await ledger.contentRevision()
+        let revision = await ledger.publishedUsageRevision()
         if let key = forecastActivityKey, key.revision == revision, key.day == day {
             return cachedForecastActivity
         }
@@ -169,7 +177,7 @@ public actor DeviceSyncUsageService {
         await publisher.pause()
         try? await ledger.attachSyncedUsage(nil)
         lastLocalRevision = nil
-        lastPricing = nil
+        published = false
         resultRevision = nil
         totals = [:]
         forecastActivityKey = nil

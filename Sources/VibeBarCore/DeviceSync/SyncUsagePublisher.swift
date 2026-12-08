@@ -9,6 +9,7 @@ struct SyncUsagePublicationState: Sendable {
     let complete: Bool
     let receipts: [String: SyncUsageReceipt]
     let rulesDigest: String?
+    let archivePricing: String?
 }
 
 /// A single writer incrementally publishes complete UTC hours from the local detail ledger.
@@ -59,11 +60,13 @@ public actor SyncUsagePublisher {
         let revision: UInt64
         let hours: [Int64: Int64]
         let rules: DeviceSyncPreferences.ProjectRules
+        let pricing: String
     }
 
     private let ledger: UsageEventLedger
     private let engine: DeviceSyncEngine
     private let homeDirectory: String
+    private let costHistory: CostHistoryStore
     private let clock: @Sendable () -> Date
     private var running = false
     private var lastInput: Input?
@@ -71,12 +74,19 @@ public actor SyncUsagePublisher {
     private var maintenanceAt: Int64 = 0
     private var deferredHour: Int64?
     private var disabled = false
+    private var pricing: (data: PricingDataSet, revision: String)?
+    private var archiveRevision: String?
+    private var archiveQueue: [String] = []
+    private var archiveRepricing = false
 
     public init(ledger: UsageEventLedger, engine: DeviceSyncEngine,
                 homeDirectory: String = RealHomeDirectory.path, clock: @escaping @Sendable () -> Date = { Date() }) {
         self.ledger = ledger
         self.engine = engine
         self.homeDirectory = homeDirectory
+        self.costHistory = homeDirectory == RealHomeDirectory.path ? .shared
+            : CostHistoryStore(fileURL: VibeBarLocalStore.baseDirectory(homeDirectory: homeDirectory)
+                .appendingPathComponent("cost_history.json"))
         self.clock = clock
     }
 
@@ -86,6 +96,8 @@ public actor SyncUsagePublisher {
         retryAt = 0
         maintenanceAt = 0
         deferredHour = nil
+        archiveRevision = nil
+        archiveQueue = []
     }
 
     func hasPendingPublication() -> Bool { retryAt > 0 }
@@ -115,13 +127,18 @@ public actor SyncUsagePublisher {
         let rules = DeviceSyncPreferences.ProjectRules(excludedDirectories, homeDirectory: homeDirectory)
         let revision = await ledger.localContentRevision()
         let changedHours = try await ledger.syncHourRevisions()
-        let input = Input(revision: revision, hours: changedHours, rules: rules)
+        let accounting = try await ledger.syncPricingState()
+        guard accounting.ready else { return }
+        let rates = PricingResolver.active
+        if pricing?.data != rates { pricing = (rates, PricingResolver.activeRevision) }
+        let priceRevision = pricing!.revision
+        let input = Input(revision: revision, hours: changedHours, rules: rules, pricing: priceRevision)
         if lastInput == input, now < maintenanceAt, retryAt == 0 || now < retryAt { return }
         let state = try await engine.usagePublicationState()
         let floors = try await ledger.syncDetailFloors()
         let currentHour = now - now % Self.hour
         let retention = currentHour - 400 * Self.day
-        var nextExpiry = Int64.max
+        var nextExpiry = currentHour + Self.hour
         var byHour: [Group: [String: SyncUsageReceipt]] = [:]
         var batch = Batch()
         var nextRetry: Int64 = 0
@@ -135,16 +152,11 @@ public actor SyncUsagePublisher {
                 byHour[group, default: [:]][id] = receipt
             }
         }
-        let begin = currentHour - Int64(UsageEventLedger.defaultDetailDays) * Self.day
-        let oldestUnfolded = byHour.keys.lazy.filter { group in
-            floors[group.harness.ledgerTool].map { Double(group.hour) >= $0.timeIntervalSince1970 } ?? true
-        }.map(\.hour).min()
-        let lowerBound = max(retention, min(begin, oldestUnfolded ?? begin))
+        let lowerBound = retention
         let rulesChanged = state.rulesDigest != rules.digest
         if rulesChanged {
             for (group, receipts) in byHour {
-                let archived = group.hour < lowerBound ||
-                    floors[group.harness.ledgerTool].map { Double(group.hour) < $0.timeIntervalSince1970 } == true
+                let archived = floors[group.harness.ledgerTool].map { Double(group.hour + Self.hour) <= $0.timeIntervalSince1970 } == true
                 guard archived else { continue }
                 for (id, receipt) in receipts where !receipt.digest.isEmpty {
                     try Task.checkCancellation()
@@ -154,6 +166,39 @@ public actor SyncUsagePublisher {
                     try await append(mutation, size: payload.encoded().count, to: &batch, complete: state.complete)
                 }
             }
+        }
+        // Reprice archived parts at the owner. Ordinary active-hour updates
+        // are tracked by the ledger's cost-sensitive change journal.
+        if archiveRevision != priceRevision, state.archivePricing != priceRevision {
+            archiveRevision = priceRevision
+            archiveRepricing = state.archivePricing != nil
+            archiveQueue = byHour.filter { group, _ in
+                floors[group.harness.ledgerTool].map { Double(group.hour + Self.hour) <= $0.timeIntervalSince1970 } == true
+            }.values.flatMap { $0.keys }.sorted()
+        }
+        let archiveSlice = rulesChanged ? archiveQueue.prefix(0) : archiveQueue.prefix(48)
+        for id in archiveSlice {
+            try Task.checkCancellation()
+            guard let archived = try await engine.usageArchivedPart(id), let payload = archived.payload,
+                  let events = payload["events"]?.items, let group = Group(identifier: id) else { continue }
+            let days = try await ledger.syncDayLabels(events.compactMap { $0["t"]?.number })
+            let updated = zip(events, days).map { event, day -> SyncJSON in
+                var row = event
+                if row["source_day"] == nil { row = row.setting("source_day", .string(day)) }
+                guard event["cost"]?.number == nil else { return row }
+                let old = SyncUsage.estimateCost(event["est"])
+                let cost = Self.archivePrice(event, harness: group.harness)
+                if event["est"] == nil || (archiveRepricing && old != cost) {
+                    row = row.setting("est", SyncUsage.estimate(cost, revision: priceRevision))
+                    if row["basis"] == nil { row = row.setting("basis", (event["est"] == nil ? cost : old).map(SyncJSON.int) ?? .null) }
+                }
+                return row
+            }
+            guard updated != events else { continue }
+            let next = payload.setting("events", .array(updated))
+            let projects = Self.restrictProjects(.init(identifier: id, payload: next, originalProjects: archived.originalProjects), using: rules)
+            try await append(projects ?? .init(identifier: id, payload: next, originalProjects: archived.originalProjects),
+                             size: next.encoded().count, to: &batch, complete: state.complete)
         }
         let fullPass = lastInput == nil || lastInput?.rules != rules || rulesChanged || !state.complete
         let intervals: [Range<Int64>]
@@ -167,7 +212,10 @@ public actor SyncUsagePublisher {
         }
         var scheduledHour = retryAt > now ? deferredHour : nil
         if scheduledHour != nil { nextRetry = retryAt }
+        if archiveQueue.count > archiveSlice.count { nextRetry = nextRetry == 0 ? now + 5 : min(nextRetry, now + 5) }
         var unchanged: [SyncMutation] = []
+        let byUTCDate = Dictionary(grouping: byHour.keys, by: { $0.hour / Self.day })
+
         for interval in intervals {
             let lower = interval.lowerBound
             let upper = interval.upperBound
@@ -184,7 +232,7 @@ public actor SyncUsagePublisher {
                     let hour = time - time % Self.hour
                     let group = Group(harness: event.harness, hour: hour)
                     let originalProject = Self.safeProject(event.projectPath)
-                    let wire = Self.project(event, timestamp: time,
+                    let wire = Self.project(event, timestamp: time, revision: accounting.revision ?? priceRevision,
                                             project: originalProject.flatMap { rules.allows($0) ? $0 : nil })
                     let previousParser = hours[group]?.parser ?? 1
                     hours[group, default: Hour()].parser = max(previousParser, event.parserVersion)
@@ -193,14 +241,38 @@ public actor SyncUsagePublisher {
                 }
             } while cursor != nil
 
-            guard await ledger.localContentRevision() == input.revision else { return }
-            let alreadyPublished = byHour.keys.filter { $0.hour >= lower && $0.hour < upper }
+            guard try await ledger.syncPricingState().ready, await ledger.localContentRevision() == input.revision else { return }
+            let days = (lower / Self.day)...((upper - 1) / Self.day)
+            let alreadyPublished = days.flatMap { byUTCDate[$0] ?? [] }.filter { $0.hour >= lower && $0.hour < upper }
             for group in Set(hours.keys).union(alreadyPublished).sorted(by: { $0.prefix < $1.prefix }) {
                 try Task.checkCancellation()
                 let previous = byHour[group] ?? [:]
                 if let floor = floors[group.harness.ledgerTool],
-                   Double(group.hour) < floor.timeIntervalSince1970, !previous.isEmpty {
+                   Double(group.hour + Self.hour) <= floor.timeIntervalSince1970, !previous.isEmpty {
                     continue
+                }
+                // A civil-day floor can cut a UTC hour in half. Keep just
+                // the already-folded prefix when regenerating the live suffix.
+                if let floor = floors[group.harness.ledgerTool], Double(group.hour) < floor.timeIntervalSince1970 {
+                    for id in previous.keys.sorted() where previous[id]?.digest.isEmpty == false {
+                        guard let part = try await engine.usageArchivedPart(id), let payload = part.payload else { continue }
+                        let visible = Self.restrictProjects(part, using: rules)?.payload ?? payload
+                        let rows = visible["events"]?.items ?? []
+                        var originals: [Int: String] = [:]
+                        for (path, offsets) in part.originalProjects?.dictionary ?? [:] {
+                            for offset in offsets.items ?? [] {
+                                if let value = offset.number { originals[Int(value)] = path.text }
+                            }
+                        }
+                        for (position, row) in rows.enumerated() {
+                            guard let time = row["t"]?.number, Double(time) < floor.timeIntervalSince1970 else { continue }
+                            let original = originals[position]
+                            let bytes = try row.setting("project", original.map(SyncJSON.string) ?? .null).encoded()
+                            hours[group, default: Hour()].events.append((row, bytes, original))
+                            let parser = max(Int(payload["parser"]?.number ?? 1), hours[group]?.parser ?? 1)
+                            hours[group]?.parser = parser
+                        }
+                    }
                 }
                 let parts = Self.parts(for: group, hour: hours[group])
                 if !parts.isEmpty { nextExpiry = min(nextExpiry, group.hour + 400 * Self.day + Self.hour) }
@@ -248,8 +320,27 @@ public actor SyncUsagePublisher {
                 }
             }
         }
-        guard try await ledger.syncHourRevisions() == changedHours else { return }
+        guard try await ledger.syncPricingState().ready, try await ledger.syncHourRevisions() == changedHours else { return }
+        let historyCutoff = await ledger.syncDayLabels([now - Int64(UsageEventLedger.defaultDetailDays) * Self.day])[0]
+        let historical = await costHistory.syncDays(before: historyCutoff)
+        let legacy = try await ledger.syncLegacyDays(before: retention, fallback: historical, hours: changedHours)
+        let legacyIDs = Set(legacy.map(\.identifier))
+        for id in state.receipts.keys.sorted() where id.hasPrefix("legacy/") && !legacyIDs.contains(id)
+            && state.receipts[id]?.digest.isEmpty == false {
+            try await append(.init(identifier: id, payload: nil), size: 0, to: &batch, complete: state.complete)
+        }
+        for record in legacy + [SyncUsage.coverage] {
+            guard let payload = record.payload else { continue }
+            let bytes = try payload.encoded()
+            if state.receipts[record.identifier]?.digest != SyncCrypto.sha(bytes) {
+                try await append(record, size: bytes.count, to: &batch, complete: state.complete)
+            }
+        }
         try await flush(&batch, complete: state.complete)
+        archiveQueue.removeFirst(archiveSlice.count)
+        if archiveQueue.isEmpty, state.archivePricing != priceRevision {
+            try await engine.recordUsageArchivePricing(priceRevision)
+        }
         if !state.complete { try await engine.submit(collection: "usage", changes: []) }
         if !unchanged.isEmpty || state.rulesDigest != rules.digest {
             try await engine.updateLocalUsageProjects(unchanged, rules: state.rulesDigest != rules.digest ? rules.digest : nil)
@@ -325,7 +416,15 @@ public actor SyncUsagePublisher {
         return path
     }
 
-    private static func project(_ event: UsageSyncEvent, timestamp: Int64, project: String?) -> SyncJSON {
+    private static func archivePrice(_ row: SyncJSON, harness: Harness) -> Int64? {
+        guard let model = row["m"]?.text, let input = row["in"]?.number,
+              let output = row["out"]?.number, let read = row["cr"]?.number,
+              let write = row["cw"]?.number, let long = row["cw1h"]?.number else { return nil }
+        return UsageEventLedger.syncCostMicros(tool: harness.ledgerTool, model: model, freshInput: input,
+            output: output, cacheRead: read, cacheCreation: write, cacheCreation1h: long, serviceTier: row["tier"]?.text)
+    }
+
+    private static func project(_ event: UsageSyncEvent, timestamp: Int64, revision: String, project: String?) -> SyncJSON {
         func text(_ value: String?, limit: Int) -> SyncJSON {
             guard let value, !value.isEmpty, value.utf8.count <= limit,
                   !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
@@ -340,7 +439,9 @@ public actor SyncUsagePublisher {
             "s": session == .null || session.text?.contains("/") == true ? .string("unknown") : session,
             "in": .int(event.freshInput), "out": .int(event.output), "cr": .int(event.cacheRead),
             "cw": .int(event.cacheCreation), "cw1h": .int(event.cacheCreation1h),
-            "cost": event.reportedCostMicros.map(SyncJSON.int) ?? .null, "tier": text(event.serviceTier, limit: 128),
+            "cost": event.reportedCostMicros.map(SyncJSON.int) ?? .null,
+            "est": event.reportedCostMicros == nil ? SyncUsage.estimate(event.accountedCostMicros, revision: revision) : .null,
+            "source_day": .string(event.sourceDay), "tier": text(event.serviceTier, limit: 128),
             "status": event.status.map { .string($0.rawValue) } ?? .null, "project": text(project, limit: 4096)
         ])
     }

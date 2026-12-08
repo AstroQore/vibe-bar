@@ -73,6 +73,45 @@ final class DeviceSyncQueryTests: XCTestCase {
         XCTAssertEqual(disabledRemote, .empty)
     }
 
+    func testToolSnapshotSubtractsTokenSplitAndArchiveBasisAcrossHarnesses() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let remoteURL = root.appendingPathComponent("sync.sqlite3")
+        let db = try SyncDatabase(url: remoteURL, flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
+        try SyncStore.prepareUsageIndex(db)
+        let day = "2026-01-01"
+        let start = Date(timeIntervalSince1970: 1_767_225_600)
+        try db.run("""
+            INSERT INTO usage_legacy VALUES (?,X'A0',?,'codex','codex','unknown',0,100,0,0,0,250,0,0,1)
+            """, [.text(peer), .text(day)])
+        try db.run("""
+            INSERT INTO usage_remote_events (
+                device,record_key,wire_id,rank,parser,position,tool,harness,ts,day,model,
+                fresh_input,output,cache_read,cache_creation,cache_1h,cost_micros,winner,source_day,basis_cost
+            ) VALUES
+              (?,X'A1','first',0,1,0,'codex','codex',1767229200,?,'model-a',10,20,5,10,0,60,1,?,40),
+              (?,X'A2','other',0,1,0,'codex','chatgptWork',1767232800,?,'model-b',8,9,4,4,0,100,1,?,80)
+            """, [.text(peer), .text(day), .text(day), .text(peer), .text(day), .text(day)])
+
+        let ledger = try UsageEventLedger(url: root.appendingPathComponent("local.sqlite3"),
+                                          timeZone: TimeZone(secondsFromGMT: 0)!)
+        var attachment = SyncUsageAttachment(url: remoteURL, localDevice: local, devices: [peer], published: true)
+        try await ledger.attachSyncedUsage(attachment)
+        let filter = UsageQueryFilter(range: DateInterval(start: start, duration: 86_400))
+        let combined = try await ledger.summary(filter)
+        XCTAssertEqual(combined.requests, 2)
+        XCTAssertEqual(combined.realTotalTokens, 100)
+        XCTAssertEqual(combined.costMicros, 290)
+
+        attachment.excludedLegacyDevices.insert(peer)
+        try await ledger.attachSyncedUsage(attachment)
+        let detail = try await ledger.summary(filter)
+        XCTAssertEqual(detail.realTotalTokens, 70)
+        XCTAssertEqual(detail.costMicros, 160)
+    }
+
     private struct Facts: Equatable {
         let summary: UsageSummaryMetrics
         let trend: UsageTrendSeries
