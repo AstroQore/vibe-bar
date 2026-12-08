@@ -101,6 +101,16 @@ extension SkillDirectoryHasher {
         let modified: Date
     }
 
+    static func tidyMetadataFields(path: String, statInfo info: stat) -> (record: String, stamp: String) {
+        let kind = info.st_mode & S_IFMT
+        let mode = kind == S_IFLNK ? 0 : info.st_mode & 0o111
+        let size = kind == S_IFDIR ? 0 : info.st_size
+        let time = info.st_mtimespec
+        let change = info.st_ctimespec
+        return ("\(path)\0\(kind)\0\(mode)\0\(size)",
+                "\(info.st_dev):\(info.st_ino):\(time.tv_sec):\(time.tv_nsec):\(change.tv_sec):\(change.tv_nsec)")
+    }
+
     private static func tidyEntries(directory: URL) throws -> [TidyTreeEntry] {
         var result: [TidyTreeEntry] = []
         func collect(_ url: URL, path: String, hidden: Bool) throws {
@@ -114,14 +124,14 @@ extension SkillDirectoryHasher {
             guard path.isEmpty ? kind == S_IFDIR : [S_IFDIR, S_IFREG, S_IFLNK].contains(kind) else {
                 throw SkillResolutionError.contentChanged
             }
-            let mode = kind == S_IFLNK ? 0 : info.st_mode & 0o111
             let size = kind == S_IFDIR ? 0 : info.st_size
             let time = info.st_mtimespec
             let change = info.st_ctimespec
+            let metadata = tidyMetadataFields(path: path, statInfo: info)
             result.append(TidyTreeEntry(
                 url: url, path: path, kind: kind, hidden: hidden, size: size, inode: info.st_ino,
-                changeSeconds: change.tv_sec, changeNanoseconds: change.tv_nsec, record: "\(path)\0\(kind)\0\(mode)\0\(size)",
-                stamp: "\(info.st_dev):\(info.st_ino):\(time.tv_sec):\(time.tv_nsec):\(change.tv_sec):\(change.tv_nsec)",
+                changeSeconds: change.tv_sec, changeNanoseconds: change.tv_nsec, record: metadata.record,
+                stamp: metadata.stamp,
                 modified: Date(timeIntervalSince1970: Double(time.tv_sec) + Double(time.tv_nsec) / 1e9)
             ))
             if kind == S_IFDIR {

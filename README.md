@@ -687,7 +687,12 @@ audit metadata only. Derived state stays under:
   The Relay sees transport metadata and authenticates the device with its own
   workspace bearer. Synchronized detail is retained for up to 400 days.
   Requests without a native usage ID count on each reporting device.
-  Privacy Mode and demo mode pause device sync.
+  Enrolled devices also publish eligible skill files and the shared parts of
+  global `~/.agents/AGENTS.md` by default. Each scope can be turned off.
+  The first installation of a skill needs confirmation, and local-only
+  instruction blocks stay on this Mac. Syncing allowlisted display and
+  language preferences requires a separate opt-in. Libraries use the same
+  end-to-end encryption. Privacy Mode and demo mode pause device sync.
 - The other things Vibe Bar sends out are narrow and each is yours to start:
   a Skills search sends your query to `skills.sh`; Check Updates (or the
   opt-in, off-by-default daily check) asks `api.github.com` and `github.com`

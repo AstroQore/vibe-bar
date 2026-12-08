@@ -92,7 +92,7 @@ struct AgentLibraryFiles: Sendable {
         guard isAllowed(relative) else { throw AgentLibraryError.unsafePath }
         return relative
     }
-    func snapshot(_ relative: String) throws -> AgentLibraryFileSnapshot {
+    func snapshot(_ relative: String, followInstructionLinks: Bool = true) throws -> AgentLibraryFileSnapshot {
         let logical = try url(relative)
         // A resource file is never followed through a link, not even to
         // another resource file.
@@ -115,7 +115,7 @@ struct AgentLibraryFiles: Sendable {
                 return .init(logical: logical, resolved: current, data: nil, revision: revision, isSymlink: !links.isEmpty)
             }
             if (info.st_mode & S_IFMT) == S_IFLNK {
-                if resource || hookPaths.contains(relative) { throw AgentLibraryError.unsafePath }
+                if !followInstructionLinks || resource || hookPaths.contains(relative) { throw AgentLibraryError.unsafePath }
                 guard let destination = try? FileManager.default.destinationOfSymbolicLink(atPath: current.path) else {
                     throw AgentLibraryError.ioFailure
                 }
@@ -170,12 +170,21 @@ struct AgentLibraryFiles: Sendable {
         _ = try self.relative(before.resolved)
         return before
     }
-    func write(_ relative: String, data: Data, expectedRevision: String, allowInstructionLink: Bool = false) throws -> AgentLibraryBackup {
+    func write(_ relative: String, data: Data, expectedRevision: String, allowInstructionLink: Bool = false,
+               preparedBackup: AgentLibraryBackup? = nil) throws -> AgentLibraryBackup {
         try targetLocked(relative) {
             let before = try prepareWrite(relative, data: data, expectedRevision: expectedRevision,
                                           allowInstructionLink: allowInstructionLink)
             let destination = try self.relative(before.resolved)
-            let backup = try backupFile(destination)
+            let backup: AgentLibraryBackup
+            if let preparedBackup {
+                let record = try self.backup(preparedBackup.id)
+                guard record.relativePath == destination, !before.isSymlink, record.data == before.data,
+                      record.kind == (before.data == nil ? "missing" : "file") else { throw AgentLibraryError.invalidBackup }
+                backup = preparedBackup
+            } else {
+                backup = try backupFile(destination)
+            }
             _ = try guarded(relative, revision: expectedRevision)
             try atomic(data, to: before.resolved)
             return backup

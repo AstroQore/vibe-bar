@@ -33,7 +33,13 @@ final class AppEnvironment: ObservableObject {
         }
         let engine = DeviceSyncEngine()
         let usage = usageLedger.map { DeviceSyncUsageService(ledger: $0, engine: engine) }
-        return DeviceSyncModel(engine: engine, usage: usage, presentation: .init(preferences: preferences),
+        let library = DeviceSyncLibraryService(engine: engine, skills: skillsService, ensureCollections: { names in
+            guard let implementation = (engine as Any) as? any DeviceSyncLibraryCollectionEnsuring else {
+                throw DeviceSyncLibraryError.unavailable
+            }
+            try await implementation.ensureCollections(names)
+        })
+        return DeviceSyncModel(engine: engine, usage: usage, library: library, presentation: .init(preferences: preferences),
             selectedProbes: { [weak self] in self?.settingsStore.settings.remoteCostIncludedMachineIDs ?? [] },
             writePreferences: { [weak self] preferences in self?.settingsStore.settings.deviceSync = preferences },
             usageChanged: { [weak self] in

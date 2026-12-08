@@ -67,6 +67,7 @@ public actor SkillsService {
     /// Keyed by the SSOT directory's standardized path. Separate from the copy
     /// cache so each can be evicted against its own set of live paths.
     private var ssotVerificationCache: [String: DirectoryVerification] = [:]
+    var libraryArchiveCache: [String: (stamp: Data, value: SyncLibraryValue)] = [:]
     /// Full content hashes computed on behalf of the reload path. Tests read it
     /// to prove an unchanged tree is not re-read; nothing else should.
     private(set) var reloadRehashCount = 0
@@ -874,7 +875,7 @@ public actor SkillsService {
         }
     }
 
-    private func makeLocalSkill(directoryName: String) throws -> Skill {
+    func makeLocalSkill(directoryName: String) throws -> Skill {
         let directory = SkillAppCatalog.ssotDirectory(homeDirectory: homeDirectory)
             .appendingPathComponent(directoryName, isDirectory: true)
         let frontmatter = SkillFrontmatterParser.parse(

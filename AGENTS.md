@@ -700,6 +700,28 @@ Usage reader scope:
 | `EInkUsageSource` and E-ink cost fallback | The E-ink publication scope excludes v2 device data. |
 | `SyncUsagePublisher`, local identity projection, `DeviceSyncUsageService` device totals | Publish and derive native IDs from local detail. Per-device totals use the deduplicated projection. |
 
+Library synchronization publishes each device's own `library` records.
+`DeviceSyncLibraryService` exposes typed scope states, candidates, file
+diffs, Markdown conflict sections, actions, and an injectable preview.
+Skills and global instructions are on for enrolled devices by default.
+Settings are opt-in. An existing group needs the injectable collection
+extension step. A disabled scope deletes this device's published records.
+Skill removals are visible markers and leave peer copies intact.
+[The library payload contract](docs/device-sync-library.md) specifies
+archive bounds, version ancestry, and the settings allowlist.
+
+The library uses the existing skill and Agent Library mutation boundaries.
+A received skill is first validated, requires confirmation by name before
+installation, and goes through `SkillsService` and `SkillSyncEngine`.
+Replacing a skill takes the normal skill backup. A bounded metadata scan
+reuses an unchanged archive. A received instruction edit is confined to
+the canonical `~/.agents/AGENTS.md`, preserves local-only bytes,
+and goes through `AgentLibraryService` with a revision receipt and the
+normal backup. It leaves harness projections and project instructions
+alone. Settings sync uses the shared settings lock and a one-key
+compare-and-swap against the last observed local value. The activity,
+undo receipts, and shared instruction history are in the sync database.
+
 ### Remote sync configuration and recovery
 
 An absent `remote_core.json` means this Mac has no workspace binding.
@@ -1814,7 +1836,14 @@ capture against § 8 before committing it — a screenshot is source content.
   (Claude Code's `<system-reminder>`, `<task-notification>`), so a tag the
   user merely types stays part of their message. The result dialog states how many of each. The work runs off
   the main actor.
-- **Device sync sends encrypted usage and presence to the workspace Relay.**
+- **Device sync sends encrypted usage, presence and opted-in library
+  data to the workspace Relay.** Enrolled devices default to publishing
+  eligible skills and the shared portions of the canonical global
+  instructions. A separate opt-in enables allowlisted preferences.
+  Library application uses the existing Skills manager and Agent Library
+  write exceptions above. This adds no write exception. Settings use the
+  shared settings write contract and library state lives under
+  `~/.vibebar/sync/`.
   Membership is off by default. The encrypted records carry device name,
   platform, app version, time zone, source state, request time, harness, model,
   token counts, source-reported cost, tier, status, native usage hash, session

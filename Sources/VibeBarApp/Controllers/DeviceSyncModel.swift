@@ -25,6 +25,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
 
     private let engine: DeviceSyncEngine?
     private let usage: DeviceSyncUsageService?
+    let library: DeviceSyncLibraryService?
     private let selectedProbes: () -> Set<String>
     private let writePreferences: (DeviceSyncPreferences) -> Void
     private let usageChanged: () -> Void
@@ -37,6 +38,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     private var observations: Task<Void, Never>?
     private var refreshLoop: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
+    private var libraryTask: Task<Void, Never>?
     private var pendingRefresh = false
     private var stopped = false
     private var privacyMode = false
@@ -46,13 +48,14 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     /// Leaving waits for the running operation, and nothing starts in between.
     private var isLeaving = false
 
-    init(engine: DeviceSyncEngine?, usage: DeviceSyncUsageService?,
+    init(engine: DeviceSyncEngine?, usage: DeviceSyncUsageService?, library: DeviceSyncLibraryService? = nil,
          presentation: DeviceSyncPresentation = .init(),
          selectedProbes: @escaping () -> Set<String> = { [] },
          writePreferences: @escaping (DeviceSyncPreferences) -> Void = { _ in },
          usageChanged: @escaping () -> Void = {}) {
         self.engine = engine
         self.usage = usage
+        self.library = library
         self.presentation = presentation
         let devices = DeviceSyncDevice.list(presentation.status)
         self.devices = devices
@@ -204,7 +207,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     }
 
     private func pause() async {
-        let tasks = [operationTask, startup, observations, refreshLoop, refreshTask]
+        let tasks = [operationTask, startup, observations, refreshLoop, refreshTask, libraryTask]
         for task in tasks { task?.cancel() }
         for task in tasks { await task?.value }
         observations = nil
@@ -212,6 +215,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         refreshTask = nil
         pendingRefresh = false
         lastPresence = nil
+        libraryTask = nil
+        await library?.suspend()
         await usage?.detach()
         await engine?.stop()
         presentation.usage = [:]
@@ -231,7 +236,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                 agreementPublicKey: draft.agreementPublicKey, recoveryCode: draft.recoveryCode)
         case let .createWorkspace(credential, origin, confirmed):
             guard let bootstrapDraft else { throw DeviceSyncFailure.invalidInput }
-            try await engine.bootstrap(bootstrapDraft, credential: credential, origin: origin, recoverySaved: confirmed)
+            try await engine.bootstrap(bootstrapDraft, credential: credential, origin: origin, recoverySaved: confirmed,
+                                       collections: ["device", "usage", "library"])
             self.bootstrapDraft = nil
             presentation.bootstrap = nil
             try await startMember(engine)
@@ -270,6 +276,9 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         case .leave:
             refreshTask?.cancel()
             await refreshTask?.value
+            libraryTask?.cancel()
+            await libraryTask?.value
+            await library?.suspend()
             let outcome = try await engine.leave()
             observations?.cancel()
             refreshLoop?.cancel()
@@ -399,6 +408,12 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         if lastPresence != metadata {
             try await engine.sendHeartbeat(metadata)
             lastPresence = metadata
+        }
+        if libraryTask == nil, let library {
+            libraryTask = Task { [weak self] in
+                defer { self?.libraryTask = nil }
+                try? await library.refresh()
+            }
         }
     }
 }

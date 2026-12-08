@@ -92,7 +92,7 @@ struct SyncRecord: Sendable {
         return try Self.validatePayload(SyncJSON.parse(raw), collection: scope.collection, deleted: deleted)
     }
 
-    static func known(_ collection: String) -> Bool { collection == "device" || collection == "usage" }
+    static func known(_ collection: String) -> Bool { collection == "device" || collection == "usage" || collection == SyncLibraryRecords.collection }
 
     private static func validatePayload(_ value: SyncJSON, collection: String, deleted: Bool) throws -> SyncJSON? {
         if deleted {
@@ -102,6 +102,8 @@ struct SyncRecord: Sendable {
         switch collection {
         case "device": return try SyncUsage.validateDevice(value)
         case "usage": return try SyncUsage.validatePayload(value)
+        // Scope-specific validation happens per item, after head verification.
+        case SyncLibraryRecords.collection: return value
         default: return nil
         }
     }
