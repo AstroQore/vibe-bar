@@ -79,6 +79,7 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// advances only after a batch mutation or erase commits successfully.
     private var contentRevisionValue: UInt64 = 0
     private var syncRevision: UInt64 = 0
+    private var trackingSyncHours = false
     private var syncAttachment: SyncUsageAttachment?
     /// See `optimizeStorage`.
     private var didOptimizeStorage = false
@@ -1001,6 +1002,61 @@ public actor UsageEventLedger: CostUsageEventSink {
     }
 
     func localContentRevision() -> UInt64 { contentRevisionValue }
+
+    /// Install connection-local triggers only while device sync uses this
+    /// ledger. They see the same committed changes and rollbacks as the
+    /// source rows, including replacements, metadata enrichment and deletes.
+    func syncHourRevisions() throws -> [Int64: Int64] {
+        if !trackingSyncHours {
+            try execute("""
+                CREATE TEMP TABLE IF NOT EXISTS sync_hour_versions (hour INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
+                CREATE TEMP TRIGGER IF NOT EXISTS sync_hour_insert AFTER INSERT ON main.usage_events
+                BEGIN
+                    INSERT INTO sync_hour_versions VALUES (NEW.ts - NEW.ts % 3600, 1)
+                    ON CONFLICT(hour) DO UPDATE SET revision=revision+1;
+                END;
+                CREATE TEMP TRIGGER IF NOT EXISTS sync_hour_delete AFTER DELETE ON main.usage_events
+                BEGIN
+                    INSERT INTO sync_hour_versions VALUES (OLD.ts - OLD.ts % 3600, 1)
+                    ON CONFLICT(hour) DO UPDATE SET revision=revision+1;
+                END;
+                CREATE TEMP TRIGGER IF NOT EXISTS sync_hour_update AFTER UPDATE ON main.usage_events
+                WHEN OLD.ts IS NOT NEW.ts OR OLD.tool IS NOT NEW.tool OR OLD.harness IS NOT NEW.harness
+                  OR OLD.model IS NOT NEW.model OR OLD.project IS NOT NEW.project OR OLD.session_id IS NOT NEW.session_id
+                  OR OLD.native_session_id IS NOT NEW.native_session_id OR OLD.native_identity IS NOT NEW.native_identity
+                  OR OLD.usage_parser_version IS NOT NEW.usage_parser_version OR OLD.fresh_input IS NOT NEW.fresh_input
+                  OR OLD.output IS NOT NEW.output OR OLD.cache_read IS NOT NEW.cache_read
+                  OR OLD.cache_creation IS NOT NEW.cache_creation OR OLD.cache_creation_1h IS NOT NEW.cache_creation_1h
+                  OR OLD.service_tier IS NOT NEW.service_tier OR OLD.status IS NOT NEW.status
+                  OR (CASE WHEN OLD.cost_source='reported' THEN OLD.cost_micros END)
+                    IS NOT (CASE WHEN NEW.cost_source='reported' THEN NEW.cost_micros END)
+                BEGIN
+                    INSERT INTO sync_hour_versions VALUES (OLD.ts - OLD.ts % 3600, 1)
+                    ON CONFLICT(hour) DO UPDATE SET revision=revision+1;
+                    INSERT INTO sync_hour_versions
+                    SELECT NEW.ts - NEW.ts % 3600, 1 WHERE OLD.ts / 3600 <> NEW.ts / 3600
+                    ON CONFLICT(hour) DO UPDATE SET revision=revision+1;
+                END;
+                """)
+            trackingSyncHours = true
+        }
+        var revisions: [Int64: Int64] = [:]
+        try forEachDashboardRow("SELECT hour,revision FROM temp.sync_hour_versions", []) { statement in
+            revisions[sqlite3_column_int64(statement, 0)] = sqlite3_column_int64(statement, 1)
+        }
+        return revisions
+    }
+
+    func stopTrackingSyncHours() throws {
+        guard trackingSyncHours else { return }
+        try execute("""
+            DROP TRIGGER IF EXISTS temp.sync_hour_insert;
+            DROP TRIGGER IF EXISTS temp.sync_hour_delete;
+            DROP TRIGGER IF EXISTS temp.sync_hour_update;
+            DROP TABLE IF EXISTS temp.sync_hour_versions;
+            """)
+        trackingSyncHours = false
+    }
 
     func attachSyncedUsage(_ attachment: SyncUsageAttachment?, indexChanged: Bool = false) throws {
         if attachment != syncAttachment {
@@ -4508,6 +4564,23 @@ extension UsageEventLedger {
             if let id = columnText(statement, 0) { ids.insert(id) }
         }
         return ids
+    }
+
+    func syncSessionTokenTotals(since: Date) throws -> [String: Int64] {
+        var tokens: [String: Int64] = [:]
+        try forEachDashboardRow("""
+            SELECT COALESCE(native_session_id, session_id), tool, harness,
+                   SUM(fresh_input + output + cache_read + cache_creation)
+            FROM usage_events WHERE ts>=? AND COALESCE(native_session_id, session_id) IS NOT NULL
+              AND \(Self.succeededOrUnknownSQL)
+            GROUP BY 1, 2, 3
+            """, [.integer(Int64(since.timeIntervalSince1970))]) { statement in
+            guard let id = columnText(statement, 0), let harness = dashboardHarness(statement, tool: 1, harness: 2) else { return }
+            let key = "\(harness.rawValue):\(id)"
+            let (total, overflow) = tokens[key, default: 0].addingReportingOverflow(sqlite3_column_int64(statement, 3))
+            if !overflow { tokens[key] = total }
+        }
+        return tokens
     }
 
     /// Whole-session totals for every session id the detail rows carry

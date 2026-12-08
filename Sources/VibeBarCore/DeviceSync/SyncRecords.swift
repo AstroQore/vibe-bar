@@ -85,14 +85,14 @@ struct SyncRecord: Sendable {
         let raw: Data
         switch plaintext.first {
         case 0: raw = Data(plaintext.dropFirst())
-        case 1: raw = try Self.inflate(Data(plaintext.dropFirst()))
+        case 1: raw = try Self.inflate(Data(plaintext.dropFirst()), limit: Self.payloadLimit(scope.collection))
         default: throw SyncProtocolError("compression_mode")
         }
-        try syncRequire(raw.count <= Self.inflatedLimit, "inflated_size")
+        try syncRequire(raw.count <= Self.payloadLimit(scope.collection), "inflated_size")
         return try Self.validatePayload(SyncJSON.parse(raw), collection: scope.collection, deleted: deleted)
     }
 
-    static func known(_ collection: String) -> Bool { collection == "device" || collection == "usage" }
+    static func known(_ collection: String) -> Bool { ["device", "usage", "quota", "session", "transcript", "request"].contains(collection) }
 
     private static func validatePayload(_ value: SyncJSON, collection: String, deleted: Bool) throws -> SyncJSON? {
         if deleted {
@@ -102,6 +102,12 @@ struct SyncRecord: Sendable {
         switch collection {
         case "device": return try SyncUsage.validateDevice(value)
         case "usage": return try SyncUsage.validatePayload(value)
+        case "quota": return value["kind"] == .string("quota_snapshot") && value["schema"] == .int(1) ? value : nil
+        case "session": return value["kind"] == .string("session_block") && value["schema"] == .int(1) ? value : nil
+        case "transcript":
+            return value["schema"] == .int(1) && value["kind"] == .string("transcript") ? value : nil
+        case "request":
+            return value["schema"] == .int(1) && ["transcript_request", "transcript_response"].contains(value["kind"]?.text ?? "") ? value : nil
         default: return nil
         }
     }
@@ -119,10 +125,20 @@ struct SyncRecord: Sendable {
         return Data(compressed.prefix(Int(size)))
     }
 
-    private static func inflate(_ data: Data) throws -> Data {
+    private static func payloadLimit(_ collection: String) -> Int {
+        switch collection {
+        case "quota": SyncQuota.limit
+        case "session": SyncSession.maximumBlockBytes
+        case "transcript": SyncTranscript.maxPayloadBytes
+        case "request": 4 * 1024
+        default: inflatedLimit
+        }
+    }
+
+    private static func inflate(_ data: Data, limit: Int) throws -> Data {
         // Leave one byte beyond the limit to distinguish an exact-size
         // stream from one whose output exceeds the bound.
-        var output = Data(count: inflatedLimit + 1)
+        var output = Data(count: limit + 1)
         var stream = z_stream()
         try syncRequire(inflateInit_(&stream, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK, "invalid_zlib")
         defer { inflateEnd(&stream) }
@@ -135,7 +151,7 @@ struct SyncRecord: Sendable {
                 return zlib.inflate(&stream, Z_FINISH)
             }
         }
-        try syncRequire(stream.total_out <= inflatedLimit, "inflated_size")
+        try syncRequire(stream.total_out <= limit, "inflated_size")
         try syncRequire(status == Z_STREAM_END && stream.avail_in == 0, "invalid_zlib")
         return Data(output.prefix(Int(stream.total_out)))
     }

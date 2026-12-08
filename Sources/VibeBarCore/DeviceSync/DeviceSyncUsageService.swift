@@ -50,8 +50,14 @@ public actor DeviceSyncUsageService {
         publisher = SyncUsagePublisher(ledger: ledger, engine: engine, homeDirectory: homeDirectory, clock: clock)
     }
 
+    public func hasPendingPublication() async -> Bool { await publisher.hasPendingPublication() }
+
     public func publish(preferences: DeviceSyncPreferences = .default) async throws {
-        try await publisher.publish(excludedDirectories: preferences.excludedDirectories)
+        if preferences.syncUsage {
+            try await publisher.publish(excludedDirectories: preferences.excludedDirectories)
+        } else {
+            try await publisher.disable()
+        }
     }
 
     @discardableResult
@@ -140,6 +146,7 @@ public actor DeviceSyncUsageService {
     }
 
     public func detach() async {
+        await publisher.pause()
         try? await ledger.attachSyncedUsage(nil)
         lastLocalRevision = nil
         lastPricing = nil

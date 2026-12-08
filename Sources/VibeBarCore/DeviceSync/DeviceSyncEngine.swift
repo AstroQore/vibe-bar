@@ -134,6 +134,10 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     private var observed: [String: Observation] = [:]
     private var heartbeat: SyncJSON?
     private var lastHeartbeat: Duration?
+    private var pendingCollectionChanges: Set<String> = []
+    private var collectionRevisions: [String: UInt64] = [:]
+
+    func collectionRevision(_ name: String) -> UInt64 { collectionRevisions[name, default: 0] }
     public private(set) var snapshot = SyncDeviceSnapshot(local: .notConfigured)
 
     public init(homeDirectory: String = RealHomeDirectory.path) {
@@ -656,13 +660,18 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         let previous = current.pin!
         do {
             current.pin = try await store.apply(page, workspace: current.workspace, device: current.device,
-                pin: previous, floors: current.floors, decode: { [identity = current.identity] in try identity.decrypt($0) })
+                pin: previous, floors: current.floors, receivedAt: timing.wallSeconds(), decode: { [identity = current.identity] in try identity.decrypt($0) })
         } catch let error as SyncProtocolError where error.code == "roster_fork" {
             stoppedWriting = true
             publish(.conflict)
             throw error
         }
         context = current
+        for change in page.changes where change.kind == .head {
+            if let name = change.object["collection"]?.text, SyncRecord.known(name) {
+                pendingCollectionChanges.insert(name)
+            }
+        }
         let latest = current.pin!.latest!
         if page.changes.contains(where: { $0.kind == .keyPacket || $0.kind == .roster }) {
             try await importPackets(&current, latest: latest)
@@ -679,7 +688,9 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 try verifyAvailableKeys(current, latest: latest)
                 let empty = try SyncFeedPage(.object(["changes": .array([]), "next_after": .string(cursor), "drained": .bool(true)]))
                 _ = try await store.apply(empty, workspace: current.workspace, device: current.device,
-                    pin: current.pin!, floors: current.floors, decode: { [identity = current.identity] in try identity.decrypt($0) })
+                    pin: current.pin!, floors: current.floors, receivedAt: timing.wallSeconds(), decode: { [identity = current.identity] in try identity.decrypt($0) })
+                for name in pendingCollectionChanges { collectionRevisions[name, default: 0] &+= 1 }
+                pendingCollectionChanges.removeAll(keepingCapacity: true)
                 // A durable page can finish applying as the Mac sleeps or
                 // the route changes. It cannot begin the new connection's
                 // presence baseline.
@@ -890,7 +901,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             }
             let header = scope.fields.merging(.object(["head": .int(number), "generation": .int(Int64(keys.count)),
                 "key": .string(key), "deleted": change["deleted"]!]))
-            let compress = try payload.encoded().count > 48_000
+            let compress = try (collection == "transcript" && change["deleted"] != .bool(true)) || payload.encoded().count > 48_000
             let record = try SyncRecord.make(header, recipient: recipient, payload: payload, compress: compress)
             serializedRecordBytes += record.bytes.count + 1
             try syncRequire(serializedRecordBytes < SyncRelayClient.maximum, "commit_size")
@@ -908,7 +919,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         return try SyncStore.Pending(collection: collection, body: bytes, plaintext: work.encoded())
     }
 
-    private func flush(_ collection: String? = nil) async throws {
+    func flush(_ collection: String? = nil) async throws {
         for pending in try await store.pending(collection) { try await send(pending) }
     }
 

@@ -93,6 +93,8 @@ public enum DeviceSyncAction: Sendable {
 public struct DeviceSyncPresentation: Sendable, Equatable {
     public var status: SyncDeviceSnapshot
     public var usage: [String: DeviceUsageTotals]
+    public var quota: DeviceSyncQuotaSelection
+    public var ranges: [DeviceSyncRange: DeviceSyncRangeStatus]
     public var preferences: DeviceSyncPreferences
     public var operation: DeviceSyncOperation?
     public var error: DeviceSyncFailure?
@@ -106,9 +108,16 @@ public struct DeviceSyncPresentation: Sendable, Equatable {
     public var lastManualSync: Date?
 
     public init(status: SyncDeviceSnapshot = .init(local: .notConfigured),
-                usage: [String: DeviceUsageTotals] = [:], preferences: DeviceSyncPreferences = .default) {
+                usage: [String: DeviceUsageTotals] = [:], preferences: DeviceSyncPreferences = .default,
+                quota: DeviceSyncQuotaSelection = .init(),
+                ranges: [DeviceSyncRange: DeviceSyncRangeStatus] = [:]) {
         self.status = status
         self.usage = usage
+        self.quota = quota
+        self.ranges = ranges
+        for range in DeviceSyncRange.builtIn where self.ranges[range] == nil {
+            self.ranges[range] = .init(enabled: preferences.isEnabled(range))
+        }
         self.preferences = preferences
     }
 }
@@ -126,4 +135,11 @@ public protocol DeviceSyncModeling: AnyObject {
     func abandonEnrollment()
     func setDevice(_ id: String, includedInCostTotal: Bool)
     func setExcludedDirectories(_ paths: [String])
+    func setRange(_ range: DeviceSyncRange, enabled: Bool)
+    func setPrepushTranscripts(_ enabled: Bool)
+}
+
+public extension DeviceSyncModeling {
+    func setRange(_ range: DeviceSyncRange, enabled: Bool) {}
+    func setPrepushTranscripts(_ enabled: Bool) {}
 }

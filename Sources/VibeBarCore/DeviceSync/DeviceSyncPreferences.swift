@@ -5,19 +5,40 @@ public struct DeviceSyncPreferences: Codable, Equatable, Sendable {
 
     public var excludedDirectories: [String]
     public var excludedCostDevices: Set<String>
+    public var syncUsage: Bool
+    public var syncQuota: Bool
+    public var syncSessions: Bool
+    public var shareTranscripts: Bool
+    public var prepushTranscripts: Bool
+    public var additionalRanges: [String: Bool]
 
-    public init(excludedDirectories: [String] = [], excludedCostDevices: Set<String> = []) {
+    public init(excludedDirectories: [String] = [], excludedCostDevices: Set<String> = [], syncQuota: Bool = true, syncSessions: Bool = true,
+                shareTranscripts: Bool = false, prepushTranscripts: Bool = false,
+                syncUsage: Bool = true, additionalRanges: [String: Bool] = [:]) {
         self.excludedDirectories = excludedDirectories
         self.excludedCostDevices = excludedCostDevices
+        self.syncUsage = syncUsage
+        self.syncQuota = syncQuota
+        self.syncSessions = syncSessions
+        self.shareTranscripts = shareTranscripts
+        self.prepushTranscripts = prepushTranscripts
+        self.additionalRanges = additionalRanges
     }
 
     private enum CodingKeys: String, CodingKey {
-        case excludedDirectories, excludedCostDevices
+        case excludedDirectories, excludedCostDevices, syncUsage, syncQuota, syncSessions, shareTranscripts, prepushTranscripts
+        case additionalRanges
     }
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         excludedDirectories = try values.decodeIfPresent([String].self, forKey: .excludedDirectories) ?? []
+        shareTranscripts = try values.decodeIfPresent(Bool.self, forKey: .shareTranscripts) ?? false
+        prepushTranscripts = try values.decodeIfPresent(Bool.self, forKey: .prepushTranscripts) ?? false
+        syncSessions = try values.decodeIfPresent(Bool.self, forKey: .syncSessions) ?? true
+        syncUsage = try values.decodeIfPresent(Bool.self, forKey: .syncUsage) ?? true
+        additionalRanges = try values.decodeIfPresent([String: Bool].self, forKey: .additionalRanges) ?? [:]
+        syncQuota = try values.decodeIfPresent(Bool.self, forKey: .syncQuota) ?? true
         excludedCostDevices = Set(try values.decodeIfPresent([String].self, forKey: .excludedCostDevices) ?? [])
     }
 
@@ -25,10 +46,37 @@ public struct DeviceSyncPreferences: Codable, Equatable, Sendable {
         var values = encoder.container(keyedBy: CodingKeys.self)
         try values.encode(excludedDirectories, forKey: .excludedDirectories)
         try values.encode(excludedCostDevices.sorted(), forKey: .excludedCostDevices)
+        try values.encode(syncUsage, forKey: .syncUsage)
+        try values.encode(additionalRanges, forKey: .additionalRanges)
+        try values.encode(syncQuota, forKey: .syncQuota)
+        try values.encode(syncSessions, forKey: .syncSessions)
+        try values.encode(shareTranscripts, forKey: .shareTranscripts)
+        try values.encode(prepushTranscripts, forKey: .prepushTranscripts)
+    }
+
+    public func isEnabled(_ range: DeviceSyncRange) -> Bool {
+        switch range {
+        case .usage: syncUsage
+        case .quota: syncQuota
+        case .sessions: syncSessions
+        case .transcripts: shareTranscripts
+        default: additionalRanges[range.rawValue] ?? false
+        }
+    }
+
+    public mutating func setEnabled(_ enabled: Bool, for range: DeviceSyncRange) {
+        switch range {
+        case .usage: syncUsage = enabled
+        case .quota: syncQuota = enabled
+        case .sessions: syncSessions = enabled
+        case .transcripts: shareTranscripts = enabled
+        default: additionalRanges[range.rawValue] = enabled
+        }
     }
 
     struct ProjectRules: Equatable, Sendable {
         private let directories: Set<String>
+        private let resolvedDirectories: Set<String>
 
         init(_ paths: [String], homeDirectory: String) {
             directories = Set(paths.compactMap { path in
@@ -37,7 +85,12 @@ public struct DeviceSyncPreferences: Codable, Equatable, Sendable {
                 guard expanded.hasPrefix("/") else { return nil }
                 return URL(fileURLWithPath: expanded).standardizedFileURL.path
             })
+            resolvedDirectories = Set(directories.map {
+                URL(fileURLWithPath: $0).resolvingSymlinksInPath().standardizedFileURL.path
+            })
         }
+
+        var hasExclusions: Bool { !directories.isEmpty }
 
         var digest: String {
             SyncCrypto.b64(SyncCrypto.sha(SyncCrypto.fields(directories.sorted().map(SyncCrypto.Field.text))))
@@ -45,9 +98,20 @@ public struct DeviceSyncPreferences: Codable, Equatable, Sendable {
 
         func allows(_ path: String) -> Bool {
             guard path.hasPrefix("/") else { return false }
-            var candidate = URL(fileURLWithPath: path).standardizedFileURL
+            return isOutside(URL(fileURLWithPath: path).standardizedFileURL, exclusions: directories)
+        }
+
+        func allowsSessionPath(_ path: String) -> Bool {
+            guard allows(path) else { return false }
+            guard hasExclusions else { return true }
+            return isOutside(URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL,
+                             exclusions: resolvedDirectories)
+        }
+
+        private func isOutside(_ url: URL, exclusions: Set<String>) -> Bool {
+            var candidate = url
             while true {
-                if directories.contains(candidate.path) { return false }
+                if exclusions.contains(candidate.path) { return false }
                 if candidate.path == "/" { return true }
                 candidate.deleteLastPathComponent()
             }

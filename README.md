@@ -679,15 +679,16 @@ audit metadata only. Derived state stays under:
   the memory engine — *memory notes*. `session_insights.json` keeps counts,
   verdicts and your accepted or ignored suggestions, never what was sent.
 - Device sync is off by default. Joining a workspace sends end-to-end
-  encrypted device presence and per-request usage to its Relay. Records can
-  contain timestamps, harnesses, models, token counts, reported costs, native
-  usage hashes, session identifiers and allowed project directories. Excluding
-  a directory hides the project field while preserving tokens and cost.
-  Provider credentials, recovery keys, logs and session contents stay local.
-  The Relay sees transport metadata and authenticates the device with its own
-  workspace bearer. Synchronized detail is retained for up to 400 days.
-  Requests without a native usage ID count on each reporting device.
-  Privacy Mode and demo mode pause device sync.
+  encrypted presence, usage, quota snapshots and recent session metadata to
+  its Relay. Quota records identify accounts by a workspace-keyed hash.
+  An excluded directory hides the project field in usage records and
+  withholds the entire session from session sync. Transcript sharing and
+  pre-push are separate opt-ins. Shared excerpts contain redacted text and
+  brief tool previews and expire after 90 days. Provider credentials,
+  recovery keys and raw logs stay local. The Relay sees transport metadata
+  and authenticates the device with its workspace bearer. Usage detail is
+  retained for up to 400 days. Requests without a native usage ID count on
+  each reporting device. Privacy Mode and demo mode pause device sync.
 - The other things Vibe Bar sends out are narrow and each is yours to start:
   a Skills search sends your query to `skills.sh`; Check Updates (or the
   opt-in, off-by-default daily check) asks `api.github.com` and `github.com`

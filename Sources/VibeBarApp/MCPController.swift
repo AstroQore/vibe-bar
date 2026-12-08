@@ -33,7 +33,7 @@ final class MCPController: ObservableObject, MCPDataSource {
         return "~" + socketPath.dropFirst(home.count)
     }
 
-    private weak var environment: AppEnvironment?
+    private(set) weak var environment: AppEnvironment?
     private var server: MCPServer?
     private var socketServer: MCPSocketServer?
     private var cancellables: Set<AnyCancellable> = []
@@ -157,7 +157,8 @@ final class MCPController: ObservableObject, MCPDataSource {
             grok: environment.grokQuotaForXSubscription
         )
 
-        return identities.map { identity in
+        let selection = environment.deviceSync.presentation.quota
+        let accounts = identities.map { identity in
             let quota = quotaService.cachedQuota(for: identity.id)
                 ?? AccountQuota(
                     accountId: identity.id,
@@ -167,6 +168,13 @@ final class MCPController: ObservableObject, MCPDataSource {
                     email: identity.email,
                     queriedAt: Date(timeIntervalSince1970: 0)
                 )
+            if let remote = selection.preferredRemoteByLocalAccountID[identity.id],
+               remote.fetchedAt > quota.queriedAt || !quota.hasUsageData {
+                return MCPQuotaAccountDTO(synced: remote, localQuota: quota,
+                    lastAttempted: quotaService.lastAttemptedByAccount[identity.id],
+                    inFlight: quotaService.inFlightAccountIds.contains(identity.id),
+                    localError: quotaService.lastErrorByAccount[identity.id])
+            }
             var forecasts: [String: QuotaPaceForecast] = [:]
             var capacity: [String: QuotaCapacityEstimate] = [:]
             if includeForecast {
@@ -195,8 +203,14 @@ final class MCPController: ObservableObject, MCPDataSource {
                 inFlight: quotaService.inFlightAccountIds.contains(identity.id),
                 error: quotaService.lastErrorByAccount[identity.id],
                 forecastsByBucketID: forecasts,
-                capacityByBucketID: capacity
+                capacityByBucketID: capacity,
+                source: selection.localDevice.flatMap { quota.queriedAt.timeIntervalSince1970 > 0
+                    ? .init(device: $0, fetchedAt: quota.queriedAt) : nil }
             )
+        }
+        return accounts + selection.remoteOnly.compactMap { remote in
+            guard tools?.contains(remote.tool) ?? true else { return nil }
+            return MCPQuotaAccountDTO(synced: remote)
         }
     }
 
@@ -422,7 +436,7 @@ final class MCPController: ObservableObject, MCPDataSource {
         return true
     }
 
-    func searchSessions(
+    func searchLocalSessions(
         query: String,
         filter: SessionQueryFilter,
         limit: Int
@@ -510,7 +524,7 @@ final class MCPController: ObservableObject, MCPDataSource {
     private static let listScanCap = 4_000
     private static let listStorePageSize = 500
 
-    func listSessions(
+    func listLocalSessions(
         filter: SessionQueryFilter,
         offset: Int,
         limit: Int
@@ -611,6 +625,18 @@ final class MCPController: ObservableObject, MCPDataSource {
         locator: SessionLocator,
         window: TranscriptWindowRequest
     ) async throws -> SessionTranscriptResult {
+        if let device = locator.deviceID {
+            let result: DeviceSyncTranscriptResult
+            if let sync = environment?.deviceSync, sync.canReadSyncedTranscripts, let service = sync.transcripts {
+                let summary = try? await sync.sessions?.remoteSummary(sessionID: locator.sessionID, provider: locator.provider, device: device)
+                let read = await service.remoteTranscript(sessionID: locator.sessionID, device: device, waitUpTo: .seconds(20),
+                                                          provider: locator.provider, summary: summary)
+                result = sync.canReadSyncedTranscripts ? read : .unavailable
+            } else {
+                result = .unavailable
+            }
+            return SessionTranscriptResult(remote: result, locator: locator, request: window)
+        }
         let found = try await readingSessions(isEmpty: { $0 == nil }) { index in
             try await index.summary(provider: locator.provider, sessionID: locator.sessionID)
         }

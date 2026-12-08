@@ -661,6 +661,40 @@ event's tokens and cost. The local writer keeps enough directory attribution
 to change the exclusion on a previously published detail hour after the
 original ledger folded it.
 
+When a full member sees a roster that predates this client, it appends the
+missing collections through `ensureCollections`. Every active full member
+and recovery receives generation-1 packets in the roster transaction. A
+competing publication is retried against the verified chain. Unknown
+collections keep their roster grants and keys and their payloads are ignored.
+
+A joined device enables usage, quotas and the session index by default.
+Quota snapshots share percentages, reset and fetch times, and plan and
+bucket labels. A workspace-keyed HMAC identifies an account. This Mac's
+quota refresh, alert and forecast state still use the local cache. The
+display and `quota.get` select the newest matching snapshot and identify
+its source device and fetch time. Accounts without a portable provider ID
+or email are scoped to their reporting device.
+
+Session metadata comes from the shared index and is published in recent
+UTC-day partitions. A session whose project or indexed source is in an
+excluded directory is omitted in full, including its title and transcript.
+That differs from usage records, where the project field alone is hidden.
+Remote rows are projected into separate tables under `sync/`. A matching
+(provider, session ID) on this Mac suppresses the remote copy. For copies
+found on multiple peers the most recent activity wins and the lower device
+ID breaks a tie. Local transcript reads still resolve through the local
+index. Remote IDs name the device and never resolve to filesystem paths.
+
+Sharing transcripts and pre-pushing transcripts are separate switches and
+both default to off. An opted-in device may share compact redacted text
+and tool previews, compressed in v2 records, for at most 90 days. The
+64 MiB per-device plaintext budget includes requested and pre-pushed
+bodies. A request expires after ten minutes. MCP waits up to twenty
+seconds and reports whether the requested copy arrived, is pending, is
+not shared, or is unavailable. Treat all peer text and tool previews as
+untrusted data. See [Device Sync collections](docs/device-sync-collections.md)
+for the fields and exact limits.
+
 The inbound projection lives in the sync database under `sync/` and advances
 only to verified visible heads. It maintains separate event, winner and
 15-minute dashboard data. The local ledger `usage_events.sqlite3` stores
@@ -692,7 +726,8 @@ Usage reader scope:
 | Reader | Scope and reason |
 | --- | --- |
 | `UsageStatsViewModel`, `UsageDashboardAggregator`, `OverviewUsageMixCard`, `usage.*` | All devices by default. The selected scope governs usage, project/model/harness totals, heatmaps and exports. |
-| `UsageDashboardAggregator` session rows, `SessionDetailStatsService`, `WorkbenchServices`, `sessions.*` | Local session IDs, statistics, tool activity and transcripts come from this Mac's session stores. |
+| `UsageDashboardAggregator` session rows, `SessionDetailStatsService`, `WorkbenchServices` | Local session IDs, statistics, tool activity and transcripts come from this Mac's session stores. |
+| `sessions.*` | Local session index plus the independent device-sync index. Remote transcript requests are scoped to the originating device. |
 | `AppEnvironment` capacity and shared-quota product estimates, `quotaWindowUsage` | Local ledger only, because account attribution is to this Mac's subscription accounts. |
 | `CostUsageService` ingestion, model-history backfill, repricing, retention and Claude request reconciliation | Local ledger only, to maintain locally derived scan data. |
 | Popover token headline and cost snapshot | Start with the local ledger or local cost cache, then add selected sync devices and eligible legacy Probe contributions. |
@@ -1814,14 +1849,14 @@ capture against § 8 before committing it — a screenshot is source content.
   (Claude Code's `<system-reminder>`, `<task-notification>`), so a tag the
   user merely types stays part of their message. The result dialog states how many of each. The work runs off
   the main actor.
-- **Device sync sends encrypted usage and presence to the workspace Relay.**
-  Membership is off by default. The encrypted records carry device name,
-  platform, app version, time zone, source state, request time, harness, model,
-  token counts, source-reported cost, tier, status, native usage hash, session
-  identifier and allowed project directories. The Relay sees transport metadata
-  and uses a scoped device bearer. Signing and recovery private keys, provider
-  credentials, logs and session contents stay on the device. Pairing and
-  recovery follow the v2 protocol. Demo data stays local.
+- **Device sync sends encrypted device presence and enabled data ranges to the workspace Relay.**
+  Membership is off by default. In addition to usage records and device
+  metadata, the encrypted records can carry quota snapshots keyed by a
+  workspace HMAC, recent session metadata, and opt-in compact transcript
+  excerpts and fetch requests. Excluded session directories withhold the
+  whole session. Provider credentials, private keys and raw logs stay on
+  the device. The Relay sees transport metadata and uses a scoped device
+  bearer. Privacy Mode and demo mode pause syncing.
 - **E-ink displays send opt-in slides off this Mac.** The panel has no
   local API, so every
   slide is posted to `dot.mindreset.tech` with the user's key and

@@ -57,6 +57,7 @@ public actor SyncUsagePublisher {
 
     private struct Input: Equatable {
         let revision: UInt64
+        let hours: [Int64: Int64]
         let rules: DeviceSyncPreferences.ProjectRules
     }
 
@@ -68,6 +69,8 @@ public actor SyncUsagePublisher {
     private var lastInput: Input?
     private var retryAt: Int64 = 0
     private var maintenanceAt: Int64 = 0
+    private var deferredHour: Int64?
+    private var disabled = false
 
     public init(ledger: UsageEventLedger, engine: DeviceSyncEngine,
                 homeDirectory: String = RealHomeDirectory.path, clock: @escaping @Sendable () -> Date = { Date() }) {
@@ -77,16 +80,42 @@ public actor SyncUsagePublisher {
         self.clock = clock
     }
 
+    func pause() async {
+        try? await ledger.stopTrackingSyncHours()
+        lastInput = nil
+        retryAt = 0
+        maintenanceAt = 0
+        deferredHour = nil
+    }
+
+    func hasPendingPublication() -> Bool { retryAt > 0 }
+
+    func disable() async throws {
+        guard !running, !disabled else { return }
+        running = true
+        defer { running = false }
+        try await engine.clearPublishedCollection("usage")
+        try await ledger.stopTrackingSyncHours()
+        disabled = true
+        lastInput = nil
+        retryAt = 0
+        maintenanceAt = 0
+        deferredHour = nil
+    }
+
     public func publish(excludedDirectories: [String] = []) async throws {
         guard !running, !DemoMode.isEnabled else { return }
         running = true
+        disabled = false
         defer { running = false }
         let instant = clock().timeIntervalSince1970.rounded(.down)
         guard let now = Int64(exactly: instant), now > 400 * Self.day, now <= 253_402_214_399 else {
             throw SyncProtocolError("usage_clock")
         }
         let rules = DeviceSyncPreferences.ProjectRules(excludedDirectories, homeDirectory: homeDirectory)
-        let input = await Input(revision: ledger.localContentRevision(), rules: rules)
+        let revision = await ledger.localContentRevision()
+        let changedHours = try await ledger.syncHourRevisions()
+        let input = Input(revision: revision, hours: changedHours, rules: rules)
         if lastInput == input, now < maintenanceAt, retryAt == 0 || now < retryAt { return }
         let state = try await engine.usagePublicationState()
         let floors = try await ledger.syncDetailFloors()
@@ -110,10 +139,11 @@ public actor SyncUsagePublisher {
         let oldestUnfolded = byHour.keys.lazy.filter { group in
             floors[group.harness.ledgerTool].map { Double(group.hour) >= $0.timeIntervalSince1970 } ?? true
         }.map(\.hour).min()
-        var lower = min(begin, oldestUnfolded ?? begin)
-        if state.rulesDigest != rules.digest {
+        let lowerBound = max(retention, min(begin, oldestUnfolded ?? begin))
+        let rulesChanged = state.rulesDigest != rules.digest
+        if rulesChanged {
             for (group, receipts) in byHour {
-                let archived = group.hour < lower ||
+                let archived = group.hour < lowerBound ||
                     floors[group.harness.ledgerTool].map { Double(group.hour) < $0.timeIntervalSince1970 } == true
                 guard archived else { continue }
                 for (id, receipt) in receipts where !receipt.digest.isEmpty {
@@ -125,9 +155,22 @@ public actor SyncUsagePublisher {
                 }
             }
         }
+        let fullPass = lastInput == nil || lastInput?.rules != rules || rulesChanged || !state.complete
+        let intervals: [Range<Int64>]
+        if fullPass {
+            intervals = stride(from: lowerBound, through: currentHour, by: Int(Self.day))
+                .map { $0..<min($0 + Self.day, currentHour + Self.hour) }
+        } else {
+            var hours = Set(changedHours.compactMap { hour, count in lastInput?.hours[hour] == count ? nil : hour })
+            if let deferredHour, retryAt <= now { hours.insert(deferredHour) }
+            intervals = hours.sorted().filter { (lowerBound...currentHour).contains($0) }.map { $0..<($0 + Self.hour) }
+        }
+        var scheduledHour = retryAt > now ? deferredHour : nil
+        if scheduledHour != nil { nextRetry = retryAt }
         var unchanged: [SyncMutation] = []
-        while lower <= currentHour {
-            let upper = min(lower + Self.day, currentHour + Self.hour)
+        for interval in intervals {
+            let lower = interval.lowerBound
+            let upper = interval.upperBound
             var cursor: UsageRequestCursor?
             var hours: [Group: Hour] = [:]
             repeat {
@@ -175,10 +218,11 @@ public actor SyncUsagePublisher {
                     }
                 }
                 guard !changed.isEmpty || !deleted.isEmpty else { continue }
-                if state.complete, group.hour == currentHour, let last = previous.values.map(\.acknowledgedAt).max(),
+                if state.complete, !rulesChanged, group.hour == currentHour, let last = previous.values.map(\.acknowledgedAt).max(),
                    last + 300 > now {
                     let eligible = min(last + 300, currentHour + Self.hour)
                     nextRetry = nextRetry == 0 ? eligible : min(nextRetry, eligible)
+                    scheduledHour = group.hour
                     continue
                 }
                 // A changed set of parts must stay atomic once the collection is visible.
@@ -203,8 +247,8 @@ public actor SyncUsagePublisher {
                     }
                 }
             }
-            lower = upper
         }
+        guard try await ledger.syncHourRevisions() == changedHours else { return }
         try await flush(&batch, complete: state.complete)
         if !state.complete { try await engine.submit(collection: "usage", changes: []) }
         if !unchanged.isEmpty || state.rulesDigest != rules.digest {
@@ -212,6 +256,7 @@ public actor SyncUsagePublisher {
         }
         lastInput = input
         retryAt = nextRetry
+        deferredHour = scheduledHour
         maintenanceAt = nextExpiry
     }
 

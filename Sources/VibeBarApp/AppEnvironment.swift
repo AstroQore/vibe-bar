@@ -34,6 +34,19 @@ final class AppEnvironment: ObservableObject {
         let engine = DeviceSyncEngine()
         let usage = usageLedger.map { DeviceSyncUsageService(ledger: $0, engine: engine) }
         return DeviceSyncModel(engine: engine, usage: usage, presentation: .init(preferences: preferences),
+            quota: DeviceSyncQuotaService(engine: engine),
+            sessions: DeviceSyncSessionService(engine: engine, ledger: usageLedger),
+            transcripts: DeviceSyncTranscriptService(engine: engine),
+            localSessionIndex: { [weak self] in
+                guard let index = self?.sessionIndexStorage else { return (nil, 0) }
+                return (index.store, index.refreshes?.state.generation ?? 0)
+            },
+            localQuota: { [weak self] in
+                guard let self else { return [] }
+                return self.accountStore.accounts.map {
+                    DeviceSyncLocalQuota(identity: $0, snapshot: self.quotaService.cachedQuota(for: $0.id))
+                }
+            },
             selectedProbes: { [weak self] in self?.settingsStore.settings.remoteCostIncludedMachineIDs ?? [] },
             writePreferences: { [weak self] preferences in self?.settingsStore.settings.deviceSync = preferences },
             usageChanged: { [weak self] in
@@ -722,6 +735,10 @@ final class AppEnvironment: ObservableObject {
             _ = PricingResolver.reloadIfChanged()
             await costService.refreshAll()
         }
+    }
+
+    func deviceSyncOverview(tools: [ToolType]) -> DeviceSyncCostOverview {
+        costService.deviceSyncOverview(tools: tools, localDeviceID: deviceSync.presentation.status.details.first(where: \.isLocal)?.id)
     }
 
     private func scheduleRemoteCostAggregation(machineIDs: Set<String>) {

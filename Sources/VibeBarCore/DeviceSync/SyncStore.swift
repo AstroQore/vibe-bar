@@ -63,6 +63,9 @@ public actor SyncStore {
         // SQLite inherits the database mode when it creates WAL sidecars.
         try db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA secure_delete=ON")
         try db.exec(Self.usageIndexSchema)
+        try db.exec(Self.sessionIndexSchema)
+        try db.exec(Self.transcriptIndexSchema)
+        try db.exec(Self.rangeTimeSchema)
         try db.exec("""
             CREATE TABLE IF NOT EXISTS usage_published (
               id TEXT PRIMARY KEY, digest BLOB NOT NULL, acknowledged_at INTEGER NOT NULL
@@ -211,6 +214,11 @@ public actor SyncStore {
                 DELETE FROM usage_published;
                 DELETE FROM usage_published_projects;
                 DELETE FROM usage_index_heads;
+                DELETE FROM remote_session_heads;
+                DELETE FROM remote_sessions;
+                DELETE FROM remote_transcript_heads;
+                DELETE FROM remote_transcripts;
+                DELETE FROM sync_range_times;
                 DELETE FROM usage_remote_events;
                 DELETE FROM usage_remote_slots;
                 DELETE FROM usage_local_ids;
@@ -268,7 +276,7 @@ public actor SyncStore {
     func cursor() throws -> String { try metadata("cursor")?.text ?? "0" }
 
     func apply(_ page: SyncFeedPage, workspace: String, device: String, pin suppliedPin: SyncRosterPin,
-               floors: [String: [String: SyncCheckpoint]], canRead: Bool = true,
+               floors: [String: [String: SyncCheckpoint]], canRead: Bool = true, receivedAt: Int64 = 0,
                decode: @Sendable (SyncRecord) throws -> SyncJSON?) throws -> SyncRosterPin {
         let db = try db()
         var pin = suppliedPin
@@ -325,6 +333,12 @@ public actor SyncStore {
                         try Self.drain(db, scope: scope, candidate: row[2].bytes, verified: row[3].bytes,
                                        visible: row[4].bytes, floor: floors[scope.owner]?[scope.collection],
                                        pin: pin, decode: decode)
+                        if scope.owner != device, let candidate = row[2].bytes, candidate != row[4].bytes,
+                           receivedAt > 0,
+                           try db.all("SELECT visible FROM streams WHERE collection=? AND owner=?", Self.scope(scope))
+                                .first?.first?.bytes == candidate {
+                            try Self.recordArrival(db, collection: scope.collection, at: receivedAt)
+                        }
                     }
                 }
                 try Self.setMetadata(db, "cursor", .string(rewinding ? "0" : page.next))
@@ -417,12 +431,16 @@ public actor SyncStore {
                 return (record, row[1], row[2])
             }
             try calculated.verify(head)
-            if scope.collection == "device" {
-                try syncRequire(head.count <= 1, "device_record_count")
-            }
+            if scope.collection == "device" { try syncRequire(head.count <= 1, "device_record_count") }
+            if scope.collection == "quota" { try syncRequire(head.count <= 1, "quota_record_count") }
+            var decodedBytes = 0
             let decoded = try records.map { record, bucket, key in
-                let payload = try decode(record)
-                return (try payload?.encoded(), bucket, key)
+                let payload = try decode(record)?.encoded()
+                decodedBytes += payload?.count ?? 0
+                if ["session", "transcript", "request", "quota"].contains(scope.collection) {
+                    try syncRequire(decodedBytes <= 96 * 1024 * 1024, "collection_batch_size")
+                }
+                return (payload, bucket, key)
             }
 
             for i in dirty {
@@ -613,6 +631,7 @@ public actor SyncStore {
             try calculated.verify(head)
             try db.run("INSERT OR REPLACE INTO writers VALUES (?,?)", [.text(head.scope.collection), .bytes(head.wire.encoded())])
             try db.run("DELETE FROM outbox WHERE collection=? AND body=?", [.text(pending.collection), .bytes(pending.body)])
+            try Self.recordPublication(db, collection: pending.collection, at: at)
         }
     }
 }

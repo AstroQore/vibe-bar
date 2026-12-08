@@ -249,6 +249,12 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         let updated = try await secondLedger.requestPage(onlyA, pageSize: 5)
         XCTAssertEqual(updated.rows.first?.totalTokens, 35)
         XCTAssertNil(updated.rows.first?.syncedProjectPath)
+        try await a.publish(preferences: .init(syncUsage: false))
+        try await second.pull()
+        try await b.mergeVisibleUsage()
+        let disabledUsage = try await secondLedger.summary(onlyA)
+        XCTAssertEqual(disabledUsage.requests, 0)
+        try await a.publish(preferences: .init(excludedDirectories: ["/example/private"]))
         try await firstLedger.rollupAndPrune(now: now.addingTimeInterval(32 * 86_400), retentionDays: 0)
         let detail = try await firstLedger.usageSyncPage(from: filter.range.start, to: filter.range.end, pageSize: 5)
         XCTAssertTrue(detail.events.isEmpty)
@@ -366,6 +372,363 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         await peerService.detach()
         await restarted.stop()
         await second.stop()
+    }
+
+    func testExistingGroupAddsCollectionsAndConvergesThroughLoopbackRelay() async throws {
+        let root = try temporaryRoot()
+        let relay = try LocalDeviceSyncRelay(root: root)
+        try relay.start()
+        defer { relay.kill() }
+        let first = engine(root, "first", vault: DeviceSyncTestVault())
+        let second = engine(root, "second", vault: DeviceSyncTestVault())
+        let draft = try await first.prepareBootstrap()
+        let credential = try await relay.provision(draft)
+        try await first.bootstrap(draft, credential: credential, origin: relay.origin, recoverySaved: true,
+                                  collections: ["device", "usage"])
+        let code = try await first.announcePairing()
+        let check = try await second.join(code: code, name: "Second")
+        let secondID = try await first.approvePairing(code: code, matchingCheck: check)
+        try await second.completeJoin()
+
+        let original = await first.context?.pin?.latest
+        XCTAssertEqual(Set(try XCTUnwrap(original).collections.keys), ["device", "usage"])
+        async let extendingFirst: Void = first.ensureCollections(["quota", "session"])
+        async let extendingSecond: Void = second.ensureCollections(["quota", "transcript", "request"])
+        _ = try await (extendingFirst, extendingSecond)
+
+        try await first.pull()
+        try await second.pull()
+        let after = await first.context?.pin?.latest
+        let peerAfter = await second.context?.pin?.latest
+        let upgraded = try XCTUnwrap(after)
+        XCTAssertEqual(upgraded, peerAfter)
+        XCTAssertEqual(upgraded.version, try XCTUnwrap(original).version + 2)
+        XCTAssertEqual(upgraded.collections["usage"], original?.collections["usage"])
+        XCTAssertEqual(upgraded.collections["device"], original?.collections["device"])
+        let names: Set<String> = ["quota", "session", "transcript", "request"]
+        for collection in names {
+            XCTAssertEqual(upgraded.collections[collection]?.count, 1)
+            XCTAssertEqual(upgraded.devices[secondID]?.grants[collection], .readWrite)
+        }
+
+        try await second.ensureCollections(names)
+        let sameVersion = await second.context?.pin?.latest?.version
+        XCTAssertEqual(sameVersion, upgraded.version)
+        let future = SyncJSON.object(["kind": .string("quota_snapshot"), "schema": .int(1), "accounts": .array([])])
+        try await second.submit(collection: "quota", changes: [.init(identifier: "quota", payload: future)])
+        try await first.pull()
+        let rows = try await first.visibleRecords(owner: secondID, collection: "quota")
+        XCTAssertEqual(rows, [future])
+        await first.stop()
+        await second.stop()
+    }
+
+    func testQuotaLatestAccountPrivacyThrottleAndDisableThroughLoopbackRelay() async throws {
+        let root = try temporaryRoot()
+        let relay = try LocalDeviceSyncRelay(root: root)
+        try relay.start()
+        defer { relay.kill() }
+        let first = engine(root, "first", vault: DeviceSyncTestVault())
+        let second = engine(root, "second", vault: DeviceSyncTestVault())
+        let draft = try await first.prepareBootstrap()
+        let credential = try await relay.provision(draft)
+        try await first.bootstrap(draft, credential: credential, origin: relay.origin, recoverySaved: true)
+        let code = try await first.announcePairing()
+        let check = try await second.join(code: code, name: "Second")
+        let secondID = try await first.approvePairing(code: code, matchingCheck: check)
+        try await second.completeJoin()
+        try await first.ensureCollections(["quota"])
+        try await second.pull()
+        let firstQuota = DeviceSyncQuotaService(engine: first)
+        let secondQuota = DeviceSyncQuotaService(engine: second)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func quota(_ localID: String, _ stableID: String?, _ percent: Double, at elapsed: Double) -> DeviceSyncLocalQuota {
+            let identity = AccountIdentity(id: localID, tool: .codex, accountId: stableID, source: .oauthCLI)
+            let snapshot = AccountQuota(accountId: localID, tool: .codex, buckets: [
+                .init(id: "five_hour", title: "5 Hours", shortLabel: "5 Hours", usedPercent: percent),
+                .init(id: "bad", title: "test@example.invalid", shortLabel: "Hidden", usedPercent: 1)
+            ], plan: "Pro", queriedAt: now.addingTimeInterval(elapsed))
+            return .init(identity: identity, snapshot: snapshot)
+        }
+        let local = quota("local", "stable-example", 10, at: -20)
+        let peer = quota("peer", "stable-example", 20, at: -10)
+        let different = quota("other", "other-example", 40, at: -5)
+        let unknown = quota("generic", nil, 60, at: -5)
+        try await firstQuota.publish(local: [local, unknown], enabled: true, now: now)
+        try await secondQuota.publish(local: [peer, different, unknown], enabled: true, now: now)
+        try await first.pull()
+
+        let firstRead = try await firstQuota.read(local: [local, unknown], enabled: true, now: now)
+        let selected = try XCTUnwrap(firstRead.preferredRemoteByLocalAccountID["local"])
+        XCTAssertEqual(selected.buckets.map(\.usedPercent), [20])
+        XCTAssertEqual(selected.source.deviceID, secondID)
+        XCTAssertEqual(selected.fetchedAt, now.addingTimeInterval(-10))
+        XCTAssertEqual(firstRead.remoteOnly.map(\.buckets).flatMap { $0 }.compactMap(\.usedPercent).sorted(), [40, 60])
+        let published = try await first.visibleRecords(owner: secondID, collection: "quota")
+        let payload = String(decoding: try XCTUnwrap(published.first).encoded(), as: UTF8.self)
+        for hidden in ["stable-example", "other-example", "test@example.invalid"] {
+            XCTAssertFalse(payload.contains(hidden))
+        }
+
+        let changed = quota("peer", "stable-example", 35, at: 15)
+        let later = now.addingTimeInterval(15)
+        try await secondQuota.publish(local: [changed, different, unknown], enabled: true, now: later)
+        try await first.pull()
+        let throttled = try await firstQuota.read(local: [local], enabled: true, now: later)
+        XCTAssertEqual(throttled.preferredRemoteByLocalAccountID["local"]?.buckets.first?.usedPercent, 20)
+        let afterThrottle = now.addingTimeInterval(61)
+        try await secondQuota.publish(local: [changed, different, unknown], enabled: true, now: afterThrottle)
+        try await first.pull()
+        let updated = try await firstQuota.read(local: [local], enabled: true, now: afterThrottle)
+        XCTAssertEqual(updated.preferredRemoteByLocalAccountID["local"]?.buckets.first?.usedPercent, 35)
+        let extensionRange = DeviceSyncRange(rawValue: "example-extension")
+        var preferences = DeviceSyncPreferences.default
+        preferences.setEnabled(true, for: extensionRange)
+        let status = try await first.rangeStatus(preferences: preferences, registered: [extensionRange])
+        XCTAssertEqual(status[extensionRange]?.enabled, true)
+        XCTAssertNotNil(status[.quota]?.lastPublishedAt)
+        XCTAssertNotNil(status[.quota]?.lastReceivedAt)
+        XCTAssertEqual(status[.quota]?.records, 1)
+        XCTAssertGreaterThan(status[.quota]?.bytes ?? 0, 0)
+        XCTAssertEqual(status[.transcripts]?.enabled, false)
+
+        try await secondQuota.publish(local: [], enabled: false, now: afterThrottle)
+        try await first.pull()
+        let deleted = try await firstQuota.read(local: [local], enabled: true, now: afterThrottle)
+        XCTAssertTrue(deleted.remoteOnly.isEmpty)
+        XCTAssertTrue(deleted.preferredRemoteByLocalAccountID.isEmpty)
+        await first.stop()
+        await second.stop()
+    }
+
+    func testSessionIndexExclusionsDedupAndRemovalThroughLoopbackRelay() async throws {
+        let root = try temporaryRoot()
+        let relay = try LocalDeviceSyncRelay(root: root)
+        try relay.start()
+        defer { relay.kill() }
+        let first = engine(root, "first", vault: DeviceSyncTestVault())
+        let second = engine(root, "second", vault: DeviceSyncTestVault())
+        let draft = try await first.prepareBootstrap()
+        let credential = try await relay.provision(draft)
+        try await first.bootstrap(draft, credential: credential, origin: relay.origin, recoverySaved: true)
+        let code = try await first.announcePairing()
+        let check = try await second.join(code: code, name: "Second")
+        let secondID = try await first.approvePairing(code: code, matchingCheck: check)
+        try await second.completeJoin()
+        try await first.ensureCollections(["session"])
+        try await second.pull()
+
+        let firstIndex = try SessionIndexStore(url: root.appendingPathComponent("local-first.sqlite3"))
+        let secondIndex = try SessionIndexStore(url: root.appendingPathComponent("local-second.sqlite3"))
+        let firstService = DeviceSyncSessionService(engine: first, homeDirectory: "/example/first")
+        let secondService = DeviceSyncSessionService(engine: second, homeDirectory: "/example/second")
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let active = now.addingTimeInterval(-30)
+        func row(_ id: String, _ title: String, _ project: String, home: String) -> SessionSummary {
+            .init(provider: .codex, sessionID: id, model: "example-model", title: title, projectDir: project,
+                  createdAt: active, lastActiveAt: active, sourcePath: home + "/logs/" + id, messageCount: 5)
+        }
+        let local = row("copied", "Local original", "/example/first/work", home: "/example/first")
+        _ = try await firstIndex.upsertSession(local)
+        for peer in [
+            row("copied", "Peer copy", "/example/second/work", home: "/example/second"),
+            row("visible", "Peer visible", "/example/second/work", home: "/example/second"),
+            row("excluded", "Excluded title", "/example/second/private/project", home: "/example/second")
+        ] { _ = try await secondIndex.upsertSession(peer) }
+        let rules = DeviceSyncPreferences(excludedDirectories: ["~/private"])
+        try await firstService.publish(index: firstIndex, generation: 1, preferences: .default, now: now)
+        try await secondService.publish(index: secondIndex, generation: 1, preferences: rules, now: now)
+        try await first.pull()
+        try await second.pull()
+        try await firstService.indexRemote(enabled: true)
+        try await secondService.indexRemote(enabled: true)
+
+        let remote = try await firstService.remoteRows(index: firstIndex, generation: 1, now: now)
+        XCTAssertEqual(remote.map(\.summary.title), ["Peer visible"])
+        XCTAssertEqual(remote.map(\.deviceID), [secondID])
+        XCTAssertEqual(remote.map(\.summary.projectDir), ["~/work"])
+        let found = try await firstService.remoteRows(index: firstIndex, generation: 1, query: "visible",
+            filter: .init(harnesses: [.codex], projectDir: "work", from: active), devices: .devices([secondID]), now: now)
+        XCTAssertEqual(found, remote)
+        let indexedLocal = try await firstIndex.summary(provider: .codex, sessionID: "copied")
+        let merged = try await firstService.combinedPage(local: [try XCTUnwrap(indexedLocal)], index: firstIndex,
+                                                         generation: 1, offset: 0, limit: 5, now: now)
+        XCTAssertEqual(merged.rows.map(\.summary.title), ["Local original", "Peer visible"])
+        let unified = try await firstService.query(index: firstIndex, generation: 1, now: now)
+        XCTAssertEqual(unified, merged)
+        let filtered = try await firstService.query(index: firstIndex, generation: 1, text: "visible",
+            filter: .init(devices: .devices([secondID])), now: now)
+        XCTAssertEqual(filtered.rows, remote)
+        let peerMatches = try await secondService.remoteRows(index: secondIndex, generation: 1, now: now)
+        XCTAssertTrue(peerMatches.isEmpty)
+        let incoming = try await first.visibleRecords(owner: secondID, collection: "session")
+        let bytes = try incoming.map { try $0.encoded() }.reduce(Data(), +)
+        XCTAssertFalse(String(decoding: bytes, as: UTF8.self).contains("Excluded title"))
+
+        let unchanged = await second.context
+        let workspace = try XCTUnwrap(unchanged?.workspace)
+        let scope = SyncScope(workspace: workspace, collection: "session", owner: secondID)
+        let head = try await second.store.head(scope, phase: .writer)?.number
+        try await secondService.publish(index: secondIndex, generation: 2, preferences: rules, now: now)
+        let same = try await second.store.head(scope, phase: .writer)?.number
+        XCTAssertEqual(same, head)
+
+        try await secondService.publish(index: secondIndex, generation: 2,
+            preferences: .init(syncSessions: false), now: now)
+        try await first.pull()
+        try await firstService.indexRemote(enabled: true)
+        let cleared = try await firstService.remoteRows(index: firstIndex, generation: 1, now: now)
+        XCTAssertTrue(cleared.isEmpty)
+        let localCount = try await firstIndex.sessionCount()
+        XCTAssertEqual(localCount, 1)
+        await first.stop()
+        await second.stop()
+    }
+
+    func testTranscriptPrepushBudgetRequestResultsAndUntrustedBodyThroughLoopbackRelay() async throws {
+        let root = try temporaryRoot()
+        let relay = try LocalDeviceSyncRelay(root: root)
+        try relay.start()
+        defer { relay.kill() }
+        let first = engine(root, "first", vault: DeviceSyncTestVault())
+        let second = engine(root, "second", vault: DeviceSyncTestVault())
+        let draft = try await first.prepareBootstrap()
+        let credential = try await relay.provision(draft)
+        try await first.bootstrap(draft, credential: credential, origin: relay.origin, recoverySaved: true)
+        let code = try await first.announcePairing()
+        let check = try await second.join(code: code, name: "Second")
+        let secondID = try await first.approvePairing(code: code, matchingCheck: check)
+        try await second.completeJoin()
+        try await first.ensureCollections(["transcript", "request"])
+        try await second.pull()
+
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let secondIndex = try SessionIndexStore(url: root.appendingPathComponent("transcript-source.sqlite3"))
+        let read = DeviceSyncTranscriptService(engine: first, homeDirectory: "/example/first", clock: { now })
+        let share = DeviceSyncTranscriptService(engine: second, homeDirectory: "/example/second", byteBudget: 1_350,
+            clock: { now }, load: { row in
+                let text = "Example " + row.sessionID + " password=synthetic-value " + String(repeating: "z", count: 650)
+                return TranscriptWindow(messages: [.init(seq: 0, role: .user, text: text, timestamp: nil)],
+                    textTruncated: [false], textBytes: [text.utf8.count], totalMessageCount: 1, nextFrom: nil,
+                    reasons: [], bytesRead: 1_000, fileBytes: 1_000)
+            })
+        for (id, seconds, project) in [("new", 1.0, "shared"), ("old", 3.0, "shared"), ("excluded", 5.0, "private")] {
+            let row = SessionSummary(provider: .codex, sessionID: id, projectDir: "/example/second/" + project,
+                lastActiveAt: now.addingTimeInterval(-seconds), sourcePath: "/example/second/logs/" + id)
+            _ = try await secondIndex.upsertSession(row)
+        }
+        let policy = DeviceSyncPreferences(excludedDirectories: ["~/private"], shareTranscripts: true, prepushTranscripts: true)
+        try await share.synchronize(index: secondIndex, generation: 1, preferences: policy)
+        try await first.pull()
+        let prepushed = await read.remoteTranscript(sessionID: "new", device: secondID, waitUpTo: .zero)
+        guard case let .available(body) = prepushed else { return XCTFail("Expected pre-pushed body") }
+        XCTAssertFalse(body.messages[0].text.contains("synthetic-value"))
+        XCTAssertTrue(body.messages[0].text.contains("<redacted>"))
+        XCTAssertEqual(body.window(.init(find: "Example")).find?.matchedSeq, 0)
+
+        let waiting = await read.remoteTranscript(sessionID: "old", device: secondID, waitUpTo: .milliseconds(25))
+        guard case .requested = waiting else { return XCTFail("Expected a bounded pending reply") }
+        func exchange(_ preferences: DeviceSyncPreferences) async throws {
+            try await read.synchronize(index: nil, generation: 0, preferences: .default)
+            try await second.pull()
+            try await share.synchronize(index: secondIndex, generation: 1, preferences: preferences)
+            try await first.pull()
+            try await read.synchronize(index: nil, generation: 0, preferences: .default)
+        }
+        try await exchange(policy)
+        let pulled = await read.remoteTranscript(sessionID: "old", device: secondID, waitUpTo: .zero)
+        guard case .available = pulled else { return XCTFail("Expected the requested body") }
+        try await second.pull()
+        let requests = try await second.visibleRecords(owner: credential.device, collection: "request")
+        XCTAssertTrue(requests.isEmpty)
+        let evicted = await read.remoteTranscript(sessionID: "new", device: secondID, waitUpTo: .zero)
+        guard case .requested = evicted else { return XCTFail("Expected oldest allocation to be replaced by requested body") }
+
+        _ = await read.remoteTranscript(sessionID: "absent", device: secondID, waitUpTo: .zero)
+        _ = await read.remoteTranscript(sessionID: "excluded", device: secondID, waitUpTo: .zero)
+        try await exchange(policy)
+        let absent = await read.remoteTranscript(sessionID: "absent", device: secondID, waitUpTo: .zero)
+        let excluded = await read.remoteTranscript(sessionID: "excluded", device: secondID, waitUpTo: .zero)
+        XCTAssertEqual(absent, .notFound)
+        XCTAssertEqual(excluded, .notFound)
+
+        _ = await read.remoteTranscript(sessionID: "denied", device: secondID, waitUpTo: .zero)
+        try await exchange(.default)
+        let denied = await read.remoteTranscript(sessionID: "denied", device: secondID, waitUpTo: .zero)
+        XCTAssertEqual(denied, .sharingDisabled)
+        let remaining = try await first.visibleRecords(owner: secondID, collection: "transcript")
+        XCTAssertTrue(remaining.isEmpty)
+
+        let malformed = SyncJSON.object(["kind": .string("transcript"), "schema": .int(1), "provider": .string("codex"),
+            "active_at": .int(1_800_000_000), "session_id": .string("invalid"), "excerpt": .bool(false),
+            "messages": .array([.object(["role": .string("user"), "text": .string(String(repeating: "x", count: 9_000)), "at": .null])])])
+        try await second.submit(collection: "transcript", changes: [.init(identifier: "malformed", payload: malformed)])
+        try await first.pull()
+        let invalid = await read.remoteTranscript(sessionID: "invalid", device: secondID, waitUpTo: .zero)
+        guard case .requested = invalid else { return XCTFail("Invalid content must never be returned") }
+        await first.stop()
+        await second.stop()
+    }
+
+    func testUsageIncrementalPublicationBenchmark100kThroughLoopbackRelay() async throws {
+        guard ProcessInfo.processInfo.environment["VIBEBAR_SYNC_USAGE_BENCHMARK"] == "1" else {
+            throw XCTSkip("Set VIBEBAR_SYNC_USAGE_BENCHMARK=1 to run the 100,000-event benchmark")
+        }
+        let root = try temporaryRoot()
+        let relay = try LocalDeviceSyncRelay(root: root)
+        try relay.start()
+        defer { relay.kill() }
+        let device = engine(root, "first", vault: DeviceSyncTestVault())
+        let draft = try await device.prepareBootstrap()
+        let credential = try await relay.provision(draft)
+        try await device.bootstrap(draft, credential: credential, origin: relay.origin, recoverySaved: true)
+
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let ledger = try UsageEventLedger(url: root.appendingPathComponent("benchmark-ledger.sqlite3"))
+        let home = root.appendingPathComponent("first").path
+        func publisher() -> SyncUsagePublisher {
+            .init(ledger: ledger, engine: device, homeDirectory: home, clock: { now })
+        }
+        func event(_ number: Int, _ date: Date, tokens: Int = 43) -> PricedUsageEvent {
+            let parsed = CostUsageScanCache.ParsedEvent(date: date, model: "gpt-5",
+                input: tokens, output: 9, cache: 0, sessionId: "benchmark", harness: .codex,
+                projectPath: "/example/work", nativeIdentity: UsageNativeIdentity("response", "benchmark-\(number)"))
+            return .init(event: parsed, costMicros: 4)
+        }
+        let start = now.addingTimeInterval(-29 * 86_400)
+        for part in 0..<100 {
+            let pieces = (part * 1000..<(part + 1) * 1000).map { number in
+                event(number, start.addingTimeInterval(Double(number * 25)))
+            }
+            try await ledger.ingest(.init(tool: .codex, filePath: root.appendingPathComponent("fixture-\(part)").path,
+                                          mtime: now, size: 500, events: pieces, usageParserVersion: 1))
+        }
+        let before = try await ledger.summary(.init(range: DateInterval(start: start, end: now), devices: .local))
+        XCTAssertEqual(before.requests, 100_000)
+        let warm = publisher()
+        try await warm.publish()
+
+        try await ledger.ingest(.init(tool: .codex, filePath: root.appendingPathComponent("mutations-A").path, mtime: now,
+            size: 1, events: [event(100_000, now.addingTimeInterval(-3 * 86_400))], usageParserVersion: 1))
+        let timer = ContinuousClock()
+        let baselineStart = timer.now
+        let eachRunScansAllHours = publisher()
+        try await eachRunScansAllHours.publish()
+        let baseline = baselineStart.duration(to: timer.now)
+        let baselineState = try await device.usagePublicationState()
+        XCTAssertTrue(baselineState.complete)
+
+        try await ledger.ingest(.init(tool: .codex, filePath: root.appendingPathComponent("mutations-B").path, mtime: now,
+            size: 1, events: [event(100_001, now.addingTimeInterval(-4 * 86_400))], usageParserVersion: 1))
+        let incrementalStart = timer.now
+        try await eachRunScansAllHours.publish()
+        let incremental = incrementalStart.duration(to: timer.now)
+        let after = try await device.usagePublicationState()
+        let touched = Set(after.receipts.keys).filter { after.receipts[$0]?.digest != baselineState.receipts[$0]?.digest }
+        XCTAssertEqual(touched.count, 1)
+        XCTAssertLessThan(incremental, baseline)
+        print("Usage publication, 100k seeded events: full pass \(baseline), one changed hour \(incremental)")
+        await device.stop()
     }
 
     func testRealRelayPairingWritesRestartRevocationAndRecovery() async throws {

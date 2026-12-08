@@ -534,7 +534,7 @@ extension DeviceSyncEngine {
         throw SyncProtocolError("feed_not_drained")
     }
 
-    private func publishRoster(_ request: SyncJSON, expected: SyncRoster, current: Context) async throws {
+    func publishRoster(_ request: SyncJSON, expected: SyncRoster, current: Context) async throws {
         do {
             let receipt = try await current.relay.roster(current.workspace, token: current.identity.token, bytes: request.encoded())
             try Self.receipt(receipt, roster: expected)
@@ -544,7 +544,7 @@ extension DeviceSyncEngine {
         }
     }
 
-    private func confirmRoster(_ roster: SyncRoster, current: Context) async throws {
+    func confirmRoster(_ roster: SyncRoster, current: Context) async throws {
         guard var pin = current.pin else { throw SyncProtocolError("broken_chain") }
         _ = try pin.observe(roster.wire)
         try await store.persist(roster)
@@ -553,7 +553,7 @@ extension DeviceSyncEngine {
         context = next
     }
 
-    private func saveIdentityWithNewKeys(_ keys: [SyncCollectionKey: Data]) async throws {
+    func saveIdentityWithNewKeys(_ keys: [SyncCollectionKey: Data]) async throws {
         guard var current = context else { throw SyncProtocolError("not_configured") }
         current.identity.keys = keys
         try await saveIdentity(current)
@@ -570,7 +570,7 @@ extension DeviceSyncEngine {
         return heads
     }
 
-    private static func publication(_ roster: SyncRoster, previous: SyncRoster?, keys: [SyncCollectionKey: Data],
+    static func publication(_ roster: SyncRoster, previous: SyncRoster?, keys: [SyncCollectionKey: Data],
                                     heads: [String: [String: SyncCheckpoint]]? = nil) throws -> SyncJSON {
         let required = SyncKeyPacket.required(previous: previous, candidate: roster).sorted {
             ($0.collection, $0.generation, $0.recipient) < ($1.collection, $1.generation, $1.recipient)
@@ -587,7 +587,7 @@ extension DeviceSyncEngine {
         return .object(["roster": roster.wire, "key_packets": .array(packets)])
     }
 
-    private static func rotatedRings(names: Set<String>, old: SyncRoster?, identity: inout SyncIdentity) throws -> [SyncJSON] {
+    static func rotatedRings(names: Set<String>, old: SyncRoster?, identity: inout SyncIdentity) throws -> [SyncJSON] {
         var rings: [SyncJSON] = []
         let allNames = names.union(old?.collections.keys.map { $0 } ?? [])
         for name in allNames.sorted() {
@@ -604,7 +604,7 @@ extension DeviceSyncEngine {
         return rings
     }
 
-    private static func successor(_ old: SyncRoster, signer: String) -> SyncJSON {
+    static func successor(_ old: SyncRoster, signer: String) -> SyncJSON {
         old.wire.without(["signature", "recovery_signature"]).merging(.object(["version": .int(old.version + 1),
             "previous": .string(old.hash), "signer": .string(signer)]))
     }
@@ -619,7 +619,7 @@ extension DeviceSyncEngine {
         device.setting("status", .string("revoked")).setting("last", SyncCheckpoint.encode(heads))
     }
 
-    private static func requireFull(_ current: Context) throws {
+    static func requireFull(_ current: Context) throws {
         try syncRequire(current.configuration.kind == .full, "unauthorized_signer")
     }
 

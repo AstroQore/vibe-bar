@@ -39,6 +39,7 @@ public struct MCPSessionSearchOutcome: Sendable {
     /// session it reviewed (`SessionVisibleRows.fold`).
     public var hits: [SessionSearchHit]
     public var notice: String?
+    public var synchronizedRows: [String: DeviceSyncSessionRow]
     /// The review a hit actually matched in, keyed by the hit's row `id`.
     /// For those hits `matchedSeq` counts that review's messages.
     public var matchedReviews: [String: SessionSummary]
@@ -51,10 +52,12 @@ public struct MCPSessionSearchOutcome: Sendable {
         hits: [SessionSearchHit],
         notice: String? = nil,
         matchedReviews: [String: SessionSummary] = [:],
-        bodyIndexed: Bool? = nil
+        bodyIndexed: Bool? = nil,
+        synchronizedRows: [String: DeviceSyncSessionRow] = [:]
     ) {
         self.hits = hits
         self.notice = notice
+        self.synchronizedRows = synchronizedRows
         self.matchedReviews = matchedReviews
         self.bodyIndexed = bodyIndexed
     }
@@ -74,6 +77,7 @@ public struct MCPSessionListing: Sendable {
     public var hasMore: Bool
     /// Set when a host-side filter stopped at its scan cap.
     public var notice: String?
+    public var synchronizedRows: [String: DeviceSyncSessionRow]
 
     public init(
         summaries: [SessionSummary],
@@ -81,7 +85,8 @@ public struct MCPSessionListing: Sendable {
         offset: Int,
         limit: Int,
         hasMore: Bool,
-        notice: String? = nil
+        notice: String? = nil,
+        synchronizedRows: [String: DeviceSyncSessionRow] = [:]
     ) {
         self.summaries = summaries
         self.totalCount = totalCount
@@ -89,6 +94,7 @@ public struct MCPSessionListing: Sendable {
         self.limit = limit
         self.hasMore = hasMore
         self.notice = notice
+        self.synchronizedRows = synchronizedRows
     }
 }
 
@@ -323,8 +329,8 @@ public final class MCPServer: @unchecked Sendable {
         }
         let arguments = try MCPArguments(tool: tool, raw: params?["arguments"])
         do {
-            if let text = try await invokeAsText(tool: name, arguments: arguments) {
-                return Self.textResult(text)
+            if let result = try await invokeAsText(tool: name, arguments: arguments) {
+                return result
             }
             return try Self.successResult(try await invoke(tool: name, arguments: arguments))
         } catch let failure as MCPToolFailure {
@@ -360,19 +366,22 @@ public final class MCPServer: @unchecked Sendable {
     /// The session tools' `format: "text"`: the same call, the same DTO, then
     /// rendered by `MCPSessionText` instead of encoded. `nil` for every other
     /// call, which takes the JSON path unchanged.
-    private func invokeAsText(tool: String, arguments: MCPArguments) async throws -> String? {
+    private func invokeAsText(tool: String, arguments: MCPArguments) async throws -> MCPJSON? {
         guard Self.sessionTextTools.contains(tool),
               try arguments.optionalEnum("format", MCPResponseFormat.self) == .text
         else { return nil }
         switch tool {
         case "sessions.search":
             let query = try arguments.requiredString("query")
-            return MCPSessionText.sessions(try await sessionsSearch(arguments), search: query)
+            return Self.textResult(MCPSessionText.sessions(try await sessionsSearch(arguments), search: query))
         case "sessions.list":
-            return MCPSessionText.sessions(try await sessionsList(arguments), search: nil)
+            return Self.textResult(MCPSessionText.sessions(try await sessionsList(arguments), search: nil))
         default:
             let (dto, seen, full) = try await transcript(arguments)
-            return MCPSessionText.transcript(dto, messagesSeen: seen, full: full)
+            if dto.remoteStatus?.code != nil && dto.remoteStatus?.code != .available {
+                return try Self.successResult(dto)
+            }
+            return Self.textResult(MCPSessionText.transcript(dto, messagesSeen: seen, full: full))
         }
     }
 
@@ -502,7 +511,8 @@ public final class MCPServer: @unchecked Sendable {
             projectDir: try arguments.optionalString("projectDir"),
             from: from,
             to: to,
-            models: try arguments.optionalStringList("models")
+            models: try arguments.optionalStringList("models"),
+            devices: try arguments.sessionDevices()
         )
     }
 
@@ -549,10 +559,12 @@ public final class MCPServer: @unchecked Sendable {
                         summary: hit.summary,
                         snippet: hit.snippet,
                         matchedSeq: nil,
-                        matchedReview: MCPSessionReviewMatchDTO(review: review, matchedSeq: hit.matchedSeq)
+                        matchedReview: MCPSessionReviewMatchDTO(review: review, matchedSeq: hit.matchedSeq),
+                        syncedRow: outcome.synchronizedRows[hit.summary.id]
                     )
                 }
-                return MCPSessionSummaryDTO(summary: hit.summary, snippet: hit.snippet, matchedSeq: hit.matchedSeq)
+                return MCPSessionSummaryDTO(summary: hit.summary, snippet: hit.snippet, matchedSeq: hit.matchedSeq,
+                    syncedRow: outcome.synchronizedRows[hit.summary.id])
             },
             totalCount: nil,
             offset: nil,
@@ -573,7 +585,7 @@ public final class MCPServer: @unchecked Sendable {
         )
         return MCPSessionListDTO(
             generatedAt: now(),
-            sessions: listing.summaries.map { MCPSessionSummaryDTO(summary: $0) },
+            sessions: listing.summaries.map { MCPSessionSummaryDTO(summary: $0, syncedRow: listing.synchronizedRows[$0.id]) },
             totalCount: listing.totalCount,
             offset: listing.offset,
             limit: listing.limit,
@@ -644,7 +656,12 @@ public final class MCPServer: @unchecked Sendable {
         guard let provider = try arguments.optionalEnum("provider", SessionProvider.self) else {
             throw MCPRPCError.invalidParams("'sessionId' needs 'provider' alongside it.")
         }
-        return SessionLocator(provider: provider, sessionID: sessionID)
+        let device: String?
+        if let raw = try arguments.optionalString("device") {
+            guard let uuid = UUID(uuidString: raw) else { throw MCPRPCError.invalidParams("'device' must be a workspace device UUID.") }
+            device = uuid.uuidString.lowercased()
+        } else { device = nil }
+        return SessionLocator(provider: provider, sessionID: sessionID, deviceID: device)
     }
 
     private func statusGet(_ arguments: MCPArguments) async throws -> MCPServiceStatusDTO {
@@ -834,6 +851,16 @@ extension MCPArguments {
             }
             return uuid.uuidString.lowercased()
         }))
+    }
+
+    func sessionDevices() throws -> UsageDeviceSelection {
+        guard let value = present("devices")?.stringValue else { return try deviceSelection() }
+        if value == "all" { return .all }
+        if value == "local" { return .local }
+        guard value.utf8.count == 36, let id = UUID(uuidString: value) else {
+            throw MCPRPCError.invalidParams("'devices' takes 'all', 'local', a workspace device UUID or an array of IDs.")
+        }
+        return .devices([id.uuidString.lowercased()])
     }
 
     func usageFilter(now: Date) throws -> UsageQueryFilter {

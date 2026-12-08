@@ -57,6 +57,9 @@ public final class CostUsageService: ObservableObject {
     private var directRemoteSnapshots: [ToolType: CostSnapshot] = [:]
     private var remoteSnapshots: [ToolType: CostSnapshot] = [:]
     private var syncedSnapshots: [String: [ToolType: CostSnapshot]] = [:]
+    private let deviceLocalAggregation = CostAggregationCache()
+    private let deviceProbeAggregation = CostAggregationCache()
+    private var syncedDeviceAggregations: [String: CostAggregationCache] = [:]
     private var excludedSyncDevices: Set<String> = []
     /// Every value the UI derives from `snapshots` — rebased per-tool
     /// snapshots, combined platform snapshots, the Overview rollups — is a pure
@@ -135,6 +138,14 @@ public final class CostUsageService: ObservableObject {
     /// Headline cost and token totals over a set of providers.
     public func totals(of tools: [ToolType]) -> CostTotals {
         aggregations.totals(of: tools)
+    }
+
+    public func deviceSyncOverview(tools: [ToolType], localDeviceID: String?) -> DeviceSyncCostOverview {
+        guard !costDataSettingsProvider().privacyModeEnabled else { return .init(total: .empty, byDevice: [:]) }
+        if mockProvider() { return .init(total: totals(of: tools), byDevice: [:]) }
+        var devices = syncedDeviceAggregations.mapValues { $0.totals(of: tools) }
+        devices[localDeviceID ?? UsageDeviceSelection.localIdentifier] = deviceLocalAggregation.totals(of: tools)
+        return .init(total: totals(of: tools), byDevice: devices, legacyProbes: deviceProbeAggregation.totals(of: tools))
     }
 
     /// Token and cost contribution from selected Probes and sync devices.
@@ -524,8 +535,16 @@ public final class CostUsageService: ObservableObject {
             }
             return result
         }
-        let base = merged(localSnapshots, with: Array(directRemoteSnapshots) + Array(remoteSnapshots))
+        let local = merged(localSnapshots, with: Array(directRemoteSnapshots))
+        let base = merged(local, with: Array(remoteSnapshots))
         let included = syncedSnapshots.keys.sorted().filter { !excludedSyncDevices.contains($0) }
+        deviceLocalAggregation.setSource(local)
+        deviceProbeAggregation.setSource(remoteSnapshots)
+        syncedDeviceAggregations = Dictionary(uniqueKeysWithValues: included.map { id in
+            let cache = syncedDeviceAggregations[id] ?? CostAggregationCache()
+            cache.setSource(syncedSnapshots[id] ?? [:])
+            return (id, cache)
+        })
         let synced = included.flatMap { Array(syncedSnapshots[$0] ?? [:]) }
         if !syncedSnapshots.isEmpty { preSyncAggregations.setSource(base) }
         remoteAggregations.setSource(synced.isEmpty ? remoteSnapshots : merged(remoteSnapshots, with: synced))
