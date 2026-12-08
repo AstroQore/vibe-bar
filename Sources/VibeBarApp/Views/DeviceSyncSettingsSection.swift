@@ -25,6 +25,20 @@ struct DeviceSyncSettingsSection: View {
     private var issue: DeviceSyncIssue? { DeviceSyncIssue(presentation.status.local) }
 
     var body: some View {
+        ScrollViewReader { proxy in
+            content
+                .onAppear {
+                    // A demo capture of a card further down the page.
+                    guard let anchor = DeviceSyncDemo.opens else { return }
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(700))
+                        proxy.scrollTo(anchor, anchor: .top)
+                    }
+                }
+        }
+    }
+
+    private var content: some View {
         VStack(alignment: .leading, spacing: density.interSectionSpacing) {
             switch DeviceSyncStage(presentation, privacyMode: settingsStore.settings.costData.privacyModeEnabled) {
             case .paused: pausedCard
@@ -32,8 +46,21 @@ struct DeviceSyncSettingsSection: View {
             case .joining: joiningCard
             case .recovering: recoveringCard
             case .member:
+                if let overall = model.overall {
+                    DeviceSyncSummaryLine(status: overall, onSync: issue == .removed ? nil : { model.perform(.syncNow) })
+                }
                 thisMacCard
-                if !model.devices.isEmpty { devicesCard }
+                DeviceSyncScopesCard(density: density, model: model)
+                    .id("scopes")
+                if !model.devices.isEmpty { devicesCard.id("devices") }
+                if presentation.preferences.library.settings {
+                    DeviceSyncSettingsListCard(density: density, model: model)
+                        .id("settings")
+                }
+                if !model.activityRows.isEmpty {
+                    DeviceSyncActivityCard(density: density, model: model)
+                        .id("activity")
+                }
                 foldersCard
                 leaveCard
             }
@@ -153,22 +180,10 @@ struct DeviceSyncSettingsSection: View {
                         Text(model.devices.first(where: \.isLocal)?.name ?? DeviceSyncModel.computerName)
                             .font(.callout.weight(.semibold))
                             .lineLimit(1)
-                        HStack(spacing: 8) {
-                            localStatus
-                            PageClock(interval: 30) { now in
-                                Text(lastSyncText(now))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
+                        // When it last synced is the summary line's, above.
+                        localStatus
                     }
                     Spacer(minLength: 8)
-                    Button {
-                        model.perform(.syncNow)
-                    } label: {
-                        Label(L10n.Settings.Remote.syncNow, systemImage: "arrow.triangle.2.circlepath")
-                    }
-                    .disabled(presentation.operation != nil || issue == .removed)
                 }
                 if let issue {
                     DeviceSyncIssueNotice(issue: issue) {
@@ -200,11 +215,6 @@ struct DeviceSyncSettingsSection: View {
                 fontSize: 11
             )
         }
-    }
-
-    private func lastSyncText(_ now: Date) -> String {
-        presentation.lastSync.map { L10n.Settings.DeviceSync.lastSynced(when: DeviceSyncText.when($0, now: now)) }
-            ?? L10n.Settings.DeviceSync.neverSynced
     }
 
     // MARK: - Devices
@@ -408,10 +418,7 @@ private struct PreviousRemoteSection: View {
 enum DeviceSyncText {
     /// "3 hours ago", and "just now" under a minute or for a clock ahead of
     /// this one.
-    static func when(_ date: Date, now: Date) -> String {
-        guard now.timeIntervalSince(date) >= 60 else { return L10n.Settings.DeviceSync.justNow }
-        return AppLocale.relativeDateTimeFormatter(unitsStyle: .full).localizedString(for: date, relativeTo: now)
-    }
+    static func when(_ date: Date, now: Date) -> String { DeviceSyncWhen.text(date, now: now) }
 
     static func path(_ path: String) -> String {
         let home = RealHomeDirectory.path

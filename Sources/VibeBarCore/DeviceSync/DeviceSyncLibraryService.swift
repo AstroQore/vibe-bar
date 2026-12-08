@@ -387,7 +387,8 @@ public actor DeviceSyncLibraryService: DeviceSyncLibraryControlling {
                     needsConfirmation: requiresConfirmation, dismissed: comparison.dismissed, issue: comparison.issue)
             }
             return (scope, DeviceSyncLibraryScopeStatus(enabled: preferences[scope],
-                lastPublished: journal.lastPublish[scope], lastReceived: journal.lastReceive[scope], items: rows, issue: scopeIssues[scope]))
+                lastPublished: journal.lastPublish[scope], lastReceived: journal.lastReceive[scope], items: rows, issue: scopeIssues[scope],
+                excludedSkills: scope == .skills ? journal.excluded : []))
         })
         let activities = journal.receipts.reversed().map { receipt in
             let event = receipt.activity

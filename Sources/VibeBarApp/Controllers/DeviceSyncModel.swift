@@ -16,6 +16,78 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                 let next = DeviceSyncDevice.withUsage(devices, presentation.usage)
                 if next != devicesWithUsage { devicesWithUsage = next }
             }
+            if presentation.ranges != oldValue.ranges || presentation.library != oldValue.library
+                || presentation.operation != oldValue.operation || presentation.status != oldValue.status
+                || presentation.lastManualSync != oldValue.lastManualSync {
+                deriveSurfaces(libraryChanged: presentation.library != oldValue.library || presentation.status != oldValue.status)
+            }
+        }
+    }
+    /// "What syncs", one row per kind of data, derived once per change.
+    @Published private(set) var rangeRows: [DeviceSyncRangeRow] = []
+    /// The one-line state; `nil` outside a group.
+    @Published private(set) var overall: DeviceSyncOverallStatus?
+    /// Skills by name, with their sync state and what can be done.
+    @Published private(set) var skillEntries: [String: DeviceSyncLibraryEntry] = [:]
+    @Published private(set) var instructionsEntry: DeviceSyncLibraryEntry?
+    @Published private(set) var settingEntries: [DeviceSyncLibrarySetting: DeviceSyncLibraryEntry] = [:]
+    @Published private(set) var activityRows: [DeviceSyncActivityRow] = []
+    /// The newest received settings change, for the settings card's undo.
+    @Published private(set) var lastSettingChange: DeviceSyncActivityRow?
+    /// Skills from other devices that wait for a first install.
+    @Published private(set) var offeredSkills: [DeviceSyncLibraryEntry] = []
+    /// A library decision in flight, and the last one that failed.
+    @Published private(set) var libraryBusy: DeviceSyncLibraryItemID?
+    @Published private(set) var libraryFailure: DeviceSyncLibraryError?
+
+    private func deriveSurfaces(libraryChanged: Bool) {
+        let rows = DeviceSyncRangeRow.rows(presentation, isSyncing: presentation.operation == .syncing)
+        if rows != rangeRows { rangeRows = rows }
+        let summary = DeviceSyncOverallStatus(presentation, privacyMode: privacyMode)
+        if summary != overall { overall = summary }
+        guard libraryChanged else { return }
+        let names = DeviceSyncDevice.names(devices)
+        let skills = DeviceSyncLibraryEntry.skills(presentation.library, names: names)
+        if skills != skillEntries { skillEntries = skills }
+        let offered = skills.values.filter { if case .onlyOn = $0.chip { true } else { false } }
+            .sorted { DeviceSyncActivityRow.itemName($0.item) < DeviceSyncActivityRow.itemName($1.item) }
+        if offered != offeredSkills { offeredSkills = offered }
+        let instructionScope = presentation.library.scopes[.instructions]
+        let instructions = instructionScope.flatMap { scope -> DeviceSyncLibraryEntry? in
+            guard scope.enabled, let item = scope.items.first(where: { $0.id == .instructions }) else { return nil }
+            return DeviceSyncLibraryEntry(item: .instructions, source: item, excluded: false, names: names)
+        }
+        if instructions != instructionsEntry { instructionsEntry = instructions }
+        var settings: [DeviceSyncLibrarySetting: DeviceSyncLibraryEntry] = [:]
+        if let scope = presentation.library.scopes[.settings], scope.enabled {
+            for item in scope.items {
+                guard case let .setting(key) = item.id else { continue }
+                settings[key] = DeviceSyncLibraryEntry(item: item.id, source: item, excluded: false, names: names)
+            }
+        }
+        if settings != settingEntries { settingEntries = settings }
+        let activity = DeviceSyncActivityRow.rows(presentation.library, names: names)
+        if activity != activityRows { activityRows = activity }
+        let lastSetting = activity.first { if case .setting = $0.item { true } else { false } }
+        if lastSetting != lastSettingChange { lastSettingChange = lastSetting }
+    }
+
+    /// Runs one library decision; a failure stays on show until the next one.
+    func decide(_ entry: DeviceSyncLibraryEntry, _ choice: DeviceSyncLibraryChoice) {
+        guard let action = entry.action(choice) else { return }
+        runLibrary(action, item: entry.item)
+    }
+
+    func runLibrary(_ action: DeviceSyncLibraryAction, item: DeviceSyncLibraryItemID?) {
+        guard libraryBusy == nil else { return }
+        libraryBusy = item ?? .instructions
+        libraryFailure = nil
+        Task { [weak self] in
+            do { try await self?.performLibrary(action) }
+            catch let error as DeviceSyncLibraryError { self?.libraryFailure = error }
+            catch is CancellationError {}
+            catch { self?.libraryFailure = .unavailable }
+            self?.libraryBusy = nil
         }
     }
     /// The group as the views list it, derived once per status change.
@@ -91,6 +163,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         self.selectedProbes = selectedProbes
         self.writePreferences = writePreferences
         self.usageChanged = usageChanged
+        deriveSurfaces(libraryChanged: true)
     }
 
     /// The name in System Settings. Not `Host.current()`, which may wait on
@@ -131,6 +204,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     func apply(preferences: DeviceSyncPreferences, privacyMode: Bool) {
         let previousPrivacy = self.privacyMode
         self.privacyMode = privacyMode
+        defer { if previousPrivacy != privacyMode { deriveSurfaces(libraryChanged: false) } }
         if preferences != presentation.preferences {
             let previousPreferences = presentation.preferences
             let costScopeChanged = preferences.excludedCostDevices != presentation.preferences.excludedCostDevices

@@ -593,9 +593,11 @@ enum PageModuleCatalog {
             accountId = environment.account(for: tool)?.id
             buckets = environment.quota(for: tool)?.buckets ?? []
         }
+        // A newer reading another device made of the same account wins the
+        // card's figures; the card says where they came from.
         let modules = QuotaGroupModuleBuilder.modules(
             pageTool: tool,
-            buckets: buckets,
+            buckets: DeviceSyncQuotaOverlay.buckets(buckets, remote: environment.syncedQuota(accountID: accountId)),
             primaryAccountId: accountId,
             additionalQuotaSeries: additional
         )

@@ -719,7 +719,23 @@ merely shut is never alarming, and the recovery key and pairing codes exist in
 the model only while their sheet is open (`closeFlow()`), are copied with the
 concealed-pasteboard marker, and are never written or logged.
 `VIBEBAR_DEMO_DEVICE_SYNC=<scenario>` (`DeviceSyncDemo`) gives a demo launch an
-invented group or opens one of the sheets.
+invented group or opens one of the sheets; `healthy`, `waiting`, `attention`
+and `quiet` add every kind of data, remote sessions and transcripts, library
+items in each relation, a synced quota and a multi-device overview, with
+`VIBEBAR_DEMO_REMOTE_SESSION=<n>` and `VIBEBAR_DEMO_SYNC_OPEN=<card|skill:name|offered|resolve>`
+opening one of them.
+
+The second set of surfaces reads `DeviceSyncSurfaces` (Core, tested): Settings'
+summary line and "What syncs" rows (`DeviceSyncRangeRow`), the compact indicator
+(`DeviceSyncOverallStatus`) on the popover's Devices page and the Workbench
+sidebar, remote session rows and their transcript pane (`DeviceSyncSessionChip`,
+`DeviceSyncTranscriptState`, `RemoteSessionPane`), skill and AGENTS.md sync
+states and choices (`DeviceSyncLibraryEntry`, `DeviceSyncSectionResolution`),
+the activity list, a quota card's newer reading from another device
+(`DeviceSyncQuotaOverlay`, display only; alerts and forecasts stay local) and
+the Overview cost card's device scope (`OverviewDeviceBreakdown`, absent with a
+single device). `DeviceSyncModel` derives the rows once per change. Peer text is
+laid out with `Text(verbatim:)` after `DeviceSyncRemoteText.plain`.
 
 Usage reader scope:
 

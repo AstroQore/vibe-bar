@@ -16,6 +16,8 @@ struct SkillsManagerPage: View {
     var library: AgentLibraryManagerModel?
     /// Read-only skill diagnostics (`SkillDiagnosticsSection`).
     var insights: SessionInsightsController?
+    /// The sync group: each skill's state across devices.
+    @ObservedObject var deviceSync: DeviceSyncModel
 
     @State private var showsZipImporter = false
     @State private var toastDismissal: Task<Void, Never>?
@@ -26,10 +28,27 @@ struct SkillsManagerPage: View {
     @State private var pendingBulk: SkillBulkPlan?
     /// Source groups the user folded away. Per window, never persisted.
     @State private var foldedGroups: Set<String> = []
+    /// The banner of offered skills, closed for this window's life.
+    @State private var offeredDismissed = false
+    @State private var showsOffered = false
+    @State private var syncSkill: SkillSyncTarget?
+
+    struct SkillSyncTarget: Identifiable {
+        let name: String
+        var id: String { name }
+    }
+
+    private var skillsSync: Bool {
+        deviceSync.presentation.isMember && deviceSync.presentation.preferences.library.skills
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: density.interSectionSpacing) {
             toolbar
+            if skillsSync, !offeredDismissed, !deviceSync.offeredSkills.isEmpty {
+                DeviceSyncOfferedSkillsBanner(density: density, count: deviceSync.offeredSkills.count,
+                                              review: { showsOffered = true }, dismiss: { offeredDismissed = true })
+            }
             if let insights { SkillDiagnosticsSection(density: density, insights: insights, skills: model.skills) }
             skillList
         }
@@ -44,6 +63,13 @@ struct SkillsManagerPage: View {
         // What agents load from their own plugins is listed at the foot of
         // the same list, read once per visit like the Library's pages.
         .task { await library?.refresh(.provided) }
+        .task {
+            // A demo capture of a sync sheet.
+            guard let opens = DeviceSyncDemo.opens else { return }
+            try? await Task.sleep(for: .milliseconds(900))
+            if opens == "offered" { showsOffered = true }
+            if opens.hasPrefix("skill:") { syncSkill = SkillSyncTarget(name: String(opens.dropFirst(6))) }
+        }
         .onChange(of: model.toast) { _, newValue in
             toastDismissal?.cancel()
             guard newValue != nil else { return }
@@ -95,6 +121,16 @@ struct SkillsManagerPage: View {
         }
         .sheet(item: $model.copiesSheet) { request in
             SkillCopiesSheet(density: density, skillID: request.id, model: model)
+                .vibeBarNoInitialFocus()
+                .vibeBarSystemControlFocus()
+        }
+        .sheet(isPresented: $showsOffered) {
+            DeviceSyncOfferedSkillsSheet(model: deviceSync)
+                .vibeBarNoInitialFocus()
+                .vibeBarSystemControlFocus()
+        }
+        .sheet(item: $syncSkill) { target in
+            DeviceSyncSkillSheet(name: target.name, model: deviceSync)
                 .vibeBarNoInitialFocus()
                 .vibeBarSystemControlFocus()
         }
@@ -642,12 +678,16 @@ struct SkillsManagerPage: View {
             requestBulk: { app, direction in requestBulk(app: app, direction: direction, skills: group.skills) }
         )
         if !isFolded {
+            let syncing = skillsSync
+            let entries = deviceSync.skillEntries
             ForEach(group.skills) { skill in
                 SkillListRow(
                     density: density,
                     skill: skill,
                     updateState: model.updateState(for: skill),
                     isBusy: model.isBusy(skill: skill),
+                    syncEntry: syncing ? entries[skill.directory]
+                        ?? DeviceSyncLibraryEntry(item: .skill(skill.directory), source: nil, excluded: false, names: [:]) : nil,
                     actions: rowActions(for: skill)
                 )
                 .equatable()
@@ -664,7 +704,8 @@ struct SkillsManagerPage: View {
             requestUninstall: { model.pendingUninstall = skill },
             showCopies: { model.presentCopies(skill) },
             reconfirmSource: { model.reconfirmLink(skill) },
-            requestConversion: { model.pendingConversion = skill }
+            requestConversion: { model.pendingConversion = skill },
+            showSync: { syncSkill = SkillSyncTarget(name: skill.directory) }
         )
     }
 

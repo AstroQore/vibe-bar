@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-public struct DeviceSyncOrigin: Codable, Equatable, Sendable {
+public struct DeviceSyncOrigin: Codable, Hashable, Sendable {
     public let deviceID: String
     public let deviceName: String?
     public let isRemote: Bool

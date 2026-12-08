@@ -13,6 +13,15 @@ struct DeviceSyncDeviceCards: View {
     var body: some View {
         if model.presentation.isMember {
             VStack(alignment: .leading, spacing: density.interSectionSpacing) {
+                if !settingsStore.settings.costData.privacyModeEnabled {
+                    HStack(spacing: 0) {
+                        DeviceSyncIndicator(model: model, fontSize: max(10, density.subtitleFontSize - 1)) {
+                            environment.showSettings(.page(.remote))
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.bottom, -density.interSectionSpacing / 2)
+                }
                 notice
                 cards
             }

@@ -29,7 +29,11 @@ final class AppEnvironment: ObservableObject {
                 Task { try? await ledger.attachDemoDevices(local: local, peers: peers) }
             }
             return DeviceSyncModel(engine: nil, usage: nil,
-                presentation: deviceSyncDemo ?? .init(preferences: preferences))
+                presentation: deviceSyncDemo ?? .init(preferences: preferences),
+                overview: DeviceSyncDemo.overviewPreview ?? { _ in .init(total: .empty, byDevice: [:]) },
+                libraryPreview: DeviceSyncDemo.libraryPreview,
+                previewTranscript: DeviceSyncDemo.transcriptPreview,
+                previewSessions: DeviceSyncDemo.sessionPreview)
         }
         let engine = DeviceSyncEngine()
         let usage = usageLedger.map { DeviceSyncUsageService(ledger: $0, engine: engine) }
@@ -742,6 +746,14 @@ final class AppEnvironment: ObservableObject {
         }
     }
 
+    /// Another device's reading of this account when it is newer than this
+    /// Mac's own; `nil` otherwise and outside a group.
+    func syncedQuota(accountID: String?) -> DeviceSyncQuotaSnapshot? {
+        guard let accountID else { return nil }
+        return deviceSync.presentation.quota.newerRemote(
+            accountID: accountID, localFetchedAt: quotaService.cachedQuota(for: accountID)?.queriedAt)
+    }
+
     func deviceSyncOverview(tools: [ToolType]) -> DeviceSyncCostOverview {
         costService.deviceSyncOverview(tools: tools, localDeviceID: deviceSync.presentation.status.details.first(where: \.isLocal)?.id)
     }
@@ -1148,7 +1160,8 @@ final class AppEnvironment: ObservableObject {
             settingsStore: settingsStore,
             skillsService: skillsService,
             sessionIndex: { [unowned self] in self.sessionIndex },
-            insights: sessionInsights
+            insights: sessionInsights,
+            deviceSync: deviceSync
         )
         workbenchServicesStorage = services
         return services

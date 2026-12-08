@@ -203,7 +203,8 @@ public actor DeviceSyncSessionService {
                       filter: SessionQueryFilter = .init(), offset: Int = 0, limit: Int = 50,
                       now: Date = Date()) async throws -> DeviceSyncSessionPage {
         let local: [SessionSummary]
-        if let index, !filter.matchesNothing {
+        // A device filter that leaves this Mac out needs none of its rows.
+        if let index, !filter.matchesNothing, await includesLocal(filter.devices) {
             if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let hits = try await index.search(text: text, providers: filter.providers, harnesses: filter.harnesses,
                                                   projectIncludes: filter.projectIncludes, limit: 500)
@@ -253,6 +254,12 @@ public actor DeviceSyncSessionService {
         let offset = max(0, offset)
         let page = Array(result.dropFirst(offset).prefix(max(0, limit)))
         return .init(rows: page, totalCount: result.count, offset: offset, hasMore: offset < result.count - page.count)
+    }
+
+    private func includesLocal(_ devices: UsageDeviceSelection) async -> Bool {
+        guard case let .devices(ids) = devices else { return true }
+        if ids.contains(UsageDeviceSelection.localIdentifier) { return true }
+        return await origins().values.contains { !$0.isRemote && ids.contains($0.deviceID) }
     }
 
     private func localIdentities(index: SessionIndexStore?, generation: UInt64) async throws -> Set<SyncSessionIdentity> {

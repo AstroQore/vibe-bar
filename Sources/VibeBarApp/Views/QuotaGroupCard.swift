@@ -254,6 +254,16 @@ struct QuotaGroupCard: View {
                 }
                 groupHistoryChart
             }
+            if module.showsSourceMetadata, let remote = environment.syncedQuota(accountID: module.accountId) {
+                PageClock(interval: 30) { now in
+                    Label(DeviceSyncQuotaOverlay.note(remote, devices: environment.deviceSync.devices, now: now),
+                          systemImage: "arrow.triangle.2.circlepath")
+                        .font(.system(size: max(9, density.subtitleFontSize - 1)))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .help(L10n.Settings.DeviceSync.Quota.help)
+                }
+            }
             if module.showsSourceMetadata,
                let quota = module.accountId.flatMap({ quotaService.cachedQuota(for: $0) })
                    ?? environment.quota(for: module.tool),
@@ -335,7 +345,8 @@ struct QuotaGroupCard: View {
                     PlanBadgeView(text: sourcePlan, fontSize: max(9, density.subtitleFontSize - 1))
                 }
             }
-            if let warning = providerFreshnessWarning {
+            if let warning = providerFreshnessWarning,
+               environment.syncedQuota(accountID: module.accountId) == nil || warning.requiresAction {
                 Label(
                     scopedWarning(warning.label),
                     systemImage: warning.requiresAction

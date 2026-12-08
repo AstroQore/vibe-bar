@@ -178,14 +178,18 @@ public struct DeviceSyncLibraryScopeStatus: Equatable, Sendable {
     public let lastReceived: Date?
     public let items: [DeviceSyncLibraryItem]
     public let issue: DeviceSyncLibraryError?
+    /// Skills the person took out of sync on this Mac.
+    public let excludedSkills: Set<String>
 
     public init(enabled: Bool, lastPublished: Date? = nil, lastReceived: Date? = nil,
-                items: [DeviceSyncLibraryItem] = [], issue: DeviceSyncLibraryError? = nil) {
+                items: [DeviceSyncLibraryItem] = [], issue: DeviceSyncLibraryError? = nil,
+                excludedSkills: Set<String> = []) {
         self.enabled = enabled
         self.lastPublished = lastPublished
         self.lastReceived = lastReceived
         self.items = items
         self.issue = issue
+        self.excludedSkills = excludedSkills
     }
 
     public var itemCount: Int { items.count }

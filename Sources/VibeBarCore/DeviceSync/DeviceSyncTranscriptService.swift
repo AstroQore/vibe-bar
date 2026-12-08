@@ -36,7 +36,7 @@ public actor DeviceSyncTranscriptService {
     private var prepushCursor: (generation: UInt64, offset: Int)?
     private var removedRequests: [String: Int64] = [:]
 
-    public init(engine: DeviceSyncEngine, homeDirectory: String = RealHomeDirectory.path, byteBudget: Int = 64 * 1024 * 1024,
+    public init(engine: DeviceSyncEngine, homeDirectory: String = RealHomeDirectory.path, byteBudget: Int = DeviceSyncTranscriptService.defaultByteBudget,
                 clock: @escaping @Sendable () -> Date = Date.init, load: Loader? = nil) {
         self.engine = engine
         self.homeDirectory = homeDirectory
@@ -44,6 +44,9 @@ public actor DeviceSyncTranscriptService {
         self.clock = clock
         self.load = load ?? { summary in try await Self.localBody(summary, homeDirectory: homeDirectory) }
     }
+
+    /// What one device may hold of conversation text for the others.
+    public static let defaultByteBudget = 64 * 1024 * 1024
 
     public func hasPendingPublication() -> Bool {
         !queued.isEmpty || !removedRequests.isEmpty || (prepushCursor?.offset ?? -1) >= 0

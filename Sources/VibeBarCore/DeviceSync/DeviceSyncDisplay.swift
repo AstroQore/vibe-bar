@@ -369,6 +369,21 @@ public struct UsageDeviceFilter: Sendable, Equatable {
         return devices.first { includes($0, in: selection) }?.name ?? L10n.Common.all
     }
 
+    /// What the Usage page's numbers cover, under its title.
+    public func subtitle(for selection: UsageDeviceSelection) -> String {
+        guard isVisible else { return L10n.Workbench.Page.UsageStats.subtitle }
+        switch valid(selection) {
+        case .all:
+            // Removed devices keep their history but are not counted as the group's.
+            return L10n.Workbench.Page.UsageStats.allDevices(count: devices.count { $0.isLocal || $0.status != .removed })
+        case .local: return L10n.Workbench.Page.UsageStats.subtitle
+        case .devices:
+            let shown = devices.filter { includes($0, in: selection) }
+            if shown.count == 1, shown[0].isLocal { return L10n.Workbench.Page.UsageStats.subtitle }
+            return L10n.Workbench.Page.UsageStats.oneDevice(device: title(for: selection))
+        }
+    }
+
     /// The names request rows carry, by device id: empty when every row in
     /// view comes from one device.
     public func rowNames(in selection: UsageDeviceSelection) -> [String: String] {

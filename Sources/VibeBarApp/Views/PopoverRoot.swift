@@ -1372,6 +1372,15 @@ private struct OverviewCostSummaryCard: View {
     @EnvironmentObject var costService: CostUsageService
     @EnvironmentObject var settingsStore: SettingsStore
     @State private var ledgerTokens: UsageTokenHeadlineTotals?
+    /// All devices, or this Mac alone, when there are others to count.
+    /// Window state in `UserDefaults`, like the Workbench's page: writing it
+    /// through `AppSettings` would wake every settings subscriber.
+    @AppStorage("overview.costDeviceScope") private var deviceScopeRaw = OverviewDeviceScope.allDevices.rawValue
+    @State private var showsDevices = false
+
+    private var deviceScope: OverviewDeviceScope {
+        OverviewDeviceScope(rawValue: deviceScopeRaw) ?? .allDevices
+    }
 
     var body: some View {
         // Headline totals span every cost-aware provider, including
@@ -1384,8 +1393,17 @@ private struct OverviewCostSummaryCard: View {
         // Ten reduce passes, a per-provider calendar scan for "yesterday", and
         // two peak scans over the combined daily history — all of it derived
         // once per cost refresh in Core rather than once per render pass here.
-        let totals = costService.totals(of: visibleCostProviders)
-        let remoteTotals = costService.remoteTotals(of: visibleCostProviders)
+        // With other devices in the sync group the headline counts them all
+        // (or this Mac alone, by choice), from the same per-device overview
+        // the Devices and Usage pages read. With none it is what it always was.
+        let breakdown = OverviewDeviceBreakdown(
+            environment.deviceSync.costOverview(tools: visibleCostProviders),
+            devices: environment.deviceSync.devices
+        )
+        let thisMacOnly = breakdown != nil && deviceScope == .thisMac
+        let totals = breakdown.map { thisMacOnly ? $0.local : $0.total } ?? costService.totals(of: visibleCostProviders)
+        let remoteTotals = thisMacOnly ? .empty
+            : breakdown?.remote ?? costService.remoteTotals(of: visibleCostProviders)
         let headlineTokens = UsageTokenHeadlineTotals.merging(
             localLedger: ledgerTokens,
             selectedRemote: remoteTotals,
@@ -1397,6 +1415,9 @@ private struct OverviewCostSummaryCard: View {
             HStack(alignment: .firstTextBaseline) {
                 Text(L10n.Cost.title)
                     .font(.system(size: density.bucketTitleFontSize, weight: .semibold))
+                if let breakdown {
+                    devicesChip(breakdown)
+                }
                 Spacer()
                 if let lastRefreshed = costService.lastRefreshedAt {
                     Text(ResetCountdownFormatter.updatedAgo(from: lastRefreshed, now: Date()))
@@ -1469,6 +1490,35 @@ private struct OverviewCostSummaryCard: View {
         .task(id: tokenTaskID) {
             guard let ledger = environment.usageLedger else { return }
             ledgerTokens = try? await ledger.tokenHeadlineTotals(tools: visibleCostProviders)
+        }
+    }
+
+    private func devicesChip(_ breakdown: OverviewDeviceBreakdown) -> some View {
+        Button {
+            showsDevices.toggle()
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: deviceScope == .thisMac ? "desktopcomputer" : "macbook.and.iphone")
+                    .font(.system(size: max(8, density.subtitleFontSize - 3), weight: .semibold))
+                Text(breakdown.chipTitle(scope: deviceScope))
+                    .font(.system(size: max(9, density.subtitleFontSize - 2), weight: .semibold))
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 7, weight: .bold))
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Capsule().fill(Color.primary.opacity(0.07)))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.vibeBar(cornerRadius: 9))
+        .help(L10n.Popover.Overview.Devices.help)
+        .accessibilityLabel(L10n.Popover.Overview.Devices.accessibility(scope: breakdown.chipTitle(scope: deviceScope)))
+        .popover(isPresented: $showsDevices, arrowEdge: .bottom) {
+            OverviewDeviceBreakdownView(breakdown: breakdown, scope: Binding(
+                get: { deviceScope },
+                set: { deviceScopeRaw = $0.rawValue }
+            ))
         }
     }
 
@@ -2414,7 +2464,11 @@ struct ProviderQuotaCard: View {
                 }
             }
 
-            if let freshnessWarning = currentFreshnessWarning {
+            // A newer reading from another device is what the rows show; this
+            // Mac's own staleness then says nothing about them, short of a
+            // warning that needs the person (a sign-in).
+            if let freshnessWarning = currentFreshnessWarning,
+               syncedReading == nil || freshnessWarning.requiresAction {
                 Label(
                     statusText(freshnessWarning.label),
                     systemImage: freshnessWarning.requiresAction
@@ -2450,6 +2504,16 @@ struct ProviderQuotaCard: View {
                     bucketContent(buckets, accountId: bucketAccountId, now: tickDate)
                 }
                 .opacity(actionError == nil ? 1 : 0.5)
+                if let remote = syncedReading {
+                    PageClock(interval: 30) { now in
+                        Label(DeviceSyncQuotaOverlay.note(remote, devices: environment.deviceSync.devices, now: now),
+                              systemImage: "arrow.triangle.2.circlepath")
+                            .font(.system(size: max(9, density.subtitleFontSize - 1)))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .help(L10n.Settings.DeviceSync.Quota.help)
+                    }
+                }
                 if showsResetCreditInventory, let quota = resolvedQuota, quota.resetCredits?.hasAvailable == true {
                     ResetCreditsInventoryRow(credits: quota.resetCredits, buckets: quota.buckets, density: density)
                 }
@@ -2543,8 +2607,14 @@ struct ProviderQuotaCard: View {
         )
     }
 
+    /// A newer reading another device made of this account wins the figures
+    /// (`DeviceSyncQuotaOverlay`); the note under the rows names it.
     private var visibleBuckets: [QuotaBucket] {
-        displayBuckets(from: resolvedQuota)
+        DeviceSyncQuotaOverlay.buckets(displayBuckets(from: resolvedQuota), remote: syncedReading)
+    }
+
+    private var syncedReading: DeviceSyncQuotaSnapshot? {
+        environment.syncedQuota(accountID: resolvedAccount?.id)
     }
 
     private var subProviderTitle: String {

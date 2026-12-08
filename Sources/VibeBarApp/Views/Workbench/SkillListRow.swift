@@ -312,6 +312,8 @@ struct SkillRowActions {
     var showCopies: () -> Void
     var reconfirmSource: () -> Void
     var requestConversion: () -> Void
+    /// Opens what device sync knows of this skill.
+    var showSync: () -> Void = {}
 }
 
 /// One installed skill: a mark, its name and state tags, what it is for,
@@ -324,6 +326,8 @@ struct SkillListRow: View, Equatable {
     let skill: Skill
     let updateState: SkillUpdateState?
     let isBusy: Bool
+    /// Device sync's state of this skill; `nil` while skills do not sync.
+    var syncEntry: DeviceSyncLibraryEntry?
     let actions: SkillRowActions
     /// Taken when the page builds the row. Badges, menu items and tooltips
     /// are all localized strings derived in `body`, so a language change
@@ -337,6 +341,7 @@ struct SkillListRow: View, Equatable {
         lhs.skill == rhs.skill
             && lhs.updateState == rhs.updateState
             && lhs.isBusy == rhs.isBusy
+            && lhs.syncEntry == rhs.syncEntry
             && lhs.density == rhs.density
             && lhs.language == rhs.language
     }
@@ -412,6 +417,25 @@ struct SkillListRow: View, Equatable {
                     }
                     if skill.actionableCopyCount > 0 {
                         copiesBadge
+                    }
+                    if let syncEntry {
+                        Button(action: actions.showSync) {
+                            // The usual state is a quiet mark; only what
+                            // differs from the other devices is spelled out.
+                            if syncEntry.chip == .inSync || syncEntry.chip == .shared {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                                    .font(.system(size: max(9, density.resetCountdownFontSize - 2), weight: .semibold))
+                                    .foregroundStyle(Color.green.opacity(0.75))
+                                    .padding(.horizontal, 3)
+                                    .contentShape(Rectangle())
+                            } else {
+                                WorkbenchTag(title: syncEntry.chip.label, tint: syncEntry.chip.tone.color,
+                                             systemImage: "arrow.triangle.2.circlepath", density: density)
+                            }
+                        }
+                        .buttonStyle(.vibeBar(cornerRadius: 8))
+                        .help(L10n.Settings.DeviceSync.Library.chipHelp)
+                        .accessibilityLabel(L10n.Settings.DeviceSync.Library.chipAccessibility(state: syncEntry.chip.label))
                     }
                 }
             }
