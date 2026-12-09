@@ -225,6 +225,10 @@ public actor SyncStore {
                 DELETE FROM usage_remote_slots;
                 DELETE FROM usage_legacy;
                 DELETE FROM usage_coverage;
+                DELETE FROM usage_cost_days;
+                DELETE FROM usage_cost_coverage;
+                DELETE FROM usage_token_days;
+                DELETE FROM usage_token_coverage;
                 DELETE FROM usage_local_ids;
                 DELETE FROM usage_replacements;
                 """)
@@ -660,7 +664,7 @@ public actor SyncStore {
                         try db.run("UPDATE usage_published SET digest=X'',acknowledged_at=? WHERE id=?",
                                    [.int(at), .text(id)])
                         try Self.writeProjects(db, id: id, projects: nil)
-                    } else if let payload = change["payload"], ["usage_hour", "usage_legacy", "usage_coverage"].contains(payload["kind"]?.text ?? "") {
+                    } else if let payload = change["payload"], ["usage_hour", "usage_legacy", "usage_coverage", SyncCostAuthority.kind, SyncCostAuthority.coverageKind, SyncTokenAuthority.kind, SyncTokenAuthority.coverageKind].contains(payload["kind"]?.text ?? "") {
                         let digest = try SyncCrypto.sha(payload.encoded())
                         try db.run("INSERT OR REPLACE INTO usage_published VALUES (?,?,?)",
                                    [.text(id), .bytes(digest), .int(at)])

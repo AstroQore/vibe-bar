@@ -61,6 +61,7 @@ public actor SyncUsagePublisher {
         let hours: [Int64: Int64]
         let rules: DeviceSyncPreferences.ProjectRules
         let pricing: String
+        let costRevision: UInt64?
     }
 
     private let ledger: UsageEventLedger
@@ -115,7 +116,7 @@ public actor SyncUsagePublisher {
         deferredHour = nil
     }
 
-    public func publish(excludedDirectories: [String] = []) async throws {
+    public func publish(excludedDirectories: [String] = [], localCost: DeviceSyncLocalCost? = nil) async throws {
         guard !running, !DemoMode.isEnabled else { return }
         running = true
         disabled = false
@@ -132,7 +133,8 @@ public actor SyncUsagePublisher {
         let rates = PricingResolver.active
         if pricing?.data != rates { pricing = (rates, PricingResolver.activeRevision) }
         let priceRevision = pricing!.revision
-        let input = Input(revision: revision, hours: changedHours, rules: rules, pricing: priceRevision)
+        let input = Input(revision: revision, hours: changedHours, rules: rules, pricing: priceRevision,
+                          costRevision: localCost?.revision)
         if lastInput == input, now < maintenanceAt, retryAt == 0 || now < retryAt { return }
         let state = try await engine.usagePublicationState()
         let floors = try await ledger.syncDetailFloors()
@@ -321,27 +323,40 @@ public actor SyncUsagePublisher {
             }
         }
         guard try await ledger.syncPricingState().ready, try await ledger.syncHourRevisions() == changedHours else { return }
-        let historyCutoff = await ledger.syncDayLabels([now - Int64(UsageEventLedger.defaultDetailDays) * Self.day])[0]
-        let historical = await costHistory.syncDays(before: historyCutoff)
-        let legacy = try await ledger.syncLegacyDays(before: retention, fallback: historical, hours: changedHours)
-        let legacyIDs = Set(legacy.map(\.identifier))
-        for id in state.receipts.keys.sorted() where id.hasPrefix("legacy/") && !legacyIDs.contains(id)
-            && state.receipts[id]?.digest.isEmpty == false {
-            try await append(.init(identifier: id, payload: nil), size: 0, to: &batch, complete: state.complete)
+        let aggregate: [SyncMutation]
+        let upgrading = localCost != nil && (state.receipts[SyncCostAuthority.coverageID]?.digest.isEmpty != false
+            || state.receipts[SyncTokenAuthority.coverageID]?.digest.isEmpty != false)
+        if let localCost {
+            let calendar = await ledger.usageCalendar()
+            let date = Date(timeIntervalSince1970: Double(now))
+            let tokenRecords = try await ledger.syncTokenDayRecords(now: date)
+            aggregate = SyncCostAuthority.records(localCost, calendar: calendar, now: date)
+                + tokenRecords + [SyncCostAuthority.coverage, SyncTokenAuthority.coverage]
+        } else {
+            let historyCutoff = await ledger.syncDayLabels([now - Int64(UsageEventLedger.defaultDetailDays) * Self.day])[0]
+            let historical = await costHistory.syncDays(before: historyCutoff)
+            aggregate = try await ledger.syncLegacyDays(before: retention, fallback: historical, hours: changedHours)
         }
-        for record in legacy + [SyncUsage.coverage] {
+        let active = Set(aggregate.map(\.identifier))
+        let aggregateComplete = state.complete && !upgrading
+        if upgrading { try await flush(&batch, complete: state.complete) }
+        for id in state.receipts.keys.sorted() where (id.hasPrefix("legacy/") || id.hasPrefix(SyncCostAuthority.prefix) || id.hasPrefix(SyncTokenAuthority.prefix))
+            && !active.contains(id) && state.receipts[id]?.digest.isEmpty == false {
+            try await append(.init(identifier: id, payload: nil), size: 0, to: &batch, complete: aggregateComplete)
+        }
+        for record in aggregate + [SyncUsage.coverage] {
             guard let payload = record.payload else { continue }
             let bytes = try payload.encoded()
             if state.receipts[record.identifier]?.digest != SyncCrypto.sha(bytes) {
-                try await append(record, size: bytes.count, to: &batch, complete: state.complete)
+                try await append(record, size: bytes.count, to: &batch, complete: aggregateComplete)
             }
         }
-        try await flush(&batch, complete: state.complete)
+        try await flush(&batch, complete: aggregateComplete)
         archiveQueue.removeFirst(archiveSlice.count)
         if archiveQueue.isEmpty, state.archivePricing != priceRevision {
             try await engine.recordUsageArchivePricing(priceRevision)
         }
-        if !state.complete { try await engine.submit(collection: "usage", changes: []) }
+        if !aggregateComplete { try await engine.submit(collection: "usage", changes: []) }
         if !unchanged.isEmpty || state.rulesDigest != rules.digest {
             try await engine.updateLocalUsageProjects(unchanged, rules: state.rulesDigest != rules.digest ? rules.digest : nil)
         }

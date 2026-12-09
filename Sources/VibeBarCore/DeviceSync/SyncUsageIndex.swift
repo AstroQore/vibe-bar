@@ -11,6 +11,8 @@ struct SyncUsageAttachment: Sendable, Equatable {
     let localDevice: String
     let devices: Set<String>
     var published = false
+    var authoritative = false
+    var useLegacyTotals = true
     var excludedLegacyDevices: Set<String> = []
     var excludedDevices: Set<String> = []
 }
@@ -52,6 +54,13 @@ extension SyncStore {
         );
         CREATE INDEX IF NOT EXISTS usage_remote_slots_ts ON usage_remote_slots(ts);
         CREATE TABLE IF NOT EXISTS usage_coverage (device TEXT PRIMARY KEY, record_key BLOB NOT NULL) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS usage_cost_coverage (device TEXT PRIMARY KEY, record_key BLOB NOT NULL) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS usage_cost_days (
+            device TEXT NOT NULL, record_key BLOB NOT NULL, tool TEXT NOT NULL, day TEXT NOT NULL,
+            early INTEGER NOT NULL, tokens INTEGER NOT NULL, micros INTEGER NOT NULL, models BLOB, account TEXT NOT NULL,
+            PRIMARY KEY(device,record_key)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS usage_cost_day ON usage_cost_days(device,tool,day);
         CREATE TABLE IF NOT EXISTS usage_legacy (
             device TEXT NOT NULL, record_key BLOB NOT NULL, day TEXT NOT NULL, tool TEXT NOT NULL,
             harness TEXT NOT NULL, model TEXT NOT NULL, requests INTEGER NOT NULL, fresh_input INTEGER NOT NULL,
@@ -82,6 +91,8 @@ extension SyncStore {
         if try !db.all("PRAGMA table_info(usage_legacy)").contains(where: { $0[1].text == "tool_total" }) {
             try db.run("ALTER TABLE usage_legacy ADD COLUMN tool_total INTEGER NOT NULL DEFAULT 0")
         }
+        try db.exec(SyncCostAuthority.projectionSchema)
+        try db.exec(SyncTokenAuthority.schema)
         try db.exec("""
             CREATE INDEX IF NOT EXISTS usage_remote_tool_day ON usage_remote_events(device,source_day,tool);
             CREATE INDEX IF NOT EXISTS usage_remote_source_day ON usage_remote_events(device,harness,source_day,model);
@@ -117,6 +128,10 @@ extension SyncStore {
             """, [.int(Phase.visible.rawValue), .text(owner), .int(Int64(key.first ?? 0)), .bytes(key)])
         guard let payload = row.first?.first?.bytes else { return false }
         return try SyncJSON.parse(payload)["kind"] == .string("usage_coverage")
+    }
+
+    func hasCostAuthority(local: String) throws -> Bool {
+        try !db().all("SELECT 1 FROM usage_cost_coverage WHERE device=?", [.text(local)]).isEmpty
     }
 
     func usesPublishedUsage(local: String) throws -> Bool {
@@ -244,6 +259,9 @@ extension SyncStore {
     func costContribution(now: Date, calendar: Calendar, scope: SyncUsageAttachment?,
                           excludingMirrorsOf probeIDs: Set<String>) throws -> DeviceSyncCostContribution {
         let db = try db()
+        if let scope, scope.authoritative {
+            return try SyncCostAuthority.contribution(db, scope: scope, calendar: calendar, now: now)
+        }
         var builders: [String: [ToolType: RemoteCostSnapshotBuilder]] = [:]
         let formatter = DateFormatter()
         formatter.calendar = calendar
@@ -347,6 +365,10 @@ extension SyncStore {
             try db.run("DELETE FROM usage_remote_events WHERE device=?", [ownerValue])
             try db.run("DELETE FROM usage_legacy WHERE device=?", [ownerValue])
             try db.run("DELETE FROM usage_coverage WHERE device=?", [ownerValue])
+            try db.run("DELETE FROM usage_cost_days WHERE device=?", [ownerValue])
+            try db.run("DELETE FROM usage_cost_coverage WHERE device=?", [ownerValue])
+            try db.run("DELETE FROM usage_token_days WHERE device=?", [ownerValue])
+            try db.run("DELETE FROM usage_token_coverage WHERE device=?", [ownerValue])
         }
         try db.rows("""
             SELECT key,payload FROM records WHERE phase=? AND collection='usage' AND owner=? AND head>?
@@ -362,7 +384,27 @@ extension SyncStore {
             try db.run("DELETE FROM usage_remote_events WHERE device=? AND record_key=?", binding)
             try db.run("DELETE FROM usage_legacy WHERE device=? AND record_key=?", binding)
             try db.run("DELETE FROM usage_coverage WHERE device=? AND record_key=?", binding)
+            try db.run("DELETE FROM usage_cost_days WHERE device=? AND record_key=?", binding)
+            try db.run("DELETE FROM usage_cost_coverage WHERE device=? AND record_key=?", binding)
+            try db.run("DELETE FROM usage_token_days WHERE device=? AND record_key=?", binding)
+            try db.run("DELETE FROM usage_token_coverage WHERE device=? AND record_key=?", binding)
             guard let payload = row[1].bytes, let stored = try? SyncJSON.parse(payload) else { return }
+            if kind == .full, stored["kind"] == .string(SyncTokenAuthority.coverageKind) {
+                try db.run("INSERT OR REPLACE INTO usage_token_coverage VALUES (?,?)", binding)
+                return
+            }
+            if kind == .full, stored["kind"] == .string(SyncTokenAuthority.kind) {
+                try SyncTokenAuthority.index(stored, binding: binding, db: db)
+                return
+            }
+            if kind == .full, stored["kind"] == .string(SyncCostAuthority.coverageKind) {
+                try db.run("INSERT OR REPLACE INTO usage_cost_coverage VALUES (?,?)", binding)
+                return
+            }
+            if kind == .full, stored["kind"] == .string(SyncCostAuthority.kind) {
+                try SyncCostAuthority.index(stored, binding: binding, db: db)
+                return
+            }
             if stored["kind"] == .string("usage_coverage"), kind == .full {
                 try db.run("INSERT OR REPLACE INTO usage_coverage VALUES (?,?)", binding)
                 return

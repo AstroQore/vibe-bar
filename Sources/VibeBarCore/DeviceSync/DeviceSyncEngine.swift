@@ -834,7 +834,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                                                       floors: floors, now: now)
         let published = try await store.usesPublishedUsage(local: current.device)
         return (SyncUsageAttachment(url: await store.databaseURL, localDevice: current.device,
-                                    devices: peers, published: published), changed)
+                                    devices: peers, published: published, authoritative: try await store.hasCostAuthority(local: current.device)), changed)
     }
 
     func usagePublicationState() async throws -> SyncUsagePublicationState {
@@ -946,7 +946,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             let key = try SyncCrypto.recordKey(current.identity.recordSecret, id)
             try syncRequire(used.insert(Data(id.utf8)).inserted, "duplicate_record")
             let payload = change["payload"]!
-            if collection == "usage", ["usage_hour", "usage_legacy"].contains(payload["kind"]?.text ?? "") {
+            if collection == "usage", ["usage_hour", "usage_legacy", SyncCostAuthority.kind, SyncCostAuthority.coverageKind, SyncTokenAuthority.kind, SyncTokenAuthority.coverageKind].contains(payload["kind"]?.text ?? "") {
                 try syncRequire(payload["id"] == .string(id), "invalid_identifier")
             }
             let header = scope.fields.merging(.object(["head": .int(number), "generation": .int(Int64(keys.count)),

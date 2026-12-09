@@ -1371,10 +1371,10 @@ private struct OverviewCostSummaryCard: View {
     @EnvironmentObject var environment: AppEnvironment
     @EnvironmentObject var costService: CostUsageService
     @EnvironmentObject var settingsStore: SettingsStore
-    @State private var ledgerTokens: UsageTokenHeadlineTotals?
     /// All devices, or this Mac alone, when there are others to count.
     /// Window state in `UserDefaults`, like the Workbench's page: writing it
     /// through `AppSettings` would wake every settings subscriber.
+    @State private var ledgerTokens: UsageTokenHeadlineTotals?
     @AppStorage("overview.costDeviceScope") private var deviceScopeRaw = OverviewDeviceScope.allDevices.rawValue
     @State private var showsDevices = false
 
@@ -1396,18 +1396,17 @@ private struct OverviewCostSummaryCard: View {
         // With other devices in the sync group the headline counts them all
         // (or this Mac alone, by choice), from the same per-device overview
         // the Devices and Usage pages read. With none it is what it always was.
-        let breakdown = OverviewDeviceBreakdown(
-            environment.deviceSync.costOverview(tools: visibleCostProviders),
-            devices: environment.deviceSync.devices
-        )
-        let thisMacOnly = breakdown != nil && deviceScope == .thisMac
-        let totals = breakdown.map { thisMacOnly ? $0.local : $0.total } ?? costService.totals(of: visibleCostProviders)
-        let remoteTotals = thisMacOnly || costService.hasPublishedDeviceUsage ? .empty
+        let overview = environment.deviceSync.costOverview(tools: visibleCostProviders)
+        let breakdown = OverviewDeviceBreakdown(overview, devices: environment.deviceSync.devices)
+        let thisMacOnly = breakdown == nil || deviceScope == .thisMac
+        let totals = thisMacOnly
+            ? breakdown?.local ?? overview.local ?? costService.totals(of: visibleCostProviders)
+            : overview.total
+        let remote = thisMacOnly ? costService.standaloneProbeTotals(of: visibleCostProviders)
             : breakdown?.remote ?? costService.remoteTotals(of: visibleCostProviders)
-        let headlineTokens = UsageTokenHeadlineTotals.merging(
-            localLedger: costService.hasPublishedDeviceUsage && !thisMacOnly ? nil : ledgerTokens,
-            selectedRemote: remoteTotals,
-            mergedSnapshot: totals
+        let headlineTokens = costService.overviewTokenHeadline(
+            tools: visibleCostProviders, localLedger: ledgerTokens, displayedTotals: totals,
+            selectedRemote: remote, thisMacOnly: thisMacOnly
         )
         let tokenTaskID = visibleCostProviders.map(\.rawValue).joined(separator: ",")
             + "|\(costService.lastRefreshedAt?.timeIntervalSince1970 ?? 0)"
@@ -2941,7 +2940,7 @@ struct ProviderBucketRow: View {
 
     private func paceForecast(now: Date) -> QuotaPaceForecast? {
         guard let resolvedAccountId = accountId ?? environment.account(for: tool)?.id else { return nil }
-        let snapshot = environment.costService.snapshot(for: tool)
+        let snapshot = environment.costService.quotaActivitySnapshot(for: tool)
         return quotaService.paceForecast(
             accountId: resolvedAccountId,
             bucket: bucket,

@@ -765,7 +765,7 @@ struct QuotaGroupCard: View {
 
     private func paceForecast(for item: QuotaGroupModule.Row) -> QuotaPaceForecast? {
         guard let accountId = item.accountId else { return nil }
-        let snapshot = environment.costService.snapshot(for: item.tool)
+        let snapshot = environment.costService.quotaActivitySnapshot(for: item.tool)
         return quotaService.paceForecast(
             accountId: accountId,
             bucket: item.bucket,

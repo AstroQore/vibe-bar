@@ -112,6 +112,49 @@ final class DeviceSyncQueryTests: XCTestCase {
         XCTAssertEqual(detail.costMicros, 160)
     }
 
+    func testCursorCostDaysDeduplicateEachAccountAndHandleUnknownHistory() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("sync.sqlite3")
+        let db = try SyncDatabase(url: url, flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
+        try SyncStore.prepareUsageIndex(db)
+        let day = "2026-01-01"
+        let date = Date(timeIntervalSince1970: 1_767_225_600)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let third = "00000000-0000-4000-8000-000000000012"
+        for id in [local, peer, third] {
+            try db.run("INSERT INTO usage_cost_coverage VALUES (?,X'AA')", [.text(id)])
+        }
+        func record(_ device: String, _ account: String, tokens: Int, price: Double) throws {
+            var builder = RemoteCostSnapshotBuilder(tool: .cursor, now: date, calendar: calendar)
+            builder.add(occurredAt: date, model: nil, tokens: tokens, costUSD: price, requestCount: 0, dailyOnly: true)
+            var snapshot = builder.snapshot(sourceCount: 1)
+            if !account.isEmpty { snapshot.cursorAccountDays = [account: snapshot.dailyHistory] }
+            let source = DeviceSyncLocalCost(revision: 1, snapshots: [.cursor: snapshot])
+            let wire = try XCTUnwrap(SyncCostAuthority.records(source, calendar: calendar, now: date).first?.payload)
+            XCTAssertEqual(wire["day"]?.text, day)
+            try SyncCostAuthority.index(wire, binding: [.text(device), .bytes(Data(account.utf8))], db: db)
+        }
+        try record(local, "acct-a", tokens: 500, price: 6)
+        try record(peer, "acct-a", tokens: 550, price: 5)
+        try record(peer, "acct-b", tokens: 250, price: 3)
+        try record(third, "", tokens: 600, price: 8)
+
+        let scope = SyncUsageAttachment(url: url, localDevice: local, devices: [peer, third],
+                                        published: true, authoritative: true)
+        let knownWins = try SyncCostAuthority.contribution(db, scope: scope, calendar: calendar, now: date)
+        XCTAssertEqual(knownWins.publishedTotal?[.cursor]?.allTimeCostUSD, 9)
+        XCTAssertEqual(knownWins.publishedTotal?[.cursor]?.allTimeTokens, 750)
+        XCTAssertEqual(knownWins.snapshots[peer]?[.cursor]?.allTimeCostUSD, 8)
+
+        try db.run("UPDATE usage_cost_days SET micros=10000000 WHERE device=?", [.text(third)])
+        let fallbackWins = try SyncCostAuthority.contribution(db, scope: scope, calendar: calendar, now: date)
+        XCTAssertEqual(fallbackWins.publishedTotal?[.cursor]?.allTimeCostUSD, 10)
+        XCTAssertEqual(fallbackWins.publishedTotal?[.cursor]?.allTimeTokens, 600)
+    }
+
     private struct Facts: Equatable {
         let summary: UsageSummaryMetrics
         let trend: UsageTrendSeries

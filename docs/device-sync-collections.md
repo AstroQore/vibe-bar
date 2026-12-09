@@ -160,65 +160,87 @@ same outstanding request until it resolves or expires.
 
 ## `usage`
 
-The v2 `usage_hour` ID and native identity rules follow protocol §12. A
-writer publishes UTC hours, retains verified detail for up to 400 days,
-and adds the following optional event fields. Prices are integer USD
-micros. A reported `cost` takes priority over an estimate.
+A full device publishes two forms of evidence. `usage_cost_day` records
+come from the same local snapshots that drive the unsynced cost overview.
+These snapshots include the max-merged and corrected `cost_history.json`
+days and the Cursor account dashboard. Request ledger estimates and
+folded rollups do not replace that history.
 
 | Field | Shape |
 | --- | --- |
-| `est` | Object with `micros` (integer from 0 to 10,000,000,000, or null) and `revision` (bounded pricing revision identifier), or null |
-| `source_day` | Original ledger civil date, `YYYY-MM-DD`. Used only to reconcile folded history with the writer's own archived detail |
-| `basis` | Optional original fold price in micros or null when revising an archived estimate |
+| `id` | `cost/<tool>/<YYYY-MM-DD>`, with an optional opaque account suffix |
+| `day` | Publisher's original civil-date label |
+| `tool` | Stable cost tool name |
+| `tokens`, `micros` | Nonnegative total tokens and integer USD micros |
+| `early` | Day lies before the publisher's current 30 civil-day window, including today |
+| `models` | Up to 20 rows of model, tokens and USD micros, when available |
+| `account` | Opaque Cursor account fingerprint, or null for account-aggregate history |
 
-The writer publishes its accounted estimates and changes affected live
-hours through the ledger's change journal. Archived prices are updated by
-the writer in bounded batches when its pricing revision changes. Readers
-never price a peer's events with their catalog. Older records without
-either price and records with an invalid estimate contribute tokens and
-an unpriced request. An invalid reported cost discards the event.
-Incoming prices are confined to the sync projection.
+Keep day totals for the publisher's selected cost history retention.
+The `coverage/cost` marker becomes visible with the completed head.
+During upgrade the writer tombstones `usage_legacy` and backfills
+the new day records before publishing that marker. Once the new path
+is ready, readers take only authoritative day records for cost totals.
+A peer without the new marker can still supply request evidence.
+The device history preference omits that owner's days marked early.
+It leaves request lists and the owner's local data available.
 
-`usage_legacy` has identifier `legacy/<harness>/<YYYY-MM-DD>`. The counts
-and optional cost in `totals` are compatible with §12. The optional
-`models` array carries rows in the order model, requests, fresh input,
-output, cache reads, cache writes, one-hour cache writes, USD micros,
-unpriced requests and failed requests. Local ledger rollups supply values
-and any available model dimension. A historical cost snapshot can fill
-an older tool/day with no ledger data. It sets `tool_total: true`, uses an
-unknown model and carries no request count or token breakdown. The
-residual subtracts the total tokens of the writer's retained detail
-for that tool and civil day across its harnesses. Only whole civil days are available for folded history.
+Request records use the protocol's `usage_hour` IDs and keep detail for
+up to 400 days. They carry `source_day`, the writer's priced amount
+(`cost` for a reported amount, otherwise `est.micros` and pricing revision),
+and optional `basis`, the original archived amount before repricing.
+Readers rank native IDs by protocol source rank, parser version, device
+ID, record ID and position. A duplicate removes the losing owner's
+tokens and its own accounted amount from that owner's day and tool.
+Use the original basis for a repriced archive. Missing prices subtract
+zero in cost. Deductions are capped by the day total. A copied log with
+no portable ID does not prove a duplicate. The `coverage/usage` marker
+continues to select the common request projection.
 
-Readers subtract the writer's overlapping retained detail from its
-day and model total, using the source day and fold price even if another
-device won the native identity. Subtraction is bounded below by zero.
-Already folded prices without request-level evidence retain the amount
-the owner recorded. A log copied to another device can count twice if
-either copy has lost its identity or never carried one. Use the
-per-device history switch to omit that device's identity-less daily
-history while keeping its request detail. Identical scope settings are
-required for cross-device comparisons.
+Cursor's account dashboard also carries Grok Bot charges. Its live
+session subject supplies a one-way account fingerprint, so distinct
+identified accounts add and a shared account counts once per day. For
+copies, select the entire day row by maximum cost, then tokens, then
+stable device order. A cached account-aggregate day with no identifiers
+competes as a whole with the sum of known accounts for that day. This
+conservative fallback avoids stacking a second copy when coverage
+overlaps. Historical snapshots cannot identify disjoint accounts.
 
-An authenticated `usage_coverage` record with ID `coverage/usage` marks
-the upgraded publication after the writer's initial backfill is ready.
-The reader then includes its own verified publication in the sync
-projection just like a peer's. Eligible native IDs use the protocol
-rank, parser version, device ID, identifier and event position.
-Unacknowledged local writes can still be seen under This Mac. The
-`local` selector reads the local ledger or local cost history. Workspace
-device IDs select the common projection. The older local-first reading
-path remains available until this Mac has a verified coverage record.
+The overview's dollar totals, device cards, Usage and MCP cost readers
+use the adjusted daily dollar projection. The request ledger separately
+publishes `usage_token_day` at `tokens/<tool>/<YYYY-MM-DD>`. Its
+`tokens` and `early` fields are independent of the cost snapshot.
+The source is the same detail plus folded rollups as the standalone
+`tokenHeadlineTotals`. Readers subtract only confirmed native
+duplicate tokens from the losing device's original tool and day. The
+group's overview token peak is the maximum of the adjusted daily sums.
+The Cursor day-account selection applies to cost snapshots. The
+ledger token projection does not infer request duplicates from an
+account identifier.
 
-All-device totals use the same verified facts in the Overview, Devices,
-Usage and MCP usage and cost readers. Legacy Probe mirrors in the group
-follow the replacement boundary. Independent Probe and account-wide
-sources remain outside that group's total. Request timestamps are
-bucketed in the viewer's calendar for every owner, including across
-daylight saving changes. Folded history keeps its original civil-date
-label because its event times no longer exist. Today, yesterday, 7 days
-and 30 days compare exactly at the same instant, verified heads, viewer
-time zone and device selections.
+The `coverage/tokens` marker makes the completed token backfill
+visible atomically. Existing cost day IDs stay unchanged during upgrade.
+Mixed groups retain their previous aggregate token view until the
+selected cost publishers have token coverage. The history switch
+applies to both sets of days.
+
+Day totals retain the publisher's date label. A range spanning part
+of a date can return that whole day. Request lists and activity slots
+use individual timestamps in the viewer's time zone. Shared Usage
+and MCP `usage.summary` use final ledger daily token totals with cost
+totals. Request counts and request-only dimensions come from detail.
+Day-only tokens are unattributed when a request split is unavailable.
+Model-filtered aggregates use retained, potentially partial model
+evidence. MCP cost snapshots and cost history keep their snapshot fields.
+
+This Mac and the standalone overview use the same cost snapshots,
+ledger token headlines and configured legacy Probe inputs. The
+standalone peak keeps the greater of the ledger and snapshot token
+peaks. Local Usage and MCP `usage.summary` read the request ledger.
+Local MCP `cost.snapshot` reads the pre-device-sync cost snapshots,
+and `cost.history` reads local cost history. The mini window, menu bar
+and reset forecast surface use the pre-device-sync cost evidence.
+E-ink usage remains local.
 
 ## Range status and aggregation
 
@@ -233,7 +255,8 @@ The usage index advances by verified head and caches derived cost snapshots
 by projection revision and viewer day. The shared Overview and MCP cost
 readers use those snapshots, including their day series and independent
 token and cost peaks. Usage summaries and per-device cards read the
-same winners and daily residuals. Projection work runs outside the main
+same final daily totals. Separate request evidence supplies the detail
+and duplicate deductions. Projection work runs outside the main
 actor. Feed verification decodes staged records in bounded batches
 inside the existing atomic transaction. The publication hour journal is
 connection-local and a restart rebuilds it.

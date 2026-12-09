@@ -218,17 +218,21 @@ public struct UsageTokenSplit: Hashable, Sendable, Codable {
     public var output: Int64
     public var cacheRead: Int64
     public var cacheWrite: Int64
+    /// Daily cost snapshots know the total without a request token split.
+    public var unattributed: Int64?
 
-    public init(input: Int64 = 0, output: Int64 = 0, cacheRead: Int64 = 0, cacheWrite: Int64 = 0) {
+    public init(input: Int64 = 0, output: Int64 = 0, cacheRead: Int64 = 0, cacheWrite: Int64 = 0,
+                unattributed: Int64? = nil) {
         self.input = input
         self.output = output
         self.cacheRead = cacheRead
         self.cacheWrite = cacheWrite
+        self.unattributed = unattributed
     }
 
     public static let zero = UsageTokenSplit()
 
-    public var total: Int64 { input + output + cacheRead + cacheWrite }
+    public var total: Int64 { input + output + cacheRead + cacheWrite + (unattributed ?? 0) }
     public var prompt: Int64 { input + cacheRead + cacheWrite }
     public var isZero: Bool { total == 0 }
 
@@ -242,7 +246,8 @@ public struct UsageTokenSplit: Hashable, Sendable, Codable {
             input: lhs.input + rhs.input,
             output: lhs.output + rhs.output,
             cacheRead: lhs.cacheRead + rhs.cacheRead,
-            cacheWrite: lhs.cacheWrite + rhs.cacheWrite
+            cacheWrite: lhs.cacheWrite + rhs.cacheWrite,
+            unattributed: lhs.unattributed == nil && rhs.unattributed == nil ? nil : (lhs.unattributed ?? 0) + (rhs.unattributed ?? 0)
         )
     }
 
@@ -407,12 +412,14 @@ public struct UsageDashboardSnapshot: Sendable, Equatable {
         public var byHarness: [HarnessValue]
 
         public var id: Date { start }
-        public var totalTokens: Int64 { promptTokens + outputTokens }
+        public var unattributedTokens: Int64
+        public var totalTokens: Int64 { promptTokens + outputTokens + unattributedTokens }
 
         public init(
             start: Date,
             promptTokens: Int64 = 0,
             outputTokens: Int64 = 0,
+            unattributedTokens: Int64 = 0,
             requests: Int = 0,
             sessions: Int = 0,
             costMicros: Int64 = 0,
@@ -422,6 +429,7 @@ public struct UsageDashboardSnapshot: Sendable, Equatable {
             self.start = start
             self.promptTokens = promptTokens
             self.outputTokens = outputTokens
+            self.unattributedTokens = unattributedTokens
             self.requests = requests
             self.sessions = sessions
             self.costMicros = costMicros

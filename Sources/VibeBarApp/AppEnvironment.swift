@@ -36,7 +36,7 @@ final class AppEnvironment: ObservableObject {
                 previewSessions: DeviceSyncDemo.sessionPreview)
         }
         let engine = DeviceSyncEngine()
-        let usage = usageLedger.map { DeviceSyncUsageService(ledger: $0, engine: engine) }
+        let usage = usageLedger.map { DeviceSyncUsageService(ledger: $0, engine: engine, requiresCostAuthority: true) }
         let library = DeviceSyncLibraryService(engine: engine, skills: skillsService,
             ensureCollections: { _ in try await engine.ensureCurrentCollections() })
         return DeviceSyncModel(engine: engine, usage: usage, library: library, presentation: .init(preferences: preferences),
@@ -56,6 +56,7 @@ final class AppEnvironment: ObservableObject {
                     self.quotaService.localQuotaForSync($0)
                 }
             },
+            localCost: { [weak self] in self?.costService.deviceSyncLocalCost() },
             selectedProbes: { [weak self] in self?.settingsStore.settings.remoteCostIncludedMachineIDs ?? [] },
             writePreferences: { [weak self] preferences in self?.settingsStore.settings.deviceSync = preferences },
             usageChanged: { [weak self] in
@@ -779,7 +780,8 @@ final class AppEnvironment: ObservableObject {
             )
             guard generation == remoteCostAggregationGeneration else { return }
             costService.setRemoteSnapshots(snapshots, synced: synced.snapshots,
-                excluding: deviceSync.presentation.preferences.excludedCostDevices, publishedTotal: synced.publishedTotal)
+                excluding: deviceSync.presentation.preferences.excludedCostDevices, publishedTotal: synced.publishedTotal,
+                publishedTokenDays: synced.publishedTokenDays)
         }
     }
 

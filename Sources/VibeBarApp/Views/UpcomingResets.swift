@@ -74,7 +74,7 @@ enum UpcomingResets {
                     else { continue }
                     let subProvider = tool.nativeQuotaProductName(bucketID: bucket.id)
                     let group = bucket.groupTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let snapshot = environment.costService.snapshot(for: tool)
+                    let snapshot = environment.costService.quotaActivitySnapshot(for: tool)
                     let forecast = environment.quotaService.paceForecast(
                         accountId: account.id,
                         bucket: bucket,

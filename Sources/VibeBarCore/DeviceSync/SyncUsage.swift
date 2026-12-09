@@ -122,6 +122,12 @@ public enum SyncUsage {
     static func validatePayload(_ object: SyncJSON) throws -> SyncJSON? {
         try object.shape(["kind"], open: true)
         let kind = try object["kind"]!.nonempty()
+        if kind == SyncTokenAuthority.kind || kind == SyncTokenAuthority.coverageKind {
+            return SyncTokenAuthority.validate(object)
+        }
+        if kind == SyncCostAuthority.kind || kind == SyncCostAuthority.coverageKind {
+            return SyncCostAuthority.validate(object)
+        }
         if kind == "usage_coverage" {
             return object["id"] == .string(coverageID) && object["schema"] == .int(1) ? coverage.payload : nil
         }

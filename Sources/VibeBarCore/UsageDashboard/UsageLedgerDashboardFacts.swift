@@ -177,6 +177,7 @@ public struct UsageLedgerDashboardFacts: Sendable, Equatable {
 
     public var failed: [FailedRow] = []
     public var days: [DayRow] = []
+    public var usesAuthoritativeDays = false
     public var slots: [SlotRow] = []
     public var projects: [GroupRow] = []
     /// Detail and rollups.

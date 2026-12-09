@@ -706,17 +706,23 @@ untrusted data. See [Device Sync collections](docs/device-sync-collections.md)
 for the fields and exact limits.
 
 The inbound projection lives in the sync database under `sync/` and advances
-only to verified visible heads. It maintains separate event, winner and
-15-minute dashboard data. The local ledger `usage_events.sqlite3` stores
-local usage. Revocation keeps the last visible history. A verified usage
-coverage record selects the shared projection for all-device reads, which
-includes the local device's published records. Deduplicate portable IDs
-with the same protocol ordering on every reader and use the winning
-writer's reported or estimated cost. Local and peer prices stay in their
-own databases. Folded civil-day history contributes by default after
-subtracting that writer's archived detail. The per-device history
-preference omits those residuals. See
-[Device Sync collections](docs/device-sync-collections.md).
+only to verified visible heads. Its request projection maintains event
+winners and 15-minute dashboard data. Keep the local ledger
+`usage_events.sqlite3` for request evidence. The shared cost projection
+starts from each writer's authoritative cost snapshots and their
+max-merged, corrected history. Publish daily costs and tokens with the
+original civil-date labels. Subtract just the losing writer's accounted
+amount and tokens when native request identity proves a cross-device
+duplicate. The Cursor dashboard also includes Grok Bot and is reconciled
+per identified account and day. Publish the standalone ledger token day
+totals independently under token coverage. Use confirmed native
+identity losses for those days, without pricing estimates or account
+heuristics. The cost coverage marker commits the
+new daily format after removing old legacy totals. The history switch
+excludes an owner's earlier days from shared aggregates. Reuse the
+same cost projection in all shared views and keep local cost and local
+request-ledger endpoints on their existing sources. Revocation keeps
+the last visible history. See [Device Sync collections](docs/device-sync-collections.md).
 
 `DeviceSyncModeling` is the typed presentation and operation contract.
 `DeviceSyncModel` is the App's observable implementation and its demo
@@ -762,10 +768,11 @@ Usage reader scope:
 | Shared quota forecast activity | Deduplicated all-device detail in UTC when usage sync is enabled. |
 | `AppEnvironment` capacity and shared-quota product estimates, `quotaWindowUsage` | Local ledger only, because account attribution is to this Mac's subscription accounts. |
 | `CostUsageService` ingestion, model-history backfill, repricing, retention and Claude request reconciliation | Local ledger only, to maintain locally derived scan data. |
-| Popover token headline and cost snapshot | Use the cached verified sync projection when available. This Mac keeps the local ledger and cost history. |
+| Popover overview | This Mac uses standalone cost snapshots for USD and ledger token headlines with the existing snapshot peak fallback. All devices uses independently published cost and ledger token days. |
 | `cost.snapshot`, `cost.history` | All synchronized devices by default, with an optional device filter. |
+| Mini window, menu bar and reset forecasts | Use the pre-device-sync cost snapshot inputs. Explicit quota synchronization remains independent. |
 | `EInkUsageSource` and E-ink cost fallback | The E-ink publication scope excludes v2 device data. |
-| `SyncUsagePublisher`, local identity projection, `DeviceSyncUsageService` device totals | Publish local detail and folded history. With coverage, per-device totals use the shared projection. |
+| `SyncUsagePublisher`, local identity projection, `DeviceSyncUsageService` device totals | Publish request detail, daily costs and independent ledger token days. Per-device totals use the shared projection. |
 
 Library synchronization publishes each device's own `library` records.
 `DeviceSyncLibraryService` exposes typed scope states, candidates, file
@@ -1045,7 +1052,10 @@ name>` within 64 characters — the test checks it.
 default. Their optional `devices` array accepts workspace device UUIDs and
 `"local"`. Response `devices` identifies the selected scope when configured
 or explicitly filtered. A synchronized request can carry `deviceId`.
-Existing totals, bucket and cursor fields keep their meanings.
+Shared cost and token totals require acknowledged daily cost coverage.
+Daily totals can carry unattributed tokens without a request-level split.
+Local queries retain their original cost-history or request-ledger source,
+and request cursors continue to address the detail ledger.
 
 **The memory tools are their own surface.** `memory.context`,
 `memory.search`, `memory.read`, `memory.review` (read) and `memory.save`,

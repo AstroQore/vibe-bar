@@ -58,6 +58,39 @@ public final class CostUsageService: ObservableObject {
     private var remoteSnapshots: [ToolType: CostSnapshot] = [:]
     private var syncedSnapshots: [String: [ToolType: CostSnapshot]] = [:]
     private var publishedDeviceTotal: [ToolType: CostSnapshot]?
+    private var publishedTokenDays: [ToolType: [Date: Int64]]?
+    private var tokenHeadlineDay: Date?
+    private var tokenHeadlines: [[ToolType]: UsageTokenHeadlineTotals] = [:]
+
+    public func overviewTokenHeadline(tools: [ToolType], localLedger: UsageTokenHeadlineTotals?,
+                                      displayedTotals: CostTotals, selectedRemote: CostTotals,
+                                      thisMacOnly: Bool, now: Date = Date()) -> UsageTokenHeadlineTotals {
+        if thisMacOnly || !hasPublishedDeviceUsage {
+            return .merging(localLedger: localLedger, selectedRemote: selectedRemote, mergedSnapshot: displayedTotals)
+        }
+        guard let publishedTokenDays else {
+            return .merging(localLedger: nil, selectedRemote: .empty, mergedSnapshot: displayedTotals)
+        }
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: now)
+        if tokenHeadlineDay != today {
+            tokenHeadlineDay = today
+            tokenHeadlines.removeAll(keepingCapacity: true)
+        }
+        if let cached = tokenHeadlines[tools] { return cached }
+        var days: [Date: Int64] = [:]
+        for tool in tools {
+            for (day, tokens) in publishedTokenDays[tool] ?? [:] { days[day, default: 0] += tokens }
+        }
+        let headline = UsageTokenHeadlineTotals.daily(days, today: today, calendar: calendar)
+        tokenHeadlines[tools] = headline
+        return headline
+    }
+    private var localCostForSync: DeviceSyncLocalCost?
+
+    public func deviceSyncLocalCost() -> DeviceSyncLocalCost? {
+        costDataSettingsProvider().privacyModeEnabled ? nil : localCostForSync
+    }
     public var hasPublishedDeviceUsage: Bool { publishedDeviceTotal != nil }
     private let deviceLocalAggregation = CostAggregationCache()
     private let deviceProbeAggregation = CostAggregationCache()
@@ -79,12 +112,20 @@ public final class CostUsageService: ObservableObject {
         homeDirectory: String = RealHomeDirectory.path,
         mockProvider: @escaping () -> Bool = { false },
         costDataSettingsProvider: @escaping () -> CostDataSettings = { .default },
-        usageLedger: UsageEventLedger? = nil
+        usageLedger: UsageEventLedger? = nil,
+        initialSnapshots: [ToolType: CostSnapshot]? = nil
     ) {
         self.homeDirectory = homeDirectory
         self.mockProvider = mockProvider
         self.costDataSettingsProvider = costDataSettingsProvider
         self.usageLedger = usageLedger
+        if let initialSnapshots {
+            let partition = Self.partitionPersistedSnapshots(initialSnapshots)
+            localSnapshots = partition.local
+            directRemoteSnapshots = partition.directRemote
+            publishMergedSnapshots()
+            return
+        }
         // Surface the most recent persisted snapshot per tool immediately so
         // the popover doesn't render an empty Cost panel while the first
         // background scan is still running. The fresh scan replaces this when
@@ -119,7 +160,8 @@ public final class CostUsageService: ObservableObject {
     }
 
     public func quotaActivitySnapshot(for tool: ToolType) -> CostSnapshot? {
-        syncedSnapshots.isEmpty ? snapshot(for: tool) : preSyncAggregations.snapshot(for: tool)
+        guard !costDataSettingsProvider().privacyModeEnabled else { return nil }
+        return mockProvider() ? snapshot(for: tool) : preSyncAggregations.snapshot(for: tool)
     }
 
     /// Cost for several tools the product presents as one platform (Gemini Web
@@ -146,11 +188,18 @@ public final class CostUsageService: ObservableObject {
         guard !costDataSettingsProvider().privacyModeEnabled else { return .init(total: .empty, byDevice: [:]) }
         if mockProvider() { return .init(total: totals(of: tools), byDevice: [:]) }
         var devices = syncedDeviceAggregations.mapValues { $0.totals(of: tools) }
+        let standalone = preSyncAggregations.totals(of: tools)
         if hasPublishedDeviceUsage {
-            return .init(total: totals(of: tools), byDevice: devices, local: deviceLocalAggregation.totals(of: tools))
+            return .init(total: totals(of: tools), byDevice: devices, local: standalone)
         }
         devices[localDeviceID ?? UsageDeviceSelection.localIdentifier] = deviceLocalAggregation.totals(of: tools)
-        return .init(total: totals(of: tools), byDevice: devices, legacyProbes: deviceProbeAggregation.totals(of: tools))
+        return .init(total: totals(of: tools), byDevice: devices,
+                     legacyProbes: deviceProbeAggregation.totals(of: tools), local: standalone)
+    }
+
+    public func standaloneProbeTotals(of tools: [ToolType]) -> CostTotals {
+        guard !costDataSettingsProvider().privacyModeEnabled, !mockProvider() else { return .empty }
+        return deviceProbeAggregation.totals(of: tools)
     }
 
     /// Token and cost contribution from selected Probes and sync devices.
@@ -182,10 +231,15 @@ public final class CostUsageService: ObservableObject {
 
     public func setRemoteSnapshots(_ probes: [ToolType: CostSnapshot],
                                    synced: [String: [ToolType: CostSnapshot]], excluding: Set<String>,
-                                   publishedTotal: [ToolType: CostSnapshot]? = nil) {
+                                   publishedTotal: [ToolType: CostSnapshot]? = nil,
+                                   publishedTokenDays: [ToolType: [Date: Int64]]? = nil) {
         guard remoteSnapshots != probes || syncedSnapshots != synced || excludedSyncDevices != excluding
-                || publishedDeviceTotal != publishedTotal else { return }
+                || publishedDeviceTotal != publishedTotal || self.publishedTokenDays != publishedTokenDays else { return }
         publishedDeviceTotal = publishedTotal
+        if self.publishedTokenDays != publishedTokenDays {
+            self.publishedTokenDays = publishedTokenDays
+            tokenHeadlines.removeAll(keepingCapacity: true)
+        }
         remoteSnapshots = probes
         syncedSnapshots = synced
         excludedSyncDevices = excluding
@@ -196,13 +250,14 @@ public final class CostUsageService: ObservableObject {
                                      localID: String?, now: Date = Date()) -> CostSnapshot? {
         guard !costDataSettingsProvider().privacyModeEnabled else { return nil }
         if mockProvider() { return snapshot(for: tool) }
-        if hasPublishedDeviceUsage, !devices.usesLocalLedger {
+        if devices.usesLocalLedger { return preSyncAggregations.snapshot(for: tool, now: now) }
+        if hasPublishedDeviceUsage {
             if devices == .all { return aggregations.snapshot(for: tool, now: now) }
             if case let .devices(ids) = devices {
                 let deviceIDs = Set(ids.map { $0 == UsageDeviceSelection.localIdentifier ? localID ?? $0 : $0 })
                 let parts = deviceIDs.sorted().compactMap { syncedSnapshots[$0]?[tool] }
                 if parts.isEmpty { return nil }
-                return CostSnapshotAggregator.combinedSnapshot(tool: tool, snapshots: parts, now: now)
+                return SyncCostAuthority.combine(tool: tool, snapshots: parts, now: now)
             }
         }
         let local: Bool
@@ -329,10 +384,11 @@ public final class CostUsageService: ObservableObject {
                 }
                 switch outcome {
                 case .completed(.success(let snapshot)):
-                    let merged = await CostHistoryStore.shared.replaceAndAugment(
+                    var merged = await CostHistoryStore.shared.replaceAndAugment(
                         snapshot,
                         retentionDays: retentionDays
                     )
+                    merged.cursorAccountDays = snapshot.cursorAccountDays
                     directRemoteResults[.cursor] = merged
                     await CostSnapshotCache.shared.save(
                         merged,
@@ -405,6 +461,7 @@ public final class CostUsageService: ObservableObject {
         }
         localSnapshots = results
         directRemoteSnapshots = directRemoteResults
+        if localCostForSync == nil { localCostForSync = .init(revision: 0, snapshots: [:]) }
         publishMergedSnapshots()
         // Fold everything ingested this pass down to daily rollups past the
         // detail window and apply retention — once, at the end.
@@ -569,6 +626,9 @@ public final class CostUsageService: ObservableObject {
             return result
         }
         let local = merged(localSnapshots, with: Array(directRemoteSnapshots))
+        if localCostForSync?.snapshots != local && (!local.isEmpty || localCostForSync != nil) {
+            localCostForSync = .init(revision: (localCostForSync?.revision ?? 0) &+ 1, snapshots: local)
+        }
         let base = merged(local, with: Array(remoteSnapshots))
         let included = syncedSnapshots.keys.sorted().filter { !excludedSyncDevices.contains($0) }
         deviceLocalAggregation.setSource(local)
@@ -579,7 +639,7 @@ public final class CostUsageService: ObservableObject {
             return (id, cache)
         })
         let synced = included.flatMap { Array(syncedSnapshots[$0] ?? [:]) }
-        if !syncedSnapshots.isEmpty { preSyncAggregations.setSource(base) }
+        preSyncAggregations.setSource(base)
         remoteAggregations.setSource(hasPublishedDeviceUsage || synced.isEmpty ? remoteSnapshots
                                      : merged(remoteSnapshots, with: synced))
         snapshots = publishedDeviceTotal ?? (synced.isEmpty ? base : merged(base, with: synced))

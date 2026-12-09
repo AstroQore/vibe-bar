@@ -94,6 +94,13 @@ public actor UsageEventLedger: CostUsageEventSink {
     private var pickerCacheRevision: UInt64?
     private var availableModelsCache: [String: [String]] = [:]
     private var earliestUsageCache: [String: Date?] = [:]
+    private struct LocalTokenDay {
+        let tool: String
+        let day: String
+        let tokens: Int64
+    }
+    private var localTokenDaysCache: (revision: UInt64, days: [LocalTokenDay])?
+
     /// `tokenHeadlineTotals` groups the whole detail table by day and is
     /// called on every popover open and every cost refresh. Same reasoning:
     /// the answer can only move when the ledger does — plus the local day,
@@ -1144,9 +1151,91 @@ public actor UsageEventLedger: CostUsageEventSink {
             return local ? "usage_daily_rollups" : "(SELECT * FROM usage_daily_rollups WHERE 0)"
         }
         if local { return "usage_daily_rollups" }
+        if !syncAttachment.useLegacyTotals || syncAttachment.authoritative { return "(SELECT * FROM usage_daily_rollups WHERE 0)" }
         let devices = Set(selectedPeers(selection)).subtracting(syncAttachment.excludedLegacyDevices)
         let ids = devices.sorted().map { "'\($0)'" }.joined(separator: ",")
         return "(SELECT * FROM device_usage.usage_legacy_residual_v2 WHERE device IN (\(ids)))"
+    }
+
+    private func authorityTable(_ selection: UsageDeviceSelection) -> String? {
+        guard let scope = syncAttachment, scope.authoritative, !selection.usesLocalLedger else { return nil }
+        return SyncCostAuthority.table(Set(selectedPeers(selection)), excludingEarly: scope.excludedLegacyDevices)
+    }
+
+    private struct AuthorityDay {
+        let tool: ToolType
+        let day: String
+        let tokens: Int64
+        let micros: Int64
+        let models: [SyncCostAuthority.ModelDay]
+    }
+
+    private func authorityDays(_ filter: UsageQueryFilter) throws -> [AuthorityDay]? {
+        guard let table = authorityTable(filter.devices) else { return nil }
+        guard filter.range.duration > 0 else { return [] }
+        let first = dayString(for: filter.range.start)
+        let last = dayString(for: filter.range.end.addingTimeInterval(-0.000_001))
+        let tools = filter.tools.map(Set.init)
+        let harnessTools = filter.harnesses.map { Set($0.map(\.ledgerTool)) }
+        let models = filter.models.map(Set.init)
+        var result: [AuthorityDay] = []
+        try forEachDashboardRow(
+            "SELECT tool,day,tokens,micros,CAST(models AS TEXT),model_losses FROM \(table) WHERE day BETWEEN ? AND ?",
+            [.text(first), .text(last)]
+        ) { row in
+            guard let tool = columnText(row, 0).flatMap(ToolType.init(rawValue:)), let day = columnText(row, 1),
+                  tools?.contains(tool) != false, harnessTools?.contains(tool) != false else { return }
+            let totalTokens = sqlite3_column_int64(row, 2)
+            let totalMicros = sqlite3_column_int64(row, 3)
+            let attributed = SyncCostAuthority.adjustedModels(
+                columnText(row, 4).map { Data($0.utf8) }, losses: columnText(row, 5),
+                tokens: totalTokens, micros: totalMicros
+            ).filter { models?.contains($0.name) != false }
+            let sumTokens = models == nil ? totalTokens : attributed.reduce(0) { $0 + $1.tokens }
+            let sumMicros = models == nil ? totalMicros : attributed.reduce(0) { $0 + $1.micros }
+            result.append(.init(tool: tool, day: day, tokens: sumTokens, micros: sumMicros, models: attributed))
+        }
+        guard models == nil, let tokenDays = try publishedLedgerTokenDays(filter, first: first, last: last)
+        else { return result }
+        var remaining = tokenDays
+        result = result.map { day in
+            let key = TokenDayKey(tool: day.tool, day: day.day)
+            return AuthorityDay(tool: day.tool, day: day.day, tokens: remaining.removeValue(forKey: key) ?? 0,
+                                micros: day.micros, models: day.models)
+        }
+        result += remaining.map { AuthorityDay(tool: $0.key.tool, day: $0.key.day, tokens: $0.value, micros: 0, models: []) }
+        return result
+    }
+
+    private struct TokenDayKey: Hashable {
+        let tool: ToolType
+        let day: String
+    }
+
+    private func publishedLedgerTokenDays(_ filter: UsageQueryFilter, first: String, last: String)
+        throws -> [TokenDayKey: Int64]? {
+        guard let scope = syncAttachment else { return nil }
+        var owners: Set<String> = []
+        try forEachDashboardRow("SELECT device FROM device_usage.usage_cost_coverage", []) { row in
+            if let device = columnText(row, 0) { owners.insert(device) }
+        }
+        let selected = Set(selectedPeers(filter.devices)).intersection(owners)
+        var ready: Set<String> = []
+        try forEachDashboardRow("SELECT device FROM device_usage.usage_token_coverage", []) { row in
+            if let device = columnText(row, 0) { ready.insert(device) }
+        }
+        guard !selected.isEmpty, selected.isSubset(of: ready) else { return nil }
+        let tools = filter.tools.map(Set.init)
+        let harnessTools = filter.harnesses.map { Set($0.map(\.ledgerTool)) }
+        let source = SyncTokenAuthority.table(selected, excludingEarly: scope.excludedLegacyDevices)
+        var days: [TokenDayKey: Int64] = [:]
+        try forEachDashboardRow("SELECT tool,day,SUM(tokens) FROM \(source) WHERE day BETWEEN ? AND ? GROUP BY tool,day",
+                                [.text(first), .text(last)]) { row in
+            guard let tool = columnText(row, 0).flatMap(ToolType.init(rawValue:)), let day = columnText(row, 1),
+                  tools?.contains(tool) != false, harnessTools?.contains(tool) != false else { return }
+            days[TokenDayKey(tool: tool, day: day)] = sqlite3_column_int64(row, 2)
+        }
+        return days
     }
 
     // When disabled this returns the literal table name used by the existing
@@ -3307,6 +3396,13 @@ public actor UsageEventLedger: CostUsageEventSink {
             }
         }
 
+        if let authoritative = try authorityDays(filter) {
+            return .init(requests: requests, unpricedRequests: unpriced,
+                         costMicros: authoritative.isEmpty ? nil : authoritative.reduce(0) { $0 + $1.micros },
+                         freshInput: 0, output: 0, cacheRead: 0, cacheCreation: 0, failedRequests: failedRequests,
+                         unattributedTokens: authoritative.reduce(0) { $0 + $1.tokens })
+        }
+
         return UsageSummaryMetrics(
             requests: requests,
             unpricedRequests: unpriced,
@@ -3353,60 +3449,46 @@ public actor UsageEventLedger: CostUsageEventSink {
         }
         if let cached = headlineCache[cacheKey] { return cached }
 
+        let selected = tools.map { Set($0.map(\.rawValue)) }
         var byDay: [Date: Int64] = [:]
-        let clause = tools.map { " WHERE tool IN (\(placeholders($0.count)))" } ?? ""
-        let bindings = tools?.map { Binding.text($0.rawValue) } ?? []
-
-        func consume(_ statement: OpaquePointer) {
-            while sqlite3_step(statement) == SQLITE_ROW {
-                guard let raw = columnText(statement, 0),
-                      let day = dayFormatter.date(from: raw)
-                else { continue }
-                byDay[day, default: 0] += sqlite3_column_int64(statement, 1)
-            }
+        for row in try localTokenDays() where selected?.contains(row.tool) != false {
+            if let day = dayFormatter.date(from: row.day) { byDay[day, default: 0] += row.tokens }
         }
-
-        let detail = try prepare(
-            """
-            SELECT day, COALESCE(SUM(fresh_input + output + cache_read + cache_creation), 0)
-              FROM usage_events\(clause) GROUP BY day
-            """
-        )
-        defer { sqlite3_finalize(detail) }
-        bindAll(bindings, to: detail)
-        consume(detail)
-
-        let rollups = try prepare(
-            """
-            SELECT day, COALESCE(SUM(fresh_input + output + cache_read + cache_creation), 0)
-              FROM usage_daily_rollups\(clause) GROUP BY day
-            """
-        )
-        defer { sqlite3_finalize(rollups) }
-        bindAll(bindings, to: rollups)
-        consume(rollups)
-
-        let yesterday = calendar.date(byAdding: .day, value: -1, to: today) ?? today
-        let weekStart = calendar.date(byAdding: .day, value: -6, to: today) ?? today
-        let monthStart = calendar.date(byAdding: .day, value: -29, to: today) ?? today
-        let peak = byDay.max { lhs, rhs in
-            lhs.value == rhs.value ? lhs.key < rhs.key : lhs.value < rhs.value
-        }
-        let totals = UsageTokenHeadlineTotals(
-            allTimeTokens: byDay.values.reduce(0, +),
-            todayTokens: byDay[today] ?? 0,
-            yesterdayTokens: byDay[yesterday] ?? 0,
-            last7DaysTokens: byDay.reduce(0) { total, entry in
-                entry.key >= weekStart && entry.key <= today ? total + entry.value : total
-            },
-            last30DaysTokens: byDay.reduce(0) { total, entry in
-                entry.key >= monthStart && entry.key <= today ? total + entry.value : total
-            },
-            peakDayTokens: peak?.value ?? 0,
-            peakDay: peak?.key
-        )
+        let totals = UsageTokenHeadlineTotals.daily(byDay, today: today, calendar: calendar)
         headlineCache[cacheKey] = totals
         return totals
+    }
+
+    /// The exact two tables and token columns behind the standalone headline.
+    /// Read only local ledger tables, regardless of the attached workspace.
+    private func localTokenDays() throws -> [LocalTokenDay] {
+        if let cache = localTokenDaysCache, cache.revision == contentRevisionValue { return cache.days }
+        var result: [LocalTokenDay] = []
+        try forEachDashboardRow("""
+            SELECT tool,day,SUM(tokens) FROM (
+                SELECT tool,day,SUM(fresh_input+output+cache_read+cache_creation) AS tokens
+                  FROM usage_events GROUP BY tool,day
+                UNION ALL
+                SELECT tool,day,SUM(fresh_input+output+cache_read+cache_creation)
+                  FROM usage_daily_rollups GROUP BY tool,day
+            ) GROUP BY tool,day ORDER BY tool,day
+            """, []) { row in
+            if let tool = columnText(row, 0), let day = columnText(row, 1) {
+                result.append(.init(tool: tool, day: day, tokens: sqlite3_column_int64(row, 2)))
+            }
+        }
+        localTokenDaysCache = (contentRevisionValue, result)
+        return result
+    }
+
+    func syncTokenDayRecords(now: Date) throws -> [SyncMutation] {
+        let today = calendar.startOfDay(for: now)
+        let first = calendar.date(byAdding: .day, value: -(Self.defaultDetailDays - 1), to: today) ?? today
+        let cutoff = dayString(for: first)
+        return try localTokenDays().compactMap { row in
+            guard let tool = ToolType(rawValue: row.tool), SyncUsage.validDay(row.day) else { return nil }
+            return SyncTokenAuthority.record(.init(tool: tool, day: row.day, tokens: row.tokens), early: row.day < cutoff)
+        }
     }
 
     /// Zero-filled series across the filter's range.
@@ -3422,7 +3504,8 @@ public actor UsageEventLedger: CostUsageEventSink {
         bucket: UsageTrendBucket? = nil
     ) throws -> UsageTrendSeries {
         let requested = bucket ?? UsageTrendBucket.recommended(for: filter.range)
-        let resolved = try resolvedTrendBucket(for: filter, requested: requested)
+        let authority = try authorityDays(filter)
+        let resolved = try authority == nil ? resolvedTrendBucket(for: filter, requested: requested) : (requested == .week ? .week : .day)
         let starts = bucketStarts(for: filter.range, bucket: resolved)
         var totals: [Date: Accumulator] = [:]
         var providerTotals: [ToolType: [Date: Accumulator]] = [:]
@@ -3432,7 +3515,15 @@ public actor UsageEventLedger: CostUsageEventSink {
             providerTotals[tool, default: [:]][key, default: .zero].add(statement, offset: offset)
         }
 
-        switch resolved {
+        if let authority {
+            for row in authority {
+                guard let date = dayFormatter.date(from: row.day), let key = bucketStart(for: date, bucket: resolved) else { continue }
+                totals[key, default: .zero].unattributed += row.tokens
+                totals[key, default: .zero].cost += row.micros
+                providerTotals[row.tool, default: [:]][key, default: .zero].unattributed += row.tokens
+                providerTotals[row.tool, default: [:]][key, default: .zero].cost += row.micros
+            }
+        } else { switch resolved {
         case .hour, .sixHours:
             // Both need the per-event detail: a six-hour block is four hours
             // of it, keyed to the block the event's hour falls in.
@@ -3496,7 +3587,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                     add(statement, tool: tool, key: key, offset: 2)
                 }
             }
-        }
+        } }
 
         let points = starts.map { start -> UsageTrendPoint in
             let value = totals[start] ?? .zero
@@ -3506,7 +3597,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                 output: value.output,
                 cacheRead: value.cacheRead,
                 cacheCreation: value.cacheCreation,
-                costMicros: value.cost
+                costMicros: value.cost, unattributedTokens: value.unattributed
             )
         }
         let providers = providerTotals
@@ -3521,7 +3612,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                             output: value.output,
                             cacheRead: value.cacheRead,
                             cacheCreation: value.cacheCreation,
-                            costMicros: value.cost
+                            costMicros: value.cost, unattributedTokens: value.unattributed
                         )
                     }
                 )
@@ -4117,6 +4208,19 @@ public actor UsageEventLedger: CostUsageEventSink {
         let key = Self.pickerCacheKey(tools: tools, harnesses: harnesses) + String(describing: devices)
         prunePickerCacheIfStale()
         if let cached = earliestUsageCache[key] { return cached }
+        if let table = authorityTable(devices) {
+            let effective = Self.floorCheckTools(tools: tools, harnesses: harnesses)
+            let predicate = effective.map { " WHERE tool IN (\(placeholders($0.count)))" } ?? ""
+            let bindings = effective?.map { Binding.text($0.rawValue) } ?? []
+            let costStart = try scalarText("SELECT MIN(day) FROM \(table)\(predicate)", bindings)
+            let allDates = UsageQueryFilter(range: DateInterval(start: .distantPast, end: .distantFuture),
+                                            tools: tools, harnesses: harnesses, devices: devices)
+            let tokenStart = try publishedLedgerTokenDays(allDates, first: "1970-01-01", last: "9999-12-30")?
+                .keys.map(\.day).min()
+            let date = [costStart, tokenStart].compactMap { $0 }.min().flatMap(dayFormatter.date(from:))
+            earliestUsageCache[key] = date
+            return date
+        }
         var clauses: [String] = []
         var bindings: [Binding] = []
         if let tools {
@@ -4201,6 +4305,29 @@ public actor UsageEventLedger: CostUsageEventSink {
         )
         defer { sqlite3_finalize(detailStatement) }
         bindAll(detail.bindings, to: detailStatement)
+        if let authoritative = try authorityDays(filter) {
+            var counts: [[String?]: Int] = [:]
+            while sqlite3_step(detailStatement) == SQLITE_ROW {
+                let keys = (0..<offset).map { columnText(detailStatement, $0) }
+                counts[keys] = Int(sqlite3_column_int64(detailStatement, offset))
+            }
+            func add(_ keys: [String?], tokens: Int64, micros: Int64) {
+                body(keys, counts.removeValue(forKey: keys) ?? 0, tokens, micros)
+            }
+            for day in authoritative {
+                switch columns {
+                case ["model"]:
+                    for model in day.models { add([model.name], tokens: model.tokens, micros: model.micros) }
+                case ["tool", "harness"]:
+                    add([day.tool.rawValue, Harness.defaultHarness(for: day.tool)?.rawValue],
+                        tokens: day.tokens, micros: day.micros)
+                default:
+                    add([day.tool.rawValue], tokens: day.tokens, micros: day.micros)
+                }
+            }
+            for (keys, count) in counts { body(keys, count, 0, 0) }
+            return
+        }
         while sqlite3_step(detailStatement) == SQLITE_ROW {
             emit(detailStatement)
         }
@@ -4233,6 +4360,7 @@ public actor UsageEventLedger: CostUsageEventSink {
         var cacheRead: Int64 = 0
         var cacheCreation: Int64 = 0
         var cost: Int64 = 0
+        var unattributed: Int64 = 0
 
         static let zero = Accumulator()
 
@@ -4682,6 +4810,29 @@ extension UsageEventLedger {
                       let harness = dashboardHarness(statement, tool: 1, harness: 2)
                 else { return }
                 facts.models.append(dashboardGroup(statement, key: key, harness: harness))
+            }
+        }
+
+        if projectScope == nil, let authoritative = try authorityDays(filter) {
+            facts.usesAuthoritativeDays = true
+            var detailCounts: [String: [ToolType: (requests: Int, unpriced: Int)]] = [:]
+            for row in facts.days {
+                let tool = row.harness.ledgerTool
+                let old = detailCounts[row.day]?[tool] ?? (0, 0)
+                detailCounts[row.day, default: [:]][tool] = (old.requests + row.requests, old.unpriced + row.unpriced)
+            }
+            facts.days = []
+            facts.models = []
+            for row in authoritative {
+                guard let harness = Harness.defaultHarness(for: row.tool) else { continue }
+                let evidence = detailCounts[row.day]?.removeValue(forKey: row.tool)
+                facts.days.append(.init(day: row.day, harness: harness, requests: evidence?.requests ?? 0,
+                                        tokens: .init(unattributed: row.tokens), costMicros: row.micros,
+                                        unpriced: evidence?.unpriced ?? 0))
+                for model in row.models {
+                    facts.models.append(.init(key: model.name, harness: harness, requests: 0,
+                                              tokens: model.tokens, costMicros: model.micros, unpriced: 0))
+                }
             }
         }
 

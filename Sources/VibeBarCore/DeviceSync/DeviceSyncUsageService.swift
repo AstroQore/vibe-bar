@@ -5,6 +5,7 @@ public struct DeviceSyncCostContribution: Sendable, Equatable {
     public let replacements: [String: Date]
 
     public var publishedTotal: [ToolType: CostSnapshot]? = nil
+    public var publishedTokenDays: [ToolType: [Date: Int64]]? = nil
 
     public static let empty = Self(snapshots: [:], replacements: [:])
 }
@@ -29,6 +30,7 @@ public actor DeviceSyncUsageService {
     private let engine: DeviceSyncEngine
     private let publisher: SyncUsagePublisher
     private let clock: @Sendable () -> Date
+    private let requiresCostAuthority: Bool
     private var lastLocalRevision: UInt64?
     private var merging = false
     private var published = false
@@ -48,18 +50,21 @@ public actor DeviceSyncUsageService {
     }
 
     public init(ledger: UsageEventLedger, engine: DeviceSyncEngine,
-                homeDirectory: String = RealHomeDirectory.path, clock: @escaping @Sendable () -> Date = { Date() }) {
+                homeDirectory: String = RealHomeDirectory.path, requiresCostAuthority: Bool = false,
+                clock: @escaping @Sendable () -> Date = { Date() }) {
         self.ledger = ledger
         self.engine = engine
         self.clock = clock
+        self.requiresCostAuthority = requiresCostAuthority
         publisher = SyncUsagePublisher(ledger: ledger, engine: engine, homeDirectory: homeDirectory, clock: clock)
     }
 
     public func hasPendingPublication() async -> Bool { await publisher.hasPendingPublication() }
 
-    public func publish(preferences: DeviceSyncPreferences = .default) async throws {
+    public func publish(preferences: DeviceSyncPreferences = .default, localCost: DeviceSyncLocalCost? = nil) async throws {
         if preferences.syncUsage {
-            try await publisher.publish(excludedDirectories: preferences.excludedDirectories)
+            guard !requiresCostAuthority || localCost != nil else { return }
+            try await publisher.publish(excludedDirectories: preferences.excludedDirectories, localCost: localCost)
         } else {
             try await publisher.disable()
         }
@@ -103,6 +108,7 @@ public actor DeviceSyncUsageService {
         try Task.checkCancellation()
         let (attachment, changed) = try await engine.indexVisibleUsage(identityBatch: local, floors: floors, now: now)
         var configured = attachment
+        configured?.useLegacyTotals = !requiresCostAuthority
         configured?.excludedLegacyDevices = preferences.excludedLegacyDevices
         configured?.excludedDevices = preferences.excludedCostDevices
         try Task.checkCancellation()
@@ -149,6 +155,7 @@ public actor DeviceSyncUsageService {
                                 calendar: calendar)
         if lastCostKey == key { return cachedCost }
         let scope = await ledger.publishedUsageScope()
+        if requiresCostAuthority, scope?.authoritative != true { return .empty }
         cachedCost = try await engine.indexedCostContribution(now: now, calendar: calendar,
             scope: scope, excludingMirrorsOf: probeIDs)
         lastCostKey = key

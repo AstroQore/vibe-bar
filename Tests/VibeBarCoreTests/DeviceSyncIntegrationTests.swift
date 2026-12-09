@@ -345,6 +345,184 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         await second.stop()
     }
 
+    @MainActor
+    func testAuthoritativeHistorySurvivesSyncAndMigratesLegacyPublication() async throws {
+        let root = try temporaryRoot()
+        let relay = try LocalDeviceSyncRelay(root: root)
+        try relay.start()
+        defer { relay.kill() }
+
+        let first = engine(root, "first", vault: DeviceSyncTestVault())
+        let second = engine(root, "second", vault: DeviceSyncTestVault())
+        let draft = try await first.prepareBootstrap()
+        try await first.bootstrap(draft, credential: relay.provision(draft), origin: relay.origin, recoverySaved: true)
+        let code = try await first.announcePairing()
+        let check = try await second.join(code: code, name: "Other")
+        _ = try await first.approvePairing(code: code, matchingCheck: check)
+        try await second.completeJoin()
+
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        let now = today.addingTimeInterval(8 * 3600 + 60)
+        let requestDate = now.addingTimeInterval(-120)
+        let old = try XCTUnwrap(calendar.date(byAdding: .day, value: -180, to: today))
+        let earlier = try XCTUnwrap(calendar.date(byAdding: .day, value: -260, to: today))
+        let tools: [ToolType] = [.codex, .cursor]
+        func prepare(_ name: String, engine: DeviceSyncEngine, parser: Int, localCost: Int64,
+                     oldAmount: Double, oldTokens: Int, newAmount: Double, newTokens: Int, cursorAmount: Double,
+                     cursorTokens: Int) async throws -> (UsageEventLedger, DeviceSyncUsageService, CostUsageService) {
+            let home = root.appendingPathComponent(name)
+            let ledger = try UsageEventLedger(url: home.appendingPathComponent("usage.sqlite"), timeZone: calendar.timeZone)
+            let events: [PricedUsageEvent] = [
+                .init(event: .init(date: old, model: "ledger-only", input: 1_000, output: 0, cache: 0,
+                    harness: .codex, nativeIdentity: .init("response", name + "-folded")), costMicros: 1_000_000),
+                .init(event: .init(date: requestDate, model: "shared-model", input: 100_000_000, output: 0, cache: 0,
+                    harness: .codex, nativeIdentity: .init("response", "copied-response")), costMicros: localCost),
+                .init(event: .init(date: requestDate, model: "unpriced-model", input: 9_000_000, output: 0, cache: 0,
+                    harness: .codex, nativeIdentity: .init("response", name + "-unpriced")), costMicros: nil)
+            ]
+            try await ledger.ingest(.init(tool: .codex, filePath: home.appendingPathComponent("synthetic.jsonl").path,
+                mtime: now, size: 1, events: events, usageParserVersion: parser))
+            try await ledger.rollupAndPrune(now: now, retentionDays: 0)
+            let history = CostHistoryStore(fileURL: home.appendingPathComponent("history.json"), timeZone: calendar.timeZone)
+            await history.mergeSeries([.init(date: earlier, costUSD: oldAmount, totalTokens: oldTokens)],
+                                      tool: .codex, retentionDays: 0)
+            var live = RemoteCostSnapshotBuilder(tool: .codex, now: now, calendar: calendar)
+            live.add(occurredAt: today, model: "shared-model", tokens: newTokens, costUSD: newAmount, requestCount: 1)
+            let codex = await history.mergeAndAugment(live.snapshot(sourceCount: 1), retentionDays: 0)
+            var cursor = RemoteCostSnapshotBuilder(tool: .cursor, now: now, calendar: calendar)
+            cursor.add(occurredAt: today, model: "cursor-model", tokens: cursorTokens, costUSD: cursorAmount, requestCount: 1)
+            let snapshots = [ToolType.codex: codex, .cursor: cursor.snapshot(sourceCount: 1)]
+            return (ledger, .init(ledger: ledger, engine: engine, homeDirectory: home.path, clock: { now }),
+                    CostUsageService(homeDirectory: home.path, initialSnapshots: snapshots))
+        }
+        let (ledgerA, usageA, costA) = try await prepare("first", engine: first, parser: 2, localCost: 700_000_000,
+            oldAmount: 225_000, oldTokens: 165_000_000_000, newAmount: 25_000, newTokens: 35_000_000_000,
+            cursorAmount: 6_000, cursorTokens: 5_000_000_000)
+        let (ledgerB, usageB, costB) = try await prepare("second", engine: second, parser: 1, localCost: 1_000_000_000,
+            oldAmount: 90_000, oldTokens: 45_000_000_000, newAmount: 10_000, newTokens: 5_000_000_000,
+            cursorAmount: 5_000, cursorTokens: 4_000_000_000)
+        let localA = costA.totals(of: tools)
+        let localB = costB.totals(of: tools)
+        let standaloneSnapshot = costA.snapshot(for: .codex)
+        XCTAssertEqual(localA.allTimeCostUSD, 256_000)
+        XCTAssertEqual(localA.allTimeTokens, 205_000_000_000)
+        let aState = await first.devices()
+        let bState = await second.devices()
+        let idA = try XCTUnwrap(aState.first(where: \.isLocal)?.id)
+        let idB = try XCTUnwrap(bState.first(where: \.isLocal)?.id)
+        let window = try XCTUnwrap(calendar.date(byAdding: .day, value: -300, to: today))
+        let filter = UsageQueryFilter(range: .init(start: window, end: now))
+        let localLedger = try await ledgerA.summary(.init(range: filter.range, devices: .local))
+        let ledgerTokens = try await ledgerA.tokenHeadlineTotals(tools: tools, now: now)
+        XCTAssertNotEqual(ledgerTokens.allTimeTokens, Int64(localA.allTimeTokens))
+        let standalone = costA.overviewTokenHeadline(tools: tools, localLedger: ledgerTokens,
+            displayedTotals: localA, selectedRemote: .empty, thisMacOnly: false, now: now)
+        XCTAssertEqual(standalone, UsageTokenHeadlineTotals.merging(
+            localLedger: ledgerTokens, selectedRemote: .empty, mergedSnapshot: localA))
+        XCTAssertEqual([standalone.allTimeTokens, standalone.todayTokens, standalone.yesterdayTokens,
+                        standalone.last7DaysTokens, standalone.last30DaysTokens, standalone.peakDayTokens],
+                       [109_001_000, 109_000_000, 0, 109_000_000, 109_000_000, 165_000_000_000])
+        XCTAssertLessThan(localLedger.costMicros ?? 0, 2_000_000_000)
+        XCTAssertEqual(localLedger.unpricedRequests, 1)
+
+        try await usageA.publish()
+        try await usageB.publish()
+        try await second.pull()
+        let oldRecords = try await second.visibleRecords(owner: idA, collection: "usage")
+        XCTAssertTrue(oldRecords.contains { $0["kind"] == .string("usage_legacy") })
+        let localInputA = try XCTUnwrap(costA.deviceSyncLocalCost())
+        let localInputB = try XCTUnwrap(costB.deviceSyncLocalCost())
+        // The previous release published the monetary day records, but not
+        // the request-ledger token days. Upgrade the same verified records.
+        try await first.submit(collection: "usage",
+            changes: SyncCostAuthority.records(localInputA, calendar: calendar, now: now) + [SyncCostAuthority.coverage])
+        try await second.submit(collection: "usage",
+            changes: SyncCostAuthority.records(localInputB, calendar: calendar, now: now) + [SyncCostAuthority.coverage])
+        try await first.pull()
+        try await usageA.mergeVisibleUsage()
+        let beforeTokenUpgrade = try await usageA.costContribution()
+        XCTAssertNil(beforeTokenUpgrade.publishedTokenDays)
+        XCTAssertEqual(beforeTokenUpgrade.publishedTotal?[.codex]?.allTimeCostUSD, 349_000)
+        try await usageA.publish(localCost: localInputA)
+        try await usageB.publish(localCost: localInputB)
+        try await first.pull()
+        try await second.pull()
+        try await usageA.mergeVisibleUsage()
+        try await usageB.mergeVisibleUsage()
+
+        let migrated = try await second.visibleRecords(owner: idA, collection: "usage")
+        XCTAssertTrue(migrated.contains { $0["kind"] == .string(SyncCostAuthority.coverageKind) })
+        XCTAssertFalse(migrated.contains { $0["kind"] == .string("usage_legacy") })
+        XCTAssertTrue(migrated.contains { $0["kind"] == .string(SyncTokenAuthority.coverageKind) })
+        XCTAssertEqual(migrated.filter { $0["kind"] == .string(SyncCostAuthority.kind) }.count, 3)
+        XCTAssertEqual(migrated.filter { $0["kind"] == .string(SyncTokenAuthority.kind) }.count, 2)
+        let projectionA = try await usageA.costContribution()
+        let projectionB = try await usageB.costContribution()
+        costA.setRemoteSnapshots([:], synced: projectionA.snapshots, excluding: [], publishedTotal: projectionA.publishedTotal, publishedTokenDays: projectionA.publishedTokenDays)
+        costB.setRemoteSnapshots([:], synced: projectionB.snapshots, excluding: [], publishedTotal: projectionB.publishedTotal, publishedTokenDays: projectionB.publishedTokenDays)
+        let overviewA = costA.deviceSyncOverview(tools: tools, localDeviceID: idA)
+        let overviewB = costB.deviceSyncOverview(tools: tools, localDeviceID: idB)
+        XCTAssertEqual(overviewA.local, localA)
+        XCTAssertEqual(overviewB.local, localB)
+        XCTAssertEqual(overviewA.total, overviewB.total)
+        let localAfter = costA.overviewTokenHeadline(tools: tools, localLedger: ledgerTokens,
+            displayedTotals: try XCTUnwrap(overviewA.local), selectedRemote: .empty, thisMacOnly: true, now: now)
+        XCTAssertEqual(localAfter, standalone)
+        XCTAssertEqual(costA.deviceScopedSnapshot(for: .codex, devices: .local, localID: idA), standaloneSnapshot)
+        XCTAssertEqual(costA.quotaActivitySnapshot(for: .codex), standaloneSnapshot)
+        let headlineA = costA.overviewTokenHeadline(tools: tools, localLedger: ledgerTokens,
+            displayedTotals: overviewA.total, selectedRemote: .empty, thisMacOnly: false, now: now)
+        let ledgerBTokens = try await ledgerB.tokenHeadlineTotals(tools: tools, now: now)
+        let headlineB = costB.overviewTokenHeadline(tools: tools, localLedger: ledgerBTokens,
+            displayedTotals: overviewB.total, selectedRemote: .empty, thisMacOnly: false, now: now)
+        XCTAssertEqual(headlineA, headlineB)
+        XCTAssertEqual([headlineA.allTimeTokens, headlineA.todayTokens, headlineA.yesterdayTokens,
+                        headlineA.last7DaysTokens, headlineA.last30DaysTokens, headlineA.peakDayTokens],
+                       [118_002_000, 118_000_000, 0, 118_000_000, 118_000_000, 118_000_000])
+        XCTAssertEqual(headlineA.peakDay, today)
+        let total = overviewA.total
+        XCTAssertEqual(total.allTimeCostUSD, localA.allTimeCostUSD + localB.allTimeCostUSD - 1_000 - 5_000)
+        XCTAssertEqual(total.allTimeTokens, localA.allTimeTokens + localB.allTimeTokens - 100_000_000 - 4_000_000_000)
+        XCTAssertEqual(total.todayCostUSD, 40_000)
+        XCTAssertEqual(total.yesterdayCostUSD, 0)
+        XCTAssertEqual(total.last7DaysCostUSD, 40_000)
+        XCTAssertEqual(total.last30DaysCostUSD, 40_000)
+        XCTAssertEqual(total.peakDayCostUSD, 315_000)
+        XCTAssertEqual(total.peakDayTokens, 210_000_000_000)
+
+        let aggregateA = try await ledgerA.summary(filter)
+        let aggregateB = try await ledgerB.summary(filter)
+        XCTAssertEqual(aggregateA, aggregateB)
+        XCTAssertEqual(aggregateA.costMicros, 355_000_000_000)
+        XCTAssertEqual(aggregateA.realTotalTokens, headlineA.allTimeTokens)
+        XCTAssertEqual(aggregateA.unpricedRequests, 2)
+        let stillLocal = try await ledgerA.summary(.init(range: filter.range, devices: .local))
+        XCTAssertEqual(stillLocal, localLedger)
+        let facts = try await ledgerA.dashboardFacts(filter)
+        XCTAssertEqual(facts.days.reduce(0) { $0 + $1.costMicros }, aggregateA.costMicros)
+        XCTAssertEqual(facts.days.reduce(0) { $0 + $1.tokens.total }, aggregateA.realTotalTokens)
+        let perDeviceA = try await usageA.deviceTotals()
+        let perDeviceB = try await usageB.deviceTotals()
+        XCTAssertEqual(perDeviceA, perDeviceB)
+        XCTAssertEqual(perDeviceA[idB]?.today.costMicros, 14_000_000_000)
+        let cursor = costA.deviceScopedSnapshot(for: .cursor, devices: .all, localID: idA, now: now)
+        XCTAssertEqual(cursor?.allTimeCostUSD, 6_000)
+        let history = await costA.deviceScopedHistory(for: .codex, timeframe: .all, devices: .all, localID: idA, now: now)
+        XCTAssertEqual(history.days.reduce(0) { $0 + $1.costUSD }, 349_000)
+
+        let preferences = DeviceSyncPreferences(excludedLegacyDevices: [idB])
+        try await usageA.mergeVisibleUsage(preferences: preferences)
+        try await usageB.mergeVisibleUsage(preferences: preferences)
+        let filteredA = try await ledgerA.summary(filter)
+        let filteredB = try await ledgerB.summary(filter)
+        XCTAssertEqual(filteredA, filteredB)
+        XCTAssertEqual(filteredA.costMicros, 265_000_000_000)
+        XCTAssertEqual(filteredA.realTotalTokens, aggregateA.realTotalTokens - 1_000)
+        await first.stop()
+        await second.stop()
+    }
+
     func testDeviceTotalsConvergeWithDifferentEstimatesAndFoldedHistory() async throws {
         let root = try temporaryRoot()
         let relay = try LocalDeviceSyncRelay(root: root)

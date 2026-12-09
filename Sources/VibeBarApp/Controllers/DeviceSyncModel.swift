@@ -107,6 +107,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     private let overview: ([ToolType]) -> DeviceSyncCostOverview
     private let previewTranscript: ((String, String, SessionProvider, Duration) async -> DeviceSyncTranscriptResult)?
     private let previewSessions: ((String?, SessionQueryFilter, Int, Int) async throws -> DeviceSyncSessionPage)?
+    private let localCost: () -> DeviceSyncLocalCost?
     private let selectedProbes: () -> Set<String>
     private let writePreferences: (DeviceSyncPreferences) -> Void
     private let usageChanged: () -> Void
@@ -142,6 +143,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
          previewTranscript: ((String, String, SessionProvider, Duration) async -> DeviceSyncTranscriptResult)? = nil,
          previewSessions: ((String?, SessionQueryFilter, Int, Int) async throws -> DeviceSyncSessionPage)? = nil,
          localQuota: @escaping () -> [DeviceSyncLocalQuota] = { [] },
+         localCost: @escaping () -> DeviceSyncLocalCost? = { nil },
          selectedProbes: @escaping () -> Set<String> = { [] },
          writePreferences: @escaping (DeviceSyncPreferences) -> Void = { _ in },
          usageChanged: @escaping () -> Void = {},
@@ -162,6 +164,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         let devices = DeviceSyncDevice.list(presentation.status)
         self.devices = devices
         devicesWithUsage = DeviceSyncDevice.withUsage(devices, presentation.usage)
+        self.localCost = localCost
         self.selectedProbes = selectedProbes
         self.writePreferences = writePreferences
         self.usageChanged = usageChanged
@@ -681,7 +684,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                     try Task.checkCancellation()
                     forecastActivityChanged(activity)
                 }
-                if writable { try await usage.publish(preferences: presentation.preferences) }
+                if writable { try await usage.publish(preferences: presentation.preferences, localCost: localCost()) }
             }
         }
         if let library, writable {

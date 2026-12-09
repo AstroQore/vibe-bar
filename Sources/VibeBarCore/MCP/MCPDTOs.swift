@@ -496,6 +496,7 @@ public struct MCPUsageSummaryDTO: Codable, Equatable, Sendable {
     public let cacheReadTokens: Int64
     public let cacheCreationTokens: Int64
     public let totalTokens: Int64
+    public let unattributedTokens: Int64?
     public let cacheHitRate: Double?
     public let groupBy: String?
     public let rows: [MCPUsageGroupRowDTO]?
@@ -524,6 +525,7 @@ public struct MCPUsageSummaryDTO: Codable, Equatable, Sendable {
         self.cacheReadTokens = metrics.cacheRead
         self.cacheCreationTokens = metrics.cacheCreation
         self.totalTokens = metrics.realTotalTokens
+        self.unattributedTokens = metrics.unattributedTokens > 0 ? metrics.unattributedTokens : nil
         self.cacheHitRate = metrics.cacheHitRate
         self.groupBy = groupBy
         self.rows = rows
@@ -539,6 +541,7 @@ public struct MCPUsageTrendPointDTO: Codable, Equatable, Sendable {
     public let cacheReadTokens: Int64
     public let cacheCreationTokens: Int64
     public let totalTokens: Int64
+    public let unattributedTokens: Int64?
     public let costMicros: Int64
     public let costUSD: Double
 
@@ -549,6 +552,7 @@ public struct MCPUsageTrendPointDTO: Codable, Equatable, Sendable {
         self.cacheReadTokens = point.cacheRead
         self.cacheCreationTokens = point.cacheCreation
         self.totalTokens = point.totalTokens
+        self.unattributedTokens = point.unattributedTokens > 0 ? point.unattributedTokens : nil
         self.costMicros = point.costMicros
         self.costUSD = MCPMoney.usd(point.costMicros)
     }
