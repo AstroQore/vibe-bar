@@ -19,6 +19,8 @@ struct DeviceSyncSettingsSection: View {
     @State private var isRemoving = false
     @State private var isLeaving = false
     @State private var isStopping = false
+    /// The setting row "Open item" scrolled to, marked for a moment.
+    @State private var highlightedSetting: DeviceSyncLibrarySetting?
 
     private var presentation: DeviceSyncPresentation { model.presentation }
 
@@ -35,8 +37,66 @@ struct DeviceSyncSettingsSection: View {
                         proxy.scrollTo(anchor, anchor: .top)
                     }
                 }
+                .sheet(isPresented: $model.showsAttention) {
+                    DeviceSyncAttentionSheet(
+                        model: model,
+                        open: { row in open(row, proxy: proxy) },
+                        choose: { row, choice in choose(row, choice) }
+                    )
+                    .vibeBarNoInitialFocus()
+                    .vibeBarSystemControlFocus()
+                }
         }
     }
+
+    // MARK: - Pending items
+
+    /// Closes the list and goes where the item is decided: a skill's sync
+    /// details on the Skills page, AGENTS.md's review on its page, a
+    /// setting's row in Settings that sync, or a kind of data's row.
+    private func open(_ row: DeviceSyncAttentionRow, proxy: ScrollViewProxy) {
+        model.showsAttention = false
+        switch row.place {
+        case let .skill(name):
+            model.focusedSkill = name
+            environment.showWorkbench(page: .skillsManager)
+        case .instructions:
+            model.focusedInstructions = row.item.candidates.first { !$0.sections.isEmpty }?.selection
+            environment.showWorkbench(page: .libraryInstructions)
+        case let .setting(key):
+            reveal(Self.settingAnchor(key), proxy: proxy)
+            highlightedSetting = key
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(2))
+                if highlightedSetting == key { highlightedSetting = nil }
+            }
+        case .range:
+            reveal("scopes", proxy: proxy)
+        }
+    }
+
+    /// Scrolls once the sheet has gone, so the page under it can move.
+    private func reveal(_ anchor: String, proxy: ScrollViewProxy) {
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(300))
+            withAnimation(.easeInOut(duration: 0.25)) { proxy.scrollTo(anchor, anchor: .center) }
+        }
+    }
+
+    private func choose(_ row: DeviceSyncAttentionRow, _ choice: DeviceSyncAttentionRow.Choice) {
+        switch choice.action {
+        case let .library(action):
+            model.runLibrary(action, item: row.libraryItem)
+        case let .reviewInstructions(selection, _):
+            model.showsAttention = false
+            model.focusedInstructions = selection
+            environment.showWorkbench(page: .libraryInstructions)
+        case .retrySync:
+            model.perform(.syncNow)
+        }
+    }
+
+    static func settingAnchor(_ key: DeviceSyncLibrarySetting) -> String { "setting." + key.rawValue }
 
     private var content: some View {
         VStack(alignment: .leading, spacing: density.interSectionSpacing) {
@@ -47,14 +107,15 @@ struct DeviceSyncSettingsSection: View {
             case .recovering: recoveringCard
             case .member:
                 if let overall = model.overall {
-                    DeviceSyncSummaryLine(status: overall, onSync: issue == .removed ? nil : { model.perform(.syncNow) })
+                    DeviceSyncSummaryLine(status: overall, onSync: issue == .removed ? nil : { model.perform(.syncNow) },
+                                          onReview: model.attentionCount > 0 ? { model.showsAttention = true } : nil)
                 }
                 thisMacCard
                 DeviceSyncScopesCard(density: density, model: model)
                     .id("scopes")
                 if !model.devices.isEmpty { devicesCard.id("devices") }
                 if presentation.preferences.library.settings {
-                    DeviceSyncSettingsListCard(density: density, model: model)
+                    DeviceSyncSettingsListCard(density: density, model: model, highlighted: highlightedSetting)
                         .id("settings")
                 }
                 if !model.activityRows.isEmpty {

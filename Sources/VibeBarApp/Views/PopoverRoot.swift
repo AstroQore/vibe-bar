@@ -1411,7 +1411,10 @@ private struct OverviewCostSummaryCard: View {
         let tokenTaskID = visibleCostProviders.map(\.rawValue).joined(separator: ",")
             + "|\(costService.lastRefreshedAt?.timeIntervalSince1970 ?? 0)"
         VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline) {
+            // Centred: the device chip is a capsule in a smaller font, and
+            // the refresh button has no text, so a baseline row would hang
+            // both below the title.
+            HStack(alignment: .center, spacing: 8) {
                 Text(L10n.Cost.title)
                     .font(.system(size: density.bucketTitleFontSize, weight: .semibold))
                 if let breakdown {

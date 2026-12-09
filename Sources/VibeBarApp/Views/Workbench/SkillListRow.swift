@@ -434,7 +434,7 @@ struct SkillListRow: View, Equatable {
                             }
                         }
                         .buttonStyle(.vibeBar(cornerRadius: 8))
-                        .help(L10n.Settings.DeviceSync.Library.chipHelp)
+                        .help(syncEntry.notice?.explanation ?? L10n.Settings.DeviceSync.Library.chipHelp)
                         .accessibilityLabel(L10n.Settings.DeviceSync.Library.chipAccessibility(state: syncEntry.chip.label))
                     }
                 }

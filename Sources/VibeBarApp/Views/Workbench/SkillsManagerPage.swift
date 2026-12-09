@@ -70,6 +70,16 @@ struct SkillsManagerPage: View {
             if opens == "offered" { showsOffered = true }
             if opens.hasPrefix("skill:") { syncSkill = SkillSyncTarget(name: String(opens.dropFirst(6))) }
         }
+        // The pending list's "Open item": this skill's sync details.
+        .onChange(of: deviceSync.focusedSkill, initial: true) { _, name in
+            guard let name else { return }
+            deviceSync.focusedSkill = nil
+            Task { @MainActor in
+                // After the Settings sheet that asked has gone.
+                try? await Task.sleep(for: .milliseconds(250))
+                syncSkill = SkillSyncTarget(name: name)
+            }
+        }
         .onChange(of: model.toast) { _, newValue in
             toastDismissal?.cancel()
             guard newValue != nil else { return }

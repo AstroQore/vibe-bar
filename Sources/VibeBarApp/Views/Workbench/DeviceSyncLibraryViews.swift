@@ -131,6 +131,13 @@ struct DeviceSyncSkillSheet: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            if let note = entry.notice?.explanation {
+                // Why it stays here: a note, not something to fix.
+                Label(note, systemImage: "link")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if let files = entry.candidate?.files, entry.chip.isPending {
                 DeviceSyncFileDiffList(files: files, summary: entry.fileSummary)
             }
@@ -228,6 +235,8 @@ struct DeviceSyncInstructionsCard: View {
     @ObservedObject var model: DeviceSyncModel
 
     @State private var resolving = false
+    /// The version under review; `nil` takes the leading one.
+    @State private var reviewing: DeviceSyncLibrarySelection?
     @State private var showsMarker = false
 
     private static let marker = "<!-- vibebar:local-only -->\n\n<!-- /vibebar:local-only -->"
@@ -283,14 +292,32 @@ struct DeviceSyncInstructionsCard: View {
                 try? await Task.sleep(for: .milliseconds(900))
                 resolving = true
             }
-            .sheet(isPresented: $resolving) {
-                if let entry = model.instructionsEntry, let candidate = entry.candidate {
+            // The pending list's "Open item" or "Resolve…": this version's
+            // section review, once the Settings sheet that asked has gone.
+            .onChange(of: model.focusedInstructions, initial: true) { _, selection in
+                guard let selection else { return }
+                model.focusedInstructions = nil
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(250))
+                    reviewing = selection
+                    resolving = true
+                }
+            }
+            .sheet(isPresented: $resolving, onDismiss: { reviewing = nil }) {
+                if let entry = model.instructionsEntry, let candidate = candidate(entry) {
                     DeviceSyncSectionResolver(entry: entry, candidate: candidate, model: model)
                         .vibeBarNoInitialFocus()
                         .vibeBarSystemControlFocus()
                 }
             }
         }
+    }
+
+    /// The version chosen for review, else the entry's leading one.
+    private func candidate(_ entry: DeviceSyncLibraryEntry) -> DeviceSyncLibraryCandidate? {
+        guard let reviewing else { return entry.candidate }
+        let item = model.presentation.library.scopes[.instructions]?.items.first { $0.id == .instructions }
+        return item?.candidates.first { $0.selection == reviewing } ?? entry.candidate
     }
 
     @ViewBuilder

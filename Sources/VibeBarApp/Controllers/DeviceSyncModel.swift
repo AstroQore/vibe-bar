@@ -39,14 +39,30 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     /// A library decision in flight, and the last one that failed.
     @Published private(set) var libraryBusy: DeviceSyncLibraryItemID?
     @Published private(set) var libraryFailure: DeviceSyncLibraryError?
+    /// What waits on the person, grouped by kind of data; `attentionCount`
+    /// is the number the summary and the sidebar show.
+    @Published private(set) var attentionGroups: [DeviceSyncAttentionGroup] = []
+    @Published private(set) var attentionCount = 0
+    /// The pending list's sheet in Settings › Device Sync. Set by every way
+    /// into it: the sidebar indicator, the summary line, a row's notice.
+    @Published var showsAttention = false
+    /// A skill the Skills page opens the sync details of when it appears.
+    @Published var focusedSkill: String?
+    /// The AGENTS.md version whose section review the Instructions page
+    /// opens when it appears.
+    @Published var focusedInstructions: DeviceSyncLibrarySelection?
 
     private func deriveSurfaces(libraryChanged: Bool) {
         let rows = DeviceSyncRangeRow.rows(presentation, isSyncing: presentation.operation == .syncing)
         if rows != rangeRows { rangeRows = rows }
         let summary = DeviceSyncOverallStatus(presentation, privacyMode: privacyMode)
         if summary != overall { overall = summary }
-        guard libraryChanged else { return }
         let names = DeviceSyncDevice.names(devices)
+        let items = presentation.attentionItems
+        let groups = DeviceSyncAttentionGroup.groups(items, names: names)
+        if groups != attentionGroups { attentionGroups = groups }
+        if items.count != attentionCount { attentionCount = items.count }
+        guard libraryChanged else { return }
         let skills = DeviceSyncLibraryEntry.skills(presentation.library, names: names)
         if skills != skillEntries { skillEntries = skills }
         let offered = skills.values.filter { if case .onlyOn = $0.chip { true } else { false } }

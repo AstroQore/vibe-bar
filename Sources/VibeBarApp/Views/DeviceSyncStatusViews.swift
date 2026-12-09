@@ -43,6 +43,8 @@ struct DeviceSyncStateChip: View {
 struct DeviceSyncSummaryLine: View {
     let status: DeviceSyncOverallStatus
     let onSync: (() -> Void)?
+    /// Opens the pending list; `nil` while nothing waits.
+    var onReview: (() -> Void)?
 
     var body: some View {
         HStack(spacing: 10) {
@@ -62,6 +64,10 @@ struct DeviceSyncSummaryLine: View {
                 .accessibilityElement(children: .combine)
             }
             Spacer(minLength: 8)
+            if let onReview {
+                Button(L10n.Settings.DeviceSync.Attention.review, action: onReview)
+                    .buttonStyle(.borderedProminent)
+            }
             if let onSync {
                 Button {
                     onSync()
@@ -96,7 +102,11 @@ struct DeviceSyncIndicator: View {
 
     var body: some View {
         if let status = model.overall {
-            Button(action: open) {
+            Button {
+                // Something waits: the click goes straight to the list of it.
+                if case .attention = status.kind { model.showsAttention = true }
+                open()
+            } label: {
                 PageClock(interval: 30) { now in
                     HStack(spacing: 5) {
                         Circle().fill(status.tone.color).frame(width: 6, height: 6)
@@ -127,16 +137,10 @@ struct DeviceSyncScopesCard: View {
     let density: Theme.Density
     @ObservedObject var model: DeviceSyncModel
 
-    @EnvironmentObject private var environment: AppEnvironment
     @State private var turningOff: DeviceSyncRange?
 
-    private func reviewAction(_ range: DeviceSyncRange) -> (() -> Void)? {
-        switch range {
-        case .skills: { environment.showWorkbench(page: .skillsManager) }
-        case .instructions: { environment.showWorkbench(page: .libraryInstructions) }
-        default: nil
-        }
-    }
+    /// Every kind of data's notice opens the same list of pending items.
+    private var review: () -> Void { { [model] in model.showsAttention = true } }
 
     var body: some View {
         SettingsSectionCard(title: L10n.Settings.DeviceSync.Range.sectionTitle, density: density) {
@@ -149,7 +153,7 @@ struct DeviceSyncScopesCard: View {
                             if enabled { model.setRange(row.range, enabled: true) } else { turningOff = row.range }
                         },
                         setPrepush: { model.setPrepushTranscripts($0) },
-                        review: reviewAction(row.range)
+                        review: review
                     )
                     .equatable()
                     if row.id != model.rangeRows.last?.id {
@@ -224,8 +228,8 @@ private struct DeviceSyncScopeRow: View, Equatable {
                         .font(.caption)
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
-                    if let review, case .needsAttention = row.state, row.range != .settings {
-                        Button(L10n.Settings.DeviceSync.Library.Offered.review, action: review)
+                    if let review, row.state.tone == .attention {
+                        Button(L10n.Settings.DeviceSync.Attention.review, action: review)
                             .buttonStyle(.link)
                             .font(.caption)
                     }
@@ -264,6 +268,8 @@ private struct DeviceSyncScopeRow: View, Equatable {
 struct DeviceSyncSettingsListCard: View {
     let density: Theme.Density
     @ObservedObject var model: DeviceSyncModel
+    /// The row the pending list just opened, marked for a moment.
+    var highlighted: DeviceSyncLibrarySetting?
 
     var body: some View {
         SettingsSectionCard(title: L10n.Settings.DeviceSync.Setting.sectionTitle, density: density) {
@@ -294,6 +300,13 @@ struct DeviceSyncSettingsListCard: View {
                             }
                         }
                     }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(RoundedRectangle(cornerRadius: 6)
+                        .fill(Color.accentColor.opacity(highlighted == key ? 0.14 : 0)))
+                    .padding(.horizontal, -6)
+                    .animation(.easeOut(duration: 0.3), value: highlighted == key)
+                    .id(DeviceSyncSettingsSection.settingAnchor(key))
                 }
                 if let last = model.lastSettingChange {
                     Divider().opacity(0.4)
@@ -380,21 +393,6 @@ struct DeviceSyncActivityLine: View {
             }
         }
         .accessibilityElement(children: .combine)
-    }
-}
-
-extension DeviceSyncLibraryError {
-    /// What happened and what to do.
-    var message: String {
-        switch self {
-        case .changed: L10n.Settings.DeviceSync.Library.Error.changed
-        case .busy: L10n.Settings.DeviceSync.Library.Error.busy
-        case .tooLarge: L10n.Settings.DeviceSync.Library.Error.tooLarge
-        case .invalidContent: L10n.Settings.DeviceSync.Library.Error.invalid
-        case .confirmationRequired: L10n.Settings.DeviceSync.Library.Error.confirm
-        case .conflict: L10n.Settings.DeviceSync.Library.Error.conflict
-        case .unavailable: L10n.Settings.DeviceSync.Library.Error.unavailable
-        }
     }
 }
 

@@ -645,14 +645,7 @@ public struct DeviceSyncLibraryEntry: Sendable, Equatable, Identifiable {
     }
 
     /// "2 files added, 1 changed" for a skill that differs.
-    public var fileSummary: String? {
-        guard let files = candidate?.files else { return nil }
-        var parts: [String] = []
-        if !files.added.isEmpty { parts.append(L10n.Settings.DeviceSync.Library.Files.added(count: files.added.count)) }
-        if !files.modified.isEmpty { parts.append(L10n.Settings.DeviceSync.Library.Files.changed(count: files.modified.count)) }
-        if !files.removed.isEmpty { parts.append(L10n.Settings.DeviceSync.Library.Files.removed(count: files.removed.count)) }
-        return parts.isEmpty ? nil : parts.joined(separator: L10n.Settings.DeviceSync.Library.Files.separator)
-    }
+    public var fileSummary: String? { candidate?.files?.summary }
 
     /// Every entry of one scope, keyed for the page that lists them.
     public static func skills(_ status: DeviceSyncLibraryStatus, names: [String: String]) -> [String: Self] {
