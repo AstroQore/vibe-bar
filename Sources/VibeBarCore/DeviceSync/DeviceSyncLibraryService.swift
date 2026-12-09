@@ -22,6 +22,7 @@ public actor DeviceSyncLibraryService: DeviceSyncLibraryControlling {
         let removedBy: Set<String>
         let issue: DeviceSyncLibraryError?
         let dismissed: Bool
+        let notice: DeviceSyncLibraryNotice?
 
         var leader: Candidate? {
             guard leaders.count == 1 else { return nil }
@@ -32,6 +33,7 @@ public actor DeviceSyncLibraryService: DeviceSyncLibraryControlling {
     struct Local {
         var values: [DeviceSyncLibraryItemID: SyncLibraryValue] = [:]
         var issues: [DeviceSyncLibraryItemID: DeviceSyncLibraryError] = [:]
+        var notices: [DeviceSyncLibraryItemID: DeviceSyncLibraryNotice] = [:]
         var scopeIssues: [DeviceSyncLibraryScope: DeviceSyncLibraryError] = [:]
     }
 
@@ -103,9 +105,10 @@ public actor DeviceSyncLibraryService: DeviceSyncLibraryControlling {
             let issue = error as? DeviceSyncLibraryError ?? .unavailable
             let scopes = status.scopes.mapValues {
                 DeviceSyncLibraryScopeStatus(enabled: $0.enabled, lastPublished: $0.lastPublished,
-                    lastReceived: $0.lastReceived, items: $0.items, issue: $0.enabled ? issue : nil)
+                    lastReceived: $0.lastReceived, items: $0.items, issue: $0.enabled ? issue : nil,
+                    excludedSkills: $0.excludedSkills, failure: $0.enabled ? DeviceSyncFailure(error) : nil)
             }
-            deliver(.init(scopes: scopes, activities: status.activities, canUndo: status.canUndo))
+            deliver(.init(scopes: scopes, activities: status.activities, canUndo: status.canUndo, localDeviceID: active?.owner))
             throw error
         }
     }
@@ -202,6 +205,10 @@ public actor DeviceSyncLibraryService: DeviceSyncLibraryControlling {
         try await resumePending()
         var local = try await inventory()
         var comparisons = compare(local)
+        if migrateDismissals(comparisons) {
+            local = try await inventory()
+            comparisons = compare(local)
+        }
         render(comparisons, scopeIssues: local.scopeIssues)
         try await saveJournal()
         if automatic && journal.pending == nil {
@@ -219,7 +226,7 @@ public actor DeviceSyncLibraryService: DeviceSyncLibraryControlling {
         guard !suspended else { return }
         let published = try await SyncLibraryPublisher(engine: engine).reconcile(
             local: local.values, enabled: preferences, excluded: journal.excluded,
-            blocked: Set(local.issues.keys), unavailable: Set(local.scopeIssues.keys), membership: member
+            blocked: Set(local.issues.keys).union(local.notices.keys), unavailable: Set(local.scopeIssues.keys), membership: member
         )
         for scope in published { journal.lastPublish[scope] = clock() }
         try await saveJournal()
@@ -284,6 +291,7 @@ public actor DeviceSyncLibraryService: DeviceSyncLibraryControlling {
             do {
                 let skills = try await skills.libraryInventory(excluding: journal.excluded)
                 for (name, value) in skills.contents { result.values[.skill(name)] = value }
+                for (name, notice) in skills.notices { result.notices[.skill(name)] = notice }
                 for (name, issue) in skills.blocked { result.issues[.skill(name)] = issue }
             } catch is CancellationError {
                 throw CancellationError()
@@ -332,23 +340,52 @@ public actor DeviceSyncLibraryService: DeviceSyncLibraryControlling {
                 removals[.skill(name), default: []].insert(owner)
             }
         }
-        let all = Set(local.values.keys).union(local.issues.keys).union(candidates.keys).union(removals.keys)
+        if let acknowledged = journal.acknowledgedRemovals, preferences.skills {
+            journal.acknowledgedRemovals = [:]
+            for (item, devices) in acknowledged {
+                let remaining = devices.intersection(removals[item] ?? [])
+                if !remaining.isEmpty { journal.acknowledgedRemovals?[item] = remaining }
+            }
+        }
+        let all = Set(local.values.keys).union(local.issues.keys).union(local.notices.keys)
+            .union(candidates.keys).union(removals.keys)
         return all.sorted { $0.identifier < $1.identifier }.map { item in
             let ours = local.values[item]
             let theirs = candidates[item] ?? []
             let hashes = Set(theirs.map { $0.value.version.hash })
             let lineage = journal.lineage[item] ?? SyncLibraryLineage()
             let leaders = lineage.leaders(hashes)
-            let relation = leaders.count == 1 || hashes.isEmpty
-                ? lineage.relation(local: ours?.version.hash, remote: leaders.first) : .conflict
+            let relation: DeviceSyncLibraryRelation
+            if let ours, leaders.count > 1,
+               leaders.allSatisfy({ lineage.relation(local: ours.version.hash, remote: $0) == .localAhead
+                   || $0 == ours.version.hash }) {
+                relation = .localAhead
+            } else {
+                relation = leaders.count == 1 || hashes.isEmpty
+                    ? lineage.relation(local: ours?.version.hash, remote: leaders.first) : .conflict
+            }
             let dismissed = journal.dismissed[item].map {
                 let current = item.scope == .settings ? ours.map { SyncLibraryArchive.digest($0.content) } : ours?.version.hash
                 return $0.local == current && !hashes.isEmpty && hashes.isSubset(of: $0.remotes)
             } ?? false
+            let removedBy = (removals[item] ?? []).subtracting(journal.acknowledgedRemovals?[item] ?? [])
             return Comparison(item: item, local: ours, peers: theirs, leaders: leaders, relation: relation,
-                              removedBy: removals[item] ?? [], issue: local.issues[item] ?? local.scopeIssues[item.scope],
-                              dismissed: dismissed)
+                              removedBy: removedBy, issue: local.issues[item] ?? local.scopeIssues[item.scope],
+                              dismissed: dismissed, notice: local.notices[item])
         }
+    }
+
+    private func migrateDismissals(_ comparisons: [Comparison]) -> Bool {
+        var migrated = false
+        for row in comparisons where row.dismissed && row.relation == .conflict && row.issue == nil && row.notice == nil {
+            guard let local = row.local, let dismissal = journal.dismissed[row.item],
+                  !journal.receipts.contains(where: {
+                      $0.undone && $0.activity.item == row.item && dismissal.remotes.contains($0.sourceHash)
+                  }) else { continue }
+            storeResolution(resolvedValue(local.content, comparison: row), item: row.item)
+            migrated = true
+        }
+        return migrated
     }
 
     func agentLibrary() throws -> AgentLibraryService {
@@ -376,15 +413,19 @@ public actor DeviceSyncLibraryService: DeviceSyncLibraryControlling {
                         ? instructionChoices(selection, local: comparison.local?.version.hash) : [:]
                     return DeviceSyncLibraryCandidate(selection: selection,
                         isLeading: comparison.leaders.contains(candidate.value.version.hash), files: diffs, sections: sections,
-                        setting: setting, sectionChoices: choices)
+                        setting: setting, modifiedAt: candidate.value.modifiedAt, sectionChoices: choices)
                 }
-                let requiresConfirmation: Bool
+                let requiresConfirmation = scope == .skills && comparison.local == nil && !comparison.peers.isEmpty
+                let needsUpdateDecision: Bool
                 if case let .skill(name) = comparison.item {
-                    requiresConfirmation = comparison.local == nil && !comparison.peers.isEmpty && !journal.confirmed.contains(name)
-                } else { requiresConfirmation = false }
+                    needsUpdateDecision = comparison.relation == .remoteAhead && !journal.confirmed.contains(name)
+                        && comparison.leader?.value.version.parents == nil
+                } else { needsUpdateDecision = false }
                 return DeviceSyncLibraryItem(id: comparison.item, relation: comparison.relation,
                     localHash: comparison.local?.version.hash, candidates: candidates, removedBy: comparison.removedBy,
-                    needsConfirmation: requiresConfirmation, dismissed: comparison.dismissed, issue: comparison.issue)
+                    needsConfirmation: requiresConfirmation, dismissed: comparison.dismissed,
+                    issue: scopeIssues[scope] == nil ? comparison.issue : nil, localModifiedAt: comparison.local?.modifiedAt,
+                    notice: comparison.notice, needsUpdateDecision: needsUpdateDecision)
             }
             return (scope, DeviceSyncLibraryScopeStatus(enabled: preferences[scope],
                 lastPublished: journal.lastPublish[scope], lastReceived: journal.lastReceive[scope], items: rows, issue: scopeIssues[scope],
@@ -396,7 +437,7 @@ public actor DeviceSyncLibraryService: DeviceSyncLibraryControlling {
                 item: event.item, action: event.action, backupURL: event.backupURL, automatic: event.automatic, undone: receipt.undone)
         }
         let next = DeviceSyncLibraryStatus(scopes: scopes, activities: activities,
-                                          canUndo: activities.contains { !$0.undone })
+                                          canUndo: activities.contains { !$0.undone }, localDeviceID: active?.owner)
         deliver(next)
     }
 

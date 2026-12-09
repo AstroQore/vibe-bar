@@ -25,6 +25,12 @@ final class DeviceSyncLibrarySettingsTests: XCTestCase {
         let settings = SyncLibrarySettings(homeDirectory: root.path)
         let initial = try settings.read()
         XCTAssertEqual(Set(initial.keys), Set(DeviceSyncLibrarySetting.allCases))
+        for (key, raw) in initial {
+            XCTAssertEqual(key.libraryValue(raw)?.identifier, String(decoding: raw, as: UTF8.self))
+        }
+        for basis in MenuBarColorBasis.allCases {
+            XCTAssertEqual(DeviceSyncLibrarySetting.menuBarColorBasis.libraryValue(Data(basis.rawValue.utf8)), .menuBarColorBasis(basis))
+        }
         let previous = try XCTUnwrap(initial[.menuBarTextEnabled])
         let after = Data("false".utf8)
         try settings.apply(.menuBarTextEnabled, content: after, expected: SyncLibraryArchive.digest(previous))

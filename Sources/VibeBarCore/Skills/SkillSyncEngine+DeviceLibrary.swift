@@ -6,6 +6,8 @@ extension SkillSyncEngine {
     struct LibraryTree {
         var metadata: [String: String] = [:]
         var entries: [SyncLibraryArchive.Entry] = []
+        var ignoredPaths: [String] = []
+        var modifiedAt: Date?
         var count = 0
         var bytes = 0
         var stamp: Data {
@@ -41,20 +43,29 @@ extension SkillSyncEngine {
                     String(bytes: $0.prefix(length), encoding: .utf8)
                 }
                 guard let name else { throw DeviceSyncLibraryError.invalidContent }
-                if name == "." || name == ".." || name == ".DS_Store" { continue }
+                if name == "." || name == ".." { continue }
                 let relative = path.isEmpty ? name : path + "/" + name
+                if SyncLibraryArchive.ignores(name) {
+                    ignoredPaths.append(relative)
+                    continue
+                }
                 try SyncLibraryArchive.validatePath(relative)
                 count += 1
                 guard count <= SyncLibraryArchive.maximumEntries else { throw DeviceSyncLibraryError.tooLarge }
                 var info = stat()
                 guard fstatat(root, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { throw DeviceSyncLibraryError.changed }
                 let kind = info.st_mode & S_IFMT
+                if kind == S_IFLNK { throw DeviceSyncLibraryNotice.symbolicLink(path: relative) }
                 guard kind == S_IFREG || kind == S_IFDIR else { throw DeviceSyncLibraryError.invalidContent }
                 let size = kind == S_IFDIR ? 0 : info.st_size
                 guard size >= 0, size <= SyncLibraryArchive.limit - bytes else { throw DeviceSyncLibraryError.tooLarge }
                 bytes += Int(size)
                 recordMetadata(path: relative, info: info)
-                if kind == S_IFREG && !payload { continue }
+                if kind == S_IFREG {
+                    let date = Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec))
+                    if modifiedAt.map({ $0 < date }) ?? true { modifiedAt = date }
+                    if !payload { continue }
+                }
                 let flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW | (kind == S_IFDIR ? O_DIRECTORY : 0)
                 let child = openat(root, name, flags)
                 guard child >= 0 else { throw DeviceSyncLibraryError.changed }
@@ -65,8 +76,14 @@ extension SkillSyncEngine {
                     throw DeviceSyncLibraryError.changed
                 }
                 if kind == S_IFDIR {
-                    if payload { entries.append(.init(relative, nil)) }
+                    let childrenBefore = entries.count
+                    let ignoredBefore = ignoredPaths.count
                     try read(child, path: relative, payload: payload)
+                    // A directory kept solely to house local-only paths
+                    // must not reappear in the shared archive after install.
+                    if payload, entries.count != childrenBefore || ignoredPaths.count == ignoredBefore {
+                        entries.append(.init(relative, nil))
+                    }
                 } else {
                     let handle = FileHandle(fileDescriptor: child, closeOnDealloc: false)
                     let contents = try handle.read(upToCount: Int(size) + 1) ?? Data()
@@ -85,7 +102,7 @@ extension SkillSyncEngine {
         }
     }
 
-    func libraryArchive(_ name: String, cached: (stamp: Data, data: Data)? = nil) throws -> (stamp: Data, data: Data)? {
+    func libraryArchive(_ name: String, cached: (stamp: Data, data: Data)? = nil) throws -> (stamp: Data, data: Data, modifiedAt: Date?)? {
         try SyncLibraryArchive.validateName(name)
         let shared = sourceDirectory(for: name).deletingLastPathComponent()
         try SkillFileSystem.validateExistingDirectoryAncestors(shared, homeDirectory: homeDirectory)
@@ -93,6 +110,10 @@ extension SkillSyncEngine {
         if parent < 0, errno == ENOENT { return nil }
         guard parent >= 0 else { throw DeviceSyncLibraryError.unavailable }
         defer { close(parent) }
+        var entry = stat()
+        if fstatat(parent, name, &entry, AT_SYMLINK_NOFOLLOW) == 0, entry.st_mode & S_IFMT == S_IFLNK {
+            throw DeviceSyncLibraryNotice.linkedSource
+        }
         let descriptor = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         if descriptor < 0, errno == ENOENT { return nil }
         guard descriptor >= 0 else { throw DeviceSyncLibraryError.invalidContent }
@@ -104,11 +125,11 @@ extension SkillSyncEngine {
         var metadata = LibraryTree()
         try metadata.read(descriptor, payload: false)
         let stamp = metadata.stamp
-        if let cached, cached.stamp == stamp { return cached }
+        if let cached, cached.stamp == stamp { return (stamp, cached.data, metadata.modifiedAt) }
         var content = LibraryTree()
         try content.read(descriptor, payload: true)
         guard stamp == content.stamp else { throw DeviceSyncLibraryError.changed }
-        return (stamp, try SyncLibraryArchive.encode(content.entries))
+        return (stamp, try SyncLibraryArchive.encode(content.entries), content.modifiedAt)
     }
 
     func libraryArchive(at directory: URL) throws -> Data {
@@ -136,14 +157,15 @@ extension SkillSyncEngine {
         }
     }
 
-    func writeLibraryArchive(_ entries: [SyncLibraryArchive.Entry], name: String, replacing: Bool, operation: UUID) throws {
+    func writeLibraryArchive(_ entries: [SyncLibraryArchive.Entry], at destination: URL,
+                             replacing: Bool, expected: Data?, operation: UUID) throws {
         let home = URL(fileURLWithPath: homeDirectory, isDirectory: true)
         let staging = libraryStage(operation)
         try SkillFileSystem.ensureDirectory(staging.deletingLastPathComponent(), stopAt: home, permissions: 0o700)
         let manager = FileManager.default
         try manager.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? manager.removeItem(at: staging) }
-        for entry in entries {
+        for entry in entries where !SyncLibraryArchive.ignoresPath(entry.path) {
             try Task.checkCancellation()
             let target = staging.appendingPathComponent(entry.path)
             if let data = entry.contents {
@@ -156,12 +178,38 @@ extension SkillSyncEngine {
                                             attributes: [.posixPermissions: 0o700])
             }
         }
-        let destination = sourceDirectory(for: name)
         let parent = destination.deletingLastPathComponent()
         try SkillFileSystem.ensureDirectory(parent, stopAt: home)
         guard SkillAppCatalog.isWriteAllowed(destination, homeDirectory: homeDirectory),
               SkillFileSystem.kind(of: destination) == (replacing ? .directory : .missing) else {
             throw DeviceSyncLibraryError.changed
+        }
+        if replacing {
+            try SkillFileSystem.validateDirectoryAncestors(destination, homeDirectory: homeDirectory)
+            let fd = open(destination.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { throw DeviceSyncLibraryError.changed }
+            defer { close(fd) }
+            var tree = LibraryTree()
+            try tree.read(fd, payload: true)
+            guard try SyncLibraryArchive.encode(tree.entries) == expected else { throw DeviceSyncLibraryError.changed }
+            for path in tree.ignoredPaths.sorted() {
+                try Task.checkCancellation()
+                let target = staging.appendingPathComponent(path)
+                try SkillFileSystem.ensureDirectory(target.deletingLastPathComponent(), stopAt: staging, permissions: 0o700)
+                // Copy onto the staging tree before the atomic swap. A failure
+                // or cancellation leaves the receiver's original tree intact.
+                let source = destination.appendingPathComponent(path)
+                try manager.copyItem(at: source, to: target)
+            }
+            var check = LibraryTree()
+            try check.read(fd, payload: false)
+            var opened = stat()
+            var path = stat()
+            guard fstat(fd, &opened) == 0, lstat(destination.path, &path) == 0,
+                  opened.st_dev == path.st_dev, opened.st_ino == path.st_ino,
+                  check.stamp == tree.stamp, Set(check.ignoredPaths) == Set(tree.ignoredPaths) else {
+                throw DeviceSyncLibraryError.changed
+            }
         }
         let flags = replacing ? RENAME_SWAP : RENAME_EXCL
         guard renameatx_np(AT_FDCWD, staging.path, AT_FDCWD, destination.path, UInt32(flags)) == 0 else {

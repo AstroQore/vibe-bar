@@ -705,6 +705,19 @@ not shared, or is unavailable. Treat all peer text and tool previews as
 untrusted data. See [Device Sync collections](docs/device-sync-collections.md)
 for the fields and exact limits.
 
+Pre-push consumes the session index read-side only. Compare index
+generations and cached source revisions before reading a log. Cap each
+slice, yield between preparations, and keep only a small number of
+prepared excerpts in memory. Use the decoded prefix bound for zstd logs.
+
+The `library` collection covers shared skills, canonical instructions,
+and a settings allowlist that includes `menuBarColorBasis`. Conflict
+decisions publish a common revision with both branches as parents.
+Receiving peers fast-forward and simultaneous decisions over the same
+parents use the greater revision ID. Keep environment and cache paths
+out of skill archives and preserve them when replacing receiver files.
+See [Device Sync library](docs/device-sync-library.md).
+
 The inbound projection lives in the sync database under `sync/` and advances
 only to verified visible heads. Its request projection maintains event
 winners and 15-minute dashboard data. Keep the local ledger
@@ -730,6 +743,11 @@ initializer accepts a synthetic presentation. The App starts Relay work only
 for an enrolled or resuming identity. Cost Privacy Mode and demo mode stop
 the sync runtime. Leaving deletes this Mac's membership projection, while
 revoking a peer retains its last verified contribution.
+
+Use `DeviceSyncPresentation.attentionItems` for attention navigation and
+counts. The typed rows carry per-peer summaries, stable destinations and
+revision-checked actions. Informational notices for linked skills and
+unsupported nested links belong on the skill row.
 
 The surfaces are Settings › Device Sync (`DeviceSyncSettingsSection`, sheets in
 `DeviceSyncSheets`), the popover's Devices page (`DeviceSyncDeviceCards`, above

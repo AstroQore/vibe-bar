@@ -3,6 +3,7 @@ import Foundation
 extension SkillsService {
     struct LibraryInventory {
         var contents: [String: SyncLibraryValue] = [:]
+        var notices: [String: DeviceSyncLibraryNotice] = [:]
         var blocked: [String: DeviceSyncLibraryError] = [:]
     }
 
@@ -16,26 +17,34 @@ extension SkillsService {
         case .present(.directory): names = try FileManager.default.contentsOfDirectory(atPath: shared.path)
         case .present, .unreadable: throw DeviceSyncLibraryError.unavailable
         }
-        let protected = Set(registry.filter { $0.isLinked || $0.companion != nil }.map(\.directory))
+        let linked = Set(registry.filter(\.isLinked).map(\.directory))
+        let protected = Set(registry.filter { $0.companion != nil }.map(\.directory))
             .union(CompanionSkillCatalog.directoryNames)
         var result = LibraryInventory()
         var cache: [String: (stamp: Data, value: SyncLibraryValue)] = [:]
         for name in names where SkillPathValidator.isValid(name) && !excluded.contains(name) {
             try Task.checkCancellation()
+            if linked.contains(name) {
+                result.notices[name] = .linkedSource
+                continue
+            }
             guard !protected.contains(name) else {
-                result.blocked[name] = .unavailable
+                result.notices[name] = .managedSource
                 continue
             }
             do {
                 let existing = libraryArchiveCache[name]
-                guard let (stamp, data) = try engine.libraryArchive(name, cached: existing.map({ ($0.stamp, $0.value.content) })) else {
+                guard let (stamp, data, modifiedAt) = try engine.libraryArchive(name, cached: existing.map({ ($0.stamp, $0.value.content) })) else {
                     continue
                 }
-                let value = existing.flatMap { $0.stamp == stamp ? $0.value : nil } ?? SyncLibraryValue(data)
+                var value = existing.flatMap { $0.stamp == stamp ? $0.value : nil } ?? SyncLibraryValue(data)
+                value.modifiedAt = modifiedAt
                 cache[name] = (stamp, value)
                 result.contents[name] = value
             } catch is CancellationError {
                 throw CancellationError()
+            } catch let notice as DeviceSyncLibraryNotice {
+                result.notices[name] = notice
             } catch {
                 result.blocked[name] = error as? DeviceSyncLibraryError ?? .unavailable
             }
@@ -60,12 +69,13 @@ extension SkillsService {
                            syncMethod: SkillSyncMethod, preparedBackup: URL? = nil,
                            operation: UUID = UUID()) async throws -> URL? {
         try SyncLibraryArchive.validateName(name)
-        let entries = try SyncLibraryArchive.decode(content)
+        let entries = SyncLibraryArchive.portableEntries(try SyncLibraryArchive.decode(content))
+        let sharedContent = try SyncLibraryArchive.encode(entries)
         guard !CompanionSkillCatalog.directoryNames.contains(name) else { throw DeviceSyncLibraryError.unavailable }
         let registry = await store.snapshot().skills.filter { $0.directory == name }
         guard !tidyMutationInProgress, registry.count <= 1, registry.first?.isLinked != true,
               registry.first?.companion == nil else { throw DeviceSyncLibraryError.unavailable }
-        let desired = SyncLibraryArchive.digest(content)
+        let desired = SyncLibraryArchive.digest(sharedContent)
         let currentArchive = try engine.libraryArchive(name)?.data
         let current = currentArchive.map(SyncLibraryArchive.digest)
         guard current == expected || current == desired else { throw DeviceSyncLibraryError.changed }
@@ -88,7 +98,7 @@ extension SkillsService {
                 }
             case .directory:
                 let archive = try engine.libraryArchive(at: destination)
-                guard archive == content || SyncLibraryArchive.digest(archive) == expected else { throw DeviceSyncLibraryError.changed }
+                guard archive == sharedContent || SyncLibraryArchive.digest(archive) == expected else { throw DeviceSyncLibraryError.changed }
                 copied[app] = archive
             default: throw DeviceSyncLibraryError.changed
             }
@@ -105,13 +115,14 @@ extension SkillsService {
             }
         } else { backup = nil }
         if current != desired {
-            for (app, archive) in copied where archive != content {
+            for (app, archive) in copied where archive != sharedContent {
                 _ = try backups.createBackup(ofCopy: engine.destination(for: name, app: app), app: app, skill: skill)
             }
             guard try engine.libraryArchive(name).map({ SyncLibraryArchive.digest($0.data) }) == current else {
                 throw DeviceSyncLibraryError.changed
             }
-            try engine.writeLibraryArchive(entries, name: name, replacing: current != nil, operation: operation)
+            try engine.writeLibraryArchive(entries, at: engine.sourceDirectory(for: name), replacing: current != nil,
+                                           expected: currentArchive, operation: operation)
         }
         let installed = try makeLocalSkill(directoryName: name)
         skill.name = installed.name
@@ -129,11 +140,14 @@ extension SkillsService {
             }
             if SkillFileSystem.kind(of: target) == .directory {
                 let archive = try engine.libraryArchive(at: target)
-                if archive == content {
+                if archive == sharedContent {
                     skill.apps[app] = .init(method: .copy, contentHashAtCopy: installed.contentHash)
                     continue
                 }
                 guard archive == copied[app] else { throw DeviceSyncLibraryError.changed }
+                try engine.writeLibraryArchive(entries, at: target, replacing: true, expected: archive, operation: operation)
+                skill.apps[app] = .init(method: .copy, contentHashAtCopy: installed.contentHash)
+                continue
             }
             let method = skill.apps[app]?.method == .copy ? SkillSyncMethod.copy : syncMethod
             skill.apps[app] = try engine.materialize(skillDirectoryName: name, into: app, method: method, recorded: skill.apps[app])

@@ -2,7 +2,7 @@
 
 `library` is a growing collection in protocol v2. A full device writes
 only its own records. Receivers use records from verified visible heads and
-make their own decisions about local files. All library writes use the v2
+apply shared decisions with local filesystem and settings guards. All library writes use the v2
 record envelope with zlib compression (RFC 1950). The v2 record and commit
 size limits also apply.
 
@@ -16,19 +16,47 @@ padded RFC 4648 base64.
 
 | Identifier | Kind | Additional fields |
 | --- | --- | --- |
-| `skill/<name>` | `skill` | `hash`, `base` (hash or null), `size` in archive bytes, `parts` (number of chunks). |
+| `skill/<name>` | `skill` | Revision fields, `size` in archive bytes, `parts` (number of chunks), and optional `modified_at` (UTC epoch seconds of the newest shared file). |
 | `skill/<name>/part/<hash>/<index>` | `skill_part` | `data`, with a zero-based decimal index in the identifier. |
 | `skill/<name>` | `skill` | `removed: true` in place of the manifest fields. A reader displays the removal and leaves its own files intact. |
-| `instructions` | `instructions` | `hash`, `base` (hash or null), `text` (UTF-8 bytes). |
-| `settings` | `settings` | `values`, keyed by the allowlisted setting. Each entry contains `value`, `hash`, and `base` (hash or null). |
+| `instructions` | `instructions` | Revision fields and `text` (UTF-8 bytes). |
+| `settings` | `settings` | `values`, keyed by the allowlisted setting. Each entry contains `value` and revision fields. |
 
-The first publication of a local value has a null base. Subsequent edits
-name the prior version. Adoption usually preserves the incoming lineage.
-A merged instruction document names the contributing peer version as its
-base. Readers remember observed ancestry and up to 32 instruction
-versions. An unresolved fork has no automatic winner. For settings, a
-strictly longer observed branch from a unique shared ancestor wins. Equal
-branches need a decision. Wall-clock time plays no role in precedence.
+### Revisions and conflict decisions
+
+Every version has `hash` and `base` (hash or null). Legacy skills and
+instructions use their content hash. Legacy settings may include their
+single base in the hash, as specified below. These versions continue to
+decode unchanged.
+
+A decision writes a distinct revision even when the selected content bytes
+stay the same. Keep Local, Use Other Device, Keep Both for the original
+skill name, and an instruction section merge all cover the observed heads.
+The selected bytes travel with that revision. A peer whose current revision
+is covered fast-forwards to the same version, including after a restart.
+New skill names still require an install decision. Undo restores this Mac's
+previous copy and suppresses reapplying that particular source version here.
+
+A resolved revision carries `base: null`, sorted unique `parents` and
+`history` arrays of lowercase digests, and optional `resolutions`
+mapping a fork ID to an observed decision ID. A fork ID is the SHA-256 of
+its comma-separated parents. The revision hash covers `library-v2`, NUL,
+comma-separated parents, NUL, comma-separated history, NUL,
+comma-separated `fork:decision` pairs sorted by fork ID, NUL, then the
+canonical content bytes. Later edits carry their prior revision as the
+parent, up to 96 earlier revision hashes, and up to 16 recent decisions
+so an offline reader can fast-forward if it missed the decision head. Peers
+that independently resolve the same parent set prefer the lexicographically
+greater revision hash. This works for all three scopes and is independent of
+clock skew, upload order, and device name. Unrelated forks still need a
+decision. Instructions can merge disjoint sections against a retained
+common ancestor.
+
+The local journal recognizes matching legacy Keep Local dismissals and
+publishes them as resolutions when it can still identify the fork.
+Legacy undo and deferred installs stay local. Older application builds
+cannot validate resolved revisions, so every participating device needs
+the updated reader to follow decisions.
 
 Disabling a scope or excluding a skill deletes its published records
 using the v2 deletion envelope. A skill removed from a device that still
@@ -38,7 +66,8 @@ Previously authorized readers may retain copies.
 ## Skill archives
 
 A manifest describes one archive of at most 8 MiB and at most 2,048
-entries. The archive hash is SHA-256 over the whole uncompressed archive.
+entries. The canonical content is the whole uncompressed archive. A legacy
+manifest hashes those bytes directly.
 Parts carry up to 384 KiB of uncompressed archive bytes each, with every
 part except the last exactly that size. The resulting encrypted records
 fit below the 1 MiB wire limit. The owner commits parts first, replaces
@@ -55,15 +84,24 @@ and 1,024 bytes, and each component has at most 255 bytes. A directory
 entry precedes its descendants. The required root `SKILL.md` is a UTF-8
 regular file. Absolute paths, dot segments, control characters, invalid
 UTF-8, duplicate and case-fold-equivalent paths, special file modes, links,
-and special files are refused. The scanner ignores `.DS_Store`. Install
-uses regular files with modes 0600 or 0700, and directories with mode 0700.
+and special files are refused. `SyncLibraryArchive.ignoredNames` is the
+case-insensitive basename allowlist for omissions at any depth:
+`.venv`, `venv`, `node_modules`, `__pycache__`, `.git`, `.DS_Store`,
+`.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.cache`, `.tox`, and
+`.nox`. The scanner skips these entries before inspecting their type or
+following links. Old archives are normalized before installation. Applying
+an archive preserves ignored paths already on the receiving Mac, including
+paths inside a managed copy projection. Install uses regular files with
+modes 0600 or 0700 and directories with mode 0700.
 
-Read-only, linked, built-in, and excluded skills are withheld. The first
-install of a name requires confirmation. A confirmed name can fast-forward
-with a local backup. The reader holds a fork for a decision and can install
-the selected content as a separate skill. New installations follow the
-local app projection defaults. Library sync leaves native harness
-configuration untouched.
+Linked sources and links at any other path are withheld with an informational
+notice. For a nested link, the notice identifies the relative path. Managed
+companion sources and deliberately excluded skills are also withheld. The
+first install of a name requires confirmation. A confirmed name and an
+already-present skill covered by a resolution can fast-forward with a
+backup. A fork can also be kept as a separate skill. New installations
+follow the local app projection defaults. Library sync leaves native
+harness configuration untouched.
 
 ## Instructions
 
@@ -99,8 +137,23 @@ different points in a chain.
 | `popoverDensity` | Density enum | The user's reading-density preference. |
 | `menuBarTextEnabled` | Boolean | Controls whether the menu bar shows text. |
 | `skillsShowBuiltIn` | Boolean | Controls a Skills list filter without changing installations. |
+| `menuBarColorBasis` | `forecast` or `actual` | Selects the basis for menu bar quota colors. |
 
 A receiver rereads the raw settings object under the shared lock, compares
 the expected local value of the one key, and replaces only that key.
 Everything else in the document is preserved. Device, path, credential,
-demo, and feature-authorization settings are outside the allowlist.
+demo, custom layouts, and feature-authorization settings are outside the
+allowlist.
+
+## Presentation
+
+`DeviceSyncPresentation.attentionItems` provides the ordered decisions and
+scope errors. The overall count is the list length and a range count is the
+number of entries for that range. Rows use stable identifiers, typed
+destinations and actions, and carry their local and peer device IDs.
+Candidates attach per-peer file-level skill changes and modification
+dates, both typed setting values, or instruction section conflicts.
+Informational skill notices stay on the library item and do not create an
+attention row. Acknowledging a removal leaves the local files intact.
+`DeviceSyncLibraryStatus` and `DeviceSyncLibraryPreview` accept synthetic
+rows for UI work and testing.

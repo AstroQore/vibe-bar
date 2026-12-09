@@ -17,31 +17,34 @@ extension DeviceSyncLibraryService {
     }
 
     func applyAutomatically(_ comparison: Comparison) async throws -> Bool {
-        guard !comparison.dismissed, comparison.issue == nil, let peer = comparison.leader else { return false }
+        guard !comparison.dismissed, comparison.issue == nil, comparison.notice == nil,
+              let peer = comparison.leader else { return false }
         if comparison.relation == .same || comparison.relation == .localAhead { return false }
         let local = comparison.local?.version.hash
+        if comparison.relation == .conflict, let contents = comparison.local?.content,
+           comparison.peers.allSatisfy({ $0.value.content == contents }) {
+            storeResolution(resolvedValue(contents, comparison: comparison), item: comparison.item)
+            try await saveJournal()
+            return true
+        }
         var value = peer.value
         var action: DeviceSyncLibraryActivity.Action = .update
         switch comparison.item {
         case let .skill(name):
-            guard comparison.relation == .remoteAhead, journal.confirmed.contains(name) else { return false }
+            guard comparison.relation == .remoteAhead,
+                  journal.confirmed.contains(name) || peer.value.version.parents != nil else { return false }
         case .instructions:
             if comparison.relation == .conflict {
                 guard let local, let base = journal.lineage[.instructions]?.commonBase(local: local, remote: peer.value.version.hash),
                       journal.instruction(base) != nil else { return false }
                 let merge = instructionMerge(comparison, peer)
                 guard merge.conflicts.isEmpty else { return false }
-                value = SyncLibraryValue(Data(try merge.text().utf8), base: peer.value.version.hash)
+                value = resolvedValue(Data(try merge.text().utf8), comparison: comparison)
                 action = .merge
             }
         case .setting:
-            if comparison.relation == .conflict {
-                guard let local, journal.lineage[comparison.item]?.prefersRemoteSetting(local: local, remote: peer.value.version.hash) == true else {
-                    return false
-                }
-            } else if comparison.relation != .remoteAhead && comparison.relation != .remoteOnly { return false }
+            guard comparison.relation == .remoteAhead || comparison.relation == .remoteOnly else { return false }
         }
-        guard value.content != comparison.local?.content else { return false }
         try await apply(value, from: peer, to: comparison.item, expected: comparison.local, action: action, automatic: true)
         return true
     }
@@ -53,8 +56,25 @@ extension DeviceSyncLibraryService {
                   let comparison = comparisons.first(where: { $0.item == item }),
                   comparison.local?.version.hash == expectedHash,
                   Set(comparison.peers.map { $0.value.version.hash }) == remoteHashes else { throw DeviceSyncLibraryError.changed }
-            let value = item.scope == .settings ? comparison.local.map { SyncLibraryArchive.digest($0.content) } : expectedHash
-            journal.dismissed[item] = .init(local: value, remotes: remoteHashes)
+            if let issue = comparison.issue { throw issue }
+            guard let local = comparison.local else { throw DeviceSyncLibraryError.confirmationRequired }
+            guard comparison.notice == nil else { throw DeviceSyncLibraryError.unavailable }
+            if comparison.relation == .conflict || comparison.relation == .remoteAhead {
+                storeResolution(resolvedValue(local.content, comparison: comparison), item: item)
+                try await saveJournal()
+            }
+        case let .deferInstall(item, hashes):
+            guard preferences.skills, case .skill = item,
+                  let comparison = comparisons.first(where: { $0.item == item }), comparison.local == nil,
+                  !hashes.isEmpty, Set(comparison.peers.map { $0.value.version.hash }) == hashes,
+                  comparison.issue == nil, comparison.notice == nil else { throw DeviceSyncLibraryError.changed }
+            journal.dismissed[item] = .init(local: nil, remotes: hashes)
+            try await saveJournal()
+        case let .acknowledgeRemoval(item, devices):
+            guard let comparison = comparisons.first(where: { $0.item == item }),
+                  !devices.isEmpty, comparison.removedBy == devices else { throw DeviceSyncLibraryError.changed }
+            journal.acknowledgedRemovals?[item, default: []].formUnion(devices)
+            if journal.acknowledgedRemovals == nil { journal.acknowledgedRemovals = [item: devices] }
             try await saveJournal()
         case let .confirmInstall(selection):
             guard case let .skill(name) = selection.item else { throw DeviceSyncLibraryError.invalidContent }
@@ -73,33 +93,28 @@ extension DeviceSyncLibraryService {
                 }
                 journal.confirmed.insert(name)
             }
-            if comparison.item == .instructions {
-                let merge = instructionMerge(comparison, candidate)
-                guard merge.conflicts.isEmpty || comparison.relation == .remoteAhead else { throw DeviceSyncLibraryError.conflict }
-                let value = comparison.relation == .remoteAhead
-                    ? candidate.value : SyncLibraryValue(Data(try merge.text().utf8), base: candidate.value.version.hash)
-                try await apply(value, from: candidate, to: comparison.item, expected: comparison.local, action: .adopt)
-            } else {
-                try await apply(candidate.value, from: candidate, to: comparison.item, expected: comparison.local, action: .adopt)
-            }
+            let value = comparison.relation == .conflict || comparison.relation == .localAhead
+                ? resolvedValue(candidate.value.content, comparison: comparison) : candidate.value
+            try await apply(value, from: candidate, to: comparison.item, expected: comparison.local, action: .adopt)
         case let .keepBoth(selection):
             guard case let .skill(name) = selection.item else { throw DeviceSyncLibraryError.invalidContent }
             let (comparison, candidate) = try selected(selection, comparisons: comparisons)
-            guard comparison.local != nil else { throw DeviceSyncLibraryError.confirmationRequired }
+            guard let local = comparison.local else { throw DeviceSyncLibraryError.confirmationRequired }
             let suffix = "-" + selection.hash.prefix(12)
             var stem = name
             while stem.utf8.count + suffix.utf8.count > 200 { stem.removeLast() }
             let alternative = stem + suffix
             let item = DeviceSyncLibraryItemID.skill(alternative)
             if let existing = comparisons.first(where: { $0.item == item }) {
-                guard existing.local?.version.hash == selection.hash else { throw DeviceSyncLibraryError.changed }
+                guard existing.local?.content == candidate.value.content else { throw DeviceSyncLibraryError.changed }
             } else {
                 let copy = SyncLibraryValue(candidate.value.content)
                 try await apply(copy, from: candidate, to: item, expected: nil, action: .keepBoth)
             }
-            journal.dismissed[comparison.item] = .init(local: comparison.local?.version.hash,
-                                                       remotes: Set(comparison.peers.map { $0.value.version.hash }))
-            try await saveJournal()
+            if comparison.relation == .conflict {
+                storeResolution(resolvedValue(local.content, comparison: comparison), item: comparison.item)
+                try await saveJournal()
+            }
         case let .resolveInstructions(selection, expected, choices):
             guard selection.item == .instructions else { throw DeviceSyncLibraryError.invalidContent }
             let (comparison, candidate) = try selected(selection, comparisons: comparisons)
@@ -114,12 +129,9 @@ extension DeviceSyncLibraryService {
             try await saveJournal()
             guard ids.isSubset(of: combined.keys) else { return }
             let resolved = try merge.text(choices: combined)
-            let value = Data(resolved.utf8) == candidate.value.content
-                ? candidate.value : SyncLibraryValue(Data(resolved.utf8), base: candidate.value.version.hash)
+            let value = resolvedValue(Data(resolved.utf8), comparison: comparison)
             try await apply(value, from: candidate, to: comparison.item, expected: comparison.local, action: .merge)
             journal.instructionResolution = nil
-            journal.dismissed[comparison.item] = .init(local: value.version.hash,
-                                                       remotes: Set(comparison.peers.map { $0.value.version.hash }))
             try await saveJournal()
         case let .undo(id):
             if journal.receipts.contains(where: { $0.activity.id == id && $0.undone }) { return }
@@ -134,6 +146,19 @@ extension DeviceSyncLibraryService {
         }
     }
 
+    func resolvedValue(_ content: Data, comparison: Comparison) -> SyncLibraryValue {
+        var parents = Set(comparison.peers.map { $0.value.version.hash })
+        if let local = comparison.local?.version.hash { parents.insert(local) }
+        return journal.revision(content, parents: parents, item: comparison.item)
+    }
+
+    func storeResolution(_ value: SyncLibraryValue, item: DeviceSyncLibraryItemID) {
+        journal.versions[item] = value.version
+        journal.observe(value, item: item)
+        journal.dismissed[item] = nil
+        if item == .instructions { journal.instructionResolution = nil }
+    }
+
     private func selected(_ selection: DeviceSyncLibrarySelection, comparisons: [Comparison]) throws -> (Comparison, Candidate) {
         guard preferences[selection.item.scope],
               let comparison = comparisons.first(where: { $0.item == selection.item }),
@@ -141,13 +166,18 @@ extension DeviceSyncLibraryService {
                   $0.device == selection.deviceID && $0.value.version.hash == selection.hash
               }) else { throw DeviceSyncLibraryError.changed }
         if let issue = comparison.issue { throw issue }
+        guard comparison.notice == nil else { throw DeviceSyncLibraryError.unavailable }
         return (comparison, candidate)
     }
 
     private func apply(_ value: SyncLibraryValue, from candidate: Candidate,
                        to item: DeviceSyncLibraryItemID, expected: SyncLibraryValue?,
                        action: DeviceSyncLibraryActivity.Action, automatic: Bool = false) async throws {
-        guard value.content != expected?.content else { return }
+        if value.content == expected?.content {
+            storeResolution(value, item: item)
+            try await saveJournal()
+            return
+        }
         try Task.checkCancellation()
         var backup: URL?
         var previousSetting: Data?
@@ -155,13 +185,13 @@ extension DeviceSyncLibraryService {
         var resultInstructionHash: String?
         switch item {
         case let .skill(name):
-            if let expected { backup = try await skills.prepareLibrarySkillBackup(name, expected: expected.version.hash) }
+            if let expected { backup = try await skills.prepareLibrarySkillBackup(name, expected: SyncLibraryArchive.digest(expected.content)) }
         case .instructions:
             let library = try agentLibrary()
             let before = try await library.libraryInstructions()
             let privateText = try SyncLibraryInstructions(before.text ?? "")
             let hash = before.text.map { _ in SyncLibraryArchive.digest(Data(privateText.shared.utf8)) }
-            guard hash == expected?.version.hash else { throw DeviceSyncLibraryError.changed }
+            guard hash == expected.map({ SyncLibraryArchive.digest($0.content) }) else { throw DeviceSyncLibraryError.changed }
             let merged = privateText.insertingPrivateBlocks(into: String(decoding: value.content, as: UTF8.self))
             guard try SyncLibraryInstructions(merged).shared.utf8.elementsEqual(value.content) else {
                 throw DeviceSyncLibraryError.invalidContent
@@ -180,8 +210,10 @@ extension DeviceSyncLibraryService {
             resultHash: value.version.hash, previousSetting: previousSetting,
             resultSettingContentHash: item.scope == .settings ? SyncLibraryArchive.digest(value.content) : nil,
             previousInstructionRevision: previousRevision,
-            resultInstructionHash: resultInstructionHash, sourceHash: candidate.value.version.hash)
-        let pending = SyncLibraryJournal.Pending(receipt: receipt, content: value.content, base: value.version.base, undo: false)
+            resultInstructionHash: resultInstructionHash, sourceHash: candidate.value.version.hash,
+            previousContentHash: expected.map { SyncLibraryArchive.digest($0.content) },
+            resultContentHash: SyncLibraryArchive.digest(value.content))
+        let pending = SyncLibraryJournal.Pending(receipt: receipt, content: value.content, base: value.version.base, undo: false, version: value.version)
         journal.pending = pending
         try await saveJournal()
         try await finish(pending)
@@ -212,7 +244,7 @@ extension DeviceSyncLibraryService {
         switch operation.item {
         case let .skill(name):
             let defaults = try settings.skillInstallDefaults()
-            _ = try await skills.applyLibrarySkill(name, content: operation.content, expected: receipt.previousHash,
+            _ = try await skills.applyLibrarySkill(name, content: operation.content, expected: receipt.previousContentHash ?? receipt.previousHash,
                                                    defaultApps: defaults.apps, syncMethod: defaults.method,
                                                    preparedBackup: receipt.activity.backupURL, operation: receipt.activity.id)
         case .instructions:
@@ -236,13 +268,13 @@ extension DeviceSyncLibraryService {
     private func restore(_ receipt: SyncLibraryJournal.Receipt) async throws {
         switch receipt.activity.item {
         case let .skill(name):
-            if let location = receipt.activity.backupURL, let old = receipt.previousHash {
+            if let location = receipt.activity.backupURL, let old = receipt.previousContentHash ?? receipt.previousHash {
                 let contents = try await skills.libraryBackupContent(location, name: name)
                 guard SyncLibraryArchive.digest(contents) == old else { throw DeviceSyncLibraryError.changed }
-                _ = try await skills.applyLibrarySkill(name, content: contents, expected: receipt.resultHash,
+                _ = try await skills.applyLibrarySkill(name, content: contents, expected: receipt.resultContentHash ?? receipt.resultHash,
                                                        defaultApps: [], syncMethod: .auto, operation: receipt.activity.id)
             } else {
-                try await skills.undoLibraryInstall(name, expected: receipt.resultHash)
+                try await skills.undoLibraryInstall(name, expected: receipt.resultContentHash ?? receipt.resultHash)
             }
         case .instructions:
             let library = try agentLibrary()

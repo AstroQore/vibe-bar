@@ -111,8 +111,11 @@ public struct DeviceSyncRangeRow: Sendable, Equatable, Identifiable {
     public static let order: [DeviceSyncRange] = [.usage, .quota, .sessions, .transcripts, .skills, .instructions, .settings]
 
     public static func rows(_ presentation: DeviceSyncPresentation, isSyncing: Bool) -> [Self] {
-        order.compactMap { range in
-            guard let status = presentation.ranges[range] else { return nil }
+        let counts = Dictionary(grouping: presentation.attentionItems, by: \.category).mapValues(\.count)
+        let registered = presentation.ranges.keys.filter { !order.contains($0) }.sorted { $0.rawValue < $1.rawValue }
+        return (order + registered).compactMap { range in
+            guard var status = presentation.ranges[range] else { return nil }
+            status.pendingCount = counts[range, default: 0]
             let scope = DeviceSyncLibraryScope.allCases.first { $0.range == range }
             return Self(range: range, state: .init(status, isSyncing: isSyncing),
                         lastSent: status.lastPublishedAt, lastReceived: status.lastReceivedAt,
@@ -212,13 +215,7 @@ public struct DeviceSyncOverallStatus: Sendable, Equatable {
         lastSync = presentation.lastSync
         if stage == .paused { kind = .paused; return }
         let states = DeviceSyncRangeRow.rows(presentation, isSyncing: presentation.operation == .syncing).map(\.state)
-        let attention = states.reduce(0) { sum, state in
-            switch state {
-            case let .needsAttention(count): sum + count
-            case .failed: sum + 1
-            default: sum
-            }
-        }
+        let attention = presentation.attentionCount
         let waiting = states.count { $0 == .waiting || $0 == .sending }
         if let issue = DeviceSyncIssue(presentation.status.local), issue != .catchingUp {
             kind = issue == .relayUnreachable ? .offline : .issue(issue)
@@ -556,6 +553,8 @@ public struct DeviceSyncLibraryEntry: Sendable, Equatable, Identifiable {
     public let deviceName: String?
     public let localHash: String?
     public let remoteHashes: Set<String>
+    public let notice: DeviceSyncLibraryNotice?
+    public let localModifiedAt: Date?
 
     public var id: DeviceSyncLibraryItemID { item }
 
@@ -564,6 +563,8 @@ public struct DeviceSyncLibraryEntry: Sendable, Equatable, Identifiable {
     public init(item: DeviceSyncLibraryItemID, source: DeviceSyncLibraryItem?, excluded: Bool, names: [String: String]) {
         self.item = item
         localHash = source?.localHash
+        notice = source?.notice
+        localModifiedAt = source?.localModifiedAt
         remoteHashes = Set(source?.candidates.map(\.selection.hash) ?? [])
         let candidate = source?.candidates.first(where: \.isLeading) ?? source?.candidates.first
         self.candidate = candidate
@@ -576,8 +577,7 @@ public struct DeviceSyncLibraryEntry: Sendable, Equatable, Identifiable {
             choices = excluded ? [.startSyncing] : []
             return
         }
-        // Linked, built-in and companion skills are withheld on purpose.
-        if source.issue == .unavailable, source.candidates.isEmpty {
+        if source.notice != nil {
             chip = .notSynced
             choices = []
             return
@@ -632,8 +632,10 @@ public struct DeviceSyncLibraryEntry: Sendable, Equatable, Identifiable {
             return candidate.map { .confirmInstall($0.selection) }
         case .useTheirs:
             return candidate.map { .adopt($0.selection, expectedLocalHash: localHash) }
-        case .keepMine, .notNow:
+        case .keepMine:
             return remoteHashes.isEmpty ? nil : .keepLocal(item, expectedHash: localHash, remoteHashes: remoteHashes)
+        case .notNow:
+            return remoteHashes.isEmpty ? nil : .deferInstall(item, remoteHashes: remoteHashes)
         case .keepBoth:
             return candidate.map { .keepBoth($0.selection) }
         case .stopSyncing, .startSyncing:
@@ -755,6 +757,7 @@ public enum DeviceSyncSettingName {
         case .popoverDensity: L10n.Settings.DeviceSync.Setting.density
         case .menuBarTextEnabled: L10n.Settings.DeviceSync.Setting.menuBarText
         case .skillsShowBuiltIn: L10n.Workbench.Skills.filterBuiltIn
+        case .menuBarColorBasis: L10n.Platform.Macos.MenuBar.percentColor
         }
     }
 }

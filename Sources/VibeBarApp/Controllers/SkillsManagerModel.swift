@@ -44,6 +44,7 @@ final class SkillsManagerModel: ObservableObject {
     @Published private(set) var discoveredShared: [SharedSkillDiscovery] = []
     @Published var sharedPreview: SharedSkillPreview?
     @Published private(set) var refreshRevision = 0
+    @Published private(set) var hasLoadedInventory = false
     @Published private(set) var inventoryCounts: [SkillAppTarget: SkillsInventoryCounts] = [:]
     /// Mirrors `AppSettings.skillsShowBuiltIn` so the page re-renders on a
     /// flip; written back only from the toolbar toggle, never per reload.
@@ -280,10 +281,7 @@ final class SkillsManagerModel: ObservableObject {
     func activate() {
         guard !hasActivated else { return }
         hasActivated = true
-        Task {
-            await reloadSkills()
-            repoList = await service.discoverRepos()
-        }
+        Task { repoList = await service.discoverRepos() }
     }
 
     func refresh() {
@@ -1051,8 +1049,13 @@ final class SkillsManagerModel: ObservableObject {
     private var seenUpdateCheckRevision = -1
 
     private func reloadSkills() async {
-        await syncUpdateCheck()
         let latest = await service.inventory()
+        applyInventory(latest)
+        if !hasLoadedInventory { hasLoadedInventory = true }
+        await syncUpdateCheck()
+    }
+
+    private func applyInventory(_ latest: SkillsInventory) {
         let counts = Dictionary(uniqueKeysWithValues: SkillAppTarget.managedHarnesses.map { ($0, latest.counts(for: $0)) })
         if counts != inventoryCounts { inventoryCounts = counts }
         var listChanged = false

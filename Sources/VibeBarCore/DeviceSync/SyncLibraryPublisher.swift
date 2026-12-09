@@ -104,8 +104,12 @@ struct SyncLibraryPublisher {
             if enabled.skills, !excluded.contains(name), !blocked.contains(item), let value = local[item] {
                 let count = (value.content.count + SyncLibraryRecords.chunkSize - 1) / SyncLibraryRecords.chunkSize
                 let needed = Set((0..<count).map { SyncLibraryRecords.partID(id, value.version.hash, $0) })
-                if old?["hash"] != .string(value.version.hash) || !needed.isSubset(of: recordIDs) {
-                    let manifest = old?["hash"] == nil ? SyncLibraryValue(value.content) : value
+                let versionChanged = old?["hash"] != .string(value.version.hash)
+                    || old?["modified_at"]?.number != value.modifiedAt.flatMap(SyncQuota.seconds)
+                if versionChanged || !needed.isSubset(of: recordIDs) {
+                    var manifest = old?["hash"] == nil && value.version.parents == nil
+                        ? SyncLibraryValue(value.content) : value
+                    manifest.modifiedAt = value.modifiedAt
                     let records = SyncLibraryRecords.skill(id, manifest)
                     let chunks = needed.filter { records[$0] != current[$0] }.sorted().map {
                         SyncMutation(identifier: $0, payload: records[$0])
@@ -134,7 +138,7 @@ struct SyncLibraryPublisher {
         try await commit(pending, membership)
         let previousInstructions = current["instructions"]
         let instructions = enabled.instructions && !blocked.contains(.instructions) ? local[.instructions].map { value in
-            SyncLibraryRecords.instructions(previousInstructions == nil ? SyncLibraryValue(value.content) : value)
+            SyncLibraryRecords.instructions(previousInstructions == nil && value.version.parents == nil ? SyncLibraryValue(value.content) : value)
         } : nil
         if (!enabled.instructions || !unavailable.contains(.instructions)),
            instructions?["hash"] != previousInstructions?["hash"] {

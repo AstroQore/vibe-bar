@@ -8,9 +8,10 @@ public actor DeviceSyncTranscriptService {
         let key: SyncTranscript.Key
     }
 
-    private struct Publication {
+    struct Publication: Sendable {
         let active: Int64
         let bytes: Int
+        let digest: String
         var pinnedUntil: Int64 = 0
     }
 
@@ -21,8 +22,14 @@ public actor DeviceSyncTranscriptService {
     private let load: Loader
     private var attached = false
     private var working = false
-    private var previousPreferences: DeviceSyncPreferences?
+    private struct Scan {
+        let index: ObjectIdentifier
+        let generation: UInt64
+        var offset: Int?
+    }
+
     private var lastValidatedRules: DeviceSyncPreferences.ProjectRules?
+    private var pruneHour: Int64?
     private var bodyHeads: UInt64?
     private var expiryHour: Int64?
     private var bodyPeers: Set<String> = []
@@ -33,11 +40,12 @@ public actor DeviceSyncTranscriptService {
     private var queued: Set<Target> = []
     private var responseExpiry: [String: Int64] = [:]
     private var completed: [Target: (SyncTranscript.Response.Status, Int64)] = [:]
-    private var prepushCursor: (generation: UInt64, offset: Int)?
+    private var scan: Scan?
+    private var preparation = DeviceSyncTranscriptPreparation()
     private var removedRequests: [String: Int64] = [:]
 
     public init(engine: DeviceSyncEngine, homeDirectory: String = RealHomeDirectory.path, byteBudget: Int = DeviceSyncTranscriptService.defaultByteBudget,
-                clock: @escaping @Sendable () -> Date = Date.init, load: Loader? = nil) {
+                clock: @escaping @Sendable () -> Date = { Date() }, load: Loader? = nil) {
         self.engine = engine
         self.homeDirectory = homeDirectory
         self.byteBudget = max(0, byteBudget)
@@ -49,12 +57,12 @@ public actor DeviceSyncTranscriptService {
     public static let defaultByteBudget = 64 * 1024 * 1024
 
     public func hasPendingPublication() -> Bool {
-        !queued.isEmpty || !removedRequests.isEmpty || (prepushCursor?.offset ?? -1) >= 0
+        !queued.isEmpty || !removedRequests.isEmpty || scan?.offset != nil
     }
 
     public func detach() {
         attached = false
-        previousPreferences = nil
+        pruneHour = nil
         lastValidatedRules = nil
         bodyHeads = nil
         expiryHour = nil
@@ -66,7 +74,8 @@ public actor DeviceSyncTranscriptService {
         queued = []
         responseExpiry = [:]
         completed = [:]
-        prepushCursor = nil
+        scan = nil
+        preparation = .init()
         removedRequests = [:]
     }
 
@@ -130,7 +139,7 @@ public actor DeviceSyncTranscriptService {
             try await engine.store.expireTranscriptPayloads(before: now - SyncSession.retainedSeconds)
             expiryHour = now / 3600
         }
-        if !attached { try await restore(local: local.id, now: now) }
+        if !attached { try await restore(now: now) }
         try Task.checkCancellation()
 
         let rules = DeviceSyncPreferences.ProjectRules(preferences.excludedDirectories, homeDirectory: homeDirectory)
@@ -139,17 +148,28 @@ public actor DeviceSyncTranscriptService {
                 try await engine.submit(collection: SyncTranscript.collection, changes: [], reset: true)
                 bodies = [:]
             }
-            prepushCursor = nil
+            scan = nil
+            preparation = .init()
+            lastValidatedRules = nil
         } else {
-            try await prune(index: index, rules: rules, now: now, rulesChanged: lastValidatedRules != rules)
-            if index != nil { lastValidatedRules = rules }
+            let rulesChanged = lastValidatedRules != rules
+            if rulesChanged {
+                scan = nil
+                preparation = .init()
+            }
+            if rulesChanged || pruneHour != now / 3600 {
+                try await prune(index: index, rules: rules, now: now, rulesChanged: rulesChanged)
+                preparation.expire(before: now - SyncSession.retainedSeconds)
+                pruneHour = now / 3600
+                if index != nil { lastValidatedRules = rules }
+            }
+            if !preferences.prepushTranscripts { scan = nil }
         }
-        if previousPreferences != preferences { prepushCursor = nil }
-        previousPreferences = preferences
 
         try await refreshTraffic(peers: peers)
         try await reconcileRequests(local: local.id, now: now)
-        try await answerRequests(local: local.id, index: index, rules: rules, sharing: preferences.shareTranscripts, now: now)
+        try await answerRequests(local: local.id, index: index, generation: generation, rules: rules,
+                                 sharing: preferences.shareTranscripts, now: now)
         if preferences.shareTranscripts, preferences.prepushTranscripts, let index {
             try await prepush(index: index, generation: generation, rules: rules, now: now)
         }
@@ -163,13 +183,8 @@ public actor DeviceSyncTranscriptService {
         bodyPeers = peers
     }
 
-    private func restore(local: String, now: Int64) async throws {
-        let bodyRows = try await engine.publishedRecords(collection: SyncTranscript.collection)
-        for row in bodyRows {
-            guard let key = SyncTranscript.key(row), let active = row["active_at"]?.number,
-                  let size = try? row.encoded().count else { continue }
-            bodies[key] = Publication(active: active, bytes: size)
-        }
+    private func restore(now: Int64) async throws {
+        bodies = try await engine.transcriptPublications()
         let traffic = try await engine.publishedRecords(collection: SyncTranscript.requestCollection)
         for row in traffic {
             if let request = SyncTranscript.Request(row, now: now) {
@@ -241,7 +256,8 @@ public actor DeviceSyncTranscriptService {
         }
     }
 
-    private func answerRequests(local: String, index: SessionIndexStore?, rules: DeviceSyncPreferences.ProjectRules,
+    private func answerRequests(local: String, index: SessionIndexStore?, generation: UInt64,
+                                rules: DeviceSyncPreferences.ProjectRules,
                                 sharing: Bool, now: Int64) async throws {
         guard responseExpiry.count < 256 else { return }
         var answered = 0
@@ -256,7 +272,8 @@ public actor DeviceSyncTranscriptService {
                     let summary = try await index.summary(provider: request.key.provider, sessionID: request.key.id)
                     let available: Bool
                     if let summary {
-                        available = try await publish(summary, rules: rules, now: now, requestedUntil: request.expires)
+                        available = try await publish(summary, generation: generation, rules: rules, now: now,
+                                                      requestedUntil: request.expires)
                     } else {
                         available = false
                     }
@@ -305,27 +322,65 @@ public actor DeviceSyncTranscriptService {
 
     private func prepush(index: SessionIndexStore, generation: UInt64,
                          rules: DeviceSyncPreferences.ProjectRules, now: Int64) async throws {
-        let offset = prepushCursor?.generation == generation ? prepushCursor?.offset ?? 0 : 0
-        guard offset >= 0, byteBudget > 0 else { return }
+        guard byteBudget > 0 else { return }
+        let identity = ObjectIdentifier(index)
+        if scan?.index != identity || (scan?.offset == nil && scan?.generation != generation) {
+            scan = Scan(index: identity, generation: generation, offset: 0)
+        }
+        guard let offset = scan?.offset else { return }
         let floor = Date(timeIntervalSince1970: Double(now - SyncSession.retainedSeconds))
-        let page = try await index.summaryPage(since: floor, excludingProviderVariantPrefix: "auto-review:", offset: offset, limit: 8)
+        let page = try await index.summaryPage(since: floor, excludingProviderVariantPrefix: "auto-review:", offset: offset, limit: 500)
+        let deadline = ContinuousClock.now + .milliseconds(250)
+        var attempts = 0
+        var visited = 0
         for summary in page.summaries {
             try Task.checkCancellation()
-            _ = try await publish(summary, rules: rules, now: now)
+            if let target = target(summary, rules: rules, now: now), preparation.canTrack(target.key) {
+                let revision = DeviceSyncTranscriptPreparation.Revision(summary, generation: generation)
+                let check = preparation.checked[target.key]
+                if check?.revision != revision, check.map({ $0.active <= target.active }) ?? true {
+                    // Leave the first unprocessed row for the next tick.
+                    guard attempts < 8, attempts == 0 || ContinuousClock.now < deadline else { break }
+                    attempts += 1
+                    _ = try await publish(summary, target: target, revision: revision, now: now)
+                    await Task.yield()
+                }
+            }
+            visited += 1
         }
-        let end = offset + page.summaries.count
-        prepushCursor = (generation, end < page.totalCount && end > offset ? end : -1)
+        let end = offset + visited
+        scan?.offset = visited > 0 && end < page.totalCount ? end : nil
     }
 
-    private func publish(_ row: SessionSummary, rules: DeviceSyncPreferences.ProjectRules,
-                         now: Int64, requestedUntil: Int64 = 0) async throws -> Bool {
+    private func target(_ row: SessionSummary, rules: DeviceSyncPreferences.ProjectRules,
+                        now: Int64) -> (key: SyncTranscript.Key, active: Int64)? {
         guard let id = SyncSession.sessionID(row.sessionID), rules.allowsSession(row, home: homeDirectory),
               let active = (row.lastActiveAt ?? row.createdAt).flatMap(SyncQuota.seconds),
-              (now - SyncSession.retainedSeconds...now + 300).contains(active) else { return false }
-        let key = SyncTranscript.Key(provider: row.provider, id: id)
-        if let previous = bodies[key], previous.active >= active {
+              (now - SyncSession.retainedSeconds...now + 300).contains(active) else { return nil }
+        return (.init(provider: row.provider, id: id), active)
+    }
+
+    private func publish(_ row: SessionSummary, generation: UInt64, rules: DeviceSyncPreferences.ProjectRules,
+                         now: Int64, requestedUntil: Int64) async throws -> Bool {
+        guard let target = target(row, rules: rules, now: now) else { return false }
+        return try await publish(row, target: target, revision: .init(row, generation: generation),
+                                 now: now, requestedUntil: requestedUntil)
+    }
+
+    private func publish(_ row: SessionSummary, target: (key: SyncTranscript.Key, active: Int64),
+                         revision: DeviceSyncTranscriptPreparation.Revision,
+                         now: Int64, requestedUntil: Int64 = 0) async throws -> Bool {
+        let (key, active) = target
+        if let previous = bodies[key], previous.active > active {
             bodies[key]?.pinnedUntil = max(previous.pinnedUntil, requestedUntil)
             return true
+        }
+        if let check = preparation.checked[key], check.revision == revision {
+            if let previous = bodies[key], previous.digest == check.digest {
+                bodies[key]?.pinnedUntil = max(previous.pinnedUntil, requestedUntil)
+                return true
+            }
+            if check.digest == nil, requestedUntil == 0 { return false }
         }
         let used = bodies.values.reduce(0) { $0 + $1.bytes } - (bodies[key]?.bytes ?? 0)
         let availableForEviction = bodies.filter { $0.key != key && $0.value.pinnedUntil <= now }
@@ -333,27 +388,46 @@ public actor DeviceSyncTranscriptService {
         if used >= byteBudget, requestedUntil == 0,
            availableForEviction.first.map({ $0.value.active >= active }) ?? true { return false }
 
-        let window: TranscriptWindow?
-        do { window = try await load(row) }
-        catch is CancellationError { throw CancellationError() }
-        catch { return false }
-        guard let window else { return false }
-        try Task.checkCancellation()
-        let body = SyncTranscript.Body(key: key, active: active, window: window)
-        let payload = body.wire
-        let bytes = try payload.encoded().count
-        guard bytes <= byteBudget, bytes <= SyncTranscript.maxPayloadBytes else { return false }
-        var projected = used + bytes
+        let excerpt: DeviceSyncTranscriptPreparation.Excerpt?
+        if let cached = preparation.excerpt(for: key, revision: revision) {
+            excerpt = cached
+        } else {
+            let window: TranscriptWindow?
+            do { window = try await load(row) }
+            catch is CancellationError { throw CancellationError() }
+            catch { window = nil }
+            try Task.checkCancellation()
+            guard DeviceSyncTranscriptPreparation.Revision(row, generation: revision.indexFallback) == revision else { return false }
+            excerpt = try window.flatMap {
+                try DeviceSyncTranscriptPreparation.Excerpt(SyncTranscript.Body(key: key, active: active, window: $0).wire)
+            }
+            if let excerpt { preparation.remember(excerpt, for: key, revision: revision) }
+        }
+        let check = DeviceSyncTranscriptPreparation.Check(revision: revision, active: active, digest: excerpt?.digest)
+        guard let excerpt, excerpt.bytes <= byteBudget else {
+            preparation.record(check, for: key)
+            return false
+        }
+        if let previous = bodies[key], previous.digest == excerpt.digest {
+            bodies[key]?.pinnedUntil = max(previous.pinnedUntil, requestedUntil)
+            preparation.record(check, for: key)
+            return true
+        }
+        var projected = used + excerpt.bytes
         var evictions: Set<SyncTranscript.Key> = []
         for (candidate, old) in availableForEviction where projected > byteBudget {
-            if requestedUntil == 0, old.active >= active { return false }
+            if requestedUntil == 0, old.active >= active { break }
             evictions.insert(candidate)
             projected -= old.bytes
         }
-        guard projected <= byteBudget else { return false }
+        guard projected <= byteBudget else {
+            preparation.record(check, for: key)
+            return false
+        }
         try await deleteBodies(evictions)
-        try await engine.submit(collection: SyncTranscript.collection, changes: [.init(identifier: key.identifier, payload: payload)])
-        bodies[key] = .init(active: active, bytes: bytes, pinnedUntil: requestedUntil)
+        try await engine.submit(collection: SyncTranscript.collection, changes: [.init(identifier: key.identifier, payload: excerpt.wire)])
+        bodies[key] = .init(active: active, bytes: excerpt.bytes, digest: excerpt.digest, pinnedUntil: requestedUntil)
+        preparation.record(check, for: key)
         return true
     }
 
@@ -377,17 +451,31 @@ public actor DeviceSyncTranscriptService {
                   SessionPathFence.isContained(summary.sourcePath, in: roots) else { return nil }
             let url = URL(fileURLWithPath: summary.sourcePath)
             let scratch = VibeBarLocalStore.sessionIndexScratchDirectoryURL(homeDirectory: homeDirectory)
-            let metadata = try SessionIndexingBounds.boundedRegistry(registry, scratchDirectory: scratch)
-                .adapter(for: summary.provider)?.extractMetadata(fileURL: url)
-            guard metadata?.sessionID == summary.sessionID else { return nil }
             let limit = TranscriptWindowRequest.findScanByteLimit
-            if SessionParsing.fileSize(url) > limit {
-                return try SessionIndexingBounds.readTranscriptWindow(adapter: adapter, fileURL: url,
-                    request: .init(limit: SyncTranscript.maxMessages, full: true),
-                    byteCeiling: limit, scratchDirectory: scratch)
+            guard SessionParsing.fileSize(url) <= limit
+                    || SessionIndexingBounds.headTruncatableProviders.contains(summary.provider) else { return nil }
+            if let transcript = DeviceSyncTranscriptPreparation.Revision.separateLog(for: summary) {
+                guard SessionPathFence.isContained(transcript.path, in: roots),
+                      let file = DeviceSyncTranscriptPreparation.FileStamp(transcript.path), file.bytes <= limit else { return nil }
             }
-            let read = try SessionIndexingBounds.readTranscript(adapter: adapter, fileURL: url,
+            let metadata: SessionSummary
+            switch adapter {
+            case let codex as CodexSessionAdapter: metadata = try codex.extractMetadata(fileURL: url, headByteLimit: 64 << 10)
+            case let claude as ClaudeSessionAdapter: metadata = try claude.extractMetadata(fileURL: url, headByteLimit: 64 << 10)
+            case let cowork as ClaudeCoworkSessionAdapter: metadata = try cowork.extractMetadata(fileURL: url, headByteLimit: 64 << 10)
+            default: metadata = try adapter.extractMetadata(fileURL: url)
+            }
+            guard metadata.sessionID == summary.sessionID else { return nil }
+            let read: SessionIndexingBounds.BoundedTranscript
+            if summary.provider == .codex, CodexRolloutFile.isCompressed(url) {
+                // The compressed file can be small while the decoded log is
+                // much larger than the excerpt ceiling.
+                read = try SessionIndexingBounds.readHead(adapter: adapter, fileURL: url,
+                                                          limit: limit, scratchDirectory: scratch)
+            } else {
+                read = try SessionIndexingBounds.readTranscript(adapter: adapter, fileURL: url,
                                                                 headByteLimit: limit, scratchDirectory: scratch)
+            }
             let messages = read.document.messages
             let truncated = read.isHeadTruncated || read.document.truncated
             return TranscriptWindow(messages: messages, textTruncated: Array(repeating: false, count: messages.count),

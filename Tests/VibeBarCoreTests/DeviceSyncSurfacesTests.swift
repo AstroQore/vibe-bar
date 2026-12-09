@@ -186,10 +186,11 @@ final class DeviceSyncSurfacesTests: XCTestCase {
     }
 
     private func entry(_ relation: DeviceSyncLibraryRelation, local: String? = "l", removedBy: Set<String> = [],
-                       dismissed: Bool = false, issue: DeviceSyncLibraryError? = nil, candidates: Bool = true) -> DeviceSyncLibraryEntry {
+                       dismissed: Bool = false, issue: DeviceSyncLibraryError? = nil, candidates: Bool = true,
+                       notice: DeviceSyncLibraryNotice? = nil) -> DeviceSyncLibraryEntry {
         let item = DeviceSyncLibraryItemID.skill("s")
         return DeviceSyncLibraryEntry(item: item, source: .init(id: item, relation: relation, localHash: local,
-            candidates: candidates ? [candidate(item)] : [], removedBy: removedBy, dismissed: dismissed, issue: issue),
+            candidates: candidates ? [candidate(item)] : [], removedBy: removedBy, dismissed: dismissed, issue: issue, notice: notice),
             excluded: false, names: ["peer": "Office"])
     }
 
@@ -206,7 +207,7 @@ final class DeviceSyncSurfacesTests: XCTestCase {
         XCTAssertEqual(entry(.same, removedBy: ["peer"]).chip, .removedOn(device: "Office"))
         XCTAssertEqual(entry(.remoteAhead, dismissed: true).chip, .kept)
         XCTAssertEqual(entry(.same, issue: .tooLarge).chip, .problem(.tooLarge))
-        XCTAssertEqual(entry(.localOnly, issue: .unavailable, candidates: false).chip, .notSynced,
+        XCTAssertEqual(entry(.localOnly, candidates: false, notice: .linkedSource).chip, .notSynced,
                        "linked and built-in skills are withheld on purpose")
         XCTAssertEqual(DeviceSyncLibraryEntry(item: .skill("x"), source: nil, excluded: true, names: [:]).choices, [.startSyncing])
         XCTAssertEqual(entry(.conflict).fileSummary?.isEmpty, false)
@@ -231,12 +232,30 @@ final class DeviceSyncSurfacesTests: XCTestCase {
         guard case let .keepLocal(_, hash, remotes)? = entry(.conflict).action(.keepMine) else { return XCTFail() }
         XCTAssertEqual(hash, "l")
         XCTAssertEqual(remotes, ["r"])
-        guard case .keepLocal? = entry(.remoteOnly, local: nil).action(.notNow) else { return XCTFail("not now dismisses") }
+        guard case .deferInstall? = entry(.remoteOnly, local: nil).action(.notNow) else { return XCTFail("not now dismisses") }
         guard case .keepBoth? = entry(.conflict).action(.keepBoth) else { return XCTFail() }
         guard case let .excludeSkill(name, excluded)? = entry(.same).action(.stopSyncing) else { return XCTFail() }
         XCTAssertEqual(name, "s")
         XCTAssertTrue(excluded)
         XCTAssertNil(entry(.localOnly, candidates: false).action(.keepMine), "nothing to keep against")
+    }
+
+    func testAttentionListDrivesScopeAndOverallCounts() {
+        let item = DeviceSyncLibraryItemID.skill("offered")
+        let skills = DeviceSyncLibraryScopeStatus(enabled: true, items: [
+            .init(id: .skill("link"), relation: .conflict, notice: .symbolicLink(path: "nested/link")),
+            .init(id: .skill("removed"), relation: .localOnly, removedBy: ["peer"]),
+            .init(id: item, relation: .remoteOnly, candidates: [candidate(item)], needsConfirmation: true),
+        ])
+        var presentation = member()
+        presentation.ranges[.sessions] = .init(enabled: true, lastError: .storage)
+        presentation.updateLibrary(.init(scopes: [.skills: skills]))
+        XCTAssertEqual(presentation.attentionItems.map(\.id),
+                       ["range/session/error", "library/skill/offered/new", "library/skill/removed/removed"])
+        XCTAssertEqual(presentation.attentionItems.last?.actions.first, .library(.acknowledgeRemoval(.skill("removed"), devices: ["peer"])))
+        XCTAssertEqual(DeviceSyncOverallStatus(presentation, privacyMode: false)?.kind, .attention(3))
+        XCTAssertEqual(skills.pendingCount, 2)
+        XCTAssertEqual(DeviceSyncRangeRow.rows(presentation, isSyncing: false).first { $0.range == .skills }?.state, .needsAttention(2))
     }
 
     func testSkillEntriesIncludeExcludedSkills() {

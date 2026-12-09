@@ -19,8 +19,6 @@ final class DeviceSyncLibraryLineageTests: XCTestCase {
         XCTAssertEqual(lineage.leaders([a.hash, b.hash, c.hash]), [c.hash])
         XCTAssertEqual(lineage.leaders([b.hash, c.hash, d.hash]), [c.hash, d.hash])
         XCTAssertEqual(lineage.commonBase(local: c.hash, remote: d.hash), a.hash)
-        XCTAssertTrue(lineage.prefersRemoteSetting(local: d.hash, remote: c.hash))
-        XCTAssertFalse(lineage.prefersRemoteSetting(local: d.hash, remote: b.hash))
     }
 
     func testCyclesDoNotGiveEitherPeerPrecedence() {
@@ -31,6 +29,29 @@ final class DeviceSyncLibraryLineageTests: XCTestCase {
         lineage.observe(version("a", after: b))
         XCTAssertEqual(lineage.relation(local: a.hash, remote: b.hash), .conflict)
         XCTAssertEqual(lineage.leaders([a.hash, b.hash]), [a.hash, b.hash])
+    }
+
+    func testDescendantCanFastForwardBothForksEvenIfItSkipsTheResolutionHead() throws {
+        let original = version("base")
+        let left = version("left", after: original)
+        let right = version("right", after: original)
+        let item = DeviceSyncLibraryItemID.instructions
+        var journal = SyncLibraryJournal()
+        for value in [original, left, right] { journal.lineage[item, default: .init()].observe(value) }
+        let keepLeft = journal.revision(Data("left".utf8), parents: [left.hash, right.hash], item: item)
+        let keepRight = journal.revision(Data("right".utf8), parents: [left.hash, right.hash], item: item)
+        let ordered = [keepLeft, keepRight].sorted { $0.version.hash < $1.version.hash }
+        let loser = ordered[0]
+        let winner = ordered[1]
+        journal.observe(winner, item: item)
+        let next = journal.revision(Data("edited".utf8), parents: [winner.version.hash], item: item)
+        let decoded = try XCTUnwrap(SyncLibraryRecords([SyncLibraryRecords.instructions(next)]).values[item])
+        var receiver = SyncLibraryLineage()
+        receiver.observe(loser.version)
+        receiver.observe(decoded.version)
+        XCTAssertEqual(receiver.relation(local: loser.version.hash, remote: decoded.version.hash), .remoteAhead)
+        XCTAssertEqual(receiver.relation(local: left.hash, remote: decoded.version.hash), .remoteAhead)
+        XCTAssertEqual(receiver.relation(local: right.hash, remote: decoded.version.hash), .remoteAhead)
     }
 
     private func version(_ text: String, after base: SyncLibraryVersion? = nil) -> SyncLibraryVersion {

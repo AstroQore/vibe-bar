@@ -123,16 +123,13 @@ final class DeviceSyncLibraryRelayTests: XCTestCase {
         XCTAssertEqual(conflict.relation, .conflict)
         XCTAssertEqual(conflict.candidates.first?.files?.modified, ["SKILL.md"])
         let branch = try XCTUnwrap(conflict.candidates.first?.selection)
-        try await fixture.second.library.perform(.keepLocal(item, expectedHash: conflict.localHash, remoteHashes: [branch.hash]))
-        let kept = try await fixture.second.item(item)
-        XCTAssertTrue(kept.dismissed)
-        XCTAssertEqual(try readSkill(b), "local branch")
         try await fixture.second.library.perform(.keepBoth(branch))
         try await fixture.second.library.perform(.keepBoth(branch))
         let duplicate = b.deletingLastPathComponent().appendingPathComponent(name + "-" + branch.hash.prefix(12))
         XCTAssertEqual(try readSkill(duplicate), "remote branch")
         XCTAssertEqual(try readSkill(b), "local branch")
-        try await fixture.second.library.perform(.adopt(branch, expectedLocalHash: conflict.localHash))
+        let kept = try await fixture.second.item(item)
+        try await fixture.second.library.perform(.adopt(branch, expectedLocalHash: kept.localHash))
         XCTAssertEqual(try readSkill(b), "remote branch")
 
         try FileManager.default.removeItem(at: a)
@@ -140,6 +137,10 @@ final class DeviceSyncLibraryRelayTests: XCTestCase {
         try await fixture.second.pullAndRefresh()
         let removed = try await fixture.second.item(item)
         XCTAssertEqual(removed.removedBy, [first.deviceID])
+        XCTAssertEqual(try readSkill(b), "remote branch")
+        try await fixture.second.library.perform(.acknowledgeRemoval(item, devices: removed.removedBy))
+        let acknowledged = try await fixture.second.item(item)
+        XCTAssertTrue(acknowledged.removedBy.isEmpty)
         XCTAssertEqual(try readSkill(b), "remote branch")
 
         try await fixture.first.library.perform(.preferences(.init(skills: false, instructions: true)))
@@ -283,6 +284,159 @@ final class DeviceSyncLibraryRelayTests: XCTestCase {
         let status = await fixture.second.library.status
         XCTAssertTrue(status.scopes[.skills]?.items.isEmpty == true)
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.second.home.appendingPathComponent(".agents").path))
+    }
+
+    func testKeepLocalResolvesSkillsInstructionsAndSettingsOnTheOtherDevice() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.relay.kill() }
+        try await seedFork(fixture.first, fixture.second)
+        let before = await fixture.first.library.status
+        XCTAssertEqual(before.attentionCount, 3)
+        XCTAssertEqual(before.attentionItems.map(\.problem), [.conflict, .conflict, .conflict])
+        let skill = try XCTUnwrap(before.attentionItems.first)
+        XCTAssertEqual(skill.candidates.first?.files?.modified, ["SKILL.md"])
+        XCTAssertNotNil(skill.localModifiedAt)
+        XCTAssertNotNil(skill.candidates.first?.modifiedAt)
+        let instructions = before.attentionItems.first { $0.category == .instructions }
+        XCTAssertEqual(instructions?.candidates.first?.sections.map(\.title), ["Rules"])
+        let setting = before.attentionItems.first { $0.category == .settings }
+        XCTAssertEqual(setting?.candidates.first?.setting?.local?.identifier, "en")
+        XCTAssertEqual(setting?.candidates.first?.setting?.remote.identifier, "zh-Hans")
+
+        for row in before.attentionItems {
+            guard let choice = row.actions.first, case let .library(action) = choice else {
+                return XCTFail("Missing keep-local action")
+            }
+            try await fixture.first.library.perform(action)
+        }
+        let resolved = await fixture.first.library.status
+        XCTAssertEqual(resolved.attentionCount, 0)
+        try await fixture.second.pullAndRefresh()
+        try assertForkContents(fixture.second, skill: "First", instructions: "First", language: "en")
+        let followed = await fixture.second.library.status
+        XCTAssertEqual(followed.attentionCount, 0)
+        for item in forkItems {
+            let first = try await fixture.first.item(item)
+            let second = try await fixture.second.item(item)
+            XCTAssertEqual(first.localHash, second.localHash)
+        }
+        try await fixture.first.pullAndRefresh()
+        XCTAssertEqual(try readSkill(fixture.first.home.appendingPathComponent(".agents/skills/fork")), "First")
+
+        let settings = SyncLibrarySettings(homeDirectory: fixture.first.home.path)
+        let actual = Data("actual".utf8)
+        try settings.apply(.menuBarColorBasis, content: Data("forecast".utf8), expected: SyncLibraryArchive.digest(actual))
+        try await fixture.first.library.refresh()
+        try await fixture.second.pullAndRefresh()
+        let follower = try SyncLibrarySettings(homeDirectory: fixture.second.home.path).read()
+        XCTAssertEqual(follower[.menuBarColorBasis], Data("forecast".utf8))
+    }
+
+    func testAdoptPublishesSameResolutionAndChangesOnlyTheSelectedContent() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.relay.kill() }
+        try await seedFork(fixture.first, fixture.second)
+        for item in forkItems {
+            let row = try await fixture.first.item(item)
+            let selection = try XCTUnwrap(row.candidates.first?.selection)
+            try await fixture.first.library.perform(.adopt(selection, expectedLocalHash: row.localHash))
+        }
+        try await fixture.second.pullAndRefresh()
+        for peer in [fixture.first, fixture.second] {
+            try assertForkContents(peer, skill: "Second", instructions: "Second", language: "zh-Hans")
+            let status = await peer.library.status
+            XCTAssertEqual(status.attentionCount, 0)
+        }
+        for item in forkItems {
+            let first = try await fixture.first.item(item)
+            let second = try await fixture.second.item(item)
+            XCTAssertEqual(first.localHash, second.localHash)
+        }
+    }
+
+    func testOppositeConcurrentDecisionsConvergeByRevisionWithoutFlipping() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.relay.kill() }
+        try await seedFork(fixture.first, fixture.second)
+        var winners: [DeviceSyncLibraryItemID: String] = [:]
+        for item in forkItems {
+            // Each device still has the pre-decision peer head locally.
+            for peer in [fixture.first, fixture.second] {
+                let row = try await peer.item(item)
+                try await peer.library.perform(.keepLocal(item, expectedHash: row.localHash,
+                                                          remoteHashes: Set(row.candidates.map(\.selection.hash))))
+            }
+            let first = try await fixture.first.item(item)
+            let second = try await fixture.second.item(item)
+            let left = try XCTUnwrap(first.localHash)
+            let right = try XCTUnwrap(second.localHash)
+            XCTAssertNotEqual(left, right)
+            winners[item] = max(left, right)
+        }
+        for peer in [fixture.second, fixture.first, fixture.second, fixture.first] {
+            try await peer.pullAndRefresh()
+            let status = await peer.library.status
+            XCTAssertEqual(status.attentionCount, 0)
+            for item in forkItems {
+                let row = try await peer.item(item)
+                XCTAssertEqual(row.localHash, winners[item])
+            }
+        }
+    }
+
+    func testMatchingLegacyKeepLocalDecisionIsPublishedOnUpgrade() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.relay.kill() }
+        try await seedFork(fixture.first, fixture.second)
+        let peer = fixture.first
+        let item = DeviceSyncLibraryItemID.setting(.language)
+        let conflict = try await peer.item(item)
+        let membership = await peer.engine.libraryMembership()
+        let workspace = try XCTUnwrap(membership?.workspace)
+        let data = try await peer.engine.libraryMetadata("journal-v1", workspace: workspace)
+        var journal = try JSONDecoder().decode(SyncLibraryJournal.self, from: XCTUnwrap(data))
+        journal.dismissed[item] = .init(local: SyncLibraryArchive.digest(Data("en".utf8)),
+                                       remotes: Set(conflict.candidates.map(\.selection.hash)))
+        try await peer.engine.writeLibraryMetadata(JSONEncoder().encode(journal), key: "journal-v1", workspace: workspace)
+        await peer.library.suspend()
+        try await peer.library.refresh()
+        try await fixture.second.pullAndRefresh()
+        let after = try await fixture.second.item(item)
+        XCTAssertFalse(after.isPending)
+        let remote = try SyncLibrarySettings(homeDirectory: fixture.second.home.path).read()[.language]
+        XCTAssertEqual(remote, Data("en".utf8))
+    }
+
+    private var forkItems: [DeviceSyncLibraryItemID] { [.skill("fork"), .instructions, .setting(.language)] }
+
+    private func seedFork(_ first: Peer, _ second: Peer) async throws {
+        let preferences = DeviceSyncLibraryPreferences(skills: true, instructions: true, settings: true)
+        for (peer, marker, language) in [(first, "First", "en"), (second, "Second", "zh-Hans")] {
+            try write("Base", at: peer.home.appendingPathComponent(".agents/skills/fork/SKILL.md"))
+            try write("# Rules\nBase\n", at: peer.home.appendingPathComponent(".agents/AGENTS.md"))
+            try write(#"{"language":"system","menuBarColorBasis":"actual"}"#, at: peer.home.appendingPathComponent(".vibebar/settings.json"))
+            try await peer.library.refresh(preferences: preferences)
+            try write(marker, at: peer.home.appendingPathComponent(".agents/skills/fork/SKILL.md"))
+            try write("# Rules\n" + marker + "\n", at: peer.home.appendingPathComponent(".agents/AGENTS.md"))
+            try write(#"{"language":""# + language + #"","menuBarColorBasis":"actual"}"#,
+                      at: peer.home.appendingPathComponent(".vibebar/settings.json"))
+            try await peer.library.refresh()
+        }
+        try await first.pullAndRefresh()
+        try await second.pullAndRefresh()
+        for peer in [first, second] {
+            let status = await peer.library.status
+            XCTAssertEqual(status.attentionCount, 3)
+        }
+    }
+
+    private func assertForkContents(_ peer: Peer, skill: String, instructions: String, language: String) throws {
+        XCTAssertEqual(try readSkill(peer.home.appendingPathComponent(".agents/skills/fork")), skill)
+        XCTAssertEqual(try String(contentsOf: peer.home.appendingPathComponent(".agents/AGENTS.md"), encoding: .utf8),
+                       "# Rules\n" + instructions + "\n")
+        let settings = try SyncLibrarySettings(homeDirectory: peer.home.path).read()
+        XCTAssertEqual(settings[.language], Data(language.utf8))
+        XCTAssertEqual(settings[.menuBarColorBasis], Data("actual".utf8))
     }
 
     private struct Peer {

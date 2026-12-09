@@ -128,10 +128,10 @@ public struct DeviceSyncPresentation: Sendable, Equatable {
         library = status
         for scope in DeviceSyncLibraryScope.allCases {
             let state = status.scopes[scope]
-            ranges[scope.range] = .init(enabled: preferences.library[scope], lastPublishedAt: state?.lastPublished,
+            ranges[scope.range] = .init(enabled: state?.enabled ?? preferences.library[scope], lastPublishedAt: state?.lastPublished,
                 lastReceivedAt: state?.lastReceived, records: state?.itemCount ?? 0,
                 pendingCount: state?.pendingCount ?? 0, interval: .seconds(60),
-                lastError: state?.issue.map(DeviceSyncFailure.init))
+                lastError: state?.effectiveFailure)
         }
     }
 }
