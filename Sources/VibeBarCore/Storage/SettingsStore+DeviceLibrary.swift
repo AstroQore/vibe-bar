@@ -65,6 +65,7 @@ struct SyncLibrarySettings: Sendable {
         } else {
             let defaults = AppSettings.default
             switch key {
+            case .menuBarColorBasis: raw = defaults.menuBarColorBasis.rawValue
             case .language: raw = defaults.language.rawValue
             case .displayMode: raw = defaults.displayMode.rawValue
             case .popoverDensity: raw = defaults.popoverDensity.rawValue
@@ -83,6 +84,7 @@ extension DeviceSyncLibrarySetting {
     func libraryValue(_ data: Data) -> DeviceSyncLibrarySettingValue? {
         let raw = String(decoding: data, as: UTF8.self)
         switch self {
+        case .menuBarColorBasis: return MenuBarColorBasis(rawValue: raw).map(DeviceSyncLibrarySettingValue.menuBarColorBasis)
         case .language: return AppLanguage(rawValue: raw).map(DeviceSyncLibrarySettingValue.language)
         case .displayMode: return DisplayMode(rawValue: raw).map(DeviceSyncLibrarySettingValue.displayMode)
         case .popoverDensity: return PopoverDensity(rawValue: raw).map(DeviceSyncLibrarySettingValue.popoverDensity)
@@ -95,6 +97,7 @@ extension DeviceSyncLibrarySetting {
 
     func documentValue(_ raw: String) -> Any? {
         switch libraryValue(Data(raw.utf8)) {
+        case let .menuBarColorBasis(value): value.rawValue
         case let .language(value): value.rawValue
         case let .displayMode(value): value.rawValue
         case let .popoverDensity(value): value.rawValue

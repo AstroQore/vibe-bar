@@ -133,6 +133,23 @@ resets the transcript collection. A receiving UI renders content as
 untrusted data only. MCP can page and search the compact copy. Its `full`
 option does not expand the shared excerpt into the original log.
 
+Pre-push reads candidate pages from the existing session index and does
+not start an index refresh. A finished pass does no session work until the
+index generation or sharing rules change. An in-progress pass yields
+between preparations, checks cancellation, and prepares up to eight
+candidates in a tick. It compares up to 500 summary rows per tick with
+per-session file identity, nanosecond modification time and size. Indexed
+summary information is a fallback for sources without a regular file.
+Decoded Codex prefixes are bounded even when their zstd input is small.
+
+The process remembers up to 32,768 checks and their content digests,
+including excerpts that were too large to publish. The writer store
+already holds published excerpts. Only six recently prepared excerpts are
+kept in memory for retries or a subsequent request. An explicit request
+can recompute an excerpt evicted from both stores. Turning off sharing
+clears the process cache. Writer restoration and peer indexing stream
+one body at a time.
+
 When the bounded source read reaches the end but the compact copy exceeds
 its message or text budget, retain up to 100 eligible messages and 48 KiB
 of text at each end. The optional `coverage` object carries `mode`

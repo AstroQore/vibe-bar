@@ -5,6 +5,17 @@ enum SyncLibraryArchive {
     static let limit = 8 << 20
     static let maximumEntries = 2_048
 
+    static let ignoredNames: Set<String> = [
+        ".venv", "venv", "node_modules", "__pycache__", ".git", ".ds_store",
+        ".pytest_cache", ".mypy_cache", ".ruff_cache", ".cache", ".tox", ".nox"
+    ]
+
+    static func ignores(_ name: String) -> Bool { ignoredNames.contains(name.lowercased()) }
+
+    static func ignoresPath(_ path: String) -> Bool {
+        path.split(separator: "/").contains { ignores(String($0)) }
+    }
+
     struct Entry: Equatable, Sendable {
         let path: String
         /// Nil represents an empty directory or an explicit parent.
@@ -16,6 +27,28 @@ enum SyncLibraryArchive {
             self.contents = contents
             self.executable = executable
         }
+    }
+
+    /// Legacy archives may include ignored entries and the directories
+    /// that existed only to contain them.
+    static func portableEntries(_ entries: [Entry]) -> [Entry] {
+        var ignoredParents: Set<String> = []
+        for entry in entries where ignoresPath(entry.path) {
+            var path = entry.path
+            while let slash = path.lastIndex(of: "/") {
+                path = String(path[..<slash])
+                ignoredParents.insert(path)
+            }
+        }
+        var portableParents: Set<String> = []
+        let portable = entries.reversed().filter { entry in
+            guard !ignoresPath(entry.path),
+                  entry.contents != nil || !ignoredParents.contains(entry.path) || portableParents.contains(entry.path)
+            else { return false }
+            if let slash = entry.path.lastIndex(of: "/") { portableParents.insert(String(entry.path[..<slash])) }
+            return true
+        }
+        return Array(portable.reversed())
     }
 
     static func digest(_ data: Data) -> String {

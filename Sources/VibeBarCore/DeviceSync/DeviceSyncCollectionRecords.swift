@@ -19,6 +19,23 @@ extension SyncStore {
             return try SyncRecord(SyncJSON.parse(bytes))
         }
     }
+    func transcriptPublications(owner: String, identity: SyncIdentity) throws -> [SyncTranscript.Key: DeviceSyncTranscriptService.Publication] {
+        var publications: [SyncTranscript.Key: DeviceSyncTranscriptService.Publication] = [:]
+        try db().rows("""
+            SELECT body FROM records WHERE phase=? AND collection=? AND owner=?
+            """, [.int(Phase.writer.rawValue), .text(SyncTranscript.collection), .text(owner)]) { row in
+            try Task.checkCancellation()
+            try autoreleasepool {
+                guard let bytes = row[0].bytes,
+                      let payload = try identity.decrypt(SyncRecord(SyncJSON.parse(bytes))),
+                      let key = SyncTranscript.key(payload), let active = payload["active_at"]?.number,
+                      let excerpt = try DeviceSyncTranscriptPreparation.Excerpt(payload) else { return }
+                publications[key] = .init(active: active, bytes: excerpt.bytes, digest: excerpt.digest)
+            }
+        }
+        return publications
+    }
+
 }
 
 extension DeviceSyncEngine {
@@ -26,6 +43,14 @@ extension DeviceSyncEngine {
         guard let current = context, current.configuration.phase == .member,
               current.pin?.latest?.devices[current.device]?.reads(collection) == true else { return nil }
         return current.identity.keys[.generation(collection, 1)]
+    }
+
+    func transcriptPublications() async throws -> [SyncTranscript.Key: DeviceSyncTranscriptService.Publication] {
+        try await exclusive {
+            try await flush(SyncTranscript.collection)
+            let current = try await member(writing: true)
+            return try await store.transcriptPublications(owner: current.device, identity: current.identity)
+        }
     }
 
     func publishedRecords(collection: String) async throws -> [SyncJSON] {

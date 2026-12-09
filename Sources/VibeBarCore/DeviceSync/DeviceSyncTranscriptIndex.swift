@@ -37,17 +37,16 @@ extension SyncStore {
                 try Task.checkCancellation()
                 let reset = known[owner]?.1 != head.base
                 if reset { try db.run("DELETE FROM remote_transcripts WHERE owner=?", [.text(owner)]) }
-                let rows = try db.all("""
+                try db.rows("""
                     SELECT key,payload FROM records WHERE phase=? AND collection=? AND owner=? AND head>?
                     """, [.int(Phase.visible.rawValue), .text(SyncTranscript.collection), .text(owner),
-                          .int(reset ? 0 : known[owner]?.0 ?? 0)])
-                for row in rows {
+                          .int(reset ? 0 : known[owner]?.0 ?? 0)]) { row in
                     try Task.checkCancellation()
-                    guard let key = row[0].bytes else { continue }
+                    guard let key = row[0].bytes else { return }
                     try db.run("DELETE FROM remote_transcripts WHERE owner=? AND record=?", [.text(owner), .bytes(key)])
                     guard let data = row[1].bytes, data.count <= SyncTranscript.maxPayloadBytes,
                           let payload = try? SyncJSON.parse(data), let session = SyncTranscript.key(payload),
-                          let activity = payload["active_at"]?.number, (1...32_503_680_000).contains(activity) else { continue }
+                          let activity = payload["active_at"]?.number, (1...32_503_680_000).contains(activity) else { return }
                     try db.run("INSERT OR REPLACE INTO remote_transcripts VALUES (?,?,?,?,?,?)",
                                [.text(owner), .bytes(key), .int(Int64(key.first ?? 0)), .text(session.provider.rawValue), .text(session.id), .int(activity)])
                 }

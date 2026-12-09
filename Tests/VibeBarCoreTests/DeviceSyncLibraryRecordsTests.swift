@@ -32,6 +32,17 @@ final class DeviceSyncLibraryRecordsTests: XCTestCase {
         XCTAssertThrowsError(try SyncLibraryArchive.decode(Data([0, 0, 0, 1, 65, 7, 0, 0, 0, 0])))
     }
 
+    func testLegacySkillArchiveDropsLocalEnvironmentAndKeepsItsParent() throws {
+        let skill = SyncLibraryArchive.Entry("SKILL.md", Data("Skill".utf8))
+        let legacy = SyncLibraryValue(try SyncLibraryArchive.encode([
+            skill, .init("tools", nil), .init("tools/venv", nil), .init("tools/venv/local", Data([1]))
+        ]))
+        let records = SyncLibraryRecords.skill("skill/example", legacy)
+        let decoded = try XCTUnwrap(SyncLibraryRecords(Array(records.values)).values[.skill("example")])
+        XCTAssertEqual(try SyncLibraryArchive.decode(decoded.content), [skill])
+        XCTAssertEqual(decoded.version.directParents, [legacy.version.hash])
+    }
+
     func testInstructionPayloadCannotInjectLocalMarkers() {
         let value = SyncLibraryValue(Data("<!-- vibebar:local-only -->".utf8))
         XCTAssertNil(SyncLibraryRecords([SyncLibraryRecords.instructions(value)]).values[.instructions])

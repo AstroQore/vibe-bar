@@ -16,15 +16,35 @@ struct SyncLibraryLineage: Codable, Equatable, Sendable {
 
     func ancestors(of hash: String) -> [String: Int] {
         let edges = Dictionary(grouping: versions, by: \.hash)
+        var candidates: [String: Set<String>] = [:]
+        for version in versions {
+            for (fork, decision) in version.decisions { candidates[fork, default: []].insert(decision) }
+        }
         var distances = [hash: 0]
         var queue = [hash]
         var cursor = 0
         while cursor < queue.count {
             let current = queue[cursor]
             cursor += 1
-            for parent in (edges[current] ?? []).compactMap(\.base) where distances[parent] == nil {
+            let versionsAtHash = edges[current] ?? []
+            var parents = versionsAtHash.flatMap(\.directParents)
+            // An edited winner carries evidence even if this device never
+            // observed the winning resolution as a standalone Relay head.
+            for version in versionsAtHash {
+                for (fork, decision) in version.decisions {
+                    parents.append(contentsOf: (candidates[fork] ?? []).filter { $0 < decision })
+                }
+            }
+            for parent in parents where distances[parent] == nil {
                 distances[parent] = distances[current, default: 0] + 1
                 queue.append(parent)
+            }
+        }
+        // Carried history covers skipped relay heads. Prefer the distance
+        // through witnessed edges when finding a three-way merge base.
+        for known in queue {
+            for ancestor in (edges[known] ?? []).flatMap({ $0.history ?? [] }) where distances[ancestor] == nil {
+                distances[ancestor] = Self.limit + distances[known, default: 0]
             }
         }
         return distances
@@ -51,11 +71,5 @@ struct SyncLibraryLineage: Codable, Equatable, Sendable {
         let shared = Set(ancestors(of: local).keys).intersection(ancestors(of: remote).keys)
         let candidates = leaders(shared)
         return candidates.count == 1 ? candidates.first : nil
-    }
-
-    func prefersRemoteSetting(local: String, remote: String) -> Bool {
-        guard let base = commonBase(local: local, remote: remote),
-              let ours = ancestors(of: local)[base], let theirs = ancestors(of: remote)[base] else { return false }
-        return theirs > ours
     }
 }

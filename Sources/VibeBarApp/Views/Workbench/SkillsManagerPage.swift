@@ -545,6 +545,7 @@ struct SkillsManagerPage: View {
     }
 
     private var countSummary: String {
+        guard model.hasLoadedInventory else { return L10n.Status.Indicator.loading }
         let total = model.skills.count + model.discoveredShared.count
         let shown = model.filteredSkills.count + model.filteredSharedDiscoveries.count
         var parts = [
@@ -594,7 +595,10 @@ struct SkillsManagerPage: View {
     private func skillList(provided: [AgentProvidedItem]) -> some View {
         let list = model.list
         let shownProvided = ProvidedSkillRows.matching(provided, query: model.searchText)
-        if model.skills.isEmpty && model.discoveredShared.isEmpty
+        if !model.hasLoadedInventory && provided.isEmpty {
+            ProgressView(L10n.Status.Indicator.loading)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if model.skills.isEmpty && model.discoveredShared.isEmpty
             && (!model.showsBuiltIn || model.builtIns.isEmpty) && provided.isEmpty {
             emptyCard
         } else {

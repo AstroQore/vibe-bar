@@ -1222,6 +1222,108 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         await second.stop()
     }
 
+    func testTranscriptPrepush500LogsChecksOnlyFiveChangedLogs() async throws {
+        actor Reads {
+            var files = 0
+            var bytes = 0
+
+            func load(_ row: SessionSummary) throws -> TranscriptWindow? {
+                let data = try Data(contentsOf: URL(fileURLWithPath: row.sourcePath))
+                files += 1
+                bytes += data.count
+                let lines = data.split(separator: 0x0A)
+                let text = String(decoding: lines.last ?? Data(), as: UTF8.self)
+                return TranscriptWindow(messages: [.init(seq: 0, role: .user, text: text, timestamp: nil)],
+                    textTruncated: [false], textBytes: [text.utf8.count], totalMessageCount: 1,
+                    nextFrom: nil, reasons: [], bytesRead: Int64(data.count), fileBytes: Int64(data.count))
+            }
+
+            func take() -> (files: Int, bytes: Int) {
+                defer { files = 0; bytes = 0 }
+                return (files, bytes)
+            }
+        }
+
+        let root = try temporaryRoot()
+        let relay = try LocalDeviceSyncRelay(root: root)
+        try relay.start()
+        defer { relay.kill() }
+        let device = engine(root, "first", vault: DeviceSyncTestVault())
+        let draft = try await device.prepareBootstrap()
+        let credential = try await relay.provision(draft)
+        try await device.bootstrap(draft, credential: credential, origin: relay.origin, recoverySaved: true)
+        try await device.ensureCollections(["transcript", "request"])
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let index = try SessionIndexStore(url: root.appendingPathComponent("benchmark-sessions.sqlite3"))
+        let measurement = Reads()
+        let load: DeviceSyncTranscriptService.Loader = { try await measurement.load($0) }
+        // Every excerpt exceeds this tiny publication budget. This exercises
+        // the old reparse path for a session whose body never entered the writer.
+        let service = DeviceSyncTranscriptService(engine: device, homeDirectory: root.path,
+                                                  byteBudget: 64, clock: { now }, load: load)
+        let policy = DeviceSyncPreferences(shareTranscripts: true, prepushTranscripts: true)
+        let sample = Data(String(repeating: "{\"text\":\"" + String(repeating: "x", count: 246) + "\"}\n", count: 4_096).utf8)
+        for number in 0..<500 {
+            let path = root.appendingPathComponent("log-\(number).jsonl")
+            try sample.write(to: path)
+            _ = try await index.upsertSession(.init(provider: .codex, sessionID: "session-\(number)",
+                lastActiveAt: now.addingTimeInterval(-Double(number)), sourcePath: path.path))
+        }
+        var warmTicks = 0
+        repeat {
+            try await service.synchronize(index: index, generation: 1, preferences: policy)
+            warmTicks += 1
+            if warmTicks >= 100 { return XCTFail("Backfill never finished") }
+        } while await service.hasPendingPublication()
+        let warm = await measurement.take()
+        XCTAssertEqual(warm.files, 500)
+        XCTAssertEqual(warm.bytes, 500 * sample.count)
+
+        let changed = sample + Data("{\"text\":\"edited\"}\n".utf8)
+        for number in 0..<5 {
+            try changed.write(to: root.appendingPathComponent("log-\(number).jsonl"))
+        }
+        let timer = ContinuousClock()
+        let floor = now.addingTimeInterval(-Double(SyncSession.retainedSeconds))
+        func legacyCycle(_ offset: Int) async throws -> Int {
+            let page = try await index.summaryPage(since: floor, excludingProviderVariantPrefix: "auto-review:",
+                                                   offset: offset, limit: 8)
+            for row in page.summaries {
+                if let window = try await load(row) {
+                    let active = try XCTUnwrap(row.lastActiveAt.flatMap(SyncQuota.seconds))
+                    let body = SyncTranscript.Body(key: .init(provider: row.provider, id: row.sessionID),
+                                                   active: active, window: window)
+                    XCTAssertGreaterThan(try body.wire.encoded().count, 64)
+                }
+            }
+            return offset + page.summaries.count
+        }
+        let legacyStart = timer.now
+        var offset = try await legacyCycle(0)
+        let legacyCycleTime = legacyStart.duration(to: timer.now)
+        let legacyTick = await measurement.take()
+        XCTAssertEqual(legacyTick.files, 8)
+        while offset < 500 { offset = try await legacyCycle(offset) }
+        let legacyPassTime = legacyStart.duration(to: timer.now)
+        let legacyRest = await measurement.take()
+
+        let start = timer.now
+        try await service.synchronize(index: index, generation: 2, preferences: policy)
+        let elapsed = start.duration(to: timer.now)
+        let incremental = await measurement.take()
+        XCTAssertEqual(incremental.files, 5)
+        XCTAssertEqual(incremental.bytes, 5 * changed.count)
+
+        let idleStart = timer.now
+        try await service.synchronize(index: index, generation: 2, preferences: policy)
+        let idleTime = idleStart.duration(to: timer.now)
+        let idle = await measurement.take()
+        XCTAssertEqual(idle.bytes, 0)
+        XCTAssertEqual(idle.files, 0)
+        print("Transcript prepush 500/5: legacy tick \(legacyCycleTime), \(legacyTick.bytes) bytes; legacy pass \(legacyPassTime), \(legacyTick.bytes + legacyRest.bytes) bytes; revised tick \(elapsed), \(incremental.bytes) bytes; idle \(idleTime), \(idle.bytes) bytes")
+        await device.stop()
+    }
+
     func testUsageIncrementalPublicationBenchmark100kThroughLoopbackRelay() async throws {
         guard ProcessInfo.processInfo.environment["VIBEBAR_SYNC_USAGE_BENCHMARK"] == "1" else {
             throw XCTSkip("Set VIBEBAR_SYNC_USAGE_BENCHMARK=1 to run the 100,000-event benchmark")
