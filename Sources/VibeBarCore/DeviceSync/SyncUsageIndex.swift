@@ -75,8 +75,21 @@ extension SyncStore {
         CREATE TEMP TABLE IF NOT EXISTS usage_local_stage (id TEXT PRIMARY KEY, tool TEXT NOT NULL, ts INTEGER NOT NULL) WITHOUT ROWID;
         """
 
+    /// Raise when the index learns a record kind or a field it used to skip.
+    static let usageIndexFormat: Int64 = 2
+
     static func prepareUsageIndex(_ db: SyncDatabase) throws {
         try db.exec(usageIndexSchema)
+        // A build that reads more record kinds than the one before it must
+        // read every other device's usage again: the per-owner head says how
+        // far the old build got, not what it understood. Local rows stay.
+        try db.exec("CREATE TABLE IF NOT EXISTS usage_index_format (version INTEGER PRIMARY KEY) WITHOUT ROWID")
+        if try db.all("SELECT 1 FROM usage_index_format WHERE version=?", [.int(usageIndexFormat)]).isEmpty {
+            try db.transaction {
+                try db.exec("DELETE FROM usage_index_heads; DELETE FROM usage_index_format;")
+                try db.run("INSERT INTO usage_index_format VALUES (?)", [.int(usageIndexFormat)])
+            }
+        }
         if try !db.all("PRAGMA table_info(usage_remote_events)").contains(where: { $0[1].text == "source_day" }) {
             try db.transaction {
                 try db.exec("""
