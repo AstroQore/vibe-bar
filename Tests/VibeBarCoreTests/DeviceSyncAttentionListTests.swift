@@ -28,11 +28,12 @@ final class DeviceSyncAttentionListTests: XCTestCase {
         let skills = DeviceSyncLibraryScopeStatus(enabled: true, items: [
             .init(id: .skill("linked"), relation: .conflict, notice: .symbolicLink(path: "scripts/run")),
             .init(id: conflict, relation: .conflict, localHash: "l",
-                  candidates: [candidate(conflict, files: .init(added: ["a.md"], modified: ["SKILL.md"]))],
-                  localModifiedAt: modified),
+                  candidates: [candidate(conflict, files: .init(added: ["a.md"], removed: ["b.md"], modified: ["SKILL.md"]))],
+                  localModifiedAt: modified, unrelatedDeviceIDs: ["peer"]),
             .init(id: offered, relation: .remoteOnly, candidates: [candidate(offered), candidate(offered, device: "other")],
                   needsConfirmation: true),
-            .init(id: .skill("gone"), relation: .localOnly, removedBy: ["peer"]),
+            .init(id: .skill("gone"), relation: .localOnly, localHash: "l", removedBy: ["peer"]),
+            .init(id: .skill("absent"), relation: .same, removedBy: ["peer"]),
         ])
         let instructions = DeviceSyncLibraryScopeStatus(enabled: true, items: [
             .init(id: .instructions, relation: .conflict, localHash: "l", candidates: [candidate(.instructions, sections: [
@@ -60,6 +61,7 @@ final class DeviceSyncAttentionListTests: XCTestCase {
                        "the list holds exactly what the badge counts")
         let ids = groups.flatMap(\.rows).map(\.id)
         XCTAssertFalse(ids.contains { $0.contains("linked") }, "a symbolic-link notice is not pending")
+        XCTAssertFalse(ids.contains { $0.contains("absent") }, "a removal without a local copy is not pending")
         XCTAssertEqual(Set(ids).count, ids.count)
         XCTAssertTrue(DeviceSyncAttentionGroup.groups([], names: names).isEmpty, "nothing pending, no list")
     }
@@ -81,8 +83,12 @@ final class DeviceSyncAttentionListTests: XCTestCase {
         XCTAssertEqual(skill.place, .skill("review"))
         XCTAssertEqual(skill.versions.map(\.device), [L10n.Settings.DeviceSync.thisMac, "Office"])
         let theirs = try XCTUnwrap(skill.versions.last?.detail)
-        XCTAssertTrue(theirs.contains(L10n.Settings.DeviceSync.Library.Files.added(count: 1)), theirs)
-        XCTAssertTrue(theirs.contains(L10n.Settings.DeviceSync.Library.Files.changed(count: 1)), theirs)
+        let counts = [L10n.Settings.DeviceSync.Library.Files.different(count: 1),
+                      L10n.Settings.DeviceSync.Library.Files.notOnThisMac(count: 1),
+                      L10n.Settings.DeviceSync.Library.Files.onlyOnThisMac(count: 1)]
+        XCTAssertTrue(theirs.contains(L10n.Settings.DeviceSync.Library.Files.relativeToThisMac(
+            summary: counts.joined(separator: L10n.Settings.DeviceSync.Library.Files.separator))), theirs)
+        XCTAssertEqual(skill.problem, L10n.Settings.DeviceSync.Attention.Problem.neverMatched(devices: "Office"))
         XCTAssertTrue(skill.choices.allSatisfy { !$0.isProminent }, "a conflict has no default side")
         XCTAssertTrue(skill.choices.contains { $0.title == DeviceSyncLibraryChoice.keepMine.title })
         XCTAssertEqual(skill.libraryItem, .skill("review"))
@@ -95,8 +101,14 @@ final class DeviceSyncAttentionListTests: XCTestCase {
         XCTAssertEqual(offered.choices.first?.isProminent, true)
 
         let removed = try row("library/skill/gone/removed")
-        XCTAssertEqual(removed.choices.first?.title, L10n.Settings.DeviceSync.Library.Choice.acknowledgeRemoval)
-        XCTAssertEqual(removed.choices.first?.action, .library(.acknowledgeRemoval(.skill("gone"), devices: ["peer"])))
+        XCTAssertEqual(removed.choices.map(\.title), [DeviceSyncLibraryChoice.removeLocal.title,
+            DeviceSyncLibraryChoice.keepLocalCopy.title, DeviceSyncLibraryChoice.stopSyncing.title])
+        XCTAssertEqual(removed.choices.map(\.action), [
+            .library(.removeLocal(.skill("gone"), expectedLocalHash: "l", devices: ["peer"])),
+            .library(.acknowledgeRemoval(.skill("gone"), devices: ["peer"])),
+            .library(.excludeSkill("gone", true)),
+        ])
+        XCTAssertEqual(removed.choices.map(\.isProminent), [true, false, false])
 
         let instructions = try row("library/instructions/conflict")
         XCTAssertEqual(instructions.place, .instructions)
@@ -128,5 +140,12 @@ final class DeviceSyncAttentionListTests: XCTestCase {
         XCTAssertEqual(DeviceSyncLibraryNotice.symbolicLink(path: "scripts/run").explanation,
                        L10n.Settings.DeviceSync.Library.Notice.symbolicLink(path: "scripts/run"))
         XCTAssertNil(DeviceSyncLibraryNotice.linkedSource.explanation)
+    }
+
+    func testMixedConflictHistoriesUseNeutralWording() {
+        let row = DeviceSyncAttentionRow(.init(id: "mixed", destination: .library(.skill("review")),
+            problem: .conflict, deviceIDs: ["peer", "other"], unrelatedDeviceIDs: ["other"]), names: names)
+        XCTAssertEqual(row.problem, L10n.Settings.DeviceSync.Attention.Problem.differentCopies(
+            devices: DeviceSyncAttentionRow.list(["Office", "Studio"])))
     }
 }

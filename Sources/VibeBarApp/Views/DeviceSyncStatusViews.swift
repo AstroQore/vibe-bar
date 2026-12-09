@@ -286,6 +286,7 @@ struct DeviceSyncSettingsListCard: View {
                         Spacer(minLength: 8)
                         if let entry {
                             DeviceSyncStateChip(label: entry.chip.label, tone: entry.chip.tone, fontSize: 10.5)
+                                .help(entry.conflictExplanation ?? entry.chip.label)
                             if entry.choices.contains(.useTheirs), entry.chip.isPending {
                                 Button(L10n.Settings.DeviceSync.Library.Choice.useTheirs) {
                                     model.decide(entry, .useTheirs)

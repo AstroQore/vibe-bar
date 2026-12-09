@@ -532,17 +532,19 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         prior?.cancel()
         transcriptLoop = Task { [weak self] in
             await prior?.value
-            while !Task.isCancelled {
+            guard !Task.isCancelled else { return }
+            for await event in await transcripts.synchronizationEvents() {
+                guard !Task.isCancelled else { return }
                 guard let self, !privacyMode, !stopped else { return }
                 let (index, generation) = localSessionIndex()
                 do {
-                    try await transcripts.synchronize(index: index, generation: generation, preferences: presentation.preferences)
+                    try await transcripts.synchronize(index: index, generation: generation,
+                                                       preferences: presentation.preferences, event: event)
                     rangeErrors[.transcripts] = nil
                 } catch is CancellationError { return }
                 catch {
                     rangeErrors[.transcripts] = DeviceSyncFailure(error)
                 }
-                try? await Task.sleep(for: .seconds(2))
             }
         }
     }

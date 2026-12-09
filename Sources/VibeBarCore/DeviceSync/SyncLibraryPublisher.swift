@@ -62,6 +62,7 @@ struct SyncLibraryPublisher {
         excluded: Set<String>,
         blocked: Set<DeviceSyncLibraryItemID>,
         unavailable: Set<DeviceSyncLibraryScope>,
+        acceptedRemovals: Set<String>,
         membership: DeviceSyncEngine.LibraryMembership
     ) async throws -> Set<DeviceSyncLibraryScope> {
         let current = try await engine.libraryWriterRecords(membership)
@@ -95,7 +96,8 @@ struct SyncLibraryPublisher {
             parts[name, default: []].append(id)
         }
         let recordIDs = Set(current.keys)
-        for name in active.union(published).union(parts.keys).sorted() where !enabled.skills || !unavailable.contains(.skills) {
+        let skillNames = active.union(published).union(parts.keys).union(acceptedRemovals)
+        for name in skillNames.sorted() where !enabled.skills || !unavailable.contains(.skills) {
             try Task.checkCancellation()
             let item = DeviceSyncLibraryItemID.skill(name)
             let id = item.identifier
@@ -125,7 +127,7 @@ struct SyncLibraryPublisher {
             } else {
                 let removeRecord = !enabled.skills || excluded.contains(name) || blocked.contains(item)
                 let marker = removeRecord ? nil : SyncLibraryRecords.record(id, kind: "skill", fields: ["removed": .bool(true)])
-                if old != nil, old != marker {
+                if old != marker, old != nil || acceptedRemovals.contains(name) {
                     try await append([SyncMutation(identifier: id, payload: marker)])
                     changes.insert(.skills)
                 }

@@ -34,6 +34,7 @@ public struct DeviceSyncAttentionItem: Identifiable, Equatable, Sendable {
     public let deviceIDs: [String]
     public let localDeviceID: String?
     public let localModifiedAt: Date?
+    public let unrelatedDeviceIDs: Set<String>
     /// File changes relative to this Mac, both setting values, and
     /// instruction section conflicts are attached to their peer selections.
     public let candidates: [DeviceSyncLibraryCandidate]
@@ -50,7 +51,8 @@ public struct DeviceSyncAttentionItem: Identifiable, Equatable, Sendable {
 
     public init(id: String, destination: DeviceSyncAttentionDestination, problem: Problem,
                 deviceIDs: [String] = [], localDeviceID: String? = nil, localModifiedAt: Date? = nil,
-                candidates: [DeviceSyncLibraryCandidate] = [], actions: [DeviceSyncAttentionAction] = []) {
+                candidates: [DeviceSyncLibraryCandidate] = [], actions: [DeviceSyncAttentionAction] = [],
+                unrelatedDeviceIDs: Set<String> = []) {
         self.id = id
         self.destination = destination
         self.problem = problem
@@ -59,11 +61,13 @@ public struct DeviceSyncAttentionItem: Identifiable, Equatable, Sendable {
         self.localModifiedAt = localModifiedAt
         self.candidates = candidates
         self.actions = actions
+        self.unrelatedDeviceIDs = unrelatedDeviceIDs
     }
 
     func identifyingLocalDevice(_ device: String?) -> Self {
         .init(id: id, destination: destination, problem: problem, deviceIDs: deviceIDs,
-              localDeviceID: device, localModifiedAt: localModifiedAt, candidates: candidates, actions: actions)
+              localDeviceID: device, localModifiedAt: localModifiedAt, candidates: candidates, actions: actions,
+              unrelatedDeviceIDs: unrelatedDeviceIDs)
     }
 
     static func rangeError(_ range: DeviceSyncRange, _ failure: DeviceSyncFailure) -> Self {
@@ -84,16 +88,17 @@ extension DeviceSyncLibraryItem {
         func row(_ suffix: String, _ problem: DeviceSyncAttentionItem.Problem, peers: Set<String>,
                  actions: [DeviceSyncAttentionAction], summaries: [DeviceSyncLibraryCandidate]) -> DeviceSyncAttentionItem {
             .init(id: "library/\(id.identifier)/\(suffix)", destination: .library(id), problem: problem,
-                  deviceIDs: peers.sorted(), localModifiedAt: localModifiedAt, candidates: summaries, actions: actions)
+                  deviceIDs: peers.sorted(), localModifiedAt: localModifiedAt, candidates: summaries, actions: actions,
+                  unrelatedDeviceIDs: problem == .conflict ? unrelatedDeviceIDs : [])
         }
 
         if let issue {
             return [row("error", .itemError(issue), peers: peers, actions: [.retrySync] + stop, summaries: candidates)]
         }
         var result: [DeviceSyncAttentionItem] = []
-        if !removedBy.isEmpty {
+        if let removalActions {
             result.append(row("removed", .removed, peers: removedBy,
-                              actions: [.library(.acknowledgeRemoval(id, devices: removedBy))] + stop, summaries: []))
+                              actions: [.library(removalActions.remove), .library(removalActions.keep)] + stop, summaries: []))
         }
         guard !dismissed else { return result }
         if needsConfirmation {

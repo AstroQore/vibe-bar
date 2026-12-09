@@ -143,6 +143,7 @@ public struct DeviceSyncLibraryItem: Equatable, Sendable, Identifiable {
     public let localHash: String?
     public let candidates: [DeviceSyncLibraryCandidate]
     public let removedBy: Set<String>
+    public let unrelatedDeviceIDs: Set<String>
     public let localModifiedAt: Date?
     public let notice: DeviceSyncLibraryNotice?
     public let needsUpdateDecision: Bool
@@ -153,12 +154,14 @@ public struct DeviceSyncLibraryItem: Equatable, Sendable, Identifiable {
     public init(id: DeviceSyncLibraryItemID, relation: DeviceSyncLibraryRelation, localHash: String? = nil,
                 candidates: [DeviceSyncLibraryCandidate] = [], removedBy: Set<String> = [],
                 needsConfirmation: Bool = false, dismissed: Bool = false, issue: DeviceSyncLibraryError? = nil,
-                localModifiedAt: Date? = nil, notice: DeviceSyncLibraryNotice? = nil, needsUpdateDecision: Bool = false) {
+                localModifiedAt: Date? = nil, notice: DeviceSyncLibraryNotice? = nil, needsUpdateDecision: Bool = false,
+                unrelatedDeviceIDs: Set<String> = []) {
         self.id = id
         self.relation = relation
         self.localHash = localHash
         self.candidates = candidates
         self.removedBy = removedBy
+        self.unrelatedDeviceIDs = unrelatedDeviceIDs
         self.needsConfirmation = needsConfirmation
         self.dismissed = dismissed
         self.issue = issue
@@ -169,6 +172,12 @@ public struct DeviceSyncLibraryItem: Equatable, Sendable, Identifiable {
 
     public var isPending: Bool {
         !attentionItems.isEmpty
+    }
+
+    var removalActions: (remove: DeviceSyncLibraryAction, keep: DeviceSyncLibraryAction)? {
+        guard case .skill = id, let localHash, !removedBy.isEmpty, issue == nil, notice == nil else { return nil }
+        return (.removeLocal(id, expectedLocalHash: localHash, devices: removedBy),
+                .acknowledgeRemoval(id, devices: removedBy))
     }
 }
 
@@ -250,6 +259,7 @@ public enum DeviceSyncLibraryAction: Equatable, Sendable {
     case keepBoth(DeviceSyncLibrarySelection)
     case deferInstall(DeviceSyncLibraryItemID, remoteHashes: Set<String>)
     case acknowledgeRemoval(DeviceSyncLibraryItemID, devices: Set<String>)
+    case removeLocal(DeviceSyncLibraryItemID, expectedLocalHash: String, devices: Set<String>)
     case resolveInstructions(DeviceSyncLibrarySelection, expectedLocalHash: String?, choices: [String: DeviceSyncLibrarySectionChoice])
     case undo(UUID)
     case excludeSkill(String, Bool)

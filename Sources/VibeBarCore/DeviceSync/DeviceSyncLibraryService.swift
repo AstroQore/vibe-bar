@@ -20,6 +20,7 @@ public actor DeviceSyncLibraryService: DeviceSyncLibraryControlling {
         let leaders: Set<String>
         let relation: DeviceSyncLibraryRelation
         let removedBy: Set<String>
+        let unrelatedDeviceIDs: Set<String>
         let issue: DeviceSyncLibraryError?
         let dismissed: Bool
         let notice: DeviceSyncLibraryNotice?
@@ -226,8 +227,10 @@ public actor DeviceSyncLibraryService: DeviceSyncLibraryControlling {
         guard !suspended else { return }
         let published = try await SyncLibraryPublisher(engine: engine).reconcile(
             local: local.values, enabled: preferences, excluded: journal.excluded,
-            blocked: Set(local.issues.keys).union(local.notices.keys), unavailable: Set(local.scopeIssues.keys), membership: member
+            blocked: Set(local.issues.keys).union(local.notices.keys), unavailable: Set(local.scopeIssues.keys),
+            acceptedRemovals: journal.skillRemovalsToPublish ?? [], membership: member
         )
+        if local.scopeIssues[.skills] == nil || !preferences.skills { journal.skillRemovalsToPublish = nil }
         for scope in published { journal.lastPublish[scope] = clock() }
         try await saveJournal()
         render(comparisons, scopeIssues: local.scopeIssues)
@@ -347,8 +350,12 @@ public actor DeviceSyncLibraryService: DeviceSyncLibraryControlling {
                 if !remaining.isEmpty { journal.acknowledgedRemovals?[item] = remaining }
             }
         }
+        for (item, devices) in removals where local.values[item] == nil && local.issues[item] == nil
+            && local.notices[item] == nil && local.scopeIssues[item.scope] == nil {
+            journal.acknowledgeRemoval(item, devices: devices)
+        }
         let all = Set(local.values.keys).union(local.issues.keys).union(local.notices.keys)
-            .union(candidates.keys).union(removals.keys)
+            .union(candidates.keys)
         return all.sorted { $0.identifier < $1.identifier }.map { item in
             let ours = local.values[item]
             let theirs = candidates[item] ?? []
@@ -369,8 +376,18 @@ public actor DeviceSyncLibraryService: DeviceSyncLibraryControlling {
                 return $0.local == current && !hashes.isEmpty && hashes.isSubset(of: $0.remotes)
             } ?? false
             let removedBy = (removals[item] ?? []).subtracting(journal.acknowledgedRemovals?[item] ?? [])
+            let unrelatedDeviceIDs: Set<String>
+            if relation == .conflict, let ours {
+                let ancestors = Set(lineage.ancestors(of: ours.version.hash).keys)
+                unrelatedDeviceIDs = Set(theirs.filter {
+                    ancestors.isDisjoint(with: lineage.ancestors(of: $0.value.version.hash).keys)
+                }.map(\.device))
+            } else {
+                unrelatedDeviceIDs = []
+            }
             return Comparison(item: item, local: ours, peers: theirs, leaders: leaders, relation: relation,
-                              removedBy: removedBy, issue: local.issues[item] ?? local.scopeIssues[item.scope],
+                              removedBy: removedBy, unrelatedDeviceIDs: unrelatedDeviceIDs,
+                              issue: local.issues[item] ?? local.scopeIssues[item.scope],
                               dismissed: dismissed, notice: local.notices[item])
         }
     }
@@ -425,7 +442,8 @@ public actor DeviceSyncLibraryService: DeviceSyncLibraryControlling {
                     localHash: comparison.local?.version.hash, candidates: candidates, removedBy: comparison.removedBy,
                     needsConfirmation: requiresConfirmation, dismissed: comparison.dismissed,
                     issue: scopeIssues[scope] == nil ? comparison.issue : nil, localModifiedAt: comparison.local?.modifiedAt,
-                    notice: comparison.notice, needsUpdateDecision: needsUpdateDecision)
+                    notice: comparison.notice, needsUpdateDecision: needsUpdateDecision,
+                    unrelatedDeviceIDs: comparison.unrelatedDeviceIDs)
             }
             return (scope, DeviceSyncLibraryScopeStatus(enabled: preferences[scope],
                 lastPublished: journal.lastPublish[scope], lastReceived: journal.lastReceive[scope], items: rows, issue: scopeIssues[scope],

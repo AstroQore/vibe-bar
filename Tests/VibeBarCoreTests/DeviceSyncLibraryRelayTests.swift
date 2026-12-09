@@ -121,6 +121,7 @@ final class DeviceSyncLibraryRelayTests: XCTestCase {
         try await fixture.second.pullAndRefresh()
         let conflict = try await fixture.second.item(item)
         XCTAssertEqual(conflict.relation, .conflict)
+        XCTAssertTrue(conflict.unrelatedDeviceIDs.isEmpty)
         XCTAssertEqual(conflict.candidates.first?.files?.modified, ["SKILL.md"])
         let branch = try XCTUnwrap(conflict.candidates.first?.selection)
         try await fixture.second.library.perform(.keepBoth(branch))
@@ -149,6 +150,112 @@ final class DeviceSyncLibraryRelayTests: XCTestCase {
         XCTAssertTrue(cleared.removedBy.isEmpty)
         let visible = try await fixture.second.engine.visibleRecords(owner: first.deviceID, collection: "library")
         XCTAssertFalse(visible.contains { $0["id"]?.text?.hasPrefix("skill/") == true })
+    }
+
+    func testAcceptingSkillRemovalBacksUpAndPublishesWithoutRemovingAnythingOnThePeer() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.relay.kill() }
+        let item = DeviceSyncLibraryItemID.skill("example")
+        let first = fixture.first
+        let second = fixture.second
+        let firstDirectory = first.home.appendingPathComponent(".agents/skills/example")
+        let secondDirectory = second.home.appendingPathComponent(".agents/skills/example")
+        let firstMember = await first.engine.libraryMembership()
+        let secondMember = await second.engine.libraryMembership()
+        let firstID = try XCTUnwrap(firstMember?.owner)
+        let secondID = try XCTUnwrap(secondMember?.owner)
+        try await second.library.refresh()
+        let skills = await second.library.skills
+        let original = try SyncLibraryArchive.encode([.init("SKILL.md", Data("Local copy".utf8))])
+        _ = try await skills.applyLibrarySkill("example", content: original, expected: nil,
+                                               defaultApps: [.codex], syncMethod: .copy)
+        let projection = SkillAppCatalog.skillsDirectory(for: .codex, homeDirectory: second.home.path)
+            .appendingPathComponent("example")
+        XCTAssertEqual(try readSkill(projection), "Local copy")
+        try write("Old peer copy", at: firstDirectory.appendingPathComponent("SKILL.md"))
+        try await first.library.refresh()
+        try FileManager.default.removeItem(at: firstDirectory)
+        try await first.library.refresh()
+        try await second.engine.pull()
+
+        // This local copy has never published a head of its own.
+        let hash = SyncLibraryArchive.digest(original)
+        let remove = DeviceSyncLibraryAction.removeLocal(item, expectedLocalHash: hash, devices: [firstID])
+        func assertChanged(_ action: DeviceSyncLibraryAction) async throws {
+            do {
+                try await second.library.perform(action)
+                XCTFail("A stale or ineligible removal was accepted")
+            } catch DeviceSyncLibraryError.changed {}
+        }
+        try await assertChanged(.removeLocal(item, expectedLocalHash: hash, devices: [secondID]))
+        try await assertChanged(.removeLocal(item, expectedLocalHash: hash, devices: []))
+        try await assertChanged(.removeLocal(item, expectedLocalHash: "stale", devices: [firstID]))
+        try await assertChanged(.removeLocal(.instructions, expectedLocalHash: hash, devices: [firstID]))
+        let link = secondDirectory.appendingPathComponent("linked")
+        let outside = second.home.appendingPathComponent("external")
+        try Data("External data".utf8).write(to: outside)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: outside)
+        try await assertChanged(remove)
+        try FileManager.default.removeItem(at: link)
+        let skillFile = secondDirectory.appendingPathComponent("SKILL.md")
+        try FileManager.default.removeItem(at: skillFile)
+        try await assertChanged(remove)
+        try write("Local copy", at: skillFile)
+        let projectionRoot = projection.deletingLastPathComponent()
+        let externalProjections = second.home.appendingPathComponent("external-projections")
+        try FileManager.default.moveItem(at: projectionRoot, to: externalProjections)
+        try FileManager.default.createSymbolicLink(at: projectionRoot, withDestinationURL: externalProjections)
+        do {
+            try await second.library.perform(remove)
+            XCTFail("A symbolic link above an app projection was accepted")
+        } catch DeviceSyncLibraryError.unavailable {}
+        XCTAssertEqual(try readSkill(externalProjections.appendingPathComponent("example")), "Local copy")
+        try FileManager.default.removeItem(at: projectionRoot)
+        try FileManager.default.moveItem(at: externalProjections, to: projectionRoot)
+        XCTAssertEqual(try String(contentsOf: outside, encoding: .utf8), "External data")
+        XCTAssertEqual(try readSkill(secondDirectory), "Local copy")
+
+        try await second.library.perform(remove)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: secondDirectory.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: projection.path))
+        let secondStatus = await second.library.status
+        XCTAssertEqual(secondStatus.attentionCount, 0)
+        try await assertChanged(remove)
+        try await first.pullAndRefresh()
+        let firstStatus = await first.library.status
+        XCTAssertEqual(firstStatus.attentionCount, 0)
+        XCTAssertTrue(firstStatus.scopes[.skills]?.items.isEmpty == true)
+        let acknowledged = await first.library.journal.acknowledgedRemovals?[item]
+        XCTAssertEqual(acknowledged, [secondID])
+        let records = try await first.engine.visibleRecords(owner: secondID, collection: SyncLibraryRecords.collection)
+        XCTAssertTrue(SyncLibraryRecords(records).removed.contains("example"))
+
+        let backup = try XCTUnwrap(skills.listBackups().first { $0.skill?.directory == "example" })
+        XCTAssertEqual(try readSkill(backup.url.appendingPathComponent("skill")), "Local copy")
+        _ = try await skills.restoreBackup(backup.url)
+        XCTAssertEqual(try readSkill(secondDirectory), "Local copy")
+    }
+
+    func testIndependentSkillHistoriesIdentifyThePeerWithoutACommonAncestor() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.relay.kill() }
+        let first = fixture.first
+        let second = fixture.second
+        let item = DeviceSyncLibraryItemID.skill("example")
+        let firstFile = first.home.appendingPathComponent(".agents/skills/example/SKILL.md")
+        let secondFile = second.home.appendingPathComponent(".agents/skills/example/SKILL.md")
+        try write("Unchanged local copy", at: firstFile)
+        try await first.library.refresh()
+        for revision in 0...8 {
+            try write("Independent revision \(revision)", at: secondFile)
+            try await second.library.refresh()
+        }
+        try await first.pullAndRefresh()
+        let conflict = try await first.item(item)
+        XCTAssertEqual(conflict.relation, .conflict)
+        XCTAssertEqual(conflict.unrelatedDeviceIDs, Set(conflict.candidates.map(\.selection.deviceID)))
+        XCTAssertEqual(conflict.unrelatedDeviceIDs.count, 1)
+        XCTAssertEqual(try String(contentsOf: firstFile, encoding: .utf8), "Unchanged local copy")
     }
 
     func testInstructionMergeConflictAndSettingsUndoOnLoopbackRelay() async throws {

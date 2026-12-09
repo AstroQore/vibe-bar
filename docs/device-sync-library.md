@@ -18,7 +18,7 @@ padded RFC 4648 base64.
 | --- | --- | --- |
 | `skill/<name>` | `skill` | Revision fields, `size` in archive bytes, `parts` (number of chunks), and optional `modified_at` (UTC epoch seconds of the newest shared file). |
 | `skill/<name>/part/<hash>/<index>` | `skill_part` | `data`, with a zero-based decimal index in the identifier. |
-| `skill/<name>` | `skill` | `removed: true` in place of the manifest fields. A reader displays the removal and leaves its own files intact. |
+| `skill/<name>` | `skill` | `removed: true` in place of the manifest fields. A reader with an eligible local copy offers a removal decision. |
 | `instructions` | `instructions` | Revision fields and `text` (UTF-8 bytes). |
 | `settings` | `settings` | `values`, keyed by the allowlisted setting. Each entry contains `value` and revision fields. |
 
@@ -154,6 +154,14 @@ destinations and actions, and carry their local and peer device IDs.
 Candidates attach per-peer file-level skill changes and modification
 dates, both typed setting values, or instruction section conflicts.
 Informational skill notices stay on the library item and do not create an
-attention row. Acknowledging a removal leaves the local files intact.
+attention row. This Mac acknowledges a remote removal automatically when
+inventory confirms the skill is already absent. With an eligible local
+copy, the person can remove it here too, keep the local copy, or stop
+syncing the skill. Only the explicit remove action invokes the normal
+Skills uninstall, which backs up the skill before removing it and its
+managed projections. The removal then publishes this Mac's marker.
+Restore a removed skill from **Skills → Backups** and enable its app
+projections as needed. Conflict rows distinguish copies with no known
+shared ancestor and describe peer file differences relative to this Mac.
 `DeviceSyncLibraryStatus` and `DeviceSyncLibraryPreview` accept synthetic
 rows for UI work and testing.

@@ -637,6 +637,10 @@ public actor SkillsService {
     @discardableResult
     public func uninstall(_ id: SkillID) async throws -> UninstallResult {
         guard let skill = await store.skill(with: id) else { throw SkillError.notInstalled(id) }
+        return try await uninstall(skill)
+    }
+
+    func uninstall(_ skill: Skill) async throws -> UninstallResult {
         if let receipt = skill.linkReceipt {
             return try await unlinkLinkedSkill(skill, receipt: receipt)
         }
@@ -674,7 +678,7 @@ public actor SkillsService {
             )
         }
         try removeFromSSOT(skill.directory)
-        try await store.remove(id: id)
+        try await store.remove(id: skill.id)
         return UninstallResult(backupURL: backupURL, removedByApp: removedByApp)
     }
 

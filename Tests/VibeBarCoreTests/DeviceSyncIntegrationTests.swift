@@ -1239,6 +1239,70 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         await second.stop()
     }
 
+    func testUncachedTranscriptWakesBothLoopsWithoutWaitingForIdleMaintenance() async throws {
+        let root = try temporaryRoot()
+        let relay = try LocalDeviceSyncRelay(root: root)
+        try relay.start()
+        defer { relay.kill() }
+        let first = engine(root, "first", vault: DeviceSyncTestVault())
+        let second = engine(root, "second", vault: DeviceSyncTestVault())
+        let draft = try await first.prepareBootstrap()
+        let credential = try await relay.provision(draft)
+        try await first.bootstrap(draft, credential: credential, origin: relay.origin, recoverySaved: true)
+        let code = try await first.announcePairing()
+        let check = try await second.join(code: code, name: "Second")
+        let secondID = try await first.approvePairing(code: code, matchingCheck: check)
+        try await second.completeJoin()
+        try await first.ensureCollections([SyncTranscript.collection, SyncTranscript.requestCollection])
+        _ = try await first.start()
+        _ = try await second.start()
+
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let index = try SessionIndexStore(url: root.appendingPathComponent("transcript-wakeup.sqlite3"))
+        let source = SessionSummary(provider: .codex, sessionID: "example", lastActiveAt: now,
+                                    sourcePath: "/Users/example/session.jsonl")
+        _ = try await index.upsertSession(source)
+        let read = DeviceSyncTranscriptService(engine: first, homeDirectory: "/Users/example", clock: { now })
+        let share = DeviceSyncTranscriptService(engine: second, homeDirectory: "/Users/example", clock: { now }, load: { _ in
+            let text = "Example transcript"
+            return TranscriptWindow(messages: [.init(seq: 0, role: .user, text: text, timestamp: nil)],
+                textTruncated: [false], textBytes: [text.utf8.count], totalMessageCount: 1,
+                nextFrom: nil, reasons: [], bytesRead: Int64(text.utf8.count), fileBytes: Int64(text.utf8.count))
+        })
+        func startLoop(_ service: DeviceSyncTranscriptService, index: SessionIndexStore?,
+                       preferences: DeviceSyncPreferences) async throws -> Task<Void, Error> {
+            let ready = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
+            let task = Task {
+                defer { ready.continuation.finish() }
+                for await event in await service.synchronizationEvents(idleInterval: .seconds(60)) {
+                    try await service.synchronize(index: index, generation: 1, preferences: preferences, event: event)
+                    ready.continuation.yield(())
+                }
+            }
+            var iterator = ready.stream.makeAsyncIterator()
+            if await iterator.next() == nil { try await task.value }
+            return task
+        }
+        let reader = try await startLoop(read, index: nil, preferences: .default)
+        defer { reader.cancel() }
+        let responder = try await startLoop(share, index: index, preferences: .init(shareTranscripts: true))
+        defer { responder.cancel() }
+        let before = try await first.visibleRecords(owner: secondID, collection: SyncTranscript.collection)
+        XCTAssertTrue(before.isEmpty)
+        let start = ContinuousClock.now
+        let result = await read.remoteTranscript(sessionID: source.sessionID, device: secondID, waitUpTo: .seconds(4))
+        let elapsed = start.duration(to: .now)
+        reader.cancel()
+        responder.cancel()
+        _ = await reader.result
+        _ = await responder.result
+        await first.stop()
+        await second.stop()
+        guard case let .available(body) = result else { return XCTFail("No transcript arrived within the on-demand wait") }
+        XCTAssertEqual(body.messages.map(\.text), ["Example transcript"])
+        print("Uncached loopback transcript: \(elapsed)")
+    }
+
     func testTranscriptPrepush500LogsChecksOnlyFiveChangedLogs() async throws {
         actor Reads {
             var files = 0

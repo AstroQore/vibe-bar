@@ -205,6 +205,16 @@ final class DeviceSyncSurfacesTests: XCTestCase {
         XCTAssertEqual(entry(.remoteOnly, local: nil).chip, .onlyOn(device: "Office"))
         XCTAssertEqual(entry(.remoteOnly, local: nil).choices, [.install, .notNow])
         XCTAssertEqual(entry(.same, removedBy: ["peer"]).chip, .removedOn(device: "Office"))
+        let removed = entry(.localOnly, removedBy: ["peer"], candidates: false)
+        XCTAssertEqual(removed.choices, [.removeLocal, .keepLocalCopy, .stopSyncing])
+        XCTAssertEqual(removed.action(.removeLocal), .removeLocal(.skill("s"), expectedLocalHash: "l", devices: ["peer"]))
+        XCTAssertEqual(removed.action(.keepLocalCopy), .acknowledgeRemoval(.skill("s"), devices: ["peer"]))
+        XCTAssertEqual(entry(.same, local: nil, removedBy: ["peer"], candidates: false).chip, .inSync)
+        XCTAssertEqual(entry(.conflict).conflictExplanation, L10n.Settings.DeviceSync.Library.Explain.conflict(device: "Office"))
+        let skill = DeviceSyncLibraryItemID.skill("s")
+        let unrelated = DeviceSyncLibraryEntry(item: skill, source: .init(id: skill, relation: .conflict, localHash: "l",
+            candidates: [candidate(skill)], unrelatedDeviceIDs: ["peer"]), excluded: false, names: ["peer": "Office"])
+        XCTAssertEqual(unrelated.conflictExplanation, L10n.Settings.DeviceSync.Attention.Problem.neverMatched(devices: "Office"))
         XCTAssertEqual(entry(.remoteAhead, dismissed: true).chip, .kept)
         XCTAssertEqual(entry(.same, issue: .tooLarge).chip, .problem(.tooLarge))
         XCTAssertEqual(entry(.localOnly, candidates: false, notice: .linkedSource).chip, .notSynced,
@@ -244,7 +254,7 @@ final class DeviceSyncSurfacesTests: XCTestCase {
         let item = DeviceSyncLibraryItemID.skill("offered")
         let skills = DeviceSyncLibraryScopeStatus(enabled: true, items: [
             .init(id: .skill("link"), relation: .conflict, notice: .symbolicLink(path: "nested/link")),
-            .init(id: .skill("removed"), relation: .localOnly, removedBy: ["peer"]),
+            .init(id: .skill("removed"), relation: .localOnly, localHash: "l", removedBy: ["peer"]),
             .init(id: item, relation: .remoteOnly, candidates: [candidate(item)], needsConfirmation: true),
         ])
         var presentation = member()
@@ -252,7 +262,8 @@ final class DeviceSyncSurfacesTests: XCTestCase {
         presentation.updateLibrary(.init(scopes: [.skills: skills]))
         XCTAssertEqual(presentation.attentionItems.map(\.id),
                        ["range/session/error", "library/skill/offered/new", "library/skill/removed/removed"])
-        XCTAssertEqual(presentation.attentionItems.last?.actions.first, .library(.acknowledgeRemoval(.skill("removed"), devices: ["peer"])))
+        XCTAssertEqual(presentation.attentionItems.last?.actions.first,
+                       .library(.removeLocal(.skill("removed"), expectedLocalHash: "l", devices: ["peer"])))
         XCTAssertEqual(DeviceSyncOverallStatus(presentation, privacyMode: false)?.kind, .attention(3))
         XCTAssertEqual(skills.pendingCount, 2)
         XCTAssertEqual(DeviceSyncRangeRow.rows(presentation, isSyncing: false).first { $0.range == .skills }?.state, .needsAttention(2))

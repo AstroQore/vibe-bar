@@ -14,15 +14,15 @@ import XCTest
 /// drifting apart.
 final class ResetKindRealDataTests: XCTestCase {
     func testClassifyTheDevelopersOwnHistory() async throws {
+        try XCTSkipIf(
+            ProcessInfo.processInfo.environment["VIBEBAR_CLASSIFY_REAL_HISTORY"] == nil,
+            "set VIBEBAR_CLASSIFY_REAL_HISTORY to run"
+        )
         let home = URL(fileURLWithPath: NSHomeDirectory())
         let timeline = home.appendingPathComponent(".vibebar/fill_timeline.sqlite3")
         guard FileManager.default.fileExists(atPath: timeline.path) else {
             throw XCTSkip("no fill timeline on this machine")
         }
-        try XCTSkipIf(
-            ProcessInfo.processInfo.environment["VIBEBAR_CLASSIFY_REAL_HISTORY"] == nil,
-            "set VIBEBAR_CLASSIFY_REAL_HISTORY to run"
-        )
 
         let scratch = FileManager.default.temporaryDirectory
             .appendingPathComponent("vibebar-reset-kind-\(UUID().uuidString)", isDirectory: true)

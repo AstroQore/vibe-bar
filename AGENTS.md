@@ -798,7 +798,11 @@ diffs, Markdown conflict sections, actions, and an injectable preview.
 Skills, global instructions and settings are separately opt-in.
 Existing groups add `library` and `quota-forecast` in the same roster update
 as other missing collections. A disabled scope deletes this device's published records.
-Skill removals are visible markers and leave peer copies intact.
+Skill removals publish markers. A Mac that already lacks the skill
+acknowledges them automatically. A Mac with an eligible copy offers a
+decision. Only an explicit choice to remove this Mac's copy invokes the
+normal Skills uninstall, which takes a backup and then publishes this
+Mac's removal marker.
 [The library payload contract](docs/device-sync-library.md) specifies
 archive bounds, version ancestry, and the settings allowlist.
 

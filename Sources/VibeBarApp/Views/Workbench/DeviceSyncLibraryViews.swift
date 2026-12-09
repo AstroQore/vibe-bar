@@ -138,7 +138,7 @@ struct DeviceSyncSkillSheet: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if let files = entry.candidate?.files, entry.chip.isPending {
+            if let files = entry.candidate?.files, entry.chip.isPending, !entry.choices.contains(.removeLocal) {
                 DeviceSyncFileDiffList(files: files, summary: entry.fileSummary)
             }
             if case let .problem(error) = entry.chip {
@@ -152,8 +152,8 @@ struct DeviceSyncSkillSheet: View {
                     .keyboardShortcut(.cancelAction)
                 if model.libraryBusy != nil { ProgressView().controlSize(.small) }
                 Spacer()
-                // The leading choice sits last, where the default button goes.
-                ForEach(entry.choices.reversed(), id: \.self) { choice in
+                // Keep removal choices in the same order as the pending list.
+                ForEach(entry.choices.contains(.removeLocal) ? entry.choices : Array(entry.choices.reversed()), id: \.self) { choice in
                     if choice == entry.choices.first {
                         Button(choice.title) { model.decide(entry, choice) }
                             .buttonStyle(.borderedProminent)
@@ -176,9 +176,9 @@ struct DeviceSyncSkillSheet: View {
         case .shared: return L10n.Settings.DeviceSync.Library.Explain.shared
         case .newerHere: return L10n.Settings.DeviceSync.Library.Explain.newerHere
         case .update: return L10n.Settings.DeviceSync.Library.Explain.update(device: device)
-        case .conflict: return L10n.Settings.DeviceSync.Library.Explain.conflict(device: device)
+        case .conflict: return entry.conflictExplanation ?? entry.chip.label
         case .onlyOn: return L10n.Settings.DeviceSync.Library.Explain.onlyOn(device: device)
-        case let .removedOn(remover): return L10n.Settings.DeviceSync.Library.Explain.removedOn(device: remover)
+        case let .removedOn(remover): return L10n.Settings.DeviceSync.Attention.Problem.removed(devices: remover)
         case .kept: return L10n.Settings.DeviceSync.Library.Explain.kept
         case .notSynced: return L10n.Settings.DeviceSync.Library.Explain.notSynced
         case .problem: return L10n.Settings.DeviceSync.Library.Explain.problem
@@ -186,7 +186,7 @@ struct DeviceSyncSkillSheet: View {
     }
 }
 
-/// Which files a version from another device adds, changes or removes.
+/// Which files differ in another device's version.
 struct DeviceSyncFileDiffList: View {
     let files: DeviceSyncLibraryFileDiff
     let summary: String?
@@ -367,13 +367,19 @@ struct DeviceSyncSectionResolver: View {
                                                                       choices: candidate.sectionChoices))
     }
 
-    private var device: String { entry.deviceName ?? "" }
+    private var device: String {
+        let id = candidate.selection.deviceID
+        return model.devices.first(where: { $0.id == id })?.name
+            ?? L10n.Settings.DeviceSync.unnamedDevice(id: String(id.prefix(4)).uppercased())
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(L10n.Settings.DeviceSync.Library.Instructions.resolveTitle)
                 .font(.headline)
-            Text(L10n.Settings.DeviceSync.Library.Instructions.resolveDetail(device: device))
+            Text(entry.unrelatedDeviceIDs.contains(candidate.selection.deviceID)
+                 ? L10n.Settings.DeviceSync.Library.Instructions.resolveUnrelatedDetail(device: device)
+                 : L10n.Settings.DeviceSync.Library.Instructions.resolveDetail(device: device))
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

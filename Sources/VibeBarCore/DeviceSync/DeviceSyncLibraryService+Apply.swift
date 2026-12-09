@@ -72,9 +72,21 @@ extension DeviceSyncLibraryService {
             try await saveJournal()
         case let .acknowledgeRemoval(item, devices):
             guard let comparison = comparisons.first(where: { $0.item == item }),
+                  comparison.local != nil, comparison.issue == nil, comparison.notice == nil,
                   !devices.isEmpty, comparison.removedBy == devices else { throw DeviceSyncLibraryError.changed }
-            journal.acknowledgedRemovals?[item, default: []].formUnion(devices)
-            if journal.acknowledgedRemovals == nil { journal.acknowledgedRemovals = [item: devices] }
+            journal.acknowledgeRemoval(item, devices: devices)
+            try await saveJournal()
+        case let .removeLocal(item, expectedLocalHash, devices):
+            guard preferences.skills, case let .skill(name) = item,
+                  let comparison = comparisons.first(where: { $0.item == item }),
+                  let local = comparison.local, local.version.hash == expectedLocalHash,
+                  comparison.issue == nil, comparison.notice == nil,
+                  !devices.isEmpty, comparison.removedBy == devices else { throw DeviceSyncLibraryError.changed }
+            try Task.checkCancellation()
+            guard !suspended else { throw DeviceSyncLibraryError.changed }
+            try await skills.removeLibrarySkill(name, expected: SyncLibraryArchive.digest(local.content))
+            journal.acknowledgeRemoval(item, devices: devices)
+            journal.skillRemovalsToPublish = (journal.skillRemovalsToPublish ?? []).union([name])
             try await saveJournal()
         case let .confirmInstall(selection):
             guard case let .skill(name) = selection.item else { throw DeviceSyncLibraryError.invalidContent }

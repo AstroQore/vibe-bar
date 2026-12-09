@@ -174,6 +174,10 @@ only resolves when the transcript itself has arrived. The requester
 tombstones consumed or expired requests, and the responder tombstones
 expired replies. Blocking calls wait at most 20 seconds and reuse the
 same outstanding request until it resolves or expires.
+Queuing a request and applying a verified feed revision for either
+`request` or `transcript` wake the local transcript sync loop. The loop
+handles requests before background maintenance and speculative prepush.
+The periodic pass covers retries, expiry and local index changes.
 
 ## `usage`
 

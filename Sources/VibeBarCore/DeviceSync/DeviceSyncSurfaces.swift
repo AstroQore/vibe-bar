@@ -527,7 +527,7 @@ public enum DeviceSyncLibraryChip: Sendable, Equatable {
 
 /// One thing the person can do about a library item.
 public enum DeviceSyncLibraryChoice: Sendable, Equatable, Hashable {
-    case install, useTheirs, keepMine, keepBoth, stopSyncing, startSyncing, notNow
+    case install, useTheirs, keepMine, keepBoth, removeLocal, keepLocalCopy, stopSyncing, startSyncing, notNow
 
     public var title: String {
         switch self {
@@ -535,7 +535,9 @@ public enum DeviceSyncLibraryChoice: Sendable, Equatable, Hashable {
         case .useTheirs: L10n.Settings.DeviceSync.Library.Choice.useTheirs
         case .keepMine: L10n.Settings.DeviceSync.Library.Choice.keepMine
         case .keepBoth: L10n.Workbench.Skills.Tidy.keepBoth
-        case .stopSyncing: L10n.Settings.DeviceSync.Library.Choice.stopSyncing
+        case .removeLocal: L10n.Settings.DeviceSync.Library.Choice.removeLocal
+        case .keepLocalCopy: L10n.Settings.DeviceSync.Library.Choice.keepLocalCopy
+        case .stopSyncing: L10n.Settings.DeviceSync.Range.Off.confirm
         case .startSyncing: L10n.Settings.DeviceSync.Library.Choice.startSyncing
         case .notNow: L10n.Settings.DeviceSync.Library.Choice.notNow
         }
@@ -555,6 +557,10 @@ public struct DeviceSyncLibraryEntry: Sendable, Equatable, Identifiable {
     public let remoteHashes: Set<String>
     public let notice: DeviceSyncLibraryNotice?
     public let localModifiedAt: Date?
+    public let conflictExplanation: String?
+    public let unrelatedDeviceIDs: Set<String>
+    private let removeLocalAction: DeviceSyncLibraryAction?
+    private let keepLocalCopyAction: DeviceSyncLibraryAction?
 
     public var id: DeviceSyncLibraryItemID { item }
 
@@ -565,13 +571,27 @@ public struct DeviceSyncLibraryEntry: Sendable, Equatable, Identifiable {
         localHash = source?.localHash
         notice = source?.notice
         localModifiedAt = source?.localModifiedAt
+        unrelatedDeviceIDs = source?.unrelatedDeviceIDs ?? []
         remoteHashes = Set(source?.candidates.map(\.selection.hash) ?? [])
         let candidate = source?.candidates.first(where: \.isLeading) ?? source?.candidates.first
         self.candidate = candidate
         let name = candidate.map { names[$0.selection.deviceID] ?? Self.unnamed($0.selection.deviceID) }
         deviceName = name
-        let isSkill: Bool
-        if case .skill = item { isSkill = true } else { isSkill = false }
+        let isSkill = item.scope == .skills
+        let removalActions = excluded ? nil : source?.removalActions
+        removeLocalAction = removalActions?.remove
+        keepLocalCopyAction = removalActions?.keep
+        if !excluded, source?.relation == .conflict, let candidate, let name {
+            if unrelatedDeviceIDs.contains(candidate.selection.deviceID) {
+                conflictExplanation = L10n.Settings.DeviceSync.Attention.Problem.neverMatched(devices: name)
+            } else if isSkill {
+                conflictExplanation = L10n.Settings.DeviceSync.Library.Explain.conflict(device: name)
+            } else {
+                conflictExplanation = nil
+            }
+        } else {
+            conflictExplanation = nil
+        }
         guard let source, !excluded else {
             chip = .notSynced
             choices = excluded ? [.startSyncing] : []
@@ -587,9 +607,9 @@ public struct DeviceSyncLibraryEntry: Sendable, Equatable, Identifiable {
             choices = isSkill ? [.stopSyncing] : []
             return
         }
-        if let remover = source.removedBy.sorted().first {
+        if removalActions != nil, let remover = source.removedBy.sorted().first {
             chip = .removedOn(device: names[remover] ?? Self.unnamed(remover))
-            choices = isSkill ? [.stopSyncing] : []
+            choices = [.removeLocal, .keepLocalCopy, .stopSyncing]
             return
         }
         if source.dismissed {
@@ -638,13 +658,17 @@ public struct DeviceSyncLibraryEntry: Sendable, Equatable, Identifiable {
             return remoteHashes.isEmpty ? nil : .deferInstall(item, remoteHashes: remoteHashes)
         case .keepBoth:
             return candidate.map { .keepBoth($0.selection) }
+        case .removeLocal:
+            return removeLocalAction
+        case .keepLocalCopy:
+            return keepLocalCopyAction
         case .stopSyncing, .startSyncing:
             guard case let .skill(name) = item else { return nil }
             return .excludeSkill(name, choice == .stopSyncing)
         }
     }
 
-    /// "2 files added, 1 changed" for a skill that differs.
+    /// File differences in the peer's version relative to this Mac.
     public var fileSummary: String? { candidate?.files?.summary }
 
     /// Every entry of one scope, keyed for the page that lists them.

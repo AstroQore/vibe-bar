@@ -137,8 +137,20 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     private var lastHeartbeat: Duration?
     private var pendingCollectionChanges: Set<String> = []
     private var collectionRevisions: [String: UInt64] = [:]
+    private var collectionObservers: [UUID: (names: Set<String>, continuation: AsyncStream<Void>.Continuation)] = [:]
 
     func collectionRevision(_ name: String) -> UInt64 { collectionRevisions[name, default: 0] }
+
+    func collectionChanges(in names: Set<String>) -> AsyncStream<Void> {
+        let id = UUID()
+        let (stream, continuation) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
+        collectionObservers[id] = (names, continuation)
+        continuation.onTermination = { [weak self] _ in Task { await self?.removeCollectionObserver(id) } }
+        return stream
+    }
+
+    private func removeCollectionObserver(_ id: UUID) { collectionObservers[id] = nil }
+
     public private(set) var snapshot = SyncDeviceSnapshot(local: .notConfigured)
 
     public init(homeDirectory: String = RealHomeDirectory.path) {
@@ -693,6 +705,9 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 pendingCollectionChanges.formUnion(try await store.rereadUnreadable(
                     local: current.device, decode: { [identity = current.identity] in try identity.decrypt($0) }))
                 for name in pendingCollectionChanges { collectionRevisions[name, default: 0] &+= 1 }
+                for observer in collectionObservers.values where !observer.names.isDisjoint(with: pendingCollectionChanges) {
+                    observer.continuation.yield(())
+                }
                 pendingCollectionChanges.removeAll(keepingCapacity: true)
                 // A durable page can finish applying as the Mac sleeps or
                 // the route changes. It cannot begin the new connection's

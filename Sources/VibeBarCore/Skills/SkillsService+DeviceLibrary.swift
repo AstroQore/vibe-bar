@@ -1,6 +1,28 @@
 import Foundation
 
 extension SkillsService {
+    func removeLibrarySkill(_ name: String, expected: String) async throws {
+        try SyncLibraryArchive.validateName(name)
+        let registry = await store.snapshot().skills.filter { $0.directory == name }
+        guard !tidyMutationInProgress, registry.count <= 1, registry.first?.isLinked != true,
+              registry.first?.companion == nil, !CompanionSkillCatalog.directoryNames.contains(name),
+              try engine.libraryArchive(name).map({ SyncLibraryArchive.digest($0.data) }) == expected else {
+            throw DeviceSyncLibraryError.changed
+        }
+        do {
+            try SkillFileSystem.validateExistingDirectoryAncestors(
+                backups.rootDirectory.appendingPathComponent(name), homeDirectory: homeDirectory)
+            for app in SkillAppTarget.allCases where app.supportsProjection {
+                try SkillFileSystem.validateExistingDirectoryAncestors(
+                    engine.destination(for: name, app: app), homeDirectory: homeDirectory)
+            }
+        } catch {
+            throw DeviceSyncLibraryError.unavailable
+        }
+        try Task.checkCancellation()
+        _ = try await uninstall(registry.first ?? makeLocalSkill(directoryName: name))
+    }
+
     struct LibraryInventory {
         var contents: [String: SyncLibraryValue] = [:]
         var notices: [String: DeviceSyncLibraryNotice] = [:]

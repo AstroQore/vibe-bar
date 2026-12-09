@@ -38,11 +38,17 @@ struct SyncLibraryJournal: Codable, Equatable, Sendable {
     var instructionResolution: InstructionResolution?
     var dismissed: [DeviceSyncLibraryItemID: Dismissal] = [:]
     var acknowledgedRemovals: [DeviceSyncLibraryItemID: Set<String>]?
+    var skillRemovalsToPublish: Set<String>?
     var lastPublish: [DeviceSyncLibraryScope: Date] = [:]
     var lastReceive: [DeviceSyncLibraryScope: Date] = [:]
     var receipts: [Receipt] = []
     var pending: Pending?
     var paused: [DeviceSyncLibraryItemID: Pending] = [:]
+
+    mutating func acknowledgeRemoval(_ item: DeviceSyncLibraryItemID, devices: Set<String>) {
+        if acknowledgedRemovals == nil { acknowledgedRemovals = [:] }
+        acknowledgedRemovals?[item, default: []].formUnion(devices)
+    }
 
     struct InstructionResolution: Codable, Equatable, Sendable {
         let device: String

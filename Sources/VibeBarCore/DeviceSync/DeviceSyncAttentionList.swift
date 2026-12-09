@@ -79,7 +79,14 @@ public struct DeviceSyncAttentionRow: Sendable, Equatable, Identifiable {
         let list = Self.list(devices)
         switch item.problem {
         case .newSkill: problem = L10n.Settings.DeviceSync.Attention.Problem.newSkill(devices: list)
-        case .conflict: problem = L10n.Settings.DeviceSync.Attention.Problem.conflict(devices: list)
+        case .conflict:
+            if item.unrelatedDeviceIDs.isEmpty {
+                problem = L10n.Settings.DeviceSync.Attention.Problem.conflict(devices: list)
+            } else if Set(item.deviceIDs).isSubset(of: item.unrelatedDeviceIDs) {
+                problem = L10n.Settings.DeviceSync.Attention.Problem.neverMatched(devices: list)
+            } else {
+                problem = L10n.Settings.DeviceSync.Attention.Problem.differentCopies(devices: list)
+            }
         case .removed: problem = L10n.Settings.DeviceSync.Attention.Problem.removed(devices: list)
         case .updateAvailable: problem = L10n.Settings.DeviceSync.Attention.Problem.update(devices: list)
         case let .itemError(error): problem = error.message
@@ -117,7 +124,14 @@ public struct DeviceSyncAttentionRow: Sendable, Equatable, Identifiable {
                 ?? L10n.Settings.DeviceSync.Library.Instructions.untitled
             if !titles.contains(title) { titles.append(title) }
         }
-        sections = titles.isEmpty ? nil : L10n.Settings.DeviceSync.Attention.sections(titles: Self.list(titles))
+        if titles.isEmpty {
+            sections = nil
+        } else {
+            let list = Self.list(titles)
+            sections = item.unrelatedDeviceIDs.isEmpty
+                ? L10n.Settings.DeviceSync.Attention.sections(titles: list)
+                : L10n.Settings.DeviceSync.Attention.differentSections(titles: list)
+        }
 
         let byDevice = Set(item.candidates.map(\.selection.deviceID)).count > 1
         let conflict = item.problem == .conflict
@@ -156,7 +170,8 @@ public struct DeviceSyncAttentionRow: Sendable, Equatable, Identifiable {
             case let .keepBoth(selection): return from(DeviceSyncLibraryChoice.keepBoth.title, selection)
             case .keepLocal: return DeviceSyncLibraryChoice.keepMine.title
             case .deferInstall: return DeviceSyncLibraryChoice.notNow.title
-            case .acknowledgeRemoval: return L10n.Settings.DeviceSync.Library.Choice.acknowledgeRemoval
+            case .removeLocal: return DeviceSyncLibraryChoice.removeLocal.title
+            case .acknowledgeRemoval: return DeviceSyncLibraryChoice.keepLocalCopy.title
             case let .excludeSkill(_, excluded):
                 return excluded ? DeviceSyncLibraryChoice.stopSyncing.title : DeviceSyncLibraryChoice.startSyncing.title
             case .resolveInstructions, .undo, .preferences: return nil
@@ -193,13 +208,15 @@ public struct DeviceSyncAttentionRow: Sendable, Equatable, Identifiable {
 }
 
 public extension DeviceSyncLibraryFileDiff {
-    /// "2 files added, 1 changed" for a version that differs.
+    /// Describes the peer's files relative to this Mac.
     var summary: String? {
         var parts: [String] = []
-        if !added.isEmpty { parts.append(L10n.Settings.DeviceSync.Library.Files.added(count: added.count)) }
-        if !modified.isEmpty { parts.append(L10n.Settings.DeviceSync.Library.Files.changed(count: modified.count)) }
-        if !removed.isEmpty { parts.append(L10n.Settings.DeviceSync.Library.Files.removed(count: removed.count)) }
-        return parts.isEmpty ? nil : parts.joined(separator: L10n.Settings.DeviceSync.Library.Files.separator)
+        if !modified.isEmpty { parts.append(L10n.Settings.DeviceSync.Library.Files.different(count: modified.count)) }
+        if !added.isEmpty { parts.append(L10n.Settings.DeviceSync.Library.Files.notOnThisMac(count: added.count)) }
+        if !removed.isEmpty { parts.append(L10n.Settings.DeviceSync.Library.Files.onlyOnThisMac(count: removed.count)) }
+        guard !parts.isEmpty else { return nil }
+        return L10n.Settings.DeviceSync.Library.Files.relativeToThisMac(
+            summary: parts.joined(separator: L10n.Settings.DeviceSync.Library.Files.separator))
     }
 }
 
