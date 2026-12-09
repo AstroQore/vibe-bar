@@ -283,6 +283,64 @@ public actor SyncStore {
 
     func cursor() throws -> String { try metadata("cursor")?.text ?? "0" }
 
+    /// Bump when this build starts reading a payload an earlier build stored
+    /// as unreadable.
+    static let payloadReaderFormat = 2
+    static var payloadReader: String {
+        "\(payloadReaderFormat)/\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "")"
+    }
+
+    /// A record this build cannot read is kept with no payload, and only new
+    /// records are decoded. After an upgrade, the records an older build could
+    /// not read would stay unread for good, so decode them once per build and
+    /// have their indexes read the owner again.
+    func rereadUnreadable(reader: String = SyncStore.payloadReader, local: String,
+                          decode: @Sendable (SyncRecord) throws -> SyncJSON?) throws -> Set<String> {
+        let db = try db()
+        guard try Self.metadata(db, "payload_reader") != .string(reader) else { return [] }
+        var changed = Set<String>()
+        do {
+            try db.transaction {
+                for collection in ["usage", SyncSession.collection] {
+                    let rows = try db.all("""
+                        SELECT owner,bucket,key,head,body FROM records
+                        WHERE phase=? AND collection=? AND owner<>? AND payload IS NULL
+                        """, [.int(Phase.visible.rawValue), .text(collection), .text(local)])
+                    var owners = Set<String>()
+                    for row in rows {
+                        try Task.checkCancellation()
+                        guard let owner = row[0].text, let body = row[4].bytes,
+                              let record = try? SyncRecord(SyncJSON.parse(body)) else { continue }
+                        let payload: Data?
+                        do {
+                            payload = try decode(record)?.encoded()
+                        } catch let error as SyncProtocolError where error.code == "keys_unavailable" {
+                            throw error
+                        } catch {
+                            continue
+                        }
+                        guard let payload else { continue }
+                        try db.run("""
+                            UPDATE records SET payload=?
+                            WHERE phase IN (?,?) AND collection=? AND owner=? AND bucket=? AND key=? AND head=? AND payload IS NULL
+                            """, [.bytes(payload), .int(Phase.staged.rawValue), .int(Phase.visible.rawValue),
+                                  .text(collection), row[0], row[1], row[2], row[3]])
+                        owners.insert(owner)
+                    }
+                    for owner in owners {
+                        let table = collection == "usage" ? "usage_index_heads" : "remote_session_heads"
+                        try db.run("DELETE FROM \(table) WHERE owner=?", [.text(owner)])
+                    }
+                    if !owners.isEmpty { changed.insert(collection) }
+                }
+                try Self.setMetadata(db, "payload_reader", .string(reader))
+            }
+        } catch let error as SyncProtocolError where error.code == "keys_unavailable" {
+            return []
+        }
+        return changed
+    }
+
     func apply(_ page: SyncFeedPage, workspace: String, device: String, pin suppliedPin: SyncRosterPin,
                floors: [String: [String: SyncCheckpoint]], canRead: Bool = true, receivedAt: Int64 = 0,
                decode: @Sendable (SyncRecord) throws -> SyncJSON?) throws -> SyncRosterPin {

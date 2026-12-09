@@ -1101,6 +1101,23 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         let bytes = try incoming.map { try $0.encoded() }.reduce(Data(), +)
         XCTAssertFalse(String(decoding: bytes, as: UTF8.self).contains("Excluded title"))
 
+        // An older build kept the peer's records without a payload it could
+        // not read, and counted them as read. This build reads them again.
+        do {
+            let db = try SyncDatabase(url: root.appendingPathComponent("first/.vibebar/sync/sync.sqlite3"),
+                                      flags: SQLITE_OPEN_READWRITE)
+            try db.run("UPDATE records SET payload=NULL WHERE collection='session' AND owner=? AND phase IN (0,1)",
+                       [.text(secondID)])
+            try db.run("DELETE FROM remote_sessions WHERE owner=?", [.text(secondID)])
+            try db.run("DELETE FROM metadata WHERE key='payload_reader'")
+        }
+        let unread = try await firstService.remoteRows(index: firstIndex, generation: 1, now: now)
+        XCTAssertTrue(unread.isEmpty)
+        try await first.pull()
+        try await firstService.indexRemote(enabled: true)
+        let reread = try await firstService.remoteRows(index: firstIndex, generation: 1, now: now)
+        XCTAssertEqual(reread, remote)
+
         let unchanged = await second.context
         let workspace = try XCTUnwrap(unchanged?.workspace)
         let scope = SyncScope(workspace: workspace, collection: "session", owner: secondID)

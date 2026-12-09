@@ -690,6 +690,8 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 let empty = try SyncFeedPage(.object(["changes": .array([]), "next_after": .string(cursor), "drained": .bool(true)]))
                 _ = try await store.apply(empty, workspace: current.workspace, device: current.device,
                     pin: current.pin!, floors: current.floors, receivedAt: timing.wallSeconds(), decode: { [identity = current.identity] in try identity.decrypt($0) })
+                pendingCollectionChanges.formUnion(try await store.rereadUnreadable(
+                    local: current.device, decode: { [identity = current.identity] in try identity.decrypt($0) }))
                 for name in pendingCollectionChanges { collectionRevisions[name, default: 0] &+= 1 }
                 pendingCollectionChanges.removeAll(keepingCapacity: true)
                 // A durable page can finish applying as the Mac sleeps or
