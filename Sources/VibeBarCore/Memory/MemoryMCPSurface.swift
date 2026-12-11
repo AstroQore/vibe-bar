@@ -45,8 +45,11 @@ public final class MemoryMCPSurface: @unchecked Sendable {
     /// § 8's closing paragraph, sent only while a vault is bound.
     public static let instructions = """
         Shared memory: call memory.context once when you start a task (pass cwd and a short task phrase with its key nouns). \
-        Call memory.search with 2–4 specific keywords before asking the user something they may have told an agent before; \
-        each result lists the terms it 'matched', so drop weak hits. \
+        Call memory.search with 2–4 specific keywords before asking the user something they may have told an agent before, \
+        when the work turns to a tool, service, model, host or person the opening brief did not cover, \
+        and before you tell the user that something does not exist or cannot be done; \
+        it searches every project unless you pass one, and each result lists the terms it 'matched', so drop weak hits. \
+        Save a correction or preference the user states as soon as they state it, not at the end of the task. \
         Call memory.save when you learn something that will matter in a later session; never save secrets. \
         If a memory write is refused, incomplete or fails, tell the user what was not saved and why; never let it pass silently.
         """

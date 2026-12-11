@@ -50,6 +50,15 @@ another name for the same thing (an abbreviation, the other language, the old
 name). Each result lists the terms it `matched`. Drop a hit that matched only
 generic words.
 
+**When the work changes topic: `memory.search` again.** The opening brief
+covers the task words you passed then, and it lifts the cwd project's notes
+while lowering other projects'. When the conversation turns to a tool, model,
+API, service, host or person the brief did not cover, search for that name.
+Search too before you tell the user that something does not exist, is not
+supported or cannot be done: what the user set up elsewhere is often recorded
+under another project. `memory.search` covers every project unless you pass
+`project`.
+
 **`memory.read`** takes an id (and optionally a `section`) and opens one note.
 
 **Trust tags.** Every result carries one in brackets, such as
@@ -82,6 +91,11 @@ its root cause, a capability limit, unfinished work.
 - **One thing per note**, self-contained: readable without this conversation.
 - **File it by topic**, not by the project you happen to be in. A fact about a
   host belongs to that host's hub even when you learned it in another repo.
+  What a tool, model, API or service is and can do goes in a `global` (or that
+  tool's hub) note; a project note says only how that project uses it.
+- **Save a correction when the user makes it.** A preference or correction the
+  user states goes in at once, not at the end of the task: a long session's
+  context is compacted, and only what was saved comes back.
 - **Title it the way someone would search for it**: the nouns, not "Fix
   applied" or "Notes from today".
 - Pass `project` or `cwd`, `entities` (slugs of existing hubs only; an unknown
