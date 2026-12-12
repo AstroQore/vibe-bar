@@ -51,8 +51,8 @@ name). Each result lists the terms it `matched`. Drop a hit that matched only
 generic words.
 
 **When the work changes topic: `memory.search` again.** The opening brief
-covers the task words you passed then, and it lifts the cwd project's notes
-while lowering other projects'. When the conversation turns to a tool, model,
+covers the task words you passed then, ranks the cwd project's notes first
+and holds only a few. When the conversation turns to a tool, model,
 API, service, host or person the brief did not cover, search for that name.
 Search too before you tell the user that something does not exist, is not
 supported or cannot be done: what the user set up elsewhere is often recorded
