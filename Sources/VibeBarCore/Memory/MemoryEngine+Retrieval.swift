@@ -74,12 +74,11 @@ public enum MemoryRetrievalOptions {
     /// Score multiplier for the cwd's own domain in `memory.context`.
     static let contextDomainPreference = 1.5
     /// `memory.context` with a cwd project: a note of that project (its
-    /// scope, an `entities` link to its hub, or the hub itself) is lifted,
-    /// and a note or hub scoped to another project lowered. Notes scoped
-    /// `service:`, `harness:`, `host:` or `global` are shared knowledge and
-    /// keep their score.
+    /// scope, an `entities` link to its hub, or the hub itself) is lifted.
+    /// Every other note keeps its score: the vault is one memory, and what
+    /// another project recorded (a tool, a service, a decision) is as
+    /// readable here as a `global` note, only ranked after the cwd's own.
     static let contextProjectPreference = 2.0
-    static let contextOtherProjectPenalty = 0.5
 
     // MARK: Query terms and coverage (§ 6)
 
@@ -1221,16 +1220,8 @@ extension MemoryEngine {
         }
         if let hub, let slug {
             ranked = ranked.map { item in
-                guard let record = rankedRecords[item.path] else { return item }
-                let factor: Double
-                if Self.belongs(record, toProject: slug, hub: hub) {
-                    factor = MemoryRetrievalOptions.contextProjectPreference
-                } else if Self.isOtherProject(record, slug: slug) {
-                    factor = MemoryRetrievalOptions.contextOtherProjectPenalty
-                } else {
-                    return item
-                }
-                return item.rescored(item.score * factor)
+                guard let record = rankedRecords[item.path], Self.belongs(record, toProject: slug, hub: hub) else { return item }
+                return item.rescored(item.score * MemoryRetrievalOptions.contextProjectPreference)
             }
         }
         let ordered = ranked.enumerated()
@@ -1340,18 +1331,6 @@ extension MemoryEngine {
         let paragraphs = pinnedParagraphs(record)
         guard let first = paragraphs.first(where: { !Self.isHeadingLine($0) && $0 != record.title }) else { return nil }
         return Self.cut(first, maxChars: maxChars - pointer.count).map { $0 + pointer }
-    }
-
-    /// A note or hub scoped to a project other than `slug`. A project whose
-    /// slug extends the cwd's (`xiaoq-session-visibility` for `xiaoq`) is
-    /// a part of it, not another project; `service:`, `harness:`, `host:`
-    /// and `global` notes are shared knowledge, never "another project".
-    static func isOtherProject(_ record: MemoryNoteRecord, slug: String) -> Bool {
-        guard record.scopeValue.prefix == .project, let other = record.scopeValue.slug.map(MemoryMarkdown.linkKey) else {
-            return false
-        }
-        let own = MemoryMarkdown.linkKey(slug)
-        return other != own && !other.hasPrefix(own + "-")
     }
 
     /// A note of the project whose hub is `hub` (slug `slug`): the hub

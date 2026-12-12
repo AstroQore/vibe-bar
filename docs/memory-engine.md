@@ -392,10 +392,9 @@ that maps to a project hub always shows that hub's state block: a block longer
 than the section's share (a quarter of `maxChars`) is cut at a line with a
 pointer rather than left out. In its task section, notes of that
 project (the hub, a note scoped to it, or one linking it in `entities`) are
-scored up (×2), and notes or hubs scoped to another project down (×0.5) — a
-project whose slug extends the cwd's (`xiaoq-session-visibility` under
-`xiaoq`) is part of it and keeps its score, and notes scoped `service:`,
-`harness:`, `host:` or `global` are shared knowledge and are never lowered.
+scored up (×2); every other note keeps its score, another project's included.
+The vault is one memory: a tool, service or decision recorded while working on
+another project is as eligible as a `global` note, ranked after the cwd's own.
 They all still pass the floor first. Open workstreams are the hub's own;
 without a hub, only workstreams relevant to the task by the same floor (none
 without a task).
