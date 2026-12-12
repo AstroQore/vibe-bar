@@ -500,8 +500,11 @@ on by default; a vault is only ever bound by the user.
 Server instructions tell an agent to call `memory.context` once when it starts
 a task (with a short task phrase holding the key nouns), `memory.search` with
 2–4 specific keywords before asking the user something they may have said
-before (and to read each result's `matched` terms), and `memory.save` when it learns something that will matter in a later
-session. They are sent whenever a vault is bound in the settings, including
+before, when the work turns to a tool, service, model, host or person the
+opening brief did not cover, and before telling the user that something does
+not exist or cannot be done (it searches every project unless one is passed;
+read each result's `matched` terms), and `memory.save` when it learns something that will matter in a later
+session, a correction or preference the user states as soon as it is stated. They are sent whenever a vault is bound in the settings, including
 while it is still opening at launch; until it is ready, a tool call answers
 that the vault is still opening (never that none is bound), and after a
 rebind no call is answered from the previous vault.
