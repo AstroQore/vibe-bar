@@ -81,18 +81,33 @@ final class MemoryRecallBehaviourTests: XCTestCase {
         XCTAssertTrue(task.allSatisfy { !$0.matched.isEmpty })
     }
 
-    func testServiceHubsAreNotPenalisedAsAnotherProject() {
-        func record(_ scope: String) -> MemoryNoteRecord {
-            MemoryNoteRecord(note: MemoryNoteParser.parse(
-                relativePath: "notes/x.md", text: V.note(id: V.ulid(1), title: "X", scope: scope, body: "x\n"), folderClass: .normal
-            ), mtimeNs: 0, fileSize: 0)
-        }
-        XCTAssertTrue(MemoryEngine.isOtherProject(record("project:other"), slug: "vibe-bar"))
-        XCTAssertFalse(MemoryEngine.isOtherProject(record("project:vibe-bar"), slug: "vibe-bar"))
-        XCTAssertFalse(MemoryEngine.isOtherProject(record("project:xiaoq-session-visibility"), slug: "xiaoq"))
-        for shared in ["service:web-sessions", "harness:codex", "host:nas", "global"] {
-            XCTAssertFalse(MemoryEngine.isOtherProject(record(shared), slug: "vibe-bar"), shared)
-        }
+    func testContextReadsAnotherProjectsNotesAndRanksTheCwdProjectFirst() async throws {
+        let vault = try V()
+        try vault.write("hubs/isp-bot.md", V.note(id: V.ulid(1), title: "ISP Bot", kind: "hub", scope: "project:isp-bot",
+            body: "# ISP Bot\n\nHome broadband bot.\n"))
+        try vault.write("hubs/aq-bot.md", V.note(id: V.ulid(2), title: "AQ Bot", kind: "hub", scope: "project:aq-bot",
+            body: "# AQ Bot\n\nDrawing bot.\n"))
+        // Recorded while working on another project, and matching the task
+        // better than the cwd's own note.
+        try vault.write("notes/2026/aq-bot-decisions.md", V.note(id: V.ulid(3), title: "Typed judgements use the Luna Decisions API",
+            kind: "decision", scope: "project:aq-bot", entities: ["aq-bot"],
+            body: "Typed judgements call the Luna Decisions API first and fall back to another classifier.\n"))
+        try vault.write("notes/2026/isp-bot-decisions.md", V.note(id: V.ulid(4), title: "Dashboard alerts may use the Decisions API",
+            scope: "project:isp-bot", entities: ["isp-bot"],
+            body: "Dashboard alert triage could call the Decisions API.\n"))
+        // Matching the task equally well, from another project.
+        try vault.write("notes/2026/aq-bot-alerts.md", V.note(id: V.ulid(5), title: "Dashboard alerts may use the Decisions API",
+            scope: "project:aq-bot", entities: ["aq-bot"],
+            body: "Dashboard alert triage could call the Decisions API.\n"))
+        let engine = try await ready(vault)
+
+        let result = await engine.context(cwd: "/Users/example/Coding/Gits/isp-bot", task: "Luna Decisions API dashboard alerts")
+        XCTAssertEqual(result.project, "isp-bot")
+        let ids = try XCTUnwrap(result.sections.first { $0.title == "Relevant to the task" }).items.map(\.id)
+        XCTAssertTrue(ids.contains(V.ulid(3)), "another project's note is read: \(ids)")
+        let own = try XCTUnwrap(ids.firstIndex(of: V.ulid(4)), "\(ids)")
+        let twin = try XCTUnwrap(ids.firstIndex(of: V.ulid(5)), "an equal match from another project still enters: \(ids)")
+        XCTAssertLessThan(own, twin, "the cwd's project ranks first on an equal match")
     }
 
     func testOneItemPerNoteWithTheSecondChunkAppendedWhenItFits() async throws {
