@@ -92,8 +92,8 @@ extension MCPSocketServer {
     /// this server's business.
     ///
     /// `idleTimeout` is passed through because the package cannot choose one:
-    /// it does not know whether its host's clients respawn after an EOF. Vibe
-    /// Bar does — see `MCPController.clientIdleTimeout`.
+    /// it does not know whether its host's clients connect again after an
+    /// EOF. Vibe Bar's do — see `MCPController.clientIdleTimeout`.
     public convenience init(
         server: MCPServer,
         socketPath: String = MCPSocketServer.defaultSocketPath,
@@ -126,7 +126,8 @@ extension MCPStdioBridge {
             flag: commandLineFlag,
             envKey: socketPathEnvironmentKey,
             defaultSocketPath: MCPSocketServer.defaultSocketPath,
-            notRunningMessage: { path in MCPStdioBridge.notRunningMessage(for: path) }
+            notRunningMessage: { path in MCPStdioBridge.notRunningMessage(for: path) },
+            connectionLostMessage: { MCPStdioBridge.connectionLostMessage }
         )
     }
 
@@ -154,6 +155,12 @@ extension MCPStdioBridge {
     /// The default socket is spelled with a tilde because that is how the
     /// user knows it; a custom one is printed literally, because abbreviating
     /// a path the caller chose would only obscure the mistake.
+    /// What a tool call gets when Vibe Bar quit, restarted or updated while it
+    /// was answering. The bridge does not send the call again (a write may
+    /// have landed), so the agent is told to.
+    static let connectionLostMessage =
+        "Vibe Bar closed the connection before answering (it may be restarting). Call the tool again."
+
     static func notRunningMessage(for path: String) -> String {
         let display = path == MCPSocketServer.defaultSocketPath ? "~/.vibebar/mcp.sock" : path
         return "Vibe Bar is not running (socket \(display) not found). Launch \"Vibe Bar.app\" first."
