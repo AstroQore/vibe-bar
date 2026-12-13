@@ -1116,7 +1116,11 @@ extension MemoryEngine {
                     .prefix(MemoryRetrievalOptions.coldContextItems)
             }
             if let queryClient, let task {
-                let logDomain = projectDomain ?? cwd.flatMap { projectHub(forWorkingDirectory: $0, includeRetired: true)?.domain }
+                // A retired hub names the domain only when no live hub answered
+                // for this cwd: a live public hub keeps the query public.
+                let logDomain = hub != nil
+                    ? projectDomain
+                    : cwd.flatMap { projectHub(forWorkingDirectory: $0, includeRetired: true)?.domain }
                 recordQuery(.context, query: task, scope: logDomain, domain: logDomain,
                             items: relevant, grade: Self.queryGrade(relevant, coverage: coverage), client: queryClient)
             }
