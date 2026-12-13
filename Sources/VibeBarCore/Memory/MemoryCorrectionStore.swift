@@ -38,7 +38,7 @@ struct MemoryCorrectionReceipt: Encodable, Sendable {
 
     var text: String {
         let replacement = replaces.map { " (replaced \($0.uuidString))" } ?? ""
-        return "\(action) \(id.uuidString)\(replacement) · \(activeCount) active in this session and domain. \(next)"
+        return "\(action) \(id.uuidString)\(replacement) · \(activeCount) active on this connection and domain. \(next)"
     }
 }
 

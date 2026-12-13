@@ -141,7 +141,7 @@ struct MemoryCorrectionSection {
     }
 
     private static func omission(_ count: Int) -> String {
-        "-- \(count) more session correction\(count == 1 ? "" : "s") did not fit."
+        "-- \(count) more correction\(count == 1 ? "" : "s") did not fit; memory.wrapup lists those not saved yet."
     }
 
 }
@@ -165,7 +165,7 @@ struct MemoryWrapupResult: Sendable, Encodable {
     var text: String {
         let points = entries.map(\.line).joined(separator: "\n")
         guard let pendingCorrections, let correctionNext else { return points }
-        return points + "\n\n## Session corrections to review\n\n"
+        return points + "\n\n## Corrections to review\n\n"
             + pendingCorrections.map(\.line).joined(separator: "\n") + "\n\n" + correctionNext
     }
 }

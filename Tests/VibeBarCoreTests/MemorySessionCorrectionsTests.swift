@@ -321,7 +321,7 @@ final class MemorySessionCorrectionsTests: XCTestCase {
         let correctionBlock = try XCTUnwrap(Self.answerText(brief).components(separatedBy: "\n\n").dropFirst().first)
         XCTAssertTrue(correctionBlock.hasPrefix("- Correction 50:"))
         XCTAssertFalse(correctionBlock.contains("Correction 49:"))
-        XCTAssertTrue(correctionBlock.contains("49 more session corrections did not fit."))
+        XCTAssertTrue(correctionBlock.contains("49 more corrections did not fit; memory.wrapup lists those not saved yet."))
         XCTAssertLessThanOrEqual(MemoryCorrectionSection.heading.count + 2 + correctionBlock.count, 600)
         let jsonBrief = try await Self.call(reopened, "memory.context")
         XCTAssertEqual(try T.structured(jsonBrief)["correctionsOmitted"], .int(49))

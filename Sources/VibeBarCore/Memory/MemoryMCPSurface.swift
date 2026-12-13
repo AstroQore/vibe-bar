@@ -594,7 +594,7 @@ public final class MemoryMCPSurface: @unchecked Sendable {
         } catch let error as MemoryVaultWriteError {
             return Self.error(error.message)
         } catch MemoryCorrectionStore.Failure.unknownCorrection {
-            return Self.error("No active correction with that ID in this session and domain.")
+            return Self.error("No active correction with that ID on this connection and domain.")
         } catch {
             return Self.error("The local session correction store could not save the change.")
         }
