@@ -358,11 +358,8 @@ public final class CostUsageService: ObservableObject {
                 retentionDays: retentionDays
             )
         }
-        // Extras (credits / overage) display was removed from the UI — see the
-        // user-feedback round that turned them off because the loaders weren't
-        // reliable. Parsing infrastructure for Claude.providerExtras is kept
-        // so it's easy to re-enable later, but we no longer fetch live OpenAI
-        // credits from chatgpt.com.
+        // Subscription balances belong to the account's quota refresh and
+        // never enter the local cost ledger.
         lastRefreshedAt = now
     }
 

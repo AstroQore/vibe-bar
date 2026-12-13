@@ -170,14 +170,14 @@ public struct ClaudeQuotaAdapter: QuotaAdapter {
 
     private func fetchWithWebCookiesOnce(for account: AccountIdentity, cookieHeader: String) async throws -> AccountQuota {
         let organization = try await organizationID(cookieHeader: cookieHeader)
-        let webAccount = await webAccountInfo(organizationID: organization.id, cookieHeader: cookieHeader)
+        var organizationID = organization.id
 
         var data: Data
         var response: URLResponse
         (data, response) = try await fetchWebUsage(organizationID: organization.id, cookieHeader: cookieHeader)
         if organization.fromCache, !isSuccessfulClaudeWebResponse(response) {
-            let freshID = try await ClaudeOrganizationIDFetcher.fetch(cookieHeader: cookieHeader, session: session)
-            (data, response) = try await fetchWebUsage(organizationID: freshID, cookieHeader: cookieHeader)
+            organizationID = try await ClaudeOrganizationIDFetcher.fetch(cookieHeader: cookieHeader, session: session)
+            (data, response) = try await fetchWebUsage(organizationID: organizationID, cookieHeader: cookieHeader)
         }
         try validateClaudeWebResponse(response)
 
@@ -189,6 +189,11 @@ public struct ClaudeQuotaAdapter: QuotaAdapter {
         } catch {
             throw QuotaError.parseFailure(String(describing: error))
         }
+        // Use the same session and the organization that actually returned usage,
+        // including after a stale organization ID was replaced.
+        let resolvedID = organizationID
+        async let prepaid = prepaidBalanceUSD(organizationID: resolvedID, cookieHeader: cookieHeader)
+        let webAccount = await webAccountInfo(organizationID: resolvedID, cookieHeader: cookieHeader)
         // Web path already has the cookie header in hand — pass it directly to
         // the routines fetcher to avoid a redundant keychain read.
         var routines = await ClaudeRoutinesFetcher.fetch(cookieHeader: cookieHeader, session: session)
@@ -198,7 +203,7 @@ public struct ClaudeQuotaAdapter: QuotaAdapter {
         if let routines {
             replaceRoutinesBucket(in: &buckets, with: routinesBucket(from: routines))
         }
-        let extras = ClaudeResponseParser.parseExtraUsage(data: data)
+        let extras = await ClaudeResponseParser.parseExtraUsage(data: data, prepaidUSD: prepaid)
 
         return AccountQuota(
             accountId: account.id,
@@ -211,6 +216,22 @@ public struct ClaudeQuotaAdapter: QuotaAdapter {
             providerExtras: extras,
             resetCredits: ClaudeResetCreditsParser.parse(data: data, buckets: buckets)
         )
+    }
+
+    /// Optional wallet lookup. A missing wallet, access error or timeout must
+    /// never cause a login retry or discard the ordinary usage windows.
+    private func prepaidBalanceUSD(organizationID: String, cookieHeader: String) async -> Double? {
+        guard let url = URL(string: "https://claude.ai/api/organizations/\(organizationID)/prepaid/credits")
+        else { return nil }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)
+        configureClaudeWebHeaders(&request, cookieHeader: cookieHeader)
+        let result = await AsyncTimeout.run(seconds: 4) { [session, request] () -> Double? in
+            guard let (data, response) = try? await HTTPResponseLimit.boundedData(from: session, for: request),
+                  (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+            return ClaudeResponseParser.prepaidBalanceUSD(data: data)
+        }
+        guard case .completed(let balance) = result else { return nil }
+        return balance
     }
 
     private func fetchWebUsage(organizationID: String, cookieHeader: String) async throws -> (Data, URLResponse) {

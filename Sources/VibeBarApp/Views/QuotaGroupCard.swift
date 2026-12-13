@@ -254,13 +254,14 @@ struct QuotaGroupCard: View {
                 }
                 groupHistoryChart
             }
-            if module.showsSourceMetadata,
-               let quota = module.accountId.flatMap({ quotaService.cachedQuota(for: $0) })
-                   ?? environment.quota(for: module.tool),
-               case let ledger = quotaService.resetCreditLedger[quota.accountId] ?? [],
-               ResetCreditsRow.shows(credits: quota.resetCredits, ledger: ledger) {
-                Divider()
-                ResetCreditsRow(credits: quota.resetCredits, ledger: ledger, buckets: quota.buckets, density: density)
+            if module.showsSourceMetadata, let quota = sourceQuota {
+                SubscriptionCreditRows(quota: quota, mode: mode, density: density, now: now)
+                    .opacity(needsAccountAction(quota.accountId) ? 0.5 : 1)
+                let ledger = quotaService.resetCreditLedger[quota.accountId] ?? []
+                if ResetCreditsRow.shows(credits: quota.resetCredits, ledger: ledger) {
+                    Divider()
+                    ResetCreditsRow(credits: quota.resetCredits, ledger: ledger, buckets: quota.buckets, density: density)
+                }
             }
             if module.pageTool == .codex, module.showsProviderHeader {
                 unavailableChatGPTSources
@@ -278,6 +279,11 @@ struct QuotaGroupCard: View {
     }
 
     // MARK: - Header
+
+    private var sourceQuota: AccountQuota? {
+        if let id = module.accountId { return quotaService.cachedQuota(for: id) }
+        return environment.quota(for: module.tool)
+    }
 
     @ViewBuilder
     private var header: some View {

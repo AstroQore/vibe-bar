@@ -616,7 +616,7 @@ Optional, off by default (`AppSettings.quotaAlerts.enabled`). Four kinds:
 a window reaching a used-percent threshold (80 and 95 by default), a window
 longer than a day renewing within N hours with at least M% unused (24 h /
 50%), reset credits expiring within N hours (48 h), and a dollar balance at or
-below an amount (Codex credits, OpenRouter, Ollama; off by default). The rules
+below an amount (OpenRouter, Ollama; off by default). The rules
 live in `QuotaAlertEvaluator` (Core, pure, tested):
 
 - **Evaluated in the `$lastSuccessByAccount` sink** of `AppEnvironment`, i.e.
@@ -2568,6 +2568,15 @@ quota row, not a separate Chat card implementation. Completed reset
 cycles retain `resetDetails` in `SubscriptionHistoryStore`. The shared reset
 journal is reachable from the strip and comparison card in both popover and
 Workbench.
+
+Subscription balances use `ProviderExtras.subscriptionCredits` and
+`SubscriptionCreditRows` once per quota source in Overview and provider pages.
+Codex `credits.balance` is in native credits, outside USD alerts. Claude
+`maple_sundial` (Duet weekly and nested 24-hour limit) and `iguana_necktie`
+(Cloud) are in dollars. The Web session's optional `/prepaid/credits` balance
+and `extra_usage` spend are in minor units. Only the typed balance and promotion
+snapshot enters the quota cache. Privacy mode hides these rows. Keep them
+separate from local cost, forecasts and the reset inventory.
 
 Usage-limit reset credits are one provider-neutral model, `ResetCredits`
 (`AccountQuota.resetCredits`; Codex from `/wham/rate-limit-reset-credits`,

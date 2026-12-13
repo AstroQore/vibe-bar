@@ -1,10 +1,10 @@
 import Foundation
 
-/// Extra cost on top of the subscription plan: pay-as-you-go credits balance
-/// (Codex) and overage spend (Claude).
+/// Additional balances and spend reported by a provider.
 public struct ProviderExtras: Sendable, Equatable, Codable, Hashable {
     public let tool: ToolType
-    public let creditsRemainingUSD: Double?     // Codex pay-as-you-go credits balance
+    public let creditsRemainingUSD: Double?     // Dollar balances eligible for USD alerts
+    public let subscriptionCredits: SubscriptionCredits?
     public let creditsTopupURL: URL?            // direct link to the Buy Credits page
     public let extraUsageSpendUSD: Double?      // Claude / Gemini overage spend
     public let extraUsageLimitUSD: Double?      // overage cap
@@ -20,7 +20,8 @@ public struct ProviderExtras: Sendable, Equatable, Codable, Hashable {
         extraUsageLimitUSD: Double? = nil,
         extraUsageEnabled: Bool = false,
         updatedAt: Date = Date(),
-        ollamaCredits: OllamaCreditUsage? = nil
+        ollamaCredits: OllamaCreditUsage? = nil,
+        subscriptionCredits: SubscriptionCredits? = nil
     ) {
         self.tool = tool
         self.creditsRemainingUSD = creditsRemainingUSD
@@ -30,10 +31,12 @@ public struct ProviderExtras: Sendable, Equatable, Codable, Hashable {
         self.extraUsageEnabled = extraUsageEnabled
         self.updatedAt = updatedAt
         self.ollamaCredits = ollamaCredits
+        self.subscriptionCredits = subscriptionCredits
     }
 
     public var hasAnyData: Bool {
-        creditsRemainingUSD != nil || extraUsageSpendUSD != nil || ollamaCredits?.hasReportedAmounts == true
+        creditsRemainingUSD != nil || extraUsageSpendUSD != nil || subscriptionCredits != nil
+            || ollamaCredits?.hasReportedAmounts == true
     }
 }
 

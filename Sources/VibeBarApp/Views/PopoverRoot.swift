@@ -2338,9 +2338,8 @@ struct ProviderQuotaCard: View {
     var embedded: Bool = false
     var includedBucketIDs: Set<String>?
     var suppressGroupTitles: Bool = false
-    /// Per-model granularity splits one SubProvider over several cards; the
-    /// reset-credit inventory is the SubProvider's, so only the card the
-    /// partition marks as carrying shared metadata draws it.
+    /// Only the partition carrying shared metadata shows account balances
+    /// and reset credits when the overview splits a source across cards.
     var showsResetCreditInventory: Bool = true
     var showsFreshnessWarning: Bool = true
     /// In a shared product card, identify which source a status line applies to.
@@ -2429,14 +2428,21 @@ struct ProviderQuotaCard: View {
                 // An account-class failure is this card's state: the error
                 // leads, and the last reading stays only as dimmed context.
                 let actionError = resolvedActionRequiredError
+                let creditQuota = showsResetCreditInventory ? resolvedQuota : nil
                 if let actionError {
                     messageRow(text: actionError.userFacingMessage, color: .red)
                 }
                 PageClock(interval: 30) { tickDate in
-                    bucketContent(buckets, accountId: bucketAccountId, now: tickDate)
+                    VStack(alignment: .leading, spacing: density.cardSpacing) {
+                        bucketContent(buckets, accountId: bucketAccountId, now: tickDate)
+                        if let creditQuota, creditQuota.providerExtras != nil {
+                            SubscriptionCreditRows(quota: creditQuota, mode: settingsStore.displayMode,
+                                                   density: density, now: tickDate)
+                        }
+                    }
                 }
                 .opacity(actionError == nil ? 1 : 0.5)
-                if showsResetCreditInventory, let quota = resolvedQuota, quota.resetCredits?.hasAvailable == true {
+                if let quota = creditQuota, quota.resetCredits?.hasAvailable == true {
                     ResetCreditsInventoryRow(credits: quota.resetCredits, buckets: quota.buckets, density: density)
                 }
                 if let liveError = resolvedLiveError {
