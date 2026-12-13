@@ -185,7 +185,9 @@ public actor MemoryEngine {
             url: configuration.sidecarDirectory.appendingPathComponent("index.sqlite3")
         ) else { throw OpenError.indexUnavailable }
         index = database
-        usage = MemoryUsageDatabase(url: configuration.sidecarDirectory.appendingPathComponent("usage.sqlite3"))
+        usage = MemoryUsageDatabase(
+            url: configuration.sidecarDirectory.appendingPathComponent("usage.sqlite3"), now: configuration.now()
+        )
         state = Self.loadState(configuration.sidecarDirectory)
     }
 

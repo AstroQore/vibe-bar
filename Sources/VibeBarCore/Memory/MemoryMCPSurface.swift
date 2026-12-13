@@ -45,7 +45,8 @@ public final class MemoryMCPSurface: @unchecked Sendable {
     /// § 8's closing paragraph, sent only while a vault is bound.
     public static let instructions = """
         Shared memory: call memory.context once when you start a task (pass cwd and a short task phrase with its key nouns). \
-        Call memory.search with 2–4 specific keywords before asking the user something they may have told an agent before, \
+        Call memory.search with the user's name for the object and an action or symptom. Retry with different words on weak or truncated results. \
+        Search before asking the user something they may have told an agent before, \
         when the work turns to a tool, service, model, host or person the opening brief did not cover, \
         and before you tell the user that something does not exist or cannot be done; \
         it searches every project unless you pass one, and each result lists the terms it 'matched', so drop weak hits. \
@@ -126,11 +127,9 @@ public final class MemoryMCPSurface: @unchecked Sendable {
         name: "memory.search",
         title: "Search shared memory",
         description: """
-            Search memory before asking the user something they may have said before. Pass 2–4 specific \
-            keywords (any language). Ranked by keyword coverage, rarity and where they match (title, tags, \
-            aliases first); each result lists the keywords it matched, so drop generic-only hits. When few \
-            warm notes match, up to 3 [archive · …] notes are appended: older material, prefer warm notes \
-            and distill one that matters with memory.save. includeCold true mixes cold in; false: no archive.
+            Search shared memory with the user's name for the object and its action or symptom. \
+            Use their words instead of code identifiers. If the first hit is irrelevant or truncated, retry with different words. \
+            Keep maxChars and limit at their defaults. Start with ranked titles and matched words, then read excerpts or open an id.
             """,
         inputSchema: MCPToolCatalog.object(
             properties: [
@@ -140,7 +139,10 @@ public final class MemoryMCPSurface: @unchecked Sendable {
                 "project": MCPToolCatalog.string("Project slug (the hub's name); keeps notes in or linking that project."),
                 "includeCold": MCPToolCatalog.boolean("true: also search cold folders (archive), ranked by score. false: no archive fallback. Omitted: archive notes only when warm results are few."),
                 "limit": MCPToolCatalog.integer("Maximum results, 1–30. Default 10.", minimum: 1, maximum: 30),
-                "maxChars": maxChars,
+                "maxChars": MCPToolCatalog.integer(
+                    "Budget for the ranked list and excerpts, default 4000. Leave it at the default.",
+                    minimum: 200, maximum: 40_000
+                ),
                 "format": format
             ],
             required: ["query"]
@@ -152,11 +154,13 @@ public final class MemoryMCPSurface: @unchecked Sendable {
         title: "Read one memory note",
         description: """
             Read one note by the id a memory tool returned, or one section of it by heading. Long notes \
-            are cut at 'maxChars' (default 12000) on a line boundary and say so.
+            are cut at 'maxChars' (default 12000) on a line boundary and say so. \
+            For a segregated note, pass its domain in 'scope'.
             """,
         inputSchema: MCPToolCatalog.object(
             properties: [
                 "id": MCPToolCatalog.string("Note id (or basename for a note without one)."),
+                "scope": searchScope,
                 "section": MCPToolCatalog.string("Heading text of the section to return."),
                 "maxChars": maxChars,
                 "format": format
@@ -171,7 +175,8 @@ public final class MemoryMCPSurface: @unchecked Sendable {
         description: """
             The maintenance queue: candidates, conflicts, stale volatile notes, oversized and non-conforming \
             notes, duplicate basenames, proposals, and weakly-linked notes (global, no tags, entities or \
-            aliases, which recall finds only by their body). Cold folders (archive) are never reviewed. \
+            aliases, which recall finds only by their body), plus recent zero/weak searches to improve with aliases. \
+            Pass the domain in 'scope' to review its queries. Cold folders (archive) are never reviewed. \
             Read-only; a closing 'Next' line per category says which write tool settles it.
             """,
         inputSchema: MCPToolCatalog.object(properties: [
@@ -322,6 +327,8 @@ public final class MemoryMCPSurface: @unchecked Sendable {
         )
     )
 
+    static let upfrontToolNames: Set<String> = ["memory.context", "memory.search", "memory.read"]
+
     public static let tools: [MCPTool] = [context, search, read, review, save, verify, supersede, forget, rehome, tag]
 
     // MARK: Calls
@@ -355,7 +362,8 @@ public final class MemoryMCPSurface: @unchecked Sendable {
             let result = await engine.context(
                 cwd: try arguments.optionalString("cwd"),
                 task: try arguments.optionalString("task"),
-                maxChars: try arguments.optionalInt("maxChars", minimum: 200, maximum: 40_000) ?? MemoryEngine.contextDefaultMaxChars
+                maxChars: try arguments.optionalInt("maxChars", minimum: 200, maximum: 40_000) ?? MemoryEngine.contextDefaultMaxChars,
+                queryClient: author
             )
             return try Self.answer(result, json: json, text: MemoryFormatting.text(result))
         case "memory.search":
@@ -367,7 +375,7 @@ public final class MemoryMCPSurface: @unchecked Sendable {
             // An explicit includeCold, true or false, is the caller's choice:
             // no archive fallback on top of it.
             let includeCold = try arguments.optionalBool("includeCold")
-            let result = await engine.search(MemorySearchRequest(
+            let result = await engine.searchForTool(MemorySearchRequest(
                 query: query,
                 scope: scopeArg,
                 kind: try arguments.optionalEnum("kind", MemoryNoteKind.self),
@@ -377,23 +385,29 @@ public final class MemoryMCPSurface: @unchecked Sendable {
                 maxChars: try arguments.optionalInt("maxChars", minimum: 200, maximum: 40_000) ?? MemorySearchRequest.defaultMaxChars,
                 coldFallback: includeCold == nil,
                 onlyNamedDomains: true
-            ))
-            return try Self.answer(result, json: json, text: MemoryFormatting.text(result))
+            ), client: author)
+            return try Self.answer(result, json: json, text: MemoryFormatting.rankedSearchText(result))
         case "memory.read":
             let id = try arguments.requiredString("id")
-            guard let result = await engine.read(
-                handle: id,
-                section: try arguments.optionalString("section"),
-                maxChars: try arguments.optionalInt("maxChars", minimum: 200, maximum: 40_000) ?? MemoryEngine.defaultReadMaxChars
-            ) else {
-                return Self.error("No note with id '\(id)'. Use an id exactly as memory.search returned it.")
+            do {
+                guard let result = try await engine.readForTool(
+                    handle: id,
+                    scope: try arguments.optionalString("scope"),
+                    section: try arguments.optionalString("section"),
+                    maxChars: try arguments.optionalInt("maxChars", minimum: 200, maximum: 40_000) ?? MemoryEngine.defaultReadMaxChars
+                ) else {
+                    return Self.error("No note with id '\(id)' in this scope. Use the id from memory.search.")
+                }
+                return try Self.answer(result, json: json, text: MemoryFormatting.text(result))
+            } catch let failure as MCPToolFailure {
+                return Self.error(failure.message)
             }
-            return try Self.answer(result, json: json, text: MemoryFormatting.text(result))
         case "memory.review":
             let result = await engine.review(
                 limit: try arguments.optionalInt("limit", minimum: 1, maximum: 200) ?? 50,
                 scope: try arguments.optionalString("scope"),
-                includeWeaklyLinked: true
+                includeWeaklyLinked: true,
+                includeQueryMisses: true
             )
             return try Self.answer(result, json: json, text: MemoryFormatting.text(result))
         case "memory.save":

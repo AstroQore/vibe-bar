@@ -262,7 +262,8 @@ extension MemoryEngine {
                 return MemoryWriteResult(
                     action: .superseded, id: created.handle, title: created.title, path: created.path,
                     link: link(created.path), related: [updated.handle],
-                    message: "Recorded as an update: the new note supersedes \(updated.handle), which stays in the vault marked superseded.\(trustNote)"
+                    message: "Recorded as an update: the new note supersedes \(updated.handle), which stays in the vault marked superseded.\(trustNote)",
+                    findabilityHint: Self.findabilityHint(for: created)
                 )
             }
         }
@@ -276,15 +277,22 @@ extension MemoryEngine {
             return MemoryWriteResult(
                 action: .candidate, id: created.handle, title: created.title, path: created.path,
                 link: link(created.path), related: contradicted.map(\.handle),
-                message: "Held as a candidate: it contradicts \(contradicted.count) existing note(s); both are in memory.review.\(trustNote)"
+                message: "Held as a candidate: it contradicts \(contradicted.count) existing note(s); both are in memory.review.\(trustNote)",
+                findabilityHint: Self.findabilityHint(for: created)
             )
         }
         let why = judge.isModelBacked ? "" : " No near-duplicate in the same scope."
         return MemoryWriteResult(
             action: .created, id: created.handle, title: created.title, path: created.path,
             link: link(created.path), related: [],
-            message: "Created a new \(draft.kind.rawValue) note in \(draft.scope.raw).\(why)\(trustNote)"
+            message: "Created a new \(draft.kind.rawValue) note in \(draft.scope.raw).\(why)\(trustNote)",
+            findabilityHint: Self.findabilityHint(for: created)
         )
+    }
+
+    private static func findabilityHint(for note: MemoryNoteRecord) -> String? {
+        guard note.aliases.isEmpty else { return nil }
+        return "Use memory.tag with addAliases to add what the user calls this (another language, abbreviation, or everyday wording)."
     }
 
     private func refusal(_ message: String) -> MemoryWriteResult {
@@ -464,7 +472,8 @@ extension MemoryEngine {
             action: .created, id: created.handle, title: created.title, path: created.path,
             link: link(created.path), related: [],
             message: "Created the hub \(path) for \(scope.raw). memory.context uses it for a cwd with a folder named \(slug), "
-                + "and notes saved with project '\(slug)' link it; its state block is filled by the daily pass.\(trustNote)"
+                + "and notes saved with project '\(slug)' link it; its state block is filled by the daily pass.\(trustNote)",
+            findabilityHint: Self.findabilityHint(for: created)
         )
     }
 

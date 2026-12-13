@@ -250,6 +250,7 @@ struct MemoryRanking: Sendable {
     var statistics: MemoryTermStatistics
     /// The records the ranking decoded, by path, so callers need not again.
     var records: [String: MemoryNoteRecord] = [:]
+    var consultedCold = false
 
     func isRelevant(_ item: MemorySearchItem) -> Bool { coverage[item.path]?.isRelevant ?? false }
 }
@@ -262,32 +263,13 @@ extension MemoryEngine {
     // MARK: memory.search
 
     public func search(_ request: MemorySearchRequest) async -> MemorySearchResult {
-        let warm = await rankedRetrieval(request)
-        var ranked = warm.items
-        // Cold fallback (§ 6): old source material, only when the warm answer
-        // is thin, and only what passes the same relevance floor.
-        if !request.includeCold, request.coldFallback {
-            let relevantNotes = Set(warm.items.filter { warm.isRelevant($0) }.map(\.path))
-            if relevantNotes.count < min(max(1, request.limit), MemoryRetrievalOptions.coldSearchBelow) {
-                let cold = Self.withoutCopies(await rankedRetrieval(request, classes: [.cold]), of: warm)
-                let coldItems = Self.floored(cold, limit: MemoryRetrievalOptions.coldSearchItems)
-                if !coldItems.isEmpty {
-                    // Relevant warm and cold items merged by score (a tie goes
-                    // to the warm one); warm items below the floor come after,
-                    // so they never crowd out what the fallback found.
-                    let relevantWarm = ranked.filter { warm.isRelevant($0) }
-                    let weakWarm = ranked.filter { !warm.isRelevant($0) }
-                    ranked = (relevantWarm.map { ($0, 0) } + coldItems.map { ($0, 1) })
-                        .sorted { ($0.0.score, -$0.1) > ($1.0.score, -$1.1) }
-                        .map(\.0) + weakWarm
-                }
-            }
-        }
+        let ranking = await searchRanking(request)
+        let ranked = ranking.items
         let budgeted = budget(ranked, limit: request.limit, maxChars: request.maxChars, numbered: true)
         recordHits(budgeted.items.map(\.id))
         var notice: String?
         if budgeted.items.isEmpty, ranked.isEmpty {
-            let terms = warm.statistics.analysis.concepts
+            let terms = ranking.statistics.analysis.concepts
             if request.query.trimmingCharacters(in: .whitespaces).count < 2 {
                 notice = "No memory matched. A one-character query only matches titles and tags."
             } else if terms.isEmpty {
@@ -297,6 +279,36 @@ extension MemoryEngine {
             }
         }
         return MemorySearchResult(items: budgeted.items, omitted: budgeted.omitted, notice: notice)
+    }
+
+    func searchRanking(_ request: MemorySearchRequest, legacyNameFallback: Bool = true) async -> MemoryRanking {
+        let warm = await rankedRetrieval(request, legacyNameFallback: legacyNameFallback)
+        var ranking = warm
+        ranking.consultedCold = request.includeCold
+        // Cold fallback (§ 6): old source material, only when the warm answer
+        // is thin, and only what passes the same relevance floor.
+        if !request.includeCold, request.coldFallback {
+            let relevantNotes = Set(warm.items.filter { warm.isRelevant($0) }.map(\.path))
+            if relevantNotes.count < min(max(1, request.limit), MemoryRetrievalOptions.coldSearchBelow) {
+                ranking.consultedCold = true
+                let cold = Self.withoutCopies(await rankedRetrieval(
+                    request, classes: [.cold], legacyNameFallback: legacyNameFallback
+                ), of: warm)
+                let coldItems = Self.floored(cold, limit: MemoryRetrievalOptions.coldSearchItems)
+                if !coldItems.isEmpty {
+                    // Relevant warm and cold items merged by score (a tie goes
+                    // to the warm one); warm items below the floor come after,
+                    // so they never crowd out what the fallback found.
+                    let relevantWarm = warm.items.filter { warm.isRelevant($0) }
+                    let weakWarm = warm.items.filter { !warm.isRelevant($0) }
+                    ranking.items = (relevantWarm.map { ($0, 0) } + coldItems.map { ($0, 1) })
+                        .sorted { ($0.0.score, -$0.1) > ($1.0.score, -$1.1) }
+                        .map(\.0) + weakWarm
+                    ranking.coverage.merge(cold.coverage) { warm, _ in warm }
+                }
+            }
+        }
+        return ranking
     }
 
     /// The relevant items of a ranking, best first, at most `limit` notes:
@@ -643,7 +655,8 @@ extension MemoryEngine {
         _ request: MemorySearchRequest,
         classes override: Set<MemoryFolderClass>? = nil,
         appendSecondChunk: Bool = true,
-        measuredNotes: Int? = nil
+        measuredNotes: Int? = nil,
+        legacyNameFallback: Bool = true
     ) async -> MemoryRanking {
         let classes = override ?? classes(includeCold: request.includeCold)
         let scopeFilter = MemoryScopeFilter.parse(request.scope, domains: vaultConfig.restricted)
@@ -762,7 +775,9 @@ extension MemoryEngine {
                 ($0.score, $1.record.path, -$0.chunk.ordinal) > ($1.score, $0.record.path, -$1.chunk.ordinal)
             }
         }
-        if candidates.isEmpty {
+        // The title substring fallback has no coverage of its own. Keep it
+        // for existing callers; MCP search only admits ranked lexical hits.
+        if candidates.isEmpty, legacyNameFallback {
             for (position, hit) in titleAndTagMatches(request.query, classes: classes, limit: wanted, admit: passes).enumerated() {
                 guard let found = record(hit.path) else { continue }
                 candidates.append(Candidate(
@@ -1024,6 +1039,10 @@ extension MemoryEngine {
     public static let contextMinimumMaxChars = 2_400
 
     public func context(cwd: String?, task: String?, maxChars requested: Int = contextDefaultMaxChars) async -> MemoryContextResult {
+        await context(cwd: cwd, task: task, maxChars: requested, queryClient: nil)
+    }
+
+    func context(cwd: String?, task: String?, maxChars requested: Int, queryClient: String?) async -> MemoryContextResult {
         let maxChars = max(requested, Self.contextMinimumMaxChars)
         let hub = cwd.flatMap { projectHub(forWorkingDirectory: $0) }
         let projectDomain = hub?.domain
@@ -1082,13 +1101,19 @@ extension MemoryEngine {
             relevant = contextOrder(ranking, hub: hub, slug: slug, projectDomain: projectDomain)
             // Cold fallback: a thin warm answer is topped up from the archive
             // with what passes the same floor.
+            var coverage = ranking.coverage
             if relevant.count < MemoryRetrievalOptions.coldContextBelow {
                 let cold = Self.withoutCopies(await rankedRetrieval(
                     request, classes: [.cold], appendSecondChunk: false, measuredNotes: MemoryRetrievalOptions.contextMeasuredNotes
                 ), of: ranking)
                 taskRecords.merge(cold.records) { first, _ in first }
+                coverage.merge(cold.coverage) { first, _ in first }
                 relevant += contextOrder(cold, hub: hub, slug: slug, projectDomain: projectDomain)
                     .prefix(MemoryRetrievalOptions.coldContextItems)
+            }
+            if let queryClient, let task {
+                recordQuery(.context, query: task, scope: projectDomain, domain: projectDomain,
+                            items: relevant, grade: Self.queryGrade(relevant, coverage: coverage), client: queryClient)
             }
         }
 
@@ -1372,9 +1397,31 @@ extension MemoryEngine {
     public static let defaultReadMaxChars = 12_000
 
     public func read(handle: String, section: String?, maxChars: Int = defaultReadMaxChars) -> MemoryReadResult? {
-        guard let record = record(handle: handle),
-              let text = try? files.read(record.path)
-        else { return nil }
+        guard let record = record(handle: handle) else { return nil }
+        return read(record, section: section, maxChars: maxChars)
+    }
+
+    func readForTool(handle: String, scope: String?, section: String?, maxChars: Int) throws -> MemoryReadResult? {
+        let handle = handle.trimmingCharacters(in: .whitespaces)
+        guard !handle.isEmpty else { return nil }
+        let filter = MemoryScopeFilter.parse(scope, domains: vaultConfig.restricted)
+        var requiredDomain: String?
+        for var record in index.records(handle: handle) where record.folderClass != .system {
+            if vaultConfig.domain(ofRelativePath: record.path) != nil { record.folderClass = .segregated }
+            if let domain = record.domain, filter.onlyDomain != domain {
+                requiredDomain = requiredDomain ?? domain
+                continue
+            }
+            if filter.admits(record) { return read(record, section: section, maxChars: maxChars) }
+        }
+        if let domain = requiredDomain {
+            throw MCPToolFailure("This note is in a segregated domain. Call memory.read with scope: \"\(domain)\".")
+        }
+        return nil
+    }
+
+    private func read(_ record: MemoryNoteRecord, section: String?, maxChars: Int) -> MemoryReadResult? {
+        guard let text = try? files.read(record.path) else { return nil }
         let document = MemoryNoteDocument(text: text)
         let body = document.body
         // What memory.forget recorded about an archived note (§ 8).

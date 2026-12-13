@@ -75,9 +75,9 @@ final class MemoryMigrationPrereqTests: XCTestCase {
         XCTAssertNotNil(read)
     }
 
-    func testSameNotesOutsideAColdFolderFillEveryBucket() async throws {
+    func testSameNotesOutsideAColdFolderFillEveryNoteBucket() async throws {
         // Control: with `archive` no longer cold, the same files fill every
-        // bucket, so the empty queue above is the cold rule at work.
+        // note bucket, so the empty queue above is the cold rule at work.
         let vault = try V(config: """
             {"format": 2, "restricted": ["company"], "cold": [], "timezone": "Asia/Shanghai", "generator": "00000000-0000-4000-8000-000000000001"}
             """)
@@ -86,7 +86,7 @@ final class MemoryMigrationPrereqTests: XCTestCase {
         for _ in 0..<MemoryLifecyclePolicy.runbookSkillProposalHits { await engine.recordHits([V.ulid(108)]) }
         await engine.updateState { $0.pendingWrites.append("archive/interrupted.md") }
         let review = await engine.review(limit: 200, includeWeaklyLinked: true)
-        for category in MemoryReviewEntry.Category.allCases {
+        for category in MemoryReviewEntry.Category.allCases where category != .queryMiss {
             XCTAssertNotNil(review.counts[category.rawValue], "\(category) is not filled: \(review.counts)")
         }
     }

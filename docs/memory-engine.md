@@ -209,8 +209,8 @@ tie to a note is dropped before the block is written.
   optional chunk embeddings. Every column of both FTS tables also holds the
   text's joined CJK spans (§ 6). Schema version 6; an index of
   another version is deleted and rebuilt from the vault when it opens.
-- `usage.sqlite3` — per-note hit count and last hit time, per device.
-  Usage is never written into a note.
+- `usage.sqlite3` — per-note hit count and last hit time, per device,
+  plus a local `query_log` table for MCP retrieval (§ 8).
 - `state.json` — last brief time, last full scan, pending write journal.
 
 A rebuild swaps the index through a placeholder database in the same
@@ -362,8 +362,10 @@ place. The section may be empty, and then, when no note passed the floor at all,
 the answer says so and suggests `memory.search` with 2–4 specific keywords (a
 relevant note already shown as a workstream or the project hub needs no
 notice). Its "more item(s)" count is only
-relevant notes that did not fit. `memory.search` is looser: a one-keyword
-query works, and it orders by coverage.
+relevant notes that did not fit. The MCP `memory.search` list also uses the
+relevance floor and keeps the existing rank order. The Workbench retains
+its broader candidate list and the legacy substring fallback over note
+names. The MCP search uses indexed candidates and its scoped retry probes.
 
 **Archive fallback.** Without `includeCold`, when fewer than three (or
 `limit`, if smaller) warm notes pass the floor, the same query runs over the
@@ -378,6 +380,29 @@ that passes `includeCold` (true or false) turns the fallback off: `true`
 mixes cold notes in by score, `false` leaves them out. A cold folder is a
 top-level folder; a domain's folder is never cold, so domain rules (§ 7) hold
 for every result, and a `scope` naming a domain never reaches the archive.
+
+**Search list and excerpts.** `memory.search` spends `maxChars` first on
+whole, single-line entries for the highest-ranked relevant notes, up to
+`limit`. Each line shows the rank, title, kind, scope, trust tag, id and
+matched terms. The omission line counts relevant notes outside the list
+because of either cap. The remaining space is for excerpts in rank order.
+Search uses the existing best-chunk selection and can clip the last excerpt
+at a sentence or character boundary when space permits. JSON keeps one
+ranked `items` array; list-only items have the `headline` flag and empty
+text. Expanded items hold the excerpt and an Obsidian link.
+
+**Query quality and retries.** `zero` means no note survived the relevance
+floor. `weak` means the first surviving note covered at most half of the
+query concepts by the existing unweighted counts, which include common and
+absent words. Other queries are `ok`. The grade comes from the ranking
+before output budgets and also applies to the context task lookup for
+logging. Search appends up to 400 characters of retry guidance on `zero`
+and `weak` outside the answer budget (JSON: `retryHint`). It probes up
+to eight analysed terms in the scoped FTS index to flag absent concepts.
+Bounded probes of the indexed names column produce up to five titles,
+aliases or hub names with shared words or prefixes (three characters for
+Latin prefixes, two for CJK) and up to two matching entry pages. The probes
+apply the search filters and use metadata to select display names.
 
 **`memory.context`.** A `cwd` maps to a project hub through
 `MemoryVaultPaths.candidateSlugs`: inside a git checkout (found by a read-only
@@ -431,8 +456,10 @@ domains. The one rule is that the engine does not cross-reference them.
   prefers that domain's notes). The `memory.search` tool leaves every domain
   out unless its `scope` names one (`scope: "company"` searches only that
   domain; `-company` still works), its archive fallback included: domain
-  content is read only by a call made for that domain's task. The Workbench's
-  search, the user's own view, shows every domain with its tag.
+  content is read only by a call made for that domain's task. The
+  `memory.read` tool also requires the note's domain in `scope`, even when
+  the caller already holds the id. The Workbench, the user's own view,
+  searches and opens notes in every domain with their trust tags.
 - **No cross-references the engine makes.** A new note in a domain links only
   hubs of that domain; a note outside never gains a `[[link]]`, `entities` or
   `supersedes` pointing into one. Finding neighbours and relating (§ 9) happen
@@ -486,27 +513,40 @@ on by default; a vault is only ever bound by the user.
 | Tool | Does |
 | --- | --- |
 | `memory.context` | `{cwd?, task?, maxChars?}` → one brief for the start of a task: the user's standing preferences, the project hub's state block, open workstreams, and up to 6 notes relevant to `task` past the relevance floor (§ 6), each listing the terms it matched; when none passes, a notice suggests `memory.search` with 2–4 specific keywords. Pass `task` as a short phrase with its key nouns. Default 3,000 characters; a smaller `maxChars` is raised to 2,400 (say so once). Items carry an id, no link; one that does not fit is a one-line headline. A preference note enters whole (not its first chunk), sharing the section's budget; a longer one is cut at a paragraph (or its first paragraph at a sentence) with a pointer. |
-| `memory.search` | `{query, scope?, kind?, project?, includeCold?, limit?, maxChars?}` → chunks ranked by coverage of the query's terms (§ 6) with note id, title, trust tag, an `obsidian://` link and the terms each matched. Best with 2–4 specific keywords. `scope` is a note scope, a domain (`company`, searched alone) or an excluded domain (`-company`); without a domain in `scope`, segregated domains are left out (§ 7). Without `includeCold`, up to 3 `[archive · …]` notes are added when few warm notes pass the floor; `includeCold: true` mixes cold folders in, `false` turns that off. |
-| `memory.read` | `{id, section?, maxChars?}` → one note or one of its sections. |
-| `memory.save` | `{text, title?, kind?, project?, evidence?, source?, why?, scope?, cwd?, tags?, entities?, aliases?}` → runs the write pipeline (§ 9). `tags` (a leading `#` dropped, spaces as `-`), `entities` (slugs of existing, current hubs in the note's own domain, written as `"[[slug]]"` after the scope's hub; an unknown, ambiguous, retired or other-domain hub refuses the call — no hub is created) and `aliases` are trimmed, deduplicated case-insensitively and capped at 8 each, and go into the new note's front matter only (a merge into an existing note leaves its names alone; a hub created with `kind: "hub"` takes them too). Answers with what it did: created, merged into an existing note's evidence, recorded as superseding, or held as a candidate, and why. With `kind: "hub"` it creates a hub instead (§ 4): `project` is required, `scope` may only be a domain or `project:<slug>`, and an existing note with the hub's basename refuses it. |
+| `memory.search` | `{query, scope?, kind?, project?, includeCold?, limit?, maxChars?}` → ranked note list, excerpts and weak/empty-query guidance (§ 6). Search for the user's name for the object and its action or symptom. Keep the defaults (10 notes, 4,000 characters). `scope` is a note scope, a domain (`company`, searched alone) or an excluded domain (`-company`); without a domain in `scope`, segregated domains are left out (§ 7). Without `includeCold`, up to 3 `[archive · …]` notes are added when few warm notes pass the floor; `includeCold: true` mixes cold folders in, `false` turns that off. |
+| `memory.read` | `{id, scope?, section?, maxChars?}` → one note or section. Pass the exact domain in `scope` for a segregated note. Scope filters follow search. |
+| `memory.save` | `{text, title?, kind?, project?, evidence?, source?, why?, scope?, cwd?, tags?, entities?, aliases?}` → runs the write pipeline (§ 9). `tags` (a leading `#` dropped, spaces as `-`), `entities` (slugs of existing, current hubs in the note's own domain, written as `"[[slug]]"` after the scope's hub; an unknown, ambiguous, retired or other-domain hub refuses the call — no hub is created) and `aliases` are trimmed, deduplicated case-insensitively and capped at 8 each, and go into the new note's front matter only (a merge into an existing note leaves its names alone; a hub created with `kind: "hub"` takes them too). Answers with what it did: created, merged into an existing note's evidence, recorded as superseding, or held as a candidate, and why. New notes without aliases get a hint to add the user's usual names with `memory.tag`. With `kind: "hub"` it creates a hub instead (§ 4): `project` is required, `scope` may only be a domain or `project:<slug>`, and an existing note with the hub's basename refuses it. |
 | `memory.verify` | `{id, evidence?, volatility?}` → the caller re-checked this against reality; sets `verified` to today and `source: verified`. `volatility` (`stable`, `slow`, `volatile`) rewrites that key in the same byte-preserving edit, and the answer says "Volatility changed from X to Y" (or "stays"). Lowering it (towards `stable`; a missing value counts as `volatile`) needs at least one evidence item on this call, or the whole call is refused and nothing changes, so a note never leaves the stale queue without a reason on record; raising it needs none. Staleness (§ 6, § 10) follows the new value at once: a historical record ("what happened on a date") verified with `volatility: stable` leaves the stale queue for good. A `candidate` with at least one evidence item (in the call or already on the note) becomes `active`, and the answer says so; without evidence it stays a candidate and the answer says what is missing. A candidate whose `supersedes` note is still `active` is an interrupted replacement (§ 9): with evidence, verify finishes it with the same steps — the old note is marked `superseded` with `superseded_by`, then the candidate becomes `active` — and the answer says so; without evidence nothing about the pair changes. An old note that cannot be marked (in a cold folder, another domain, or unwritable) leaves the candidate a candidate, and the answer says what is on disk. A candidate is also not promoted while a note it supersedes that is already `superseded` names another note in `superseded_by`: that other note is the current replacement, and the answer names it and offers to supersede it with this statement or forget the candidate. A promoted candidate keeps its `contradicts`; the answer names the contradicted notes still current, and `memory.review` keeps listing the conflict. |
 | `memory.supersede` | `{id?, ids?, text, evidence?, why}` → writes the replacement and links it with the notes it replaces. `id` names one note, `ids` several (both may be given; at least one is required, at most 50, a note named twice counts once). Every old note is checked before anything is written: each must exist outside a cold folder, none may be `superseded` already (refused with its replacement's id), all must be in one domain (outside every domain, or the same one), and a hub is replaced only on its own. The replacement takes the first note's kind, scope and volatility and the union of their in-domain `entities`; its `supersedes` lists every old note, and each old note gets `status: superseded` and `superseded_by` (§ 9's staged order). The old notes stay. If marking one fails, the answer is `incomplete` and names which old notes are already marked, which are unchanged and still current, and that the replacement is a candidate; `memory.verify` on it with evidence marks the rest and promotes it. |
 | `memory.forget` | `{id, why, mergedInto?}` → `status: archived`, with `why` kept as `archived_reason`; `mergedInto` (an `active` or `candidate` note of the same domain, not the note itself) is kept as `merged_into`. Nothing else changes and nothing is deleted. Forgetting an archived note again only records the reason and pointer. `memory.read` shows both ("archived because: …", "merged into …"). |
 | `memory.rehome` | `{id, project}` → files the note under another existing hub: `scope` becomes the hub's own scope (`project:<slug>`, or e.g. `host:<slug>` for a hub scoped so), `entities` drops the link to the old scope's hub and gains `[[<slug>]]`, and `updated` is set. Other entities, the body (its links included) and the file's place are unchanged. Refused for a hub, a cold note, an unknown, ambiguous or retired hub, and a hub in another domain. A note already filed there answers `rehomed` with "Nothing changed". Both hubs' blocks follow on the next daily pass. |
 | `memory.tag` | `{id, addTags?, removeTags?, addEntities?, removeEntities?, addAliases?, removeAliases?, evidence?}` → changes a note's names so recall finds it: starts from those lists as they are on disk (an Obsidian edit since the last index pass is kept) and rewrites only `tags`, `entities`, `aliases` (and `evidence` when given: appended whole, trimmed and deduplicated, never cut) and `updated`, through the same byte-preserving front-matter edit as `memory.verify`; every other line stays. Added entities follow `memory.save`'s rules; the link to the scope's own hub is not removed here (`memory.rehome` moves it). Refused for a cold or archived note, with nothing to change, or when write tools are off. The answer lists exactly what changed (`tags +a, −b; entities +[[x]]`); action `tagged`. |
-| `memory.review` | `{limit?, scope?}` → the queue a maintainer works through: candidates, conflicts, stale volatile notes, oversized and non-conforming notes, duplicate basenames, proposals, interrupted writes, and **weakly-linked** notes (active, outside every domain and cold folder, `scope: global`, no tags, entities or aliases: recall can match them only by their body; `Next:` names `memory.tag`). The weakly-linked category is the tool's only: the Workbench queue and its counts leave it out. Cold folders are left out (§ 2). The text answer closes with `Next:` and one line per category present, naming the tool call that settles it (JSON: `next`, category → line). Splitting an oversized note's body is not a tool call: a maintenance script does it, and the line says so. |
+| `memory.review` | `{limit?, scope?}` → the queue a maintainer works through: candidates, conflicts, stale volatile notes, oversized and non-conforming notes, duplicate basenames, proposals, interrupted writes, and **weakly-linked** notes (active, outside every domain and cold folder, `scope: global`, no tags, entities or aliases: recall can match them only by their body; `Next:` names `memory.tag`). `query-miss` groups recent zero/weak queries (see below). Both upkeep categories appear only in this tool and stay out of the Workbench queue and its counts. Cold folders are left out (§ 2). The text answer closes with `Next:` and one line per category present, naming the tool call that settles it (JSON: `next`, category → line). Splitting an oversized note's body is not a tool call: a maintenance script does it, and the line says so. |
 
-Server instructions tell an agent to call `memory.context` once when it starts
-a task (with a short task phrase holding the key nouns), `memory.search` with
-2–4 specific keywords before asking the user something they may have said
-before, when the work turns to a tool, service, model, host or person the
-opening brief did not cover, and before telling the user that something does
-not exist or cannot be done (it searches every project unless one is passed;
-read each result's `matched` terms), and `memory.save` when it learns something that will matter in a later
-session, a correction or preference the user states as soon as it is stated. They are sent whenever a vault is bound in the settings, including
-while it is still opening at launch; until it is ready, a tool call answers
-that the vault is still opening (never that none is bound), and after a
-rebind no call is answered from the previous vault.
+**Query log.** Each MCP search and context task lookup (a nonblank
+`task`) queues a local event in `usage.sqlite3` off the retrieval path.
+Events store the time, tool, original query clipped to 200 characters,
+request scope, domain, grade, first three relevant ids before output limits,
+and the bridge's `vibebar/client` name when available. `MemorySecretScanner`
+checks the full query before clipping. A credential match yields a null
+query, which review skips. The log keeps at most 5,000 events and expires
+events older than 30 days on open, write and query review. Search logs an
+explicit domain and context logs its cwd project's domain, each under that
+one domain. A review must name a segregated domain in `scope` to see its
+queries. Otherwise review shows outside-domain queries, optionally filtered
+by note scope. Review groups identical stored strings across both tools,
+newest first, with counts of zero and weak events. Its `Next` line asks the
+agent to find the intended note and add aliases through `memory.tag`.
+
+**Tool discovery.** Memory instructions come first in `initialize` whenever
+a vault is bound, including while it opens. Call `memory.context` at task
+start and use `memory.search` when the topic changes or before asking about
+something the user may have recorded. Retry with different user terms if
+the first search result is irrelevant or clipped. `memory.context`,
+`memory.search` and `memory.read` advertise `_meta["anthropic/alwaysLoad"]: true`
+in `tools/list`. Claude Code loads them upfront unless the client
+configuration overrides the mark. Until a bound vault is ready, calls say
+it is opening. After a rebind they are served by the new vault.
 
 ## 9. Write pipeline
 

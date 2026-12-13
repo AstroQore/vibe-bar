@@ -40,15 +40,14 @@ value is raised to the engine's minimum with a notice. The brief holds
 standing preferences, the project hub's state, open workstreams and up to six
 relevant notes, each with an id for `memory.read`.
 
-A line like `N relevant item(s) did not fit maxChars` means memory is **not**
-empty: run `memory.search`. An empty task section is no proof that nothing is
-known either; follow its notice and search.
+If the task section is empty or relevant items did not fit, run `memory.search`.
 
-**Before asking the user: `memory.search`.** Pass 2–4 specific keywords: names,
-hosts, error strings, component names. If nothing comes back, retry with
-another name for the same thing (an abbreviation, the other language, the old
-name). Each result lists the terms it `matched`. Drop a hit that matched only
-generic words.
+**Before asking the user: `memory.search`.** Use the user's words for the object
+and an action or symptom. Leave `maxChars` and `limit` at their defaults.
+Scan ranked titles, ids and `matched` terms, then read excerpts or open an id.
+If the first hit is irrelevant or clipped, retry with different words.
+For weak or empty results, use the absent terms, indexed names and entry
+pages in the retry hint to choose a better query.
 
 **When the work changes topic: `memory.search` again.** The opening brief
 covers the task words you passed then, ranks the cwd project's notes first
@@ -59,7 +58,7 @@ supported or cannot be done: what the user set up elsewhere is often recorded
 under another project. `memory.search` covers every project unless you pass
 `project`.
 
-**`memory.read`** takes an id (and optionally a `section`) and opens one note.
+**`memory.read`** opens a note by id, optionally with a `section`. Pass its domain as `scope`.
 
 **Trust tags.** Every result carries one in brackets, such as
 `[verified 2026-11-20]` or `[company · user-stated]`. Re-check against the real

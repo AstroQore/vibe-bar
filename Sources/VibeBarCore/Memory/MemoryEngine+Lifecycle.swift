@@ -49,7 +49,9 @@ extension MemoryEngine {
     /// `includeWeaklyLinked` adds the `weakly-linked` category (the
     /// `memory.review` tool asks for it; the Workbench queue and its counts
     /// leave it out).
-    public func review(limit: Int = 50, scope: String? = nil, includeWeaklyLinked: Bool = false) -> MemoryReviewResult {
+    public func review(
+        limit: Int = 50, scope: String? = nil, includeWeaklyLinked: Bool = false, includeQueryMisses: Bool = false
+    ) -> MemoryReviewResult {
         let usageCounts = usageCounts()
         let now = configuration.now()
         let filter = MemoryScopeFilter.parse(scope, domains: vaultConfig.restricted)
@@ -132,6 +134,15 @@ extension MemoryEngine {
                 category: .pending, id: MemoryVaultPaths.basename(of: path), title: MemoryVaultPaths.basename(of: path),
                 path: path, reason: "a write was interrupted; check the note in Obsidian", link: link(path)
             ))
+        }
+        if includeQueryMisses {
+            let misses = usage?.recentMisses(domain: filter.onlyDomain, scope: filter.frontMatterScope, now: now) ?? []
+            for miss in misses {
+                entries.append(MemoryReviewEntry(
+                    category: .queryMiss, id: "query:\(miss.id)", title: miss.query, path: "",
+                    reason: "\(miss.zero + miss.weak) time(s) · zero \(miss.zero) · weak \(miss.weak)", link: ""
+                ))
+            }
         }
         var counts: [String: Int] = [:]
         for entry in entries { counts[entry.category.rawValue, default: 0] += 1 }

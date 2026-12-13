@@ -225,7 +225,14 @@ public final class MCPServer: @unchecked Sendable {
             return .object([:])
         case "tools/list":
             let tools = MCPToolCatalog.all + (memory == nil ? [] : MemoryMCPSurface.tools)
-            return .object(["tools": .array(tools.map { MCPToolNaming.listed($0, style: style).json })])
+            let listed = tools.map { tool in
+                let definition = MCPToolNaming.listed(tool, style: style).json
+                guard MemoryMCPSurface.upfrontToolNames.contains(tool.name), var fields = definition.objectValue
+                else { return definition }
+                fields["_meta"] = .object(["anthropic/alwaysLoad": .bool(true)])
+                return MCPJSON.object(fields)
+            }
+            return .object(["tools": .array(listed)])
         case "resources/list":
             return .object(["resources": .array(MCPResourceCatalog.all.map(\.json))])
         case "resources/templates/list":
@@ -243,7 +250,7 @@ public final class MCPServer: @unchecked Sendable {
 
     private func initializeResult(style: MCPToolNameStyle) async -> MCPJSON {
         let info = await dataSource.serverInfo()
-        let memoryInstructions = await memory?.instructions().map { " " + $0 } ?? ""
+        let memoryInstructions = await memory?.instructions().map { $0 + "\n\n" } ?? ""
         return .object([
             "protocolVersion": .string(Self.protocolVersion),
             "capabilities": .object([
@@ -255,13 +262,12 @@ public final class MCPServer: @unchecked Sendable {
                 "version": .string(info.version)
             ]),
             "instructions": .string(MCPToolNaming.respell(
-                "Vibe Bar reports this Mac's AI subscription quota, token usage, spend and local "
+                memoryInstructions + "Vibe Bar reports this Mac's AI subscription quota, token usage, spend and local "
                     + "agent sessions. Read the vibebar://naming-spec resource before comparing "
                     + "providers: quota answers use company / SubProvider names, usage answers use "
                     + "harness names, and the two must never be mixed in one list. To read another "
                     + "agent's session: sessions.search, then sessions.transcript with 'find'; "
-                    + "format \"text\" is the cheapest way to read either. vibebar://tools has the details."
-                    + memoryInstructions,
+                    + "format \"text\" is the cheapest way to read either. vibebar://tools has the details.",
                 style: style
             ))
         ])

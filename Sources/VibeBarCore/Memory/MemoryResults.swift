@@ -59,9 +59,10 @@ public struct MemorySearchItem: Hashable, Sendable, Encodable {
 
 public struct MemorySearchResult: Sendable, Encodable {
     public let items: [MemorySearchItem]
-    /// Results that matched but did not fit `maxChars`.
+    /// Relevant notes missing from the ranked list (budget or limit).
     public let omitted: Int
     public let notice: String?
+    public var retryHint: String? = nil
 }
 
 public struct MemoryReadResult: Sendable, Encodable {
@@ -100,6 +101,8 @@ public struct MemoryContextResult: Sendable, Encodable {
 public struct MemoryReviewEntry: Hashable, Sendable, Encodable {
     public enum Category: String, Sendable, Encodable, CaseIterable {
         case candidate, conflict, stale, oversized, nonconforming, duplicate, proposal, pending
+        /// A recent zero or weak task query. Only shown by memory.review.
+        case queryMiss = "query-miss"
         /// An active note outside every domain and cold folder, scoped
         /// `global`, with no tags, entities or aliases: recall can find it
         /// only by its body. Listed by the `memory.review` tool, not in the
@@ -145,6 +148,8 @@ extension MemoryReviewEntry.Category {
             "optional: act on the suggestion or leave it."
         case .pending:
             "open the file in Obsidian; a candidate replacement is finished by memory.verify with evidence."
+        case .queryMiss:
+            "find the note that should have matched, then use memory.tag with addAliases to add the user's words."
         case .weaklyLinked:
             "memory.tag adds tags, entities (existing hub slugs) and aliases (other-language names, abbreviations) so recall finds it."
         }
@@ -182,6 +187,7 @@ public struct MemoryWriteResult: Sendable, Encodable, Equatable {
     public let link: String?
     public let related: [String]
     public let message: String
+    public var findabilityHint: String? = nil
 }
 
 /// Rendering rules shared by every surface: trust tags (§ 6), Obsidian links
@@ -285,6 +291,42 @@ public enum MemoryFormatting {
         return parts.joined(separator: "\n\n")
     }
 
+    static func singleLine(_ text: String) -> String {
+        text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    static func searchListLine(_ item: MemorySearchItem, rank: Int) -> String {
+        "[\(rank)] \(singleLine(item.title)) · \(item.kind ?? "note") · \(singleLine(item.scope)) "
+            + "\(singleLine(item.trust)) · id \(singleLine(item.id)) · matched: "
+            + (item.matched.isEmpty ? "—" : singleLine(item.matched.joined(separator: ", ")))
+    }
+
+    static let searchExcerptHeading = "## Excerpts"
+
+    static func searchExcerpt(_ item: MemorySearchItem, rank: Int) -> String {
+        let heading = item.heading.isEmpty ? "" : " · § " + singleLine(item.heading)
+        return "[\(rank)] \(item.link)\(heading)\n\(item.text)"
+    }
+
+    static func searchOmission(_ count: Int) -> String {
+        "-- \(count) more match(es) did not fit the ranked list (limit or maxChars)."
+    }
+
+    static func rankedSearchText(_ result: MemorySearchResult) -> String {
+        var parts: [String] = []
+        if !result.items.isEmpty {
+            parts.append(result.items.enumerated().map { searchListLine($1, rank: $0 + 1) }.joined(separator: "\n"))
+        }
+        let excerpts = result.items.enumerated().compactMap { offset, item in
+            item.isHeadline ? nil : searchExcerpt(item, rank: offset + 1)
+        }
+        if !excerpts.isEmpty { parts.append(searchExcerptHeading + "\n\n" + excerpts.joined(separator: "\n\n")) }
+        if result.omitted > 0 { parts.append(searchOmission(result.omitted)) }
+        if let notice = result.notice { parts.append(notice) }
+        if let hint = result.retryHint { parts.append(hint) }
+        return parts.joined(separator: "\n\n")
+    }
+
     public static func text(_ result: MemoryContextResult) -> String {
         var parts: [String] = []
         if let project = result.project { parts.append("Project: \(project)") }
@@ -331,7 +373,11 @@ public enum MemoryFormatting {
         }.joined(separator: " · ")
         var lines = ["Review queue: " + summary]
         for entry in result.entries {
-            lines.append("- [\(entry.category.rawValue)] \(entry.title) (id \(entry.id)): \(entry.reason)\n  \(entry.link)")
+            if entry.category == .queryMiss {
+                lines.append("- [query-miss] \(singleLine(entry.title)) · \(entry.reason)")
+            } else {
+                lines.append("- [\(entry.category.rawValue)] \(entry.title) (id \(entry.id)): \(entry.reason)\n  \(entry.link)")
+            }
         }
         if result.omitted > 0 { lines.append("-- \(result.omitted) more entr(ies) beyond 'limit'.") }
         let shown = MemoryReviewEntry.Category.allCases.filter { category in result.entries.contains { $0.category == category } }
@@ -351,6 +397,7 @@ public enum MemoryFormatting {
         }
         if let link = result.link { lines.append(link) }
         if !result.related.isEmpty { lines.append("related: " + result.related.joined(separator: ", ")) }
+        if let hint = result.findabilityHint { lines.append(hint) }
         return lines.joined(separator: "\n")
     }
 }
