@@ -87,8 +87,12 @@ extension MemoryEngine {
             let matches = Self.termsMatching(terms, in: names)
             let concepts = Set(matches.map(\.concept)).count
             let specific = Set(matches.filter { !common.contains($0.text) && !Self.isShortWord($0) }.map(\.concept)).count
-            guard specific > 0 || concepts >= 2 else { return nil }
-            return (record, specific, concepts, Self.namePhrase(in: record, phrases: phrases)?.count ?? 0)
+            // One shared word is how unrelated pages drift in ("forwarding"
+            // names mail, chat and proxy pages alike): a page is suggested on
+            // two specific concepts in its names, or a whole name in the task.
+            let phrase = Self.namePhrase(in: record, phrases: phrases)?.count ?? 0
+            guard specific >= 2 || phrase > 0 else { return nil }
+            return (record, specific, concepts, phrase)
         }.sorted {
             ($0.specific, $0.concepts, $0.phrase, $1.record.path) > ($1.specific, $1.concepts, $1.phrase, $0.record.path)
         }.map(\.record)

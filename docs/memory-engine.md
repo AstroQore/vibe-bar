@@ -456,9 +456,10 @@ as title, first alias (when present), and id. First take hubs in the project's
 domain by how many of its active notes link to them in `entities`. A project
 note is identified by its scope or by an entity linking to the project.
 Task matches can fill the remaining places in the same visible domains as
-task retrieval. The hub's names must match at least one non-common term
-longer than two characters for Latin words, or at least two distinct
-concepts. Frequency follows the warm task corpus above. A separate list
+task retrieval. The hub's names must match at least two distinct non-common
+concepts of the task (a Latin word of two characters or fewer does not count),
+or one of its names must appear whole in the task: a single shared word names
+unrelated pages alike. Frequency follows the warm task corpus above. A separate list
 shows up to three installed skills. First, rank by the number of distinct
 non-common task concepts found in the skill name or description. Then add
 skills whose directory name or front-matter name matches the full project

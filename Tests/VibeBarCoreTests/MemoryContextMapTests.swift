@@ -154,7 +154,9 @@ final class MemoryContextMapTests: XCTestCase {
         let engine = try vault.engine()
         await engine.reconcile()
         let context = await engine.context(cwd: "/Users/example/projects/orbit-bot", task: "给乌拉圭节点配 DMIT HK 转发")
-        XCTAssertEqual(context.relatedHubs.map(\.id), [3, 2, 4, 7].map(V.ulid))
+        // Linked hubs first; of the task matches only "HK 转发" stays, its whole
+        // name being in the task. One shared word ("DMIT", "转发") is not enough.
+        XCTAssertEqual(context.relatedHubs.map(\.id), [3, 2, 7].map(V.ulid))
         XCTAssertEqual(context.relatedSkills, ["relay-maintainer", "dmit-auditor", "orbit-bot-maintainer"])
     }
 
