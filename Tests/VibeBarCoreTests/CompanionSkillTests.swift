@@ -368,6 +368,19 @@ final class CompanionSkillTests: XCTestCase {
         }
     }
 
+    func testMemorySkillAdvertisesLastingLearningAndTaskCorrections() throws {
+        let skill = try XCTUnwrap(CompanionSkillCatalog.bundled().first { $0.directory == "vibe-bar-memory" })
+        let url = skill.source.appendingPathComponent("SKILL.md")
+        let description = try XCTUnwrap(SkillFrontmatterParser.parse(contentsOf: url).description)
+        for trigger in ["a verified fact", "a decision", "a runbook", "a failure and its cause",
+                        "a user preference", "unfinished work", "task-only corrections"] {
+            XCTAssertTrue(description.contains(trigger), trigger)
+        }
+        let body = try String(contentsOf: url, encoding: .utf8)
+        XCTAssertTrue(body.contains("in the same turn when the user states a lasting preference"))
+        XCTAssertTrue(body.contains("Reassess them in `memory.wrapup`"))
+    }
+
     func testMemorySkillListsEveryWriteResultAction() throws {
         let skill = try XCTUnwrap(CompanionSkillCatalog.bundled().first { $0.directory == "vibe-bar-memory" })
         let text = try String(contentsOf: skill.source.appendingPathComponent("SKILL.md"), encoding: .utf8)

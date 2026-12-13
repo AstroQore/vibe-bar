@@ -76,7 +76,7 @@ final class MemorySessionCorrectionsTests: XCTestCase {
         let brief = try await Self.call(server, "memory.context")
         XCTAssertEqual(try Self.listed(brief), ["For release notes use Chinese.", "For Orbit use the menu command."])
         let text = try await Self.call(server, "memory.context", json: false)
-        XCTAssertTrue(Self.answerText(text).hasPrefix("## User corrections in this session"))
+        XCTAssertTrue(Self.answerText(text).hasPrefix("## Recent corrections on this connection"))
 
         let replacement = try await Self.record(server, "For Orbit use the CLI.", replaces: first.id)
         XCTAssertNotEqual(replacement.id, first.id)
@@ -287,6 +287,7 @@ final class MemorySessionCorrectionsTests: XCTestCase {
         let direct = try await Self.call(server, "memory.correction", ["text": .string("Use the CLI.")], meta: [:])
         XCTAssertTrue(T.isError(direct))
         XCTAssertTrue(Self.answerText(direct).contains("require a session ID"))
+        XCTAssertTrue(Self.answerText(direct).contains("call memory.save directly without correctionId"))
         XCTAssertFalse(FileManager.default.fileExists(atPath: db.path))
         for (tool, args) in [("memory.context", [:]), ("memory.wrapup", Self.points)] {
             let previous = try await Self.call(server, tool, args, meta: [:])

@@ -110,7 +110,7 @@ public struct MemoryContextHub: Sendable, Encodable {
 }
 
 struct MemoryCorrectionSection {
-    static let heading = "## User corrections in this session"
+    static let heading = "## Recent corrections on this connection"
     let items: [MemorySessionCorrection]
     let omitted: Int
     let cost: Int

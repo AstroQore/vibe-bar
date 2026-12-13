@@ -38,8 +38,7 @@ public struct MCPToolNameTagger: Sendable {
         if style != .underscore {
             // Every other line of an ordinary client passes byte for byte.
             guard line.range(of: Self.toolCallMarker) != nil
-                || line.range(of: Self.escapedToolCallMarker) != nil
-                || line.range(of: Self.unicodeEscapeMarker) != nil else { return line }
+                || line.range(of: Self.escapedToolCallMarker) != nil else { return line }
             return tagged(line, style: nil) ?? line
         }
         return tagged(line, style: .underscore) ?? line
@@ -48,7 +47,6 @@ public struct MCPToolNameTagger: Sendable {
     private static let toolCallMarker = Data("\"tools/call\"".utf8)
     /// The same method from a serializer that escapes slashes (`tools\/call`).
     private static let escapedToolCallMarker = Data("\"tools\\/call\"".utf8)
-    private static let unicodeEscapeMarker = Data("\\u".utf8)
     /// The `_meta` key carrying the bridge's client name on a `tools/call`.
     public static let clientMetaKey = "vibebar/client"
     static let sessionMetaKey = "vibebar/session"

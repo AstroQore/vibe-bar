@@ -373,20 +373,29 @@ final class MCPToolNamingTests: XCTestCase {
         let firstMeta = try meta(bridge.process(line: first))
         let secondMeta = try meta(bridge.process(line: second))
         let unicode = Data(#"{"jsonrpc":"2.0","id":3,"method":"tools\u002fcall","params":{"name":"memory.context"}}"#.utf8)
-        let unicodeMeta = try meta(bridge.process(line: unicode))
+        XCTAssertEqual(bridge.process(line: unicode), unicode)
         let otherMeta = try meta(otherBridge.process(line: second))
         let session = try XCTUnwrap(firstMeta[MCPToolNameTagger.sessionMetaKey]?.stringValue)
         XCTAssertNotNil(UUID(uuidString: session))
         XCTAssertEqual(firstMeta["threadId"], .string("thread-a"))
         XCTAssertEqual(firstMeta["sessionId"], .string("host-session"))
         XCTAssertEqual(secondMeta[MCPToolNameTagger.sessionMetaKey], .string(session))
-        XCTAssertEqual(unicodeMeta[MCPToolNameTagger.sessionMetaKey], .string(session))
         let otherID = try XCTUnwrap(otherMeta[MCPToolNameTagger.sessionMetaKey]?.stringValue)
         XCTAssertNotEqual(otherID, session)
 
         var strict = MCPToolNameTagger(forced: .underscore)
         XCTAssertNil(try meta(strict.process(line: hello))[MCPToolNameTagger.sessionMetaKey])
         XCTAssertNotNil(try meta(strict.process(line: second))[MCPToolNameTagger.sessionMetaKey])
+    }
+
+    func testOrdinaryTaggerPassesUnicodePayloadsThroughAndTagsToolCalls() throws {
+        var tagger = MCPToolNameTagger(forced: .dotted)
+        let ping = Data(#" { "id": 1, "method": "ping", "params": {"label":"\u4efb\u52a1"} } "#.utf8)
+        XCTAssertEqual(tagger.process(line: ping), ping)
+        let tool = Data(#"{"id":2,"method":"tools\/call","params":{"name":"memory.context","arguments":{"task":"\u4efb\u52a1"}}}"#.utf8)
+        let tagged = try JSONDecoder().decode(MCPJSON.self, from: tagger.process(line: tool))
+        XCTAssertNotNil(tagged["params"]?["_meta"]?[MCPToolNameTagger.sessionMetaKey]?.stringValue)
+        XCTAssertEqual(tagged["params"]?["arguments"]?["task"]?.stringValue, "任务")
     }
 
     func testTaggerPreservesMalformedMetaAndStampsNullMeta() throws {

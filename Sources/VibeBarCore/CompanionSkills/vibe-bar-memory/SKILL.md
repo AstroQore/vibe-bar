@@ -4,10 +4,10 @@ description: >-
   Use the shared long-term memory that Vibe Bar serves from an Obsidian vault
   through its MCP tools (memory.context, memory.search, memory.read,
   memory.save, memory.supersede, memory.verify, memory.forget, memory.tag,
-  memory.review, memory.correction, memory.wrapup). Use at the start of a task, before asking the
-  user something they may have told an agent before ("what did we decide",
-  "how did we fix this last time"), and whenever you learn something a later
-  session will need. Requires Vibe Bar to be running with a vault bound.
+  memory.review, memory.correction, memory.wrapup). Use at task start, for task-only
+  corrections, before asking "what did we decide" or "how did we fix this last time",
+  or when learning a verified fact, a decision, a runbook, a failure and its cause,
+  a user preference, or unfinished work. Requires Vibe Bar with a vault bound.
 ---
 
 # Vibe Bar memory
@@ -35,7 +35,7 @@ standing preferences, the project hub's state, open workstreams, related
 entry pages and skills, and up to six relevant notes, each with an id for `memory.read`.
 
 **Resuming from a compacted summary:** call `memory.context` again first, with
-the same `cwd` and task, to recover task state and this session's corrections.
+the same `cwd` and task to recover task state and recent corrections on this connection.
 If the task section is empty or relevant items did not fit, run `memory.search`.
 
 **Before asking the user: `memory.search`.** Use the user's words for the object
@@ -78,19 +78,19 @@ that belongs to that domain, and keep its content out of other work.
 
 ## Writing
 
-Save with `memory.save` as soon as you learn something that will change how a
-later session judges, acts or collaborates: a preference or correction, a
-verified fact, a decision and the options rejected, a runbook, a failure and
-its root cause, a capability limit, unfinished work.
+Call `memory.save` in the same turn when the user states a lasting preference
+or fact. Save other lessons a later session can use, such as a verified fact,
+a decision and its rejected options, a runbook, a failure and its cause, a
+capability limit, or unfinished work.
 
 - **One thing per note**, self-contained: readable without this conversation.
 - **File it by topic**, not by the project you happen to be in. A fact about a
   host belongs to that host's hub even when you learned it in another repo.
   What a tool, model, API or service is and can do goes in a `global` (or that
   tool's hub) note; a project note says only how that project uses it.
-- **When the user corrects you, call `memory.correction`** with `text` and
-  `cwd`. Use `replaces` with new text or `withdraw` when they change their mind.
-  This stays local to the session. Use `memory.save` separately for lasting facts or preferences.
+- **For task-only corrections, call `memory.correction`** with `text` and `cwd`.
+  Use `replaces` with new text or `withdraw` to remove an outdated correction.
+  Reassess them in `memory.wrapup` and save any that apply beyond the task.
 - **Title it the way someone would search for it**: the nouns, not "Fix
   applied" or "Notes from today".
 - Pass `project` or `cwd`, `entities` (slugs of existing hubs only; an unknown

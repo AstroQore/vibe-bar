@@ -47,9 +47,14 @@ final class MemoryMCPSurfaceTests: XCTestCase {
         let boundInit = try T.decode(await server.handle(line: T.line(id: 3, method: "initialize")))
         let instructions = try XCTUnwrap(boundInit["result"]?["instructions"]?.stringValue)
         XCTAssertTrue(instructions.hasPrefix("Shared memory: call memory.context once"))
-        XCTAssertTrue(instructions.contains("Call memory.correction when the user corrects you"))
+        XCTAssertTrue(instructions.contains("Call memory.save in the same turn when the user states a lasting preference or fact"))
+        XCTAssertTrue(instructions.contains("Use memory.correction for task-only corrections and reassess them in memory.wrapup"))
+        XCTAssertTrue(MemoryMCPSurface.correction.description.contains("Call memory.save in the same turn"))
+        XCTAssertTrue(MemoryMCPSurface.correction.description.contains("task-only corrections and reassess them in memory.wrapup"))
         XCTAssertTrue(instructions.contains("first call memory.context again"))
         XCTAssertTrue(MemoryMCPSurface.context.description.contains("compacted summary"))
+        XCTAssertTrue(MemoryMCPSurface.context.description.contains("earlier conversations in the same client"))
+        XCTAssertTrue(MemoryMCPSurface.context.description.contains("memory.correction with withdraw"))
     }
 
     func testUnboundAnswersClearlyAndWriteToolsAreGated() async throws {

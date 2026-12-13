@@ -50,8 +50,9 @@ public final class MemoryMCPSurface: @unchecked Sendable {
         when the work turns to a tool, service, model, host or person the opening brief did not cover, \
         and before you tell the user that something does not exist or cannot be done; \
         it searches every project unless you pass one, and each result lists the terms it 'matched', so drop weak hits. \
-        Call memory.correction when the user corrects you. On resuming from a compacted summary, first call memory.context again to recover task state and corrections. \
-        Call memory.save when you learn something that will matter in a later session; never save secrets. Use memory.wrapup to check remaining points before saving at task close. \
+        Call memory.save in the same turn when the user states a lasting preference or fact. Also save what you learn if it will matter in a later session. Never save secrets. \
+        Use memory.correction for task-only corrections and reassess them in memory.wrapup. \
+        On resuming from a compacted summary, first call memory.context again to recover task state and recent corrections. Use memory.wrapup to check remaining points at task close. \
         If a memory write is refused, incomplete or fails, tell the user what was not saved and why; never let it pass silently.
         """
 
@@ -109,10 +110,11 @@ public final class MemoryMCPSurface: @unchecked Sendable {
         name: "memory.context",
         title: "Memory brief for a task",
         description: """
-            Call at task start and first when resuming from a compacted summary to recover task state and corrections. Call memory.correction when the user corrects you. Returns session corrections, standing preferences, the cwd project hub's state, \
-            open workstreams, related entry pages and local skills, and up to 6 notes covering the task. \
-            Omit maxChars. If the task section is empty, use memory.search with 2–4 specific keywords. \
-            Task notes carry a trust tag, an id for memory.read and matched terms.
+            Call at task start and first after a compacted summary. \
+            Returns standing preferences, project state, open workstreams, entry pages, local skills and up to 6 task notes with trust tags, IDs and matches. \
+            Recent corrections on this connection can come from earlier conversations in the same client. \
+            Ignore unrelated corrections. Use memory.correction with withdraw for outdated entries. \
+            Omit maxChars. If the task section is empty, use memory.search with 2–4 specific keywords.
             """,
         inputSchema: MCPToolCatalog.object(properties: [
             "cwd": MCPToolCatalog.string("Absolute working directory; selects the project hub."),
@@ -187,8 +189,13 @@ public final class MemoryMCPSurface: @unchecked Sendable {
 
     public static let correction = MCPTool(
         name: "memory.correction",
-        title: "Record a correction for this session",
-        description: "Call when the user corrects you. Stores the correction locally for this session and the cwd's domain. Pass text to record, text and replaces to update, or withdraw alone to remove. Works with vault writes off.",
+        title: "Record a task correction",
+        description: """
+            Call memory.save in the same turn when the user states a lasting preference or fact. \
+            Use memory.correction for task-only corrections and reassess them in memory.wrapup. \
+            Corrections stay local to this connection and the cwd domain. \
+            Pass text to record, text and replaces to update, or withdraw alone to remove. Works with vault writes off.
+            """,
         inputSchema: MCPToolCatalog.object(properties: [
             "text": .object([
                 "type": .string("string"), "minLength": .int(1), "maxLength": .int(400),
@@ -204,7 +211,7 @@ public final class MemoryMCPSurface: @unchecked Sendable {
     public static let wrapup = MCPTool(
         name: "memory.wrapup",
         title: "Check memory points at task close",
-        description: "Check each point for duplicates, conflicts, or credentials before saving. Provide cwd or project. Shows up to two related notes to compare, and this session's corrections still to review. Read-only, with suggested next calls.",
+        description: "Check each point for duplicates, conflicts, or credentials before saving. Provide cwd or project. Shows up to two related notes to compare and recent corrections still to review in the selected domain. Read-only, with suggested next calls.",
         inputSchema: MCPToolCatalog.object(properties: [
             "points": .object([
                 "type": .string("array"), "minItems": .int(1), "maxItems": .int(12),
@@ -555,7 +562,7 @@ public final class MemoryMCPSurface: @unchecked Sendable {
     }
 
     private static let missingCorrectionSession =
-        "Session corrections require a session ID. Connect through Vibe Bar's MCP stdio bridge or use a client that sends threadId or sessionId in tools/call metadata."
+        "Session corrections require a session ID. Connect through Vibe Bar's MCP stdio bridge or use a client that sends threadId or sessionId in tools/call metadata. For a lasting preference or fact, call memory.save directly without correctionId."
 
     private static func correctionID(_ arguments: MCPArguments, key: String) throws -> UUID? {
         guard let raw = try arguments.optionalString(key) else { return nil }
