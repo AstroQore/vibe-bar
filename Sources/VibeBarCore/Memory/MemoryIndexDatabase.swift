@@ -137,8 +137,9 @@ final class MemoryIndexDatabase {
     /// as `v2.0` match. 5: the word index keeps diacritics (#507). 6: every
     /// column also holds its joined CJK spans
     /// (`MemoryQueryAnalyzer.cjkJoinedSpans`), so `家里群` finds `「家里」群`.
+    /// 7: an independent name-trigram column in the word index.
     /// A different version is rebuilt from the vault.
-    static let schemaVersion: Int32 = 6
+    static let schemaVersion: Int32 = 7
     private let db: TimelineSQLite
     private let decoder = JSONDecoder()
     private let encoder = JSONEncoder()
@@ -159,6 +160,11 @@ final class MemoryIndexDatabase {
             for suffix in ["", "-wal", "-shm"] {
                 try? FileManager.default.removeItem(atPath: url.path + suffix)
             }
+            // A file that could not be removed still holds the old tables.
+            // Stamping the new version on it would stop every later rebuild
+            // and leave statements that name the new columns failing, so the
+            // index is reported unavailable and the next launch tries again.
+            guard !FileManager.default.fileExists(atPath: url.path) else { return nil }
             guard let fresh = TimelineSQLite(url: url) else { return nil }
             opened = fresh
         }
@@ -181,6 +187,7 @@ final class MemoryIndexDatabase {
             );
             CREATE INDEX IF NOT EXISTS notes_id ON notes(id);
             CREATE INDEX IF NOT EXISTS notes_basename ON notes(basename_key);
+            CREATE INDEX IF NOT EXISTS notes_scope ON notes(json_extract(record, '$.scope'));
             CREATE TABLE IF NOT EXISTS chunks (
                 rowid INTEGER PRIMARY KEY,
                 path TEXT NOT NULL,
@@ -193,7 +200,7 @@ final class MemoryIndexDatabase {
                 title, heading, text, tokenize = 'trigram'
             );
             CREATE VIRTUAL TABLE IF NOT EXISTS chunk_bigram USING fts5(
-                title, heading, text, tokenize = 'unicode61 remove_diacritics 0'
+                title, heading, text, name_trigrams, tokenize = 'unicode61 remove_diacritics 0'
             );
             CREATE TABLE IF NOT EXISTS links (
                 src_path TEXT NOT NULL,
@@ -279,13 +286,17 @@ final class MemoryIndexDatabase {
         if chunks.isEmpty { chunks = [MemoryChunk(ordinal: 0, heading: "", text: note.title)] }
         if let chunkInsert = db.prepare("INSERT INTO chunks (path, ordinal, heading, text) VALUES (?,?,?,?)"),
            let ftsInsert = db.prepare("INSERT INTO chunk_fts (rowid, title, heading, text) VALUES (?,?,?,?)"),
-           let bigramInsert = db.prepare("INSERT INTO chunk_bigram (rowid, title, heading, text) VALUES (?,?,?,?)") {
+           let bigramInsert = db.prepare("INSERT INTO chunk_bigram (rowid, title, heading, text, name_trigrams) VALUES (?,?,?,?,?)") {
             // Each column carries its joined CJK spans after the text; a
             // name's spans are cut per name, so a title and a tag never join.
             let nameSpans = MemoryQueryAnalyzer.cjkJoinedSpans(Self.searchNameList(of: note).joined(separator: "\n"))
             let searchTitle = Self.searchNames(of: note) + (nameSpans.isEmpty ? "" : "\n" + nameSpans)
             let bigramTitle = MemoryQueryAnalyzer.bigramDocument(searchTitle)
-            for chunk in chunks {
+            let phraseNames = [note.title] + note.aliases + (note.isHub ? [note.basename] : [])
+            let nameTrigrams = Set(phraseNames.flatMap {
+                MemoryQueryAnalyzer.nameTrigramTokens(MemoryQueryAnalyzer.compactName($0))
+            }).sorted().joined(separator: " ")
+            for (offset, chunk) in chunks.enumerated() {
                 let indexedHeading = MemoryQueryAnalyzer.withCJKJoinedSpans(chunk.heading)
                 let indexedText = MemoryQueryAnalyzer.withCJKJoinedSpans(chunk.text)
                 sqlite3_reset(chunkInsert)
@@ -306,6 +317,7 @@ final class MemoryIndexDatabase {
                 db.bindText(bigramInsert, 2, bigramTitle)
                 db.bindText(bigramInsert, 3, MemoryQueryAnalyzer.bigramDocument(indexedHeading))
                 db.bindText(bigramInsert, 4, MemoryQueryAnalyzer.bigramDocument(indexedText))
+                db.bindText(bigramInsert, 5, offset == 0 ? nameTrigrams : "")
                 sqlite3_step(bigramInsert)
             }
             sqlite3_finalize(chunkInsert)
@@ -393,6 +405,20 @@ final class MemoryIndexDatabase {
             """) { self.db.bindText($0, 1, path) }
     }
 
+    func projectNotes(slug: String, domain: String?) -> [MemoryNoteRecord] {
+        records("""
+            SELECT record FROM notes
+            WHERE path IN (
+                SELECT path FROM notes WHERE json_extract(record, '$.scope') = ?
+                UNION SELECT src_path FROM links WHERE target_key = ?
+            ) AND status = 'active' AND is_hub = 0 AND folder_class = ?
+            """) { statement in
+                db.bindText(statement, 1, "project:" + slug)
+                db.bindText(statement, 2, slug)
+                db.bindText(statement, 3, (domain == nil ? MemoryFolderClass.normal : .segregated).rawValue)
+            }.filter { $0.domain == domain && ($0.scope == "project:" + slug || $0.entityKeys.contains(slug)) }
+    }
+
     func record(path: String) -> MemoryNoteRecord? {
         records("SELECT record FROM notes WHERE path = ?") { self.db.bindText($0, 1, path) }.first
     }
@@ -474,7 +500,9 @@ final class MemoryIndexDatabase {
         statuses: Set<MemoryNoteStatus>? = nil,
         kind: String? = nil,
         limit: Int,
-        offset: Int = 0
+        offset: Int = 0,
+        wrapupScope: String? = nil,
+        wrapupDomain: String? = nil
     ) -> [MemoryChunkHit] {
         let terms = Self.ftsTerms(query)
         guard !terms.isEmpty, !classes.isEmpty, statuses?.isEmpty != true else { return [] }
@@ -486,11 +514,13 @@ final class MemoryIndexDatabase {
             " AND n.status IN (" + set.map { "'\($0.rawValue)'" }.sorted().joined(separator: ",") + ")"
         } ?? ""
         let kindClause = kind == nil ? "" : " AND n.kind = ?"
+        let domainClause = wrapupDomain == nil ? "" : " AND instr(n.path, ?) = 1"
+        let scopeClause = wrapupScope == nil ? "" : " AND n.is_hub = 0 AND json_extract(n.record, '$.scope') = ?"
         let sql = """
             SELECT c.path, c.ordinal, c.heading, c.text, bm25(chunk_fts, 4.0, 2.0, 1.0) AS score
             FROM chunk_fts JOIN chunks c ON c.rowid = chunk_fts.rowid
             JOIN notes n ON n.path = c.path
-            WHERE chunk_fts MATCH ? AND n.folder_class IN (\(classList))\(statusClause)\(kindClause)
+            WHERE chunk_fts MATCH ? AND n.folder_class IN (\(classList))\(statusClause)\(kindClause)\(domainClause)\(scopeClause)
             ORDER BY score, c.path, c.ordinal LIMIT ? OFFSET ?
             """
         guard let statement = db.prepare(sql) else { return [] }
@@ -500,6 +530,14 @@ final class MemoryIndexDatabase {
         position += 1
         if let kind {
             db.bindText(statement, position, kind)
+            position += 1
+        }
+        if let wrapupDomain {
+            db.bindText(statement, position, wrapupDomain + "/")
+            position += 1
+        }
+        if let wrapupScope {
+            db.bindText(statement, position, wrapupScope)
             position += 1
         }
         sqlite3_bind_int(statement, position, Int32(limit))
@@ -565,7 +603,7 @@ final class MemoryIndexDatabase {
                 """
             guard let statement = db.prepare(sql) else { return [] }
             defer { sqlite3_finalize(statement) }
-            db.bindText(statement, 1, match)
+            db.bindText(statement, 1, term.usesTrigram ? match : "{title heading text} : (" + match + ")")
             if let kind { db.bindText(statement, 2, kind) }
             var result = Set<String>()
             while sqlite3_step(statement) == SQLITE_ROW {
@@ -606,7 +644,7 @@ final class MemoryIndexDatabase {
             """
         guard let statement = db.prepare(sql) else { return ([], [], false) }
         defer { sqlite3_finalize(statement) }
-        db.bindText(statement, 1, phrase)
+        db.bindText(statement, 1, "{title heading text} : (" + phrase + ")")
         if let kind { db.bindText(statement, 2, kind) }
         var all = Set<String>()
         var inTitle = Set<String>()
@@ -652,8 +690,66 @@ final class MemoryIndexDatabase {
     func candidatePaths(
         term: MemoryQueryTerm, match: String, filter: MemoryCandidateFilter, limit: Int?, hubsOnly: Bool = false
     ) -> Set<String> {
-        guard !filter.classes.isEmpty, !filter.statuses.isEmpty else { return [] }
         let table = term.usesTrigram ? "chunk_fts" : "chunk_bigram"
+        let expression = term.usesTrigram ? match : "{title heading text} : (" + match + ")"
+        return candidatePaths(table: table, match: expression, filter: filter, limit: limit, hubsOnly: hubsOnly)
+    }
+
+    // A lookup may verify at most three times the minimum measurement
+    // budget (40), rounded up to allow 32 selective phrase candidates first.
+    static let namePhraseCandidateLimit = 128
+
+    func namePhrasePaths(_ phrases: [MemoryNamePhrase], filter: MemoryCandidateFilter, hubsOnly: Bool = false) -> Set<String> {
+        var paths = Set<String>()
+        let tokenSets = phrases.map { Self.nameTokens($0.text) }.filter { !$0.isEmpty }
+        // A conjunction is selective for a query found inside a name.
+        // Leave the rest of the fixed pool for names inside the query.
+        for tokens in tokenSets.prefix(4) {
+            let match = "name_trigrams : (" + tokens.prefix(32).joined(separator: " AND ") + ")"
+            paths.formUnion(candidatePaths(table: "chunk_bigram", match: match, filter: filter, limit: 8, hubsOnly: hubsOnly))
+        }
+        let tokens = Set(tokenSets.joined()).sorted().prefix(128)
+        if !tokens.isEmpty {
+            let match = "name_trigrams : (" + tokens.joined(separator: " OR ") + ")"
+            paths.formUnion(candidatePaths(
+                table: "chunk_bigram", match: match, filter: filter,
+                limit: Self.namePhraseCandidateLimit - paths.count, hubsOnly: hubsOnly
+            ))
+        }
+        return paths
+    }
+
+    private static func nameTokens(_ text: String) -> [String] {
+        MemoryQueryAnalyzer.nameTrigramTokens(text).sorted()
+    }
+
+    /// Read only the name fields in one indexed SQL lookup. Swift never
+    /// decodes a full note record just to reject a trigram candidate.
+    func phraseNames(paths: Set<String>) -> [String: [String]] {
+        guard !paths.isEmpty else { return [:] }
+        let placeholders = Array(repeating: "?", count: paths.count).joined(separator: ",")
+        guard let statement = db.prepare("""
+            SELECT path, json_extract(record, '$.title'), json_extract(record, '$.aliases'),
+                   CASE WHEN is_hub = 1 THEN basename_key END
+            FROM notes WHERE path IN (\(placeholders))
+            """) else { return [:] }
+        defer { sqlite3_finalize(statement) }
+        for (offset, path) in paths.enumerated() { db.bindText(statement, Int32(offset + 1), path) }
+        var names: [String: [String]] = [:]
+        while sqlite3_step(statement) == SQLITE_ROW {
+            guard let path = db.columnText(statement, 0) else { continue }
+            let aliases = db.columnText(statement, 2).flatMap {
+                try? decoder.decode([String].self, from: Data($0.utf8))
+            } ?? []
+            names[path] = [db.columnText(statement, 1), db.columnText(statement, 3)].compactMap { $0 } + aliases
+        }
+        return names
+    }
+
+    private func candidatePaths(
+        table: String, match: String, filter: MemoryCandidateFilter, limit: Int?, hubsOnly: Bool
+    ) -> Set<String> {
+        guard !filter.classes.isEmpty, !filter.statuses.isEmpty else { return [] }
         // Enum raw values only, never caller text, so they are safe inline.
         let classList = filter.classes.map { "'\($0.rawValue)'" }.sorted().joined(separator: ",")
         let statusList = filter.statuses.map { "'\($0.rawValue)'" }.sorted().joined(separator: ",")

@@ -4,7 +4,7 @@ description: >-
   Use the shared long-term memory that Vibe Bar serves from an Obsidian vault
   through its MCP tools (memory.context, memory.search, memory.read,
   memory.save, memory.supersede, memory.verify, memory.forget, memory.tag,
-  memory.review). Use at the start of any non-trivial task, before asking the
+  memory.review, memory.wrapup). Use at the start of any non-trivial task, before asking the
   user something they may have told an agent before ("what did we decide",
   "how did we fix this last time"), and whenever you learn something a later
   session will need: a verified fact, a decision, a runbook, a failure and its
@@ -19,11 +19,7 @@ agent on this Mac. You reach it only through the `memory.*` tools of the
 `vibebar` MCP server. The engine owns the file format, links, timestamps and
 de-duplication. Never read or write vault files yourself while the tools work.
 
-## Tool names per harness
-
-The tools are written here as `memory.context`. Call them by the spelling your
-own tool list shows; the rest of each name follows the same pattern
-(`memory.search` becomes `mcp__vibebar__memory_search` or `memory_search`).
+Use the spelling shown by your tool list for each tool.
 
 | Harness | Spelling |
 | --- | --- |
@@ -37,7 +33,8 @@ own tool list shows; the rest of each name follows the same pattern
 short phrase of the key nouns: names, components, error words, in any language.
 Leave `maxChars` out. The default is sized for the opening brief, and a smaller
 value is raised to the engine's minimum with a notice. The brief holds
-standing preferences, the project hub's state, open workstreams and up to six
+standing preferences, the project hub's state, open workstreams, related
+entry pages and local skills, and up to six
 relevant notes, each with an id for `memory.read`.
 
 If the task section is empty or relevant items did not fit, run `memory.search`.
@@ -108,6 +105,12 @@ its root cause, a capability limit, unfinished work.
 - **Never save secrets**: passwords, tokens, cookies, private keys. The engine
   refuses text that looks like one.
 
+**At task close, call `memory.wrapup`** with `points` (up to 12 short
+statements, each at most 400 characters) and either `cwd` or `project`.
+Pass the same `scope` you would save in. Use `memory.read` for possible
+duplicates among active notes. Save new points, verify corrections before
+superseding, and skip duplicates and credentials. Handle point errors individually.
+
 **Correcting.** Notes are never edited in place, and nothing is deleted.
 
 - `memory.supersede` with `id` (or `ids`), the new `text` and a `why`. The old
@@ -122,8 +125,6 @@ its root cause, a capability limit, unfinished work.
   notes). Each category names the call that settles it.
 
 ## Write results
-
-Every write answers with an action.
 
 - **Saved:** `created`, `merged`, `updated`, `already-known`, `superseded`,
   `verified`, `tagged`, `archived`, `rehomed`.

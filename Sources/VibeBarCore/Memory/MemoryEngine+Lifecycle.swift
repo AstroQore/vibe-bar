@@ -50,7 +50,8 @@ extension MemoryEngine {
     /// `memory.review` tool asks for it; the Workbench queue and its counts
     /// leave it out).
     public func review(
-        limit: Int = 50, scope: String? = nil, includeWeaklyLinked: Bool = false, includeQueryMisses: Bool = false
+        limit: Int = 50, scope: String? = nil, includeWeaklyLinked: Bool = false, includeQueryMisses: Bool = false,
+        includeMissingAliases: Bool = false
     ) -> MemoryReviewResult {
         let usageCounts = usageCounts()
         let now = configuration.now()
@@ -60,12 +61,15 @@ extension MemoryEngine {
             $0.folderClass != .system && $0.folderClass != .cold && filter.admits($0)
         }
         var entries: [MemoryReviewEntry] = []
-        func add(_ category: MemoryReviewEntry.Category, _ record: MemoryNoteRecord, _ reason: String) {
-            entries.append(MemoryReviewEntry(
+        func entry(_ category: MemoryReviewEntry.Category, _ record: MemoryNoteRecord, _ reason: String) -> MemoryReviewEntry {
+            MemoryReviewEntry(
                 category: category, id: record.handle,
                 title: record.domain.map { "[\($0)] " + record.title } ?? record.title,
                 path: record.path, reason: reason, link: link(record.path)
-            ))
+            )
+        }
+        func add(_ category: MemoryReviewEntry.Category, _ record: MemoryNoteRecord, _ reason: String) {
+            entries.append(entry(category, record, reason))
         }
         // Every comparison stays inside one domain (`nil`: outside them all):
         // a finding about one note never reveals a note of another domain.
@@ -151,6 +155,15 @@ extension MemoryEngine {
                     reason: "\(miss.zero + miss.weak) time(s) · zero \(miss.zero) · weak \(miss.weak)", link: ""
                 ))
             }
+        }
+        if includeMissingAliases {
+            let kindRanks: [MemoryNoteKind: Int] = [.hub: 0, .runbook: 1, .capability: 2, .decision: 3, .preference: 4]
+            let ordered = visible.compactMap { record -> (record: MemoryNoteRecord, rank: Int, date: Date)? in
+                guard record.domain == filter.onlyDomain, record.statusValue == .active, record.aliases.isEmpty,
+                      let kind = record.kindValue, let rank = kindRanks[kind] else { return nil }
+                return (record, rank, clock.parse(record.updated ?? record.created) ?? .distantPast)
+            }.sorted { ($0.rank, $1.date, $0.record.path) < ($1.rank, $0.date, $1.record.path) }
+            sorted += ordered.prefix(30).map { entry(.missingAlias, $0.record, "no aliases in front matter") }
         }
         var counts: [String: Int] = [:]
         for entry in sorted { counts[entry.category.rawValue, default: 0] += 1 }

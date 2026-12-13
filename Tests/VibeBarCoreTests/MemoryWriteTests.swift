@@ -313,4 +313,25 @@ final class MemoryWriteTests: XCTestCase {
         let again = await engine.runMaintenance(briefEnabled: true)
         XCTAssertFalse(again.briefWritten)
     }
+    func testRuleSaveRetainsBaselinePolarityAndShortTagFallback() async throws {
+        let vault = try V()
+        try vault.write("notes/version.md", V.note(
+            id: V.ulid(1), title: "Version state", body: "v2.0 is enabled."
+        ))
+        for offset in 2...12 {
+            try vault.write("notes/a-ui-\(offset).md", V.note(
+                id: V.ulid(offset), title: "UI guide", body: "Open the guide."
+            ))
+        }
+        try vault.write("notes/z-tag.md", V.note(
+            id: V.ulid(13), title: "Display preferences", extra: ["tags: [UI]"], body: "UI"
+        ))
+        let engine = try await ready(vault)
+        let polarity = await engine.save(.init(text: "v2.0 is disabled."))
+        XCTAssertEqual(polarity.action, .created)
+        let short = await engine.save(.init(text: "UI"))
+        XCTAssertEqual(short.action, .alreadyKnown)
+        XCTAssertEqual(short.id, V.ulid(13))
+    }
+
 }

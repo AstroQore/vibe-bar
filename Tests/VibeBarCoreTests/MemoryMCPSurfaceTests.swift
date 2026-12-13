@@ -24,7 +24,7 @@ final class MemoryMCPSurfaceTests: XCTestCase {
         for tool in MemoryMCPSurface.tools {
             XCTAssertLessThanOrEqual(tool.description.count, 500, tool.name)
         }
-        XCTAssertEqual(MemoryMCPSurface.toolNames.count, 10)
+        XCTAssertEqual(MemoryMCPSurface.toolNames.count, 11)
         XCTAssertTrue(MemoryMCPSurface.toolNames.isDisjoint(with: Set(MCPToolCatalog.all.map(\.name))))
     }
 
@@ -142,6 +142,264 @@ final class MemoryMCPSurfaceTests: XCTestCase {
             "_meta": .object([MCPToolNameTagger.clientMetaKey: .string(client)])
         ]))
         return try T.decode(await server.handle(line: line))
+    }
+
+    func testWrapupUsesSaveRulesAndLeavesVaultAndIndexUnchanged() async throws {
+        let vault = try V()
+        try vault.write("notes/routing.md", V.note(
+            id: V.ulid(1), title: "Relay routing", scope: "project:orbit", body: "Relay routing is enabled."
+        ))
+        try vault.write("company/notes/routing.md", V.note(
+            id: V.ulid(2), title: "Private routing", scope: "project:orbit", body: "Relay routing is disabled."
+        ))
+        try vault.write("notes/document-preference.md", V.note(
+            id: V.ulid(3), title: "默认创建在线文档并放到个人文档库", kind: "preference",
+            body: "遇到交付文档的请求，先建在线版本，保存到自己的文档库。"
+        ))
+        try vault.write("company/notes/document-preference.md", V.note(
+            id: V.ulid(4), title: "请默认创建在线文档，放到个人文档库", kind: "preference",
+            body: "Company-only fixture."
+        ))
+        // A configured judge that calls everything a conflict must not be
+        // used by this read-only, local preflight.
+        let engine = try vault.engine(judge: ScriptedJudge(relation: .contradicts))
+        await engine.reconcile()
+        let box = Box()
+        box.availability = .ready(engine, MemoryMCPPolicy(allowWriteTools: false))
+        let server = server(box)
+        func snapshot(_ url: URL) throws -> [String: Data] {
+            var contents: [String: Data] = [:]
+            for path in try FileManager.default.subpathsOfDirectory(atPath: url.path) {
+                let file = url.appendingPathComponent(path)
+                if try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true,
+                   !path.hasSuffix("-shm") {
+                    contents[path] = try Data(contentsOf: file)
+                }
+            }
+            return contents
+        }
+        let beforeVault = try snapshot(vault.root)
+        let beforeIndex = try snapshot(vault.sidecar)
+        let syntheticCredential = "ghp_" + String(repeating: "X", count: 36)
+        let response = try await call(server, "memory.wrapup", [
+            "points": .array([
+                .string("Relay routing is enabled."),
+                .string("The glossary describes local typography."),
+                .string("Relay routing is disabled."),
+                .string(syntheticCredential),
+                .string("请默认创建在线文档，放到个人文档库")
+            ]),
+            "project": .string("orbit"),
+            "format": .string("json")
+        ])
+        XCTAssertFalse(T.isError(response), text(response))
+        let entries = try XCTUnwrap(T.structured(response)["entries"]?.arrayValue)
+        XCTAssertEqual(entries.compactMap { $0["outcome"]?.stringValue }, ["already-known", "new", "conflict", "credential", "possibly-known"])
+        XCTAssertEqual(entries[0]["id"]?.stringValue, V.ulid(1))
+        XCTAssertEqual(entries[0]["title"]?.stringValue, "Relay routing")
+        XCTAssertEqual(entries[1]["next"]?.stringValue, "memory.save")
+        XCTAssertEqual(entries[2]["id"]?.stringValue, V.ulid(1))
+        XCTAssertTrue(entries[2]["next"]?.stringValue?.hasPrefix("memory.supersede " + V.ulid(1)) ?? false)
+        XCTAssertFalse(text(response).contains(syntheticCredential))
+        XCTAssertFalse(text(response).contains("Private routing"))
+
+        XCTAssertEqual(entries[0]["related"]?.arrayValue, [])
+        XCTAssertEqual(entries[2]["title"]?.stringValue, "Relay routing")
+        XCTAssertEqual(entries[2]["related"]?.arrayValue, [])
+        XCTAssertEqual(entries[3]["related"]?.arrayValue, [])
+        let related = try XCTUnwrap(entries[4]["related"]?.arrayValue)
+        XCTAssertEqual(related.compactMap { $0["id"]?.stringValue }, [V.ulid(3)])
+        XCTAssertEqual(related.first?["title"]?.stringValue, "默认创建在线文档并放到个人文档库")
+        let compare = try await call(server, "memory.wrapup", [
+            "points": .array([.string("请默认创建在线文档，放到个人文档库")]),
+            "project": .string("orbit")
+        ])
+        XCTAssertTrue(text(compare).contains("Possibly already recorded"), text(compare))
+        XCTAssertTrue(text(compare).contains("memory.read"), text(compare))
+        XCTAssertTrue(text(compare).contains("memory.supersede"), text(compare))
+        XCTAssertTrue(text(compare).contains(V.ulid(3)), text(compare))
+
+        let company = try await call(server, "memory.wrapup", [
+            "points": .array([.string("Relay routing is disabled.")]),
+            "project": .string("orbit"), "scope": .string("company")
+        ])
+        XCTAssertTrue(text(company).contains("Private routing"), text(company))
+        for points in [[], Array(repeating: MCPJSON.string("a"), count: 13), [.string(String(repeating: "a", count: 401))]] {
+            let invalid = try await call(server, "memory.wrapup", ["points": .array(points), "project": .string("orbit")])
+            XCTAssertNotNil(invalid["error"])
+        }
+        let malformed: [MCPJSON] = [.string("point"), .array([.string("point"), .int(7)])]
+        for value in malformed {
+            let invalid = try await call(server, "memory.wrapup", ["points": value, "project": .string("orbit")])
+            XCTAssertNotNil(invalid["error"])
+        }
+        let missingProject = try await call(server, "memory.wrapup", ["points": .array([.string("point")])])
+        XCTAssertNotNil(missingProject["error"])
+        XCTAssertEqual(try snapshot(vault.root), beforeVault)
+        XCTAssertEqual(try snapshot(vault.sidecar), beforeIndex)
+    }
+
+    func testWrapupRequiresExactNormalizationBeforeItSkipsSaving() async throws {
+        let vault = try V()
+        let original = "The production relay service health check timeout for all incoming requests is configured to 30 seconds."
+        let changedNumber = original.replacingOccurrences(of: "30 seconds", with: "60 seconds")
+        let changedPolarity = original.replacingOccurrences(of: "is configured", with: "is not configured")
+        XCTAssertTrue(MemoryRuleJudge.isSameFact(original, changedNumber), "fixture is a fuzzy match")
+        XCTAssertTrue(MemoryRuleJudge.isSameFact(original, changedPolarity), "fixture is a fuzzy match")
+        try vault.write("notes/timeout.md", V.note(
+            id: V.ulid(1), title: "Relay timeout", scope: "project:orbit", body: original
+        ))
+        let engine = try vault.engine()
+        await engine.reconcile()
+        let box = Box()
+        box.availability = .ready(engine, MemoryMCPPolicy(allowWriteTools: false))
+        let server = server(box)
+        let response = try await call(server, "memory.wrapup", [
+            "project": .string("orbit"), "format": .string("json"),
+            "points": .array([
+                .string(changedNumber), .string(changedPolarity), .string(original),
+                .string("  " + original.uppercased().replacingOccurrences(of: " ", with: "   ").dropLast() + "!  ")
+            ])
+        ])
+        let entries = try XCTUnwrap(T.structured(response)["entries"]?.arrayValue)
+        XCTAssertEqual(entries.compactMap { $0["outcome"]?.stringValue }, ["possibly-known", "possibly-known", "already-known", "already-known"])
+        for entry in entries.prefix(2) {
+            XCTAssertEqual(entry["related"]?.arrayValue?.compactMap { $0["id"]?.stringValue }, [V.ulid(1)])
+            XCTAssertTrue(entry["next"]?.stringValue?.contains("memory.read") == true)
+            XCTAssertTrue(entry["next"]?.stringValue?.contains("memory.supersede") == true)
+        }
+        XCTAssertEqual(entries.suffix(2).compactMap { $0["id"]?.stringValue }, [V.ulid(1), V.ulid(1)])
+    }
+
+    func testWrapupNormalizesNegatedToggleStatesInEnglishAndChinese() async throws {
+        let vault = try V()
+        try vault.write("notes/relay.md", V.note(
+            id: V.ulid(1), title: "Relay state", scope: "project:orbit", body: "The example relay is disabled."
+        ))
+        try vault.write("notes/mode.md", V.note(
+            id: V.ulid(2), title: "示例模式", scope: "project:orbit", body: "示例模式已禁用。"
+        ))
+        let engine = try vault.engine()
+        await engine.reconcile()
+        let result = try await engine.wrapup(points: [
+            "The example relay is not disabled.", "示例模式未禁用。", "示例模式没有禁用。",
+            "The example relay is not enabled."
+        ], cwd: nil, project: "orbit", scope: nil)
+        XCTAssertEqual(result.entries.map(\.outcome), [.conflict, .conflict, .conflict, .possiblyKnown])
+        XCTAssertEqual(result.entries.prefix(3).compactMap(\.id), [V.ulid(1), V.ulid(2), V.ulid(2)])
+        XCTAssertEqual(result.entries.last?.related.map(\.id), [V.ulid(1)])
+    }
+
+    func testWrapupKeepsPointsIndependentAndUsesCurrentInDomainEvidence() async throws {
+        let vault = try V(config: #"{"format":2,"restricted":["company","lab"],"cold":["archive"]}"#)
+        try vault.write("company/hubs/orbit.md", V.note(
+            id: V.ulid(1), title: "Orbit", kind: "hub", body: "# Orbit"
+        ))
+        try vault.write("hubs/compass.md", V.note(
+            id: V.ulid(2), title: "Compass", kind: "hub", body: "# Compass\n\nTorque calibration procedure."
+        ))
+        try vault.write("archive/notes/sprocket.md", V.note(
+            id: V.ulid(3), title: "Sprocket vibration threshold", body: "The threshold is one."
+        ))
+        try vault.write("notes/public.md", V.note(
+            id: V.ulid(4), title: "Default paper size", scope: "project:orbit",
+            body: "Choose the default setting on the printer."
+        ))
+        try vault.write("company/notes/private.md", V.note(
+            id: V.ulid(5), title: "Default paper size for labels", scope: "project:orbit",
+            body: "The label printer uses a different default."
+        ))
+        try vault.write("lab/hubs/internal.md", V.note(
+            id: V.ulid(6), title: "Internal", kind: "hub", body: "# Internal"
+        ))
+        try vault.write("notes/dotted.md", V.note(
+            id: V.ulid(7), title: "Version fixture", body: "v2.0 is enabled."
+        ))
+        let engine = try vault.engine()
+        await engine.reconcile()
+        let box = Box()
+        box.availability = .ready(engine, MemoryMCPPolicy(allowWriteTools: false))
+        let server = server(box)
+        let result = try await call(server, "memory.wrapup", [
+            "cwd": .string("/Users/example/projects/orbit"), "format": .string("json"),
+            "points": .array([
+                .string("Compass version tags arrive in timestamp order"),
+                .string("Use the sprocket vibration threshold for this request"),
+                .string("Check the default paper size for labels"),
+                .string("Link the internal page [[lab/hubs/internal]]"),
+                .string("Nobody has written the glossary"),
+                .string("Compass torque calibration")
+            ])
+        ])
+        let entries = try XCTUnwrap(T.structured(result)["entries"]?.arrayValue)
+        XCTAssertEqual(entries.compactMap { $0["outcome"]?.stringValue }, ["new", "new", "possibly-known", "error", "new", "possibly-known"])
+        XCTAssertEqual(entries[5]["related"]?.arrayValue?.first?["id"]?.stringValue, V.ulid(2))
+        let related = try XCTUnwrap(entries[2]["related"]?.arrayValue)
+        XCTAssertEqual(Set(related.compactMap { $0["id"]?.stringValue }), [V.ulid(4), V.ulid(5)])
+        let overridden = try await call(server, "memory.wrapup", [
+            "project": .string("orbit"), "scope": .string("global"),
+            "points": .array([.string("Check the default paper size for labels")]), "format": .string("json")
+        ])
+        let scoped = try XCTUnwrap(T.structured(overridden)["entries"]?.arrayValue?.first)
+        XCTAssertEqual(scoped["related"]?.arrayValue?.compactMap { $0["id"]?.stringValue }, [V.ulid(4)])
+        let dotted = try await call(server, "memory.wrapup", [
+            "cwd": .string("/Users/example/projects/public"), "points": .array([.string("v2.0 is disabled.")])
+        ])
+        XCTAssertTrue(text(dotted).contains("Conflicts with Version fixture"), text(dotted))
+    }
+
+    func testReviewMissingAliasesIsToolOnlyAndFollowsQueryMisses() async throws {
+        let vault = try V()
+        func note(
+            _ path: String, _ id: Int, _ kind: String, status: String = "active",
+            updated: String = "2026-11-01T09:00:00+08:00", aliases: Bool = false
+        ) throws {
+            let original = V.note(
+                id: V.ulid(id), title: "Fixture \(id)", kind: kind, status: status,
+                extra: aliases ? ["aliases: [Other name]"] : [], body: "Enough fixture content."
+            )
+            try vault.write(path, original.replacingOccurrences(
+                of: "updated: 2026-11-01T09:00:00+08:00", with: "updated: \(updated)"
+            ))
+        }
+        try note("hubs/example.md", 1, "hub")
+        try note("notes/older.md", 2, "runbook")
+        try note("notes/newer.md", 3, "runbook", updated: "2026-11-19T09:00:00+08:00")
+        try note("notes/capability.md", 4, "capability")
+        try note("notes/decision.md", 5, "decision")
+        try note("notes/preference.md", 6, "preference")
+        try note("notes/retired.md", 7, "runbook", status: "archived")
+        try note("notes/named.md", 8, "runbook", aliases: true)
+        try note("archive/notes/cold.md", 9, "hub")
+        try note("company/notes/private.md", 10, "runbook")
+        for id in 11...40 {
+            try note("notes/preference-\(id).md", id, "preference")
+        }
+        let engine = try vault.engine()
+        await engine.reconcile()
+        let queue = await engine.review(limit: 200)
+        XCTAssertNil(queue.counts["missing-alias"])
+        let box = Box()
+        box.availability = .ready(engine, MemoryMCPPolicy(allowWriteTools: false))
+        let server = server(box)
+        _ = try await call(server, "memory.search", ["query": .string("nonexistent marigold")])
+        let response = try await call(server, "memory.review", [
+            "limit": .int(200), "format": .string("json")
+        ])
+        let output = try T.structured(response)
+        let entries = try XCTUnwrap(output["entries"]?.arrayValue)
+        let allCategories = entries.compactMap { $0["category"]?.stringValue }
+        let firstMissing = try XCTUnwrap(allCategories.firstIndex(of: "missing-alias"))
+        XCTAssertLessThan(try XCTUnwrap(allCategories.firstIndex(of: "query-miss")), firstMissing)
+        let missing = entries.filter { $0["category"]?.stringValue == "missing-alias" }.compactMap { $0["id"]?.stringValue }
+        XCTAssertEqual(missing.count, 30)
+        XCTAssertEqual(Array(missing.prefix(5)), [1, 3, 2, 4, 5].map(V.ulid))
+        XCTAssertTrue(Set(missing).isDisjoint(with: Set([7, 8, 9, 10].map(V.ulid))))
+        XCTAssertTrue(output["next"]?["missing-alias"]?.stringValue?.contains("memory.tag with addAliases") ?? false)
+        let company = try await call(server, "memory.review", ["scope": .string("company"), "format": .string("json")])
+        let companyEntries = try T.structured(company)["entries"]?.arrayValue ?? []
+        let companyMissing = companyEntries.filter { $0["category"]?.stringValue == "missing-alias" }
+        XCTAssertEqual(companyMissing.compactMap { $0["id"]?.stringValue }, [V.ulid(10)])
     }
 
     func testSearchListsAllRanksBeforeOpeningLongNotes() async throws {

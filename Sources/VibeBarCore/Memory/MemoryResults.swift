@@ -98,11 +98,85 @@ public struct MemoryContextSection: Sendable, Encodable {
     public let items: [MemorySearchItem]
 }
 
+public struct MemoryContextHub: Sendable, Encodable {
+    public let title: String
+    public let alias: String?
+    public let id: String
+
+    var line: String {
+        "- " + MemoryFormatting.singleLine(title)
+            + (alias.map { " · " + MemoryFormatting.singleLine($0) } ?? "") + " · id " + id
+    }
+}
+
 public struct MemoryContextResult: Sendable, Encodable {
     public let project: String?
     public let sections: [MemoryContextSection]
+    public var relatedHubs: [MemoryContextHub] = []
+    public var relatedSkills: [String] = []
     public let omitted: Int
     public let notice: String?
+}
+
+struct MemoryWrapupResult: Sendable, Encodable {
+    let entries: [MemoryWrapupEntry]
+}
+
+struct MemoryWrapupEntry: Sendable, Encodable {
+    enum Outcome: String, Sendable, Encodable {
+        case alreadyKnown = "already-known"
+        case possiblyKnown = "possibly-known"
+        case new, conflict, credential, error
+    }
+
+    struct Related: Sendable, Encodable {
+        let id: String
+        let title: String
+    }
+
+    let point: Int
+    let outcome: Outcome
+    var id: String? = nil
+    var title: String? = nil
+    var related: [Related] = []
+    var message: String? = nil
+
+    var next: String {
+        switch outcome {
+        case .alreadyKnown, .credential: "No save needed"
+        case .possiblyKnown: "Compare with memory.read. If it agrees, skip saving. If the note needs correction, use memory.supersede."
+        case .new: "memory.save"
+        case .error: "Correct this point or its scope before saving"
+        case .conflict: "memory.supersede \(id ?? "") after verifying the correction"
+        }
+    }
+
+    enum CodingKeys: String, CodingKey { case point, outcome, id, title, related, next, message }
+
+    func encode(to encoder: Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(point, forKey: .point)
+        try fields.encode(outcome, forKey: .outcome)
+        try fields.encodeIfPresent(id, forKey: .id)
+        try fields.encodeIfPresent(title, forKey: .title)
+        try fields.encode(related, forKey: .related)
+        try fields.encode(next, forKey: .next)
+        try fields.encodeIfPresent(message, forKey: .message)
+    }
+
+    var line: String {
+        let finding = switch outcome {
+        case .alreadyKnown: "Already recorded: \(MemoryFormatting.singleLine(title ?? "")) (id \(id ?? ""))"
+        case .possiblyKnown: "Possibly already recorded"
+        case .new: "New"
+        case .conflict: "Conflicts with \(MemoryFormatting.singleLine(title ?? "")) (id \(id ?? ""))"
+        case .error: "Could not check: \(message ?? "")"
+        case .credential: "Looks like a credential and cannot be stored"
+        }
+        let header = "\(point). \(finding) · Next: \(next)"
+        let notes = related.map { "   - Related: \(MemoryFormatting.singleLine($0.title)) (id \($0.id))" }
+        return ([header] + notes).joined(separator: "\n")
+    }
 }
 
 public struct MemoryReviewEntry: Hashable, Sendable, Encodable {
@@ -115,6 +189,7 @@ public struct MemoryReviewEntry: Hashable, Sendable, Encodable {
         case weaklyLinked = "weakly-linked"
         /// A recent zero or weak task query. Only shown by memory.review.
         case queryMiss = "query-miss"
+        case missingAlias = "missing-alias"
     }
 
     public let category: Category
@@ -157,6 +232,8 @@ extension MemoryReviewEntry.Category {
             "open the file in Obsidian; a candidate replacement is finished by memory.verify with evidence."
         case .queryMiss:
             "find the note that should have matched, then use memory.tag with addAliases to add the user's words."
+        case .missingAlias:
+            "Use memory.tag with addAliases to add the names the user normally calls it."
         case .weaklyLinked:
             "memory.tag adds tags, entities (existing hub slugs) and aliases (other-language names, abbreviations) so recall finds it."
         }
@@ -366,7 +443,14 @@ public enum MemoryFormatting {
             }
             parts.append("## " + section.title + "\n\n" + body)
         }
+        if !result.relatedHubs.isEmpty {
+            parts.append(MemoryContextMap.hubHeading + result.relatedHubs.map(\.line).joined(separator: "\n"))
+        }
+        if !result.relatedSkills.isEmpty {
+            parts.append(MemoryContextMap.skillHeading + result.relatedSkills.map { "- " + $0 }.joined(separator: "\n"))
+        }
         let shownItems = result.sections.contains { !$0.items.isEmpty }
+            || !result.relatedHubs.isEmpty || !result.relatedSkills.isEmpty
         if !shownItems, result.omitted == 0 { parts.append("No memory for this task yet.") }
         if result.omitted > 0 {
             parts.append(shownItems

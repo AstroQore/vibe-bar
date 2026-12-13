@@ -33,6 +33,7 @@ public struct MemoryEngineConfiguration: Sendable {
     public var pressure: MemoryPressureProbe
     /// Files parsed per index transaction.
     public var batchSize: Int
+    var skillsHomeDirectory = RealHomeDirectory.path
 
     public init(
         vaultID: String,
@@ -153,6 +154,7 @@ public actor MemoryEngine {
     private(set) var indexEpoch: UInt64 = 0
     /// The Workbench browse catalogs (`MemoryBrowse.swift`), per revision.
     var browseCache = MemoryBrowseCache()
+    var contextSkills: (expires: ContinuousClock.Instant, entries: [SharedSkillDiscovery])?
 
     public enum OpenError: Error, LocalizedError {
         case vaultNotReady(String)

@@ -15,7 +15,7 @@ enum MemoryLabels {
         case .proposal: L10n.Workbench.Memory.Review.Category.proposal
         case .pending: L10n.Workbench.Memory.Review.Category.pending
         // These categories are only requested by the memory.review tool.
-        case .weaklyLinked, .queryMiss: L10n.Workbench.Memory.Review.Category.proposal
+        case .weaklyLinked, .queryMiss, .missingAlias: L10n.Workbench.Memory.Review.Category.proposal
         }
     }
 }

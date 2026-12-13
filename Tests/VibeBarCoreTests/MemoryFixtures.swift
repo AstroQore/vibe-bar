@@ -102,7 +102,7 @@ final class MemoryTestVault {
         deviceID: String? = nil,
         batchSize: Int = 64
     ) throws -> MemoryEngine {
-        try MemoryEngine(configuration: MemoryEngineConfiguration(
+        var configuration = MemoryEngineConfiguration(
             vaultID: vaultID,
             vaultRoot: root,
             sidecarDirectory: sidecar,
@@ -111,7 +111,9 @@ final class MemoryTestVault {
             now: { now },
             pressure: .never,
             batchSize: batchSize
-        ))
+        )
+        configuration.skillsHomeDirectory = base.appendingPathComponent("Home").path
+        return try MemoryEngine(configuration: configuration)
     }
 }
 

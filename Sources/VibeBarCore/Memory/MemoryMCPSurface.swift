@@ -51,7 +51,7 @@ public final class MemoryMCPSurface: @unchecked Sendable {
         and before you tell the user that something does not exist or cannot be done; \
         it searches every project unless you pass one, and each result lists the terms it 'matched', so drop weak hits. \
         Save a correction or preference the user states as soon as they state it, not at the end of the task. \
-        Call memory.save when you learn something that will matter in a later session; never save secrets. \
+        Call memory.save when you learn something that will matter in a later session; never save secrets. Use memory.wrapup to check remaining points before saving at task close. \
         If a memory write is refused, incomplete or fails, tell the user what was not saved and why; never let it pass silently.
         """
 
@@ -110,10 +110,9 @@ public final class MemoryMCPSurface: @unchecked Sendable {
         title: "Memory brief for a task",
         description: """
             Call once at the start of a task. Returns standing preferences, the cwd project hub's state, \
-            open workstreams and up to 6 notes covering the task's key terms (no model needed). The task \
-            section may be empty; then use memory.search with 2–4 specific keywords. Omit maxChars. Items \
-            carry a trust tag, an id for memory.read and the terms they matched; [archive · …] items are \
-            older cold-folder material shown only when warm notes are few.
+            open workstreams, related entry pages and local skills, and up to 6 notes covering the task. \
+            Omit maxChars. If the task section is empty, use memory.search with 2–4 specific keywords. \
+            Task notes carry a trust tag, an id for memory.read and matched terms.
             """,
         inputSchema: MCPToolCatalog.object(properties: [
             "cwd": MCPToolCatalog.string("Absolute working directory; selects the project hub."),
@@ -175,7 +174,7 @@ public final class MemoryMCPSurface: @unchecked Sendable {
         description: """
             The maintenance queue: candidates, conflicts, stale volatile notes, oversized and non-conforming \
             notes, duplicate basenames, proposals, and weakly-linked notes (global, no tags, entities or \
-            aliases, which recall finds only by their body), plus recent zero/weak searches to improve with aliases. \
+            aliases, which recall finds only by their body), recent zero/weak searches, and important notes missing aliases. \
             Pass the domain in 'scope' to review its queries. Cold folders (archive) are never reviewed. \
             Read-only; a closing 'Next' line per category says which write tool settles it.
             """,
@@ -184,6 +183,22 @@ public final class MemoryMCPSurface: @unchecked Sendable {
             "scope": scope,
             "format": format
         ])
+    )
+
+    public static let wrapup = MCPTool(
+        name: "memory.wrapup",
+        title: "Check memory points at task close",
+        description: "Check each point for duplicates, conflicts, or credentials before saving. Provide cwd or project. Shows up to two related notes to compare. Read-only, with suggested next calls.",
+        inputSchema: MCPToolCatalog.object(properties: [
+            "points": .object([
+                "type": .string("array"), "minItems": .int(1), "maxItems": .int(12),
+                "items": .object(["type": .string("string"), "minLength": .int(1), "maxLength": .int(400)])
+            ]),
+            "cwd": MCPToolCatalog.string("Working directory, used to resolve the project and its domain. Pass this or project."),
+            "project": MCPToolCatalog.string("Project slug, as in memory.save. Pass this or cwd."),
+            "scope": MCPToolCatalog.string("A segregated domain or note scope, as in memory.save."),
+            "format": format
+        ], required: ["points"])
     )
 
     public static let save = MCPTool(
@@ -329,7 +344,7 @@ public final class MemoryMCPSurface: @unchecked Sendable {
 
     static let upfrontToolNames: Set<String> = ["memory.context", "memory.search", "memory.read"]
 
-    public static let tools: [MCPTool] = [context, search, read, review, save, verify, supersede, forget, rehome, tag]
+    public static let tools: [MCPTool] = [context, search, read, review, wrapup, save, verify, supersede, forget, rehome, tag]
 
     // MARK: Calls
 
@@ -403,9 +418,31 @@ public final class MemoryMCPSurface: @unchecked Sendable {
                 limit: try arguments.optionalInt("limit", minimum: 1, maximum: 200) ?? 50,
                 scope: try arguments.optionalString("scope"),
                 includeWeaklyLinked: true,
-                includeQueryMisses: true
+                includeQueryMisses: true,
+                includeMissingAliases: true
             )
             return try Self.answer(result, json: json, text: MemoryFormatting.text(result))
+        case "memory.wrapup":
+            let rawPoints = arguments.present("points")?.arrayValue ?? []
+            let points = rawPoints.compactMap(\.stringValue)
+            guard (1...12).contains(rawPoints.count), points.count == rawPoints.count,
+                  points.allSatisfy({ $0.count <= 400 && !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+            else { throw MCPRPCError.invalidParams("'points' must contain 1–12 non-blank strings of at most 400 characters.") }
+            let cwd = try arguments.optionalString("cwd")
+            let project = try arguments.optionalString("project")
+            let scope = try arguments.optionalString("scope")
+            guard [cwd, project].compactMap({ $0 }).contains(where: {
+                !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }) else { throw MCPRPCError.invalidParams("Pass 'cwd' or 'project'.") }
+            do {
+                let result = try await engine.wrapup(
+                    points: points.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) },
+                    cwd: cwd, project: project, scope: scope
+                )
+                return try Self.answer(result, json: json, text: result.entries.map(\.line).joined(separator: "\n"))
+            } catch let error as MemoryVaultWriteError {
+                return Self.error(error.message)
+            }
         case "memory.save":
             let evidence = try arguments.optionalStringList("evidence") ?? []
             let result = await engine.save(MemorySaveRequest(

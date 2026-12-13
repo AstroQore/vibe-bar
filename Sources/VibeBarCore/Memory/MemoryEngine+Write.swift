@@ -93,10 +93,7 @@ extension MemoryEngine {
         // 1. Refuse secrets.
         // `project` too: it names a scope, and a hub without a title uses it
         // as its title and H1.
-        if let kind = MemorySecretScanner.finding(
-            in: [text, request.title ?? "", request.why ?? "", request.project ?? ""] + request.evidence
-                + request.tags + request.entities + request.aliases
-        ) {
+        if let kind = Self.credentialFinding(request, text: text) {
             return refusal("The text looks like it contains a credential (\(kind)). Nothing was stored; save the fact without the secret.")
         }
         guard reloadVaultConfig() else { return refusal("The vault is not available (no format 2 _system/memory.json).") }
@@ -114,37 +111,19 @@ extension MemoryEngine {
 
         // 2. Classify.
         let judge = configuration.judge
-        let hints = MemoryClassificationHints(kind: request.kind, project: request.project, title: request.title)
-        var classification: MemoryClassification
-        do {
-            classification = try await judge.classify(text, hints: hints)
-        } catch {
-            classification = (try? await MemoryRuleJudge().classify(text, hints: hints))
-                ?? MemoryClassification(kind: .fact, scope: .global, volatility: .slow)
-        }
-        if let kind = request.kind { classification.kind = kind }
+        var classification = await Self.classifySave(request, text: text, judge: judge)
         let attribution: DomainAttribution
-        switch await attributeDomain(request, text: text) {
+        switch await attributeDomain(request, text: text, judge: judge) {
         case let .failure(error): return refusal(error.message)
         case let .success(found): attribution = found
         }
         let domain = attribution.domain
-        let frontMatterScope = attribution.frontMatterScope
-        let cwdHub = attribution.cwdHub
         // Links the caller wrote follow the same boundary as the engine's
         // own (§ 7): refuse, naming the link, rather than rewrite the text.
         if let crossing = crossDomainLink(in: [text, request.title ?? "", request.why ?? ""] + request.evidence, destination: domain) {
             return refusal(crossing)
         }
-        if let project = request.project, MemoryVaultPaths.kebab(project) != "note" {
-            classification.scope = .project(MemoryVaultPaths.kebab(project))
-        } else if let frontMatterScope {
-            classification.scope = frontMatterScope
-        } else if let cwdHub, cwdHub.domain == domain {
-            classification.scope = .project(cwdHub.basename.lowercased())
-        } else if domain != nil, classification.scope.slug == nil {
-            classification.scope = domain == MemoryScope.company.raw ? .company : .global
-        }
+        classification.scope = Self.saveScope(request, classification: classification, attribution: attribution)
         guard classification.worthKeeping else {
             return MemoryWriteResult(
                 action: .notKept, id: nil, title: nil, path: nil, link: nil, related: [],
@@ -162,27 +141,8 @@ extension MemoryEngine {
             entities += links.filter { !present.contains(Self.entityKey($0)) }
         }
 
-        // 3. Find neighbours in the same scope and the same domain.
-        let neighbours = neighbourRecords(for: text, scope: classification.scope.raw, domain: domain)
-
-        // 4. Relate.
-        let candidates = neighbours.map { record in
-            MemoryJudgeCandidate(
-                handle: record.handle, title: record.title, kind: record.kind,
-                scope: record.scope, text: statementText(record)
-            )
-        }
-        var relations: [MemoryRelation] = []
-        if !candidates.isEmpty {
-            relations = (try? await judge.relate(text, to: candidates)) ?? []
-            if relations.isEmpty { relations = (try? await MemoryRuleJudge().relate(text, to: candidates)) ?? [] }
-        }
-        func neighbour(_ relation: MemoryRelation) -> MemoryNoteRecord? {
-            for (offset, value) in relations.enumerated() where value == relation && offset < neighbours.count {
-                return neighbours[offset]
-            }
-            return nil
-        }
+        // 3–4. Find neighbours and relate the statement to them.
+        let relations = await saveRelations(text, scope: classification.scope.raw, domain: domain, judge: judge)
 
         // 5. Trust.
         var source = request.source ?? .unverified
@@ -192,7 +152,7 @@ extension MemoryEngine {
             trustNote = " Recorded as unverified: claiming '\(request.source!.rawValue)' needs evidence."
         }
 
-        if let same = neighbour(.same) {
+        if let same = relations.first(where: { $0.relation == .same })?.record {
             let existingList = same.evidenceList(in: self)
             let existing = Set(existingList)
             let added = request.evidence.filter { !existing.contains($0) }
@@ -224,10 +184,8 @@ extension MemoryEngine {
             )
         }
 
-        let updated = neighbour(.update)
-        let contradicted = relations.enumerated()
-            .filter { $0.element == .contradicts && $0.offset < neighbours.count }
-            .map { neighbours[$0.offset] }
+        let updated = relations.first(where: { $0.relation == .update })?.record
+        let contradicted = relations.filter { $0.relation == .contradicts }.map(\.record)
 
         // 6. Write.
         let status: MemoryNoteStatus = contradicted.isEmpty ? .active : .candidate
@@ -290,6 +248,161 @@ extension MemoryEngine {
         )
     }
 
+    private static func credentialFinding(_ request: MemorySaveRequest, text: String) -> String? {
+        MemorySecretScanner.finding(
+            in: [text, request.title ?? "", request.why ?? "", request.project ?? ""] + request.evidence
+                + request.tags + request.entities + request.aliases
+        )
+    }
+
+    private static func classifySave(_ request: MemorySaveRequest, text: String, judge: any MemoryJudge) async -> MemoryClassification {
+        let hints = MemoryClassificationHints(kind: request.kind, project: request.project, title: request.title)
+        var result = (try? await judge.classify(text, hints: hints))
+        if result == nil { result = try? await MemoryRuleJudge().classify(text, hints: hints) }
+        var classification = result ?? MemoryClassification(kind: .fact, scope: .global, volatility: .slow)
+        if let kind = request.kind { classification.kind = kind }
+        return classification
+    }
+
+    private static func saveScope(
+        _ request: MemorySaveRequest, classification: MemoryClassification, attribution: DomainAttribution
+    ) -> MemoryScope {
+        if let project = request.project, MemoryVaultPaths.kebab(project) != "note" {
+            return .project(MemoryVaultPaths.kebab(project))
+        }
+        if let scope = attribution.frontMatterScope { return scope }
+        if let hub = attribution.cwdHub, hub.domain == attribution.domain { return .project(hub.basename.lowercased()) }
+        if let domain = attribution.domain, classification.scope.slug == nil {
+            return domain == MemoryScope.company.raw ? .company : .global
+        }
+        return classification.scope
+    }
+
+    private func saveRelations(
+        _ text: String, scope: String, domain: String?, judge: any MemoryJudge
+    ) async -> [(record: MemoryNoteRecord, relation: MemoryRelation)] {
+        let neighbours = neighbourRecords(for: text, scope: scope, domain: domain)
+        guard !neighbours.isEmpty else { return [] }
+        let candidates = neighbours.map { record in
+            MemoryJudgeCandidate(
+                handle: record.handle, title: record.title, kind: record.kind,
+                scope: record.scope, text: statementText(record)
+            )
+        }
+        var relations = (try? await judge.relate(text, to: candidates)) ?? []
+        if relations.isEmpty { relations = (try? await MemoryRuleJudge().relate(text, to: candidates)) ?? [] }
+        return Array(zip(neighbours, relations))
+    }
+
+    func wrapup(points: [String], cwd: String?, project: String?, scope: String?) async throws -> MemoryWrapupResult {
+        guard reloadVaultConfig() else { throw MemoryVaultWriteError("The vault is not available.") }
+        var entries: [MemoryWrapupEntry] = []
+        for (offset, text) in points.enumerated() {
+            let request = MemorySaveRequest(text: text, project: project, scope: scope, cwd: cwd)
+            entries.append(await wrapupPoint(request, point: offset + 1))
+        }
+        return MemoryWrapupResult(entries: entries)
+    }
+
+    private func wrapupPoint(_ request: MemorySaveRequest, point: Int) async -> MemoryWrapupEntry {
+        let text = request.text
+        if Self.credentialFinding(request, text: text) != nil {
+            return MemoryWrapupEntry(point: point, outcome: .credential)
+        }
+        let judge = MemoryRuleJudge()
+        let attribution: DomainAttribution
+        switch await attributeDomain(request, text: text, judge: judge) {
+        case let .success(found): attribution = found
+        case let .failure(error): return MemoryWrapupEntry(point: point, outcome: .error, message: error.message)
+        }
+        if crossDomainLink(in: [text], destination: attribution.domain) != nil {
+            return MemoryWrapupEntry(point: point, outcome: .error, message: "This point links outside the selected domain.")
+        }
+        let classification = await Self.classifySave(request, text: text, judge: judge)
+        let noteScope = Self.saveScope(request, classification: classification, attribution: attribution)
+        let neighbours = wrapupNeighbours(for: text, scope: noteScope.raw, domain: attribution.domain)
+        let normalized = MemoryRuleJudge.normalise(text)
+        var conflict: MemoryNoteRecord?
+        var related: [MemoryWrapupEntry.Related] = []
+        var relatedIDs = Set<String>()
+        for record in neighbours {
+            let statement = statementText(record)
+            if !normalized.isEmpty, MemoryRuleJudge.normalise(statement) == normalized {
+                return MemoryWrapupEntry(point: point, outcome: .alreadyKnown, id: record.handle, title: record.title)
+            }
+            let nearMatch = MemoryRuleJudge.isSameFact(text, statement)
+            if Self.isExplicitConflict(text, statement, allowGeneric: !nearMatch) {
+                if conflict == nil { conflict = record }
+            } else if nearMatch, record.statusValue == .active, related.count < 2, relatedIDs.insert(record.handle).inserted {
+                related.append(MemoryWrapupEntry.Related(id: record.handle, title: record.title))
+            }
+        }
+        if let conflict {
+            return MemoryWrapupEntry(point: point, outcome: .conflict, id: conflict.handle, title: conflict.title)
+        }
+
+        if related.count < 2 {
+            // A cwd project opens its own domain plus public memory, like
+            // context. An explicit project wins over a note scope, as on save.
+            let (ranking, eligible) = await searchRanking(
+                .init(
+                    query: text, scope: attribution.frontMatterScope.map { _ in noteScope.raw },
+                    coldFallback: false, onlyNamedDomains: true, allowedDomain: attribution.domain
+                ),
+                legacyNameFallback: false, allowModels: false, activeOnly: true
+            )
+            for item in eligible {
+                let coverage = ranking.coverage[item.path]
+                guard Self.isStrongQueryMatch(coverage),
+                      !item.flags.contains("hub") || coverage?.hasInformativeOutsideNames == true,
+                      relatedIDs.insert(item.id).inserted else { continue }
+                related.append(MemoryWrapupEntry.Related(id: item.id, title: item.title))
+                if related.count == 2 { break }
+            }
+        }
+        return MemoryWrapupEntry(point: point, outcome: related.isEmpty ? .new : .possiblyKnown, related: related)
+    }
+
+    private static let negation = try! NSRegularExpression(
+        pattern: #"^(.+? (?:is|are|was|were|can|should|must|do|does|did|will|has|have)) not (.+)$"#
+    )
+
+    /// Toggle states have a defined opposite. Generic negation on a
+    /// near-match calls for reading the original rather than a verdict.
+    private static func isExplicitConflict(_ lhs: String, _ rhs: String, allowGeneric: Bool) -> Bool {
+        func claim(_ text: String) -> (key: String, negative: Bool, toggle: Bool)? {
+            var statement = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if statement.last == "." || statement.last == "。" { statement.removeLast() }
+            // A single assertion, not a question or a change to one clause.
+            guard !statement.contains(where: { $0.isNewline || "?!;,。！？；，".contains($0) }) else { return nil }
+            if statement.range(of: #"\.(?:\s|$)"#, options: .regularExpression) != nil { return nil }
+            let chineseStates = [
+                ("没有禁用", false), ("没有启用", true), ("未禁用", false), ("未启用", true),
+                ("已启用", false), ("已禁用", true)
+            ]
+            for (suffix, disabled) in chineseStates where statement.hasSuffix(suffix) {
+                let subject = MemoryRuleJudge.normalise(String(statement.dropLast(suffix.count)))
+                if !subject.isEmpty { return (subject + "已启用", disabled, true) }
+            }
+            let value = MemoryRuleJudge.normalise(statement)
+            let englishStates = [
+                (" is not disabled", false), (" is not enabled", true),
+                (" is enabled", false), (" is disabled", true)
+            ]
+            for (suffix, disabled) in englishStates where value.hasSuffix(suffix) {
+                return (String(value.dropLast(suffix.count)) + " is enabled", disabled, true)
+            }
+            if let match = negation.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)),
+               let head = Range(match.range(at: 1), in: value), let tail = Range(match.range(at: 2), in: value) {
+                return (String(value[head]) + " " + value[tail], true, false)
+            }
+            return (value, false, false)
+        }
+
+        guard let left = claim(lhs), let right = claim(rhs), left.key == right.key else { return false }
+        return left.negative != right.negative && (allowGeneric || (left.toggle && right.toggle))
+    }
+
     private static func findabilityHint(for note: MemoryNoteRecord) -> String? {
         guard note.aliases.isEmpty else { return nil }
         return "Use memory.tag with addAliases to add what the user calls this (another language, abbreviation, or everyday wording)."
@@ -312,8 +425,9 @@ extension MemoryEngine {
     /// when it is sure; then the cwd's project; otherwise outside. Fails
     /// with the refusal text for a `scope` that is neither a domain nor a
     /// valid front-matter scope.
-    private func attributeDomain(_ request: MemorySaveRequest, text: String) async -> Result<DomainAttribution, MemoryVaultWriteError> {
-        let judge = configuration.judge
+    private func attributeDomain(
+        _ request: MemorySaveRequest, text: String, judge: any MemoryJudge
+    ) async -> Result<DomainAttribution, MemoryVaultWriteError> {
         let domains = vaultConfig.restricted
         let scopeArgument = request.scope?.trimmingCharacters(in: .whitespaces)
         let cwdHub = request.cwd.flatMap { projectHub(forWorkingDirectory: $0) }
@@ -359,7 +473,7 @@ extension MemoryEngine {
                 + "the hub is written as hubs/<slug>.md). Nothing was written.")
         }
         let attribution: DomainAttribution
-        switch await attributeDomain(request, text: text) {
+        switch await attributeDomain(request, text: text, judge: configuration.judge) {
         case let .failure(error): return refusal(error.message)
         case let .success(found): attribution = found
         }
@@ -503,6 +617,46 @@ extension MemoryEngine {
         }
         if result.isEmpty {
             titleAndTagMatches(text, classes: classes, limit: 20, admit: eligible).forEach(visit)
+        }
+        return result
+    }
+
+    /// The preflight uses scoped, bounded index reads, including for short points.
+    private func wrapupNeighbours(for text: String, scope: String, domain: String?) -> [MemoryNoteRecord] {
+        let terms = Array(Set(MemoryIndexDatabase.ftsTerms(text))).sorted { $0.count > $1.count }.prefix(16)
+        let classes: Set<MemoryFolderClass> = domain == nil ? [.normal] : [.segregated]
+        func eligible(_ record: MemoryNoteRecord) -> Bool {
+            record.scope == scope && record.domain == domain
+                && record.statusValue != .archived && record.statusValue != .superseded
+                && !record.isHub
+        }
+        var result: [MemoryNoteRecord] = []
+        var seen = Set<String>()
+        func visit(_ hit: MemoryChunkHit) {
+            guard result.count < Self.neighbourLimit, !seen.contains(hit.path) else { return }
+            seen.insert(hit.path)
+            guard let record = index.record(path: hit.path), eligible(record) else { return }
+            result.append(record)
+        }
+        // The scope and domain filters act before the cap, as in search.
+        if !terms.isEmpty {
+            pagedLexical(
+                query: terms.joined(separator: " "), classes: classes, statuses: [.active, .candidate],
+                pageSize: 40, maxPages: 10, wrapupScope: scope, wrapupDomain: domain, enough: { result.count >= Self.neighbourLimit }, visit: visit
+            )
+        }
+        if result.isEmpty {
+            // Short statements can be missed by the trigram index. Look
+            // them up through word/bigram postings and exact basenames.
+            let filter = MemoryCandidateFilter(
+                classes: classes, statuses: [.active, .candidate], onlyDomain: domain, frontMatterScope: scope
+            )
+            let shortTerms = MemoryQueryAnalyzer.analyze(text).terms.filter { $0.text.count == 2 }
+            var paths = Set(index.records(basenameKey: text.lowercased()).map(\.path))
+            for term in shortTerms {
+                paths.formUnion(index.candidatePaths(term: term, match: term.matchExpression, filter: filter, limit: 40))
+            }
+            result = Array(paths.sorted().compactMap { index.record(path: $0) }.filter(eligible).prefix(Self.neighbourLimit))
         }
         return result
     }

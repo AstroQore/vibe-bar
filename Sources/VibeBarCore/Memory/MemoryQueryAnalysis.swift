@@ -14,6 +14,22 @@ struct MemoryQueryTerm: Hashable, Sendable {
     /// of a hyphenated word: kept after whole words when terms are capped.
     let isPiece: Bool
 
+    var isFallback = false
+    var isFallbackTail: Bool { isFallback && position == 1 }
+
+    var isThreeHanWhole: Bool {
+        isCJK && !isPiece && text.count == 3 && text.allSatisfy(MemoryQueryAnalyzer.isHan)
+    }
+
+    var fallbackBigrams: [Self] {
+        guard isThreeHanWhole else { return [] }
+        let characters = Array(text)
+        return (0...1).map {
+            Self(text: String(characters[$0...$0 + 1]), concept: concept, position: $0,
+                 isCJK: true, isPiece: true, isFallback: true)
+        }
+    }
+
     /// A CJK term of three or more characters goes through the trigram
     /// index (substring). Every other term goes through the word/bigram
     /// index: a two-character CJK term as a bigram, a Latin term as words —
@@ -36,6 +52,57 @@ struct MemoryQueryTerm: Hashable, Sendable {
         let words = text.split(whereSeparator: { !MemoryQueryAnalyzer.isWordCharacter($0) }).map(String.init)
         let phrase = "\"" + words.joined(separator: " ").replacingOccurrences(of: "\"", with: "\"\"") + "\""
         return text.count > 2 ? phrase + "*" : phrase
+    }
+}
+
+/// Compacted name text and the word breaks removed while compacting it.
+struct MemoryNamePhrase {
+    let original: String
+    let text: String
+    let wordBreaks: Set<Int>
+    let hasWords: Bool
+
+    init(_ raw: String) {
+        original = raw.precomposedStringWithCanonicalMapping.lowercased()
+        var characters: [Character] = []
+        var breaks = Set<Int>()
+        var separated = false
+        for char in original {
+            if char.isWhitespace || char.isPunctuation {
+                separated = true
+                continue
+            }
+            if separated, let last = characters.last, MemoryQueryAnalyzer.isWordCharacter(last),
+               MemoryQueryAnalyzer.isWordCharacter(char) {
+                breaks.insert(characters.count)
+            }
+            characters.append(char)
+            separated = false
+        }
+        text = String(characters)
+        wordBreaks = breaks
+        hasWords = characters.contains(where: MemoryQueryAnalyzer.isWordCharacter)
+    }
+
+    func contains(_ other: Self) -> Bool {
+        if !other.hasWords { return text.contains(other.text) }
+        func boundary(_ index: String.Index) -> Bool {
+            if index == text.startIndex || index == text.endIndex { return true }
+            return wordBreaks.contains(text.distance(from: text.startIndex, to: index))
+                || !MemoryQueryAnalyzer.isWordCharacter(text[text.index(before: index)])
+                || !MemoryQueryAnalyzer.isWordCharacter(text[index])
+        }
+        var start = text.startIndex
+        while let range = text.range(of: other.text, options: .literal, range: start..<text.endIndex) {
+            if boundary(range.lowerBound), boundary(range.upperBound) {
+                let offset = text.distance(from: text.startIndex, to: range.lowerBound)
+                let end = offset + other.text.count
+                let internalBreaks = Set(wordBreaks.lazy.filter { $0 > offset && $0 < end }.map { $0 - offset })
+                if internalBreaks == other.wordBreaks { return true }
+            }
+            start = text.index(after: range.lowerBound)
+        }
+        return false
     }
 }
 
@@ -145,6 +212,14 @@ enum MemoryQueryAnalyzer {
         return isCJK(scalar: scalar.value)
     }
 
+    static func isHan(_ character: Character) -> Bool {
+        guard let value = character.unicodeScalars.first?.value else { return false }
+        return switch value {
+        case 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xF900...0xFAFF, 0x20000...0x2EE5F, 0x30000...0x323AF: true
+        default: false
+        }
+    }
+
     static func isCJK(scalar value: UInt32) -> Bool {
         switch value {
         case 0x4E00...0x9FFF, 0x3400...0x4DBF, 0x20000...0x2A6DF, 0x2A700...0x2EBEF, 0xF900...0xFAFF,
@@ -218,6 +293,56 @@ enum MemoryQueryAnalyzer {
             terms = terms.filter { kept.contains($0.text) }
         }
         return MemoryQueryAnalysis(terms: terms, concepts: concepts, conceptSizes: sizes)
+    }
+
+    static func compactName(_ text: String) -> String {
+        text.precomposedStringWithCanonicalMapping.lowercased().filter { !$0.isWhitespace && !$0.isPunctuation }
+    }
+
+    static func namePhrases(_ query: String) -> [MemoryNamePhrase] {
+        let full = MemoryNamePhrase(query)
+        let runs = full.original.split(whereSeparator: { !isHan($0) })
+        var seen = Set<String>()
+        return ([full] + runs.map { MemoryNamePhrase(String($0)) }).filter {
+            isNamePhrase($0.text) && seen.insert($0.text).inserted
+        }
+    }
+
+    static func isNamePhrase(_ text: String) -> Bool {
+        let count = text.count
+        return (count >= 4 && text.contains { $0.isLetter || $0.isNumber })
+            || (count == 3 && text.allSatisfy(isHan))
+    }
+
+    /// Encode exact trigrams as word tokens, including composed Unicode
+    /// characters, without changing the word index's tokenizer.
+    static func nameTrigramTokens(_ text: String) -> Set<String> {
+        guard isNamePhrase(text) else { return [] }
+        let chars = Array(text)
+        return Set((0...(chars.count - 3)).map { offset in
+            String(chars[offset...offset + 2]).utf8.map { String(Int($0) + 256, radix: 16) }.joined()
+        })
+    }
+
+    static func matchedNamePhrase(
+        in names: [String], phrases: [MemoryNamePhrase], wholeNamesOnly: Bool = false,
+        isCommon: (MemoryNamePhrase) -> Bool
+    ) -> String? {
+        var best: String?
+        for name in names {
+            let candidate = MemoryNamePhrase(name)
+            guard isNamePhrase(candidate.text) else { continue }
+            for phrase in phrases {
+                let matched: MemoryNamePhrase
+                if phrase.contains(candidate) { matched = candidate }
+                else if !wholeNamesOnly, candidate.contains(phrase) { matched = phrase }
+                else { continue }
+                if (matched.text.count, matched.text) > (best?.count ?? 0, best ?? ""), !isCommon(matched) {
+                    best = matched.text
+                }
+            }
+        }
+        return best
     }
 
     private struct Token {
@@ -519,6 +644,10 @@ enum MemoryQueryAnalyzer {
         for term in analysis.terms where matched.contains(term.text) { byConcept[term.concept, default: []].append(term) }
         for concept in byConcept.keys.sorted() {
             let terms = byConcept[concept]!.sorted { $0.position < $1.position }
+            if let whole = terms.first(where: \.isThreeHanWhole) {
+                out.append(whole.text)
+                continue
+            }
             if !terms[0].isCJK || !terms[0].isPiece {
                 out += terms.map(\.text)
                 continue
