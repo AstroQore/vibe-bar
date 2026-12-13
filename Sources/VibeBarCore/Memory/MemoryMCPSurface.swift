@@ -238,7 +238,7 @@ public final class MemoryMCPSurface: @unchecked Sendable {
                 "why": MCPToolCatalog.string("Why this matters later."),
                 "scope": MCPToolCatalog.string("A segregated domain ('company') or a note scope ('global', 'project:<slug>'). Default: from cwd."),
                 "cwd": MCPToolCatalog.string("Your working directory; picks the project and its domain."),
-                "correctionId": MCPToolCatalog.string("ID of the session correction this note records, if reworded. Use the same cwd as the correction."),
+                "correctionId": MCPToolCatalog.string("ID of the session correction this note records, if reworded. Use the correction’s domain."),
                 "replaceLead": MCPToolCatalog.boolean("With kind 'hub': replace the lead paragraph (between title and state block) of the existing hub 'project'."),
                 "tags": stringArray("Obsidian tags for the new note (up to 8; a leading # is dropped)."),
                 "entities": stringArray("Slugs of existing hubs the note is about, in the note's domain (up to 8). An unknown hub refuses the call."),
@@ -463,17 +463,10 @@ public final class MemoryMCPSurface: @unchecked Sendable {
                 !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             }) else { throw MCPRPCError.invalidParams("Pass 'cwd' or 'project'.") }
             do {
-                var result = try await engine.wrapup(
+                let result = try await engine.wrapup(
                     points: points.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) },
-                    cwd: cwd, project: project, scope: scope
+                    cwd: cwd, project: project, scope: scope, session: session
                 )
-                if let session {
-                    let pending = await engine.pendingSessionCorrections(session, cwd: cwd)
-                    if !pending.isEmpty {
-                        result.pendingCorrections = pending
-                        result.correctionNext = "Judge each correction on its own. Use memory.save for lasting facts or preferences; pass correctionId if you reword the text."
-                    }
-                }
                 return try Self.answer(result, json: json, text: result.text)
             } catch let error as MemoryVaultWriteError {
                 return Self.error(error.message)
@@ -482,6 +475,7 @@ public final class MemoryMCPSurface: @unchecked Sendable {
             let evidence = try arguments.optionalStringList("evidence") ?? []
             let text = try arguments.requiredString("text")
             let cwd = try arguments.optionalString("cwd")
+            let scope = try arguments.optionalString("scope")
             let correctionID = try Self.correctionID(arguments, key: "correctionId")
             if correctionID != nil, session == nil { return Self.error(Self.missingCorrectionSession) }
             var result = await engine.save(MemorySaveRequest(
@@ -492,7 +486,7 @@ public final class MemoryMCPSurface: @unchecked Sendable {
                 evidence: evidence,
                 source: try arguments.optionalEnum("source", MemorySource.self),
                 why: try arguments.optionalString("why"),
-                scope: try arguments.optionalString("scope"),
+                scope: scope,
                 cwd: cwd,
                 author: author,
                 replaceLead: try arguments.optionalBool("replaceLead") ?? false,
@@ -501,9 +495,11 @@ public final class MemoryMCPSurface: @unchecked Sendable {
                 aliases: try arguments.optionalStringList("aliases") ?? []
             ))
             if let session {
-                let marked = await engine.markSavedCorrection(session, cwd: cwd, text: text, id: correctionID, result: result)
+                let marked = await engine.markSavedCorrection(
+                    session, cwd: cwd, scope: scope, text: text, id: correctionID, result: result
+                )
                 if correctionID != nil, !marked {
-                    result.correctionNotice = "The session correction was not marked as saved. Check its ID, cwd and the save result."
+                    result.correctionNotice = "The session correction was not marked as saved. Check its ID, scope, working directory and the save result."
                 }
             }
             return try Self.write(result, json: json)

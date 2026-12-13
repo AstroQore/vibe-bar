@@ -68,7 +68,9 @@ public struct MCPToolNameTagger: Sendable {
         else { return nil }
         var params = fields["params"]?.objectValue ?? [:]
         if fields["params"] != nil, fields["params"]?.objectValue == nil { return nil }
-        var meta = params["_meta"]?.objectValue ?? [:]
+        let rawMeta = params["_meta"]
+        if let rawMeta, !rawMeta.isNull, rawMeta.objectValue == nil { return nil }
+        var meta = rawMeta?.objectValue ?? [:]
         if let style { meta[MCPToolNaming.metaKey] = .string(style.rawValue) }
         if method == "tools/call" {
             meta[Self.sessionMetaKey] = .string(sessionID)

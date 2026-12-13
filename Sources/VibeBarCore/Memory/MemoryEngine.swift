@@ -141,6 +141,7 @@ public actor MemoryEngine {
     var index: MemoryIndexDatabase
     let usage: MemoryUsageDatabase?
     var corrections: MemoryCorrectionStore?
+    var correctionStoreUnavailable = false
     private(set) var vaultConfig: MemoryVaultConfig
     var clock: MemoryClock
     private(set) var state: MemoryEngineState
@@ -195,8 +196,9 @@ public actor MemoryEngine {
         let correctionsURL = configuration.sidecarDirectory.appendingPathComponent(MemoryCorrectionStore.fileName)
         if FileManager.default.fileExists(atPath: correctionsURL.path) {
             let store = MemoryCorrectionStore(url: correctionsURL)
-            try? store?.prune(at: configuration.now())
+            try? store?.maintain(at: configuration.now())
             corrections = store
+            correctionStoreUnavailable = store == nil
         }
     }
 

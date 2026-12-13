@@ -16,10 +16,10 @@ final class MemorySessionCorrectionsTests: XCTestCase {
 
     private static func call(
         _ server: MCPServer, _ tool: String, _ arguments: [String: MCPJSON] = [:],
-        cwd: String = project, meta: [String: MCPJSON] = bridge, json: Bool = true
+        cwd: String? = project, meta: [String: MCPJSON] = bridge, json: Bool = true
     ) async throws -> MCPJSON {
         var args = arguments
-        args["cwd"] = .string(cwd)
+        args["cwd"] = cwd.map(MCPJSON.string)
         if json { args["format"] = .string("json") }
         var params: [String: MCPJSON] = ["name": .string(tool), "arguments": .object(args)]
         if !meta.isEmpty { params["_meta"] = .object(meta) }
@@ -96,6 +96,9 @@ final class MemorySessionCorrectionsTests: XCTestCase {
         XCTAssertNil(try T.structured(empty)["corrections"])
         let finished = try await Self.call(server, "memory.wrapup", Self.points)
         XCTAssertNil(try T.structured(finished)["pendingCorrections"])
+        let db = try Self.openSidecar(vault)
+        defer { db.close() }
+        XCTAssertNil(try Self.lastActivity(db))
         XCTAssertEqual(try Self.files(in: vault.root), before)
     }
 
@@ -156,6 +159,115 @@ final class MemorySessionCorrectionsTests: XCTestCase {
         XCTAssertEqual(try Self.listed(unchanged), try Self.listed(segregated))
     }
 
+    func testWrapupUsesTheSameExplicitScopeForPointsAndCorrections() async throws {
+        let vault = try V()
+        try vault.write("company/hubs/relay.md", V.note(
+            id: V.ulid(1), title: "Private relay", kind: "hub", scope: "project:relay", body: "Project state."
+        ))
+        let engine = try vault.engine()
+        await engine.reconcile()
+        let server = Self.server(engine)
+        let relay = "/Users/example/work/relay"
+        let company = try await Self.record(server, "The relay uses its private inventory.", cwd: relay)
+        let outside = try await Self.record(server, "Orbit uses the public inventory.")
+
+        let publicArgs = Self.points.merging(["scope": .string("global")]) { _, new in new }
+        let publicWrapup = try await Self.call(server, "memory.wrapup", publicArgs, cwd: relay)
+        XCTAssertEqual(try Self.listed(publicWrapup, key: "pendingCorrections", field: "id"), [outside.id])
+        let publicText = try await Self.call(server, "memory.wrapup", publicArgs, cwd: relay, json: false)
+        XCTAssertFalse(Self.answerText(publicText).contains(company.id))
+
+        let companyArgs = Self.points.merging(["project": .string("relay"), "scope": .string("company")]) { _, new in new }
+        for cwd in [nil, Self.project] {
+            let companyWrapup = try await Self.call(server, "memory.wrapup", companyArgs, cwd: cwd)
+            XCTAssertEqual(try Self.listed(companyWrapup, key: "pendingCorrections", field: "id"), [company.id])
+        }
+
+        let invalidArgs = Self.points.merging(["scope": .string("unknown-domain")]) { _, new in new }
+        let invalid = try await Self.call(server, "memory.wrapup", invalidArgs, cwd: relay)
+        XCTAssertEqual(try Self.listed(invalid, key: "entries", field: "outcome"), ["error"])
+        XCTAssertNil(try T.structured(invalid)["pendingCorrections"])
+    }
+
+    func testSidecarReadAndUnmatchedSaveWorkWhileAWriterHoldsTheDatabase() async throws {
+        let vault = try V()
+        let server = Self.server(try vault.engine(), writes: true)
+        let correction = try await Self.record(server, "Keep the terminal output for Orbit.")
+        let db = try Self.openSidecar(vault)
+        defer { db.close() }
+        XCTAssertTrue(db.exec("BEGIN IMMEDIATE"))
+        defer { db.exec("ROLLBACK") }
+
+        let brief = try await Self.call(server, "memory.context")
+        XCTAssertEqual(try Self.listed(brief, field: "id"), [correction.id])
+        let wrapup = try await Self.call(server, "memory.wrapup", Self.points)
+        XCTAssertEqual(try Self.listed(wrapup, key: "pendingCorrections", field: "id"), [correction.id])
+        let saveWithoutCorrection = try await Self.call(server, "memory.save", [
+            "text": .string("The release tag includes a channel suffix.")
+        ], meta: ["threadId": .string("another-thread")])
+        XCTAssertEqual(try T.structured(saveWithoutCorrection)["action"], .string("created"))
+        let saveWithoutMatch = try await Self.call(server, "memory.save", [
+            "text": .string("The package includes a configuration template.")
+        ])
+        XCTAssertEqual(try T.structured(saveWithoutMatch)["action"], .string("created"))
+        XCTAssertEqual(try Self.lastActivity(db), V.fixedNow.timeIntervalSince1970)
+    }
+
+    func testExpiredReadsLeavePhysicalCleanupToMaintenance() throws {
+        let vault = try V()
+        try FileManager.default.createDirectory(at: vault.sidecar, withIntermediateDirectories: true)
+        let store = try XCTUnwrap(MemoryCorrectionStore(url: Self.sidecarURL(vault)))
+        let session = try XCTUnwrap(MemoryCorrectionSession(metadata: .object(Self.bridge)))
+        let now = V.fixedNow
+        let expiry = now.addingTimeInterval(MemoryCorrectionStore.lifetime)
+        try store.update(session, at: now) { entries in
+            entries.append(.init(correction: .init(id: UUID(), text: "One temporary correction."), domain: nil))
+            return ((), true)
+        }
+        XCTAssertTrue(try store.read(session, at: expiry).isEmpty)
+        let db = try Self.openSidecar(vault)
+        defer { db.close() }
+        XCTAssertEqual(try Self.lastActivity(db), now.timeIntervalSince1970)
+        try store.maintain(at: expiry)
+        XCTAssertNil(try Self.lastActivity(db))
+    }
+
+    func testCorruptSidecarIsLeftAloneUntilTheEngineReopens() async throws {
+        let vault = try V()
+        try FileManager.default.createDirectory(at: vault.sidecar, withIntermediateDirectories: true)
+        let url = Self.sidecarURL(vault)
+        let corruption = Data("Invalid SQLite fixture.".utf8)
+        try corruption.write(to: url)
+        let server = Self.server(try vault.engine())
+        let brief = try await Self.call(server, "memory.context")
+        XCTAssertTrue(try Self.listed(brief).isEmpty)
+        XCTAssertEqual(try Data(contentsOf: url), corruption)
+        try FileManager.default.removeItem(at: url)
+
+        let failed = try await Self.call(server, "memory.correction", ["text": .string("Use the CLI this round.")])
+        XCTAssertTrue(T.isError(failed))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+
+        let reopened = Self.server(try vault.engine())
+        let recorded = try await Self.record(reopened, "Use the CLI this round.")
+        XCTAssertEqual(recorded.count, 1)
+    }
+
+    private static func sidecarURL(_ vault: V) -> URL {
+        vault.sidecar.appendingPathComponent(MemoryCorrectionStore.fileName)
+    }
+
+    private static func openSidecar(_ vault: V) throws -> TimelineSQLite {
+        try XCTUnwrap(TimelineSQLite(url: sidecarURL(vault)))
+    }
+
+    private static func lastActivity(_ db: TimelineSQLite) throws -> Double? {
+        let statement = try XCTUnwrap(db.prepare("SELECT MAX(last_activity) FROM correction_sessions"))
+        defer { sqlite3_finalize(statement) }
+        XCTAssertEqual(sqlite3_step(statement), SQLITE_ROW)
+        return db.columnOptionalDouble(statement, 0)
+    }
+
     func testCredentialAndNoSessionRefuseWithoutCreatingSidecar() async throws {
         let vault = try V()
         let server = Self.server(try vault.engine())
@@ -198,7 +310,8 @@ final class MemorySessionCorrectionsTests: XCTestCase {
         }
         let expiredMeta = ["threadId": MCPJSON.string("idle-thread")]
         _ = try await Self.record(server, "An idle session expires.", meta: expiredMeta)
-        let reopened = Self.server(try vault.engine(now: now.addingTimeInterval(6 * 86_400)))
+        let reopenedEngine = try vault.engine(now: now.addingTimeInterval(6 * 86_400))
+        let reopened = Self.server(reopenedEngine)
         let wrapup = try await Self.call(reopened, "memory.wrapup", Self.points)
         let kept = try Self.listed(wrapup, key: "pendingCorrections", field: "id")
         XCTAssertEqual(kept.count, 50)
@@ -207,7 +320,16 @@ final class MemorySessionCorrectionsTests: XCTestCase {
         let correctionBlock = try XCTUnwrap(Self.answerText(brief).components(separatedBy: "\n\n").dropFirst().first)
         XCTAssertTrue(correctionBlock.hasPrefix("- Correction 50:"))
         XCTAssertFalse(correctionBlock.contains("Correction 49:"))
+        XCTAssertTrue(correctionBlock.contains("49 more session corrections did not fit."))
         XCTAssertLessThanOrEqual(MemoryCorrectionSection.heading.count + 2 + correctionBlock.count, 600)
+        let jsonBrief = try await Self.call(reopened, "memory.context")
+        XCTAssertEqual(try T.structured(jsonBrief)["correctionsOmitted"], .int(49))
+
+        let activity = try Self.openSidecar(vault)
+        defer { activity.close() }
+        XCTAssertEqual(try Self.lastActivity(activity), now.timeIntervalSince1970)
+        await reopenedEngine.pruneCorrections()
+        XCTAssertEqual(try Self.lastActivity(activity), now.addingTimeInterval(6 * 86_400).timeIntervalSince1970)
 
         let expiredEngine = try vault.engine(now: now.addingTimeInterval(7 * 86_400))
         let expiredServer = Self.server(expiredEngine)
@@ -247,6 +369,41 @@ final class MemorySessionCorrectionsTests: XCTestCase {
         XCTAssertEqual(try Self.listed(wrapup, key: "pendingCorrections", field: "id"), [pending])
         let context = try await Self.call(server, "memory.context")
         XCTAssertEqual(try Self.listed(context, field: "id"), [pending, reworded, exactID])
+    }
+
+    func testCompanySaveCanPromoteDisplayedOrRewordedCorrectionsWithoutCwd() async throws {
+        let vault = try V()
+        try vault.write("company/hubs/relay.md", V.note(
+            id: V.ulid(1), title: "Relay", kind: "hub", scope: "project:relay", body: "Project state."
+        ))
+        let engine = try vault.engine()
+        await engine.reconcile()
+        let server = Self.server(engine, writes: true)
+        let relay = "/Users/example/work/relay"
+        let multiline = try await Self.record(server, "The relay audit uses CSV.\n  Keep the header row.", cwd: relay)
+        let reworded = try await Self.record(server, "The relay release uses the stable channel.", cwd: relay)
+        let publicID = try await Self.record(server, "The relay audit uses CSV. Keep the header row.").id
+        let domain: [String: MCPJSON] = ["project": .string("relay"), "scope": .string("company")]
+        let points = Self.points.merging(domain) { _, new in new }
+        let before = try await Self.call(server, "memory.wrapup", points, cwd: nil, json: false)
+        let displayLine = try XCTUnwrap(Self.answerText(before).components(separatedBy: "\n").first {
+            $0.hasSuffix(" · id \(multiline.id)")
+        })
+        let copy = String(displayLine.dropFirst(2).dropLast((" · id " + multiline.id).count))
+        XCTAssertEqual(copy, "The relay audit uses CSV. Keep the header row.")
+        let exact = try await Self.call(server, "memory.save", domain.merging(["text": .string(copy)]) { _, new in new }, cwd: nil)
+        XCTAssertEqual(try T.structured(exact)["action"], .string("created"))
+        let between = try await Self.call(server, "memory.wrapup", points, cwd: nil)
+        XCTAssertEqual(try Self.listed(between, key: "pendingCorrections", field: "id"), [reworded.id])
+        let rewritten = try await Self.call(server, "memory.save", domain.merging([
+            "text": .string("Deployments of Relay go through stable."), "correctionId": .string(reworded.id)
+        ]) { _, new in new }, cwd: nil)
+        XCTAssertEqual(try T.structured(rewritten)["action"], .string("created"))
+        XCTAssertNil(try T.structured(rewritten)["correctionNotice"])
+        let after = try await Self.call(server, "memory.wrapup", points, cwd: nil)
+        XCTAssertNil(try T.structured(after)["pendingCorrections"])
+        let publicWrapup = try await Self.call(server, "memory.wrapup", Self.points)
+        XCTAssertEqual(try Self.listed(publicWrapup, key: "pendingCorrections", field: "id"), [publicID])
     }
 
     func testSaveAsAnUpdatePromotesTheCorrection() async throws {

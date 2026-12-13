@@ -389,6 +389,19 @@ final class MCPToolNamingTests: XCTestCase {
         XCTAssertNotNil(try meta(strict.process(line: second))[MCPToolNameTagger.sessionMetaKey])
     }
 
+    func testTaggerPreservesMalformedMetaAndStampsNullMeta() throws {
+        for style in [MCPToolNameStyle.dotted, .underscore] {
+            var bridge = MCPToolNameTagger(forced: style)
+            for raw in [#"["value"]"#, #""value""#, "false", "7"] {
+                let malformed = Data(" { \"id\": 1, \"method\": \"tools/call\", \"params\": {\"name\": \"memory.context\", \"_meta\": \(raw)}} ".utf8)
+                XCTAssertEqual(bridge.process(line: malformed), malformed)
+            }
+            let nullMeta = Data(#"{"id":1,"method":"tools/call","params":{"name":"memory.context","_meta":null}}"#.utf8)
+            let stamped = try JSONDecoder().decode(MCPJSON.self, from: bridge.process(line: nullMeta))
+            XCTAssertNotNil(stamped["params"]?["_meta"]?[MCPToolNameTagger.sessionMetaKey]?.stringValue)
+        }
+    }
+
     func testForcedStyleWinsOverTheClientName() throws {
         var forcedUnderscore = MCPToolNameTagger(forced: .underscore)
         let tagged = try JSONDecoder().decode(

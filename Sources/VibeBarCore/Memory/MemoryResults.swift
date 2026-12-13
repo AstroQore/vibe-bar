@@ -112,28 +112,45 @@ public struct MemoryContextHub: Sendable, Encodable {
 struct MemoryCorrectionSection {
     static let heading = "## User corrections in this session"
     let items: [MemorySessionCorrection]
+    let omitted: Int
     let cost: Int
 
     init?(_ corrections: [MemorySessionCorrection], maxChars: Int) {
+        guard !corrections.isEmpty else { return nil }
+        // Heading, blank line, and the separator from the next section.
         var remaining = maxChars - Self.heading.count - 3
-        let items = Array(corrections.prefix(while: {
-            remaining -= $0.line.count + 1
-            return remaining >= 0
-        }))
-        guard !items.isEmpty else { return nil }
-        self.items = items
-        cost = Self.text(items).count + 2
+        var shown: [MemorySessionCorrection] = []
+        for (offset, correction) in corrections.enumerated() {
+            let lineCost = correction.line.count + 1
+            let left = corrections.count - offset - 1
+            let noticeCost = left > 0 ? Self.omission(left).count + 1 : 0
+            guard lineCost + noticeCost <= remaining else { break }
+            shown.append(correction)
+            remaining -= lineCost
+        }
+        let omitted = corrections.count - shown.count
+        self.items = shown
+        self.omitted = omitted
+        cost = Self.text(shown, omitted: omitted).count + 2
     }
 
-    static func text(_ items: [MemorySessionCorrection]) -> String {
-        heading + "\n\n" + items.map(\.line).joined(separator: "\n")
+    static func text(_ items: [MemorySessionCorrection], omitted: Int) -> String {
+        var lines = items.map(\.line)
+        if omitted > 0 { lines.append(omission(omitted)) }
+        return heading + "\n\n" + lines.joined(separator: "\n")
     }
+
+    private static func omission(_ count: Int) -> String {
+        "-- \(count) more session correction\(count == 1 ? "" : "s") did not fit."
+    }
+
 }
 
 public struct MemoryContextResult: Sendable, Encodable {
     public let project: String?
     public let sections: [MemoryContextSection]
     var corrections: [MemorySessionCorrection]? = nil
+    var correctionsOmitted: Int? = nil
     public var relatedHubs: [MemoryContextHub] = []
     public var relatedSkills: [String] = []
     public let omitted: Int
@@ -465,7 +482,9 @@ public enum MemoryFormatting {
 
     public static func text(_ result: MemoryContextResult) -> String {
         var parts: [String] = []
-        if let corrections = result.corrections { parts.append(MemoryCorrectionSection.text(corrections)) }
+        if let corrections = result.corrections {
+            parts.append(MemoryCorrectionSection.text(corrections, omitted: result.correctionsOmitted ?? 0))
+        }
         if let project = result.project { parts.append("Project: \(project)") }
         for section in result.sections where !section.items.isEmpty {
             // Headlines in a row read as a list: one line each.

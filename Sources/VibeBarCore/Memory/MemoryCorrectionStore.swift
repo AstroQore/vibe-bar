@@ -62,6 +62,9 @@ final class MemoryCorrectionStore {
     }
 
     private let db: TimelineSQLite
+    // Reads extend the live engine's deadline. The maintenance pass persists
+    // only the latest touch for each session, in one transaction.
+    private var pendingActivity: [String: Date] = [:]
 
     init?(url: URL) {
         guard let db = TimelineSQLite(url: url) else { return nil }
@@ -83,7 +86,28 @@ final class MemoryCorrectionStore {
 
     deinit { db.close() }
 
-    func prune(at date: Date) throws {
+    func maintain(at date: Date) throws {
+        if pendingActivity.isEmpty {
+            try prune(at: date)
+            return
+        }
+        try transaction {
+            guard let statement = db.prepare("""
+                UPDATE correction_sessions SET last_activity = MAX(last_activity, ?) WHERE session = ?
+                """) else { throw Failure.storage }
+            defer { sqlite3_finalize(statement) }
+            for (key, activity) in pendingActivity {
+                sqlite3_reset(statement)
+                db.bindDouble(statement, 1, activity.timeIntervalSince1970)
+                db.bindText(statement, 2, key)
+                guard sqlite3_step(statement) == SQLITE_DONE else { throw Failure.storage }
+            }
+            try prune(at: date)
+        }
+        pendingActivity.removeAll()
+    }
+
+    private func prune(at date: Date) throws {
         guard let statement = db.prepare("DELETE FROM correction_sessions WHERE last_activity <= ?")
         else { throw Failure.storage }
         defer { sqlite3_finalize(statement) }
@@ -91,44 +115,70 @@ final class MemoryCorrectionStore {
         guard sqlite3_step(statement) == SQLITE_DONE else { throw Failure.storage }
     }
 
-    /// A failed change leaves the previous row intact. Returning touch
-    /// reflects activity only when the caller had entries in its own domain.
-    func access<T>(
-        _ session: MemoryCorrectionSession, at date: Date,
-        _ operation: (inout [Entry]) throws -> (value: T, touch: Bool)
-    ) throws -> T {
-        // Commit expiry independently: a request for an expired ID still
-        // reports an unknown correction without rolling the cleanup back.
-        try prune(at: date)
-        guard db.exec("BEGIN IMMEDIATE") else { throw Failure.storage }
-        defer {
-            if sqlite3_get_autocommit(db.handle) == 0 { db.exec("ROLLBACK") }
-        }
-        var entries = try read(session)
-        let result = try operation(&entries)
-        if result.touch { try write(entries, session: session, at: date) }
-        guard db.exec("COMMIT") else { throw Failure.storage }
-        return result.value
+    func noteActivity(_ session: MemoryCorrectionSession, at date: Date) {
+        pendingActivity[session.key] = max(pendingActivity[session.key] ?? date, date)
     }
 
-    private func read(_ session: MemoryCorrectionSession) throws -> [Entry] {
-        guard let statement = db.prepare("SELECT entries FROM correction_sessions WHERE session = ?")
+    func read(_ session: MemoryCorrectionSession, at date: Date) throws -> [Entry] {
+        guard let statement = db.prepare("SELECT entries, last_activity FROM correction_sessions WHERE session = ?")
         else { throw Failure.storage }
         defer { sqlite3_finalize(statement) }
         db.bindText(statement, 1, session.key)
         switch sqlite3_step(statement) {
         case SQLITE_DONE: return []
         case SQLITE_ROW:
+            let storedActivity = sqlite3_column_double(statement, 1)
+            let lastActivity = max(storedActivity, pendingActivity[session.key]?.timeIntervalSince1970 ?? storedActivity)
+            guard lastActivity > date.timeIntervalSince1970 - Self.lifetime else { return [] }
             guard let json = db.columnText(statement, 0) else { throw Failure.storage }
             return try JSONDecoder().decode([Entry].self, from: Data(json.utf8))
         default: throw Failure.storage
         }
     }
 
+    func update<T>(
+        _ session: MemoryCorrectionSession, at date: Date,
+        _ operation: (inout [Entry]) throws -> (value: T, changed: Bool)
+    ) throws -> T {
+        let result = try transaction {
+            var entries = try read(session, at: date)
+            let result = try operation(&entries)
+            if result.changed {
+                if entries.isEmpty {
+                    try delete(session)
+                } else {
+                    try write(entries, session: session, at: max(pendingActivity[session.key] ?? date, date))
+                }
+            }
+            return result
+        }
+        if result.changed { pendingActivity.removeValue(forKey: session.key) }
+        return result.value
+    }
+
+    private func transaction<T>(_ operation: () throws -> T) throws -> T {
+        guard db.exec("BEGIN IMMEDIATE") else { throw Failure.storage }
+        defer {
+            if sqlite3_get_autocommit(db.handle) == 0 { db.exec("ROLLBACK") }
+        }
+        let result = try operation()
+        guard db.exec("COMMIT") else { throw Failure.storage }
+        return result
+    }
+
+    private func delete(_ session: MemoryCorrectionSession) throws {
+        guard let statement = db.prepare("DELETE FROM correction_sessions WHERE session = ?")
+        else { throw Failure.storage }
+        defer { sqlite3_finalize(statement) }
+        db.bindText(statement, 1, session.key)
+        guard sqlite3_step(statement) == SQLITE_DONE else { throw Failure.storage }
+    }
+
     private func write(_ entries: [Entry], session: MemoryCorrectionSession, at date: Date) throws {
         guard let statement = db.prepare("""
             INSERT INTO correction_sessions (session, last_activity, entries) VALUES (?, ?, ?)
-            ON CONFLICT(session) DO UPDATE SET last_activity = excluded.last_activity, entries = excluded.entries
+            ON CONFLICT(session) DO UPDATE SET
+                last_activity = MAX(correction_sessions.last_activity, excluded.last_activity), entries = excluded.entries
             """)
         else { throw Failure.storage }
         defer { sqlite3_finalize(statement) }

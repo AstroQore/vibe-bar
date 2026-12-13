@@ -1373,9 +1373,11 @@ capture against § 8 before committing it — a screenshot is source content.
   explicit scope to show a segregated domain's events.
   `corrections.sqlite3` keeps agent-recorded user corrections in the local
   per-vault sidecar. The bridge session UUID or the client's thread/session
-  ID keys the store; cwd resolves the domain as in context's query log.
-  Each session holds up to 50 active entries and expires after seven days
-  without correction activity. Key and expiry lookups are indexed.
+  ID keys the store. Context and recording resolve the cwd project domain.
+  Wrapup and save use the same local rule, with an explicit scope taking
+  precedence. Each session holds up to 50 active entries and expires after
+  seven days without correction activity. Reads only update in-memory
+  activity. Maintenance flushes it and removes expired rows using an index.
   `memory.correction` scans for credentials before writing, works with vault
   writes disabled, and neither changes the vault nor enters its sync.
   `MemoryWriteTests` covers each refusal. Segregated domains (the folders

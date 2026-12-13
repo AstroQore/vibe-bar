@@ -215,8 +215,9 @@ tie to a note is dropped before the block is written.
 - `corrections.sqlite3` — local session corrections (§ 8). One row per
   hashed session key holds up to 50 active entries with domain and promotion
   status. The row lookup and seven-day idle expiry use separate indexes.
-  Expired rows are pruned at engine open, maintenance, and correction-store
-  access. The database lives outside the vault and stays off vault sync.
+  Expired rows are pruned when the engine opens and during maintenance.
+  Reads exclude expired rows without opening a write transaction.
+  The database lives outside the vault and stays off vault sync.
 - `state.json` — last brief time, last full scan, pending write journal.
 
 A rebuild swaps the index through a placeholder database in the same
@@ -579,11 +580,11 @@ on by default; a vault is only ever bound by the user.
 
 | Tool | Does |
 | --- | --- |
-| `memory.context` | `{cwd?, task?, maxChars?}` → the brief for task start and resumption after compaction: session corrections (up to 600 characters from the same budget), the user's standing preferences, the project hub's state block, open workstreams, related entry pages and local skills, and up to 6 notes relevant to `task` past the relevance floor (§ 6), each listing the terms it matched; when none passes, a notice suggests `memory.search` with 2–4 specific keywords. Pass `task` as a short phrase with its key nouns. Default 3,000 characters; a smaller `maxChars` is raised to 2,400 (say so once). Items carry an id, no link; one that does not fit is a one-line headline. A preference note enters whole (not its first chunk), sharing the section's budget; a longer one is cut at a paragraph (or its first paragraph at a sentence) with a pointer. |
+| `memory.context` | `{cwd?, task?, maxChars?}` → the brief for task start and resumption after compaction: session corrections (up to 600 characters from the same budget, including a count of any corrections that did not fit), the user's standing preferences, the project hub's state block, open workstreams, related entry pages and local skills, and up to 6 notes relevant to `task` past the relevance floor (§ 6), each listing the terms it matched; when none passes, a notice suggests `memory.search` with 2–4 specific keywords. Pass `task` as a short phrase with its key nouns. Default 3,000 characters; a smaller `maxChars` is raised to 2,400 (say so once). Items carry an id, no link; one that does not fit is a one-line headline. A preference note enters whole (not its first chunk), sharing the section's budget; a longer one is cut at a paragraph (or its first paragraph at a sentence) with a pointer. |
 | `memory.search` | `{query, scope?, kind?, project?, includeCold?, limit?, maxChars?}` → ranked note list, excerpts and weak/empty-query guidance (§ 6). A zero result can include a separate list of weak candidates. Only body excerpts count toward per-note hits. Search for the user's name for the object and its action or symptom. Keep the defaults (10 notes, 4,000 characters). `scope` is a note scope, a domain (`company`, searched alone) or an excluded domain (`-company`); without a domain in `scope`, segregated domains are left out (§ 7). Without `includeCold`, up to 3 `[archive · …]` notes are added when few warm notes pass the floor; `includeCold: true` mixes cold folders in, `false` turns that off. |
 | `memory.read` | `{id, scope?, section?, maxChars?}` → one note or section. Pass the exact domain in `scope` for a segregated note. Scope filters follow search. Missing and inaccessible ids receive the same error and general scope guidance. |
 | `memory.correction` | `{text?, replaces?, withdraw?, cwd?, format?}` records 1–400 characters about what the user corrected and where it applies. Pass `text` to record, `text` with `replaces` to replace an active correction, or `withdraw` alone to remove one. Returns an id and the active count for the session and domain. The local store refuses credentials before writing. Works with vault writes disabled. Use `memory.save` separately for lasting facts or preferences. |
-| `memory.wrapup` | `{points, cwd?, project?, scope?, format?}` checks 1–12 short points (up to 400 characters each). Supply `cwd` or `project`. Project and scope attribution follow `memory.save`. The local preflight reserves `already-known` for statements identical after normalizing case, whitespace and punctuation. Near-matches enter `possibly-known` with the existing note in `related`. Verified toggle opposites (including “is not disabled” versus “is disabled”) return `conflict` with title and id. Suspected secrets return `credential`. Related lookup searches active notes only, without archive fallback. It can see public notes and the attributed domain, like `memory.context`. Up to two non-weak results enter `related` with title and id. Hubs need informative evidence beyond their names. A point with related notes returns `possibly-known` and suggests `memory.read` for comparison. Otherwise it is `new`. A scope or link problem returns `error` for that point. Results use point numbers. With a session id, appends the active corrections still awaiting a decision in the cwd domain, with their text and ids. The tool works with writes disabled and makes no model calls or changes to the vault, index, query log or hit counts. |
+| `memory.wrapup` | `{points, cwd?, project?, scope?, format?}` checks 1–12 short points (up to 400 characters each). Supply `cwd` or `project`. Project and scope attribution follow `memory.save`. The local preflight reserves `already-known` for statements identical after normalizing case, whitespace and punctuation. Near-matches enter `possibly-known` with the existing note in `related`. Verified toggle opposites (including “is not disabled” versus “is disabled”) return `conflict` with title and id. Suspected secrets return `credential`. Related lookup searches active notes only, without archive fallback. It can see public notes and the attributed domain, like `memory.context`. Up to two non-weak results enter `related` with title and id. Hubs need informative evidence beyond their names. A point with related notes returns `possibly-known` and suggests `memory.read` for comparison. Otherwise it is `new`. A scope or link problem returns `error` for that point. Results use point numbers. With a session id, appends the active corrections still awaiting a decision in the same domain as its points, with their text and ids. The tool works with writes disabled and makes no model calls or changes to the vault, index, query log or hit counts. |
 | `memory.save` | `{text, title?, kind?, project?, evidence?, source?, why?, scope?, cwd?, tags?, entities?, aliases?, correctionId?}` → runs the write pipeline (§ 9). `tags` (a leading `#` dropped, spaces as `-`), `entities` (slugs of existing, current hubs in the note's own domain, written as `"[[slug]]"` after the scope's hub; an unknown, ambiguous, retired or other-domain hub refuses the call — no hub is created) and `aliases` are trimmed, deduplicated case-insensitively and capped at 8 each, and go into the new note's front matter only (a merge into an existing note leaves its names alone; a hub created with `kind: "hub"` takes them too). Answers with what it did: created, merged into an existing note's evidence, recorded as superseding, or held as a candidate, and why. New notes without aliases get a hint to add the user's usual names with `memory.tag`. With `kind: "hub"` it creates a hub instead (§ 4): `project` is required, `scope` may only be a domain or `project:<slug>`, and an existing note with the hub's basename refuses it. |
 | `memory.verify` | `{id, evidence?, volatility?}` → the caller re-checked this against reality; sets `verified` to today and `source: verified`. `volatility` (`stable`, `slow`, `volatile`) rewrites that key in the same byte-preserving edit, and the answer says "Volatility changed from X to Y" (or "stays"). Lowering it (towards `stable`; a missing value counts as `volatile`) needs at least one evidence item on this call, or the whole call is refused and nothing changes, so a note never leaves the stale queue without a reason on record; raising it needs none. Staleness (§ 6, § 10) follows the new value at once: a historical record ("what happened on a date") verified with `volatility: stable` leaves the stale queue for good. A `candidate` with at least one evidence item (in the call or already on the note) becomes `active`, and the answer says so; without evidence it stays a candidate and the answer says what is missing. A candidate whose `supersedes` note is still `active` is an interrupted replacement (§ 9): with evidence, verify finishes it with the same steps — the old note is marked `superseded` with `superseded_by`, then the candidate becomes `active` — and the answer says so; without evidence nothing about the pair changes. An old note that cannot be marked (in a cold folder, another domain, or unwritable) leaves the candidate a candidate, and the answer says what is on disk. A candidate is also not promoted while a note it supersedes that is already `superseded` names another note in `superseded_by`: that other note is the current replacement, and the answer names it and offers to supersede it with this statement or forget the candidate. A promoted candidate keeps its `contradicts`; the answer names the contradicted notes still current, and `memory.review` keeps listing the conflict. |
 | `memory.supersede` | `{id?, ids?, text, evidence?, why}` → writes the replacement and links it with the notes it replaces. `id` names one note, `ids` several (both may be given; at least one is required, at most 50, a note named twice counts once). Every old note is checked before anything is written: each must exist outside a cold folder, none may be `superseded` already (refused with its replacement's id), all must be in one domain (outside every domain, or the same one), and a hub is replaced only on its own. The replacement takes the first note's kind, scope and volatility and the union of their in-domain `entities`; its `supersedes` lists every old note, and each old note gets `status: superseded` and `superseded_by` (§ 9's staged order). The old notes stay. If marking one fails, the answer is `incomplete` and names which old notes are already marked, which are unchanged and still current, and that the replacement is a candidate; `memory.verify` on it with evidence marks the rest and promotes it. |
@@ -618,20 +619,29 @@ until it exits. A caller without any of these identifiers can still use the
 ordinary context and wrapup tools. Session metadata scopes local data and
 is provided by the MCP client or bridge.
 
-Corrections use the cwd project domain, as context attributes its local
-query log. A retired private hub retains its domain when no live hub
-answers. Active corrections are shown newest first. Each session retains at
-most 50 across its domains, evicting the oldest on overflow. Replacement
-and withdrawal remove old text from the active set. Successful records,
-changes and reads of a populated domain refresh the session's seven-day
-lifetime.
+Recording and context use the cwd project domain. A retired private hub
+retains its domain when no live hub answers. Wrapup uses the same domain for
+its points and pending corrections. An explicit segregated scope selects
+that domain, even with only a project and no cwd. An explicit note scope
+such as "global" selects the public domain. An invalid scope leaves out the
+corrections. With no scope, the cwd project supplies the domain.
 
-When `memory.save` succeeds with an active note in the same domain, it
-marks the matching correction as saved. An exact text match is automatic;
-pass `correctionId` when the note rewords it. Saved corrections remain in
-the context brief and leave the pending wrapup list. Resuming from a
-compacted summary starts with another `memory.context` call, using the same
-cwd and task.
+Active corrections are shown newest first. Each session retains up to 50
+across its domains, evicting the oldest on overflow. Replacement and
+withdrawal remove old text, and withdrawing the last entry removes the
+session row. Reads use a primary-key lookup and keep activity in memory.
+Maintenance batches those timestamps and prunes rows after seven idle days.
+Mutations persist immediately. A restart before maintenance can lose the
+latest read timestamps. An unreadable store stays unavailable until the
+engine reopens.
+
+When `memory.save` succeeds with an active note in the selected correction
+domain, it marks the matching correction as saved. Save uses the same local
+scope and cwd rules as wrapup, including explicit domains without a cwd.
+Text matches with the same whitespace folding used by the display. Pass
+`correctionId` when rewording the correction. Saved corrections still appear
+in context and leave the pending wrapup list. On resuming from compaction,
+call `memory.context` again first with the same cwd and task.
 
 **Tool discovery.** Memory instructions come first in `initialize` whenever
 a vault is bound, including while it opens. Call `memory.context` at task

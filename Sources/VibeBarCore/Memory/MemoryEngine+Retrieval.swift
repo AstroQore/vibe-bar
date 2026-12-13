@@ -1209,8 +1209,11 @@ extension MemoryEngine {
         cwd: String?, task: String?, maxChars requested: Int, queryClient: String?, session: MemoryCorrectionSession? = nil
     ) async -> MemoryContextResult {
         let maxChars = max(requested, Self.contextMinimumMaxChars)
-        let hub = cwd.flatMap { projectHub(forWorkingDirectory: $0) }
+        let hub = liveHub(cwd: cwd)
         let projectDomain = hub?.domain
+        let localDomain = if session != nil || (queryClient != nil && task != nil) {
+            (try? localDomainAttribution(scope: nil, cwd: cwd, cwdHub: hub).get())?.domain
+        } else { nil as String? }
         // Only what the brief shows besides the ranking: preferences,
         // workstreams and the user hub, filtered in SQL.
         let all = index.liveRecords(
@@ -1254,10 +1257,7 @@ extension MemoryEngine {
                     .prefix(MemoryRetrievalOptions.coldContextItems)
             }
             if let queryClient, let task {
-                // A retired hub names the domain only when no live hub answered
-                // for this cwd: a live public hub keeps the query public.
-                let logDomain = contextDomain(cwd: cwd, liveHub: hub)
-                recordQuery(.context, query: task, scope: logDomain, domain: logDomain,
+                recordQuery(.context, query: task, scope: localDomain, domain: localDomain,
                             items: relevant, grade: Self.queryGrade(relevant, coverage: coverage), client: queryClient)
             }
         }
@@ -1266,7 +1266,7 @@ extension MemoryEngine {
         var omitted = 0
         let map = contextMap(hub: hub, task: trimmedTask, statistics: taskStatistics, maxChars: min(600, maxChars / 5))
         let corrections = session.map {
-            sessionCorrections($0, domain: contextDomain(cwd: cwd, liveHub: hub))
+            sessionCorrections($0, domain: localDomain)
         } ?? []
         let correctionSection = MemoryCorrectionSection(corrections, maxChars: 600)
         let sectionBudget = maxChars - map.cost - (correctionSection?.cost ?? 0)
@@ -1387,6 +1387,7 @@ extension MemoryEngine {
         recordHits(sections.flatMap(\.items).map(\.id))
         return MemoryContextResult(
             project: hub?.basename, sections: sections, corrections: correctionSection?.items,
+            correctionsOmitted: correctionSection.flatMap { $0.omitted > 0 ? $0.omitted : nil },
             relatedHubs: map.hubs, relatedSkills: map.skills, omitted: omitted,
             notice: notices.isEmpty ? nil : notices.joined(separator: " ")
         )
