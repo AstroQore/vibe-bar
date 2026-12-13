@@ -239,6 +239,57 @@ final class MemoryMCPSurfaceTests: XCTestCase {
         XCTAssertEqual(try snapshot(vault.sidecar), beforeIndex)
     }
 
+    func testWrapupRequiresExactNormalizationBeforeItSkipsSaving() async throws {
+        let vault = try V()
+        let original = "The production relay service health check timeout for all incoming requests is configured to 30 seconds."
+        let changedNumber = original.replacingOccurrences(of: "30 seconds", with: "60 seconds")
+        let changedPolarity = original.replacingOccurrences(of: "is configured", with: "is not configured")
+        XCTAssertTrue(MemoryRuleJudge.isSameFact(original, changedNumber), "fixture is a fuzzy match")
+        XCTAssertTrue(MemoryRuleJudge.isSameFact(original, changedPolarity), "fixture is a fuzzy match")
+        try vault.write("notes/timeout.md", V.note(
+            id: V.ulid(1), title: "Relay timeout", scope: "project:orbit", body: original
+        ))
+        let engine = try vault.engine()
+        await engine.reconcile()
+        let box = Box()
+        box.availability = .ready(engine, MemoryMCPPolicy(allowWriteTools: false))
+        let server = server(box)
+        let response = try await call(server, "memory.wrapup", [
+            "project": .string("orbit"), "format": .string("json"),
+            "points": .array([
+                .string(changedNumber), .string(changedPolarity), .string(original),
+                .string("  " + original.uppercased().replacingOccurrences(of: " ", with: "   ").dropLast() + "!  ")
+            ])
+        ])
+        let entries = try XCTUnwrap(T.structured(response)["entries"]?.arrayValue)
+        XCTAssertEqual(entries.compactMap { $0["outcome"]?.stringValue }, ["possibly-known", "possibly-known", "already-known", "already-known"])
+        for entry in entries.prefix(2) {
+            XCTAssertEqual(entry["related"]?.arrayValue?.compactMap { $0["id"]?.stringValue }, [V.ulid(1)])
+            XCTAssertTrue(entry["next"]?.stringValue?.contains("memory.read") == true)
+            XCTAssertTrue(entry["next"]?.stringValue?.contains("memory.supersede") == true)
+        }
+        XCTAssertEqual(entries.suffix(2).compactMap { $0["id"]?.stringValue }, [V.ulid(1), V.ulid(1)])
+    }
+
+    func testWrapupNormalizesNegatedToggleStatesInEnglishAndChinese() async throws {
+        let vault = try V()
+        try vault.write("notes/relay.md", V.note(
+            id: V.ulid(1), title: "Relay state", scope: "project:orbit", body: "The example relay is disabled."
+        ))
+        try vault.write("notes/mode.md", V.note(
+            id: V.ulid(2), title: "示例模式", scope: "project:orbit", body: "示例模式已禁用。"
+        ))
+        let engine = try vault.engine()
+        await engine.reconcile()
+        let result = try await engine.wrapup(points: [
+            "The example relay is not disabled.", "示例模式未禁用。", "示例模式没有禁用。",
+            "The example relay is not enabled."
+        ], cwd: nil, project: "orbit", scope: nil)
+        XCTAssertEqual(result.entries.map(\.outcome), [.conflict, .conflict, .conflict, .possiblyKnown])
+        XCTAssertEqual(result.entries.prefix(3).compactMap(\.id), [V.ulid(1), V.ulid(2), V.ulid(2)])
+        XCTAssertEqual(result.entries.last?.related.map(\.id), [V.ulid(1)])
+    }
+
     func testWrapupKeepsPointsIndependentAndUsesCurrentInDomainEvidence() async throws {
         let vault = try V(config: #"{"format":2,"restricted":["company","lab"],"cold":["archive"]}"#)
         try vault.write("company/hubs/orbit.md", V.note(

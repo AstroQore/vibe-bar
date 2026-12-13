@@ -46,6 +46,28 @@ final class MemoryContextMapTests: XCTestCase {
         XCTAssertEqual(whole.matchedConcepts, 1, "the whole and its pieces do not stack")
     }
 
+    func testThreeHanWholeInBodyKeepsTheLeadingBigramNameWeight() async throws {
+        let vault = try V()
+        try vault.write("notes/a-handbook.md", V.note(
+            id: V.ulid(1), title: "操作手册", body: "该操作用于调校传感器。"
+        ))
+        try vault.write("notes/z-sensor.md", V.note(
+            id: V.ulid(2), title: "传感器记录", body: "该操作用于测量气压。"
+        ))
+        let engine = try vault.engine()
+        await engine.reconcile()
+        let request = MemorySearchRequest(query: "操作用")
+        let shortlist = await engine.rankedRetrieval(request, measuredNotes: 1)
+        XCTAssertEqual(shortlist.items.first?.id, V.ulid(1), "the candidate estimate must retain the name weight")
+        let cover = try XCTUnwrap(shortlist.coverage["notes/a-handbook.md"])
+        XCTAssertTrue(cover.isRelevant)
+        XCTAssertTrue(cover.strongInformative)
+        XCTAssertEqual(cover.matchedConcepts, 1)
+        XCTAssertEqual(cover.matchedTerms, ["操作用"])
+        let search = await engine.searchForTool(request, client: "fixture")
+        XCTAssertEqual(search.items.first?.id, V.ulid(1))
+    }
+
     func testNamePhrasesKeepFillersAndWorkInBothDirections() async throws {
         let vault = try V()
         try vault.write("notes/delivery.md", V.note(

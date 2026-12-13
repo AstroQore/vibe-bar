@@ -321,35 +321,45 @@ extension MemoryEngine {
         let classification = await Self.classifySave(request, text: text, judge: judge)
         let noteScope = Self.saveScope(request, classification: classification, attribution: attribution)
         let neighbours = wrapupNeighbours(for: text, scope: noteScope.raw, domain: attribution.domain)
+        let normalized = MemoryRuleJudge.normalise(text)
         var conflict: MemoryNoteRecord?
+        var related: [MemoryWrapupEntry.Related] = []
+        var relatedIDs = Set<String>()
         for record in neighbours {
             let statement = statementText(record)
-            if Self.isExplicitConflict(text, statement) {
-                if conflict == nil { conflict = record }
-            } else if MemoryRuleJudge.isSameFact(text, statement) {
+            if !normalized.isEmpty, MemoryRuleJudge.normalise(statement) == normalized {
                 return MemoryWrapupEntry(point: point, outcome: .alreadyKnown, id: record.handle, title: record.title)
+            }
+            let nearMatch = MemoryRuleJudge.isSameFact(text, statement)
+            if Self.isExplicitConflict(text, statement, allowGeneric: !nearMatch) {
+                if conflict == nil { conflict = record }
+            } else if nearMatch, record.statusValue == .active, related.count < 2, relatedIDs.insert(record.handle).inserted {
+                related.append(MemoryWrapupEntry.Related(id: record.handle, title: record.title))
             }
         }
         if let conflict {
             return MemoryWrapupEntry(point: point, outcome: .conflict, id: conflict.handle, title: conflict.title)
         }
 
-        // A cwd project opens its own domain plus public memory, like context.
-        // Use the effective scope when a caller explicitly requested a note
-        // scope: an explicit project wins over it, as it does on save.
-        let (ranking, eligible) = await searchRanking(
-            .init(
-                query: text, scope: attribution.frontMatterScope.map { _ in noteScope.raw },
-                coldFallback: false, onlyNamedDomains: true, allowedDomain: attribution.domain
-            ),
-            legacyNameFallback: false, allowModels: false, activeOnly: true
-        )
-        let matches = eligible.lazy.filter { item in
-            let coverage = ranking.coverage[item.path]
-            return Self.isStrongQueryMatch(coverage)
-                && (!item.flags.contains("hub") || coverage?.hasInformativeOutsideNames == true)
-        }.prefix(2)
-        let related = Array(matches.map { MemoryWrapupEntry.Related(id: $0.id, title: $0.title) })
+        if related.count < 2 {
+            // A cwd project opens its own domain plus public memory, like
+            // context. An explicit project wins over a note scope, as on save.
+            let (ranking, eligible) = await searchRanking(
+                .init(
+                    query: text, scope: attribution.frontMatterScope.map { _ in noteScope.raw },
+                    coldFallback: false, onlyNamedDomains: true, allowedDomain: attribution.domain
+                ),
+                legacyNameFallback: false, allowModels: false, activeOnly: true
+            )
+            for item in eligible {
+                let coverage = ranking.coverage[item.path]
+                guard Self.isStrongQueryMatch(coverage),
+                      !item.flags.contains("hub") || coverage?.hasInformativeOutsideNames == true,
+                      relatedIDs.insert(item.id).inserted else { continue }
+                related.append(MemoryWrapupEntry.Related(id: item.id, title: item.title))
+                if related.count == 2 { break }
+            }
+        }
         return MemoryWrapupEntry(point: point, outcome: related.isEmpty ? .new : .possiblyKnown, related: related)
     }
 
@@ -357,33 +367,40 @@ extension MemoryEngine {
         pattern: #"^(.+? (?:is|are|was|were|can|should|must|do|does|did|will|has|have)) not (.+)$"#
     )
 
-    /// Only a single, explicit polarity reversal of the same assertion.
-    /// Check before fuzzy deduplication so "not" cannot be averaged away.
-    private static func isExplicitConflict(_ lhs: String, _ rhs: String) -> Bool {
-        func claim(_ text: String) -> (key: String, negative: Bool)? {
+    /// Toggle states have a defined opposite. Generic negation on a
+    /// near-match calls for reading the original rather than a verdict.
+    private static func isExplicitConflict(_ lhs: String, _ rhs: String, allowGeneric: Bool) -> Bool {
+        func claim(_ text: String) -> (key: String, negative: Bool, toggle: Bool)? {
             var statement = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if statement.last == "." || statement.last == "。" { statement.removeLast() }
-            // Restrict this to a single assertion, rather than a question
-            // or a change to just one clause of a larger statement.
+            // A single assertion, not a question or a change to one clause.
             guard !statement.contains(where: { $0.isNewline || "?!;,。！？；，".contains($0) }) else { return nil }
             if statement.range(of: #"\.(?:\s|$)"#, options: .regularExpression) != nil { return nil }
-            for (suffix, polarity) in [("已启用", false), ("已禁用", true)] where statement.hasSuffix(suffix) {
+            let chineseStates = [
+                ("没有禁用", false), ("没有启用", true), ("未禁用", false), ("未启用", true),
+                ("已启用", false), ("已禁用", true)
+            ]
+            for (suffix, disabled) in chineseStates where statement.hasSuffix(suffix) {
                 let subject = MemoryRuleJudge.normalise(String(statement.dropLast(suffix.count)))
-                if !subject.isEmpty { return (subject + "已启用", polarity) }
+                if !subject.isEmpty { return (subject + "已启用", disabled, true) }
             }
             let value = MemoryRuleJudge.normalise(statement)
-            for (suffix, polarity) in [(" is enabled", false), (" is disabled", true)] where value.hasSuffix(suffix) {
-                return (String(value.dropLast(suffix.count)) + " is enabled", polarity)
+            let englishStates = [
+                (" is not disabled", false), (" is not enabled", true),
+                (" is enabled", false), (" is disabled", true)
+            ]
+            for (suffix, disabled) in englishStates where value.hasSuffix(suffix) {
+                return (String(value.dropLast(suffix.count)) + " is enabled", disabled, true)
             }
             if let match = negation.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)),
                let head = Range(match.range(at: 1), in: value), let tail = Range(match.range(at: 2), in: value) {
-                return (String(value[head]) + " " + value[tail], true)
+                return (String(value[head]) + " " + value[tail], true, false)
             }
-            return (value, false)
+            return (value, false, false)
         }
 
-        guard let left = claim(lhs), let right = claim(rhs) else { return false }
-        return left.key == right.key && left.negative != right.negative
+        guard let left = claim(lhs), let right = claim(rhs), left.key == right.key else { return false }
+        return left.negative != right.negative && (allowGeneric || (left.toggle && right.toggle))
     }
 
     private static func findabilityHint(for note: MemoryNoteRecord) -> String? {

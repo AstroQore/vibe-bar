@@ -645,10 +645,19 @@ extension MemoryEngine {
     static func conceptCoverage(
         _ terms: [MemoryQueryTerm], fields: MatchFields, statistics: MemoryTermStatistics, size: Double
     ) -> (score: Double, covered: Double, words: Int, namedWords: Int, allWords: Int, strong: Bool, anchored: Bool, matched: [String]) {
-        if let whole = terms.first(where: \.isThreeHanWhole), terms.contains(where: \.isFallback) {
-            // The whole is an alternative to the pieces, not a third piece.
-            let chosen = fields.weight(of: whole) != nil ? [whole] : terms.filter(\.isFallback)
-            return conceptCoverage(chosen, fields: fields, statistics: statistics, size: size)
+        if let whole = terms.first(where: \.isThreeHanWhole), let lead = terms.first(where: \.isFallback) {
+            guard let wholeHit = fields.weight(of: whole) else {
+                return conceptCoverage([lead], fields: fields, statistics: statistics, size: size)
+            }
+            // The whole confirms the concept. Use its specificity once,
+            // with the strongest field that contains either form.
+            let leadHit = fields.weight(of: lead) ?? wholeHit
+            let hit = leadHit.weight > wholeHit.weight ? leadHit : wholeHit
+            let idf = statistics.idf[whole.text] ?? 0
+            let informative = !statistics.common.contains(whole.text)
+            return (idf * hit.weight * size, idf * size, informative ? 1 : 0,
+                    informative || hit.inNames ? 1 : 0, 1, informative && hit.inNames,
+                    informative && hit.weight > MemoryRetrievalOptions.bodyWeight, [whole.text])
         }
         // A compound Latin word (`serverinfo.csv`, `re-login`) and its parts:
         // the whole word is the specific thing asked for. Found anywhere, it
@@ -825,23 +834,23 @@ extension MemoryEngine {
                     term: term, filter: filter, limit: common ? MemoryRetrievalOptions.commonTermCandidates : nil
                 )
             }
-            let pieceCounts = statistics.conceptTerms.mapValues { $0.filter { $0.isFallback && !$0.isFallbackTail }.count }
+            let leadingTerms = statistics.conceptTerms.compactMapValues {
+                $0.first { $0.isFallback && !$0.isFallbackTail }
+            }
             var estimate: [String: Double] = [:]
-            var fallbackEstimates: [Int: [String: Double]] = [:]
-            var wholeMatches: [Int: Set<String>] = [:]
+            var leadingFields: [Int: [String: Double]] = [:]
+            var wholeFields: [Int: [String: Double]] = [:]
             func add(_ term: MemoryQueryTerm, _ sets: (all: Set<String>, inTitle: Set<String>), only: Set<String>? = nil) {
-                let count = term.isFallback ? (pieceCounts[term.concept] ?? 1)
-                    : term.isThreeHanWhole ? 1 : (statistics.conceptTerms[term.concept]?.count ?? 1)
+                let count = term.isFallback || term.isThreeHanWhole ? 1 : (statistics.conceptTerms[term.concept]?.count ?? 1)
                 let weight = term.isFallback ? MemoryRetrievalOptions.fallbackWeight : 1
                 let share = (statistics.idf[term.text] ?? 0) * weight / Double(count)
                 for path in sets.all where only?.contains(path) ?? true {
-                    let score = share * (sets.inTitle.contains(path) ? MemoryRetrievalOptions.titleWeight : 1)
-                        * (Self.looksLikeHub(path) ? 2 : 1)
-                    estimate[path, default: 0] += score
+                    let field = sets.inTitle.contains(path) ? MemoryRetrievalOptions.titleWeight : MemoryRetrievalOptions.bodyWeight
+                    estimate[path, default: 0] += share * field * (Self.looksLikeHub(path) ? 2 : 1)
                     if term.isFallback {
-                        fallbackEstimates[term.concept, default: [:]][path, default: 0] += score
-                    } else if term.isThreeHanWhole, pieceCounts[term.concept, default: 0] > 0 {
-                        wholeMatches[term.concept, default: []].insert(path)
+                        leadingFields[term.concept, default: [:]][path] = field
+                    } else if term.isThreeHanWhole, leadingTerms[term.concept] != nil {
+                        wholeFields[term.concept, default: [:]][path] = field
                     }
                 }
             }
@@ -856,12 +865,30 @@ extension MemoryEngine {
             } else {
                 // Common terms only refine the order of the informative pool.
                 for term in commonTerms {
-                    add(term, (statistics.notes[term.text] ?? [], statistics.titleNotes[term.text] ?? []), only: informativePaths)
+                    var paths = statistics.notes[term.text] ?? []
+                    var titles = statistics.titleNotes[term.text] ?? []
+                    if term.isFallback, !wholeFields[term.concept, default: [:]].isEmpty {
+                        titles = index.candidatePaths(
+                            term: term, match: "title : " + term.matchExpression,
+                            filter: filter, limit: MemoryRetrievalOptions.commonTermCandidates
+                        )
+                        paths.formUnion(titles)
+                    }
+                    add(term, (paths, titles), only: informativePaths)
                 }
             }
-            for (concept, paths) in wholeMatches {
-                let pieces = fallbackEstimates[concept] ?? [:]
-                for path in paths { estimate[path, default: 0] -= pieces[path] ?? 0 }
+            for (concept, paths) in wholeFields {
+                guard let lead = leadingTerms[concept],
+                      let whole = statistics.conceptTerms[concept]?.first(where: \.isThreeHanWhole) else { continue }
+                let leading = leadingFields[concept] ?? [:]
+                let leadingScore = (statistics.idf[lead.text] ?? 0) * MemoryRetrievalOptions.fallbackWeight
+                let wholeScore = statistics.idf[whole.text] ?? 0
+                for (path, wholeField) in paths {
+                    guard let leadingField = leading[path] else { continue }
+                    let upgrade = wholeScore * max(0, leadingField - wholeField)
+                    let correction = upgrade - leadingScore * leadingField
+                    estimate[path, default: 0] += correction * (Self.looksLikeHub(path) ? 2 : 1)
+                }
             }
             let phraseOrder = nameHits.keys.sorted {
                 (nameHits[$0]?.count ?? 0, estimate[$0] ?? 0, $1) > (nameHits[$1]?.count ?? 0, estimate[$1] ?? 0, $0)
