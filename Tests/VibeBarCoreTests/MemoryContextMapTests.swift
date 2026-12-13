@@ -15,6 +15,12 @@ final class MemoryContextMapTests: XCTestCase {
         try vault.write("notes/noise-piece.md", V.note(
             id: V.ulid(3), title: "天气预报", body: "暖空气具有保温作用。"
         ))
+        try vault.write("notes/noise-title.md", V.note(
+            id: V.ulid(27), title: "MCP 作用域说明", body: "权限说明。"
+        ))
+        try vault.write("notes/storage.md", V.note(
+            id: V.ulid(28), title: "磁盘容量操作", body: "读出存储余量。"
+        ))
         for offset in 4...26 {
             try vault.write("notes/noise-\(offset).md", V.note(
                 id: V.ulid(offset), title: "通讯速记 \(offset)", body: "IM CLI MCP"
@@ -26,7 +32,9 @@ final class MemoryContextMapTests: XCTestCase {
         let result = await engine.searchForTool(query, client: "fixture")
         XCTAssertEqual(result.items.first?.id, V.ulid(1))
         XCTAssertTrue(result.items.first?.matched.contains("操作") ?? false)
-        XCTAssertFalse(result.items.contains { $0.id == V.ulid(3) })
+        XCTAssertFalse(result.items.contains { [V.ulid(3), V.ulid(27)].contains($0.id) })
+        let disk = await engine.searchForTool(.init(query: "磁盘满"), client: "fixture")
+        XCTAssertEqual(disk.items.first?.id, V.ulid(28))
 
         let (ranking, _) = await engine.searchRanking(query)
         let concept = try XCTUnwrap(ranking.statistics.terms.first { $0.text == "操作用" }?.concept)
@@ -50,12 +58,11 @@ final class MemoryContextMapTests: XCTestCase {
                 body: "这里会提到出一个文档，用来证明正文里的短语不能单独过门槛。"
             ))
         }
-        // Every component is common and the query's own word boundary is
-        // missing in the name. This can only pass by verified containment.
+        // Body text cannot supply the name match across changed separators.
         try vault.write("notes/latin-noise.md", V.note(id: V.ulid(26), title: "Solar system", body: "Solar-Grid Protocol"))
         let engine = try vault.engine()
         await engine.reconcile()
-        for query in ["出一个文档", "帮我出一个文档吧", "solar grid protocol!", "olar-grid", "c++内存"] {
+        for query in ["出一个文档", "帮我出一个文档吧", "solar grid protocol!", "solar grid", "c++内存"] {
             let result = await engine.searchForTool(.init(query: query), client: "fixture")
             XCTAssertEqual(result.items.first?.id, V.ulid(1), query)
             XCTAssertFalse(result.items.contains { (2...25).map(V.ulid).contains($0.id) }, query)
@@ -63,6 +70,62 @@ final class MemoryContextMapTests: XCTestCase {
         XCTAssertFalse(MemoryQueryAnalyzer.isNamePhrase("abc"))
         XCTAssertFalse(MemoryQueryAnalyzer.isNamePhrase("文档"))
         XCTAssertTrue(MemoryQueryAnalyzer.isNamePhrase("交付件"))
+    }
+
+    func testNamePhrasesRespectLatinBoundariesInBothDirections() {
+        func matches(_ query: String, _ name: String) -> Bool {
+            MemoryQueryAnalyzer.matchedNamePhrase(
+                in: [name], phrases: MemoryQueryAnalyzer.namePhrases(query), isCommon: { _ in false }
+            ) != nil
+        }
+        for (short, longer) in [
+            ("auth", "oauth 刷新失败"), ("core", "the score"), ("port", "import"),
+            ("test", "latest"), ("seaport", "sea port"), ("olar grid", "Solar-Grid Protocol")
+        ] {
+            XCTAssertFalse(matches(short, longer), short + " / " + longer)
+            XCTAssertFalse(matches(longer, short), longer + " / " + short)
+        }
+        XCTAssertTrue(matches("solar grid protocol", "Solar-Grid Protocol"))
+        XCTAssertTrue(matches("oauth auth", "Auth"), "check later occurrences after a failed boundary")
+        XCTAssertFalse(matches("++++", "++++"))
+    }
+
+    func testCommonThreeHanNameDoesNotBecomeAStrongHit() async throws {
+        let vault = try V()
+        try vault.write("hubs/example.md", V.note(id: V.ulid(1), title: "路由器", kind: "hub", body: "设备简介。"))
+        for offset in 2...24 {
+            try vault.write("notes/device-\(offset).md", V.note(
+                id: V.ulid(offset), title: "设备记录 \(offset)", body: "路由器已经重启。"
+            ))
+        }
+        let engine = try vault.engine()
+        await engine.reconcile()
+        let result = await engine.searchForTool(.init(query: "路由器接线图"), client: "fixture")
+        XCTAssertTrue(result.items.isEmpty)
+        XCTAssertNotNil(result.retryHint)
+    }
+
+    func testPhraseCandidateAndMeasurementBudgetsLeaveSpaceForLexicalHits() async throws {
+        let vault = try V()
+        for offset in 1...150 {
+            try vault.write("notes/name-\(offset).md", V.note(
+                id: V.ulid(offset), title: "Solar Grid", body: "Generic documentation."
+            ))
+        }
+        try vault.write("notes/target.md", V.note(
+            id: V.ulid(151), title: "Zephyr clock", body: "Zephyr schedule."
+        ))
+        let engine = try vault.engine()
+        await engine.reconcile()
+        let query = "Solar Grid zephyr schedule"
+        let index = try XCTUnwrap(MemoryIndexDatabase(url: vault.sidecar.appendingPathComponent("index.sqlite3")))
+        let candidates = index.namePhrasePaths(
+            MemoryQueryAnalyzer.namePhrases(query), filter: .init(classes: [.normal], statuses: [.active])
+        )
+        XCTAssertEqual(candidates.count, MemoryIndexDatabase.namePhraseCandidateLimit)
+        let ranking = await engine.rankedRetrieval(.init(query: query), measuredNotes: 40)
+        XCTAssertTrue(ranking.items.contains { $0.id == V.ulid(151) })
+        XCTAssertLessThanOrEqual(ranking.coverage.values.filter { $0.namePhrase != nil }.count, 10)
     }
 
     func testContextMapsNamedAndLinkedHubsAndCachesSharedSkillMetadata() async throws {
@@ -79,6 +142,7 @@ final class MemoryContextMapTests: XCTestCase {
         try hub("hubs/storage.md", 4, "Storage guide")
         try hub("company/hubs/hidden.md", 5, "Hidden entry", alias: "出一个文档")
         try hub("archive/hubs/old.md", 6, "Cold entry", alias: "出一个文档")
+        try hub("hubs/fillers.md", 10, "Example procedure", alias: "帮我看一下")
         try vault.write("notes/orbit-a.md", V.note(
             id: V.ulid(7), title: "Routing", scope: "project:orbit", entities: ["bridge", "storage", "hidden"], body: "Route traffic."
         ))
@@ -113,6 +177,8 @@ final class MemoryContextMapTests: XCTestCase {
         try skill("orbit-extra", name: "Late skill", description: "Orbit")
         let cached = await engine.context(cwd: "/Users/example/projects/orbit", task: "帮我出一个文档吧")
         XCTAssertEqual(cached.relatedSkills, context.relatedSkills)
+        let phraseOnly = await engine.context(cwd: nil, task: "帮我看一下")
+        XCTAssertEqual(phraseOnly.relatedHubs.map(\.id), [V.ulid(10)])
         let empty = await engine.context(cwd: nil, task: nil)
         XCTAssertFalse(MemoryFormatting.text(empty).contains("## Related"))
     }
@@ -130,7 +196,7 @@ final class MemoryContextMapTests: XCTestCase {
             body: "Ordinary project note."
         ))
         try vault.write("notes/orbit-relay.md", V.note(
-            id: V.ulid(10), title: "Routers", entities: ["orbit-bot", "relay"], body: "Another project note."
+            id: V.ulid(10), title: "Routers", entities: ["orbit-bot", "relay"], body: "节点资料。操作手册。"
         ))
         for index in 11...31 {
             try vault.write("notes/common-\(index).md", V.note(
@@ -139,16 +205,18 @@ final class MemoryContextMapTests: XCTestCase {
         }
         let skills = vault.base.appendingPathComponent("Home/.agents/skills")
         for (name, description) in [
-            ("orbit-bot-maintainer", "Manage a project."),
+            ("orbit-bot-maintainer", "Check DMIT."),
             ("other-bot-maintainer", "Check messages."),
             ("orbit-helper", "Tools for the project."),
+            ("fragment-skill", "操作"),
             ("mail-forwarder", "邮箱转发。"),
             ("dmit-auditor", "Check routes."),
             ("relay-maintainer", "处理节点的 DMIT 转发规则。")
         ] {
             let directory = skills.appendingPathComponent(name)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try Data("---\nname: \(name)\ndescription: \(description)\n---\n".utf8)
+            let displayName = name == "orbit-bot-maintainer" ? "" : name
+            try Data("---\nname: \(displayName)\ndescription: \(description)\n---\n".utf8)
                 .write(to: directory.appendingPathComponent("SKILL.md"))
         }
         let engine = try vault.engine()
@@ -157,7 +225,9 @@ final class MemoryContextMapTests: XCTestCase {
         // Linked hubs first; of the task matches only "HK 转发" stays, its whole
         // name being in the task. One shared word ("DMIT", "转发") is not enough.
         XCTAssertEqual(context.relatedHubs.map(\.id), [3, 2, 7].map(V.ulid))
-        XCTAssertEqual(context.relatedSkills, ["relay-maintainer", "dmit-auditor", "orbit-bot-maintainer"])
+        XCTAssertEqual(context.relatedSkills, ["relay-maintainer", "orbit-bot-maintainer", "dmit-auditor"])
+        let fallbackOnly = await engine.context(cwd: nil, task: "操作用")
+        XCTAssertFalse(fallbackOnly.relatedSkills.contains("fragment-skill"))
     }
 
 }

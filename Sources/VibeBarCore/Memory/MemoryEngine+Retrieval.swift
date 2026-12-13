@@ -196,6 +196,7 @@ struct MemoryTermCoverage: Sendable, Equatable {
     var matched: [String] = []
 
     var namePhrase: String?
+    var hasInformativeOutsideNames = false
 
     var anyInformative: Bool { informativeConcepts > 0 || namePhrase != nil }
 
@@ -221,6 +222,9 @@ struct MemoryTermStatistics: Sendable {
     let terms: [MemoryQueryTerm]
     let idf: [String: Double]
     let common: Set<String>
+    let commonTermCap: Int?
+    let corpusClasses: Set<MemoryFolderClass>
+    let corpusStatuses: Set<MemoryNoteStatus>
     /// Notes containing each term, and those containing it in their names.
     let notes: [String: Set<String>]
     let titleNotes: [String: Set<String>]
@@ -232,7 +236,7 @@ struct MemoryTermStatistics: Sendable {
     /// least one informative kept term.
     var informativeConcepts: Int {
         conceptTerms.reduce(0) { sum, entry in
-            entry.value.contains { !common.contains($0.text) }
+            entry.value.contains { !$0.isFallbackTail && !common.contains($0.text) }
                 ? sum + max(1, Int(analysis.size(ofConcept: entry.key).rounded(.down))) : sum
         }
     }
@@ -287,9 +291,11 @@ extension MemoryEngine {
     }
 
     func searchRanking(
-        _ request: MemorySearchRequest, legacyNameFallback: Bool = true, allowModels: Bool = true
+        _ request: MemorySearchRequest, legacyNameFallback: Bool = true, allowModels: Bool = true, activeOnly: Bool = false
     ) async -> (ranking: MemoryRanking, relevant: [MemorySearchItem]) {
-        let warm = await rankedRetrieval(request, legacyNameFallback: legacyNameFallback, allowModels: allowModels)
+        let warm = await rankedRetrieval(
+            request, legacyNameFallback: legacyNameFallback, allowModels: allowModels, activeOnly: activeOnly
+        )
         var ranking = warm
         ranking.consultedCold = request.includeCold
         var relevant = Self.floored(warm, limit: warm.items.count)
@@ -301,7 +307,7 @@ extension MemoryEngine {
             if relevantNotes.count < min(max(1, request.limit), MemoryRetrievalOptions.coldSearchBelow) {
                 ranking.consultedCold = true
                 let cold = Self.withoutCopies(await rankedRetrieval(
-                    request, classes: [.cold], legacyNameFallback: legacyNameFallback, allowModels: allowModels
+                    request, classes: [.cold], legacyNameFallback: legacyNameFallback, allowModels: allowModels, activeOnly: activeOnly
                 ), of: warm)
                 let coldItems = Self.floored(cold, limit: MemoryRetrievalOptions.coldSearchItems)
                 if !coldItems.isEmpty {
@@ -435,7 +441,8 @@ extension MemoryEngine {
             conceptTerms[entry.term.concept, default: []].append(entry.term)
         }
         let totalWeight = conceptTerms.reduce(0.0) { sum, entry in
-            let terms = entry.value
+            let terms = entry.value.filter { !$0.isFallbackTail }
+            guard !terms.isEmpty else { return sum }
             let weight = if let whole = terms.first(where: \.isThreeHanWhole) {
                 idf[whole.text] ?? 0
             } else {
@@ -448,7 +455,8 @@ extension MemoryEngine {
             concepts: analysis.concepts, conceptSizes: analysis.conceptSizes
         )
         var statistics = MemoryTermStatistics(
-            analysis: displayed, terms: found.map(\.term), idf: idf, common: saturated, notes: notes,
+            analysis: displayed, terms: found.map(\.term), idf: idf, common: saturated,
+            commonTermCap: cap, corpusClasses: classes, corpusStatuses: statuses, notes: notes,
             titleNotes: titleNotes, conceptTerms: conceptTerms, totalWeight: totalWeight
         )
         let absentConcepts = Set(analysis.terms.map(\.concept)).subtracting(foundConcepts)
@@ -472,10 +480,37 @@ extension MemoryEngine {
             .joined(separator: "\n").lowercased()
     }
 
-    static func namePhrase(in record: MemoryNoteRecord, phrases: Set<String>) -> String? {
-        MemoryQueryAnalyzer.matchedNamePhrase(
-            in: [record.title] + record.aliases + (record.isHub ? [record.basename] : []), phrases: phrases
-        )
+    func namePhraseMatches(
+        _ phrases: [MemoryNamePhrase], statistics: MemoryTermStatistics, filter: MemoryCandidateFilter,
+        hubsOnly: Bool = false
+    ) -> [String: String] {
+        let paths = index.namePhrasePaths(phrases, filter: filter, hubsOnly: hubsOnly)
+        guard !paths.isEmpty else { return [:] }
+        var checked: [MemoryQueryTerm: Bool] = [:]
+        func isCommon(_ phrase: MemoryNamePhrase) -> Bool {
+            guard let cap = statistics.commonTermCap else { return false }
+            let analysis = MemoryQueryAnalyzer.analyze(phrase.original)
+            guard analysis.concepts.count == 1, let concept = analysis.concepts.first,
+                  MemoryQueryAnalyzer.compactName(concept) == phrase.text else { return false }
+            if statistics.common.contains(concept) { return true }
+            if statistics.idf[concept] != nil { return false }
+            let term = MemoryQueryTerm(
+                text: concept, concept: 0, position: 0, isCJK: concept.allSatisfy(MemoryQueryAnalyzer.isCJK),
+                isPiece: false
+            )
+            if let cached = checked[term] { return cached }
+            let common = index.notesMatching(
+                term: term, classes: statistics.corpusClasses, statuses: statistics.corpusStatuses,
+                kind: nil, cap: cap
+            ).common
+            checked[term] = common
+            return common
+        }
+        return index.phraseNames(paths: paths).compactMapValues {
+            MemoryQueryAnalyzer.matchedNamePhrase(
+                in: $0, phrases: phrases, wholeNamesOnly: hubsOnly, isCommon: isCommon
+            )
+        }
     }
 
     /// The last part of a chunk's heading breadcrumb (`A › B › C` → `C`).
@@ -536,7 +571,8 @@ extension MemoryEngine {
         var matchedTerms = Set<String>()
         for concept in statistics.conceptTerms.keys.sorted() {
             let part = Self.conceptCoverage(
-                statistics.conceptTerms[concept] ?? [], fields: fields, statistics: statistics,
+                (statistics.conceptTerms[concept] ?? []).filter { !$0.isFallbackTail },
+                fields: fields, statistics: statistics,
                 size: statistics.analysis.size(ofConcept: concept)
             )
             score += part.score
@@ -564,6 +600,18 @@ extension MemoryEngine {
         result.matchedTerms = matchedTerms
         result.fraction = statistics.totalWeight > 0 ? covered / statistics.totalWeight : 0
         result.matched = MemoryQueryAnalyzer.display(matched: matchedTerms, analysis: statistics.analysis)
+        result.hasInformativeOutsideNames = statistics.terms.contains {
+            matchedTerms.contains($0.text) && !statistics.common.contains($0.text)
+                && !MemoryQueryAnalyzer.matches($0, inUTF8: fields.names)
+        }
+        if result.isRelevant {
+            for tail in statistics.terms where tail.isFallbackTail {
+                let whole = statistics.conceptTerms[tail.concept]?.first(where: \.isThreeHanWhole)
+                guard whole.map({ !matchedTerms.contains($0.text) }) ?? true,
+                      let hit = fields.weight(of: tail) else { continue }
+                result.score += (statistics.idf[tail.text] ?? 0) * hit.weight * MemoryRetrievalOptions.fallbackWeight
+            }
+        }
         return result
     }
 
@@ -709,7 +757,8 @@ extension MemoryEngine {
         appendSecondChunk: Bool = true,
         measuredNotes: Int? = nil,
         legacyNameFallback: Bool = true,
-        allowModels: Bool = true
+        allowModels: Bool = true,
+        activeOnly: Bool = false
     ) async -> MemoryRanking {
         let classes = override ?? classes(includeCold: request.includeCold)
         let scopeFilter = MemoryScopeFilter.parse(request.scope, domains: vaultConfig.restricted)
@@ -723,7 +772,8 @@ extension MemoryEngine {
             return fetched
         }
         let projectSlug = request.project.map(MemoryVaultPaths.kebab)
-        let statuses = Self.searchableStatuses(includeSuperseded: request.includeSuperseded)
+        let statuses: Set<MemoryNoteStatus> = activeOnly ? [.active]
+            : Self.searchableStatuses(includeSuperseded: request.includeSuperseded)
         func passes(_ record: MemoryNoteRecord) -> Bool {
             guard classes.contains(record.folderClass), statuses.contains(record.statusValue) else { return false }
             guard scopeFilter.admits(record) else { return false }
@@ -757,16 +807,11 @@ extension MemoryEngine {
             projectSlug: projectSlug
         )
         let phraseQueries = MemoryQueryAnalyzer.namePhrases(request.query)
-        let phraseQueryLength = max(1, phraseQueries.map(\.count).max() ?? 0)
-        var nameHits: [String: String] = [:]
-        for path in index.namePhrasePaths(phraseQueries, filter: filter) {
-            guard let found = record(path), passes(found),
-                  let phrase = Self.namePhrase(in: found, phrases: phraseQueries) else { continue }
-            nameHits[path] = phrase
-        }
+        let phraseQueryLength = max(1, phraseQueries.first?.text.count ?? 0)
+        let nameHits = namePhraseMatches(phraseQueries, statistics: statistics, filter: filter)
 
-        // Candidates are filtered before the measurement cap. Verified name
-        // phrases enter first, including when token analysis kept no terms.
+        // Reserve measurement slots for named hits with no lexical evidence
+        // while ensuring at least three quarters remain for lexical recall.
         if !statistics.isEmpty || !nameHits.isEmpty {
             func candidateSets(_ term: MemoryQueryTerm) -> (all: Set<String>, inTitle: Set<String>) {
                 let common = statistics.common.contains(term.text)
@@ -780,7 +825,7 @@ extension MemoryEngine {
                     term: term, filter: filter, limit: common ? MemoryRetrievalOptions.commonTermCandidates : nil
                 )
             }
-            let pieceCounts = statistics.conceptTerms.mapValues { $0.filter(\.isFallback).count }
+            let pieceCounts = statistics.conceptTerms.mapValues { $0.filter { $0.isFallback && !$0.isFallbackTail }.count }
             var estimate: [String: Double] = [:]
             var fallbackEstimates: [Int: [String: Double]] = [:]
             var wholeMatches: [Int: Set<String>] = [:]
@@ -800,8 +845,9 @@ extension MemoryEngine {
                     }
                 }
             }
-            let informativeTerms = statistics.terms.filter { !statistics.common.contains($0.text) }
-            let commonTerms = statistics.terms.filter { statistics.common.contains($0.text) }
+            let scoringTerms = statistics.terms.filter { !$0.isFallbackTail }
+            let informativeTerms = scoringTerms.filter { !statistics.common.contains($0.text) }
+            let commonTerms = scoringTerms.filter { statistics.common.contains($0.text) }
             for term in informativeTerms { add(term, candidateSets(term)) }
             let informativePaths = Set(estimate.keys)
             if informativePaths.isEmpty {
@@ -820,10 +866,12 @@ extension MemoryEngine {
             let phraseOrder = nameHits.keys.sorted {
                 (nameHits[$0]?.count ?? 0, estimate[$0] ?? 0, $1) > (nameHits[$1]?.count ?? 0, estimate[$1] ?? 0, $0)
             }
-            let lexicalOrder = estimate.filter { nameHits[$0.key] == nil }
+            let preferredNames = Array(phraseOrder.prefix(wanted / 4))
+            let preferredPaths = Set(preferredNames)
+            let lexicalOrder = estimate.filter { !preferredPaths.contains($0.key) }
                 .sorted { ($0.value, $1.key) > ($1.value, $0.key) }.map(\.key)
             var measured = 0
-            for path in phraseOrder + lexicalOrder {
+            for path in preferredNames + lexicalOrder {
                 guard measured < wanted else { break }
                 guard let found = record(path), passes(found) else { continue }
                 let chunks = index.chunks(path: path)
@@ -999,23 +1047,26 @@ extension MemoryEngine {
     }
 
     /// Lexical hits in rank order, a page at a time, until `enough()` says
-    /// the caller has what it needs. Scope, domain and status filter in SQL
-    /// before the limit. The caller's visitor deduplicates overlapping hits.
+    /// the caller has what it needs or the ranking runs out. Status and kind
+    /// filter in SQL; the caller's `visit` applies everything else, so no
+    /// filter acts after a cap. At most `maxPages` pages are read.
     func pagedLexical(
         query: String,
         classes: Set<MemoryFolderClass>,
         statuses: Set<MemoryNoteStatus>,
-        scope: String,
-        domain: String?,
+        kind: String? = nil,
         pageSize: Int,
         maxPages: Int = 50,
+        wrapupScope: String? = nil,
+        wrapupDomain: String? = nil,
         enough: () -> Bool,
         visit: (MemoryChunkHit) -> Void
     ) {
         let size = max(pageSize, 16)
         for page in 0..<maxPages {
             let hits = index.lexical(
-                query: query, classes: classes, statuses: statuses, scope: scope, domain: domain, limit: size, offset: page * size
+                query: query, classes: classes, statuses: statuses, kind: kind, limit: size, offset: page * size,
+                wrapupScope: wrapupScope, wrapupDomain: wrapupDomain
             )
             for hit in hits {
                 visit(hit)

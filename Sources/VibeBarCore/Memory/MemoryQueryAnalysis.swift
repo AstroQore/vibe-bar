@@ -15,6 +15,7 @@ struct MemoryQueryTerm: Hashable, Sendable {
     let isPiece: Bool
 
     var isFallback = false
+    var isFallbackTail: Bool { isFallback && position == 1 }
 
     var isThreeHanWhole: Bool {
         isCJK && !isPiece && text.count == 3 && text.allSatisfy(MemoryQueryAnalyzer.isHan)
@@ -51,6 +52,57 @@ struct MemoryQueryTerm: Hashable, Sendable {
         let words = text.split(whereSeparator: { !MemoryQueryAnalyzer.isWordCharacter($0) }).map(String.init)
         let phrase = "\"" + words.joined(separator: " ").replacingOccurrences(of: "\"", with: "\"\"") + "\""
         return text.count > 2 ? phrase + "*" : phrase
+    }
+}
+
+/// Compacted name text and the word breaks removed while compacting it.
+struct MemoryNamePhrase {
+    let original: String
+    let text: String
+    let wordBreaks: Set<Int>
+    let hasWords: Bool
+
+    init(_ raw: String) {
+        original = raw.precomposedStringWithCanonicalMapping.lowercased()
+        var characters: [Character] = []
+        var breaks = Set<Int>()
+        var separated = false
+        for char in original {
+            if char.isWhitespace || char.isPunctuation {
+                separated = true
+                continue
+            }
+            if separated, let last = characters.last, MemoryQueryAnalyzer.isWordCharacter(last),
+               MemoryQueryAnalyzer.isWordCharacter(char) {
+                breaks.insert(characters.count)
+            }
+            characters.append(char)
+            separated = false
+        }
+        text = String(characters)
+        wordBreaks = breaks
+        hasWords = characters.contains(where: MemoryQueryAnalyzer.isWordCharacter)
+    }
+
+    func contains(_ other: Self) -> Bool {
+        if !other.hasWords { return text.contains(other.text) }
+        func boundary(_ index: String.Index) -> Bool {
+            if index == text.startIndex || index == text.endIndex { return true }
+            return wordBreaks.contains(text.distance(from: text.startIndex, to: index))
+                || !MemoryQueryAnalyzer.isWordCharacter(text[text.index(before: index)])
+                || !MemoryQueryAnalyzer.isWordCharacter(text[index])
+        }
+        var start = text.startIndex
+        while let range = text.range(of: other.text, options: .literal, range: start..<text.endIndex) {
+            if boundary(range.lowerBound), boundary(range.upperBound) {
+                let offset = text.distance(from: text.startIndex, to: range.lowerBound)
+                let end = offset + other.text.count
+                let internalBreaks = Set(wordBreaks.lazy.filter { $0 > offset && $0 < end }.map { $0 - offset })
+                if internalBreaks == other.wordBreaks { return true }
+            }
+            start = text.index(after: range.lowerBound)
+        }
+        return false
     }
 }
 
@@ -247,14 +299,19 @@ enum MemoryQueryAnalyzer {
         text.precomposedStringWithCanonicalMapping.lowercased().filter { !$0.isWhitespace && !$0.isPunctuation }
     }
 
-    static func namePhrases(_ query: String) -> Set<String> {
-        let runs = query.lowercased().split(whereSeparator: { !isHan($0) }).map(String.init)
-        return Set(([compactName(query)] + runs).filter(isNamePhrase))
+    static func namePhrases(_ query: String) -> [MemoryNamePhrase] {
+        let full = MemoryNamePhrase(query)
+        let runs = full.original.split(whereSeparator: { !isHan($0) })
+        var seen = Set<String>()
+        return ([full] + runs.map { MemoryNamePhrase(String($0)) }).filter {
+            isNamePhrase($0.text) && seen.insert($0.text).inserted
+        }
     }
 
     static func isNamePhrase(_ text: String) -> Bool {
         let count = text.count
-        return count >= 4 || (count == 3 && text.allSatisfy(isHan))
+        return (count >= 4 && text.contains { $0.isLetter || $0.isNumber })
+            || (count == 3 && text.allSatisfy(isHan))
     }
 
     /// Encode exact trigrams as word tokens, including composed Unicode
@@ -267,17 +324,22 @@ enum MemoryQueryAnalyzer {
         })
     }
 
-    static func matchedNamePhrase(in names: [String], phrases: Set<String>) -> String? {
+    static func matchedNamePhrase(
+        in names: [String], phrases: [MemoryNamePhrase], wholeNamesOnly: Bool = false,
+        isCommon: (MemoryNamePhrase) -> Bool
+    ) -> String? {
         var best: String?
         for name in names {
-            let compact = compactName(name)
-            guard isNamePhrase(compact) else { continue }
+            let candidate = MemoryNamePhrase(name)
+            guard isNamePhrase(candidate.text) else { continue }
             for phrase in phrases {
-                let matched: String
-                if compact.contains(phrase) { matched = phrase }
-                else if phrase.contains(compact) { matched = compact }
+                let matched: MemoryNamePhrase
+                if phrase.contains(candidate) { matched = candidate }
+                else if !wholeNamesOnly, candidate.contains(phrase) { matched = phrase }
                 else { continue }
-                if (matched.count, matched) > (best?.count ?? 0, best ?? "") { best = matched }
+                if (matched.text.count, matched.text) > (best?.count ?? 0, best ?? ""), !isCommon(matched) {
+                    best = matched.text
+                }
             }
         }
         return best

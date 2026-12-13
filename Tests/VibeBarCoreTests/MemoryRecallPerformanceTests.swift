@@ -68,7 +68,8 @@ final class MemoryRecallPerformanceTests: XCTestCase {
             contextTimes.append(Date().timeIntervalSince(start) * 1000)
         }
         var searchTimes: [Double] = []
-        for query in Self.searches {
+        let longQuery = String(repeating: "Read the quota dashboard, OAuth notes and relay workstream for today's release. ", count: 5)
+        for query in Self.searches + [String(longQuery.prefix(400))] {
             let start = Date()
             _ = await engine.searchForTool(
                 MemorySearchRequest(query: query, onlyNamedDomains: true), client: "performance-test"

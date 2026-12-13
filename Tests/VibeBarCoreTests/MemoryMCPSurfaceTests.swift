@@ -203,6 +203,9 @@ final class MemoryMCPSurfaceTests: XCTestCase {
         XCTAssertFalse(text(response).contains(syntheticCredential))
         XCTAssertFalse(text(response).contains("Private routing"))
 
+        XCTAssertEqual(entries[0]["related"]?.arrayValue, [])
+        XCTAssertEqual(entries[2]["title"]?.stringValue, "Relay routing")
+        XCTAssertEqual(entries[2]["related"]?.arrayValue, [])
         XCTAssertEqual(entries[3]["related"]?.arrayValue, [])
         let related = try XCTUnwrap(entries[4]["related"]?.arrayValue)
         XCTAssertEqual(related.compactMap { $0["id"]?.stringValue }, [V.ulid(3)])
@@ -234,6 +237,64 @@ final class MemoryMCPSurfaceTests: XCTestCase {
         XCTAssertNotNil(missingProject["error"])
         XCTAssertEqual(try snapshot(vault.root), beforeVault)
         XCTAssertEqual(try snapshot(vault.sidecar), beforeIndex)
+    }
+
+    func testWrapupKeepsPointsIndependentAndUsesCurrentInDomainEvidence() async throws {
+        let vault = try V(config: #"{"format":2,"restricted":["company","lab"],"cold":["archive"]}"#)
+        try vault.write("company/hubs/orbit.md", V.note(
+            id: V.ulid(1), title: "Orbit", kind: "hub", body: "# Orbit"
+        ))
+        try vault.write("hubs/compass.md", V.note(
+            id: V.ulid(2), title: "Compass", kind: "hub", body: "# Compass\n\nTorque calibration procedure."
+        ))
+        try vault.write("archive/notes/sprocket.md", V.note(
+            id: V.ulid(3), title: "Sprocket vibration threshold", body: "The threshold is one."
+        ))
+        try vault.write("notes/public.md", V.note(
+            id: V.ulid(4), title: "Default paper size", scope: "project:orbit",
+            body: "Choose the default setting on the printer."
+        ))
+        try vault.write("company/notes/private.md", V.note(
+            id: V.ulid(5), title: "Default paper size for labels", scope: "project:orbit",
+            body: "The label printer uses a different default."
+        ))
+        try vault.write("lab/hubs/internal.md", V.note(
+            id: V.ulid(6), title: "Internal", kind: "hub", body: "# Internal"
+        ))
+        try vault.write("notes/dotted.md", V.note(
+            id: V.ulid(7), title: "Version fixture", body: "v2.0 is enabled."
+        ))
+        let engine = try vault.engine()
+        await engine.reconcile()
+        let box = Box()
+        box.availability = .ready(engine, MemoryMCPPolicy(allowWriteTools: false))
+        let server = server(box)
+        let result = try await call(server, "memory.wrapup", [
+            "cwd": .string("/Users/example/projects/orbit"), "format": .string("json"),
+            "points": .array([
+                .string("Compass version tags arrive in timestamp order"),
+                .string("Use the sprocket vibration threshold for this request"),
+                .string("Check the default paper size for labels"),
+                .string("Link the internal page [[lab/hubs/internal]]"),
+                .string("Nobody has written the glossary"),
+                .string("Compass torque calibration")
+            ])
+        ])
+        let entries = try XCTUnwrap(T.structured(result)["entries"]?.arrayValue)
+        XCTAssertEqual(entries.compactMap { $0["outcome"]?.stringValue }, ["new", "new", "possibly-known", "error", "new", "possibly-known"])
+        XCTAssertEqual(entries[5]["related"]?.arrayValue?.first?["id"]?.stringValue, V.ulid(2))
+        let related = try XCTUnwrap(entries[2]["related"]?.arrayValue)
+        XCTAssertEqual(Set(related.compactMap { $0["id"]?.stringValue }), [V.ulid(4), V.ulid(5)])
+        let overridden = try await call(server, "memory.wrapup", [
+            "project": .string("orbit"), "scope": .string("global"),
+            "points": .array([.string("Check the default paper size for labels")]), "format": .string("json")
+        ])
+        let scoped = try XCTUnwrap(T.structured(overridden)["entries"]?.arrayValue?.first)
+        XCTAssertEqual(scoped["related"]?.arrayValue?.compactMap { $0["id"]?.stringValue }, [V.ulid(4)])
+        let dotted = try await call(server, "memory.wrapup", [
+            "cwd": .string("/Users/example/projects/public"), "points": .array([.string("v2.0 is disabled.")])
+        ])
+        XCTAssertTrue(text(dotted).contains("Conflicts with Version fixture"), text(dotted))
     }
 
     func testReviewMissingAliasesIsToolOnlyAndFollowsQueryMisses() async throws {
@@ -272,7 +333,7 @@ final class MemoryMCPSurfaceTests: XCTestCase {
         let server = server(box)
         _ = try await call(server, "memory.search", ["query": .string("nonexistent marigold")])
         let response = try await call(server, "memory.review", [
-            "scope": .string("-company"), "limit": .int(200), "format": .string("json")
+            "limit": .int(200), "format": .string("json")
         ])
         let output = try T.structured(response)
         let entries = try XCTUnwrap(output["entries"]?.arrayValue)
@@ -364,7 +425,7 @@ final class MemoryMCPSurfaceTests: XCTestCase {
         let vault = try V()
         for i in 1...24 {
             try vault.write("notes/atlas-\(i).md", V.note(
-                id: V.ulid(i), title: "Reference index \(i)", body: "Atlas. Unrelated excerpt sentinel."
+                id: V.ulid(i), title: "Atlas index \(i)", body: "Unrelated excerpt sentinel."
             ))
         }
         let engine = try vault.engine()

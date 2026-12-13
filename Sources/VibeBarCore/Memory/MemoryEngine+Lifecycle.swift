@@ -159,7 +159,7 @@ extension MemoryEngine {
         if includeMissingAliases {
             let kindRanks: [MemoryNoteKind: Int] = [.hub: 0, .runbook: 1, .capability: 2, .decision: 3, .preference: 4]
             let ordered = visible.compactMap { record -> (record: MemoryNoteRecord, rank: Int, date: Date)? in
-                guard record.statusValue == .active, record.aliases.isEmpty,
+                guard record.domain == filter.onlyDomain, record.statusValue == .active, record.aliases.isEmpty,
                       let kind = record.kindValue, let rank = kindRanks[kind] else { return nil }
                 return (record, rank, clock.parse(record.updated ?? record.created) ?? .distantPast)
             }.sorted { ($0.rank, $1.date, $0.record.path) < ($1.rank, $0.date, $1.record.path) }

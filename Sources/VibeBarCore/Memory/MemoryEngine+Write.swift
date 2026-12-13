@@ -296,43 +296,94 @@ extension MemoryEngine {
 
     func wrapup(points: [String], cwd: String?, project: String?, scope: String?) async throws -> MemoryWrapupResult {
         guard reloadVaultConfig() else { throw MemoryVaultWriteError("The vault is not available.") }
-        let judge = MemoryRuleJudge()
         var entries: [MemoryWrapupEntry] = []
         for (offset, text) in points.enumerated() {
             let request = MemorySaveRequest(text: text, project: project, scope: scope, cwd: cwd)
-            let point = offset + 1
-            if Self.credentialFinding(request, text: text) != nil {
-                entries.append(MemoryWrapupEntry(point: point, outcome: .credential))
-                continue
-            }
-            let attribution = try await attributeDomain(request, text: text, judge: judge).get()
-            if crossDomainLink(in: [text], destination: attribution.domain) != nil {
-                throw MemoryVaultWriteError("Point \(point) links outside the selected domain.")
-            }
-            let classification = await Self.classifySave(request, text: text, judge: judge)
-            let noteScope = Self.saveScope(request, classification: classification, attribution: attribution)
-            let relations = await saveRelations(text, scope: noteScope.raw, domain: attribution.domain, judge: judge)
-
-            // Search across projects so a general preference can match a
-            // point learned while working in a project. Stay inside any
-            // explicit scope or cwd-attributed domain, as memory.search does.
-            let (ranking, eligible) = await searchRanking(
-                .init(query: text, scope: attribution.domain ?? attribution.frontMatterScope?.raw, onlyNamedDomains: true),
-                legacyNameFallback: false, allowModels: false
-            )
-            let matches = eligible.lazy.filter { Self.isStrongQueryMatch(ranking.coverage[$0.path]) }.prefix(2)
-            let related = Array(matches.map { MemoryWrapupEntry.Related(id: $0.id, title: $0.title) })
-            let entry: MemoryWrapupEntry
-            if let same = relations.first(where: { $0.relation == .same })?.record {
-                entry = MemoryWrapupEntry(point: point, outcome: .alreadyKnown, id: same.handle, title: same.title, related: related)
-            } else if let conflict = relations.first(where: { $0.relation == .contradicts })?.record {
-                entry = MemoryWrapupEntry(point: point, outcome: .conflict, id: conflict.handle, related: related)
-            } else {
-                entry = MemoryWrapupEntry(point: point, outcome: related.isEmpty ? .new : .possiblyKnown, related: related)
-            }
-            entries.append(entry)
+            entries.append(await wrapupPoint(request, point: offset + 1))
         }
         return MemoryWrapupResult(entries: entries)
+    }
+
+    private func wrapupPoint(_ request: MemorySaveRequest, point: Int) async -> MemoryWrapupEntry {
+        let text = request.text
+        if Self.credentialFinding(request, text: text) != nil {
+            return MemoryWrapupEntry(point: point, outcome: .credential)
+        }
+        let judge = MemoryRuleJudge()
+        let attribution: DomainAttribution
+        switch await attributeDomain(request, text: text, judge: judge) {
+        case let .success(found): attribution = found
+        case let .failure(error): return MemoryWrapupEntry(point: point, outcome: .error, message: error.message)
+        }
+        if crossDomainLink(in: [text], destination: attribution.domain) != nil {
+            return MemoryWrapupEntry(point: point, outcome: .error, message: "This point links outside the selected domain.")
+        }
+        let classification = await Self.classifySave(request, text: text, judge: judge)
+        let noteScope = Self.saveScope(request, classification: classification, attribution: attribution)
+        let neighbours = wrapupNeighbours(for: text, scope: noteScope.raw, domain: attribution.domain)
+        var conflict: MemoryNoteRecord?
+        for record in neighbours {
+            let statement = statementText(record)
+            if Self.isExplicitConflict(text, statement) {
+                if conflict == nil { conflict = record }
+            } else if MemoryRuleJudge.isSameFact(text, statement) {
+                return MemoryWrapupEntry(point: point, outcome: .alreadyKnown, id: record.handle, title: record.title)
+            }
+        }
+        if let conflict {
+            return MemoryWrapupEntry(point: point, outcome: .conflict, id: conflict.handle, title: conflict.title)
+        }
+
+        // A cwd project opens its own domain plus public memory, like context.
+        // Use the effective scope when a caller explicitly requested a note
+        // scope: an explicit project wins over it, as it does on save.
+        let (ranking, eligible) = await searchRanking(
+            .init(
+                query: text, scope: attribution.frontMatterScope.map { _ in noteScope.raw },
+                coldFallback: false, onlyNamedDomains: true, allowedDomain: attribution.domain
+            ),
+            legacyNameFallback: false, allowModels: false, activeOnly: true
+        )
+        let matches = eligible.lazy.filter { item in
+            let coverage = ranking.coverage[item.path]
+            return Self.isStrongQueryMatch(coverage)
+                && (!item.flags.contains("hub") || coverage?.hasInformativeOutsideNames == true)
+        }.prefix(2)
+        let related = Array(matches.map { MemoryWrapupEntry.Related(id: $0.id, title: $0.title) })
+        return MemoryWrapupEntry(point: point, outcome: related.isEmpty ? .new : .possiblyKnown, related: related)
+    }
+
+    private static let negation = try! NSRegularExpression(
+        pattern: #"^(.+? (?:is|are|was|were|can|should|must|do|does|did|will|has|have)) not (.+)$"#
+    )
+
+    /// Only a single, explicit polarity reversal of the same assertion.
+    /// Check before fuzzy deduplication so "not" cannot be averaged away.
+    private static func isExplicitConflict(_ lhs: String, _ rhs: String) -> Bool {
+        func claim(_ text: String) -> (key: String, negative: Bool)? {
+            var statement = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if statement.last == "." || statement.last == "。" { statement.removeLast() }
+            // Restrict this to a single assertion, rather than a question
+            // or a change to just one clause of a larger statement.
+            guard !statement.contains(where: { $0.isNewline || "?!;,。！？；，".contains($0) }) else { return nil }
+            if statement.range(of: #"\.(?:\s|$)"#, options: .regularExpression) != nil { return nil }
+            for (suffix, polarity) in [("已启用", false), ("已禁用", true)] where statement.hasSuffix(suffix) {
+                let subject = MemoryRuleJudge.normalise(String(statement.dropLast(suffix.count)))
+                if !subject.isEmpty { return (subject + "已启用", polarity) }
+            }
+            let value = MemoryRuleJudge.normalise(statement)
+            for (suffix, polarity) in [(" is enabled", false), (" is disabled", true)] where value.hasSuffix(suffix) {
+                return (String(value.dropLast(suffix.count)) + " is enabled", polarity)
+            }
+            if let match = negation.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)),
+               let head = Range(match.range(at: 1), in: value), let tail = Range(match.range(at: 2), in: value) {
+                return (String(value[head]) + " " + value[tail], true)
+            }
+            return (value, false)
+        }
+
+        guard let left = claim(lhs), let right = claim(rhs) else { return false }
+        return left.key == right.key && left.negative != right.negative
     }
 
     private static func findabilityHint(for note: MemoryNoteRecord) -> String? {
@@ -544,8 +595,37 @@ extension MemoryEngine {
         if !terms.isEmpty {
             pagedLexical(
                 query: terms.joined(separator: " "), classes: classes, statuses: [.active, .candidate],
-                scope: scope, domain: domain,
                 pageSize: 40, maxPages: 10, enough: { result.count >= Self.neighbourLimit }, visit: visit
+            )
+        }
+        if result.isEmpty {
+            titleAndTagMatches(text, classes: classes, limit: 20, admit: eligible).forEach(visit)
+        }
+        return result
+    }
+
+    /// The preflight uses scoped, bounded index reads, including for short points.
+    private func wrapupNeighbours(for text: String, scope: String, domain: String?) -> [MemoryNoteRecord] {
+        let terms = Array(Set(MemoryIndexDatabase.ftsTerms(text))).sorted { $0.count > $1.count }.prefix(16)
+        let classes: Set<MemoryFolderClass> = domain == nil ? [.normal] : [.segregated]
+        func eligible(_ record: MemoryNoteRecord) -> Bool {
+            record.scope == scope && record.domain == domain
+                && record.statusValue != .archived && record.statusValue != .superseded
+                && !record.isHub
+        }
+        var result: [MemoryNoteRecord] = []
+        var seen = Set<String>()
+        func visit(_ hit: MemoryChunkHit) {
+            guard result.count < Self.neighbourLimit, !seen.contains(hit.path) else { return }
+            seen.insert(hit.path)
+            guard let record = index.record(path: hit.path), eligible(record) else { return }
+            result.append(record)
+        }
+        // The scope and domain filters act before the cap, as in search.
+        if !terms.isEmpty {
+            pagedLexical(
+                query: terms.joined(separator: " "), classes: classes, statuses: [.active, .candidate],
+                pageSize: 40, maxPages: 10, wrapupScope: scope, wrapupDomain: domain, enough: { result.count >= Self.neighbourLimit }, visit: visit
             )
         }
         if result.isEmpty {

@@ -110,7 +110,7 @@ public protocol MemoryEmbedder: Sendable {
 /// - classify: the caller's arguments, with conservative defaults (`fact`,
 ///   `global` or `project:<slug>`, `slow`), always worth keeping;
 /// - relate: `same` for an exact or near-exact text match, otherwise
-///   an explicit polarity reversal, or `unrelated`; updates need judgement;
+///   `unrelated` (never `update` or `contradicts` — those need judgement);
 /// - rerank: keeps lexical order;
 /// - domain check: `uncertain` — the caller's or the `cwd`'s attribution.
 public struct MemoryRuleJudge: MemoryJudge {
@@ -133,10 +133,7 @@ public struct MemoryRuleJudge: MemoryJudge {
     }
 
     public func relate(_ text: String, to neighbours: [MemoryJudgeCandidate]) async throws -> [MemoryRelation] {
-        neighbours.map { candidate in
-            if Self.isExplicitConflict(text, candidate.text) { return .contradicts }
-            return Self.isSameFact(text, candidate.text) ? .same : .unrelated
-        }
+        neighbours.map { Self.isSameFact(text, $0.text) ? .same : .unrelated }
     }
 
     public func rerank(query: String, task: String?, candidates: [MemoryJudgeCandidate]) async throws -> [Double?] {
@@ -148,38 +145,6 @@ public struct MemoryRuleJudge: MemoryJudge {
     }
 
     // MARK: Matching
-
-    private static let negation = try! NSRegularExpression(
-        pattern: #"^(.+? (?:is|are|was|were|can|should|must|do|does|did|will|has|have)) not (.+)$"#
-    )
-
-    /// Only a single, explicit polarity reversal of the same assertion.
-    /// Check before fuzzy deduplication so "not" cannot be averaged away.
-    static func isExplicitConflict(_ lhs: String, _ rhs: String) -> Bool {
-        func claim(_ text: String) -> (key: String, negative: Bool)? {
-            var statement = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if statement.last == "." || statement.last == "。" { statement.removeLast() }
-            // Restrict this to a single assertion, rather than a question
-            // or a change to just one clause of a larger statement.
-            guard !statement.contains(where: { $0.isNewline || ".?!;,。！？；，".contains($0) }) else { return nil }
-            for (suffix, polarity) in [("已启用", false), ("已禁用", true)] where statement.hasSuffix(suffix) {
-                let subject = normalise(String(statement.dropLast(suffix.count)))
-                if !subject.isEmpty { return (subject + "已启用", polarity) }
-            }
-            let value = normalise(statement)
-            for (suffix, polarity) in [(" is enabled", false), (" is disabled", true)] where value.hasSuffix(suffix) {
-                return (String(value.dropLast(suffix.count)) + " is enabled", polarity)
-            }
-            if let match = negation.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)),
-               let head = Range(match.range(at: 1), in: value), let tail = Range(match.range(at: 2), in: value) {
-                return (String(value[head]) + " " + value[tail], true)
-            }
-            return (value, false)
-        }
-
-        guard let left = claim(lhs), let right = claim(rhs) else { return false }
-        return left.key == right.key && left.negative != right.negative
-    }
 
     /// Lowercased, punctuation dropped, whitespace collapsed.
     public static func normalise(_ text: String) -> String {

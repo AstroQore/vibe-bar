@@ -106,10 +106,10 @@ its root cause, a capability limit, unfinished work.
   refuses text that looks like one.
 
 **At task close, call `memory.wrapup`** with `points` (up to 12 short
-statements, each at most 400 characters), `cwd` or `project`, and the same
-`scope` you would save in. It works with writes disabled. Use `memory.read`
-to compare possible duplicates. Save new points, verify a correction before
-superseding, and skip duplicates and credentials.
+statements, each at most 400 characters) and either `cwd` or `project`.
+Pass the same `scope` you would save in. Use `memory.read` for possible
+duplicates among active notes. Save new points, verify corrections before
+superseding, and skip duplicates and credentials. Handle point errors individually.
 
 **Correcting.** Notes are never edited in place, and nothing is deleted.
 

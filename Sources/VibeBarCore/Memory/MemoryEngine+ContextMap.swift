@@ -20,16 +20,19 @@ extension MemoryEngine {
         hub: MemoryNoteRecord?, task: String, statistics: MemoryTermStatistics?, maxChars: Int
     ) -> MemoryContextMap {
         let slug = hub?.basename.lowercased()
-        let terms = statistics?.analysis.terms ?? []
+        let terms = (statistics?.terms ?? []).filter { !$0.isFallbackTail }
         let common = statistics?.common ?? []
         var candidates = hub.map { linkedHubs(project: $0) } ?? []
         if candidates.count < 4 {
             let shown = Set(candidates.map(\.path))
-            candidates += taskHubs(task: task, terms: terms, common: common, hub: hub).filter { !shown.contains($0.path) }
+            if let statistics {
+                candidates += taskHubs(task: task, terms: terms, statistics: statistics, hub: hub)
+                    .filter { !shown.contains($0.path) }
+            }
         }
 
         var map = MemoryContextMap()
-        let skillTerms = terms.filter { !common.contains($0.text) }
+        let skillTerms = terms.filter { !$0.isFallback && !common.contains($0.text) }
         let skills = relatedSkills(slug: slug, taskTerms: skillTerms)
         // Reserve up to a quarter for skills when both sections have content.
         // Any room they do not use is available to entry pages.
@@ -68,29 +71,35 @@ extension MemoryEngine {
     }
 
     private func taskHubs(
-        task: String, terms: [MemoryQueryTerm], common: Set<String>, hub: MemoryNoteRecord?
+        task: String, terms: [MemoryQueryTerm], statistics: MemoryTermStatistics, hub: MemoryNoteRecord?
     ) -> [MemoryNoteRecord] {
         let filter = MemoryCandidateFilter(
             classes: [.normal, .segregated], statuses: [.active],
             restrictDomains: true, allowedDomain: hub?.domain
         )
         let phrases = MemoryQueryAnalyzer.namePhrases(task)
-        var paths = Set<String>()
-        for term in terms {
-            paths.formUnion(index.candidatePaths(
-                term: term, match: "title : " + term.matchExpression, filter: filter, limit: nil, hubsOnly: true
-            ))
+        let nameHits = namePhraseMatches(phrases, statistics: statistics, filter: filter, hubsOnly: true)
+        var conceptsByPath: [String: Set<Int>] = [:]
+        let specificTerms = terms.filter { !statistics.common.contains($0.text) && !Self.isShortWord($0) }
+        for term in specificTerms {
+            let matches = index.candidatePaths(
+                term: term, match: "title : " + term.matchExpression, filter: filter,
+                limit: MemoryIndexDatabase.namePhraseCandidateLimit, hubsOnly: true
+            )
+            for path in matches { conceptsByPath[path, default: []].insert(term.concept) }
         }
+        let lexicalPaths = conceptsByPath.lazy.filter { $0.value.count >= 2 }.map(\.key)
+        let paths = Set(nameHits.keys).union(lexicalPaths)
         return paths.compactMap { path -> (record: MemoryNoteRecord, specific: Int, concepts: Int, phrase: Int)? in
             guard let record = index.record(path: path), record.basename.lowercased() != hub?.basename.lowercased() else { return nil }
             let names = ([record.title, record.basename] + record.aliases).joined(separator: "\n")
             let matches = Self.termsMatching(terms, in: names)
             let concepts = Set(matches.map(\.concept)).count
-            let specific = Set(matches.filter { !common.contains($0.text) && !Self.isShortWord($0) }.map(\.concept)).count
+            let specific = Set(Self.termsMatching(specificTerms, in: names).map(\.concept)).count
             // One shared word is how unrelated pages drift in ("forwarding"
             // names mail, chat and proxy pages alike): a page is suggested on
             // two specific concepts in its names, or a whole name in the task.
-            let phrase = Self.namePhrase(in: record, phrases: phrases)?.count ?? 0
+            let phrase = nameHits[path]?.count ?? 0
             guard specific >= 2 || phrase > 0 else { return nil }
             return (record, specific, concepts, phrase)
         }.sorted {
@@ -115,7 +124,7 @@ extension MemoryEngine {
             let entries = scanner.scan(excludingDirectories: []).filter { $0.state == .ready }
             contextSkills = (now.advanced(by: .seconds(300)), entries)
         }
-        let matches = (contextSkills?.entries ?? []).compactMap { entry -> (name: String, concepts: Int)? in
+        let matches = (contextSkills?.entries ?? []).compactMap { entry -> (name: String, concepts: Int, slugRank: Int)? in
             let metadata = entry.name + "\n" + (entry.description ?? "")
             let concepts = Set(Self.termsMatching(taskTerms, in: metadata).map(\.concept)).count
             let matchesSlug = slug.map { slug in
@@ -123,9 +132,10 @@ extension MemoryEngine {
                     .contains { $0 == slug || $0.hasPrefix(slug + "-") }
             } ?? false
             guard concepts > 0 || matchesSlug else { return nil }
-            return (MemoryFormatting.singleLine(entry.name), concepts)
-        }.sorted { ($0.concepts, $1.name) > ($1.concepts, $0.name) }
+            let name = MemoryFormatting.singleLine(entry.name)
+            return (name.isEmpty ? entry.directoryName : name, concepts, matchesSlug ? 1 : 0)
+        }.sorted { ($0.concepts, $0.slugRank, $1.name) > ($1.concepts, $1.slugRank, $0.name) }
         var seen = Set<String>()
-        return matches.compactMap { name, _ in seen.insert(name).inserted ? name : nil }
+        return matches.compactMap { seen.insert($0.name).inserted ? $0.name : nil }
     }
 }
