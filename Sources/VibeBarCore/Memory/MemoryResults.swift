@@ -125,23 +125,31 @@ struct MemoryWrapupResult: Sendable, Encodable {
 struct MemoryWrapupEntry: Sendable, Encodable {
     enum Outcome: String, Sendable, Encodable {
         case alreadyKnown = "already-known"
+        case possiblyKnown = "possibly-known"
         case new, conflict, credential
+    }
+
+    struct Related: Sendable, Encodable {
+        let id: String
+        let title: String
     }
 
     let point: Int
     let outcome: Outcome
     var id: String? = nil
     var title: String? = nil
+    var related: [Related] = []
 
     var next: String {
         switch outcome {
         case .alreadyKnown, .credential: "No save needed"
+        case .possiblyKnown: "Compare with memory.read. If it agrees, skip saving. If the note needs correction, use memory.supersede."
         case .new: "memory.save"
         case .conflict: "memory.supersede \(id ?? "") after verifying the correction"
         }
     }
 
-    enum CodingKeys: String, CodingKey { case point, outcome, id, title, next }
+    enum CodingKeys: String, CodingKey { case point, outcome, id, title, related, next }
 
     func encode(to encoder: Encoder) throws {
         var fields = encoder.container(keyedBy: CodingKeys.self)
@@ -149,17 +157,21 @@ struct MemoryWrapupEntry: Sendable, Encodable {
         try fields.encode(outcome, forKey: .outcome)
         try fields.encodeIfPresent(id, forKey: .id)
         try fields.encodeIfPresent(title, forKey: .title)
+        try fields.encode(related, forKey: .related)
         try fields.encode(next, forKey: .next)
     }
 
     var line: String {
         let finding = switch outcome {
         case .alreadyKnown: "Already recorded: \(MemoryFormatting.singleLine(title ?? "")) (id \(id ?? ""))"
+        case .possiblyKnown: "Possibly already recorded"
         case .new: "New"
         case .conflict: "Conflicts with id \(id ?? "")"
         case .credential: "Looks like a credential and cannot be stored"
         }
-        return "\(point). \(finding) · Next: \(next)"
+        let header = "\(point). \(finding) · Next: \(next)"
+        let notes = related.map { "   - Related: \(MemoryFormatting.singleLine($0.title)) (id \($0.id))" }
+        return ([header] + notes).joined(separator: "\n")
     }
 }
 

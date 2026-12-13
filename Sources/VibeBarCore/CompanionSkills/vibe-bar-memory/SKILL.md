@@ -107,9 +107,9 @@ its root cause, a capability limit, unfinished work.
 
 **At task close, call `memory.wrapup`** with `points` (up to 12 short
 statements, each at most 400 characters), `cwd` or `project`, and the same
-`scope` you would save in. It checks locally for duplicates, explicit
-conflicts and credentials, even when writes are disabled. Save new points,
-verify a conflict before superseding, and skip duplicates and credentials.
+`scope` you would save in. It works with writes disabled. Use `memory.read`
+to compare possible duplicates. Save new points, verify a correction before
+superseding, and skip duplicates and credentials.
 
 **Correcting.** Notes are never edited in place, and nothing is deleted.
 

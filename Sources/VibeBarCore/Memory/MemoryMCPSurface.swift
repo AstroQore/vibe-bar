@@ -188,7 +188,7 @@ public final class MemoryMCPSurface: @unchecked Sendable {
     public static let wrapup = MCPTool(
         name: "memory.wrapup",
         title: "Check memory points at task close",
-        description: "Check each point for duplicates, conflicts, or credentials before saving. Read-only, with suggested next calls.",
+        description: "Check each point for duplicates, conflicts, or credentials before saving. Shows up to two related notes to compare. Read-only, with suggested next calls.",
         inputSchema: MCPToolCatalog.object(properties: [
             "points": .object([
                 "type": .string("array"), "minItems": .int(1), "maxItems": .int(12),

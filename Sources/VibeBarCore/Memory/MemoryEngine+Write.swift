@@ -300,24 +300,35 @@ extension MemoryEngine {
         var entries: [MemoryWrapupEntry] = []
         for (offset, text) in points.enumerated() {
             let request = MemorySaveRequest(text: text, project: project, scope: scope, cwd: cwd)
-            let entry: MemoryWrapupEntry
+            let point = offset + 1
             if Self.credentialFinding(request, text: text) != nil {
-                entry = MemoryWrapupEntry(point: offset + 1, outcome: .credential)
+                entries.append(MemoryWrapupEntry(point: point, outcome: .credential))
+                continue
+            }
+            let attribution = try await attributeDomain(request, text: text, judge: judge).get()
+            if crossDomainLink(in: [text], destination: attribution.domain) != nil {
+                throw MemoryVaultWriteError("Point \(point) links outside the selected domain.")
+            }
+            let classification = await Self.classifySave(request, text: text, judge: judge)
+            let noteScope = Self.saveScope(request, classification: classification, attribution: attribution)
+            let relations = await saveRelations(text, scope: noteScope.raw, domain: attribution.domain, judge: judge)
+
+            // Search across projects so a general preference can match a
+            // point learned while working in a project. Stay inside any
+            // explicit scope or cwd-attributed domain, as memory.search does.
+            let (ranking, eligible) = await searchRanking(
+                .init(query: text, scope: attribution.domain ?? attribution.frontMatterScope?.raw, onlyNamedDomains: true),
+                legacyNameFallback: false, allowModels: false
+            )
+            let matches = eligible.lazy.filter { Self.isStrongQueryMatch(ranking.coverage[$0.path]) }.prefix(2)
+            let related = Array(matches.map { MemoryWrapupEntry.Related(id: $0.id, title: $0.title) })
+            let entry: MemoryWrapupEntry
+            if let same = relations.first(where: { $0.relation == .same })?.record {
+                entry = MemoryWrapupEntry(point: point, outcome: .alreadyKnown, id: same.handle, title: same.title, related: related)
+            } else if let conflict = relations.first(where: { $0.relation == .contradicts })?.record {
+                entry = MemoryWrapupEntry(point: point, outcome: .conflict, id: conflict.handle, related: related)
             } else {
-                let attribution = try await attributeDomain(request, text: text, judge: judge).get()
-                if crossDomainLink(in: [text], destination: attribution.domain) != nil {
-                    throw MemoryVaultWriteError("Point \(offset + 1) links outside the selected domain.")
-                }
-                let classification = await Self.classifySave(request, text: text, judge: judge)
-                let noteScope = Self.saveScope(request, classification: classification, attribution: attribution)
-                let relations = await saveRelations(text, scope: noteScope.raw, domain: attribution.domain, judge: judge)
-                if let same = relations.first(where: { $0.relation == .same })?.record {
-                    entry = MemoryWrapupEntry(point: offset + 1, outcome: .alreadyKnown, id: same.handle, title: same.title)
-                } else if let conflict = relations.first(where: { $0.relation == .contradicts })?.record {
-                    entry = MemoryWrapupEntry(point: offset + 1, outcome: .conflict, id: conflict.handle)
-                } else {
-                    entry = MemoryWrapupEntry(point: offset + 1, outcome: .new)
-                }
+                entry = MemoryWrapupEntry(point: point, outcome: related.isEmpty ? .new : .possiblyKnown, related: related)
             }
             entries.append(entry)
         }

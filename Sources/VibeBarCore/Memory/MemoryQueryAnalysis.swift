@@ -16,9 +16,13 @@ struct MemoryQueryTerm: Hashable, Sendable {
 
     var isFallback = false
 
+    var isThreeHanWhole: Bool {
+        isCJK && !isPiece && text.count == 3 && text.allSatisfy(MemoryQueryAnalyzer.isHan)
+    }
+
     var fallbackBigrams: [Self] {
+        guard isThreeHanWhole else { return [] }
         let characters = Array(text)
-        guard characters.count == 3, characters.allSatisfy(MemoryQueryAnalyzer.isHan) else { return [] }
         return (0...1).map {
             Self(text: String(characters[$0...$0 + 1]), concept: concept, position: $0,
                  isCJK: true, isPiece: true, isFallback: true)
@@ -578,6 +582,10 @@ enum MemoryQueryAnalyzer {
         for term in analysis.terms where matched.contains(term.text) { byConcept[term.concept, default: []].append(term) }
         for concept in byConcept.keys.sorted() {
             let terms = byConcept[concept]!.sorted { $0.position < $1.position }
+            if let whole = terms.first(where: \.isThreeHanWhole) {
+                out.append(whole.text)
+                continue
+            }
             if !terms[0].isCJK || !terms[0].isPiece {
                 out += terms.map(\.text)
                 continue

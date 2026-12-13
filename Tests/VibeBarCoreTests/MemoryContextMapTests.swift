@@ -4,12 +4,18 @@ import XCTest
 final class MemoryContextMapTests: XCTestCase {
     private typealias V = MemoryTestVault
 
-    func testMissingThreeHanConceptUsesBigramsButExactHitDisablesFallback() async throws {
+    func testThreeHanPiecesRetrieveTitleEvenWhenTheWholeAppearsInAnUnrelatedBody() async throws {
         let vault = try V()
         try vault.write("notes/workflow.md", V.note(
-            id: V.ulid(1), title: "消息操作手册", body: "消息通过统一入口处理。"
+            id: V.ulid(1), title: "IM 操作手册，优先用 CLI，MCP 兜底", body: "先加载对应技能。"
         ))
-        for offset in 2...25 {
+        try vault.write("notes/whole.md", V.note(
+            id: V.ulid(2), title: "仪表设置", body: "该操作用于调校温度传感器。"
+        ))
+        try vault.write("notes/noise-piece.md", V.note(
+            id: V.ulid(3), title: "天气预报", body: "暖空气具有保温作用。"
+        ))
+        for offset in 4...26 {
             try vault.write("notes/noise-\(offset).md", V.note(
                 id: V.ulid(offset), title: "通讯速记 \(offset)", body: "IM CLI MCP"
             ))
@@ -17,15 +23,19 @@ final class MemoryContextMapTests: XCTestCase {
         let engine = try vault.engine()
         await engine.reconcile()
         let query = MemorySearchRequest(query: "IM 操作用 CLI 还是 MCP")
-        let first = await engine.searchForTool(query, client: "fixture")
-        XCTAssertEqual(first.items.first?.id, V.ulid(1))
-        XCTAssertTrue(first.items.first?.matched.contains("操作") ?? false)
+        let result = await engine.searchForTool(query, client: "fixture")
+        XCTAssertEqual(result.items.first?.id, V.ulid(1))
+        XCTAssertTrue(result.items.first?.matched.contains("操作") ?? false)
+        XCTAssertFalse(result.items.contains { $0.id == V.ulid(3) })
 
-        try vault.write("notes/whole.md", V.note(id: V.ulid(30), title: "交互操作用法", body: "消息交互另有说明。"))
-        await engine.reconcile()
-        let after = await engine.searchForTool(query, client: "fixture")
-        XCTAssertEqual(after.items.first?.id, V.ulid(30))
-        XCTAssertFalse(after.items.contains { $0.id == V.ulid(1) })
+        let (ranking, _) = await engine.searchRanking(query)
+        let concept = try XCTUnwrap(ranking.statistics.terms.first { $0.text == "操作用" }?.concept)
+        XCTAssertEqual(Set(ranking.statistics.conceptTerms[concept, default: []].map(\.text)), ["操作用", "操作", "作用"])
+        let title = try XCTUnwrap(ranking.coverage["notes/workflow.md"])
+        XCTAssertEqual(title.matchedConcepts, 3, "操作 contributes one concept beside CLI and MCP")
+        let whole = try XCTUnwrap(ranking.coverage["notes/whole.md"])
+        XCTAssertEqual(whole.matchedTerms, ["操作用"])
+        XCTAssertEqual(whole.matchedConcepts, 1, "the whole and its pieces do not stack")
     }
 
     func testNamePhrasesKeepFillersAndWorkInBothDirections() async throws {
@@ -92,8 +102,8 @@ final class MemoryContextMapTests: XCTestCase {
         await engine.reconcile()
 
         let context = await engine.context(cwd: "/Users/example/projects/orbit", task: "帮我出一个文档吧")
-        XCTAssertEqual(context.relatedHubs.map(\.id), [V.ulid(2), V.ulid(3), V.ulid(4)])
-        XCTAssertEqual(context.relatedSkills, ["Orbital helper", "Document helper"])
+        XCTAssertEqual(context.relatedHubs.map(\.id), [V.ulid(3), V.ulid(4), V.ulid(2)])
+        XCTAssertEqual(context.relatedSkills, ["Document helper", "Orbital helper"])
         let rendered = MemoryFormatting.text(context)
         XCTAssertTrue(rendered.contains("- Delivery guide · 出一个文档 · id \(V.ulid(2))"), rendered)
         XCTAssertFalse(rendered.contains("Hidden entry"), rendered)
@@ -106,4 +116,46 @@ final class MemoryContextMapTests: XCTestCase {
         let empty = await engine.context(cwd: nil, task: nil)
         XCTAssertFalse(MemoryFormatting.text(empty).contains("## Related"))
     }
+    func testContextPrefersLinkedHubsAndSkillsWithSpecificTaskConcepts() async throws {
+        let vault = try V()
+        for (index, slug, title) in [
+            (1, "orbit-bot", "Orbit Bot"), (2, "carrier", "Carrier directory"), (3, "relay", "Relay handbook"),
+            (4, "provider", "DMIT guide"), (5, "mail", "邮箱转发"), (6, "short", "HK 01"),
+            (7, "combined", "HK 转发"), (8, "chat", "消息转发")
+        ] {
+            try vault.write("hubs/\(slug).md", V.note(id: V.ulid(index), title: title, kind: "hub", body: "Details."))
+        }
+        try vault.write("notes/orbit.md", V.note(
+            id: V.ulid(9), title: "Carriers", scope: "project:orbit-bot", entities: ["orbit-bot", "relay", "carrier"],
+            body: "Ordinary project note."
+        ))
+        try vault.write("notes/orbit-relay.md", V.note(
+            id: V.ulid(10), title: "Routers", entities: ["orbit-bot", "relay"], body: "Another project note."
+        ))
+        for index in 11...31 {
+            try vault.write("notes/common-\(index).md", V.note(
+                id: V.ulid(index), title: "Fixture \(index)", body: "这里只记录转发。"
+            ))
+        }
+        let skills = vault.base.appendingPathComponent("Home/.agents/skills")
+        for (name, description) in [
+            ("orbit-bot-maintainer", "Manage a project."),
+            ("other-bot-maintainer", "Check messages."),
+            ("orbit-helper", "Tools for the project."),
+            ("mail-forwarder", "邮箱转发。"),
+            ("dmit-auditor", "Check routes."),
+            ("relay-maintainer", "处理节点的 DMIT 转发规则。")
+        ] {
+            let directory = skills.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Data("---\nname: \(name)\ndescription: \(description)\n---\n".utf8)
+                .write(to: directory.appendingPathComponent("SKILL.md"))
+        }
+        let engine = try vault.engine()
+        await engine.reconcile()
+        let context = await engine.context(cwd: "/Users/example/projects/orbit-bot", task: "给乌拉圭节点配 DMIT HK 转发")
+        XCTAssertEqual(context.relatedHubs.map(\.id), [3, 2, 4, 7].map(V.ulid))
+        XCTAssertEqual(context.relatedSkills, ["relay-maintainer", "dmit-auditor", "orbit-bot-maintainer"])
+    }
+
 }

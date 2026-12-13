@@ -152,6 +152,14 @@ final class MemoryMCPSurfaceTests: XCTestCase {
         try vault.write("company/notes/routing.md", V.note(
             id: V.ulid(2), title: "Private routing", scope: "project:orbit", body: "Relay routing is disabled."
         ))
+        try vault.write("notes/document-preference.md", V.note(
+            id: V.ulid(3), title: "默认创建在线文档并放到个人文档库", kind: "preference",
+            body: "遇到交付文档的请求，先建在线版本，保存到自己的文档库。"
+        ))
+        try vault.write("company/notes/document-preference.md", V.note(
+            id: V.ulid(4), title: "请默认创建在线文档，放到个人文档库", kind: "preference",
+            body: "Company-only fixture."
+        ))
         // A configured judge that calls everything a conflict must not be
         // used by this read-only, local preflight.
         let engine = try vault.engine(judge: ScriptedJudge(relation: .contradicts))
@@ -178,14 +186,15 @@ final class MemoryMCPSurfaceTests: XCTestCase {
                 .string("Relay routing is enabled."),
                 .string("The glossary describes local typography."),
                 .string("Relay routing is disabled."),
-                .string(syntheticCredential)
+                .string(syntheticCredential),
+                .string("请默认创建在线文档，放到个人文档库")
             ]),
             "project": .string("orbit"),
             "format": .string("json")
         ])
         XCTAssertFalse(T.isError(response), text(response))
         let entries = try XCTUnwrap(T.structured(response)["entries"]?.arrayValue)
-        XCTAssertEqual(entries.compactMap { $0["outcome"]?.stringValue }, ["already-known", "new", "conflict", "credential"])
+        XCTAssertEqual(entries.compactMap { $0["outcome"]?.stringValue }, ["already-known", "new", "conflict", "credential", "possibly-known"])
         XCTAssertEqual(entries[0]["id"]?.stringValue, V.ulid(1))
         XCTAssertEqual(entries[0]["title"]?.stringValue, "Relay routing")
         XCTAssertEqual(entries[1]["next"]?.stringValue, "memory.save")
@@ -193,6 +202,19 @@ final class MemoryMCPSurfaceTests: XCTestCase {
         XCTAssertTrue(entries[2]["next"]?.stringValue?.hasPrefix("memory.supersede " + V.ulid(1)) ?? false)
         XCTAssertFalse(text(response).contains(syntheticCredential))
         XCTAssertFalse(text(response).contains("Private routing"))
+
+        XCTAssertEqual(entries[3]["related"]?.arrayValue, [])
+        let related = try XCTUnwrap(entries[4]["related"]?.arrayValue)
+        XCTAssertEqual(related.compactMap { $0["id"]?.stringValue }, [V.ulid(3)])
+        XCTAssertEqual(related.first?["title"]?.stringValue, "默认创建在线文档并放到个人文档库")
+        let compare = try await call(server, "memory.wrapup", [
+            "points": .array([.string("请默认创建在线文档，放到个人文档库")]),
+            "project": .string("orbit")
+        ])
+        XCTAssertTrue(text(compare).contains("Possibly already recorded"), text(compare))
+        XCTAssertTrue(text(compare).contains("memory.read"), text(compare))
+        XCTAssertTrue(text(compare).contains("memory.supersede"), text(compare))
+        XCTAssertTrue(text(compare).contains(V.ulid(3)), text(compare))
 
         let company = try await call(server, "memory.wrapup", [
             "points": .array([.string("Relay routing is disabled.")]),
