@@ -55,7 +55,7 @@ final class MemoryMigrationPrereqTests: XCTestCase {
         for _ in 0..<MemoryLifecyclePolicy.runbookSkillProposalHits { await engine.recordHits([V.ulid(108)]) }
         await engine.updateState { $0.pendingWrites.append("archive/interrupted.md") }
 
-        let review = await engine.review(limit: 200, includeWeaklyLinked: true)
+        let review = await engine.review(limit: 200, includeWeaklyLinked: true, includeMissingAliases: true)
         XCTAssertTrue(review.entries.isEmpty, review.entries.map { "\($0.category) \($0.path)" }.joined(separator: "; "))
         XCTAssertTrue(review.counts.isEmpty, "\(review.counts)")
         XCTAssertEqual(review.omitted, 0)
@@ -85,7 +85,7 @@ final class MemoryMigrationPrereqTests: XCTestCase {
         let engine = try await ready(vault)
         for _ in 0..<MemoryLifecyclePolicy.runbookSkillProposalHits { await engine.recordHits([V.ulid(108)]) }
         await engine.updateState { $0.pendingWrites.append("archive/interrupted.md") }
-        let review = await engine.review(limit: 200, includeWeaklyLinked: true)
+        let review = await engine.review(limit: 200, includeWeaklyLinked: true, includeMissingAliases: true)
         for category in MemoryReviewEntry.Category.allCases where category != .queryMiss {
             XCTAssertNotNil(review.counts[category.rawValue], "\(category) is not filled: \(review.counts)")
         }

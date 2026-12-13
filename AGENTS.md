@@ -796,7 +796,7 @@ the attribution table; the default output of every other bucket is unchanged.
 **Tools.** `quota.get`, `quota.refresh`, `usage.summary`, `usage.trend`,
 `usage.requests`, `cost.snapshot`, `cost.history`, `sessions.search`,
 `sessions.list`, `sessions.transcript`, `status.get`, `pricing.effective`,
-`skills.install`, the eight `memory.*` tools (below), plus the
+`skills.install`, the memory tools (below), plus the
 `vibebar://naming-spec` and `vibebar://tools` resources. The naming-spec
 resource is **generated** from `ProviderHierarchyCatalog`, `ToolType` and
 `HarnessCatalog` — never transcribe § 7.1 into it by hand, because a stale
@@ -833,7 +833,7 @@ user config entry changes. A new tool must keep `mcp_vibebar_<underscore
 name>` within 64 characters — the test checks it.
 
 **The memory tools are their own surface.** `memory.context`,
-`memory.search`, `memory.read`, `memory.review` (read) and `memory.save`,
+`memory.search`, `memory.read`, `memory.review`, `memory.wrapup` (read) and `memory.save`,
 `memory.verify`, `memory.supersede`, `memory.forget`, `memory.rehome`, `memory.tag` (write) live in
 `Sources/VibeBarCore/Memory/MemoryMCPSurface.swift`, not in
 `MCPToolCatalog`: `MCPServer.memory` is set by `MCPController` when the app

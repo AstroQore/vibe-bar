@@ -14,6 +14,17 @@ struct MemoryQueryTerm: Hashable, Sendable {
     /// of a hyphenated word: kept after whole words when terms are capped.
     let isPiece: Bool
 
+    var isFallback = false
+
+    var fallbackBigrams: [Self] {
+        let characters = Array(text)
+        guard characters.count == 3, characters.allSatisfy(MemoryQueryAnalyzer.isHan) else { return [] }
+        return (0...1).map {
+            Self(text: String(characters[$0...$0 + 1]), concept: concept, position: $0,
+                 isCJK: true, isPiece: true, isFallback: true)
+        }
+    }
+
     /// A CJK term of three or more characters goes through the trigram
     /// index (substring). Every other term goes through the word/bigram
     /// index: a two-character CJK term as a bigram, a Latin term as words —
@@ -145,6 +156,14 @@ enum MemoryQueryAnalyzer {
         return isCJK(scalar: scalar.value)
     }
 
+    static func isHan(_ character: Character) -> Bool {
+        guard let value = character.unicodeScalars.first?.value else { return false }
+        return switch value {
+        case 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xF900...0xFAFF, 0x20000...0x2EE5F, 0x30000...0x323AF: true
+        default: false
+        }
+    }
+
     static func isCJK(scalar value: UInt32) -> Bool {
         switch value {
         case 0x4E00...0x9FFF, 0x3400...0x4DBF, 0x20000...0x2A6DF, 0x2A700...0x2EBEF, 0xF900...0xFAFF,
@@ -218,6 +237,46 @@ enum MemoryQueryAnalyzer {
             terms = terms.filter { kept.contains($0.text) }
         }
         return MemoryQueryAnalysis(terms: terms, concepts: concepts, conceptSizes: sizes)
+    }
+
+    static func compactName(_ text: String) -> String {
+        text.precomposedStringWithCanonicalMapping.lowercased().filter { !$0.isWhitespace && !$0.isPunctuation }
+    }
+
+    static func namePhrases(_ query: String) -> Set<String> {
+        let runs = query.lowercased().split(whereSeparator: { !isHan($0) }).map(String.init)
+        return Set(([compactName(query)] + runs).filter(isNamePhrase))
+    }
+
+    static func isNamePhrase(_ text: String) -> Bool {
+        let count = text.count
+        return count >= 4 || (count == 3 && text.allSatisfy(isHan))
+    }
+
+    /// Encode exact trigrams as word tokens, including composed Unicode
+    /// characters, without changing the word index's tokenizer.
+    static func nameTrigramTokens(_ text: String) -> Set<String> {
+        guard isNamePhrase(text) else { return [] }
+        let chars = Array(text)
+        return Set((0...(chars.count - 3)).map { offset in
+            String(chars[offset...offset + 2]).utf8.map { String(Int($0) + 256, radix: 16) }.joined()
+        })
+    }
+
+    static func matchedNamePhrase(in names: [String], phrases: Set<String>) -> String? {
+        var best: String?
+        for name in names {
+            let compact = compactName(name)
+            guard isNamePhrase(compact) else { continue }
+            for phrase in phrases {
+                let matched: String
+                if compact.contains(phrase) { matched = phrase }
+                else if phrase.contains(compact) { matched = compact }
+                else { continue }
+                if (matched.count, matched) > (best?.count ?? 0, best ?? "") { best = matched }
+            }
+        }
+        return best
     }
 
     private struct Token {

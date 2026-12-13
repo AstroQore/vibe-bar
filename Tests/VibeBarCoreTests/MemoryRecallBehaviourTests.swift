@@ -64,7 +64,7 @@ final class MemoryRecallBehaviourTests: XCTestCase {
     func testContextSaysSoWhenNothingPassesTheFloor() async throws {
         let vault = try MemoryRecallSuiteTests.buildVault()
         let engine = try await ready(vault)
-        let result = await engine.context(cwd: MemoryRecallSuiteTests.scratchCwd, task: "codex 的周报模板")
+        let result = await engine.context(cwd: MemoryRecallSuiteTests.scratchCwd, task: "keeps 的周报模板")
         XCTAssertNil(result.project, "a parent folder named like a hub is not the project")
         XCTAssertFalse(result.sections.contains { $0.title == "Relevant to the task" || $0.title == "Open workstreams" })
         let notice = try XCTUnwrap(result.notice)

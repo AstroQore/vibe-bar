@@ -94,6 +94,7 @@ public enum MemoryRetrievalOptions {
     /// Where a term matched: the note's names (title, tags, aliases, entity
     /// links, a hub's slug), a heading, or the body.
     static let titleWeight = 3.0
+    static let fallbackWeight = 0.6
     static let headingWeight = 2.0
     static let bodyWeight = 1.0
     /// Notes whose coverage is measured exactly per request: the best by a
@@ -193,7 +194,9 @@ struct MemoryTermCoverage: Sendable, Equatable {
     /// The matched terms as the answer names them.
     var matched: [String] = []
 
-    var anyInformative: Bool { informativeConcepts > 0 }
+    var namePhrase: String?
+
+    var anyInformative: Bool { informativeConcepts > 0 || namePhrase != nil }
 
     /// The relevance floor's term test (§ 6): two informative concepts (one
     /// when the query has only one) covering a fifth of the query, or one
@@ -201,6 +204,7 @@ struct MemoryTermCoverage: Sendable, Equatable {
     /// whose informative matches are all in its body must also match more
     /// than half the concepts the query names (`bodyOnlyRequiredConcepts`).
     var isRelevant: Bool {
+        if namePhrase != nil { return true }
         guard informativeConcepts >= 1 else { return false }
         if !anchoredInformative, matchedConcepts < bodyOnlyRequiredConcepts { return false }
         if informativeConcepts >= requiredConcepts { return fraction >= MemoryRetrievalOptions.minimumCoverage }
@@ -329,7 +333,7 @@ extension MemoryEngine {
         var kept: [MemorySearchItem] = []
         for item in relevant {
             let titledHub = keepTitledHubs && item.flags.contains("hub") && (ranking.coverage[item.path]?.strongInformative ?? false)
-            guard item.score >= top * relative || titledHub else { continue }
+            guard item.score >= top * relative || titledHub || ranking.coverage[item.path]?.namePhrase != nil else { continue }
             if !notes.contains(item.path) {
                 guard notes.count < limit else { continue }
                 notes.insert(item.path)
@@ -377,10 +381,24 @@ extension MemoryEngine {
             ? Int(Double(corpus) * MemoryRetrievalOptions.commonTermShare) + 1 : nil
         var found: [(term: MemoryQueryTerm, all: Set<String>, title: Set<String>)] = []
         var saturated = Set<String>()
-        for term in analysis.terms {
+        func collect(_ term: MemoryQueryTerm) -> Bool {
             let matched = index.notesMatching(term: term, classes: classes, statuses: statuses, kind: nil, cap: cap)
             if matched.common { saturated.insert(term.text) }
-            if !matched.all.isEmpty || matched.common { found.append((term, matched.all, matched.inTitle)) }
+            guard !matched.all.isEmpty || matched.common else { return false }
+            found.append((term, matched.all, matched.inTitle))
+            return true
+        }
+        var claimed = Set(analysis.terms.map(\.text))
+        for term in analysis.terms {
+            guard !collect(term) else { continue }
+            // Consult the whole index before replacing a three-Han segment,
+            // even when the current warm/cold pass does not contain it.
+            let fallback = term.fallbackBigrams
+            guard !fallback.isEmpty,
+                  index.notesMatching(term: term, classes: [.normal, .segregated, .cold, .system],
+                                      statuses: Set(MemoryNoteStatus.allCases), kind: nil, cap: 1).all.isEmpty
+            else { continue }
+            for piece in fallback where claimed.insert(piece.text).inserted { _ = collect(piece) }
         }
         // Whole words before pieces, then the rarest; the query's order
         // breaks ties and is kept for the answer.
@@ -417,8 +435,12 @@ extension MemoryEngine {
             sum + entry.value.reduce(0.0) { $0 + (idf[$1.text] ?? 0) } / Double(entry.value.count)
                 * analysis.size(ofConcept: entry.key)
         }
+        let displayed = MemoryQueryAnalysis(
+            terms: analysis.terms + found.map(\.term).filter(\.isFallback),
+            concepts: analysis.concepts, conceptSizes: analysis.conceptSizes
+        )
         var statistics = MemoryTermStatistics(
-            analysis: analysis, terms: found.map(\.term), idf: idf, common: common, notes: notes,
+            analysis: displayed, terms: found.map(\.term), idf: idf, common: common, notes: notes,
             titleNotes: titleNotes, conceptTerms: conceptTerms, totalWeight: totalWeight
         )
         let absentConcepts = Set(analysis.terms.map(\.concept)).subtracting(foundConcepts)
@@ -440,6 +462,12 @@ extension MemoryEngine {
     static func searchNames(_ record: MemoryNoteRecord) -> String {
         ([record.title] + record.tags + record.aliases + record.entityKeys + (record.isHub ? [record.basename] : []))
             .joined(separator: "\n").lowercased()
+    }
+
+    static func namePhrase(in record: MemoryNoteRecord, phrases: Set<String>) -> String? {
+        MemoryQueryAnalyzer.matchedNamePhrase(
+            in: [record.title] + record.aliases + (record.isHub ? [record.basename] : []), phrases: phrases
+        )
     }
 
     /// The last part of a chunk's heading breadcrumb (`A › B › C` → `C`).
@@ -597,7 +625,8 @@ extension MemoryEngine {
             let idf = statistics.idf[term.text] ?? 0
             matched.append(term.text)
             allPositions.append(term.position)
-            weighted += idf * hit.weight
+            let weight = term.isFallback ? MemoryRetrievalOptions.fallbackWeight : 1
+            weighted += idf * hit.weight * weight
             plain += idf
             if hit.inNames || !statistics.common.contains(term.text) { namedPositions.append(term.position) }
             if !statistics.common.contains(term.text) {
@@ -700,21 +729,25 @@ extension MemoryEngine {
         var coverage: [String: MemoryTermCoverage] = [:]
         let statistics = termStatistics(MemoryQueryAnalyzer.analyze(request.query), classes: classes, statuses: statuses)
 
-        // 1. Lexical: every note holding a kept term, estimated from the
-        //    term sets (names ×3, elsewhere ×1), then the best `wanted`
-        //    eligible ones measured exactly. Eligibility is decided before
-        //    the cap, so ineligible notes never hide eligible ones.
-        if !statistics.isEmpty {
-            // Candidates come from the request's own filters, applied in SQL
-            // before any limit; the statistics' sets are corpus-wide and, for
-            // a common term, capped (they only give its idf).
-            let filter = MemoryCandidateFilter(
-                classes: classes, statuses: statuses, kind: request.kind?.rawValue,
-                onlyDomain: scopeFilter.onlyDomain, excludedDomains: scopeFilter.excludedDomains,
-                restrictDomains: request.onlyNamedDomains && scopeFilter.onlyDomain == nil,
-                allowedDomain: request.allowedDomain, frontMatterScope: scopeFilter.frontMatterScope,
-                projectSlug: projectSlug
-            )
+        let filter = MemoryCandidateFilter(
+            classes: classes, statuses: statuses, kind: request.kind?.rawValue,
+            onlyDomain: scopeFilter.onlyDomain, excludedDomains: scopeFilter.excludedDomains,
+            restrictDomains: request.onlyNamedDomains && scopeFilter.onlyDomain == nil,
+            allowedDomain: request.allowedDomain, frontMatterScope: scopeFilter.frontMatterScope,
+            projectSlug: projectSlug
+        )
+        let phraseQueries = MemoryQueryAnalyzer.namePhrases(request.query)
+        let phraseQueryLength = max(1, phraseQueries.map(\.count).max() ?? 0)
+        var nameHits: [String: String] = [:]
+        for path in index.namePhrasePaths(phraseQueries, filter: filter) {
+            guard let found = record(path), passes(found),
+                  let phrase = Self.namePhrase(in: found, phrases: phraseQueries) else { continue }
+            nameHits[path] = phrase
+        }
+
+        // Candidates are filtered before the measurement cap. Verified name
+        // phrases enter first, including when token analysis kept no terms.
+        if !statistics.isEmpty || !nameHits.isEmpty {
             func candidateSets(_ term: MemoryQueryTerm) -> (all: Set<String>, inTitle: Set<String>) {
                 let common = statistics.common.contains(term.text)
                 if !common, !filter.narrowsBeyondDomains {
@@ -731,7 +764,8 @@ extension MemoryEngine {
             func add(_ term: MemoryQueryTerm, _ sets: (all: Set<String>, inTitle: Set<String>), only: Set<String>? = nil) {
                 let share = (statistics.idf[term.text] ?? 0) / Double(max(1, statistics.conceptTerms[term.concept]?.count ?? 1))
                 for path in sets.all where only?.contains(path) ?? true {
-                    estimate[path, default: 0] += share * (sets.inTitle.contains(path) ? MemoryRetrievalOptions.titleWeight : 1)
+                    let weight = term.isFallback ? MemoryRetrievalOptions.fallbackWeight : 1
+                    estimate[path, default: 0] += share * weight * (sets.inTitle.contains(path) ? MemoryRetrievalOptions.titleWeight : 1)
                         * (Self.looksLikeHub(path) ? 2 : 1)
                 }
             }
@@ -748,16 +782,28 @@ extension MemoryEngine {
                     add(term, (statistics.notes[term.text] ?? [], statistics.titleNotes[term.text] ?? []), only: informativePaths)
                 }
             }
-            let pool = estimate
-            let ordered = pool.sorted { ($0.value, $1.key) > ($1.value, $0.key) }
+            let phraseOrder = nameHits.keys.sorted {
+                (nameHits[$0]?.count ?? 0, estimate[$0] ?? 0, $1) > (nameHits[$1]?.count ?? 0, estimate[$1] ?? 0, $0)
+            }
+            let lexicalOrder = estimate.filter { nameHits[$0.key] == nil }
+                .sorted { ($0.value, $1.key) > ($1.value, $0.key) }.map(\.key)
             var measured = 0
-            for (path, _) in ordered {
+            for path in phraseOrder + lexicalOrder {
                 guard measured < wanted else { break }
                 guard let found = record(path), passes(found) else { continue }
                 let chunks = index.chunks(path: path)
-                let measuredCoverage = self.coverage(of: found, chunks: chunks, statistics: statistics)
+                var measuredCoverage = self.coverage(of: found, chunks: chunks, statistics: statistics)
+                if let phrase = nameHits[path] {
+                    measuredCoverage.namePhrase = phrase
+                    measuredCoverage.strongInformative = true
+                    let share = Double(phrase.count) / Double(phraseQueryLength)
+                    measuredCoverage.score += max(1, statistics.totalWeight * share) * MemoryRetrievalOptions.titleWeight
+                    if measuredCoverage.matched.isEmpty || phrase.allSatisfy(MemoryQueryAnalyzer.isHan) {
+                        if !measuredCoverage.matched.contains(phrase) { measuredCoverage.matched.insert(phrase, at: 0) }
+                    }
+                }
                 // A substring hit that is no word start (`dot` in `anecdote`).
-                guard !measuredCoverage.matchedTerms.isEmpty else { continue }
+                guard !measuredCoverage.matchedTerms.isEmpty || measuredCoverage.namePhrase != nil else { continue }
                 measured += 1
                 coverage[path] = measuredCoverage
                 let shown = bestChunks(
@@ -918,14 +964,14 @@ extension MemoryEngine {
     }
 
     /// Lexical hits in rank order, a page at a time, until `enough()` says
-    /// the caller has what it needs or the ranking runs out. Status and kind
-    /// filter in SQL; the caller's `visit` applies everything else, so no
-    /// filter acts after a cap. At most `maxPages` pages are read.
+    /// the caller has what it needs. Scope, domain and status filter in SQL
+    /// before the limit. The caller's visitor deduplicates overlapping hits.
     func pagedLexical(
         query: String,
         classes: Set<MemoryFolderClass>,
         statuses: Set<MemoryNoteStatus>,
-        kind: String? = nil,
+        scope: String,
+        domain: String?,
         pageSize: Int,
         maxPages: Int = 50,
         enough: () -> Bool,
@@ -934,7 +980,7 @@ extension MemoryEngine {
         let size = max(pageSize, 16)
         for page in 0..<maxPages {
             let hits = index.lexical(
-                query: query, classes: classes, statuses: statuses, kind: kind, limit: size, offset: page * size
+                query: query, classes: classes, statuses: statuses, scope: scope, domain: domain, limit: size, offset: page * size
             )
             for hit in hits {
                 visit(hit)
@@ -1059,7 +1105,9 @@ extension MemoryEngine {
         let slug = hub?.basename.lowercased()
         var shown = Set<String>()
         var omitted = 0
-        var remaining = maxChars
+        let map = contextMap(hub: hub, task: task ?? "", maxChars: min(600, maxChars / 5))
+        let sectionBudget = maxChars - map.cost
+        var remaining = sectionBudget
         var sections: [MemoryContextSection] = []
         var notices: [String] = []
         if requested < maxChars {
@@ -1074,7 +1122,7 @@ extension MemoryEngine {
                 ?? MemoryChunk(ordinal: 0, heading: "", text: record.title)
         }
         func addSection(_ title: String, _ items: [MemorySearchItem], share: Double, limit: Int = 8) {
-            let cap = min(remaining, max(0, Int(Double(maxChars) * share)))
+            let cap = min(remaining, max(0, Int(Double(sectionBudget) * share)))
             let fresh = items.filter { !shown.contains($0.path) }
             let fitted = contextBudget(fresh, limit: limit, maxChars: cap)
             omitted += fitted.omitted
@@ -1098,7 +1146,8 @@ extension MemoryEngine {
                 onlyNamedDomains: true, allowedDomain: projectDomain
             )
             let ranking = await rankedRetrieval(
-                request, appendSecondChunk: false, measuredNotes: MemoryRetrievalOptions.contextMeasuredNotes
+                request, appendSecondChunk: false, measuredNotes: MemoryRetrievalOptions.contextMeasuredNotes,
+                legacyNameFallback: false
             )
             taskTerms = ranking.statistics.shown
             taskRecords = ranking.records
@@ -1108,7 +1157,8 @@ extension MemoryEngine {
             var coverage = ranking.coverage
             if relevant.count < MemoryRetrievalOptions.coldContextBelow {
                 let cold = Self.withoutCopies(await rankedRetrieval(
-                    request, classes: [.cold], appendSecondChunk: false, measuredNotes: MemoryRetrievalOptions.contextMeasuredNotes
+                    request, classes: [.cold], appendSecondChunk: false,
+                    measuredNotes: MemoryRetrievalOptions.contextMeasuredNotes, legacyNameFallback: false
                 ), of: ranking)
                 taskRecords.merge(cold.records) { first, _ in first }
                 coverage.merge(cold.coverage) { first, _ in first }
@@ -1131,7 +1181,7 @@ extension MemoryEngine {
         // list only when there are no such notes to show (it lists the same
         // notes' titles).
         var preferences: [MemorySearchItem] = []
-        let preferenceCap = min(remaining, max(0, Int(Double(maxChars) * 0.35)))
+        let preferenceCap = min(remaining, max(0, Int(Double(sectionBudget) * 0.35)))
         var preferenceLeft = preferenceCap
         let preferenceNotes = all
             .filter {
@@ -1168,7 +1218,7 @@ extension MemoryEngine {
         // dropping it left the task section, led by other projects' hits,
         // as the only project context.
         if let hub {
-            let cap = min(remaining, max(0, Int(Double(maxChars) * 0.25)))
+            let cap = min(remaining, max(0, Int(Double(sectionBudget) * 0.25)))
             addSection("Project", [fittedHubItem(hub, maxChars: cap)], share: 0.25)
         }
 
@@ -1217,7 +1267,7 @@ extension MemoryEngine {
 
         recordHits(sections.flatMap(\.items).map(\.id))
         return MemoryContextResult(
-            project: hub?.basename, sections: sections, omitted: omitted,
+            project: hub?.basename, sections: sections, relatedHubs: map.hubs, relatedSkills: map.skills, omitted: omitted,
             notice: notices.isEmpty ? nil : notices.joined(separator: " ")
         )
     }

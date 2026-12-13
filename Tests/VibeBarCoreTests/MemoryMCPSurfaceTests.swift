@@ -24,7 +24,7 @@ final class MemoryMCPSurfaceTests: XCTestCase {
         for tool in MemoryMCPSurface.tools {
             XCTAssertLessThanOrEqual(tool.description.count, 500, tool.name)
         }
-        XCTAssertEqual(MemoryMCPSurface.toolNames.count, 10)
+        XCTAssertEqual(MemoryMCPSurface.toolNames.count, 11)
         XCTAssertTrue(MemoryMCPSurface.toolNames.isDisjoint(with: Set(MCPToolCatalog.all.map(\.name))))
     }
 
@@ -144,6 +144,130 @@ final class MemoryMCPSurfaceTests: XCTestCase {
         return try T.decode(await server.handle(line: line))
     }
 
+    func testWrapupUsesSaveRulesAndLeavesVaultAndIndexUnchanged() async throws {
+        let vault = try V()
+        try vault.write("notes/routing.md", V.note(
+            id: V.ulid(1), title: "Relay routing", scope: "project:orbit", body: "Relay routing is enabled."
+        ))
+        try vault.write("company/notes/routing.md", V.note(
+            id: V.ulid(2), title: "Private routing", scope: "project:orbit", body: "Relay routing is disabled."
+        ))
+        // A configured judge that calls everything a conflict must not be
+        // used by this read-only, local preflight.
+        let engine = try vault.engine(judge: ScriptedJudge(relation: .contradicts))
+        await engine.reconcile()
+        let box = Box()
+        box.availability = .ready(engine, MemoryMCPPolicy(allowWriteTools: false))
+        let server = server(box)
+        func snapshot(_ url: URL) throws -> [String: Data] {
+            var contents: [String: Data] = [:]
+            for path in try FileManager.default.subpathsOfDirectory(atPath: url.path) {
+                let file = url.appendingPathComponent(path)
+                if try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true,
+                   !path.hasSuffix("-shm") {
+                    contents[path] = try Data(contentsOf: file)
+                }
+            }
+            return contents
+        }
+        let beforeVault = try snapshot(vault.root)
+        let beforeIndex = try snapshot(vault.sidecar)
+        let syntheticCredential = "ghp_" + String(repeating: "X", count: 36)
+        let response = try await call(server, "memory.wrapup", [
+            "points": .array([
+                .string("Relay routing is enabled."),
+                .string("The glossary describes local typography."),
+                .string("Relay routing is disabled."),
+                .string(syntheticCredential)
+            ]),
+            "project": .string("orbit"),
+            "format": .string("json")
+        ])
+        XCTAssertFalse(T.isError(response), text(response))
+        let entries = try XCTUnwrap(T.structured(response)["entries"]?.arrayValue)
+        XCTAssertEqual(entries.compactMap { $0["outcome"]?.stringValue }, ["already-known", "new", "conflict", "credential"])
+        XCTAssertEqual(entries[0]["id"]?.stringValue, V.ulid(1))
+        XCTAssertEqual(entries[0]["title"]?.stringValue, "Relay routing")
+        XCTAssertEqual(entries[1]["next"]?.stringValue, "memory.save")
+        XCTAssertEqual(entries[2]["id"]?.stringValue, V.ulid(1))
+        XCTAssertTrue(entries[2]["next"]?.stringValue?.hasPrefix("memory.supersede " + V.ulid(1)) ?? false)
+        XCTAssertFalse(text(response).contains(syntheticCredential))
+        XCTAssertFalse(text(response).contains("Private routing"))
+
+        let company = try await call(server, "memory.wrapup", [
+            "points": .array([.string("Relay routing is disabled.")]),
+            "project": .string("orbit"), "scope": .string("company")
+        ])
+        XCTAssertTrue(text(company).contains("Private routing"), text(company))
+        for points in [[], Array(repeating: MCPJSON.string("a"), count: 13), [.string(String(repeating: "a", count: 401))]] {
+            let invalid = try await call(server, "memory.wrapup", ["points": .array(points), "project": .string("orbit")])
+            XCTAssertNotNil(invalid["error"])
+        }
+        let malformed: [MCPJSON] = [.string("point"), .array([.string("point"), .int(7)])]
+        for value in malformed {
+            let invalid = try await call(server, "memory.wrapup", ["points": value, "project": .string("orbit")])
+            XCTAssertNotNil(invalid["error"])
+        }
+        let missingProject = try await call(server, "memory.wrapup", ["points": .array([.string("point")])])
+        XCTAssertNotNil(missingProject["error"])
+        XCTAssertEqual(try snapshot(vault.root), beforeVault)
+        XCTAssertEqual(try snapshot(vault.sidecar), beforeIndex)
+    }
+
+    func testReviewMissingAliasesIsToolOnlyAndFollowsQueryMisses() async throws {
+        let vault = try V()
+        func note(
+            _ path: String, _ id: Int, _ kind: String, status: String = "active",
+            updated: String = "2026-11-01T09:00:00+08:00", aliases: Bool = false
+        ) throws {
+            let original = V.note(
+                id: V.ulid(id), title: "Fixture \(id)", kind: kind, status: status,
+                extra: aliases ? ["aliases: [Other name]"] : [], body: "Enough fixture content."
+            )
+            try vault.write(path, original.replacingOccurrences(
+                of: "updated: 2026-11-01T09:00:00+08:00", with: "updated: \(updated)"
+            ))
+        }
+        try note("hubs/example.md", 1, "hub")
+        try note("notes/older.md", 2, "runbook")
+        try note("notes/newer.md", 3, "runbook", updated: "2026-11-19T09:00:00+08:00")
+        try note("notes/capability.md", 4, "capability")
+        try note("notes/decision.md", 5, "decision")
+        try note("notes/preference.md", 6, "preference")
+        try note("notes/retired.md", 7, "runbook", status: "archived")
+        try note("notes/named.md", 8, "runbook", aliases: true)
+        try note("archive/notes/cold.md", 9, "hub")
+        try note("company/notes/private.md", 10, "runbook")
+        for id in 11...40 {
+            try note("notes/preference-\(id).md", id, "preference")
+        }
+        let engine = try vault.engine()
+        await engine.reconcile()
+        let queue = await engine.review(limit: 200)
+        XCTAssertNil(queue.counts["missing-alias"])
+        let box = Box()
+        box.availability = .ready(engine, MemoryMCPPolicy(allowWriteTools: false))
+        let server = server(box)
+        _ = try await call(server, "memory.search", ["query": .string("nonexistent marigold")])
+        let response = try await call(server, "memory.review", [
+            "scope": .string("-company"), "limit": .int(200), "format": .string("json")
+        ])
+        let output = try T.structured(response)
+        let entries = try XCTUnwrap(output["entries"]?.arrayValue)
+        let allCategories = entries.compactMap { $0["category"]?.stringValue }
+        let firstMissing = try XCTUnwrap(allCategories.firstIndex(of: "missing-alias"))
+        XCTAssertLessThan(try XCTUnwrap(allCategories.firstIndex(of: "query-miss")), firstMissing)
+        let missing = entries.filter { $0["category"]?.stringValue == "missing-alias" }.compactMap { $0["id"]?.stringValue }
+        XCTAssertEqual(missing.count, 30)
+        XCTAssertEqual(Array(missing.prefix(5)), [1, 3, 2, 4, 5].map(V.ulid))
+        XCTAssertTrue(Set(missing).isDisjoint(with: Set([7, 8, 9, 10].map(V.ulid))))
+        XCTAssertTrue(output["next"]?["missing-alias"]?.stringValue?.contains("memory.tag with addAliases") ?? false)
+        let company = try await call(server, "memory.review", ["scope": .string("company"), "format": .string("json")])
+        let companyEntries = try T.structured(company)["entries"]?.arrayValue ?? []
+        let companyMissing = companyEntries.filter { $0["category"]?.stringValue == "missing-alias" }
+        XCTAssertEqual(companyMissing.compactMap { $0["id"]?.stringValue }, [V.ulid(10)])
+    }
+
     func testSearchListsAllRanksBeforeOpeningLongNotes() async throws {
         let vault = try V()
         let titles = ["Orion beacon setup", "Orion beacon diagnostics", "Orion beacon inventory"]
@@ -218,7 +342,7 @@ final class MemoryMCPSurfaceTests: XCTestCase {
         let vault = try V()
         for i in 1...24 {
             try vault.write("notes/atlas-\(i).md", V.note(
-                id: V.ulid(i), title: "Atlas index \(i)", body: "Unrelated excerpt sentinel."
+                id: V.ulid(i), title: "Reference index \(i)", body: "Atlas. Unrelated excerpt sentinel."
             ))
         }
         let engine = try vault.engine()

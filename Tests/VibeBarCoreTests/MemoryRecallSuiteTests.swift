@@ -182,7 +182,7 @@ final class MemoryRecallSuiteTests: XCTestCase {
              forbidden: ["notes/2026/network-panel.md", "notes/2026/homelab-switches.md",
                          "company/notes/2026/company-memory.md"]),
         Case(name: "only a common word overlaps",
-             call: .context(cwd: scratchCwd, task: "codex 的周报模板"),
+             call: .context(cwd: scratchCwd, task: "keeps 的周报模板"),
              expected: [], forbidden: ["notes/2026/network-panel.md", "notes/2026/homelab-switches.md", "notes/2026/bank-login.md"]),
         Case(name: "two-character CJK terms", call: .search("记忆 召回"),
              expected: ["notes/2026/recall-floor.md", "notes/2026/trigram-short.md", "hubs/memory-engine.md",

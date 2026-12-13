@@ -30,7 +30,8 @@ extension MemoryEngine {
 
     static func queryGrade(_ items: [MemorySearchItem], coverage: [String: MemoryTermCoverage]) -> MemoryQueryGrade {
         guard let top = items.first else { return .zero }
-        guard let match = coverage[top.path], match.matchedConcepts > match.queryConcepts / 2 else { return .weak }
+        guard let match = coverage[top.path],
+              match.namePhrase != nil || match.matchedConcepts > match.queryConcepts / 2 else { return .weak }
         return .ok
     }
 
