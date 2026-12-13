@@ -1205,7 +1205,9 @@ extension MemoryEngine {
         await context(cwd: cwd, task: task, maxChars: requested, queryClient: nil)
     }
 
-    func context(cwd: String?, task: String?, maxChars requested: Int, queryClient: String?) async -> MemoryContextResult {
+    func context(
+        cwd: String?, task: String?, maxChars requested: Int, queryClient: String?, session: MemoryCorrectionSession? = nil
+    ) async -> MemoryContextResult {
         let maxChars = max(requested, Self.contextMinimumMaxChars)
         let hub = cwd.flatMap { projectHub(forWorkingDirectory: $0) }
         let projectDomain = hub?.domain
@@ -1254,9 +1256,7 @@ extension MemoryEngine {
             if let queryClient, let task {
                 // A retired hub names the domain only when no live hub answered
                 // for this cwd: a live public hub keeps the query public.
-                let logDomain = hub != nil
-                    ? projectDomain
-                    : cwd.flatMap { projectHub(forWorkingDirectory: $0, includeRetired: true)?.domain }
+                let logDomain = contextDomain(cwd: cwd, liveHub: hub)
                 recordQuery(.context, query: task, scope: logDomain, domain: logDomain,
                             items: relevant, grade: Self.queryGrade(relevant, coverage: coverage), client: queryClient)
             }
@@ -1265,7 +1265,11 @@ extension MemoryEngine {
         var shown = Set<String>()
         var omitted = 0
         let map = contextMap(hub: hub, task: trimmedTask, statistics: taskStatistics, maxChars: min(600, maxChars / 5))
-        let sectionBudget = maxChars - map.cost
+        let corrections = session.map {
+            sessionCorrections($0, domain: contextDomain(cwd: cwd, liveHub: hub))
+        } ?? []
+        let correctionSection = MemoryCorrectionSection(corrections, maxChars: 600)
+        let sectionBudget = maxChars - map.cost - (correctionSection?.cost ?? 0)
         var remaining = sectionBudget
         var sections: [MemoryContextSection] = []
         var notices: [String] = []
@@ -1382,7 +1386,8 @@ extension MemoryEngine {
 
         recordHits(sections.flatMap(\.items).map(\.id))
         return MemoryContextResult(
-            project: hub?.basename, sections: sections, relatedHubs: map.hubs, relatedSkills: map.skills, omitted: omitted,
+            project: hub?.basename, sections: sections, corrections: correctionSection?.items,
+            relatedHubs: map.hubs, relatedSkills: map.skills, omitted: omitted,
             notice: notices.isEmpty ? nil : notices.joined(separator: " ")
         )
     }

@@ -305,9 +305,11 @@ public final class MCPServer: @unchecked Sendable {
         if let memory, MemoryMCPSurface.handles(name) {
             // The bridge stamps its own client on the call; a direct socket
             // client without it falls back to the one-client-only guess.
-            let stamped = params?["_meta"]?[MCPToolNameTagger.clientMetaKey]?.stringValue
-            return try await memory.call(name: name, rawArguments: params?["arguments"],
-                                         clientName: stamped ?? memoryClientName())
+            let meta = params?["_meta"]
+            let stamped = meta?[MCPToolNameTagger.clientMetaKey]?.stringValue
+            return try await memory.call(
+                name: name, rawArguments: params?["arguments"], clientName: stamped ?? memoryClientName(), metadata: meta
+            )
         }
         guard let tool = MCPToolCatalog.tool(named: name) else {
             throw MCPRPCError.invalidParams("Unknown tool '\(name)'.")

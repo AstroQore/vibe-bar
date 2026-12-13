@@ -50,7 +50,7 @@ public final class MemoryMCPSurface: @unchecked Sendable {
         when the work turns to a tool, service, model, host or person the opening brief did not cover, \
         and before you tell the user that something does not exist or cannot be done; \
         it searches every project unless you pass one, and each result lists the terms it 'matched', so drop weak hits. \
-        Save a correction or preference the user states as soon as they state it, not at the end of the task. \
+        Call memory.correction when the user corrects you. On resuming from a compacted summary, first call memory.context again to recover task state and corrections. \
         Call memory.save when you learn something that will matter in a later session; never save secrets. Use memory.wrapup to check remaining points before saving at task close. \
         If a memory write is refused, incomplete or fails, tell the user what was not saved and why; never let it pass silently.
         """
@@ -109,7 +109,7 @@ public final class MemoryMCPSurface: @unchecked Sendable {
         name: "memory.context",
         title: "Memory brief for a task",
         description: """
-            Call once at the start of a task. Returns standing preferences, the cwd project hub's state, \
+            Call at task start and first when resuming from a compacted summary to recover task state and corrections. Call memory.correction when the user corrects you. Returns session corrections, standing preferences, the cwd project hub's state, \
             open workstreams, related entry pages and local skills, and up to 6 notes covering the task. \
             Omit maxChars. If the task section is empty, use memory.search with 2–4 specific keywords. \
             Task notes carry a trust tag, an id for memory.read and matched terms.
@@ -185,10 +185,26 @@ public final class MemoryMCPSurface: @unchecked Sendable {
         ])
     )
 
+    public static let correction = MCPTool(
+        name: "memory.correction",
+        title: "Record a correction for this session",
+        description: "Call when the user corrects you. Stores the correction locally for this session and the cwd's domain. Pass text to record, text and replaces to update, or withdraw alone to remove. Works with vault writes off.",
+        inputSchema: MCPToolCatalog.object(properties: [
+            "text": .object([
+                "type": .string("string"), "minLength": .int(1), "maxLength": .int(400),
+                "description": .string("One or two sentences stating the correction and what it applies to. Omit with withdraw.")
+            ]),
+            "replaces": MCPToolCatalog.string("ID of the active correction this text replaces."),
+            "withdraw": MCPToolCatalog.string("ID of the active correction the user withdrew."),
+            "cwd": MCPToolCatalog.string("Working directory; selects the domain as in memory.context."),
+            "format": format
+        ])
+    )
+
     public static let wrapup = MCPTool(
         name: "memory.wrapup",
         title: "Check memory points at task close",
-        description: "Check each point for duplicates, conflicts, or credentials before saving. Provide cwd or project. Shows up to two related notes to compare. Read-only, with suggested next calls.",
+        description: "Check each point for duplicates, conflicts, or credentials before saving. Provide cwd or project. Shows up to two related notes to compare, and this session's corrections still to review. Read-only, with suggested next calls.",
         inputSchema: MCPToolCatalog.object(properties: [
             "points": .object([
                 "type": .string("array"), "minItems": .int(1), "maxItems": .int(12),
@@ -222,6 +238,7 @@ public final class MemoryMCPSurface: @unchecked Sendable {
                 "why": MCPToolCatalog.string("Why this matters later."),
                 "scope": MCPToolCatalog.string("A segregated domain ('company') or a note scope ('global', 'project:<slug>'). Default: from cwd."),
                 "cwd": MCPToolCatalog.string("Your working directory; picks the project and its domain."),
+                "correctionId": MCPToolCatalog.string("ID of the session correction this note records, if reworded. Use the same cwd as the correction."),
                 "replaceLead": MCPToolCatalog.boolean("With kind 'hub': replace the lead paragraph (between title and state block) of the existing hub 'project'."),
                 "tags": stringArray("Obsidian tags for the new note (up to 8; a leading # is dropped)."),
                 "entities": stringArray("Slugs of existing hubs the note is about, in the note's domain (up to 8). An unknown hub refuses the call."),
@@ -344,18 +361,26 @@ public final class MemoryMCPSurface: @unchecked Sendable {
 
     static let upfrontToolNames: Set<String> = ["memory.context", "memory.search", "memory.read"]
 
-    public static let tools: [MCPTool] = [context, search, read, review, wrapup, save, verify, supersede, forget, rehome, tag]
+    public static let tools: [MCPTool] = [context, search, read, review, correction, wrapup, save, verify, supersede, forget, rehome, tag]
 
     // MARK: Calls
 
     /// Routes one `tools/call`. Argument errors throw `MCPRPCError`, as for
     /// every other tool; everything else is a tool result.
-    public func call(name: String, rawArguments: MCPJSON?, clientName: String?) async throws -> MCPJSON {
+    public func call(
+        name: String, rawArguments: MCPJSON?, clientName: String?, metadata: MCPJSON? = nil
+    ) async throws -> MCPJSON {
         guard let tool = Self.tools.first(where: { $0.name == name }) else {
             throw MCPRPCError.invalidParams("Unknown tool '\(name)'.")
         }
         let arguments = try MCPArguments(tool: tool, raw: rawArguments)
         let json = try arguments.optionalEnum("format", MemoryAnswerFormat.self) == .json
+        let session: MemoryCorrectionSession? = switch name {
+        case "memory.context", "memory.correction", "memory.wrapup", "memory.save":
+            MemoryCorrectionSession(metadata: metadata)
+        default: nil
+        }
+        if name == "memory.correction", session == nil { return Self.error(Self.missingCorrectionSession) }
         let engine: MemoryEngine
         let policy: MemoryMCPPolicy
         switch await availability() {
@@ -378,7 +403,7 @@ public final class MemoryMCPSurface: @unchecked Sendable {
                 cwd: try arguments.optionalString("cwd"),
                 task: try arguments.optionalString("task"),
                 maxChars: try arguments.optionalInt("maxChars", minimum: 200, maximum: 40_000) ?? MemoryEngine.contextDefaultMaxChars,
-                queryClient: author
+                queryClient: author, session: session
             )
             return try Self.answer(result, json: json, text: MemoryFormatting.text(result))
         case "memory.search":
@@ -422,6 +447,9 @@ public final class MemoryMCPSurface: @unchecked Sendable {
                 includeMissingAliases: true
             )
             return try Self.answer(result, json: json, text: MemoryFormatting.text(result))
+        case "memory.correction":
+            guard let session else { return Self.error(Self.missingCorrectionSession) }
+            return try await Self.recordCorrection(arguments, engine: engine, session: session, json: json)
         case "memory.wrapup":
             let rawPoints = arguments.present("points")?.arrayValue ?? []
             let points = rawPoints.compactMap(\.stringValue)
@@ -435,18 +463,29 @@ public final class MemoryMCPSurface: @unchecked Sendable {
                 !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             }) else { throw MCPRPCError.invalidParams("Pass 'cwd' or 'project'.") }
             do {
-                let result = try await engine.wrapup(
+                var result = try await engine.wrapup(
                     points: points.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) },
                     cwd: cwd, project: project, scope: scope
                 )
-                return try Self.answer(result, json: json, text: result.entries.map(\.line).joined(separator: "\n"))
+                if let session {
+                    let pending = await engine.pendingSessionCorrections(session, cwd: cwd)
+                    if !pending.isEmpty {
+                        result.pendingCorrections = pending
+                        result.correctionNext = "Judge each correction on its own. Use memory.save for lasting facts or preferences; pass correctionId if you reword the text."
+                    }
+                }
+                return try Self.answer(result, json: json, text: result.text)
             } catch let error as MemoryVaultWriteError {
                 return Self.error(error.message)
             }
         case "memory.save":
             let evidence = try arguments.optionalStringList("evidence") ?? []
-            let result = await engine.save(MemorySaveRequest(
-                text: try arguments.requiredString("text"),
+            let text = try arguments.requiredString("text")
+            let cwd = try arguments.optionalString("cwd")
+            let correctionID = try Self.correctionID(arguments, key: "correctionId")
+            if correctionID != nil, session == nil { return Self.error(Self.missingCorrectionSession) }
+            var result = await engine.save(MemorySaveRequest(
+                text: text,
                 title: try arguments.optionalString("title"),
                 kind: try arguments.optionalEnum("kind", MemoryNoteKind.self),
                 project: try arguments.optionalString("project"),
@@ -454,13 +493,19 @@ public final class MemoryMCPSurface: @unchecked Sendable {
                 source: try arguments.optionalEnum("source", MemorySource.self),
                 why: try arguments.optionalString("why"),
                 scope: try arguments.optionalString("scope"),
-                cwd: try arguments.optionalString("cwd"),
+                cwd: cwd,
                 author: author,
                 replaceLead: try arguments.optionalBool("replaceLead") ?? false,
                 tags: try arguments.optionalStringList("tags") ?? [],
                 entities: try arguments.optionalStringList("entities") ?? [],
                 aliases: try arguments.optionalStringList("aliases") ?? []
             ))
+            if let session {
+                let marked = await engine.markSavedCorrection(session, cwd: cwd, text: text, id: correctionID, result: result)
+                if correctionID != nil, !marked {
+                    result.correctionNotice = "The session correction was not marked as saved. Check its ID, cwd and the save result."
+                }
+            }
             return try Self.write(result, json: json)
         case "memory.verify":
             let result = await engine.verify(
@@ -510,6 +555,45 @@ public final class MemoryMCPSurface: @unchecked Sendable {
             return try Self.write(result, json: json)
         default:
             throw MCPRPCError.invalidParams("Unknown tool '\(name)'.")
+        }
+    }
+
+    private static let missingCorrectionSession =
+        "Session corrections require a session ID. Connect through Vibe Bar's MCP stdio bridge or use a client that sends threadId or sessionId in tools/call metadata."
+
+    private static func correctionID(_ arguments: MCPArguments, key: String) throws -> UUID? {
+        guard let raw = try arguments.optionalString(key) else { return nil }
+        guard let id = UUID(uuidString: raw) else {
+            throw MCPRPCError.invalidParams("'\(key)' must be a correction ID returned by memory.correction.")
+        }
+        return id
+    }
+
+    private static func recordCorrection(
+        _ arguments: MCPArguments, engine: MemoryEngine, session: MemoryCorrectionSession, json: Bool
+    ) async throws -> MCPJSON {
+        let text = try arguments.optionalString("text")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let replaces = try correctionID(arguments, key: "replaces")
+        let withdraw = try correctionID(arguments, key: "withdraw")
+        if withdraw != nil {
+            guard text == nil, replaces == nil else {
+                throw MCPRPCError.invalidParams("Pass 'withdraw' without 'text' or 'replaces'.")
+            }
+        } else {
+            guard let text, (1...400).contains(text.count) else {
+                throw MCPRPCError.invalidParams("'text' must contain 1–400 characters.")
+            }
+        }
+        let cwd = try arguments.optionalString("cwd")
+        do {
+            let result = try await engine.recordCorrection(session, cwd: cwd, text: text, replaces: replaces, withdraw: withdraw)
+            return try answer(result, json: json, text: result.text)
+        } catch let error as MemoryVaultWriteError {
+            return Self.error(error.message)
+        } catch MemoryCorrectionStore.Failure.unknownCorrection {
+            return Self.error("No active correction with that ID in this session and domain.")
+        } catch {
+            return Self.error("The local session correction store could not save the change.")
         }
     }
 

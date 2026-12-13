@@ -24,7 +24,7 @@ final class MemoryMCPSurfaceTests: XCTestCase {
         for tool in MemoryMCPSurface.tools {
             XCTAssertLessThanOrEqual(tool.description.count, 500, tool.name)
         }
-        XCTAssertEqual(MemoryMCPSurface.toolNames.count, 11)
+        XCTAssertEqual(MemoryMCPSurface.toolNames.count, 12)
         XCTAssertTrue(MemoryMCPSurface.toolNames.isDisjoint(with: Set(MCPToolCatalog.all.map(\.name))))
     }
 
@@ -45,7 +45,11 @@ final class MemoryMCPSurfaceTests: XCTestCase {
         await engine.reconcile()
         box.availability = .ready(engine, MemoryMCPPolicy(allowWriteTools: false))
         let boundInit = try T.decode(await server.handle(line: T.line(id: 3, method: "initialize")))
-        XCTAssertTrue(boundInit["result"]?["instructions"]?.stringValue?.hasPrefix("Shared memory: call memory.context once") ?? false)
+        let instructions = try XCTUnwrap(boundInit["result"]?["instructions"]?.stringValue)
+        XCTAssertTrue(instructions.hasPrefix("Shared memory: call memory.context once"))
+        XCTAssertTrue(instructions.contains("Call memory.correction when the user corrects you"))
+        XCTAssertTrue(instructions.contains("first call memory.context again"))
+        XCTAssertTrue(MemoryMCPSurface.context.description.contains("compacted summary"))
     }
 
     func testUnboundAnswersClearlyAndWriteToolsAreGated() async throws {

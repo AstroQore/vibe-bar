@@ -109,9 +109,31 @@ public struct MemoryContextHub: Sendable, Encodable {
     }
 }
 
+struct MemoryCorrectionSection {
+    static let heading = "## User corrections in this session"
+    let items: [MemorySessionCorrection]
+    let cost: Int
+
+    init?(_ corrections: [MemorySessionCorrection], maxChars: Int) {
+        var remaining = maxChars - Self.heading.count - 3
+        let items = Array(corrections.prefix(while: {
+            remaining -= $0.line.count + 1
+            return remaining >= 0
+        }))
+        guard !items.isEmpty else { return nil }
+        self.items = items
+        cost = Self.text(items).count + 2
+    }
+
+    static func text(_ items: [MemorySessionCorrection]) -> String {
+        heading + "\n\n" + items.map(\.line).joined(separator: "\n")
+    }
+}
+
 public struct MemoryContextResult: Sendable, Encodable {
     public let project: String?
     public let sections: [MemoryContextSection]
+    var corrections: [MemorySessionCorrection]? = nil
     public var relatedHubs: [MemoryContextHub] = []
     public var relatedSkills: [String] = []
     public let omitted: Int
@@ -120,6 +142,15 @@ public struct MemoryContextResult: Sendable, Encodable {
 
 struct MemoryWrapupResult: Sendable, Encodable {
     let entries: [MemoryWrapupEntry]
+    var pendingCorrections: [MemorySessionCorrection]? = nil
+    var correctionNext: String? = nil
+
+    var text: String {
+        let points = entries.map(\.line).joined(separator: "\n")
+        guard let pendingCorrections, let correctionNext else { return points }
+        return points + "\n\n## Session corrections to review\n\n"
+            + pendingCorrections.map(\.line).joined(separator: "\n") + "\n\n" + correctionNext
+    }
 }
 
 struct MemoryWrapupEntry: Sendable, Encodable {
@@ -272,6 +303,7 @@ public struct MemoryWriteResult: Sendable, Encodable, Equatable {
     public let related: [String]
     public let message: String
     public var findabilityHint: String? = nil
+    var correctionNotice: String? = nil
 }
 
 /// Rendering rules shared by every surface: trust tags (§ 6), Obsidian links
@@ -433,6 +465,7 @@ public enum MemoryFormatting {
 
     public static func text(_ result: MemoryContextResult) -> String {
         var parts: [String] = []
+        if let corrections = result.corrections { parts.append(MemoryCorrectionSection.text(corrections)) }
         if let project = result.project { parts.append("Project: \(project)") }
         for section in result.sections where !section.items.isEmpty {
             // Headlines in a row read as a list: one line each.
@@ -509,6 +542,7 @@ public enum MemoryFormatting {
         if let link = result.link { lines.append(link) }
         if !result.related.isEmpty { lines.append("related: " + result.related.joined(separator: ", ")) }
         if let hint = result.findabilityHint { lines.append(hint) }
+        if let notice = result.correctionNotice { lines.append(notice) }
         return lines.joined(separator: "\n")
     }
 }

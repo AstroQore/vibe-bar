@@ -4,12 +4,10 @@ description: >-
   Use the shared long-term memory that Vibe Bar serves from an Obsidian vault
   through its MCP tools (memory.context, memory.search, memory.read,
   memory.save, memory.supersede, memory.verify, memory.forget, memory.tag,
-  memory.review, memory.wrapup). Use at the start of any non-trivial task, before asking the
+  memory.review, memory.correction, memory.wrapup). Use at the start of a task, before asking the
   user something they may have told an agent before ("what did we decide",
   "how did we fix this last time"), and whenever you learn something a later
-  session will need: a verified fact, a decision, a runbook, a failure and its
-  cause, a user preference, unfinished work. Requires the Vibe Bar app to be
-  running with a vault bound.
+  session will need. Requires Vibe Bar to be running with a vault bound.
 ---
 
 # Vibe Bar memory
@@ -34,9 +32,10 @@ short phrase of the key nouns: names, components, error words, in any language.
 Leave `maxChars` out. The default is sized for the opening brief, and a smaller
 value is raised to the engine's minimum with a notice. The brief holds
 standing preferences, the project hub's state, open workstreams, related
-entry pages and local skills, and up to six
-relevant notes, each with an id for `memory.read`.
+entry pages and skills, and up to six relevant notes, each with an id for `memory.read`.
 
+**Resuming from a compacted summary:** call `memory.context` again first, with
+the same `cwd` and task, to recover task state and this session's corrections.
 If the task section is empty or relevant items did not fit, run `memory.search`.
 
 **Before asking the user: `memory.search`.** Use the user's words for the object
@@ -89,9 +88,9 @@ its root cause, a capability limit, unfinished work.
   host belongs to that host's hub even when you learned it in another repo.
   What a tool, model, API or service is and can do goes in a `global` (or that
   tool's hub) note; a project note says only how that project uses it.
-- **Save a correction when the user makes it.** A preference or correction the
-  user states goes in at once, not at the end of the task: a long session's
-  context is compacted, and only what was saved comes back.
+- **When the user corrects you, call `memory.correction`** with `text` and
+  `cwd`. Use `replaces` with new text or `withdraw` when they change their mind.
+  This stays local to the session. Use `memory.save` separately for lasting facts or preferences.
 - **Title it the way someone would search for it**: the nouns, not "Fix
   applied" or "Notes from today".
 - Pass `project` or `cwd`, `entities` (slugs of existing hubs only; an unknown
@@ -108,8 +107,10 @@ its root cause, a capability limit, unfinished work.
 **At task close, call `memory.wrapup`** with `points` (up to 12 short
 statements, each at most 400 characters) and either `cwd` or `project`.
 Pass the same `scope` you would save in. Use `memory.read` for possible
-duplicates among active notes. Save new points, verify corrections before
-superseding, and skip duplicates and credentials. Handle point errors individually.
+duplicates among active notes; skip duplicates and credentials, verify a
+conflict before superseding, and handle point errors one by one. Review the
+session corrections it lists: `memory.save` a lasting one (pass `correctionId`
+when you reword it).
 
 **Correcting.** Notes are never edited in place, and nothing is deleted.
 

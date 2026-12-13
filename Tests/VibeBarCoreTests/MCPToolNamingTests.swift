@@ -351,6 +351,44 @@ final class MCPToolNamingTests: XCTestCase {
         XCTAssertEqual(MCPToolNaming.style(params: strictCall["params"]), .underscore)
     }
 
+    func testTaggerKeepsOneSessionIDPerBridgeAndPreservesClientMeta() throws {
+        var bridge = MCPToolNameTagger()
+        var otherBridge = MCPToolNameTagger()
+        let hello = try initialize(client: "codex-mcp-client")
+        XCTAssertEqual(bridge.process(line: hello), hello)
+        let unrelated = Data(#" { "id": 9, "method": "ping", "params": {"label":"tools/call"} } "#.utf8)
+        XCTAssertEqual(bridge.process(line: unrelated), unrelated)
+        let response = Data(#" { "id": 10, "result": "tools/call" } "#.utf8)
+        XCTAssertEqual(bridge.process(line: response), response)
+
+        func meta(_ data: Data) throws -> MCPJSON {
+            try XCTUnwrap(JSONDecoder().decode(MCPJSON.self, from: data)["params"]?["_meta"])
+        }
+
+        let first = MCPTestSupport.line(id: 1, method: "tools/call", params: .object([
+            "name": .string("memory.context"),
+            "_meta": .object(["threadId": .string("thread-a"), "sessionId": .string("host-session")])
+        ]))
+        let second = MCPTestSupport.call(id: 2, tool: "memory.context", arguments: .object([:]))
+        let firstMeta = try meta(bridge.process(line: first))
+        let secondMeta = try meta(bridge.process(line: second))
+        let unicode = Data(#"{"jsonrpc":"2.0","id":3,"method":"tools\u002fcall","params":{"name":"memory.context"}}"#.utf8)
+        let unicodeMeta = try meta(bridge.process(line: unicode))
+        let otherMeta = try meta(otherBridge.process(line: second))
+        let session = try XCTUnwrap(firstMeta[MCPToolNameTagger.sessionMetaKey]?.stringValue)
+        XCTAssertNotNil(UUID(uuidString: session))
+        XCTAssertEqual(firstMeta["threadId"], .string("thread-a"))
+        XCTAssertEqual(firstMeta["sessionId"], .string("host-session"))
+        XCTAssertEqual(secondMeta[MCPToolNameTagger.sessionMetaKey], .string(session))
+        XCTAssertEqual(unicodeMeta[MCPToolNameTagger.sessionMetaKey], .string(session))
+        let otherID = try XCTUnwrap(otherMeta[MCPToolNameTagger.sessionMetaKey]?.stringValue)
+        XCTAssertNotEqual(otherID, session)
+
+        var strict = MCPToolNameTagger(forced: .underscore)
+        XCTAssertNil(try meta(strict.process(line: hello))[MCPToolNameTagger.sessionMetaKey])
+        XCTAssertNotNil(try meta(strict.process(line: second))[MCPToolNameTagger.sessionMetaKey])
+    }
+
     func testForcedStyleWinsOverTheClientName() throws {
         var forcedUnderscore = MCPToolNameTagger(forced: .underscore)
         let tagged = try JSONDecoder().decode(
