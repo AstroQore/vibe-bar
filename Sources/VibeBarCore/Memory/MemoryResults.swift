@@ -63,6 +63,13 @@ public struct MemorySearchResult: Sendable, Encodable {
     public let omitted: Int
     public let notice: String?
     public var retryHint: String? = nil
+    public var weakCandidates: [MemorySearchItem]? = nil
+    /// Budgeted text for the first line; JSON keeps the original metadata.
+    var firstListLine: String? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case items, omitted, notice, retryHint, weakCandidates
+    }
 }
 
 public struct MemoryReadResult: Sendable, Encodable {
@@ -101,13 +108,13 @@ public struct MemoryContextResult: Sendable, Encodable {
 public struct MemoryReviewEntry: Hashable, Sendable, Encodable {
     public enum Category: String, Sendable, Encodable, CaseIterable {
         case candidate, conflict, stale, oversized, nonconforming, duplicate, proposal, pending
-        /// A recent zero or weak task query. Only shown by memory.review.
-        case queryMiss = "query-miss"
         /// An active note outside every domain and cold folder, scoped
         /// `global`, with no tags, entities or aliases: recall can find it
         /// only by its body. Listed by the `memory.review` tool, not in the
         /// Workbench queue or its counts (it is upkeep, not a problem).
         case weaklyLinked = "weakly-linked"
+        /// A recent zero or weak task query. Only shown by memory.review.
+        case queryMiss = "query-miss"
     }
 
     public let category: Category
@@ -295,17 +302,33 @@ public enum MemoryFormatting {
         text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
-    static func searchListLine(_ item: MemorySearchItem, rank: Int) -> String {
-        "[\(rank)] \(singleLine(item.title)) · \(item.kind ?? "note") · \(singleLine(item.scope)) "
-            + "\(singleLine(item.trust)) · id \(singleLine(item.id)) · matched: "
-            + (item.matched.isEmpty ? "—" : singleLine(item.matched.joined(separator: ", ")))
+    static func searchListLine(_ item: MemorySearchItem, rank: Int, maxChars: Int? = nil) -> String {
+        let title = singleLine(item.title)
+        let prefix = "[\(rank)] "
+        let id = "id \(singleLine(item.id))"
+        let metadata = " · \(item.kind ?? "note") · \(singleLine(item.scope)) \(singleLine(item.trust)) · \(id)"
+        let matchedLabel = " · matched: "
+        let matched = item.matched.isEmpty ? "—" : singleLine(item.matched.joined(separator: ", "))
+        let full = prefix + title + metadata + matchedLabel + matched
+        guard let maxChars, full.count > maxChars else { return full }
+
+        func clipped(_ text: String, to length: Int) -> String {
+            text.count <= length ? text : String(text.prefix(length - 1)) + "…"
+        }
+
+        let titleBudget = maxChars - prefix.count - metadata.count
+        guard titleBudget > 0 else { return prefix + id }
+        let line = prefix + clipped(title, to: titleBudget) + metadata
+        let matchedBudget = maxChars - line.count - matchedLabel.count
+        return matchedBudget > 0 ? line + matchedLabel + clipped(matched, to: matchedBudget) : line
     }
 
     static let searchExcerptHeading = "## Excerpts"
+    static let searchWeakHeading = "## Weak matches (below the relevance floor)"
 
     static func searchExcerpt(_ item: MemorySearchItem, rank: Int) -> String {
-        let heading = item.heading.isEmpty ? "" : " · § " + singleLine(item.heading)
-        return "[\(rank)] \(item.link)\(heading)\n\(item.text)"
+        let heading = item.heading.isEmpty ? "" : " § " + singleLine(item.heading)
+        return "[\(rank)]\(heading)\n\(item.text)"
     }
 
     static func searchOmission(_ count: Int) -> String {
@@ -314,15 +337,19 @@ public enum MemoryFormatting {
 
     static func rankedSearchText(_ result: MemorySearchResult) -> String {
         var parts: [String] = []
-        if !result.items.isEmpty {
-            parts.append(result.items.enumerated().map { searchListLine($1, rank: $0 + 1) }.joined(separator: "\n"))
+        func listText(_ items: [MemorySearchItem]) -> String {
+            items.enumerated().map { offset, item in
+                (offset == 0 ? result.firstListLine : nil) ?? searchListLine(item, rank: offset + 1)
+            }.joined(separator: "\n")
         }
+        if !result.items.isEmpty { parts.append(listText(result.items)) }
         let excerpts = result.items.enumerated().compactMap { offset, item in
             item.isHeadline ? nil : searchExcerpt(item, rank: offset + 1)
         }
         if !excerpts.isEmpty { parts.append(searchExcerptHeading + "\n\n" + excerpts.joined(separator: "\n\n")) }
         if result.omitted > 0 { parts.append(searchOmission(result.omitted)) }
         if let notice = result.notice { parts.append(notice) }
+        if let weak = result.weakCandidates { parts.append(searchWeakHeading + "\n\n" + listText(weak)) }
         if let hint = result.retryHint { parts.append(hint) }
         return parts.joined(separator: "\n\n")
     }

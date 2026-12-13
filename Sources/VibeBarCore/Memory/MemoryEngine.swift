@@ -72,7 +72,7 @@ public struct MemoryScopeFilter: Sendable, Equatable {
     }
 
     public static func parse(_ scope: String?, domains: [String]) -> MemoryScopeFilter {
-        guard let raw = scope?.trimmingCharacters(in: .whitespaces), !raw.isEmpty else { return MemoryScopeFilter() }
+        guard let raw = scope?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return MemoryScopeFilter() }
         if raw.hasPrefix("-") {
             let name = String(raw.dropFirst())
             return MemoryScopeFilter(excludedDomains: [name])

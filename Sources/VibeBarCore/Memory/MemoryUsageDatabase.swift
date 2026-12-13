@@ -83,13 +83,16 @@ final class MemoryUsageDatabase: @unchecked Sendable {
                 ON CONFLICT(note, device) DO UPDATE SET count = count + 1, last_hit = excluded.last_hit
                 """) else { return }
             defer { sqlite3_finalize(statement) }
-            guard self.db.exec("BEGIN") else { return }
+            guard self.db.exec("BEGIN IMMEDIATE") else { return }
+            defer {
+                if sqlite3_get_autocommit(self.db.handle) == 0 { self.db.exec("ROLLBACK") }
+            }
             for note in Set(notes) {
                 sqlite3_reset(statement)
                 self.db.bindText(statement, 1, note)
                 self.db.bindText(statement, 2, device)
                 sqlite3_bind_double(statement, 3, date.timeIntervalSince1970)
-                sqlite3_step(statement)
+                guard sqlite3_step(statement) == SQLITE_DONE else { return }
             }
             self.db.exec("COMMIT")
         }
@@ -102,11 +105,14 @@ final class MemoryUsageDatabase: @unchecked Sendable {
     private func insert(_ event: MemoryQueryEvent) {
         // Scan the full input before clipping it. A detected secret flips
         // only the query field to NULL; the event still contributes telemetry.
-        let query = MemorySecretScanner.finding(in: [event.query]) == nil ? String(event.query.prefix(200)) : nil
-        let client = MemorySecretScanner.finding(in: [event.client]) == nil ? String(event.client.prefix(80)) : nil
-        let scope = event.scope.flatMap {
-            MemorySecretScanner.finding(in: [$0]) == nil ? String($0.prefix(200)) : nil
+        func loggedText(_ input: String?) -> String? {
+            guard let trimmed = input?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty,
+                  MemorySecretScanner.finding(in: [trimmed]) == nil else { return nil }
+            return String(trimmed.prefix(200))
         }
+        let query = loggedText(event.query)
+        let client = MemorySecretScanner.finding(in: [event.client]) == nil ? String(event.client.prefix(80)) : nil
+        let scope = loggedText(event.scope)
         guard let statement = db.prepare("""
             INSERT INTO query_log (queried_at, tool, query, scope, domain, grade, hit_ids, client)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -142,7 +148,7 @@ final class MemoryUsageDatabase: @unchecked Sendable {
 
     /// A domain must be positively named by the caller; the empty key is
     /// exclusively outside domains, including when the caller excludes one.
-    func recentMisses(domain: String?, scope: String?, now: Date) -> [MemoryQueryMiss] {
+    func recentMisses(domain: String?, scope: String?, now: Date, limit: Int) -> [MemoryQueryMiss] {
         queue.sync {
             pruneQueries(at: now)
             let scopeClause = scope == nil ? "" : " AND scope = ?"
@@ -153,11 +159,13 @@ final class MemoryUsageDatabase: @unchecked Sendable {
                     AND query IS NOT NULL\(scopeClause)
                 GROUP BY query
                 ORDER BY MAX(queried_at) DESC, MAX(id) DESC
+                LIMIT ?
                 """) else { return [] }
             defer { sqlite3_finalize(statement) }
             db.bindText(statement, 1, domain ?? "")
             db.bindDouble(statement, 2, now.timeIntervalSince1970 - Self.queryMaxAge)
             if let scope { db.bindText(statement, 3, scope) }
+            db.bindOptionalInt(statement, scope == nil ? 3 : 4, limit)
             var misses: [MemoryQueryMiss] = []
             while sqlite3_step(statement) == SQLITE_ROW {
                 guard let query = db.columnText(statement, 1) else { continue }

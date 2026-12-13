@@ -691,7 +691,7 @@ final class MemoryIndexDatabase {
                 """)
             binds += ["project:" + project, project, project]
         }
-        if hubsOnly { clauses.append("json_extract(n.record, '$.isHub') = 1") }
+        if hubsOnly { clauses.append("n.is_hub = 1") }
         let extra = clauses.map { " AND " + $0 }.joined()
         let sql = """
             SELECT DISTINCT c.path FROM \(table) JOIN chunks c ON c.rowid = \(table).rowid

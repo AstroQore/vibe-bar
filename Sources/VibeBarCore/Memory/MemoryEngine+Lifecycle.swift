@@ -135,21 +135,25 @@ extension MemoryEngine {
                 path: path, reason: "a write was interrupted; check the note in Obsidian", link: link(path)
             ))
         }
+        let order = MemoryReviewEntry.Category.allCases
+        var sorted = entries.sorted {
+            (order.firstIndex(of: $0.category) ?? 0, $0.path) < (order.firstIndex(of: $1.category) ?? 0, $1.path)
+        }
         if includeQueryMisses {
-            let misses = usage?.recentMisses(domain: filter.onlyDomain, scope: filter.frontMatterScope, now: now) ?? []
+            // The database orders query groups by last timestamp and id.
+            // Add them after the note categories in that order.
+            let misses = usage?.recentMisses(
+                domain: filter.onlyDomain, scope: filter.frontMatterScope, now: now, limit: 10
+            ) ?? []
             for miss in misses {
-                entries.append(MemoryReviewEntry(
+                sorted.append(MemoryReviewEntry(
                     category: .queryMiss, id: "query:\(miss.id)", title: miss.query, path: "",
                     reason: "\(miss.zero + miss.weak) time(s) · zero \(miss.zero) · weak \(miss.weak)", link: ""
                 ))
             }
         }
         var counts: [String: Int] = [:]
-        for entry in entries { counts[entry.category.rawValue, default: 0] += 1 }
-        let order = MemoryReviewEntry.Category.allCases
-        let sorted = entries.sorted {
-            (order.firstIndex(of: $0.category) ?? 0, $0.path) < (order.firstIndex(of: $1.category) ?? 0, $1.path)
-        }
+        for entry in sorted { counts[entry.category.rawValue, default: 0] += 1 }
         let kept = Array(sorted.prefix(max(1, limit)))
         var next: [String: String] = [:]
         for entry in kept { next[entry.category.rawValue] = entry.category.nextAction }

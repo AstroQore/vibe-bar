@@ -389,19 +389,15 @@ public final class MemoryMCPSurface: @unchecked Sendable {
             return try Self.answer(result, json: json, text: MemoryFormatting.rankedSearchText(result))
         case "memory.read":
             let id = try arguments.requiredString("id")
-            do {
-                guard let result = try await engine.readForTool(
-                    handle: id,
-                    scope: try arguments.optionalString("scope"),
-                    section: try arguments.optionalString("section"),
-                    maxChars: try arguments.optionalInt("maxChars", minimum: 200, maximum: 40_000) ?? MemoryEngine.defaultReadMaxChars
-                ) else {
-                    return Self.error("No note with id '\(id)' in this scope. Use the id from memory.search.")
-                }
-                return try Self.answer(result, json: json, text: MemoryFormatting.text(result))
-            } catch let failure as MCPToolFailure {
-                return Self.error(failure.message)
+            guard let result = await engine.readForTool(
+                handle: id,
+                scope: try arguments.optionalString("scope"),
+                section: try arguments.optionalString("section"),
+                maxChars: try arguments.optionalInt("maxChars", minimum: 200, maximum: 40_000) ?? MemoryEngine.defaultReadMaxChars
+            ) else {
+                return Self.error("No readable note with id '\(id)'. If it belongs to a segregated domain, name that domain in 'scope'.")
             }
+            return try Self.answer(result, json: json, text: MemoryFormatting.text(result))
         case "memory.review":
             let result = await engine.review(
                 limit: try arguments.optionalInt("limit", minimum: 1, maximum: 200) ?? 50,

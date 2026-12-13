@@ -263,7 +263,7 @@ extension MemoryEngine {
     // MARK: memory.search
 
     public func search(_ request: MemorySearchRequest) async -> MemorySearchResult {
-        let ranking = await searchRanking(request)
+        let (ranking, _) = await searchRanking(request)
         let ranked = ranking.items
         let budgeted = budget(ranked, limit: request.limit, maxChars: request.maxChars, numbered: true)
         recordHits(budgeted.items.map(\.id))
@@ -281,14 +281,18 @@ extension MemoryEngine {
         return MemorySearchResult(items: budgeted.items, omitted: budgeted.omitted, notice: notice)
     }
 
-    func searchRanking(_ request: MemorySearchRequest, legacyNameFallback: Bool = true) async -> MemoryRanking {
+    func searchRanking(
+        _ request: MemorySearchRequest, legacyNameFallback: Bool = true
+    ) async -> (ranking: MemoryRanking, relevant: [MemorySearchItem]) {
         let warm = await rankedRetrieval(request, legacyNameFallback: legacyNameFallback)
         var ranking = warm
         ranking.consultedCold = request.includeCold
-        // Cold fallback (§ 6): old source material, only when the warm answer
-        // is thin, and only what passes the same relevance floor.
+        var relevant = Self.floored(warm, limit: warm.items.count)
+        // Cold fallback uses the archive's own score floor. Its scores use a
+        // different corpus; the merge sets order and keeps both floors intact.
         if !request.includeCold, request.coldFallback {
-            let relevantNotes = Set(warm.items.filter { warm.isRelevant($0) }.map(\.path))
+            let relevantWarm = warm.items.filter { warm.isRelevant($0) }
+            let relevantNotes = Set(relevantWarm.map(\.path))
             if relevantNotes.count < min(max(1, request.limit), MemoryRetrievalOptions.coldSearchBelow) {
                 ranking.consultedCold = true
                 let cold = Self.withoutCopies(await rankedRetrieval(
@@ -296,19 +300,19 @@ extension MemoryEngine {
                 ), of: warm)
                 let coldItems = Self.floored(cold, limit: MemoryRetrievalOptions.coldSearchItems)
                 if !coldItems.isEmpty {
-                    // Relevant warm and cold items merged by score (a tie goes
-                    // to the warm one); warm items below the floor come after,
-                    // so they never crowd out what the fallback found.
-                    let relevantWarm = warm.items.filter { warm.isRelevant($0) }
+                    let eligiblePaths = Set((relevant + coldItems).map(\.path))
+                    // Keep Workbench's broader ranking and its existing
+                    // merge order. The MCP list selects the admissible paths.
                     let weakWarm = warm.items.filter { !warm.isRelevant($0) }
                     ranking.items = (relevantWarm.map { ($0, 0) } + coldItems.map { ($0, 1) })
                         .sorted { ($0.0.score, -$0.1) > ($1.0.score, -$1.1) }
                         .map(\.0) + weakWarm
                     ranking.coverage.merge(cold.coverage) { warm, _ in warm }
+                    relevant = ranking.items.filter { eligiblePaths.contains($0.path) }
                 }
             }
         }
-        return ranking
+        return (ranking, relevant)
     }
 
     /// The relevant items of a ranking, best first, at most `limit` notes:
@@ -1015,8 +1019,8 @@ extension MemoryEngine {
     /// resolving to its repository; elsewhere the cwd's own folder only)
     /// that names a hub. A hub in a segregated domain counts; a cold one does
     /// not, and neither does an archived or superseded one — unless
-    /// `includeRetired`, which only domain attribution on save uses: a
-    /// project whose hub was retired still belongs to its domain.
+    /// `includeRetired` for domain attribution on save or context query
+    /// logging. A project whose hub was retired still belongs to its domain.
     public func projectHub(forWorkingDirectory cwd: String, includeRetired: Bool = false) -> MemoryNoteRecord? {
         for slug in MemoryVaultPaths.candidateSlugs(forWorkingDirectory: cwd) {
             if let hub = index.records(basenameKey: slug).first(where: {
@@ -1112,7 +1116,8 @@ extension MemoryEngine {
                     .prefix(MemoryRetrievalOptions.coldContextItems)
             }
             if let queryClient, let task {
-                recordQuery(.context, query: task, scope: projectDomain, domain: projectDomain,
+                let logDomain = projectDomain ?? cwd.flatMap { projectHub(forWorkingDirectory: $0, includeRetired: true)?.domain }
+                recordQuery(.context, query: task, scope: logDomain, domain: logDomain,
                             items: relevant, grade: Self.queryGrade(relevant, coverage: coverage), client: queryClient)
             }
         }
@@ -1401,21 +1406,14 @@ extension MemoryEngine {
         return read(record, section: section, maxChars: maxChars)
     }
 
-    func readForTool(handle: String, scope: String?, section: String?, maxChars: Int) throws -> MemoryReadResult? {
+    func readForTool(handle: String, scope: String?, section: String?, maxChars: Int) -> MemoryReadResult? {
         let handle = handle.trimmingCharacters(in: .whitespaces)
         guard !handle.isEmpty else { return nil }
         let filter = MemoryScopeFilter.parse(scope, domains: vaultConfig.restricted)
-        var requiredDomain: String?
         for var record in index.records(handle: handle) where record.folderClass != .system {
             if vaultConfig.domain(ofRelativePath: record.path) != nil { record.folderClass = .segregated }
-            if let domain = record.domain, filter.onlyDomain != domain {
-                requiredDomain = requiredDomain ?? domain
-                continue
-            }
+            if let domain = record.domain, filter.onlyDomain != domain { continue }
             if filter.admits(record) { return read(record, section: section, maxChars: maxChars) }
-        }
-        if let domain = requiredDomain {
-            throw MCPToolFailure("This note is in a segregated domain. Call memory.read with scope: \"\(domain)\".")
         }
         return nil
     }
