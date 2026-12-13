@@ -48,13 +48,15 @@ final class MCPController: ObservableObject, MCPDataSource {
     /// closed.
     ///
     /// The package leaves this off, because a library cannot know whether its
-    /// host's clients respawn after an intentional EOF. Vibe Bar's do: every
-    /// client is a `--mcp-stdio` child that the agent starts on demand and
-    /// restarts the moment it needs the socket again. Without a timeout those
-    /// children accumulate — 21 were alive on one machine — each holding one
-    /// of the 64 connection slots for the rest of the app's life. Forty-five
-    /// minutes is far longer than any pause inside a working session and far
-    /// shorter than a day of leaving editors open.
+    /// host's clients connect again after an intentional EOF. Vibe Bar's do:
+    /// every client is a `--mcp-stdio` bridge, which stays alive without a
+    /// connection and reconnects on the agent's next call (agent-session-kit
+    /// 0.15.0). Before that the bridge exited here, and since agents do not
+    /// respawn a stdio server mid-session, a session that paused longer than
+    /// this lost every later memory call — do not pair this timeout with a
+    /// bridge that exits. Without a timeout the bridges accumulate — 21 were
+    /// alive on one machine — each holding one of the 64 connection slots for
+    /// the rest of the app's life.
     static let clientIdleTimeout: TimeInterval = 45 * 60
 
     init(environment: AppEnvironment, socketPath: String = MCPSocketServer.configuredSocketPath) {
