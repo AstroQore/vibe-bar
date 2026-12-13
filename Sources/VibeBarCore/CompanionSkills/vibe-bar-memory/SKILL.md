@@ -108,9 +108,8 @@ its root cause, a capability limit, unfinished work.
 statements, each at most 400 characters) and either `cwd` or `project`.
 Pass the same `scope` you would save in. Use `memory.read` for possible
 duplicates among active notes; skip duplicates and credentials, verify a
-conflict before superseding, and handle point errors one by one. Review the
-session corrections it lists: `memory.save` a lasting one (pass `correctionId`
-when you reword it).
+conflict before superseding, and handle point errors one by one. Of the session
+corrections it lists, `memory.save` a lasting one (`correctionId` when reworded).
 
 **Correcting.** Notes are never edited in place, and nothing is deleted.
 
