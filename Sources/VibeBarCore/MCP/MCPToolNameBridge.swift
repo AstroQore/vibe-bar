@@ -4,12 +4,10 @@ import Foundation
 /// Tags a strict client's requests with the tool-name spelling it needs.
 ///
 /// Fed the client → server direction of one `--mcp-stdio` bridge, one framed
-/// line at a time. Until the spelling is known, a line is only parsed if it
-/// could be `initialize`; for a dotted client every other line passes
-/// through byte for byte except `tools/call`, which gains
-/// `params._meta["vibebar/client"]` (the client's name, for a memory note's
-/// author). For a strict client each request is decoded, given
-/// `params._meta["vibebar/toolNames"] = "underscore"`, and re-encoded.
+/// line at a time. For a dotted client every other line passes through byte
+/// for byte except tools/call, which gains the bridge's session ID and,
+/// if known, its client name. A strict client's requests keep their existing
+/// vibebar/toolNames stamp.
 /// Lines that are not JSON-RPC requests are forwarded untouched, so the
 /// server's own errors still reach the client exactly as before.
 public struct MCPToolNameTagger: Sendable {
@@ -19,6 +17,7 @@ public struct MCPToolNameTagger: Sendable {
     /// server sees all connections' lines without knowing which one a line
     /// came from — a memory note's `author` needs to know.
     public private(set) var clientName: String?
+    private let sessionID = UUID().uuidString
 
     /// `forced` comes from `--tool-names`; `nil` decides from `initialize`.
     public init(forced: MCPToolNameStyle? = nil) {
@@ -36,15 +35,13 @@ public struct MCPToolNameTagger: Sendable {
             clientName = (name?.isEmpty ?? true) ? nil : name.map { String($0.prefix(80)) }
             if style == nil { style = MCPToolNaming.style(clientName: clientName) ?? .dotted }
         }
-        let isToolCall = clientName != nil
-            && (line.range(of: Self.toolCallMarker) != nil || line.range(of: Self.escapedToolCallMarker) != nil)
-        if style == .dotted || style == nil {
-            // Only a tool call is decoded, to carry the client name; every
-            // other line of an ordinary client passes byte for byte.
-            guard isToolCall else { return line }
-            return Self.tagged(line, style: nil, client: clientName) ?? line
+        if style != .underscore {
+            // Every other line of an ordinary client passes byte for byte.
+            guard line.range(of: Self.toolCallMarker) != nil
+                || line.range(of: Self.escapedToolCallMarker) != nil else { return line }
+            return tagged(line, style: nil) ?? line
         }
-        return Self.tagged(line, style: .underscore, client: isToolCall ? clientName : nil) ?? line
+        return tagged(line, style: .underscore) ?? line
     }
 
     private static let toolCallMarker = Data("\"tools/call\"".utf8)
@@ -52,6 +49,7 @@ public struct MCPToolNameTagger: Sendable {
     private static let escapedToolCallMarker = Data("\"tools\\/call\"".utf8)
     /// The `_meta` key carrying the bridge's client name on a `tools/call`.
     public static let clientMetaKey = "vibebar/client"
+    static let sessionMetaKey = "vibebar/session"
 
     private static func decodeObject(_ line: Data) -> MCPJSON? {
         guard let value = try? JSONDecoder().decode(MCPJSON.self, from: line), value.objectValue != nil else {
@@ -60,16 +58,22 @@ public struct MCPToolNameTagger: Sendable {
         return value
     }
 
-    private static func tagged(_ line: Data, style: MCPToolNameStyle?, client: String?) -> Data? {
-        guard var fields = decodeObject(line)?.objectValue,
+    private func tagged(_ line: Data, style: MCPToolNameStyle?) -> Data? {
+        guard var fields = Self.decodeObject(line)?.objectValue,
               let method = fields["method"]?.stringValue,
-              fields["id"] != nil
+              fields["id"] != nil,
+              style != nil || method == "tools/call"
         else { return nil }
         var params = fields["params"]?.objectValue ?? [:]
         if fields["params"] != nil, fields["params"]?.objectValue == nil { return nil }
-        var meta = params["_meta"]?.objectValue ?? [:]
+        let rawMeta = params["_meta"]
+        if let rawMeta, !rawMeta.isNull, rawMeta.objectValue == nil { return nil }
+        var meta = rawMeta?.objectValue ?? [:]
         if let style { meta[MCPToolNaming.metaKey] = .string(style.rawValue) }
-        if let client, method == "tools/call" { meta[clientMetaKey] = .string(client) }
+        if method == "tools/call" {
+            meta[Self.sessionMetaKey] = .string(sessionID)
+            if let clientName { meta[Self.clientMetaKey] = .string(clientName) }
+        }
         params["_meta"] = .object(meta)
         fields["params"] = .object(params)
         return try? MCPJSON.object(fields).serialized()
@@ -81,8 +85,8 @@ public struct MCPToolNameTagger: Sendable {
 /// The package's `MCPStdioBridge` stays the transport — connecting, the
 /// "not running" message, the connection-limit frame and the server → client
 /// pump are all its own. This only interposes a pipe on the client → server
-/// side, where `MCPToolNameTagger` can see `initialize`. A bridge forced to
-/// `dotted` skips the pipe and is the plain byte pump it always was.
+/// side, where one tagger sees initialize and keeps the same session ID
+/// until the bridge process exits.
 public enum MCPToolNameBridge {
     public static func run(
         arguments: [String] = CommandLine.arguments,
@@ -98,7 +102,7 @@ public enum MCPToolNameBridge {
             standardError.write(Data("\(error)\n".utf8))
         }
         // Even a forced-dotted bridge interposes the tagger: it still stamps
-        // each tool call with the client's name for a memory note's author.
+        // each tool call with session metadata and the client's name.
         var fds: [Int32] = [0, 0]
         guard pipe(&fds) == 0 else {
             return MCPStdioBridge.run(socketPath: path, input: input, output: output, standardError: standardError)

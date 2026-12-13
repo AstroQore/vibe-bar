@@ -140,6 +140,8 @@ public actor MemoryEngine {
     let files: MemoryVaultFiles
     var index: MemoryIndexDatabase
     let usage: MemoryUsageDatabase?
+    var corrections: MemoryCorrectionStore?
+    var correctionStoreUnavailable = false
     private(set) var vaultConfig: MemoryVaultConfig
     var clock: MemoryClock
     private(set) var state: MemoryEngineState
@@ -191,6 +193,13 @@ public actor MemoryEngine {
             url: configuration.sidecarDirectory.appendingPathComponent("usage.sqlite3"), now: configuration.now()
         )
         state = Self.loadState(configuration.sidecarDirectory)
+        let correctionsURL = configuration.sidecarDirectory.appendingPathComponent(MemoryCorrectionStore.fileName)
+        if FileManager.default.fileExists(atPath: correctionsURL.path) {
+            let store = MemoryCorrectionStore(url: correctionsURL)
+            try? store?.maintain(at: configuration.now())
+            corrections = store
+            correctionStoreUnavailable = store == nil
+        }
     }
 
     // MARK: State

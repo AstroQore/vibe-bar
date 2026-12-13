@@ -294,24 +294,37 @@ extension MemoryEngine {
         return Array(zip(neighbours, relations))
     }
 
-    func wrapup(points: [String], cwd: String?, project: String?, scope: String?) async throws -> MemoryWrapupResult {
+    func wrapup(
+        points: [String], cwd: String?, project: String?, scope: String?, session: MemoryCorrectionSession? = nil
+    ) async throws -> MemoryWrapupResult {
         guard reloadVaultConfig() else { throw MemoryVaultWriteError("The vault is not available.") }
+        let attributed = localDomainAttribution(scope: scope, cwd: cwd, cwdHub: liveHub(cwd: cwd))
         var entries: [MemoryWrapupEntry] = []
         for (offset, text) in points.enumerated() {
             let request = MemorySaveRequest(text: text, project: project, scope: scope, cwd: cwd)
-            entries.append(await wrapupPoint(request, point: offset + 1))
+            entries.append(await wrapupPoint(request, point: offset + 1, attributed: attributed))
         }
-        return MemoryWrapupResult(entries: entries)
+        var result = MemoryWrapupResult(entries: entries)
+        if let session, case let .success(attribution) = attributed {
+            let pending = sessionCorrections(session, domain: attribution.domain, pendingOnly: true)
+            if !pending.isEmpty {
+                result.pendingCorrections = pending
+                result.correctionNext = "Judge each correction on its own. Use memory.save for lasting facts or preferences. Pass correctionId if you reword the text."
+            }
+        }
+        return result
     }
 
-    private func wrapupPoint(_ request: MemorySaveRequest, point: Int) async -> MemoryWrapupEntry {
+    private func wrapupPoint(
+        _ request: MemorySaveRequest, point: Int, attributed: Result<DomainAttribution, MemoryVaultWriteError>
+    ) async -> MemoryWrapupEntry {
         let text = request.text
         if Self.credentialFinding(request, text: text) != nil {
             return MemoryWrapupEntry(point: point, outcome: .credential)
         }
         let judge = MemoryRuleJudge()
         let attribution: DomainAttribution
-        switch await attributeDomain(request, text: text, judge: judge) {
+        switch attributed {
         case let .success(found): attribution = found
         case let .failure(error): return MemoryWrapupEntry(point: point, outcome: .error, message: error.message)
         }
@@ -419,40 +432,46 @@ extension MemoryEngine {
         var frontMatterScope: MemoryScope?
         /// The active project hub for the caller's `cwd`.
         var cwdHub: MemoryNoteRecord?
+        var explicitScope = false
     }
 
-    /// Domain attribution (§ 7): an explicit scope wins; then the judge,
-    /// when it is sure; then the cwd's project; otherwise outside. Fails
-    /// with the refusal text for a `scope` that is neither a domain nor a
-    /// valid front-matter scope.
+    func liveHub(cwd: String?) -> MemoryNoteRecord? {
+        cwd.flatMap { projectHub(forWorkingDirectory: $0) }
+    }
+
+    /// This local attribution also fences session corrections. A retired
+    /// private hub still supplies its domain if no live hub answers for cwd.
+    func localDomainAttribution(
+        scope: String?, cwd: String?, cwdHub: MemoryNoteRecord?
+    ) -> Result<DomainAttribution, MemoryVaultWriteError> {
+        let domains = vaultConfig.restricted
+        guard let scopeArgument = scope?.trimmingCharacters(in: .whitespaces), !scopeArgument.isEmpty else {
+            let hub = cwdHub ?? cwd.flatMap { projectHub(forWorkingDirectory: $0, includeRetired: true) }
+            return .success(DomainAttribution(domain: hub?.domain, cwdHub: cwdHub))
+        }
+        if domains.contains(scopeArgument) {
+            return .success(DomainAttribution(domain: scopeArgument, cwdHub: cwdHub, explicitScope: true))
+        }
+        let noteScope = MemoryScope(raw: scopeArgument)
+        guard noteScope.isValid, noteScope != .company else {
+            return .failure(MemoryVaultWriteError("'scope' must be global, project:<slug>, host:<slug>, service:<slug>, harness:<slug> or one of the vault's segregated domains (\(domains.joined(separator: ", ")))."))
+        }
+        return .success(DomainAttribution(frontMatterScope: noteScope, cwdHub: cwdHub, explicitScope: true))
+    }
+
+    /// The Vault write path can use its configured judge for unscoped notes.
+    /// Corrections always keep the local attribution above.
     private func attributeDomain(
         _ request: MemorySaveRequest, text: String, judge: any MemoryJudge
     ) async -> Result<DomainAttribution, MemoryVaultWriteError> {
+        let attributed = localDomainAttribution(scope: request.scope, cwd: request.cwd, cwdHub: liveHub(cwd: request.cwd))
         let domains = vaultConfig.restricted
-        let scopeArgument = request.scope?.trimmingCharacters(in: .whitespaces)
-        let cwdHub = request.cwd.flatMap { projectHub(forWorkingDirectory: $0) }
-        // Attribution also counts a retired hub: archiving a domain project's
-        // hub does not move that project's new notes out of the domain.
-        let cwdDomainHub = cwdHub ?? request.cwd.flatMap { projectHub(forWorkingDirectory: $0, includeRetired: true) }
-        var result = DomainAttribution(domain: nil, frontMatterScope: nil, cwdHub: cwdHub)
-        if let scopeArgument, !scopeArgument.isEmpty {
-            if domains.contains(scopeArgument) {
-                result.domain = scopeArgument
-            } else if MemoryScope(raw: scopeArgument).isValid, scopeArgument != MemoryScope.company.raw {
-                result.frontMatterScope = MemoryScope(raw: scopeArgument)
-            } else {
-                return .failure(MemoryVaultWriteError("'scope' must be global, project:<slug>, host:<slug>, service:<slug>, harness:<slug> or one of the vault's segregated domains (\(domains.joined(separator: ", ")))."))
-            }
-        } else {
-            var verdict = MemoryDomainVerdict.uncertain
-            if judge.isModelBacked, !domains.isEmpty {
-                verdict = (try? await judge.domainCheck(text, domains: domains)) ?? .uncertain
-            }
-            switch verdict {
-            case let .domain(name) where domains.contains(name): result.domain = name
-            case .outside: result.domain = nil
-            default: result.domain = cwdDomainHub?.domain
-            }
+        guard case var .success(result) = attributed, !result.explicitScope, judge.isModelBacked, !domains.isEmpty
+        else { return attributed }
+        switch try? await judge.domainCheck(text, domains: domains) {
+        case let .domain(name) where domains.contains(name): result.domain = name
+        case .outside: result.domain = nil
+        default: break
         }
         return .success(result)
     }

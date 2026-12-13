@@ -109,9 +109,48 @@ public struct MemoryContextHub: Sendable, Encodable {
     }
 }
 
+struct MemoryCorrectionSection {
+    static let heading = "## Recent corrections on this connection"
+    let items: [MemorySessionCorrection]
+    let omitted: Int
+    let cost: Int
+
+    init?(_ corrections: [MemorySessionCorrection], maxChars: Int) {
+        guard !corrections.isEmpty else { return nil }
+        // Heading, blank line, and the separator from the next section.
+        var remaining = maxChars - Self.heading.count - 3
+        var shown: [MemorySessionCorrection] = []
+        for (offset, correction) in corrections.enumerated() {
+            let lineCost = correction.line.count + 1
+            let left = corrections.count - offset - 1
+            let noticeCost = left > 0 ? Self.omission(left).count + 1 : 0
+            guard lineCost + noticeCost <= remaining else { break }
+            shown.append(correction)
+            remaining -= lineCost
+        }
+        let omitted = corrections.count - shown.count
+        self.items = shown
+        self.omitted = omitted
+        cost = Self.text(shown, omitted: omitted).count + 2
+    }
+
+    static func text(_ items: [MemorySessionCorrection], omitted: Int) -> String {
+        var lines = items.map(\.line)
+        if omitted > 0 { lines.append(omission(omitted)) }
+        return heading + "\n\n" + lines.joined(separator: "\n")
+    }
+
+    private static func omission(_ count: Int) -> String {
+        "-- \(count) more correction\(count == 1 ? "" : "s") did not fit; memory.wrapup lists those not saved yet."
+    }
+
+}
+
 public struct MemoryContextResult: Sendable, Encodable {
     public let project: String?
     public let sections: [MemoryContextSection]
+    var corrections: [MemorySessionCorrection]? = nil
+    var correctionsOmitted: Int? = nil
     public var relatedHubs: [MemoryContextHub] = []
     public var relatedSkills: [String] = []
     public let omitted: Int
@@ -120,6 +159,15 @@ public struct MemoryContextResult: Sendable, Encodable {
 
 struct MemoryWrapupResult: Sendable, Encodable {
     let entries: [MemoryWrapupEntry]
+    var pendingCorrections: [MemorySessionCorrection]? = nil
+    var correctionNext: String? = nil
+
+    var text: String {
+        let points = entries.map(\.line).joined(separator: "\n")
+        guard let pendingCorrections, let correctionNext else { return points }
+        return points + "\n\n## Corrections to review\n\n"
+            + pendingCorrections.map(\.line).joined(separator: "\n") + "\n\n" + correctionNext
+    }
 }
 
 struct MemoryWrapupEntry: Sendable, Encodable {
@@ -272,6 +320,7 @@ public struct MemoryWriteResult: Sendable, Encodable, Equatable {
     public let related: [String]
     public let message: String
     public var findabilityHint: String? = nil
+    var correctionNotice: String? = nil
 }
 
 /// Rendering rules shared by every surface: trust tags (§ 6), Obsidian links
@@ -433,6 +482,9 @@ public enum MemoryFormatting {
 
     public static func text(_ result: MemoryContextResult) -> String {
         var parts: [String] = []
+        if let corrections = result.corrections {
+            parts.append(MemoryCorrectionSection.text(corrections, omitted: result.correctionsOmitted ?? 0))
+        }
         if let project = result.project { parts.append("Project: \(project)") }
         for section in result.sections where !section.items.isEmpty {
             // Headlines in a row read as a list: one line each.
@@ -509,6 +561,7 @@ public enum MemoryFormatting {
         if let link = result.link { lines.append(link) }
         if !result.related.isEmpty { lines.append("related: " + result.related.joined(separator: ", ")) }
         if let hint = result.findabilityHint { lines.append(hint) }
+        if let notice = result.correctionNotice { lines.append(notice) }
         return lines.joined(separator: "\n")
     }
 }

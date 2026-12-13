@@ -428,9 +428,9 @@ Vibe Bar persists derived data under the user's **real** home directory:
 ├── quota_alert_state.json      (what quota alerts were already sent, see below)
 ├── session_structure.sqlite3   (derived turn/step outline + stats, see below)
 ├── session_activity.sqlite3    (derived tool / skill counts for the Usage page, see below)
-├── memory/           (memory engine cache, see below)
+├── memory/           (memory engine sidecars, see below)
 │   ├── device_id     (random per-Mac id for the § 12 generator rule)
-│   └── <vault id>/   (index.sqlite3, usage.sqlite3, state.json)
+│   └── <vault id>/   (index.sqlite3, usage.sqlite3, corrections.sqlite3, state.json)
 ├── model_usage.json            (model layer's daily counts and last error category, § 7)
 ├── session_insights.json       (session intelligence: per-purpose daily counts, work-category verdicts, accepted/ignored project suggestions, announced turns, § 7)
 └── mcp.sock          (socket, 0600, only while the app runs — see § 5.1)
@@ -449,10 +449,11 @@ version other than the current one is deleted and rebuilt, never migrated.
 A rebuild swaps through an `index-swap-*` placeholder in the same directory
 (never the system temp folder), cleared when the engine opens.
 `usage.sqlite3` counts retrievals per note and device and keeps local MCP
-query events (§ 7). `state.json` records the last full scan, the last brief day and
-writes that were started but not finished. The whole directory is derived:
-deleting it costs a re-index of the vault and nothing else. The vault id
-becomes a folder name only after `MemoryVaultRegistry.isSafeVaultID` accepts
+query events (§ 7). `corrections.sqlite3` holds temporary session corrections.
+`state.json` records the last full scan, the last brief day and
+writes that were started but not finished. Deleting the directory drops
+temporary corrections and requires a vault re-index. The vault id becomes a
+folder name only after `MemoryVaultRegistry.isSafeVaultID` accepts
 it as one safe path component. Indexing is incremental by size and mtime,
 commits in batches (so an interrupted first index resumes), runs off the main
 actor inside the `MemoryEngine` actor, awaits between batches so reads
@@ -833,7 +834,8 @@ user config entry changes. A new tool must keep `mcp_vibebar_<underscore
 name>` within 64 characters — the test checks it.
 
 **The memory tools are their own surface.** `memory.context`,
-`memory.search`, `memory.read`, `memory.review`, `memory.wrapup` (read) and `memory.save`,
+`memory.search`, `memory.read`, `memory.review`, `memory.wrapup` (vault reads),
+`memory.correction` (local sidecar) and `memory.save`,
 `memory.verify`, `memory.supersede`, `memory.forget`, `memory.rehome`, `memory.tag` (write) live in
 `Sources/VibeBarCore/Memory/MemoryMCPSurface.swift`, not in
 `MCPToolCatalog`: `MCPServer.memory` is set by `MCPController` when the app
@@ -1369,6 +1371,15 @@ capture against § 8 before committing it — a screenshot is source content.
   characters. A credential match leaves the query field null. Retention is
   30 days and at most 5,000 rows. The tool-only query miss review requires
   explicit scope to show a segregated domain's events.
+  `corrections.sqlite3` keeps agent-recorded user corrections in the local
+  per-vault sidecar. The bridge session UUID or the client's thread/session
+  ID keys the store. Context and recording resolve the cwd project domain.
+  Wrapup and save use the same local rule, with an explicit scope taking
+  precedence. Each session holds up to 50 active entries and expires after
+  seven days without correction activity. Reads only update in-memory
+  activity. Maintenance flushes it and removes expired rows using an index.
+  `memory.correction` scans for credentials before writing, works with vault
+  writes disabled, and neither changes the vault nor enters its sync.
   `MemoryWriteTests` covers each refusal. Segregated domains (the folders
   `memory.json` lists under `restricted`) are searched like any note with
   their domain in the trust tag, but the engine never writes a link,

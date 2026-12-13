@@ -182,6 +182,7 @@ extension MemoryEngine {
     }
 
     private func performMaintenance(briefEnabled: Bool, force: Bool) -> MemoryMaintenanceReport {
+        pruneCorrections()
         var report = MemoryMaintenanceReport()
         guard reloadVaultConfig() else {
             report.skipped = "vault unavailable"
