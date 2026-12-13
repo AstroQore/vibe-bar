@@ -448,8 +448,8 @@ an (empty unless an embedder is configured) embeddings table; a schema
 version other than the current one is deleted and rebuilt, never migrated.
 A rebuild swaps through an `index-swap-*` placeholder in the same directory
 (never the system temp folder), cleared when the engine opens.
-`usage.sqlite3` counts retrievals per note and device and is never written
-into a note. `state.json` records the last full scan, the last brief day and
+`usage.sqlite3` counts retrievals per note and device and keeps local MCP
+query events (§ 7). `state.json` records the last full scan, the last brief day and
 writes that were started but not finished. The whole directory is derived:
 deleting it costs a re-index of the vault and nothing else. The vault id
 becomes a folder name only after `MemoryVaultRegistry.isSafeVaultID` accepts
@@ -1363,6 +1363,12 @@ capture against § 8 before committing it — a screenshot is source content.
   the MCP write tools, on by default (`AppSettings.memory.allowWriteTools`);
   the brief and hub blocks are written only on the Mac named `generator` in
   `memory.json` and only while `AppSettings.memory.dailyBrief` is on.
+  `usage.sqlite3` also holds the local `query_log` table for MCP search
+  and context task retrieval. Writes are queued off the retrieval path.
+  `MemorySecretScanner` checks the query before clipping it to 200
+  characters. A credential match leaves the query field null. Retention is
+  30 days and at most 5,000 rows. The tool-only query miss review requires
+  explicit scope to show a segregated domain's events.
   `MemoryWriteTests` covers each refusal. Segregated domains (the folders
   `memory.json` lists under `restricted`) are searched like any note with
   their domain in the trust tag, but the engine never writes a link,

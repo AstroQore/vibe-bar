@@ -1,3 +1,4 @@
+import SQLite3
 import XCTest
 @testable import VibeBarCore
 
@@ -44,7 +45,7 @@ final class MemoryMCPSurfaceTests: XCTestCase {
         await engine.reconcile()
         box.availability = .ready(engine, MemoryMCPPolicy(allowWriteTools: false))
         let boundInit = try T.decode(await server.handle(line: T.line(id: 3, method: "initialize")))
-        XCTAssertTrue(boundInit["result"]?["instructions"]?.stringValue?.contains("call memory.context once") ?? false)
+        XCTAssertTrue(boundInit["result"]?["instructions"]?.stringValue?.hasPrefix("Shared memory: call memory.context once") ?? false)
     }
 
     func testUnboundAnswersClearlyAndWriteToolsAreGated() async throws {
@@ -85,28 +86,31 @@ final class MemoryMCPSurfaceTests: XCTestCase {
         ]))))
         XCTAssertFalse(T.isError(saved), text(saved))
         XCTAssertTrue(text(saved).hasPrefix("created: "))
+        XCTAssertTrue(text(saved).hasSuffix("everyday wording)."))
         let path = try XCTUnwrap(vault.markdownFiles().first)
         XCTAssertTrue(vault.read(path).contains("author: claude-code"))
 
         let search = try T.decode(await server.handle(line: T.call(id: 3, tool: "memory.search", arguments: .object(["query": .string("socket")]))))
         let searchText = text(search)
         XCTAssertTrue(searchText.hasPrefix("[1] The MCP socket is ~/.vibebar/mcp.sock and is mode 0600. · fact · project:vibe-bar [verified 2026-11-30]"), searchText)
-        XCTAssertTrue(searchText.contains("obsidian://open?vault=\(vault.vaultID)&file=notes%2F2026%2F"))
+        XCTAssertTrue(searchText.contains("## Excerpts"), searchText)
+        XCTAssertFalse(searchText.contains("obsidian://"), searchText)
         XCTAssertNil(search["result"]?["structuredContent"])
 
         let json = try T.decode(await server.handle(line: T.call(id: 4, tool: "memory.search", arguments: .object(["query": .string("socket"), "format": .string("json")]))))
         let items = try XCTUnwrap(T.structured(json)["items"]?.arrayValue)
         let id = try XCTUnwrap(items.first?["id"]?.stringValue)
         XCTAssertEqual(items.first?["trust"]?.stringValue, "[verified 2026-11-30]")
+        XCTAssertTrue(items.first?["link"]?.stringValue?.hasPrefix("obsidian://open?vault=\(vault.vaultID)&file=") == true)
 
         let read = try T.decode(await server.handle(line: T.call(id: 5, tool: "memory.read", arguments: .object(["id": .string(id)]))))
         XCTAssertTrue(text(read).contains("id \(id)"))
-        let context = try T.decode(await server.handle(line: T.call(id: 6, tool: "memory.context", arguments: .object(["task": .string("socket permissions")]))))
+        let context = try T.decode(await server.handle(line: T.call(id: 6, tool: "memory.context", arguments: .object(["task": .string("MCP socket")]))))
         XCTAssertTrue(text(context).contains("## Relevant to the task"))
         XCTAssertFalse(text(context).contains("obsidian://"), "a brief item carries its id, not the link")
         // A Codex-sized budget is still accepted, and raised to the floor.
         let small = try T.decode(await server.handle(line: T.call(id: 60, tool: "memory.context", arguments: .object([
-            "task": .string("socket permissions"), "maxChars": .int(300)
+            "task": .string("MCP socket"), "maxChars": .int(300)
         ]))))
         XCTAssertFalse(T.isError(small), text(small))
         XCTAssertTrue(text(small).contains("## Relevant to the task"), text(small))
@@ -120,10 +124,350 @@ final class MemoryMCPSurfaceTests: XCTestCase {
 
         // A second distinct client makes the author ambiguous.
         _ = await server.handle(line: T.line(id: 9, method: "initialize", params: .object(["clientInfo": .object(["name": .string("codex")])])))
-        let second = try T.decode(await server.handle(line: T.call(id: 10, tool: "memory.save", arguments: .object(["text": .string("Completely different penguin fact.")]))))
+        let second = try T.decode(await server.handle(line: T.call(id: 10, tool: "memory.save", arguments: .object([
+            "text": .string("Completely different penguin fact."),
+            "aliases": .array([.string("flightless bird")])
+        ]))))
+        XCTAssertFalse(text(second).contains("addAliases"))
         let secondID = try XCTUnwrap(text(second).components(separatedBy: "\n").dropFirst().first?.split(separator: " ").dropFirst().first)
         let secondPath = try XCTUnwrap(vault.markdownFiles().first { vault.read($0).contains(String(secondID)) })
         XCTAssertTrue(vault.read(secondPath).contains("author: unknown"))
+    }
+
+    private func call(
+        _ server: MCPServer, _ tool: String, _ args: [String: MCPJSON] = [:], client: String = "fixture-client"
+    ) async throws -> MCPJSON {
+        let line = T.line(id: 1, method: "tools/call", params: .object([
+            "name": .string(tool), "arguments": .object(args),
+            "_meta": .object([MCPToolNameTagger.clientMetaKey: .string(client)])
+        ]))
+        return try T.decode(await server.handle(line: line))
+    }
+
+    func testSearchListsAllRanksBeforeOpeningLongNotes() async throws {
+        let vault = try V()
+        let titles = ["Orion beacon setup", "Orion beacon diagnostics", "Orion beacon inventory"]
+        for (offset, title) in titles.enumerated() {
+            let body = offset == 0
+                ? String(repeating: "Orion beacon radiation and calibration details. ", count: 35)
+                : "Short excerpt for \(title)."
+            try vault.write("notes/orion-\(offset).md", V.note(
+                id: V.ulid(offset + 1), title: title, extra: offset == 0 ? ["pinned: true"] : [], body: body
+            ))
+        }
+        let engine = try vault.engine()
+        await engine.reconcile()
+        let box = Box()
+        box.availability = .ready(engine, MemoryMCPPolicy(allowWriteTools: true))
+        let server = server(box)
+        let budget = 415
+        let args: [String: MCPJSON] = ["query": .string("Orion beacon"), "maxChars": .int(Int64(budget))]
+        let compact = try await call(server, "memory.search", args)
+        let answer = text(compact)
+        let lines = answer.split(separator: "\n")
+        for (offset, title) in titles.enumerated() {
+            let line = try XCTUnwrap(lines.prefix(3).first { $0.contains(title) })
+            XCTAssertTrue(line.contains(V.ulid(offset + 1)), answer)
+            XCTAssertTrue(line.contains("matched: orion, beacon"), answer)
+        }
+        XCTAssertTrue(answer.hasPrefix("[1] \(titles[0])"), answer)
+        XCTAssertFalse(answer.contains("did not fit"), answer)
+        XCTAssertLessThanOrEqual(answer.count, budget)
+
+        let json = try await call(server, "memory.search", args.merging(["format": .string("json")]) { _, new in new })
+        let result = try T.structured(json)
+        let items = try XCTUnwrap(result["items"]?.arrayValue)
+        XCTAssertEqual(items.count, 3)
+        XCTAssertEqual(result["omitted"], .int(0))
+        XCTAssertNil(result["retryHint"])
+        XCTAssertTrue(items.contains { $0["flags"]?.arrayValue?.contains(.string("headline")) == true && $0["text"] == .string("") })
+        let expanded = try await call(server, "memory.search", ["query": .string("Orion beacon"), "maxChars": .int(650)])
+        XCTAssertTrue(text(expanded).contains("## Excerpts"), text(expanded))
+        XCTAssertTrue(text(expanded).contains("radiation and calibration"), text(expanded))
+        XCTAssertTrue(text(expanded).contains("Use memory.read for the full note."), text(expanded))
+
+        let limited = try await call(server, "memory.search", ["query": .string("Orion beacon"), "limit": .int(2)])
+        XCTAssertTrue(text(limited).contains("1 more match(es) did not fit"))
+    }
+
+    func testMCPArchiveFallbackUsesItsOwnScoreFloor() async throws {
+        let vault = try V()
+        try vault.write("notes/warm.md", V.note(
+            id: V.ulid(1), title: "Gyrocoil", extra: ["pinned: true"], body: "Current testing procedure."
+        ))
+        try vault.write("archive/cold.md", V.note(
+            id: V.ulid(2), title: "Bench procedure", body: "The gyrocoil was tested after assembly."
+        ))
+        let engine = try vault.engine()
+        await engine.reconcile()
+        let box = Box()
+        box.availability = .ready(engine, MemoryMCPPolicy(allowWriteTools: true))
+        let server = server(box)
+        let response = try await call(server, "memory.search", ["query": .string("gyrocoil"), "format": .string("json")])
+        let items = try XCTUnwrap(T.structured(response)["items"]?.arrayValue)
+        XCTAssertEqual(items.compactMap { $0["id"]?.stringValue }, [V.ulid(1), V.ulid(2)])
+        XCTAssertTrue(items.last?["flags"]?.arrayValue?.contains(.string("archive")) == true)
+        let warmScore = try XCTUnwrap(items.first?["score"]?.doubleValue)
+        let coldScore = try XCTUnwrap(items.last?["score"]?.doubleValue)
+        XCTAssertLessThan(coldScore, warmScore * MemoryRetrievalOptions.relativeScoreFloor)
+        let answer = try await call(server, "memory.search", ["query": .string("gyrocoil")])
+        XCTAssertTrue(text(answer).contains("id \(V.ulid(2))"), text(answer))
+    }
+
+    func testMCPZeroListsOnlyFiveWeakHeadlinesAndRecordsNoHits() async throws {
+        let vault = try V()
+        for i in 1...24 {
+            try vault.write("notes/atlas-\(i).md", V.note(
+                id: V.ulid(i), title: "Atlas index \(i)", body: "Unrelated excerpt sentinel."
+            ))
+        }
+        let engine = try vault.engine()
+        await engine.reconcile()
+        let box = Box()
+        box.availability = .ready(engine, MemoryMCPPolicy(allowWriteTools: true))
+        let server = server(box)
+        let response = try await call(server, "memory.search", ["query": .string("atlas"), "format": .string("json")])
+        let result = try T.structured(response)
+        let weak = try XCTUnwrap(result["weakCandidates"]?.arrayValue)
+        XCTAssertEqual(weak.count, 5)
+        XCTAssertTrue(weak.allSatisfy { $0["text"] == .string("") && $0["flags"]?.arrayValue?.contains(.string("headline")) == true })
+        XCTAssertEqual(result["items"]?.arrayValue, [])
+        XCTAssertEqual(result["omitted"], .int(0))
+
+        let formatted = try await call(server, "memory.search", ["query": .string("atlas")])
+        let output = text(formatted)
+        let weakRange = try XCTUnwrap(output.range(of: "## Weak matches (below the relevance floor)"))
+        XCTAssertTrue(output[weakRange.upperBound...].contains("Try another name"), output)
+        XCTAssertFalse(output.contains("excerpt sentinel"), output)
+        XCTAssertFalse(output.contains("## Excerpts"), output)
+        let counts = await engine.usageCounts()
+        XCTAssertTrue(counts.isEmpty)
+
+        let db = try XCTUnwrap(TimelineSQLite(url: vault.sidecar.appendingPathComponent("usage.sqlite3")))
+        defer { db.close() }
+        let statement = try XCTUnwrap(db.prepare("SELECT grade, hit_ids FROM query_log LIMIT 1"))
+        defer { sqlite3_finalize(statement) }
+        XCTAssertEqual(sqlite3_step(statement), SQLITE_ROW)
+        XCTAssertEqual(db.columnText(statement, 0), "zero")
+        XCTAssertEqual(db.columnText(statement, 1), "[]")
+    }
+
+    func testTightSearchBudgetKeepsFirstIDAndOnlyExpandedTextCounts() async throws {
+        let vault = try V()
+        let title = "Gyrocoil setup " + String(repeating: "Long title details ", count: 22) + "ending"
+        try vault.write("notes/gyrocoil.md", V.note(id: V.ulid(1), title: title, kind: "runbook",
+                                                  body: "Calibrate the gyrocoil against the reference weight."))
+        let engine = try vault.engine()
+        await engine.reconcile()
+        let box = Box()
+        box.availability = .ready(engine, MemoryMCPPolicy(allowWriteTools: true))
+        let server = server(box)
+
+        let query: [String: MCPJSON] = ["query": .string("gyrocoil"), "maxChars": .int(200)]
+        let compact = try await call(server, "memory.search", query)
+        XCTAssertTrue(text(compact).hasPrefix("[1] Gyrocoil setup "), text(compact))
+        XCTAssertTrue(text(compact).contains("…"), text(compact))
+        XCTAssertTrue(text(compact).contains("id \(V.ulid(1))"), text(compact))
+        XCTAssertFalse(text(compact).contains("## Excerpts"), text(compact))
+        XCTAssertLessThanOrEqual(text(compact).count, 200)
+        let json = try await call(server, "memory.search", query.merging(["format": .string("json")]) { _, new in new })
+        let item = try XCTUnwrap(T.structured(json)["items"]?.arrayValue?.first)
+        XCTAssertEqual(item["title"]?.stringValue, title)
+        let before = await engine.usageCounts()
+        XCTAssertTrue(before.isEmpty)
+        let expanded = try await call(server, "memory.search", ["query": .string("gyrocoil")])
+        XCTAssertTrue(text(expanded).contains("Calibrate the gyrocoil"), text(expanded))
+        let after = await engine.usageCounts()
+        XCTAssertEqual(after[V.ulid(1)], 1)
+    }
+
+    func testLexicalHintUsesVisibleAliasesAndEntryPagesOnly() async throws {
+        let vault = try V()
+        try vault.write("notes/astronomy.md", V.note(
+            id: V.ulid(1), title: "Telescope checks", extra: ["aliases: [Orionis]"], body: "Clean the mirror."
+        ))
+        try vault.write("hubs/orion-index.md", V.note(
+            id: V.ulid(2), title: "Orionis index", kind: "hub", scope: "project:orion-index", body: "Keep notes about the equipment."
+        ))
+        try vault.write("company/notes/astronomy.md", V.note(
+            id: V.ulid(3), title: "Private instrument", scope: "company",
+            extra: ["aliases: [Orionyx]"], body: "Company-only maintenance."
+        ))
+        let engine = try vault.engine()
+        await engine.reconcile()
+        let box = Box()
+        box.availability = .ready(engine, MemoryMCPPolicy(allowWriteTools: true))
+        let server = server(box)
+        let response = try await call(server, "memory.search", ["query": .string("Orionex"), "format": .string("json")])
+        let result = try T.structured(response)
+        XCTAssertEqual(result["items"]?.arrayValue, [])
+        let hint = try XCTUnwrap(result["retryHint"]?.stringValue)
+        XCTAssertTrue(hint.contains("Terms absent from the searched index: orionex"), hint)
+        XCTAssertTrue(hint.contains("Orionis"), hint)
+        XCTAssertTrue(hint.contains("Entry pages: orion-index"), hint)
+        XCTAssertFalse(hint.contains("Orionyx"), hint)
+        XCTAssertLessThanOrEqual(hint.count, 400)
+        let oversized = String(repeating: "q", count: 60)
+        let long = try await call(server, "memory.search", [
+            "query": .string(oversized + " Orionex"), "format": .string("json")
+        ])
+        let longHint = try XCTUnwrap(T.structured(long)["retryHint"]?.stringValue)
+        XCTAssertTrue(longHint.contains("Terms absent from the searched index: orionex"), longHint)
+        XCTAssertFalse(longHint.contains(String(oversized.prefix(10))), longHint)
+    }
+
+    func testQueryLogAndReviewUseTaskScopeAndKeepSecretsOut() async throws {
+        let vault = try V()
+        try vault.write("company/hubs/company-lab.md", V.note(
+            id: V.ulid(1), title: "Company lab", kind: "hub", scope: "project:company-lab", body: "Project state."
+        ))
+        try vault.write("notes/telescope.md", V.note(id: V.ulid(2), title: "Telescope guide", body: "Use an eyepiece."))
+        let engine = try vault.engine()
+        await engine.reconcile()
+        let box = Box()
+        box.availability = .ready(engine, MemoryMCPPolicy(allowWriteTools: true))
+        let server = server(box)
+        let miss = "unlisted rotorprobe"
+        _ = try await call(server, "memory.search", ["query": .string("  \(miss)\n")])
+        _ = try await call(server, "memory.context", ["task": .string("\n\(miss)  ")])
+        _ = try await call(server, "memory.search", ["query": .string("telescope rotorprobe")])
+        _ = try await call(server, "memory.search", ["query": .string("telescope")])
+        let confidentialQuery = "confidential rotorprobe"
+        _ = try await call(server, "memory.search", ["query": .string(confidentialQuery), "scope": .string("\n company \t")])
+        _ = try await call(server, "memory.context", [
+            "task": .string(confidentialQuery), "cwd": .string("/Users/example/work/company-lab")
+        ])
+        let longQuery = String(repeating: "q", count: 220)
+        _ = try await call(server, "memory.search", ["query": .string(longQuery), "scope": .string(" \n\t")])
+        let fakeSecret = "ghp_" + String(repeating: "1", count: 36)
+        _ = try await call(server, "memory.search", ["query": .string(longQuery + " " + fakeSecret)])
+        _ = try await call(server, "memory.context")
+
+        let review = try await call(server, "memory.review")
+        let publicText = text(review)
+        XCTAssertTrue(publicText.contains("[query-miss] \(miss) · 2 time(s) · zero 2 · weak 0"), publicText)
+        XCTAssertTrue(publicText.contains("[query-miss] telescope rotorprobe · 1 time(s) · zero 0 · weak 1"), publicText)
+        XCTAssertTrue(publicText.contains("query-miss: find the note that should have matched, then use memory.tag"), publicText)
+        XCTAssertFalse(publicText.contains(confidentialQuery), publicText)
+        XCTAssertFalse(publicText.contains(fakeSecret), publicText)
+        let company = try await call(server, "memory.review", ["scope": .string("company")])
+        XCTAssertTrue(text(company).contains("\(confidentialQuery) · 2 time(s)"), text(company))
+        XCTAssertFalse(text(company).contains(miss), text(company))
+        let ordinary = await engine.review()
+        XCTAssertNil(ordinary.counts["query-miss"])
+
+        let db = try XCTUnwrap(TimelineSQLite(url: vault.sidecar.appendingPathComponent("usage.sqlite3")))
+        defer { db.close() }
+        let statement = try XCTUnwrap(db.prepare("SELECT tool, query, scope, domain, grade, hit_ids, client FROM query_log ORDER BY id"))
+        defer { sqlite3_finalize(statement) }
+        var rows: [[String?]] = []
+        while sqlite3_step(statement) == SQLITE_ROW {
+            rows.append((0..<7).map { db.columnText(statement, Int32($0)) })
+        }
+        XCTAssertEqual(rows.count, 8)
+        guard rows.count == 8 else { return }
+        XCTAssertEqual(rows[0], ["memory.search", miss, nil, "", "zero", "[]", "fixture-client"])
+        XCTAssertEqual(rows[1][0], "memory.context")
+        XCTAssertEqual(rows[1][1], miss)
+        XCTAssertEqual(rows[2][4], "weak")
+        XCTAssertEqual(rows[3][4], "ok")
+        XCTAssertEqual(rows[3][5], "[\"\(V.ulid(2))\"]")
+        XCTAssertEqual(rows[4][2], "company")
+        XCTAssertEqual(rows[5][3], "company")
+        XCTAssertEqual(rows[6][1]?.count, 200)
+        XCTAssertNil(rows[6][2])
+        XCTAssertNil(rows[7][1])
+    }
+
+    func testRetiredCompanyHubsKeepContextQueriesInTheirDomain() async throws {
+        let vault = try V()
+        for (offset, status) in ["archived", "superseded"].enumerated() {
+            try vault.write("company/hubs/\(status)-lab.md", V.note(
+                id: V.ulid(offset + 1), title: "Company \(status) lab", kind: "hub", status: status,
+                scope: "project:\(status)-lab", body: "Company project state."
+            ))
+        }
+        let engine = try vault.engine()
+        await engine.reconcile()
+        let box = Box()
+        box.availability = .ready(engine, MemoryMCPPolicy(allowWriteTools: true))
+        let server = server(box)
+        for status in ["archived", "superseded"] {
+            let cwd = "/Users/example/work/\(status)-lab"
+            let task = "private \(status) rotorprobe"
+            let reference = await engine.context(cwd: nil, task: task)
+            let scoped = try await call(server, "memory.context", [
+                "task": .string(task), "cwd": .string(cwd), "format": .string("json")
+            ])
+            XCTAssertEqual(try T.structured(scoped), try MCPJSON.encoding(reference))
+        }
+
+        let company = try await call(server, "memory.review", ["scope": .string("company")])
+        let publicReview = try await call(server, "memory.review")
+        for status in ["archived", "superseded"] {
+            let once = "private \(status) rotorprobe · 1 time(s) · zero 1"
+            XCTAssertTrue(text(company).contains(once), text(company))
+            XCTAssertFalse(text(publicReview).contains("private \(status) rotorprobe"), text(publicReview))
+        }
+    }
+
+    func testQueryMissesFollowWeaklyLinkedAndAreCappedInRecentOrder() async throws {
+        let vault = try V()
+        try vault.write("notes/untagged.md", V.note(id: V.ulid(1), title: "Untagged fixture", body: "Example text."))
+        let engine = try vault.engine()
+        await engine.reconcile()
+        let box = Box()
+        box.availability = .ready(engine, MemoryMCPPolicy(allowWriteTools: true))
+        let server = server(box)
+        let sidecarUsage = await engine.usage
+        let usage = try XCTUnwrap(sidecarUsage)
+        let now = V.fixedNow
+        func log(_ query: String, secondsAgo: TimeInterval = 0) {
+            usage.record(MemoryQueryEvent(
+                date: now.addingTimeInterval(-secondsAgo), tool: .search, query: query, scope: nil, domain: nil,
+                grade: .zero, ids: [], client: "test"
+            ))
+        }
+        log("newest")
+        for i in 0..<11 { log("miss \(i)", secondsAgo: 60) }
+        log("older but inserted last", secondsAgo: 120)
+        let review = try await call(server, "memory.review", ["format": .string("json")])
+        let entries = try XCTUnwrap(T.structured(review)["entries"]?.arrayValue)
+        XCTAssertEqual(entries.first?["category"]?.stringValue, "weakly-linked")
+        let misses = entries.filter { $0["category"]?.stringValue == "query-miss" }
+        XCTAssertEqual(misses.compactMap { $0["title"]?.stringValue }, ["newest"] + (2...10).reversed().map { "miss \($0)" })
+    }
+
+    func testReadNeedsAnExplicitDomainAndResolvesBasenameWithinIt() async throws {
+        let vault = try V()
+        try vault.write("company/notes/private.md", V.note(
+            id: V.ulid(1), title: "Private fixture", scope: "company", body: "Segregated test content."
+        ))
+        try vault.write("notes/common.md", "# Public fixture\n\nPublic test content.")
+        try vault.write("company/notes/common.md", "# Company fixture\n\nOther segregated content.")
+        let engine = try vault.engine()
+        await engine.reconcile()
+        let box = Box()
+        box.availability = .ready(engine, MemoryMCPPolicy(allowWriteTools: true))
+        let server = server(box)
+        for scope in [nil, "global", "-company"] as [String?] {
+            var arguments: [String: MCPJSON] = ["id": .string(V.ulid(1))]
+            if let scope { arguments["scope"] = .string(scope) }
+            let refused = try await call(server, "memory.read", arguments)
+            XCTAssertTrue(T.isError(refused), text(refused))
+            let missing = try await call(server, "memory.read", ["id": .string(V.ulid(2))])
+            XCTAssertEqual(text(refused).replacingOccurrences(of: V.ulid(1), with: V.ulid(2)), text(missing))
+            XCTAssertTrue(text(refused).contains("name that domain in 'scope'"), text(refused))
+            XCTAssertFalse(text(refused).contains("company"), text(refused))
+            XCTAssertFalse(text(refused).contains("Segregated test content."), text(refused))
+        }
+        let admitted = try await call(server, "memory.read", ["id": .string(V.ulid(1)), "scope": .string("company")])
+        XCTAssertFalse(T.isError(admitted), text(admitted))
+        XCTAssertTrue(text(admitted).contains("Segregated test content."), text(admitted))
+        let publicNote = try await call(server, "memory.read", ["id": .string("common")])
+        XCTAssertTrue(text(publicNote).contains("Public test content."), text(publicNote))
+        let companyNote = try await call(server, "memory.read", ["id": .string("common"), "scope": .string("company")])
+        XCTAssertTrue(text(companyNote).contains("Other segregated content."), text(companyNote))
     }
 
     func testClientNameTracking() {

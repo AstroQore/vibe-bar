@@ -643,8 +643,17 @@ final class MemoryIndexDatabase {
         term: MemoryQueryTerm, filter: MemoryCandidateFilter, limit: Int?
     ) -> (all: Set<String>, inTitle: Set<String>) {
         guard !filter.classes.isEmpty, !filter.statuses.isEmpty, term.text.count >= 2 else { return ([], []) }
-        let table = term.usesTrigram ? "chunk_fts" : "chunk_bigram"
         let phrase = term.matchExpression
+        let all = candidatePaths(term: term, match: phrase, filter: filter, limit: limit)
+        guard !all.isEmpty else { return ([], []) }
+        return (all, candidatePaths(term: term, match: "title : " + phrase, filter: filter, limit: limit))
+    }
+
+    func candidatePaths(
+        term: MemoryQueryTerm, match: String, filter: MemoryCandidateFilter, limit: Int?, hubsOnly: Bool = false
+    ) -> Set<String> {
+        guard !filter.classes.isEmpty, !filter.statuses.isEmpty else { return [] }
+        let table = term.usesTrigram ? "chunk_fts" : "chunk_bigram"
         // Enum raw values only, never caller text, so they are safe inline.
         let classList = filter.classes.map { "'\($0.rawValue)'" }.sorted().joined(separator: ",")
         let statusList = filter.statuses.map { "'\($0.rawValue)'" }.sorted().joined(separator: ",")
@@ -682,27 +691,23 @@ final class MemoryIndexDatabase {
                 """)
             binds += ["project:" + project, project, project]
         }
+        if hubsOnly { clauses.append("n.is_hub = 1") }
         let extra = clauses.map { " AND " + $0 }.joined()
-        func paths(_ match: String) -> Set<String> {
-            let sql = """
-                SELECT DISTINCT c.path FROM \(table) JOIN chunks c ON c.rowid = \(table).rowid
-                JOIN notes n ON n.path = c.path
-                WHERE \(table) MATCH ? AND n.folder_class IN (\(classList)) AND n.status IN (\(statusList))\(extra)
-                \(limit.map { " LIMIT \(max(1, $0))" } ?? "")
-                """
-            guard let statement = db.prepare(sql) else { return [] }
-            defer { sqlite3_finalize(statement) }
-            db.bindText(statement, 1, match)
-            for (offset, value) in binds.enumerated() { db.bindText(statement, Int32(offset + 2), value) }
-            var result = Set<String>()
-            while sqlite3_step(statement) == SQLITE_ROW {
-                if let path = db.columnText(statement, 0) { result.insert(path) }
-            }
-            return result
+        let sql = """
+            SELECT DISTINCT c.path FROM \(table) JOIN chunks c ON c.rowid = \(table).rowid
+            JOIN notes n ON n.path = c.path
+            WHERE \(table) MATCH ? AND n.folder_class IN (\(classList)) AND n.status IN (\(statusList))\(extra)
+            \(limit.map { " LIMIT \(max(1, $0))" } ?? "")
+            """
+        guard let statement = db.prepare(sql) else { return [] }
+        defer { sqlite3_finalize(statement) }
+        db.bindText(statement, 1, match)
+        for (offset, value) in binds.enumerated() { db.bindText(statement, Int32(offset + 2), value) }
+        var result = Set<String>()
+        while sqlite3_step(statement) == SQLITE_ROW {
+            if let path = db.columnText(statement, 0) { result.insert(path) }
         }
-        let all = paths(phrase)
-        guard !all.isEmpty else { return ([], []) }
-        return (all, paths("title : " + phrase))
+        return result
     }
 
     /// Notes of the given classes and statuses: the corpus document
@@ -755,59 +760,5 @@ final class MemoryIndexDatabase {
         db.bindText(statement, 3, chunkPath)
         sqlite3_bind_int(statement, 4, Int32(ordinal))
         sqlite3_step(statement)
-    }
-}
-
-/// `usage.sqlite3`: per-note hit counts per device (§ 5). Never written into
-/// a note.
-final class MemoryUsageDatabase {
-    private let db: TimelineSQLite
-
-    init?(url: URL) {
-        guard let opened = TimelineSQLite(url: url) else { return nil }
-        db = opened
-        db.exec("PRAGMA journal_mode = WAL")
-        guard db.exec("""
-            CREATE TABLE IF NOT EXISTS hits (
-                note TEXT NOT NULL,
-                device TEXT NOT NULL,
-                count INTEGER NOT NULL,
-                last_hit REAL NOT NULL,
-                PRIMARY KEY (note, device)
-            );
-            """) else {
-            db.close()
-            return nil
-        }
-    }
-
-    deinit { db.close() }
-
-    func record(notes: [String], device: String, at date: Date) {
-        guard !notes.isEmpty, let statement = db.prepare("""
-            INSERT INTO hits (note, device, count, last_hit) VALUES (?, ?, 1, ?)
-            ON CONFLICT(note, device) DO UPDATE SET count = count + 1, last_hit = excluded.last_hit
-            """) else { return }
-        defer { sqlite3_finalize(statement) }
-        db.exec("BEGIN")
-        for note in Set(notes) {
-            sqlite3_reset(statement)
-            db.bindText(statement, 1, note)
-            db.bindText(statement, 2, device)
-            sqlite3_bind_double(statement, 3, date.timeIntervalSince1970)
-            sqlite3_step(statement)
-        }
-        db.exec("COMMIT")
-    }
-
-    /// Summed over every device row present.
-    func counts() -> [String: Int] {
-        guard let statement = db.prepare("SELECT note, SUM(count) FROM hits GROUP BY note") else { return [:] }
-        defer { sqlite3_finalize(statement) }
-        var result: [String: Int] = [:]
-        while sqlite3_step(statement) == SQLITE_ROW {
-            if let note = db.columnText(statement, 0) { result[note] = Int(sqlite3_column_int64(statement, 1)) }
-        }
-        return result
     }
 }

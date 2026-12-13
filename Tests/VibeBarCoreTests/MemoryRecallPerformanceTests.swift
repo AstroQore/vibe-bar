@@ -48,7 +48,10 @@ final class MemoryRecallPerformanceTests: XCTestCase {
         "盘点本地所有 harness 的 headless session，检查 Claude 派发 Codex 的实际启动方式",
         "看看为什么记忆系统召回了无关的内容", "改 Dot 墨水屏同步的排版", "release runbook deploy ssh"
     ]
-    static let searches = ["Grok 登录过期", "Vibe Bar 发布流程", "记忆 召回", "cookie oauth", "surge 临时规则", "worktree sidecar"]
+    static let searches = [
+        "Grok 登录过期", "Vibe Bar 发布流程", "记忆 召回", "cookie oauth", "surge 临时规则",
+        "worktree sidecar", "sidecarton unindexedrotor"
+    ]
 
     func testLatencyOnARealShapedVault() async throws {
         let vault = try Self.realShapedVault()
@@ -58,13 +61,18 @@ final class MemoryRecallPerformanceTests: XCTestCase {
         var contextTimes: [Double] = []
         for task in Self.contextTasks {
             let start = Date()
-            _ = await engine.context(cwd: "/Users/example/Code/vibe-bar", task: task)
+            _ = await engine.context(
+                cwd: "/Users/example/Code/vibe-bar", task: task,
+                maxChars: MemoryEngine.contextDefaultMaxChars, queryClient: "performance-test"
+            )
             contextTimes.append(Date().timeIntervalSince(start) * 1000)
         }
         var searchTimes: [Double] = []
         for query in Self.searches {
             let start = Date()
-            _ = await engine.search(MemorySearchRequest(query: query))
+            _ = await engine.searchForTool(
+                MemorySearchRequest(query: query, onlyNamedDomains: true), client: "performance-test"
+            )
             searchTimes.append(Date().timeIntervalSince(start) * 1000)
         }
         // Stage costs of one heavy query, for profiling.
@@ -86,6 +94,7 @@ final class MemoryRecallPerformanceTests: XCTestCase {
         print("RECALL-PERF-REAL search \(describe(searchTimes)) \(searchTimes.map { Int($0) })")
         print(String(format: "RECALL-PERF-REAL stages: termStatistics=%.0fms (%d terms) rankedRetrieval=%.0fms cold rankedRetrieval=%.0fms",
                      statsTime, stats.terms.count, rankTime, coldTime))
+        XCTAssertLessThan(searchTimes.max() ?? 0, 1_000, "ceiling for slow CI machines; includes hint and log paths")
         XCTAssertLessThan(contextTimes.max() ?? 0, 1_000, "ceiling for slow CI machines; RECALL-PERF-REAL has the figure")
     }
 }

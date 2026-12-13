@@ -68,11 +68,16 @@ final class MCPToolNamingTests: XCTestCase {
 
     // MARK: - tools/list
 
-    func testDefaultListIsTheDottedCatalogueUnchanged() async throws {
+    func testDefaultListKeepsDottedCatalogueAndMarksUpfrontTools() async throws {
         let response = try await respond(server(), method: "tools/list", params: nil)
         let listed = try XCTUnwrap(response["result"]?["tools"]?.arrayValue)
-        let expected = (MCPToolCatalog.all + MemoryMCPSurface.tools).map(\.json)
-        XCTAssertEqual(listed, expected)
+        let expected = MCPToolCatalog.all + MemoryMCPSurface.tools
+        XCTAssertEqual(listed.count, expected.count)
+        for (entry, tool) in zip(listed, expected) {
+            var fields = try XCTUnwrap(entry.objectValue)
+            assertUpfrontMetadata(fields.removeValue(forKey: "_meta"), for: tool.name)
+            XCTAssertEqual(MCPJSON.object(fields), tool.json)
+        }
     }
 
     func testStrictListUsesUnderscoreNamesAndKeepsEverythingElse() async throws {
@@ -87,12 +92,21 @@ final class MCPToolNamingTests: XCTestCase {
             XCTAssertNotNil(pattern.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)), name)
             XCTAssertEqual(entry["inputSchema"], tool.inputSchema)
             XCTAssertEqual(entry["title"]?.stringValue, tool.title)
+            assertUpfrontMetadata(entry["_meta"], for: tool.name)
             let description = try XCTUnwrap(entry["description"]?.stringValue)
             XCTAssertEqual(
                 MCPToolNaming.respell(description, style: .underscore),
                 description,
                 "\(name)'s description still names a tool in dotted form."
             )
+        }
+    }
+
+    private func assertUpfrontMetadata(_ metadata: MCPJSON?, for tool: String) {
+        if ["memory.context", "memory.search", "memory.read"].contains(tool) {
+            XCTAssertEqual(metadata, .object(["anthropic/alwaysLoad": .bool(true)]), tool)
+        } else {
+            XCTAssertNil(metadata, tool)
         }
     }
 

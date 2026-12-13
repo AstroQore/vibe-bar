@@ -14,9 +14,8 @@ enum MemoryLabels {
         case .duplicate: L10n.Workbench.Memory.Review.Category.duplicate
         case .proposal: L10n.Workbench.Memory.Review.Category.proposal
         case .pending: L10n.Workbench.Memory.Review.Category.pending
-        // Only the memory.review tool lists it (`includeWeaklyLinked`); the
-        // Workbench never asks for it, so it has no catalogue string yet.
-        case .weaklyLinked: L10n.Workbench.Memory.Review.Category.proposal
+        // These categories are only requested by the memory.review tool.
+        case .weaklyLinked, .queryMiss: L10n.Workbench.Memory.Review.Category.proposal
         }
     }
 }

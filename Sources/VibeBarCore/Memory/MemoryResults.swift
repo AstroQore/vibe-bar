@@ -59,9 +59,17 @@ public struct MemorySearchItem: Hashable, Sendable, Encodable {
 
 public struct MemorySearchResult: Sendable, Encodable {
     public let items: [MemorySearchItem]
-    /// Results that matched but did not fit `maxChars`.
+    /// Relevant notes missing from the ranked list (budget or limit).
     public let omitted: Int
     public let notice: String?
+    public var retryHint: String? = nil
+    public var weakCandidates: [MemorySearchItem]? = nil
+    /// Budgeted text for the first line; JSON keeps the original metadata.
+    var firstListLine: String? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case items, omitted, notice, retryHint, weakCandidates
+    }
 }
 
 public struct MemoryReadResult: Sendable, Encodable {
@@ -105,6 +113,8 @@ public struct MemoryReviewEntry: Hashable, Sendable, Encodable {
         /// only by its body. Listed by the `memory.review` tool, not in the
         /// Workbench queue or its counts (it is upkeep, not a problem).
         case weaklyLinked = "weakly-linked"
+        /// A recent zero or weak task query. Only shown by memory.review.
+        case queryMiss = "query-miss"
     }
 
     public let category: Category
@@ -145,6 +155,8 @@ extension MemoryReviewEntry.Category {
             "optional: act on the suggestion or leave it."
         case .pending:
             "open the file in Obsidian; a candidate replacement is finished by memory.verify with evidence."
+        case .queryMiss:
+            "find the note that should have matched, then use memory.tag with addAliases to add the user's words."
         case .weaklyLinked:
             "memory.tag adds tags, entities (existing hub slugs) and aliases (other-language names, abbreviations) so recall finds it."
         }
@@ -182,6 +194,7 @@ public struct MemoryWriteResult: Sendable, Encodable, Equatable {
     public let link: String?
     public let related: [String]
     public let message: String
+    public var findabilityHint: String? = nil
 }
 
 /// Rendering rules shared by every surface: trust tags (§ 6), Obsidian links
@@ -285,6 +298,62 @@ public enum MemoryFormatting {
         return parts.joined(separator: "\n\n")
     }
 
+    static func singleLine(_ text: String) -> String {
+        text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    static func searchListLine(_ item: MemorySearchItem, rank: Int, maxChars: Int? = nil) -> String {
+        let title = singleLine(item.title)
+        let prefix = "[\(rank)] "
+        let id = "id \(singleLine(item.id))"
+        let metadata = " · \(item.kind ?? "note") · \(singleLine(item.scope)) \(singleLine(item.trust)) · \(id)"
+        let matchedLabel = " · matched: "
+        let matched = item.matched.isEmpty ? "—" : singleLine(item.matched.joined(separator: ", "))
+        let full = prefix + title + metadata + matchedLabel + matched
+        guard let maxChars, full.count > maxChars else { return full }
+
+        func clipped(_ text: String, to length: Int) -> String {
+            text.count <= length ? text : String(text.prefix(length - 1)) + "…"
+        }
+
+        let titleBudget = maxChars - prefix.count - metadata.count
+        guard titleBudget > 0 else { return prefix + id }
+        let line = prefix + clipped(title, to: titleBudget) + metadata
+        let matchedBudget = maxChars - line.count - matchedLabel.count
+        return matchedBudget > 0 ? line + matchedLabel + clipped(matched, to: matchedBudget) : line
+    }
+
+    static let searchExcerptHeading = "## Excerpts"
+    static let searchWeakHeading = "## Weak matches (below the relevance floor)"
+
+    static func searchExcerpt(_ item: MemorySearchItem, rank: Int) -> String {
+        let heading = item.heading.isEmpty ? "" : " § " + singleLine(item.heading)
+        return "[\(rank)]\(heading)\n\(item.text)"
+    }
+
+    static func searchOmission(_ count: Int) -> String {
+        "-- \(count) more match(es) did not fit the ranked list (limit or maxChars)."
+    }
+
+    static func rankedSearchText(_ result: MemorySearchResult) -> String {
+        var parts: [String] = []
+        func listText(_ items: [MemorySearchItem]) -> String {
+            items.enumerated().map { offset, item in
+                (offset == 0 ? result.firstListLine : nil) ?? searchListLine(item, rank: offset + 1)
+            }.joined(separator: "\n")
+        }
+        if !result.items.isEmpty { parts.append(listText(result.items)) }
+        let excerpts = result.items.enumerated().compactMap { offset, item in
+            item.isHeadline ? nil : searchExcerpt(item, rank: offset + 1)
+        }
+        if !excerpts.isEmpty { parts.append(searchExcerptHeading + "\n\n" + excerpts.joined(separator: "\n\n")) }
+        if result.omitted > 0 { parts.append(searchOmission(result.omitted)) }
+        if let notice = result.notice { parts.append(notice) }
+        if let weak = result.weakCandidates { parts.append(searchWeakHeading + "\n\n" + listText(weak)) }
+        if let hint = result.retryHint { parts.append(hint) }
+        return parts.joined(separator: "\n\n")
+    }
+
     public static func text(_ result: MemoryContextResult) -> String {
         var parts: [String] = []
         if let project = result.project { parts.append("Project: \(project)") }
@@ -331,7 +400,11 @@ public enum MemoryFormatting {
         }.joined(separator: " · ")
         var lines = ["Review queue: " + summary]
         for entry in result.entries {
-            lines.append("- [\(entry.category.rawValue)] \(entry.title) (id \(entry.id)): \(entry.reason)\n  \(entry.link)")
+            if entry.category == .queryMiss {
+                lines.append("- [query-miss] \(singleLine(entry.title)) · \(entry.reason)")
+            } else {
+                lines.append("- [\(entry.category.rawValue)] \(entry.title) (id \(entry.id)): \(entry.reason)\n  \(entry.link)")
+            }
         }
         if result.omitted > 0 { lines.append("-- \(result.omitted) more entr(ies) beyond 'limit'.") }
         let shown = MemoryReviewEntry.Category.allCases.filter { category in result.entries.contains { $0.category == category } }
@@ -351,6 +424,7 @@ public enum MemoryFormatting {
         }
         if let link = result.link { lines.append(link) }
         if !result.related.isEmpty { lines.append("related: " + result.related.joined(separator: ", ")) }
+        if let hint = result.findabilityHint { lines.append(hint) }
         return lines.joined(separator: "\n")
     }
 }
