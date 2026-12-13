@@ -230,4 +230,29 @@ final class MemoryContextMapTests: XCTestCase {
         XCTAssertFalse(fallbackOnly.relatedSkills.contains("fragment-skill"))
     }
 
+
+    func testAnIndexOfAnotherSchemaThatCannotBeRemovedIsNotStampedCurrent() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibebar-index-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let url = directory.appendingPathComponent("index.sqlite3")
+        do {
+            var old = try XCTUnwrap(TimelineSQLite(url: url))
+            old.exec("CREATE TABLE notes (path TEXT PRIMARY KEY)")
+            old.userVersion = MemoryIndexDatabase.schemaVersion - 1
+            old.close()
+        }
+        // The file stays writable; its folder does not let it be removed.
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+        XCTAssertNil(MemoryIndexDatabase(url: url), "the old file must not be opened as the current schema")
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        var untouched = try XCTUnwrap(TimelineSQLite(url: url))
+        XCTAssertEqual(untouched.userVersion, MemoryIndexDatabase.schemaVersion - 1)
+        untouched.close()
+        XCTAssertNotNil(MemoryIndexDatabase(url: url), "once it can be removed, the index is rebuilt")
+    }
 }

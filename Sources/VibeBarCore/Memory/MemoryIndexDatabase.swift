@@ -160,6 +160,11 @@ final class MemoryIndexDatabase {
             for suffix in ["", "-wal", "-shm"] {
                 try? FileManager.default.removeItem(atPath: url.path + suffix)
             }
+            // A file that could not be removed still holds the old tables.
+            // Stamping the new version on it would stop every later rebuild
+            // and leave statements that name the new columns failing, so the
+            // index is reported unavailable and the next launch tries again.
+            guard !FileManager.default.fileExists(atPath: url.path) else { return nil }
             guard let fresh = TimelineSQLite(url: url) else { return nil }
             opened = fresh
         }
