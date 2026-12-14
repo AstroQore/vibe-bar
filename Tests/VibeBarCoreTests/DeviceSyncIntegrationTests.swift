@@ -1272,8 +1272,8 @@ final class DeviceSyncIntegrationTests: XCTestCase {
                                     sourcePath: "/Users/example/session.jsonl")
         _ = try await index.upsertSession(source)
         let read = DeviceSyncTranscriptService(engine: first, homeDirectory: "/Users/example", clock: { now })
-        let share = DeviceSyncTranscriptService(engine: second, homeDirectory: "/Users/example", clock: { now }, load: { _ in
-            let text = "Example transcript"
+        let share = DeviceSyncTranscriptService(engine: second, homeDirectory: "/Users/example", clock: { now }, load: { row in
+            let text = row.lastActiveAt == now ? "Example transcript" : "Updated transcript"
             return TranscriptWindow(messages: [.init(seq: 0, role: .user, text: text, timestamp: nil)],
                 textTruncated: [false], textBytes: [text.utf8.count], totalMessageCount: 1,
                 nextFrom: nil, reasons: [], bytesRead: Int64(text.utf8.count), fileBytes: Int64(text.utf8.count))
@@ -1301,6 +1301,15 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         let start = ContinuousClock.now
         let result = await read.remoteTranscript(sessionID: source.sessionID, device: secondID, waitUpTo: .seconds(4))
         let elapsed = start.duration(to: .now)
+        // No pre-push. Reopening after a metadata update must replace the
+        // first response even though its retention period has not elapsed.
+        let advanced = SessionSummary(provider: .codex, sessionID: source.sessionID,
+                                      lastActiveAt: now.addingTimeInterval(10), sourcePath: source.sourcePath)
+        _ = try await index.upsertSession(advanced)
+        let updated = await read.remoteTranscript(sessionID: source.sessionID, device: secondID,
+                                                  waitUpTo: .seconds(5), summary: advanced)
+        guard case let .available(newBody) = updated else { return XCTFail("No updated transcript arrived") }
+        XCTAssertEqual(newBody.messages.map(\.text), ["Updated transcript"])
         reader.cancel()
         responder.cancel()
         _ = await reader.result

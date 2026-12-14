@@ -41,6 +41,9 @@ public actor DeviceSyncTranscriptService {
     private var peerTraffic: [String: [SyncJSON]] = [:]
     private var bodies: [SyncTranscript.Key: Publication] = [:]
     private var requests: [Target: SyncTranscript.Request] = [:]
+    // The session and transcript feeds advance independently. Do not treat a
+    // response as complete merely because an earlier body is already on disk.
+    private var requiredActivity: [Target: Int64] = [:]
     private var queued: Set<Target> = []
     private var responseExpiry: [String: Int64] = [:]
     private var completed: [Target: (SyncTranscript.Response.Status, Int64)] = [:]
@@ -104,6 +107,7 @@ public actor DeviceSyncTranscriptService {
         peerTraffic = [:]
         bodies = [:]
         requests = [:]
+        requiredActivity = [:]
         queued = []
         responseExpiry = [:]
         completed = [:]
@@ -120,6 +124,7 @@ public actor DeviceSyncTranscriptService {
         let peers = await engine.devices()
         guard let peer = peers.first(where: { $0.id == deviceID && !$0.isLocal && $0.state != .revoked }) else { return .notFound }
         let target = Target(device: deviceID, key: .init(provider: provider, id: id))
+        let activity = (summary?.lastActiveAt ?? summary?.createdAt).flatMap(SyncQuota.seconds) ?? 0
         let timer = ContinuousClock()
         let deadline = timer.now.advanced(by: min(.seconds(20), max(.zero, waitUpTo)))
         var observedHead: UInt64?
@@ -129,7 +134,8 @@ public actor DeviceSyncTranscriptService {
             if observedHead != revision || bodyHeads != revision {
                 do {
                     try await indexBodies(peers: Set(peers.filter { !$0.isLocal && $0.state != .revoked }.map(\.id)))
-                    if let body = try await engine.store.transcript(owner: target.device, key: target.key, now: now) {
+                    if let body = try await engine.store.transcript(owner: target.device, key: target.key, now: now),
+                       body.active >= activity {
                         return .available(Self.transcript(body, peer: peer, summary: summary))
                     }
                 } catch { return .unavailable }
@@ -144,6 +150,8 @@ public actor DeviceSyncTranscriptService {
             }
             if requests[target]?.expires ?? 0 <= now {
                 guard requests.count < 128 else { return .unavailable }
+                completed[target] = nil
+                requiredActivity[target] = activity
                 requests[target] = .init(key: target.key, device: target.device, now: now)
                 queued.insert(target)
                 for observer in synchronizationObservers.values { observer.yield(.traffic) }
@@ -263,6 +271,7 @@ public actor DeviceSyncTranscriptService {
             if request.expires <= now {
                 queued.remove(target)
                 requests.removeValue(forKey: target)
+                requiredActivity[target] = nil
                 removedRequests[request.identifier] = request.expires
                 continue
             }
@@ -270,8 +279,11 @@ public actor DeviceSyncTranscriptService {
             guard let response = responses.first(where: {
                 $0.recipient == local && $0.nonce == request.nonce && $0.expires == request.expires
             }) else { continue }
-            if response.status == .available,
-               try await engine.store.transcript(owner: target.device, key: target.key, now: now) == nil { continue }
+            if response.status == .available {
+                guard let body = try await engine.store.transcript(owner: target.device, key: target.key, now: now),
+                      body.active >= (requiredActivity[target] ?? 0) else { continue }
+            }
+            requiredActivity[target] = nil
             completed[target] = (response.status, request.expires)
             queued.remove(target)
             requests.removeValue(forKey: target)
@@ -419,7 +431,7 @@ public actor DeviceSyncTranscriptService {
             bodies[key]?.pinnedUntil = max(previous.pinnedUntil, requestedUntil)
             return true
         }
-        if let check = preparation.checked[key], check.revision == revision {
+        if let check = preparation.checked[key], check.revision == revision, check.active == active {
             if let previous = bodies[key], previous.digest == check.digest {
                 bodies[key]?.pinnedUntil = max(previous.pinnedUntil, requestedUntil)
                 return true
@@ -433,7 +445,7 @@ public actor DeviceSyncTranscriptService {
            availableForEviction.first.map({ $0.value.active >= active }) ?? true { return false }
 
         let excerpt: DeviceSyncTranscriptPreparation.Excerpt?
-        if let cached = preparation.excerpt(for: key, revision: revision) {
+        if let cached = preparation.excerpt(for: key, revision: revision), cached.wire["active_at"]?.number == active {
             excerpt = cached
         } else {
             let window: TranscriptWindow?
