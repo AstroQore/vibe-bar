@@ -3,8 +3,23 @@
     <channel>
         <title>Vibe Bar</title>
         <item>
+            <title>1.11.1</title>
+            <pubDate>Mon, 14 Dec 2026 20:53:20 +0000</pubDate>
+            <link>https://github.com/AstroQore/vibe-bar/releases/tag/v1.11.1-dev.119</link>
+            <sparkle:channel>dev</sparkle:channel>
+            <sparkle:version>119</sparkle:version>
+            <sparkle:shortVersionString>1.11.1</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[# Vibe Bar 1.11.1 (dev)
+
+See the [full release notes](https://github.com/AstroQore/vibe-bar/releases/tag/v1.11.1-dev.119).
+]]></description>
+            <enclosure url="https://github.com/AstroQore/vibe-bar/releases/download/v1.11.1-dev.119/Vibe-Bar-1.11.1-dev.119-macOS-arm64.zip" length="29072078" type="application/octet-stream" sparkle:edSignature="YIcyer04FWRJyeYOC48InlWiEHuZskP71kRCHJ472dkG3aNF3mrHR9gxySIToZZH98/BVZw+8ZJ+mPU6zRHzCQ=="/>
+        </item>
+        <item>
             <title>1.11.0</title>
-            <pubDate>Mon, 14 Dec 2026 17:25:37 +0000</pubDate>
+            <pubDate>Mon, 14 Dec 2026 20:53:19 +0000</pubDate>
             <link>https://github.com/AstroQore/vibe-bar/releases/tag/v1.11.0</link>
             <sparkle:version>118</sparkle:version>
             <sparkle:shortVersionString>1.11.0</sparkle:shortVersionString>
@@ -15,21 +30,6 @@
 See the [full release notes](https://github.com/AstroQore/vibe-bar/releases/tag/v1.11.0).
 ]]></description>
             <enclosure url="https://github.com/AstroQore/vibe-bar/releases/download/v1.11.0/Vibe-Bar-1.11.0-macOS-arm64.zip" length="28997418" type="application/octet-stream" sparkle:edSignature="3UjMg28vGl3jKUMdZF7rbPbd0b4zBLKCVP3jno4jnpV/p7hFfp+uebo4W1SdZK3JL7ApiphJ0Udyltr170h+Bw=="/>
-        </item>
-        <item>
-            <title>1.10.9</title>
-            <pubDate>Mon, 14 Dec 2026 17:25:38 +0000</pubDate>
-            <link>https://github.com/AstroQore/vibe-bar/releases/tag/v1.10.9-dev.117</link>
-            <sparkle:channel>dev</sparkle:channel>
-            <sparkle:version>117</sparkle:version>
-            <sparkle:shortVersionString>1.10.9</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <description sparkle:format="markdown"><![CDATA[# Vibe Bar 1.10.9 (dev)
-
-See the [full release notes](https://github.com/AstroQore/vibe-bar/releases/tag/v1.10.9-dev.117).
-]]></description>
-            <enclosure url="https://github.com/AstroQore/vibe-bar/releases/download/v1.10.9-dev.117/Vibe-Bar-1.10.9-dev.117-macOS-arm64.zip" length="25702145" type="application/octet-stream" sparkle:edSignature="l0I7rvUvUl9qeDkAiWm+CpOWHrMRExi3qkRI/h4m7S2g9rz79RPHRF6vRoirn2abdifvUNkdSm2Pi3zlE0GUCw=="/>
         </item>
     </channel>
 </rss>
