@@ -1582,7 +1582,17 @@ public enum CostUsageScanner {
                                output: event.output, cache: event.cache, costUSD: optionalCost ?? 0)
             }
             if emitBatch {
-                await emit(eventSink, tool: .grok, file: file, mtime: mtime, size: size, events: priced,
+                // A migrated or restored sibling may change which turns this
+                // unchanged file owns. Only the ledger needs this fingerprint.
+                let signature = priced.map { row in
+                    let id = row.event.messageId ?? ""
+                    return "\(id.utf8.count):\(id)\(row.event.model.utf8.count):\(row.event.model)"
+                }.joined()
+                let digest = PrivacyPreservingHash.fileComponent(
+                    prefix: "grok-batch-v1", rawValue: "\(size)|\(signature)")
+                let value = Int64(bitPattern: UInt64(digest.suffix(16), radix: 16) ?? 0)
+                let ownedSize = value == UsageEventFileBatch.staleFallbackSize ? -2 : value
+                await emit(eventSink, tool: .grok, file: file, mtime: mtime, size: ownedSize, events: priced,
                            sourceKey: sourceKey, retainedSince: cutoff, usageParserVersion: usageParserVersion)
             }
         }

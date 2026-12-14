@@ -74,7 +74,7 @@ public final class CostUsageService: ObservableObject {
                                       thisMacOnly: Bool, now: Date = Date()) -> UsageTokenHeadlineTotals {
         if !thisMacOnly && !hasPublishedDeviceUsage && !dashboardDays.isEmpty &&
             tools.contains(where: { $0 == .grok || $0 == .cursor }) {
-            guard let localLedger, hasDashboardLedger else {
+            guard let localLedger, dashboardLedgerDays != nil else {
                 return .merging(localLedger: nil, selectedRemote: .empty, mergedSnapshot: displayedTotals)
             }
             let base = UsageTokenHeadlineTotals.merging(localLedger: localLedger, selectedRemote: selectedRemote,
@@ -104,7 +104,7 @@ public final class CostUsageService: ObservableObject {
         return headline
     }
     private let dashboardExtras = CostAggregationCache()
-    private var hasDashboardLedger = false
+    private var dashboardLedgerDays: [ToolType: [String: Int]]?
     private var dashboardDays: [GrokDashboardUsage] = []
     private var dashboardTransfers: [GrokDashboardUsage.Transfer] = []
     private var localCostForSync: DeviceSyncLocalCost?
@@ -506,10 +506,7 @@ public final class CostUsageService: ObservableObject {
             }
         }
         dashboardTransfers = dashboardDays.isEmpty ? [] : ((try? await sink?.dashboardTransfers()) ?? [])
-        let known = dashboardDays.isEmpty ? nil : try? await sink?.dashboardTokenDays()
-        hasDashboardLedger = known != nil
-        dashboardExtras.setSource(GrokDashboardUsage.supplement(
-            [:], rows: dashboardDays, now: now, transfers: dashboardTransfers, ledgerDays: known ?? [:]))
+        dashboardLedgerDays = dashboardDays.isEmpty ? nil : try? await sink?.dashboardTokenDays()
         guard !costDataSettingsProvider().privacyModeEnabled else {
             await eraseLocalCostData()
             return
@@ -655,7 +652,7 @@ public final class CostUsageService: ObservableObject {
         dashboardDays = []
         dashboardTransfers = []
         dashboardExtras.setSource([:])
-        hasDashboardLedger = false
+        dashboardLedgerDays = nil
         localCostForSync = nil
         publishMergedSnapshots()
         extrasByTool = [:]
@@ -699,8 +696,12 @@ public final class CostUsageService: ObservableObject {
         })
         let synced = included.flatMap { Array(syncedSnapshots[$0] ?? [:]) }
         preSyncAggregations.setSource(base)
-        remoteAggregations.setSource(hasPublishedDeviceUsage || synced.isEmpty ? remoteSnapshots
-                                     : merged(remoteSnapshots, with: synced))
+        let remote = hasPublishedDeviceUsage || synced.isEmpty ? remoteSnapshots : merged(remoteSnapshots, with: synced)
+        remoteAggregations.setSource(remote)
+        // Recompute the net addition whenever probe selection changes.
+        dashboardExtras.setSource(GrokDashboardUsage.supplement(
+            remote, rows: dashboardDays, now: now, transfers: dashboardTransfers,
+            ledgerDays: dashboardLedgerDays ?? [:], extrasOnly: true))
         snapshots = publishedDeviceTotal ?? GrokDashboardUsage.supplement(
             synced.isEmpty ? base : merged(base, with: synced), rows: dashboardDays, now: now, transfers: dashboardTransfers)
     }

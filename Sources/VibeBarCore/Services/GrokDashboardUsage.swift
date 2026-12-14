@@ -58,9 +58,9 @@ struct GrokDashboardUsage: Codable, Equatable, Sendable {
     /// Fill only the difference above known local usage. The synchronized
     /// path does the same comparison after combining all devices in SQL.
     static func supplement(_ input: [ToolType: CostSnapshot], rows: [Self], now: Date, transfers: [Transfer] = [],
-                           ledgerDays: [ToolType: [String: Int]] = [:]) -> [ToolType: CostSnapshot] {
-        guard !rows.isEmpty else { return input }
-        var output = input
+                           ledgerDays: [ToolType: [String: Int]] = [:], extrasOnly: Bool = false) -> [ToolType: CostSnapshot] {
+        var output = extrasOnly ? [:] : input
+        guard !rows.isEmpty else { return output }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd"
@@ -92,7 +92,11 @@ struct GrokDashboardUsage: Codable, Equatable, Sendable {
             }
             if changed {
                 let extra = builder.snapshot(sourceCount: 1)
-                output[tool] = base.map { CostSnapshotAggregator.combinedSnapshot(tool: tool, snapshots: [$0, extra], now: now) } ?? extra
+                if !extrasOnly, let base {
+                    output[tool] = CostSnapshotAggregator.combinedSnapshot(tool: tool, snapshots: [base, extra], now: now)
+                } else {
+                    output[tool] = extra
+                }
             }
         }
         return output

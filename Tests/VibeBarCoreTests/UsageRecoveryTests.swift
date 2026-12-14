@@ -128,6 +128,15 @@ final class UsageRecoveryTests: XCTestCase {
     func testStandaloneDashboardHeadlineAddsOnlyLedgerShortfall() {
         let rows = [GrokDashboardUsage(workspace: "test", day: "2026-01-01", product: "Grok Bot",
                                        tokens: 200, chargedMicros: 0)]
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyy-MM-dd"
+        let now = fmt.date(from: "2026-01-01")!
+        var probe = RemoteCostSnapshotBuilder(tool: .cursor, now: now)
+        probe.add(occurredAt: now, model: nil, tokens: 70, costUSD: 1, requestCount: 0, dailyOnly: true)
+        let net = GrokDashboardUsage.supplement([.cursor: probe.snapshot(sourceCount: 1)], rows: rows, now: now,
+                                                ledgerDays: [.cursor: ["2026-01-01": 100]], extrasOnly: true)
+        XCTAssertEqual(net[.cursor]?.allTimeTokens, 30)
         for (known, expected) in [(0, 200), (150, 50), (1000, 0)] {
             let extra = GrokDashboardUsage.supplement([:], rows: rows, now: Date(),
                                                      ledgerDays: [.cursor: ["2026-01-01": known]])
@@ -219,6 +228,8 @@ final class UsageRecoveryTests: XCTestCase {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: home) }
         let now = Date()
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        let ledger = try UsageEventLedger(url: home.appendingPathComponent("ledger.sqlite3"))
         for id in ["original", "copy"] {
             let root = home.appendingPathComponent(".grok/agent-host/sessions/" + id)
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -226,9 +237,14 @@ final class UsageRecoveryTests: XCTestCase {
             try Data(data.utf8).write(to: root.appendingPathComponent("usage.json"))
         }
         for _ in 0..<2 {
-            let value = await CostUsageScanner.scan(tool: .grok, homeDirectory: home.path, now: now)
+            let value = await CostUsageScanner.scan(tool: .grok, homeDirectory: home.path, now: now, eventSink: ledger)
             let result = try XCTUnwrap(value)
             XCTAssertEqual(result.allTimeTokens, 300040)
+            let summary = try await ledger.summary(UsageLedgerFixtures.wideFilter(around: now))
+            XCTAssertEqual(summary.requests, 1)
+            let original = home.appendingPathComponent(".grok/agent-host/sessions/original/usage.json")
+            let replacement = Data(#"{"sessionId":"original","turns":[]}"#.utf8)
+            try replacement.write(to: original, options: .atomic)
             let p = try XCTUnwrap(CostPricingContext().grokEntry(for: "grok-4.7"))
             XCTAssertEqual(result.allTimeCostUSD, 100000 * p.input + 200000 * (p.cacheRead ?? p.input) + 40 * p.output, accuracy: 1e-7)
         }
