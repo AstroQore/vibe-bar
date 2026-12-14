@@ -128,9 +128,12 @@ public struct ServiceComponentGroup: Codable, Sendable, Hashable, Identifiable {
     public let id: String
     public let name: String
 
-    public init(id: String, name: String) {
+    public let publishedUptime: Double?
+
+    public init(id: String, name: String, publishedUptime: Double? = nil) {
         self.id = id
         self.name = name
+        self.publishedUptime = publishedUptime
     }
 
     /// Group id for a sub-provider section of a merged company snapshot.
@@ -189,6 +192,26 @@ public struct DayUptime: Codable, Sendable, Hashable, Identifiable {
 }
 
 public struct ServiceStatusSnapshot: Sendable, Hashable, Codable {
+    /// JSON can still report a new incident when the HTML history feed is
+    /// unavailable. Reuse history by stable component ID only.
+    public func retainingOpenAIHistory(from previous: Self?) -> Self {
+        guard tool == .codex, groups.isEmpty,
+              components.allSatisfy({ $0.uptimePercent == nil && $0.recentDays.isEmpty }),
+              let previous, previous.tool == tool, !previous.groups.isEmpty else { return self }
+        let indexed = Dictionary(previous.components.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let restored = components.map { current -> ServiceComponentSummary in
+            guard let old = indexed[current.id] else { return current }
+            return .init(id: current.id, name: current.name, status: current.status,
+                         groupId: old.groupId ?? current.groupId, uptimePercent: old.uptimePercent,
+                         recentDays: old.recentDays)
+        }
+        let ids = Set(restored.compactMap(\.groupId))
+        return .init(tool: tool, indicator: indicator, description: description, updatedAt: updatedAt,
+                     groups: previous.groups.filter { ids.contains($0.id) }, components: restored,
+                     recentIncidents: recentIncidents, incidentDays: incidentDays,
+                     incidentAdjustedUptimePercent: incidentAdjustedUptimePercent)
+    }
+
     public let tool: ToolType
     public let indicator: StatusIndicator
     /// The provider's own words for its current state, verbatim — "All
@@ -404,6 +427,7 @@ public struct ServiceStatusSnapshot: Sendable, Hashable, Codable {
         grok: ServiceStatusSnapshot?,
         cursor: ServiceStatusSnapshot?
     ) -> ServiceStatusSnapshot? {
+        if let grok, grok.groups.contains(where: { $0.id.hasPrefix("xai/") }) { return grok }
         guard let cursor else { return grok }
         // No Grok feed: stand in with an empty description rather than words
         // of our own. Empty means "the provider said nothing", and

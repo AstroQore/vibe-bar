@@ -76,7 +76,7 @@ extension SyncStore {
         """
 
     /// Raise when the index learns a record kind or a field it used to skip.
-    static let usageIndexFormat: Int64 = 2
+    static let usageIndexFormat: Int64 = 3
 
     static func prepareUsageIndex(_ db: SyncDatabase) throws {
         try db.exec(usageIndexSchema)
@@ -86,7 +86,7 @@ extension SyncStore {
         try db.exec("CREATE TABLE IF NOT EXISTS usage_index_format (version INTEGER PRIMARY KEY) WITHOUT ROWID")
         if try db.all("SELECT 1 FROM usage_index_format WHERE version=?", [.int(usageIndexFormat)]).isEmpty {
             try db.transaction {
-                try db.exec("DELETE FROM usage_index_heads; DELETE FROM usage_index_format;")
+                try db.exec("DELETE FROM usage_index_heads; DELETE FROM usage_index_format; DROP VIEW IF EXISTS usage_cost_adjusted;")
                 try db.run("INSERT INTO usage_index_format VALUES (?)", [.int(usageIndexFormat)])
             }
         }

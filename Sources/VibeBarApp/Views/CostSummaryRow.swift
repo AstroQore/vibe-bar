@@ -21,6 +21,11 @@ struct CostSummaryRow: View {
                 }
             }
             .padding(.top, density.bucketRowSpacing)
+            if snapshot.hasUnpricedDashboardUsage {
+                Text(L10n.Workbench.Usage.Hero.costUnpriced)
+                    .font(.system(size: density.subtitleFontSize))
+                    .foregroundStyle(.secondary)
+            }
         } else {
             EmptyView()
         }

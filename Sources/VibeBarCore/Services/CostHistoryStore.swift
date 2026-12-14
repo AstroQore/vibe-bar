@@ -172,7 +172,7 @@ public actor CostHistoryStore {
     /// a request both its chat files and its telemetry log recorded (the
     /// stored days hold the sum of both). Their recent days are
     /// replaced by the first complete scan, as v3 did for Codex.
-    private static let currentHistoryCorrectionVersion = 5
+    private static let currentHistoryCorrectionVersion = 6
 
     /// How far back a pending recent-day replacement reaches, counting
     /// today: the request ledger's detail window, so the cost cards and the
@@ -754,6 +754,13 @@ public actor CostHistoryStore {
                 recent.append(ToolType.antigravity.rawValue)
             }
             storage.pendingRecentDayReplacements = recent
+        }
+        if applied < 6 {
+            var pending = storage.pendingRecentDayReplacements ?? []
+            for tool in [ToolType.codex, .grok] where !pending.contains(tool.rawValue) {
+                pending.append(tool.rawValue)
+            }
+            storage.pendingRecentDayReplacements = pending
         }
         if applied < 5 {
             var recent = storage.pendingRecentDayReplacements ?? []

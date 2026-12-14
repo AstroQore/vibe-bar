@@ -62,6 +62,89 @@ enum PricingHardcoded {
             "gpt-5.4-pro":         .init(input: 3e-5,    output: 1.8e-4,  cacheRead: nil),
             "gpt-5.5":             .init(input: 5e-6,    output: 3e-5,    cacheRead: 5e-7, fastMultiplier: 2.5),
             "gpt-5.5-pro":         .init(input: 3e-5,    output: 1.8e-4,  cacheRead: nil),
+            "gpt-6.2-sol": .init(
+                input: 2e-06,
+                output: 1e-05,
+                cacheRead: 1e-07,
+                cacheCreation: 2.5e-06,
+                thresholdTokens: 272000,
+                inputAboveThreshold: 4e-06,
+                outputAboveThreshold: 1.5e-05,
+                cacheReadAboveThreshold: 2e-07,
+                cacheCreationAboveThreshold: 5e-06,
+                fastMultiplier: 2,
+                ultrafast: .init(
+                    input: 6e-06,
+                    output: 3e-05,
+                    cacheRead: 3e-07,
+                    cacheCreation: 7.5e-06,
+                    thresholdTokens: 272000,
+                    inputAboveThreshold: 1.2e-05,
+                    outputAboveThreshold: 4.5e-05,
+                    cacheReadAboveThreshold: 6e-07,
+                    cacheCreationAboveThreshold: 1.5e-05
+                )
+            ),
+            "gpt-6.1-terra": .init(
+                input: 1e-06,
+                output: 5e-06,
+                cacheRead: 5e-08,
+                cacheCreation: 1.25e-06,
+                thresholdTokens: 272000,
+                inputAboveThreshold: 2e-06,
+                outputAboveThreshold: 7.5e-06,
+                cacheReadAboveThreshold: 1e-07,
+                cacheCreationAboveThreshold: 2.5e-06,
+                fastMultiplier: 2
+            ),
+            "gpt-6.2-astra": .init(
+                input: 8e-06,
+                output: 4e-05,
+                cacheRead: 4e-07,
+                cacheCreation: 1e-05,
+                thresholdTokens: 272000,
+                inputAboveThreshold: 1.6e-05,
+                outputAboveThreshold: 6e-05,
+                cacheReadAboveThreshold: 8e-07,
+                cacheCreationAboveThreshold: 2e-05,
+                fastMultiplier: 2,
+                ultrafast: .init(
+                    input: 2.4e-05,
+                    output: 0.00012,
+                    cacheRead: 1.2e-06,
+                    cacheCreation: 3e-05,
+                    thresholdTokens: 272000,
+                    inputAboveThreshold: 4.8e-05,
+                    outputAboveThreshold: 0.00018,
+                    cacheReadAboveThreshold: 2.4e-06,
+                    cacheCreationAboveThreshold: 6e-05
+                )
+            ),
+            "gpt-6.3-astra": .init(
+                input: 8e-06,
+                output: 4e-05,
+                cacheRead: 4e-07,
+                cacheCreation: 1e-05,
+                thresholdTokens: 272000,
+                inputAboveThreshold: 1.6e-05,
+                outputAboveThreshold: 6e-05,
+                cacheReadAboveThreshold: 8e-07,
+                cacheCreationAboveThreshold: 2e-05,
+                fastMultiplier: 2
+            ),
+            "codex-auto-review": .init(
+                input: 2e-07,
+                output: 1.2e-06,
+                cacheRead: 2e-08,
+                cacheCreation: 2.5e-07,
+                thresholdTokens: 272000,
+                inputAboveThreshold: 4e-07,
+                outputAboveThreshold: 1.8e-06,
+                cacheReadAboveThreshold: 4e-08,
+                cacheCreationAboveThreshold: 5e-07,
+                fastMultiplier: 2,
+                displayLabel: "Codex Auto Review"
+            ),
             "gpt-6-sol":           .init(input: 2e-6, output: 10e-6, cacheRead: 0.2e-6, cacheCreation: 2.5e-6,
                                         thresholdTokens: 272_000, inputAboveThreshold: 4e-6,
                                         outputAboveThreshold: 15e-6, cacheReadAboveThreshold: 0.4e-6,
@@ -97,6 +180,37 @@ enum PricingHardcoded {
             "claude-opus-4-5-20251101": .init(
                 input: 5e-6, output: 2.5e-5,
                 cacheCreation: 6.25e-6, cacheRead: 5e-7),
+            "claude-opus-5-5": .init(
+                input: 4e-06,
+                output: 2e-05,
+                cacheCreation: 5e-06,
+                cacheRead: 2e-07,
+                fastMultiplier: 2
+            ),
+            "claude-sonnet-5-5": .init(
+                input: 2e-06,
+                output: 1e-05,
+                cacheCreation: 2.5e-06,
+                cacheRead: 1e-07
+            ),
+            "claude-fable-5-2": .init(
+                input: 8e-06,
+                output: 4e-05,
+                cacheCreation: 1e-05,
+                cacheRead: 2e-07,
+                fastMultiplier: 2
+            ),
+            "claude-haiku-5-5": .init(
+                input: 1e-07,
+                output: 5e-07,
+                cacheCreation: 1.25e-07,
+                cacheRead: 1e-08,
+                thresholdTokens: 100000,
+                inputAboveThreshold: 5e-07,
+                outputAboveThreshold: 2.5e-06,
+                cacheCreationAboveThreshold: 6.25e-07,
+                cacheReadAboveThreshold: 5.0000000000000004e-08
+            ),
             "claude-opus-4-5": .init(
                 input: 5e-6, output: 2.5e-5,
                 cacheCreation: 6.25e-6, cacheRead: 5e-7),
@@ -179,6 +293,15 @@ enum PricingHardcoded {
             "grok-4":           .init(input: 3e-6,    output: 1.5e-5,  cacheRead: 7.5e-7),
             "grok-4-fast":      .init(input: 2e-7,    output: 5e-7,    cacheRead: 5e-8),
             "grok-4.1-fast":    .init(input: 2e-7,    output: 5e-7,    cacheRead: 5e-8),
+            "grok-4.7": .init(
+                input: 2e-06,
+                output: 6e-06,
+                cacheRead: 5e-07,
+                thresholdTokens: 200000,
+                inputAboveThreshold: 4e-06,
+                outputAboveThreshold: 1.2e-05,
+                cacheReadAboveThreshold: 1e-06
+            ),
             "grok-4.3":         .init(input: 1.25e-6, output: 2.5e-6,  cacheRead: 3.1e-7),
             "grok-4.20":        .init(input: 2e-6,    output: 6e-6,    cacheRead: 2e-7),
             "grok-3":           .init(input: 3e-6,    output: 1.5e-5,  cacheRead: 7.5e-7),
@@ -223,6 +346,11 @@ enum PricingHardcoded {
     private static let muse = PricingDataSet.ProviderTable<PricingDataSet.MuseEntry>(
         displayName: "Meta AI",
         models: [
+            "muse-wonder-1.0": .init(
+                input: 4e-06,
+                output: 2e-05,
+                cacheRead: 2e-07
+            ),
             "muse-spark-1.3":             .init(input: 1.25e-6, output: 4.25e-6, cacheRead: 1.5e-7),
             "muse-spark-1.2":             .init(input: 1.25e-6, output: 4.25e-6, cacheRead: 1.5e-7),
             "muse-spark-1.1":             .init(input: 1.25e-6, output: 4.25e-6, cacheRead: 1.5e-7),

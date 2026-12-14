@@ -1398,10 +1398,11 @@ private struct OverviewCostSummaryCard: View {
         // the Devices and Usage pages read. With none it is what it always was.
         let overview = environment.deviceSync.costOverview(tools: visibleCostProviders)
         let breakdown = OverviewDeviceBreakdown(overview, devices: environment.deviceSync.devices)
-        let thisMacOnly = breakdown == nil || deviceScope == .thisMac
+        let thisMacOnly = costService.overviewUsesLocalOnly(
+            hasPicker: breakdown != nil, selectedLocal: deviceScope == .thisMac, tools: visibleCostProviders)
         let totals = thisMacOnly
             ? breakdown?.local ?? overview.local ?? costService.totals(of: visibleCostProviders)
-            : overview.total
+            : (breakdown == nil ? costService.totals(of: visibleCostProviders) : overview.total)
         let remote = thisMacOnly ? costService.standaloneProbeTotals(of: visibleCostProviders)
             : breakdown?.remote ?? costService.remoteTotals(of: visibleCostProviders)
         let headlineTokens = costService.overviewTokenHeadline(

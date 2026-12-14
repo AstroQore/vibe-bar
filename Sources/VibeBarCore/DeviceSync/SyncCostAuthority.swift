@@ -2,6 +2,7 @@ import Foundation
 
 /// The device's established cost snapshots, before any peer contribution.
 public struct DeviceSyncLocalCost: Sendable, Equatable {
+    var dashboard: [GrokDashboardUsage] = []
     public let revision: UInt64
     public let snapshots: [ToolType: CostSnapshot]
 
@@ -65,6 +66,18 @@ enum SyncCostAuthority {
                 }
             }
         }
+        for row in local.dashboard where row.tokens > 0 {
+            guard let date = formatter.date(from: row.day), date <= now else { continue }
+            let product = row.product.replacingOccurrences(of: " ", with: "-")
+            let account = "gx-" + row.workspace + "-" + product
+            let id = identifier(tool: row.tool, day: row.day, account: account)
+            records.append(.init(identifier: id, payload: .object([
+                "schema": .int(1), "kind": .string(kind), "id": .string(id),
+                "tool": .string(row.tool.rawValue), "day": .string(row.day), "early": .bool(date < recent),
+                "tokens": .int(row.tokens), "micros": .int(0), "account": .string(account),
+                "models": .array([.array([.string(row.product), .int(row.tokens), .int(0)])])
+            ])))
+        }
         return records.sorted { $0.identifier < $1.identifier }
     }
 
@@ -88,7 +101,7 @@ enum SyncCostAuthority {
               let cost = value["micros"]?.number, (0...limit).contains(cost) else { return nil }
         let account = value["account"]?.text ?? ""
         if !account.isEmpty {
-            guard tool == .cursor, account.utf8.count <= 96,
+            guard tool == .cursor || (tool == .grok && account.hasPrefix("gx-")), account.utf8.count <= 96,
                   account.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0)
                       || (97...122).contains($0) || $0 == 45 || $0 == 95 }) else { return nil }
         }
@@ -129,7 +142,8 @@ extension SyncCostAuthority {
                MAX(0,a.tokens-COALESCE(l.tokens,0)) AS tokens,
                MAX(0,a.micros-COALESCE(l.micros,0)) AS micros
           FROM usage_cost_days a JOIN usage_cost_coverage ready ON ready.device=a.device
-          LEFT JOIN losses l ON l.device=a.device AND l.tool=a.tool AND l.source_day=a.day;
+          LEFT JOIN losses l ON l.device=a.device AND l.tool=a.tool AND l.source_day=a.day
+             AND a.account NOT GLOB 'gx-*';
         """
 
     static func index(_ value: SyncJSON, binding: [SyncDatabase.Value], db: SyncDatabase) throws {
@@ -150,7 +164,7 @@ extension SyncCostAuthority {
     /// includes both Cursor and Grok Bot. Pick a complete day observation by
     /// cost, then tokens, since the archive has no portable account key.
     static func table(_ ids: Set<String>, excludingEarly: Set<String>, schema: String = "device_usage.",
-                      combineAccounts: Bool = true) -> String {
+                      combineAccounts: Bool = true, ledger: Bool = false) -> String {
         func list(_ values: Set<String>) -> String {
             values.sorted().map { "'\($0)'" }.joined(separator: ",")
         }
@@ -158,15 +172,39 @@ extension SyncCostAuthority {
             SELECT * FROM \(schema)usage_cost_adjusted
              WHERE device IN (\(list(ids))) AND (early=0 OR device NOT IN (\(list(excludingEarly))))
             """
-        if !combineAccounts { return "(\(selected))" }
+        // A single device still needs local/dashboard reconciliation.
+        let native = ledger ? "ledger_days" : (combineAccounts ? "baseline" : "selected")
+        let tokenSource = ledger ? """
+            ledger_days AS (
+                SELECT device,tool,day,early,NULL AS models,'' AS account,NULL AS model_losses,tokens,0 AS micros
+                  FROM \(schema)usage_token_adjusted
+                 WHERE device IN (\(list(ids))) AND (early=0 OR device NOT IN (\(list(excludingEarly))))
+            ),
+            """ : ""
         return """
-            (WITH selected AS (\(selected)), ranked AS (
+            (WITH observed AS (\(selected)), selected AS (
+                SELECT * FROM observed WHERE account NOT GLOB 'gx-*'
+             ), anonymous AS (
+                SELECT device,day,tokens,micros FROM selected
+                 WHERE tool='cursor' AND account='' AND tokens>0
+             ), doubled AS (
+                -- Old desktop + browser imports could duplicate the entire
+                -- same-account stream. Require matching date sets, varied
+                -- usage, and exact duplication of BOTH series throughout.
+                SELECT a.device FROM anonymous a JOIN anonymous b ON a.day=b.day AND a.device<>b.device
+                 GROUP BY a.device,b.device
+                HAVING COUNT(*)>=7 AND COUNT(DISTINCT b.tokens)>=3 AND MIN(b.micros)>0
+                   AND COUNT(*)=(SELECT COUNT(*) FROM anonymous x WHERE x.device=a.device)
+                   AND COUNT(*)=(SELECT COUNT(*) FROM anonymous x WHERE x.device=b.device)
+                   AND MIN(a.tokens=2*b.tokens AND ABS(a.micros-2*b.micros)<=2)=1
+             ), ranked AS (
                 SELECT *,ROW_NUMBER() OVER (PARTITION BY day,account ORDER BY micros DESC,tokens DESC,device) AS copy
-                  FROM selected WHERE tool='cursor'
+                  FROM selected WHERE tool='cursor' AND (account!='' OR device NOT IN (SELECT device FROM doubled))
              ), named AS (
                 SELECT day,SUM(micros) AS micros,SUM(tokens) AS tokens
                   FROM ranked WHERE copy=1 AND account!='' GROUP BY day
              )
+             , baseline AS (
              SELECT * FROM selected WHERE tool!='cursor'
              UNION ALL
              SELECT r.device,r.tool,r.day,r.early,r.models,r.account,r.model_losses,r.tokens,r.micros
@@ -177,7 +215,49 @@ extension SyncCostAuthority {
                      SELECT 1 FROM ranked unknown WHERE unknown.day=r.day AND unknown.account='' AND unknown.copy=1
                         AND (unknown.micros,unknown.tokens)>(n.micros,n.tokens)
                  ))
-              ))
+              )), cloud AS (
+                SELECT *,ROW_NUMBER() OVER (PARTITION BY day,tool,account ORDER BY tokens DESC,device) AS choice
+                  FROM observed WHERE account GLOB 'gx-*'
+             ), \(tokenSource) native_days AS (
+                SELECT device,day,tool,SUM(tokens) AS total FROM \(native)
+                 WHERE tool IN (SELECT DISTINCT tool FROM cloud) GROUP BY device,day,tool
+             ), shifted AS (
+                -- Keep the displayed local day. Only the overlap calculation
+                -- moves known cross-midnight requests to their UTC chart day.
+                SELECT d.device,d.tool,d.day,date(e.ts,'unixepoch') AS utc,
+                       SUM(e.fresh_input+e.output+e.cache_read+e.cache_creation) AS amount
+                  FROM native_days d JOIN \(schema)usage_remote_events e
+                    ON e.device=d.device AND e.tool=d.tool AND e.source_day=d.day
+                 WHERE d.tool='grok' AND e.winner=1 AND e.via IS NULL AND COALESCE(e.status,'')!='failed'
+                   AND date(e.ts,'unixepoch')<>d.day
+                 GROUP BY d.device,d.tool,d.day,utc
+                 UNION ALL
+                 SELECT device,'cursor',day,date(day,'-1 day'),previous_utc
+                   FROM \(schema)usage_cursor_utc WHERE previous_utc>0
+                 UNION ALL
+                 SELECT device,'cursor',day,date(day,'+1 day'),next_utc
+                   FROM \(schema)usage_cursor_utc WHERE next_utc>0
+             ), transfers AS (
+                SELECT s.*,MIN(MAX(0,d.total-COALESCE(SUM(s.amount) OVER (
+                    PARTITION BY s.device,s.tool,s.day ORDER BY s.utc
+                    ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0)),s.amount) AS moved FROM shifted s
+                  JOIN native_days d USING(device,tool,day)
+             ), covered AS (
+                SELECT day,tool,SUM(n) AS counted FROM (
+                    SELECT day,tool,total AS n FROM native_days
+                    UNION ALL SELECT day,tool,-moved FROM transfers
+                    UNION ALL SELECT utc,tool,moved FROM transfers
+                ) GROUP BY day,tool
+             ), remainder AS (
+                SELECT c.*,MAX(0, c.tokens - MAX(0,COALESCE(b.counted,0) -
+                    COALESCE(SUM(c.tokens) OVER (PARTITION BY c.day,c.tool
+                       ORDER BY (c.account GLOB '*-Grok-Build') DESC,(c.account GLOB '*-Cursor') DESC,c.account
+                       ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0))) AS extra
+                FROM cloud c LEFT JOIN covered b ON c.day=b.day AND c.tool=b.tool WHERE c.choice=1
+             )
+             SELECT * FROM \(native)
+             UNION ALL
+             SELECT device,tool,day,early,models,account,NULL,extra,0 FROM remainder WHERE extra>0)
             """
     }
 
@@ -275,12 +355,15 @@ extension SyncCostAuthority {
         }
         var builder = RemoteCostSnapshotBuilder(tool: tool, now: now, calendar: calendar)
         for (day, points) in days.sorted(by: { $0.key < $1.key }) {
-            let named = points.keys.sorted().filter { !$0.isEmpty }.compactMap { points[$0] }
+            // These rows are already net of known usage. Resolve native
+            // account copies first, then add each dashboard remainder once.
+            let named = points.keys.sorted().filter { !$0.isEmpty && !$0.hasPrefix("gx-") }.compactMap { points[$0] }
+            let remainder = points.filter { $0.key.hasPrefix("gx-") }.values.reduce(0) { $0 + $1.totalTokens }
             let cost = named.reduce(0) { $0 + $1.costUSD }
             let tokens = named.reduce(0) { $0 + $1.totalTokens }
             let unknown = points[""]
             let point = unknown.flatMap { ($0.costUSD, $0.totalTokens) > (cost, tokens) ? $0 : nil }
-            builder.add(occurredAt: day, model: nil, tokens: point?.totalTokens ?? tokens,
+            builder.add(occurredAt: day, model: nil, tokens: (point?.totalTokens ?? tokens) + remainder,
                         costUSD: point?.costUSD ?? cost, requestCount: 0, dailyOnly: true)
         }
         return builder.snapshot(sourceCount: 1)

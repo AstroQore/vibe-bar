@@ -23,7 +23,11 @@ public actor ServiceStatusClient {
         switch tool {
         case .codex:  return try await fetchOpenAI(dayCount: dayCount, now: now)
         case .claude:
-            return try await fetchClassicStatuspage(tool: .claude, dayCount: dayCount, now: now)
+            async let current = fetchClassicStatuspage(tool: .claude, dayCount: dayCount, now: now)
+            let metrics = try? await fetchJSON(ClaudeAvailability.self,
+                from: URL(string: "https://assets.claude.ai/statuspage/availability.json")!)
+            let base = try await current
+            return metrics?.project(base, days: dayCount) ?? base
         case .gemini, .antigravity:
             // Both Gemini and Antigravity live under the same Google
             // Apps Status product (id `npdyhgECDJ6tB66MxXyo` =
@@ -65,16 +69,6 @@ public actor ServiceStatusClient {
 
     // MARK: - xAI Status (HTML status.x.ai)
 
-    private static let xAIComponentPageSpecs: [(id: String, name: String, path: String)] = [
-        ("grok-com", "Grok (Web)", "grok-com"),
-        ("ios-app", "Grok (iOS)", "ios-app"),
-        ("android-app", "Grok (Android)", "android-app"),
-        ("grok-in-x", "Grok in X", "grok-in-x"),
-        ("api-us-east-1", "API (us-east-1.api.x.ai)", "api-us-east-1"),
-        ("api-eu-west-1", "API (eu-west-1.api.x.ai)", "api-eu-west-1"),
-        ("api-console", "API Console", "api-console")
-    ]
-
     /// The lazy showcase endpoint's own batch limit, from the loader script.
     private static let statuspageShowcaseBatchLimit = 60
     /// Wall clock for the whole history read. `timeoutInterval` only measures
@@ -83,23 +77,68 @@ public actor ServiceStatusClient {
     private static let statuspageShowcaseDeadline: Duration = .seconds(12)
 
     private func fetchXAIStatus(dayCount: Int, now: Date) async throws -> ServiceStatusSnapshot {
-        let overviewHTML = try await fetchHTML(url: ToolType.grok.statusPageURL)
-        var componentPages: [(id: String, name: String, url: URL, html: String)] = []
-        for spec in Self.xAIComponentPageSpecs {
-            guard let url = URL(string: spec.path, relativeTo: ToolType.grok.statusPageURL)?.absoluteURL else {
-                continue
+        let xml = try await fetchHTML(url: URL(string: "https://status.x.ai/feed.xml")!)
+        return try Self.parseUnifiedXAI(xml, dayCount: dayCount, now: now)
+    }
+
+    nonisolated static func parseUnifiedXAI(_ xml: String, dayCount: Int, now: Date) throws -> ServiceStatusSnapshot {
+        let feed = XAIStatusFeed()
+        let parser = XMLParser(data: Data(xml.utf8))
+        parser.shouldResolveExternalEntities = false
+        parser.delegate = feed
+        guard parser.parse(), !feed.items.isEmpty else { throw ServiceStatusError.badResponse }
+        let clock = DateFormatter()
+        clock.locale = Locale(identifier: "en_US_POSIX")
+        clock.timeZone = TimeZone(secondsFromGMT: 0)
+        clock.dateFormat = "EEE, dd MMM yyyy HH:mm:ss z"
+        var incidents: [String: IncidentSummary] = [:]
+        var byService: [String: [IncidentSummary]] = [:]
+        for item in feed.items {
+            guard let title = item["title"], title.hasPrefix("["), let end = title.firstIndex(of: "]"),
+                  let id = item["guid"], !id.isEmpty, let raw = item["pubDate"], let start = clock.date(from: raw),
+                  let details = item["description"], let link = item["link"].flatMap(URL.init(string:)),
+                  link.scheme == "https", link.host == "status.x.ai" else { continue }
+            var service = String(title[title.index(after: title.startIndex)..<end])
+            guard !service.isEmpty else { continue }
+            if service == "Grok Build: Review Agents (Bugbot)" { service = "Grok Build: Review Agents" }
+            if service == "Grok (Build)" { service = "Grok Build" }
+            let resolved = details.range(of: "Resolved: ").flatMap {
+                clock.date(from: String(details[$0.upperBound...].prefix(while: { $0 != "<" })))
             }
-            if let html = try? await fetchHTML(url: url) {
-                componentPages.append((id: spec.id, name: spec.name, url: url, html: html))
+            let finished = details.contains("Status: RESOLVED")
+            let impact: IncidentImpact = details.contains("Severity: outage") ? .major : .minor
+            let incident = IncidentSummary(id: id, name: String(title[title.index(after: end)...]).trimmingCharacters(in: .whitespaces),
+                impact: impact, createdAt: start, resolvedAt: finished ? (resolved ?? start) : nil, url: link)
+            byService[service, default: []].append(incident)
+            incidents[id] = incident
+        }
+        guard !byService.isEmpty else { throw ServiceStatusError.badResponse }
+        let groups = ["Grok Build", "Grok Bot", "Grok", "Grok API", "Origin", "Accounts and Billing",
+                      "Websites", "Third-party Model Providers"]
+        var sections: [ServiceComponentGroup] = []
+        var components: [ServiceComponentSummary] = []
+        for group in groups {
+            let key = "xai/" + group
+            let names = byService.keys.filter { $0 == group || $0.hasPrefix(group + ": ") }.sorted()
+            guard !names.isEmpty else { continue }
+            sections.append(.init(id: key, name: group == "Grok Build" ? "Grok Build (Cursor)" : group))
+            for name in names {
+                let reports = byService[name] ?? []
+                let active = reports.filter { !$0.isResolved }
+                let status: ComponentStatusLevel = active.isEmpty ? .operational :
+                    (active.contains { $0.impact == .major } ? .majorOutage : .degradedPerformance)
+                let impacts = reports.map { (start: $0.createdAt, end: $0.resolvedAt ?? now, impact: $0.impact) }
+                // An incident feed establishes days with reports, not a measured uptime percentage.
+                components.append(.init(id: "xai/" + name, name: name == group ? group : String(name.dropFirst(group.count + 2)),
+                    status: status, groupId: key, uptimePercent: nil,
+                    recentDays: buildDayBuckets(from: impacts, dayCount: min(90, max(0, dayCount)), now: now)))
             }
         }
-        return Self.parseXAIStatusPages(
-            tool: .grok,
-            overviewHTML: overviewHTML,
-            componentPages: componentPages,
-            dayCount: dayCount,
-            now: now
-        )
+        guard let worst = components.map(\.status).max(by: { $0.severity < $1.severity })
+        else { throw ServiceStatusError.badResponse }
+        return ServiceStatusSnapshot(tool: .grok, indicator: xAIIndicator(for: worst), description: "",
+            updatedAt: now, groups: sections, components: components,
+            recentIncidents: Array(incidents.values.sorted { ($0.createdAt, $0.id) > ($1.createdAt, $1.id) }.prefix(4)))
     }
 
     nonisolated static func parseXAIStatusPages(
@@ -220,8 +259,8 @@ public actor ServiceStatusClient {
                 name: service.name,
                 status: service.status,
                 groupId: nil,
-                uptimePercent: service.status == .operational ? 100 : nil,
-                recentDays: buildDayBuckets(from: [], dayCount: dayCount, now: now)
+                uptimePercent: nil,
+                recentDays: []
             )
         }
     }
@@ -832,26 +871,23 @@ public actor ServiceStatusClient {
     // MARK: - OpenAI (incident.io with embedded streaming chunks)
 
     private func fetchOpenAI(dayCount: Int, now: Date) async throws -> ServiceStatusSnapshot {
-        let html = try await fetchHTML(url: ToolType.codex.statusPageURL)
+        let html = (try? await fetchHTML(url: ToolType.codex.statusPageURL)) ?? ""
+        try Task.checkCancellation()
         let summary = try await fetchJSON(SummaryDTO.self, from: ToolType.codex.statusSummaryAPI)
         let componentsDTO = try await fetchJSON(ComponentsDTO.self, from: ToolType.codex.statusComponentsAPI)
         let incidentsDTO = try await fetchJSON(IncidentsDTO.self, from: ToolType.codex.statusIncidentsAPI)
 
-        let combined = ServiceStatusClient.combinedNextChunks(html: html)
-        let groups = ServiceStatusClient.parseOpenAIGroups(combined: combined)
-        let groupAssignments = ServiceStatusClient.parseOpenAIComponentGroupMap(combined: combined, groups: groups)
-        let uptimeMap = ServiceStatusClient.parseOpenAIComponentUptime(combined: combined)
-        let perComponentIncidents = ServiceStatusClient.parseOpenAIPerComponentIncidents(combined: combined)
-
+        let history = Self.openAIHistory(html: html, now: now)
+        let groups = history.groups
         var components: [ServiceComponentSummary] = []
         for raw in componentsDTO.components {
-            let groupId = groupAssignments[raw.id]
-            let perDay = Self.buildDayBuckets(
-                from: perComponentIncidents[raw.id] ?? [],
-                dayCount: dayCount,
-                now: now
-            )
-            let uptime: Double? = uptimeMap[raw.id] ?? (perDay.isEmpty ? nil : Self.computeUptime(perDay))
+            let groupId = history.members[raw.id] ?? raw.group_id
+            let uptime = history.rates[raw.id]
+            let impacts = history.impacts[raw.id] ?? []
+            // Missing history is unknown. A sub-100 rate without any
+            // matching intervals is also insufficient to paint a green strip.
+            let perDay = impacts.isEmpty && uptime != 100 ? [] :
+                Self.buildDayBuckets(from: impacts, dayCount: dayCount, now: now)
             components.append(
                 ServiceComponentSummary(
                     id: raw.id,
@@ -933,8 +969,10 @@ public actor ServiceStatusClient {
     ) -> [DayUptime] {
         let today = calendar.startOfDay(for: now)
         var bucket: [Date: IncidentImpact] = [:]
-        for entry in impacts {
-            let start = calendar.startOfDay(for: entry.start)
+        guard dayCount > 0 else { return [] }
+        let first = calendar.date(byAdding: .day, value: 1 - dayCount, to: today) ?? today
+        for entry in impacts where entry.end >= first && entry.start <= now {
+            let start = max(first, calendar.startOfDay(for: entry.start))
             let end = calendar.startOfDay(for: entry.end)
             var d = start
             while d <= end {
@@ -1157,168 +1195,134 @@ public actor ServiceStatusClient {
 
     // MARK: - OpenAI HTML scraping
 
-    private nonisolated static func combinedNextChunks(html: String) -> String {
-        let pattern = #"self\.__next_f\.push\(\[1,\s*"((?:[^"\\]|\\.)*)"\]\)"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]) else {
-            return ""
-        }
-        let nsRange = NSRange(html.startIndex..<html.endIndex, in: html)
-        var combined = ""
-        regex.enumerateMatches(in: html, options: [], range: nsRange) { match, _, _ in
-            guard let m = match, m.numberOfRanges > 1, let r = Range(m.range(at: 1), in: html) else { return }
-            let raw = String(html[r])
-            // unescape JS string: \" -> ", \\ -> \, \n -> newline
-            let unescaped = raw
-                .replacingOccurrences(of: "\\\"", with: "\"")
-                .replacingOccurrences(of: "\\\\", with: "\\")
-                .replacingOccurrences(of: "\\n", with: "\n")
-                .replacingOccurrences(of: "\\u003c", with: "<")
-                .replacingOccurrences(of: "\\u003e", with: ">")
-                .replacingOccurrences(of: "\\u0026", with: "&")
-            combined.append(unescaped)
-        }
-        return combined
-    }
-
-    private nonisolated static func parseOpenAIGroups(combined: String) -> [ServiceComponentGroup] {
-        // Group definitions look like:
-        //   "display_aggregated_uptime":true,"hidden":false,"id":"<id>","name":"<name>"
-        // The marker "display_aggregated_uptime":true is the reliable anchor.
-        var seen = Set<String>()
+    struct OpenAIHistory {
         var groups: [ServiceComponentGroup] = []
-        let anchor = "\"display_aggregated_uptime\":true"
-        var search = combined.startIndex..<combined.endIndex
-        while let range = combined.range(of: anchor, range: search) {
-            let windowEnd = combined.index(range.upperBound, offsetBy: 400, limitedBy: combined.endIndex) ?? combined.endIndex
-            let window = combined[range.upperBound..<windowEnd]
-            if let id = extractStringField(in: window, key: "id"),
-               let name = extractStringField(in: window, key: "name"),
-               id != "$undefined" {
-                if seen.insert(id).inserted {
-                    groups.append(ServiceComponentGroup(id: id, name: name))
+        var members: [String: String] = [:]
+        var rates: [String: Double] = [:]
+        var impacts: [String: [(start: Date, end: Date, impact: IncidentImpact)]] = [:]
+    }
+
+    // Linear scan of Next Flight string frames. ICU's nested regex over
+    // escaped strings exceeded its stack on the production 400 KB frame.
+    nonisolated static func openAIHistory(html: String, now: Date) -> OpenAIHistory {
+        var result = OpenAIHistory()
+        var chunks = ""
+        var cursor = html.startIndex
+        while let tag = html.range(of: "self.__next_f.push(", range: cursor..<html.endIndex) {
+            guard let end = html.range(of: "</script>", range: tag.upperBound..<html.endIndex) else { break }
+            let script = html[tag.upperBound..<end.lowerBound]
+            cursor = end.upperBound
+            guard let closing = script.lastIndex(of: "]"),
+                  let frame = try? JSONSerialization.jsonObject(with: Data(script[...closing].utf8)) as? [Any],
+                  frame.count == 2, frame.first as? Int == 1, let text = frame.last as? String else { continue }
+            chunks += text
+        }
+        var groups: [(String, String)] = []
+        var groupIDs = Set<String>()
+        var groupRates: [String: Double] = [:]
+        var visited = Set<String>()
+        func visit(_ value: Any, depth: Int) {
+            guard depth < 80 else { return }
+            if let children = value as? [Any] {
+                for child in children { visit(child, depth: depth + 1) }
+                return
+            }
+            guard let obj = value as? [String: Any] else { return }
+            if obj["display_aggregated_uptime"] != nil, obj["hidden"] as? Bool != true,
+               let id = obj["id"] as? String, id != "$undefined", let name = obj["name"] as? String,
+               let children = obj["components"] as? [[String: Any]] {
+                if groupIDs.insert(id).inserted { groups.append((id, name)) }
+                for child in children {
+                    if let cid = child["component_id"] as? String { result.members[cid] = id }
                 }
             }
-            search = range.upperBound..<combined.endIndex
-        }
-        return groups
-    }
-
-    private nonisolated static func parseOpenAIComponentGroupMap(
-        combined: String,
-        groups: [ServiceComponentGroup]
-    ) -> [String: String] {
-        // Each group block is laid out as
-        //   {component_records... components_array_for_THIS_group} {anchor_for_THIS_group}
-        // so a group's components array is the LAST "components":[ ... ] BEFORE its anchor.
-        var map: [String: String] = [:]
-        let anchor = "\"display_aggregated_uptime\":true"
-        var anchorPositions: [(position: String.Index, end: String.Index)] = []
-        var search = combined.startIndex..<combined.endIndex
-        while let r = combined.range(of: anchor, range: search) {
-            anchorPositions.append((r.lowerBound, r.upperBound))
-            search = r.upperBound..<combined.endIndex
-        }
-        for (i, pos) in anchorPositions.enumerated() {
-            // Read group id from a window after the anchor
-            let idWindowEnd = combined.index(pos.end, offsetBy: 400, limitedBy: combined.endIndex) ?? combined.endIndex
-            guard let gid = extractStringField(in: combined[pos.end..<idWindowEnd], key: "id"), gid != "$undefined" else { continue }
-            // Slice from previous anchor (or start) up to current anchor
-            let sliceStart = i == 0 ? combined.startIndex : anchorPositions[i - 1].end
-            let sliceEnd = pos.position
-            let slice = combined[sliceStart..<sliceEnd]
-            // Find the LAST "components":[ in the slice
-            guard let arrayHeader = slice.range(of: "\"components\":[", options: .backwards) else { continue }
-            let arrayStart = arrayHeader.upperBound
-            var depth = 1
-            var inString = false
-            var escape = false
-            var endIndex = arrayStart
-            for idx in slice[arrayStart...].indices {
-                let ch = slice[idx]
-                if escape { escape = false; continue }
-                if ch == "\\" { escape = true; continue }
-                if ch == "\"" { inString.toggle(); continue }
-                if inString { continue }
-                if ch == "[" { depth += 1 }
-                else if ch == "]" {
-                    depth -= 1
-                    if depth == 0 { endIndex = idx; break }
+            if let rate = (obj["uptime"] as? String).flatMap(Double.init) ?? obj["uptime"] as? Double,
+               (0...100).contains(rate) {
+                if let id = obj["component_id"] as? String, id != "$undefined" { result.rates[id] = rate }
+                else if let gid = obj["status_page_component_group_id"] as? String { groupRates[gid] = rate }
+            }
+            if let id = obj["component_id"] as? String, id != "$undefined",
+               let raw = obj["start_at"] as? String, let start = flexibleDate(from: raw), start <= now,
+               let status = obj["status"] as? String, status != "operational",
+               visited.insert(id + "/" + raw + "/" + status).inserted {
+                let end = (obj["end_at"] as? String).flatMap { flexibleDate(from: $0) } ?? now
+                if end >= start, end.timeIntervalSince(start) < 366 * 86400 {
+                    result.impacts[id, default: []].append((start, min(end, now), openAIStatusImpact(status)))
                 }
             }
-            let arraySlice = slice[arrayStart..<endIndex]
-            for cid in matches(in: String(arraySlice), pattern: "\"component_id\":\"([0-9A-Z]{20,})\"") {
-                map[cid] = gid
-            }
+            for child in obj.values { visit(child, depth: depth + 1) }
         }
-        return map
-    }
-
-    private nonisolated static func extractStringField(in window: Substring, key: String) -> String? {
-        let needle = "\"" + key + "\":\""
-        guard let r = window.range(of: needle) else { return nil }
-        let start = r.upperBound
-        guard let endQuote = window[start...].firstIndex(of: "\"") else { return nil }
-        return String(window[start..<endQuote])
-    }
-
-    private nonisolated static func matches(in text: String, pattern: String) -> [String] {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return [] }
-        let ns = NSRange(text.startIndex..<text.endIndex, in: text)
-        var out: [String] = []
-        regex.enumerateMatches(in: text, options: [], range: ns) { match, _, _ in
-            guard let m = match, m.numberOfRanges > 1, let r = Range(m.range(at: 1), in: text) else { return }
-            out.append(String(text[r]))
+        for line in chunks.split(separator: "\n") {
+            guard let colon = line.firstIndex(of: ":"),
+                  let tree = try? JSONSerialization.jsonObject(with: Data(line[line.index(after: colon)...].utf8))
+            else { continue }
+            visit(tree, depth: 0)
         }
-        return out
+        result.groups = groups.map { .init(id: $0.0, name: $0.1, publishedUptime: groupRates[$0.0]) }
+        return result
     }
 
-    private nonisolated static func parseOpenAIComponentUptime(combined: String) -> [String: Double] {
-        // Pattern: "component_id":"<cid>", ...,"uptime":"99.99"
-        var map: [String: Double] = [:]
-        let p1 = #""component_id":"([0-9A-Z]{20,})"[^{}]{0,400}"uptime":"(\d{1,3}(?:\.\d+)?)""#
-        if let r1 = try? NSRegularExpression(pattern: p1, options: []) {
-            let ns = NSRange(combined.startIndex..<combined.endIndex, in: combined)
-            r1.enumerateMatches(in: combined, options: [], range: ns) { m, _, _ in
-                guard let m = m,
-                      let cR = Range(m.range(at: 1), in: combined),
-                      let uR = Range(m.range(at: 2), in: combined) else { return }
-                let cid = String(combined[cR])
-                if let v = Double(String(combined[uR])) {
-                    map[cid] = v
+    struct ClaudeAvailability: Decodable {
+        struct Group: Decodable {
+            let id: String
+            let name: String
+            let components: [Metric]
+        }
+        struct Metric: Decodable {
+            struct Day: Decodable { let date: String; let band: String? }
+            let id: String
+            let name: String
+            let uptime_30d: Double?
+            let daily: [Day]
+        }
+        let groups: [Group]
+        let data_until: String
+
+        func project(_ base: ServiceStatusSnapshot, days: Int) -> ServiceStatusSnapshot? {
+            guard let stamp = ServiceStatusClient.flexibleDate(from: data_until) else { return nil }
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.calendar = ServiceStatusClient.calendar
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = "yyyy-MM-dd"
+            var sections: [ServiceComponentGroup] = []
+            var rows: [ServiceComponentSummary] = []
+            var ids = Set<String>()
+            for group in groups where ["inference", "claude-ai", "claude-code"].contains(group.id) {
+                let gid = "availability/" + group.id
+                guard ids.insert(gid).inserted else { continue }
+                let current = base.components.first { $0.name == group.name }?.status ?? .operational
+                sections.append(.init(id: gid, name: group.name + " · 30d"))
+                for metric in group.components {
+                    let id = gid + "/" + metric.id
+                    guard ids.insert(id).inserted else { continue }
+                    let history = metric.daily.suffix(max(0, min(30, days))).compactMap { day -> DayUptime? in
+                        guard let date = formatter.date(from: day.date), date <= stamp else { return nil }
+                        let impact: IncidentImpact?
+                        switch day.band {
+                        case "operational": impact = nil
+                        case "degraded": impact = .minor
+                        case "partial_outage": impact = .major
+                        case "major_outage": impact = .critical
+                        default: return nil
+                        }
+                        return .init(date: date, worstImpact: impact)
+                    }
+                    let rate = metric.uptime_30d.flatMap { (0...100).contains($0) ? $0 : nil }
+                    rows.append(.init(id: id, name: metric.name, status: current, groupId: gid,
+                                      uptimePercent: rate, recentDays: history))
                 }
             }
+            guard !rows.isEmpty else { return nil }
+            // Keep the current status for products outside the new metric set.
+            let covered = Set(groups.filter { ids.contains("availability/" + $0.id) }.map(\.name))
+            let other = base.components.filter { !covered.contains($0.name) }
+            sections += base.groups
+            rows += other
+            return .init(tool: .claude, indicator: base.indicator, description: base.description,
+                         updatedAt: max(stamp, base.updatedAt), groups: sections, components: rows,
+                         recentIncidents: base.recentIncidents)
         }
-        return map
-    }
-
-    private nonisolated static func parseOpenAIPerComponentIncidents(combined: String) -> [String: [(start: Date, end: Date, impact: IncidentImpact)]] {
-        // Pattern: incident records with component_id, start_at, end_at, status
-        var map: [String: [(start: Date, end: Date, impact: IncidentImpact)]] = [:]
-        let pattern = #""component_id":"([0-9A-Z]{20,})"[^{}]{0,400}"start_at":"([^"]+)"[^{}]{0,400}"status":"([a-z_]+)""#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return [:] }
-        let ns = NSRange(combined.startIndex..<combined.endIndex, in: combined)
-        regex.enumerateMatches(in: combined, options: [], range: ns) { match, _, _ in
-            guard let m = match,
-                  let cR = Range(m.range(at: 1), in: combined),
-                  let sR = Range(m.range(at: 2), in: combined),
-                  let stR = Range(m.range(at: 3), in: combined) else { return }
-            let cid = String(combined[cR])
-            let startStr = String(combined[sR])
-            let status = String(combined[stR])
-            guard let start = flexibleDate(from: startStr) else { return }
-            // Try to find end_at near this same record
-            var end = Date()
-            if let endRange = combined.range(of: "\"end_at\":\"", range: m.range(at: 0).location < combined.utf16.count ? Range(m.range, in: combined) : nil) {
-                let after = combined[endRange.upperBound...]
-                if let quote = after.firstIndex(of: "\"") {
-                    let endStr = String(after[..<quote])
-                    if let parsed = flexibleDate(from: endStr) { end = parsed }
-                }
-            }
-            let impact = ServiceStatusClient.openAIStatusImpact(status)
-            map[cid, default: []].append((start: start, end: end, impact: impact))
-        }
-        return map
     }
 
     private nonisolated static func openAIStatusImpact(_ status: String) -> IncidentImpact {
@@ -1329,6 +1333,27 @@ public actor ServiceStatusClient {
         case "partial_outage":      return .major
         case "major_outage", "full_outage": return .critical
         default:                    return .minor
+        }
+    }
+}
+
+private final class XAIStatusFeed: NSObject, XMLParserDelegate {
+    var items: [[String: String]] = []
+    private var fields: [String: String]?
+    private var text = ""
+    func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
+                qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
+        if elementName == "item" { fields = [:] }
+        text = ""
+    }
+    func parser(_ parser: XMLParser, foundCharacters string: String) { text += string }
+    func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) { text += String(decoding: CDATABlock, as: UTF8.self) }
+    func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+        if elementName == "item", let fields {
+            items.append(fields)
+            self.fields = nil
+        } else if ["title", "pubDate", "guid", "link", "description"].contains(elementName) {
+            fields?[elementName] = text.trimmingCharacters(in: .whitespacesAndNewlines)
         }
     }
 }

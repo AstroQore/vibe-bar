@@ -21,7 +21,13 @@ final class ServiceStatusController: ObservableObject {
 
     init() {
         let cached = ServiceStatusCacheStore.loadAll()
-        self.snapshotByTool = cached
+        // A legacy parser fabricated 100% on empty history. A fresh fetch
+        // must replace that shape before it can be displayed.
+        self.snapshotByTool = cached.filter { tool, value in
+            if tool == .grok { return value.groups.contains { $0.id.hasPrefix("xai/") } }
+            if tool == .codex { return !value.groups.isEmpty || value.components.allSatisfy { $0.uptimePercent == nil } }
+            return true
+        }
     }
 
     func start() {
@@ -80,7 +86,8 @@ final class ServiceStatusController: ObservableObject {
         // `removeValue` publishes for a key that was never there — so every
         // view showing a status row redrew on every poll. Write only changes.
         do {
-            let snapshot = try await client.fetch(tool: tool)
+            let fresh = try await client.fetch(tool: tool)
+            let snapshot = fresh.retainingOpenAIHistory(from: snapshotByTool[tool])
             if snapshotByTool[tool] != snapshot {
                 snapshotByTool[tool] = snapshot
             }

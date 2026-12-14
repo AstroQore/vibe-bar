@@ -5,6 +5,8 @@ struct SyncLedgerTokenDay: Sendable {
     let tool: ToolType
     let day: String
     let tokens: Int64
+    var previousUTC: Int64 = 0
+    var nextUTC: Int64 = 0
 }
 
 enum SyncTokenAuthority {
@@ -18,10 +20,17 @@ enum SyncTokenAuthority {
 
     static func record(_ day: SyncLedgerTokenDay, early: Bool) -> SyncMutation {
         let id = "\(prefix)\(day.tool.rawValue)/\(day.day)"
-        return .init(identifier: id, payload: .object([
+        var payload: [SyncJSONKey: SyncJSON] = [
             "schema": .int(1), "kind": .string(kind), "id": .string(id), "tool": .string(day.tool.rawValue),
             "day": .string(day.day), "tokens": .int(day.tokens), "early": .bool(early)
-        ]))
+        ]
+        // Cursor requests are intentionally never synced. The two counts
+        // are sufficient for UTC overlap without exporting request details.
+        if day.tool == .cursor {
+            if day.previousUTC > 0 { payload["previous_utc"] = .int(day.previousUTC) }
+            if day.nextUTC > 0 { payload["next_utc"] = .int(day.nextUTC) }
+        }
+        return .init(identifier: id, payload: .object(payload))
     }
 
     static func validate(_ value: SyncJSON) -> SyncJSON? {
@@ -35,7 +44,11 @@ enum SyncTokenAuthority {
               let tokens = value["tokens"]?.number, (0...10_000_000_000_000).contains(tokens),
               value["early"]?.boolean != nil,
               value["id"] == .string("\(prefix)\(tool.rawValue)/\(day)") else { return nil }
-        return record(.init(tool: tool, day: day, tokens: tokens), early: value["early"]?.boolean == true).payload
+        let previous = value["previous_utc"]?.number ?? 0
+        let next = value["next_utc"]?.number ?? 0
+        guard (0...tokens).contains(previous), (0...(tokens - previous)).contains(next) else { return nil }
+        return record(.init(tool: tool, day: day, tokens: tokens, previousUTC: previous, nextUTC: next),
+                      early: value["early"]?.boolean == true).payload
     }
 
     static let schema = """
@@ -48,6 +61,15 @@ enum SyncTokenAuthority {
             PRIMARY KEY(device,record_key)
         ) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS usage_token_day ON usage_token_days(device,tool,day);
+        CREATE TABLE IF NOT EXISTS usage_cursor_utc (
+            device TEXT NOT NULL, record_key BLOB NOT NULL, day TEXT NOT NULL,
+            previous_utc INTEGER NOT NULL, next_utc INTEGER NOT NULL,
+            PRIMARY KEY(device,record_key)
+        ) WITHOUT ROWID;
+        CREATE TRIGGER IF NOT EXISTS clear_cursor_utc AFTER DELETE ON usage_token_days
+        WHEN OLD.tool='cursor' BEGIN
+            DELETE FROM usage_cursor_utc WHERE device=OLD.device AND record_key=OLD.record_key;
+        END;
         CREATE VIEW IF NOT EXISTS usage_token_adjusted AS
         WITH ranked AS (
             SELECT e.device,e.tool,e.source_day,e.fresh_input+e.output+e.cache_read+e.cache_creation AS tokens,
@@ -77,16 +99,17 @@ enum SyncTokenAuthority {
               let day = value["day"]?.text, let tokens = value["tokens"]?.number else { return }
         try db.run("INSERT INTO usage_token_days VALUES (?,?,?,?,?,?)",
                    binding + [.text(tool), .text(day), .int(tokens), .int(value["early"]?.boolean == true ? 1 : 0)])
+        if tool == "cursor", value["previous_utc"] != nil || value["next_utc"] != nil {
+            try db.run("INSERT INTO usage_cursor_utc VALUES (?,?,?,?,?)", binding + [
+                .text(day), .int(value["previous_utc"]?.number ?? 0), .int(value["next_utc"]?.number ?? 0)])
+        }
     }
 
     static func table(_ ids: Set<String>, excludingEarly: Set<String>, schema: String = "device_usage.") -> String {
-        // Inputs are verified workspace UUIDs.
-        let selected = ids.sorted().map { "'\($0)'" }.joined(separator: ",")
-        let excluded = excludingEarly.sorted().map { "'\($0)'" }.joined(separator: ",")
-        return """
-            (SELECT * FROM \(schema)usage_token_adjusted
-              WHERE device IN (\(selected)) AND (early=0 OR device NOT IN (\(excluded))))
-            """
+        // Reconcile against the independent ledger, including when the
+        // scanner has not yet published a cost snapshot for this day.
+        let source = SyncCostAuthority.table(ids, excludingEarly: excludingEarly, schema: schema, ledger: true)
+        return "(SELECT device,tool,day,early,tokens FROM \(source))"
     }
 
     static func days(_ db: SyncDatabase, devices: Set<String>, excludingEarly: Set<String>,

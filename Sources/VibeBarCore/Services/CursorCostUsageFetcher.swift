@@ -17,6 +17,7 @@ struct CursorCostUsageFetcher: Sendable {
         let snapshot: CostSnapshot
         let eventBatch: UsageEventFileBatch?
         let account: String?
+        let eventDigest: String?
     }
 
     private let session: URLSession
@@ -104,6 +105,24 @@ struct CursorCostUsageFetcher: Sendable {
             }
         }
         guard allSlotsSucceeded, !preparedSnapshots.isEmpty else { return .failed }
+        // Desktop and browser slots may represent one account. For opaque
+        // slots compare complete streams including timestamps and prices.
+        var unique: [PreparedSnapshot] = []
+        for candidate in preparedSnapshots {
+            if let index = unique.firstIndex(where: { existing in
+                if let a = existing.account, let b = candidate.account { return a == b }
+                return candidate.eventDigest != nil && existing.eventDigest == candidate.eventDigest
+            }) {
+                let old = unique[index]
+                if candidate.snapshot.jsonlFilesFound > old.snapshot.jsonlFilesFound ||
+                    (old.account == nil && candidate.account != nil && candidate.eventDigest == old.eventDigest) {
+                    unique[index] = candidate
+                }
+            } else {
+                unique.append(candidate)
+            }
+        }
+        preparedSnapshots = unique
         if let eventSink {
             for prepared in preparedSnapshots {
                 if let batch = prepared.eventBatch { await eventSink.consume(batch) }
@@ -159,14 +178,14 @@ struct CursorCostUsageFetcher: Sendable {
             let harness: Harness = Self.isGrokBot(clientType: event.clientType, model: model)
                 ? .grokBot
                 : .cursor
-            let costUSD = max(0, (usage.totalCents ?? 0) / 100)
+            let costUSD = usage.totalCents.map { max(0, $0 / 100) }
             accumulator.add(
                 at: date,
                 model: model,
                 input: usage.inputTokens + usage.cacheWriteTokens,
                 output: usage.outputTokens,
                 cache: usage.cacheReadTokens,
-                costUSD: costUSD
+                costUSD: costUSD ?? 0
             )
             if includeEventBatch {
                 let seed = event.stableIdentitySeed(model: model)
@@ -211,10 +230,19 @@ struct CursorCostUsageFetcher: Sendable {
         } else {
             nil
         }
+        let signatures = events.compactMap { event -> String? in
+            guard let usage = event.tokenUsage, usage.totalTokens > 0, event.date != nil else { return nil }
+            let parts = [event.stableIdentitySeed(model: event.model ?? ""), String(usage.inputTokens),
+                         String(usage.outputTokens), String(usage.cacheReadTokens), String(usage.cacheWriteTokens),
+                         usage.totalCents.map { String($0) } ?? "nil"]
+            return parts.joined(separator: "|")
+        }
         return PreparedSnapshot(
             snapshot: accumulator.snapshot(jsonlFilesFound: includedEvents),
             eventBatch: eventBatch,
-            account: Self.accountFingerprint(cookieHeader)
+            account: Self.accountFingerprint(cookieHeader),
+            eventDigest: signatures.isEmpty ? nil : PrivacyPreservingHash.fileComponent(
+                prefix: "cursor-events-v1", rawValue: signatures.sorted().joined(separator: "\n"))
         )
     }
 

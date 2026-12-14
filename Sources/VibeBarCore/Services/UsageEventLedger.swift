@@ -1961,6 +1961,8 @@ public actor UsageEventLedger: CostUsageEventSink {
                           dropsUnsourcedRows: false, rebuildsRollups: false),
         ReingestMigration(key: requestStatusKey + ":grok", tool: .grok,
                           dropsUnsourcedRows: false, rebuildsRollups: false),
+        ReingestMigration(key: "codex_response_tier_v2", tool: .codex,
+                          dropsUnsourcedRows: false, rebuildsRollups: false),
         ReingestMigration(key: codexRecordTierKey, tool: .codex,
                           dropsUnsourcedRows: false, rebuildsRollups: false)
     ]
@@ -3100,7 +3102,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                 model: model,
                 inputTokens: inputWithCache + cacheCreation,
                 cachedInputTokens: cacheRead,
-                outputTokens: output
+                outputTokens: output, aggregate: serviceTier == "turn-aggregate"
             )
         case .antigravity:
             CostUsagePricing.antigravityCostUSD(
@@ -3481,13 +3483,47 @@ public actor UsageEventLedger: CostUsageEventSink {
         return result
     }
 
+    func dashboardTokenDays() throws -> [ToolType: [String: Int]] {
+        var days: [ToolType: [String: Int]] = [:]
+        for row in try localTokenDays() {
+            guard let tool = ToolType(rawValue: row.tool), tool == .cursor || tool == .grok else { continue }
+            days[tool, default: [:]][row.day] = Int(row.tokens)
+        }
+        return days
+    }
+
+    func dashboardTransfers() throws -> [GrokDashboardUsage.Transfer] {
+        var result: [GrokDashboardUsage.Transfer] = []
+        try forEachDashboardRow("""
+            SELECT tool,day,date(ts,'unixepoch'),SUM(fresh_input+output+cache_read+cache_creation)
+              FROM usage_events
+             WHERE tool IN ('grok','cursor') AND day<>date(ts,'unixepoch') AND COALESCE(status,'')!='failed'
+             GROUP BY tool,day,date(ts,'unixepoch')
+            """, []) { row in
+            if let tool = columnText(row, 0).flatMap(ToolType.init(rawValue:)),
+               let local = columnText(row, 1), let utc = columnText(row, 2) {
+                result.append(.init(tool: tool, local: local, utc: utc, tokens: Int(sqlite3_column_int64(row, 3))))
+            }
+        }
+        return result
+    }
+
     func syncTokenDayRecords(now: Date) throws -> [SyncMutation] {
         let today = calendar.startOfDay(for: now)
         let first = calendar.date(byAdding: .day, value: -(Self.defaultDetailDays - 1), to: today) ?? today
         let cutoff = dayString(for: first)
+        let offsets = Dictionary(grouping: try dashboardTransfers().filter { $0.tool == .cursor }, by: \.local)
         return try localTokenDays().compactMap { row in
             guard let tool = ToolType(rawValue: row.tool), SyncUsage.validDay(row.day) else { return nil }
-            return SyncTokenAuthority.record(.init(tool: tool, day: row.day, tokens: row.tokens), early: row.day < cutoff)
+            var day = SyncLedgerTokenDay(tool: tool, day: row.day, tokens: row.tokens)
+            if tool == .cursor {
+                for transfer in offsets[row.day] ?? [] {
+                    let amount = min(row.tokens - day.previousUTC - day.nextUTC, Int64(transfer.tokens))
+                    if transfer.utc < row.day { day.previousUTC += amount }
+                    else { day.nextUTC += amount }
+                }
+            }
+            return SyncTokenAuthority.record(day, early: row.day < cutoff)
         }
     }
 

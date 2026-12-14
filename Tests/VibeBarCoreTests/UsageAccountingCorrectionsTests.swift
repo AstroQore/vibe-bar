@@ -107,7 +107,7 @@ final class UsageAccountingCorrectionsTests: XCTestCase {
         let events = await sink.events.map(\.event)
         XCTAssertEqual(events.map(\.input), [1_000, 2_000])
         XCTAssertEqual(events.map(\.serviceTier), ["priority", nil])
-        XCTAssertEqual(CostUsageScanner.codexParserVersion, 3)
+        XCTAssertEqual(CostUsageScanner.codexParserVersion, 4)
     }
 
     // MARK: - Claude one-hour cache writes (5)
@@ -345,7 +345,7 @@ final class UsageAccountingCorrectionsTests: XCTestCase {
 
     // MARK: - History correction v5
 
-    func testHistoryCorrectionFiveQueuesCodexClaudeAntigravityAndGemini() async throws {
+    func testHistoryCorrectionsFiveAndSixQueueAllAffectedScanners() async throws {
         let url = home.appendingPathComponent("cost_history.json")
         try #"{"schemaVersion":2,"calculationVersion":\#(CostUsagePricing.calculationVersion),"historyCorrectionVersion":4,"entries":[]}"#
             .write(to: url, atomically: true, encoding: .utf8)
@@ -353,10 +353,10 @@ final class UsageAccountingCorrectionsTests: XCTestCase {
         _ = await store.history(for: .codex)
         await store.flushPendingWrites()
         let raw = try String(contentsOf: url, encoding: .utf8)
-        for tool in ["codex", "claude", "antigravity", "gemini"] {
+        for tool in ["codex", "claude", "antigravity", "gemini", "grok"] {
             XCTAssertTrue(raw.contains(#""\#(tool)""#), "\(tool) pending: \(raw)")
         }
-        XCTAssertTrue(raw.contains(#""historyCorrectionVersion":5"#), raw)
+        XCTAssertTrue(raw.contains(#""historyCorrectionVersion":6"#), raw)
     }
 
     // MARK: - Review round (#484)
