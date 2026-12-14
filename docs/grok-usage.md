@@ -20,8 +20,9 @@ a source file. Move it out to stop reading it and refresh again. Use
 `--directory` to prepare an offline copy.
 
 Each daily chart label is compared with the corresponding calendar day
-across devices. Only the token shortfall is added. For UTC exports and
-local logs, activity near midnight can fall on adjacent days. A daily
+across devices. Only the token shortfall is added. Where request timestamps survive, overlap is
+computed in UTC while the original local day stays visible. Older daily-only
+totals retain their calendar labels and may differ around midnight. A daily
 aggregate cannot identify individual requests, separate workspaces in
 local logs, or reconstruct hourly and project breakdowns. The app retains
 reported extra charges separately in the import. Subscription coverage

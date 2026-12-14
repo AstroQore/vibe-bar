@@ -91,6 +91,7 @@ public final class CostUsageService: ObservableObject {
         return headline
     }
     private var dashboardDays: [GrokDashboardUsage] = []
+    private var dashboardTransfers: [GrokDashboardUsage.Transfer] = []
     private var localCostForSync: DeviceSyncLocalCost?
 
     public func deviceSyncLocalCost() -> DeviceSyncLocalCost? {
@@ -489,6 +490,11 @@ public final class CostUsageService: ObservableObject {
                 ledgerDidIngest = true
             }
         }
+        dashboardTransfers = dashboardDays.isEmpty ? [] : ((try? await sink?.dashboardTransfers()) ?? [])
+        guard !costDataSettingsProvider().privacyModeEnabled else {
+            await eraseLocalCostData()
+            return
+        }
         localSnapshots = results
         directRemoteSnapshots = directRemoteResults
         if localCostForSync == nil { localCostForSync = .init(revision: 0, snapshots: [:]) }
@@ -628,6 +634,7 @@ public final class CostUsageService: ObservableObject {
         localSnapshots = [:]
         directRemoteSnapshots = [:]
         dashboardDays = []
+        dashboardTransfers = []
         localCostForSync = nil
         publishMergedSnapshots()
         extrasByTool = [:]
@@ -674,7 +681,7 @@ public final class CostUsageService: ObservableObject {
         remoteAggregations.setSource(hasPublishedDeviceUsage || synced.isEmpty ? remoteSnapshots
                                      : merged(remoteSnapshots, with: synced))
         snapshots = publishedDeviceTotal ?? GrokDashboardUsage.supplement(
-            synced.isEmpty ? base : merged(base, with: synced), rows: dashboardDays, now: now)
+            synced.isEmpty ? base : merged(base, with: synced), rows: dashboardDays, now: now, transfers: dashboardTransfers)
     }
 
     struct PersistedPartition {

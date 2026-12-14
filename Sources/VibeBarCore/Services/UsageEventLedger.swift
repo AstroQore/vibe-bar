@@ -3483,6 +3483,22 @@ public actor UsageEventLedger: CostUsageEventSink {
         return result
     }
 
+    func dashboardTransfers() throws -> [GrokDashboardUsage.Transfer] {
+        var result: [GrokDashboardUsage.Transfer] = []
+        try forEachDashboardRow("""
+            SELECT tool,day,date(ts,'unixepoch'),SUM(fresh_input+output+cache_read+cache_creation)
+              FROM usage_events
+             WHERE tool IN ('grok','cursor') AND day<>date(ts,'unixepoch') AND COALESCE(status,'')!='failed'
+             GROUP BY tool,day,date(ts,'unixepoch')
+            """, []) { row in
+            if let tool = columnText(row, 0).flatMap(ToolType.init(rawValue:)),
+               let local = columnText(row, 1), let utc = columnText(row, 2) {
+                result.append(.init(tool: tool, local: local, utc: utc, tokens: Int(sqlite3_column_int64(row, 3))))
+            }
+        }
+        return result
+    }
+
     func syncTokenDayRecords(now: Date) throws -> [SyncMutation] {
         let today = calendar.startOfDay(for: now)
         let first = calendar.date(byAdding: .day, value: -(Self.defaultDetailDays - 1), to: today) ?? today

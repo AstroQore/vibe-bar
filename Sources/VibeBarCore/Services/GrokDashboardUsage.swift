@@ -48,9 +48,16 @@ struct GrokDashboardUsage: Codable, Equatable, Sendable {
         return seen.keys.sorted().compactMap { seen[$0] }
     }
 
+    struct Transfer: Sendable {
+        let tool: ToolType
+        let local: String
+        let utc: String
+        let tokens: Int
+    }
+
     /// Fill only the difference above known local usage. The synchronized
     /// path does the same comparison after combining all devices in SQL.
-    static func supplement(_ input: [ToolType: CostSnapshot], rows: [Self], now: Date) -> [ToolType: CostSnapshot] {
+    static func supplement(_ input: [ToolType: CostSnapshot], rows: [Self], now: Date, transfers: [Transfer] = []) -> [ToolType: CostSnapshot] {
         guard !rows.isEmpty else { return input }
         var output = input
         let formatter = DateFormatter()
@@ -60,6 +67,13 @@ struct GrokDashboardUsage: Codable, Equatable, Sendable {
             let base = input[tool]
             var local: [String: Int] = [:]
             for p in base?.dailyHistory ?? [] { local[formatter.string(from: p.date), default: 0] += p.totalTokens }
+            var available = local
+            for transfer in transfers where transfer.tool == tool {
+                let moved = min(available[transfer.local] ?? 0, transfer.tokens)
+                available[transfer.local, default: 0] -= moved
+                local[transfer.local, default: 0] -= moved
+                local[transfer.utc, default: 0] += moved
+            }
             var builder = RemoteCostSnapshotBuilder(tool: tool, now: now)
             var changed = false
             func priority(_ row: Self) -> String {

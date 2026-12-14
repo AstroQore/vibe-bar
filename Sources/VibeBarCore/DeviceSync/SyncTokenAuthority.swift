@@ -80,25 +80,10 @@ enum SyncTokenAuthority {
     }
 
     static func table(_ ids: Set<String>, excludingEarly: Set<String>, schema: String = "device_usage.") -> String {
-        // Inputs are verified workspace UUIDs.
-        let selected = ids.sorted().map { "'\($0)'" }.joined(separator: ",")
-        let excluded = excludingEarly.sorted().map { "'\($0)'" }.joined(separator: ",")
-        // Dashboard days cover products across devices. Use the same
-        // reconciled rows as the chart rather than adding device exports.
-        let costs = SyncCostAuthority.table(ids, excludingEarly: excludingEarly, schema: schema)
-        return """
-            (WITH chart_days AS (
-                SELECT DISTINCT tool,day FROM \(schema)usage_cost_days
-                 WHERE account GLOB 'gx-*' AND device IN (\(selected))
-                   AND (early=0 OR device NOT IN (\(excluded)))
-             )
-             SELECT t.device,t.tool,t.day,t.early,t.tokens FROM \(schema)usage_token_adjusted t
-              WHERE t.device IN (\(selected)) AND (t.early=0 OR t.device NOT IN (\(excluded)))
-                AND NOT EXISTS (SELECT 1 FROM chart_days d WHERE d.day=t.day AND d.tool=t.tool)
-             UNION ALL
-             SELECT c.device,c.tool,c.day,c.early,c.tokens FROM \(costs) c
-              JOIN chart_days d ON c.tool=d.tool AND c.day=d.day)
-            """
+        // Reconcile against the independent ledger, including when the
+        // scanner has not yet published a cost snapshot for this day.
+        let source = SyncCostAuthority.table(ids, excludingEarly: excludingEarly, schema: schema, ledger: true)
+        return "(SELECT device,tool,day,early,tokens FROM \(source))"
     }
 
     static func days(_ db: SyncDatabase, devices: Set<String>, excludingEarly: Set<String>,

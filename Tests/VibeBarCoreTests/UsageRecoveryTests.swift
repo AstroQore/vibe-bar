@@ -59,6 +59,45 @@ final class UsageRecoveryTests: XCTestCase {
         XCTAssertEqual(try db.all("SELECT sum(tokens) FROM \(tokens)")[0][0].int, 820)
     }
 
+    func testUTCDashboardAgainstLocalDayAndIndependentLedger() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let db = try SyncDatabase(url: url, flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
+        try SyncStore.prepareUsageIndex(db)
+        try db.exec("""
+            INSERT INTO usage_cost_coverage VALUES ('a',X'01'),('b',X'02');
+            INSERT INTO usage_token_coverage VALUES ('a',X'01'),('b',X'02');
+            INSERT INTO usage_cost_days VALUES ('a',X'02','grok','2026-01-02',0,100,50,NULL,''),
+                ('b',X'03','grok','2026-01-01',0,200,0,NULL,'gx-workspace-Grok-Build'),
+                ('b',X'04','grok','2026-01-01',0,100,50,NULL,'');
+            INSERT INTO usage_token_days VALUES ('a',X'05','grok','2026-01-02',1000,0),
+                ('b',X'06','grok','2026-01-01',100,0);
+            INSERT INTO usage_remote_events (
+                device,record_key,wire_id,rank,parser,position,native_id,tool,harness,ts,day,model,
+                fresh_input,output,cache_read,cache_creation,cache_1h,cost_micros,winner,source_day,basis_cost
+            ) VALUES
+              ('a',X'A1','one',0,1,0,'same','grok','grokBuild',1767294000,'2026-01-02','m',100,0,0,0,0,50,1,'2026-01-02',50),
+              ('b',X'A2','two',0,1,0,'same','grok','grokBuild',1767294000,'2026-01-01','m',100,0,0,0,0,50,0,'2026-01-01',50);
+            """)
+        let table = SyncCostAuthority.table(["a","b"], excludingEarly: [], schema: "")
+        let ledger = SyncTokenAuthority.table(["a","b"], excludingEarly: [], schema: "")
+        XCTAssertEqual(try db.all("SELECT SUM(tokens) FROM \(table)")[0][0].int, 200)
+        XCTAssertEqual(try db.all("SELECT SUM(tokens) FROM \(ledger)")[0][0].int, 1100)
+        try db.run("UPDATE usage_token_days SET day='2026-01-01' WHERE device='a'")
+        try db.run("UPDATE usage_remote_events SET source_day='2026-01-01' WHERE device='a'")
+        XCTAssertEqual(try db.all("SELECT SUM(tokens) FROM \(ledger)")[0][0].int, 1000)
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyy-MM-dd"
+        let now = try XCTUnwrap(fmt.date(from: "2026-01-02"))
+        var builder = RemoteCostSnapshotBuilder(tool: .grok, now: now)
+        builder.add(occurredAt: now, model: "m", tokens: 100, costUSD: 1, requestCount: 1, dailyOnly: true)
+        let result = GrokDashboardUsage.supplement([.grok: builder.snapshot(sourceCount: 1)],
+            rows: [.init(workspace: "test", day: "2026-01-01", product: "Grok Build", tokens: 200, chargedMicros: 0)],
+            now: now, transfers: [.init(tool: .grok, local: "2026-01-02", utc: "2026-01-01", tokens: 100)])
+        XCTAssertEqual(result[.grok]?.allTimeTokens, 200)
+    }
+
     func testLegacyCursorDoubleImportRequiresMatchingSeries() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }

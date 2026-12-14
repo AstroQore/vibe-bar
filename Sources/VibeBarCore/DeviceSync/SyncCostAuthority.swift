@@ -142,7 +142,8 @@ extension SyncCostAuthority {
                MAX(0,a.tokens-COALESCE(l.tokens,0)) AS tokens,
                MAX(0,a.micros-COALESCE(l.micros,0)) AS micros
           FROM usage_cost_days a JOIN usage_cost_coverage ready ON ready.device=a.device
-          LEFT JOIN losses l ON l.device=a.device AND l.tool=a.tool AND l.source_day=a.day;
+          LEFT JOIN losses l ON l.device=a.device AND l.tool=a.tool AND l.source_day=a.day
+             AND a.account NOT GLOB 'gx-*';
         """
 
     static func index(_ value: SyncJSON, binding: [SyncDatabase.Value], db: SyncDatabase) throws {
@@ -163,7 +164,7 @@ extension SyncCostAuthority {
     /// includes both Cursor and Grok Bot. Pick a complete day observation by
     /// cost, then tokens, since the archive has no portable account key.
     static func table(_ ids: Set<String>, excludingEarly: Set<String>, schema: String = "device_usage.",
-                      combineAccounts: Bool = true) -> String {
+                      combineAccounts: Bool = true, ledger: Bool = false) -> String {
         func list(_ values: Set<String>) -> String {
             values.sorted().map { "'\($0)'" }.joined(separator: ",")
         }
@@ -172,7 +173,14 @@ extension SyncCostAuthority {
              WHERE device IN (\(list(ids))) AND (early=0 OR device NOT IN (\(list(excludingEarly))))
             """
         // A single device still needs local/dashboard reconciliation.
-        let native = combineAccounts ? "baseline" : "selected"
+        let native = ledger ? "ledger_days" : (combineAccounts ? "baseline" : "selected")
+        let tokenSource = ledger ? """
+            ledger_days AS (
+                SELECT device,tool,day,early,NULL AS models,'' AS account,NULL AS model_losses,tokens,0 AS micros
+                  FROM \(schema)usage_token_adjusted
+                 WHERE device IN (\(list(ids))) AND (early=0 OR device NOT IN (\(list(excludingEarly))))
+            ),
+            """ : ""
         return """
             (WITH observed AS (\(selected)), selected AS (
                 SELECT * FROM observed WHERE account NOT GLOB 'gx-*'
@@ -210,8 +218,28 @@ extension SyncCostAuthority {
               )), cloud AS (
                 SELECT *,ROW_NUMBER() OVER (PARTITION BY day,tool,account ORDER BY tokens DESC,device) AS choice
                   FROM observed WHERE account GLOB 'gx-*'
+             ), \(tokenSource) native_days AS (
+                SELECT device,day,tool,SUM(tokens) AS total FROM \(native)
+                 WHERE tool IN (SELECT DISTINCT tool FROM cloud) GROUP BY device,day,tool
+             ), shifted AS (
+                -- Keep the displayed local day. Only the overlap calculation
+                -- moves known cross-midnight requests to their UTC chart day.
+                SELECT d.device,d.tool,d.day,date(e.ts,'unixepoch') AS utc,
+                       SUM(e.fresh_input+e.output+e.cache_read+e.cache_creation) AS amount
+                  FROM native_days d JOIN \(schema)usage_remote_events e
+                    ON e.device=d.device AND e.tool=d.tool AND e.source_day=d.day
+                 WHERE e.winner=1 AND e.via IS NULL AND COALESCE(e.status,'')!='failed'
+                   AND date(e.ts,'unixepoch')<>d.day
+                 GROUP BY d.device,d.tool,d.day,utc
+             ), transfers AS (
+                SELECT s.*,MIN(d.total,s.amount) AS moved FROM shifted s
+                  JOIN native_days d USING(device,tool,day)
              ), covered AS (
-                SELECT day,tool,SUM(tokens) AS counted FROM \(native) WHERE tool IN ('grok','cursor') GROUP BY day,tool
+                SELECT day,tool,SUM(n) AS counted FROM (
+                    SELECT day,tool,total AS n FROM native_days
+                    UNION ALL SELECT day,tool,-moved FROM transfers
+                    UNION ALL SELECT utc,tool,moved FROM transfers
+                ) GROUP BY day,tool
              ), remainder AS (
                 SELECT c.*,MAX(0, c.tokens - MAX(0,COALESCE(b.counted,0) -
                     COALESCE(SUM(c.tokens) OVER (PARTITION BY c.day,c.tool
