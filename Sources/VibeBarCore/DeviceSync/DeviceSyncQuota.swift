@@ -67,6 +67,10 @@ public struct DeviceSyncQuotaSnapshot: Equatable, Sendable {
         quota.queriedAt = fetchedAt
         quota.plan = plan ?? quota.plan
         quota.buckets = buckets.map { remote in
+            // An unreported percentage cannot replace a measured value with zero.
+            if remote.usedPercent == nil, let measured = localBuckets[remote.id], measured.hasPercentage {
+                return measured
+            }
             var bucket = localBuckets[remote.id] ?? QuotaBucket(
                 id: remote.id, title: remote.title, shortLabel: remote.shortLabel, usedPercent: 0,
                 groupTitle: remote.groupTitle

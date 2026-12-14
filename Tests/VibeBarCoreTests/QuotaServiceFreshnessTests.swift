@@ -7,6 +7,30 @@ import XCTest
 /// while it kept drawing hours-old buckets.
 @MainActor
 final class QuotaServiceFreshnessTests: XCTestCase {
+    func testNewerLocalReadRetiresTheSyncedOverlayEvenIfThePreviousSyncFinishesLate() async {
+        let account = AccountIdentity(id: "freshness-sync", tool: .gemini, source: .webCookie)
+        let now = Date()
+        let bucket = QuotaBucket(id: "day", title: "Day", shortLabel: "D", usedPercent: 71)
+        let local = AccountQuota(accountId: account.id, tool: account.tool, buckets: [bucket], queriedAt: now)
+        let service = QuotaService(adapters: [.gemini: FreshnessSequenceAdapter(tool: .gemini, results: [.success(local)])],
+                                   mockProvider: { false })
+        let remote = DeviceSyncQuotaSnapshot(accountHash: "h", tool: account.tool, plan: nil,
+            buckets: [.init(id: "day", title: "Day", shortLabel: "D", usedPercent: 22)],
+            fetchedAt: now.addingTimeInterval(-60), source: .init(deviceID: "peer", isRemote: true))
+        let selection = DeviceSyncQuotaSelection(preferredRemoteByLocalAccountID: [account.id: remote],
+                                                 sharedSnapshots: [account.id: remote])
+        service.applyDeviceSyncQuota(selection)
+        XCTAssertEqual(service.cachedQuota(for: account.id)?.buckets.first?.usedPercent, 22)
+        _ = await service.refresh(account)
+        XCTAssertEqual(service.cachedQuota(for: account.id)?.buckets.first?.usedPercent, 71)
+        service.applyDeviceSyncQuota(selection)
+        XCTAssertEqual(service.lastUpdatedByAccount[account.id], now)
+        XCTAssertNil(service.selectedSyncSnapshot(for: account.id))
+        service.clear(accountId: account.id)
+        service.applyDeviceSyncQuota(selection)
+        XCTAssertNil(service.cachedQuota(for: account.id))
+    }
+
     func testFailedRefreshRecordsAnAttemptWithoutTouchingTheSuccessTimestamp() async throws {
         let account = AccountIdentity(id: "freshness-fail", tool: .gemini, source: .webCookie)
         // Older than `credentialFallbackMaxAge`, so the failure is genuinely

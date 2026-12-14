@@ -145,6 +145,18 @@ final class DeviceSyncSurfacesTests: XCTestCase {
         XCTAssertEqual(DeviceSyncQuotaOverlay.buckets(local, remote: nil), local)
     }
 
+    func testMissingSyncedPercentPreservesMeasuredValuesAndUnknownState() throws {
+        let remote = DeviceSyncQuotaSnapshot(accountHash: "h", tool: .devin, plan: nil,
+            buckets: [.init(id: "day", title: "Day", shortLabel: "D", usedPercent: nil)],
+            fetchedAt: now, source: .init(deviceID: "peer", isRemote: true))
+        let local = AccountQuota(accountId: "acct", tool: .devin, buckets: [
+            QuotaBucket(id: "day", title: "Day", shortLabel: "D", usedPercent: 47)])
+        XCTAssertEqual(remote.overlay(on: local, accountID: "acct").buckets, local.buckets)
+        let unknown = try XCTUnwrap(remote.overlay(on: nil, accountID: "acct").buckets.first)
+        XCTAssertFalse(unknown.hasPercentage)
+        XCTAssertFalse(unknown.supportsForecast)
+    }
+
     // MARK: Overview
 
     private func totals(_ cost: Double) -> CostTotals {

@@ -66,6 +66,7 @@ public final class QuotaService: ObservableObject {
     /// changes, independently of this Mac's refresh and alert publishers.
     @Published public private(set) var deviceSyncQuotaRevision: UInt64 = 0
     private var synchronizedSelection = DeviceSyncQuotaSelection()
+    private var clearedSyncAccounts: Set<String> = []
     private var synchronizedBuckets: [SubscriptionHistoryKey: QuotaBucket] = [:]
     private var synchronizedQuotas: [String: AccountQuota] = [:]
     private var synchronizedActivity: [ToolType: QuotaActivityContext] = [:]
@@ -315,6 +316,20 @@ public final class QuotaService: ObservableObject {
     }
 
     public func applyDeviceSyncQuota(_ selection: DeviceSyncQuotaSelection) {
+        // A sync pass may have started before the latest provider read. The
+        // wire clock has second precision, including for our own snapshots.
+        func current(_ id: String, _ snapshot: DeviceSyncQuotaSnapshot) -> Bool {
+            guard !clearedSyncAccounts.contains(id) else { return false }
+            guard let local = lastSuccessByAccount[id] else { return true }
+            return snapshot.fetchedAt.timeIntervalSince1970 >= floor(local.queriedAt.timeIntervalSince1970)
+        }
+        let shared = selection.sharedSnapshots.filter { current($0.key, $0.value) }
+        let selection = DeviceSyncQuotaSelection(
+            localDevice: selection.localDevice,
+            preferredRemoteByLocalAccountID: selection.preferredRemoteByLocalAccountID.filter { current($0.key, $0.value) },
+            remoteOnly: selection.remoteOnly, sharedSnapshots: shared,
+            forecastEvidence: selection.forecastEvidence.filter { shared[$0.key.accountId] != nil }
+        )
         guard synchronizedSelection != selection else { return }
         synchronizedSelection = selection
         let snapshots = selection.preferredRemoteByLocalAccountID.merging(selection.sharedSnapshots) { _, shared in shared }
@@ -360,7 +375,9 @@ public final class QuotaService: ObservableObject {
     }
 
     public func clear(accountId: String) {
+        clearedSyncAccounts.insert(accountId)
         lastSuccessByAccount.removeValue(forKey: accountId)
+        if selectedSyncSnapshot(for: accountId) != nil { applyDeviceSyncQuota(synchronizedSelection) }
         lastErrorByAccount.removeValue(forKey: accountId)
         lastUpdatedByAccount.removeValue(forKey: accountId)
         lastAttemptedByAccount.removeValue(forKey: accountId)
@@ -579,7 +596,9 @@ public final class QuotaService: ObservableObject {
     // MARK: - Private
 
     private func store(success: AccountQuota, now: Date = Date()) {
+        clearedSyncAccounts.remove(success.accountId)
         lastSuccessByAccount[success.accountId] = success
+        if selectedSyncSnapshot(for: success.accountId) != nil { applyDeviceSyncQuota(synchronizedSelection) }
         lastErrorByAccount.removeValue(forKey: success.accountId)
         lastUpdatedByAccount[success.accountId] = selectedSyncSnapshot(for: success.accountId)?.fetchedAt ?? success.queriedAt
         lastAttemptedByAccount[success.accountId] = now

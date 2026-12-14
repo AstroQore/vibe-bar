@@ -275,7 +275,17 @@ final class SessionManagerModel: ObservableObject {
     /// The sync group, when this Mac is in one. Sessions from its other
     /// devices join the list as rows of their own (`Row.device`).
     weak var deviceSync: DeviceSyncModel? {
-        didSet { reloadRemoteRows() }
+        didSet {
+            if sessionChanges != nil { observeRemoteSessions() }
+            reloadRemoteRows()
+        }
+    }
+    private var sessionChanges: AnyCancellable?
+
+    private func observeRemoteSessions() {
+        sessionChanges = deviceSync?.$sessionRevision.dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.reloadRemoteRows(preservingPage: true) }
     }
     /// Which devices' sessions the list holds.
     @Published var deviceSelection: UsageDeviceSelection = .all {
@@ -318,10 +328,10 @@ final class SessionManagerModel: ObservableObject {
 
     /// Asks the sync index for the other devices' rows: a page, never all of
     /// them. Debounced behind a keystroke the way the local search is.
-    func reloadRemoteRows(debounced: Bool = false, more: Bool = false) {
+    func reloadRemoteRows(debounced: Bool = false, more: Bool = false, preservingPage: Bool = false) {
         remoteTask?.cancel()
         remoteTask = nil
-        if !more {
+        func resetRemoteRows() {
             remainingRemoteCount = 0
             remoteHasMore = false
             if !remoteRows.isEmpty {
@@ -330,8 +340,9 @@ final class SessionManagerModel: ObservableObject {
             }
         }
         guard let deviceSync, deviceSync.presentation.isMember, deviceSync.presentation.preferences.syncSessions,
+              deviceSync.canReadSyncedSessions || DemoMode.isEnabled,
               deviceSelection != .local, !HarnessSelection.isNothing(harnessFilter) else {
-            remoteHasMore = false
+            resetRemoteRows()
             isLoadingRemote = false
             return
         }
@@ -342,11 +353,15 @@ final class SessionManagerModel: ObservableObject {
         default: devices = .devices(Set(remoteIDs))
         }
         guard case let .devices(ids) = devices, !ids.isEmpty else {
-            remoteHasMore = false
+            resetRemoteRows()
             isLoadingRemote = false
             return
         }
-        let filter = SessionQueryFilter(harnesses: harnessFilter.map { Array($0) }, from: dateRange.start(), devices: devices)
+        if !more && !preservingPage { resetRemoteRows() }
+        let limit = preservingPage ? max(Self.remotePageSize, remoteRows.count) : Self.remotePageSize
+        var filter = SessionQueryFilter(harnesses: harnessFilter.map { Array($0) }, from: dateRange.start(), devices: devices)
+        filter.directoryIncludes = directoryIncludes
+        filter.directoryExcludes = directoryExcludes
         let needle = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         let offset = more ? remoteRows.count : 0
         let existing = more ? remoteRows : []
@@ -363,7 +378,7 @@ final class SessionManagerModel: ObservableObject {
             if debounced { try? await Task.sleep(for: Self.searchDebounce) }
             guard !Task.isCancelled, let deviceSync else { return }
             let page = try? await deviceSync.querySessions(text: needle.isEmpty ? nil : needle, filter: filter,
-                                                           offset: offset, limit: Self.remotePageSize, order: order)
+                                                           offset: offset, limit: limit, order: order)
             guard let self, !Task.isCancelled else { return }
             guard let page else { return }
             var seen = Set(existing.map(\.id))
@@ -610,6 +625,7 @@ final class SessionManagerModel: ObservableObject {
     // MARK: - Lifecycle
 
     func activate() {
+        observeRemoteSessions()
         refreshProjectScope()
         reloadRemoteRows()
         guard indexUpdates == nil, let refreshes = index.refreshes else { return }
@@ -637,6 +653,7 @@ final class SessionManagerModel: ObservableObject {
         if isBuildingIndex != building { isBuildingIndex = building }
         guard indexGeneration != state.generation else { return }
         indexGeneration = state.generation
+        reloadRemoteRows(preservingPage: true)
         refreshProjectScope()
         parentSummaryCache.removeAll(keepingCapacity: true)
         reloadSummaryPage(reset: true, preservingLoadedRows: true)
@@ -646,6 +663,7 @@ final class SessionManagerModel: ObservableObject {
     /// A tab change ends its observation of the app-wide refresh. The
     /// selected conversation can finish independently.
     func deactivate() {
+        sessionChanges = nil
         remoteTask?.cancel()
         remoteTask = nil
         isLoadingRemote = false
@@ -999,6 +1017,7 @@ final class SessionManagerModel: ObservableObject {
         directoryFilterTask = Task { [weak self] in
             try? await Task.sleep(for: Self.searchDebounce)
             guard let self, !Task.isCancelled else { return }
+            self.reloadRemoteRows()
             self.reloadSummaryPage(reset: true)
             self.rerunSearch()
         }
@@ -1134,7 +1153,18 @@ final class SessionManagerModel: ObservableObject {
             let base = local
             let rows: [Row]
             if !input.needle.isEmpty {
-                rows = sorted(base.filter { passesFilters($0, input) } + remote, order: input.sortOrder)
+                let matches = base.filter { passesFilters($0, input) }
+                if remote.isEmpty {
+                    rows = sorted(matches, order: input.sortOrder)
+                } else {
+                    let ordered = matches.sorted {
+                        DeviceSyncSessionOrder.precedes($0.summary, $1.summary, order: input.summaryOrder)
+                    }
+                    rows = DeviceSyncSessionOrder.merge(
+                        local: ordered, remote: remote, moreLocal: false,
+                        moreRemote: input.moreRemote, order: input.summaryOrder, summary: { $0.summary }
+                    )
+                }
             } else if remote.isEmpty {
                 rows = base
             } else {

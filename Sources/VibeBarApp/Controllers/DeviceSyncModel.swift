@@ -6,8 +6,13 @@ import VibeBarCore
 
 @MainActor
 final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
+    @Published private(set) var sessionRevision: UInt64 = 0
     @Published private(set) var presentation: DeviceSyncPresentation {
         didSet {
+            if presentation.isMember != oldValue.isMember ||
+                presentation.preferences.syncSessions != oldValue.preferences.syncSessions {
+                sessionRevision &+= 1
+            }
             if presentation.status != oldValue.status {
                 let next = DeviceSyncDevice.list(presentation.status)
                 if next != devices { devices = next }
@@ -226,6 +231,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     func apply(preferences: DeviceSyncPreferences, privacyMode: Bool) {
         let previousPrivacy = self.privacyMode
         self.privacyMode = privacyMode
+        if previousPrivacy != privacyMode { sessionRevision &+= 1 }
         defer { if previousPrivacy != privacyMode { deriveSurfaces(libraryChanged: false) } }
         if preferences != presentation.preferences {
             let previousPreferences = presentation.preferences
@@ -303,6 +309,9 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         next.bootstrap = nil
         next.invitation = nil
         next.joinRequest = nil
+        // A pending join also displays its check number on the Settings
+        // resume card. Completion and abandoning the join clear it.
+        if next.isMember { next.verification = nil }
         next.recoveryDevices = nil
         next.error = nil
         if next != presentation { presentation = next }
@@ -682,7 +691,9 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         }
         if let sessions {
             try await runRange(.sessions) {
-                try await sessions.indexRemote(enabled: presentation.preferences.syncSessions)
+                if try await sessions.indexRemote(enabled: presentation.preferences.syncSessions) {
+                    sessionRevision &+= 1
+                }
                 if writable {
                     let (index, generation) = localSessionIndex()
                     try await sessions.publish(index: index, generation: generation, preferences: presentation.preferences,

@@ -1086,6 +1086,15 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         let found = try await firstService.remoteRows(index: firstIndex, generation: 1, query: "visible",
             filter: .init(harnesses: [.codex], projectDir: "work", from: active), devices: .devices([secondID]), now: now)
         XCTAssertEqual(found, remote)
+        let indexChanged = try await firstService.indexRemote(enabled: true)
+        XCTAssertFalse(indexChanged)
+        var paths = SessionQueryFilter(devices: .devices([secondID]))
+        paths.directoryIncludes = ["other", "WORK"]
+        let included = try await firstService.query(index: firstIndex, generation: 1, filter: paths, now: now)
+        XCTAssertEqual(included.rows, remote)
+        paths.directoryExcludes = ["~/work"]
+        let excluded = try await firstService.query(index: firstIndex, generation: 1, filter: paths, now: now)
+        XCTAssertEqual(excluded.totalCount, 0)
         let indexedLocal = try await firstIndex.summary(provider: .codex, sessionID: "copied")
         let merged = try await firstService.combinedPage(local: [try XCTUnwrap(indexedLocal)], index: firstIndex,
                                                          generation: 1, offset: 0, limit: 5, now: now)

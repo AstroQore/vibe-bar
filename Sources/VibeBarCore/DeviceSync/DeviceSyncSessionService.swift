@@ -136,17 +136,24 @@ public actor DeviceSyncSessionService {
         publication = next
     }
 
-    public func indexRemote(enabled: Bool) async throws {
-        guard await engine.collectionKey(SyncSession.collection) != nil else { return }
+    @discardableResult
+    public func indexRemote(enabled: Bool) async throws -> Bool {
+        guard await engine.collectionKey(SyncSession.collection) != nil else {
+            let changed = indexedRevision != nil
+            indexedRevision = nil
+            indexedPeers = nil
+            return changed
+        }
         let peers: Set<String> = enabled
             ? Set(await engine.devices().filter { !$0.isLocal && $0.state != .revoked }.map(\.id)) : []
         let revision = await engine.collectionRevision(SyncSession.collection)
-        guard indexedRevision != revision || indexedPeers != peers else { return }
+        guard indexedRevision != revision || indexedPeers != peers else { return false }
         // Keep a verified encrypted/feed cache; the search projection is
         // empty while the range is disabled.
         try await engine.store.indexSessionBlocks(peers: peers)
         indexedRevision = revision
         indexedPeers = peers
+        return true
     }
 
     public func origins() async -> [String: DeviceSyncOrigin] {

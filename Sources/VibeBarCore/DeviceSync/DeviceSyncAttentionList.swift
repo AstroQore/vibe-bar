@@ -55,51 +55,50 @@ public struct DeviceSyncAttentionRow: Sendable, Equatable, Identifiable {
     }
 
     public let item: DeviceSyncAttentionItem
-    public let title: String
-    /// What happened, naming the devices.
-    public let problem: String
-    public let devices: [String]
-    /// "This Mac: Remaining / Studio: Used", one per other device.
-    public let values: [String]
-    public let versions: [Version]
-    /// "Sections both changed: Setup, Tests", for AGENTS.md.
-    public let sections: String?
-    public let choices: [Choice]
-    public let place: Place
-
+    private let names: [String: String]
+    public var title: String { item.objectName }
     public var id: String { item.id }
 
     public init(_ item: DeviceSyncAttentionItem, names: [String: String]) {
         self.item = item
-        title = item.objectName
-        let name: (String) -> String = { id in
-            names[id] ?? L10n.Settings.DeviceSync.unnamedDevice(id: String(id.prefix(4)).uppercased())
-        }
-        devices = item.deviceIDs.map(name)
+        self.names = names
+    }
+
+    private func name(_ id: String) -> String {
+        names[id] ?? L10n.Settings.DeviceSync.unnamedDevice(id: String(id.prefix(4)).uppercased())
+    }
+
+    public var devices: [String] { item.deviceIDs.map(name) }
+
+    public var problem: String {
         let list = Self.list(devices)
         switch item.problem {
-        case .newSkill: problem = L10n.Settings.DeviceSync.Attention.Problem.newSkill(devices: list)
+        case .newSkill: return L10n.Settings.DeviceSync.Attention.Problem.newSkill(devices: list)
         case .conflict:
             if item.unrelatedDeviceIDs.isEmpty {
-                problem = L10n.Settings.DeviceSync.Attention.Problem.conflict(devices: list)
+                return L10n.Settings.DeviceSync.Attention.Problem.conflict(devices: list)
             } else if Set(item.deviceIDs).isSubset(of: item.unrelatedDeviceIDs) {
-                problem = L10n.Settings.DeviceSync.Attention.Problem.neverMatched(devices: list)
+                return L10n.Settings.DeviceSync.Attention.Problem.neverMatched(devices: list)
             } else {
-                problem = L10n.Settings.DeviceSync.Attention.Problem.differentCopies(devices: list)
+                return L10n.Settings.DeviceSync.Attention.Problem.differentCopies(devices: list)
             }
-        case .removed: problem = L10n.Settings.DeviceSync.Attention.Problem.removed(devices: list)
-        case .updateAvailable: problem = L10n.Settings.DeviceSync.Attention.Problem.update(devices: list)
-        case let .itemError(error): problem = error.message
-        case let .rangeError(failure): problem = failure.backgroundMessage
+        case .removed: return L10n.Settings.DeviceSync.Attention.Problem.removed(devices: list)
+        case .updateAvailable: return L10n.Settings.DeviceSync.Attention.Problem.update(devices: list)
+        case let .itemError(error): return error.message
+        case let .rangeError(failure): return failure.backgroundMessage
         }
+    }
 
-        values = item.candidates.compactMap { candidate in
+    public var values: [String] {
+        item.candidates.compactMap { candidate in
             guard let setting = candidate.setting else { return nil }
             return L10n.Settings.DeviceSync.Attention.values(
                 local: setting.local.map(Self.label) ?? L10n.Settings.DeviceSync.Attention.notSet,
                 device: name(candidate.selection.deviceID), remote: Self.label(setting.remote))
         }
+    }
 
+    public var versions: [Version] {
         var versions: [Version] = []
         // Skills and AGENTS.md: each side's last change and, for another
         // device's version, which files differ. Settings say their values.
@@ -116,8 +115,10 @@ public struct DeviceSyncAttentionRow: Sendable, Equatable, Identifiable {
                                         device: name(candidate.selection.deviceID), isLocal: false, detail: detail))
             }
         }
-        self.versions = versions
+        return versions
+    }
 
+    public var sections: String? {
         var titles: [String] = []
         for conflict in item.candidates.flatMap(\.sections) {
             let title = conflict.title.map { DeviceSyncRemoteText.plain($0, limit: 160) }
@@ -125,26 +126,30 @@ public struct DeviceSyncAttentionRow: Sendable, Equatable, Identifiable {
             if !titles.contains(title) { titles.append(title) }
         }
         if titles.isEmpty {
-            sections = nil
+            return nil
         } else {
             let list = Self.list(titles)
-            sections = item.unrelatedDeviceIDs.isEmpty
+            return item.unrelatedDeviceIDs.isEmpty
                 ? L10n.Settings.DeviceSync.Attention.sections(titles: list)
                 : L10n.Settings.DeviceSync.Attention.differentSections(titles: list)
         }
+    }
 
+    public var choices: [Choice] {
         let byDevice = Set(item.candidates.map(\.selection.deviceID)).count > 1
         let conflict = item.problem == .conflict
-        choices = item.actions.enumerated().compactMap { index, action in
+        return item.actions.enumerated().compactMap { index, action in
             guard let title = Self.title(action, deviceName: byDevice ? name : nil) else { return nil }
             return Choice(id: index, title: title, action: action, isProminent: index == 0 && !conflict)
         }
+    }
 
+    public var place: Place {
         switch item.destination {
-        case let .range(range): place = .range(range)
-        case let .library(.skill(name)): place = .skill(name)
-        case .library(.instructions): place = .instructions
-        case let .library(.setting(key)): place = .setting(key)
+        case let .range(range): .range(range)
+        case let .library(.skill(name)): .skill(name)
+        case .library(.instructions): .instructions
+        case let .library(.setting(key)): .setting(key)
         }
     }
 

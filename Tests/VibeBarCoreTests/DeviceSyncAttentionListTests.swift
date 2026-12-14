@@ -119,6 +119,21 @@ final class DeviceSyncAttentionListTests: XCTestCase {
         })
     }
 
+    func testExistingAttentionRowFollowsLanguageChanges() throws {
+        let saved = AppLocalization.languageOverride
+        defer { AppLocalization.languageOverride = saved }
+        AppLocalization.languageOverride = .english
+        var presentation = member()
+        presentation.ranges[.sessions] = .init(enabled: true, lastError: .storage)
+        let row = try XCTUnwrap(DeviceSyncAttentionGroup.groups(presentation.attentionItems, names: [:]).first?.rows.first)
+        let english = row.problem
+        let action = row.choices.first?.title
+        AppLocalization.languageOverride = .simplifiedChinese
+        XCTAssertNotEqual(english, row.problem)
+        XCTAssertNotEqual(action, row.choices.first?.title)
+        XCTAssertEqual(row.problem, DeviceSyncFailure.storage.backgroundMessage)
+    }
+
     func testRangeErrorsAndUnnamedDevices() {
         var presentation = member()
         presentation.ranges[.sessions] = .init(enabled: true, lastError: .storage)

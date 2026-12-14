@@ -37,6 +37,9 @@ public struct SessionQueryFilter: Sendable, Equatable {
     /// matches no model filter; it is never inferred.
     public var models: [String]?
     public var devices: UsageDeviceSelection
+    /// Workbench directory terms. Apply to peer metadata before pagination.
+    public var directoryIncludes: [String] = []
+    public var directoryExcludes: [String] = []
 
     public init(
         providers: [SessionProvider]? = nil,
@@ -99,11 +102,12 @@ public struct SessionQueryFilter: Sendable, Equatable {
         // what makes "nothing" mean nothing.
         if let providers, !providers.contains(summary.provider) { return false }
         if let harnesses, !harnesses.contains(summary.effectiveHarness) { return false }
-        if let needle = projectIncludes.first {
-            guard let directory = summary.projectDir,
-                  directory.range(of: needle, options: .caseInsensitive) != nil
-            else { return false }
+        func matchesPath(_ term: String) -> Bool {
+            summary.projectDir?.range(of: term, options: .caseInsensitive) != nil
         }
+        if let needle = projectIncludes.first, !matchesPath(needle) { return false }
+        if !directoryIncludes.isEmpty && !directoryIncludes.contains(where: matchesPath) { return false }
+        if directoryExcludes.contains(where: matchesPath) { return false }
         if let models {
             guard let model = summary.model, !model.isEmpty else { return false }
             guard models.contains(where: { $0.compare(model, options: .caseInsensitive) == .orderedSame })
