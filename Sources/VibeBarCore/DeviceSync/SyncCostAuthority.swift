@@ -228,11 +228,19 @@ extension SyncCostAuthority {
                        SUM(e.fresh_input+e.output+e.cache_read+e.cache_creation) AS amount
                   FROM native_days d JOIN \(schema)usage_remote_events e
                     ON e.device=d.device AND e.tool=d.tool AND e.source_day=d.day
-                 WHERE e.winner=1 AND e.via IS NULL AND COALESCE(e.status,'')!='failed'
+                 WHERE d.tool='grok' AND e.winner=1 AND e.via IS NULL AND COALESCE(e.status,'')!='failed'
                    AND date(e.ts,'unixepoch')<>d.day
                  GROUP BY d.device,d.tool,d.day,utc
+                 UNION ALL
+                 SELECT device,'cursor',day,date(day,'-1 day'),previous_utc
+                   FROM \(schema)usage_cursor_utc WHERE previous_utc>0
+                 UNION ALL
+                 SELECT device,'cursor',day,date(day,'+1 day'),next_utc
+                   FROM \(schema)usage_cursor_utc WHERE next_utc>0
              ), transfers AS (
-                SELECT s.*,MIN(d.total,s.amount) AS moved FROM shifted s
+                SELECT s.*,MIN(MAX(0,d.total-COALESCE(SUM(s.amount) OVER (
+                    PARTITION BY s.device,s.tool,s.day ORDER BY s.utc
+                    ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0)),s.amount) AS moved FROM shifted s
                   JOIN native_days d USING(device,tool,day)
              ), covered AS (
                 SELECT day,tool,SUM(n) AS counted FROM (

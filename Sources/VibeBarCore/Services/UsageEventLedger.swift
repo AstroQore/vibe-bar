@@ -3503,9 +3503,18 @@ public actor UsageEventLedger: CostUsageEventSink {
         let today = calendar.startOfDay(for: now)
         let first = calendar.date(byAdding: .day, value: -(Self.defaultDetailDays - 1), to: today) ?? today
         let cutoff = dayString(for: first)
+        let offsets = Dictionary(grouping: try dashboardTransfers().filter { $0.tool == .cursor }, by: \.local)
         return try localTokenDays().compactMap { row in
             guard let tool = ToolType(rawValue: row.tool), SyncUsage.validDay(row.day) else { return nil }
-            return SyncTokenAuthority.record(.init(tool: tool, day: row.day, tokens: row.tokens), early: row.day < cutoff)
+            var day = SyncLedgerTokenDay(tool: tool, day: row.day, tokens: row.tokens)
+            if tool == .cursor {
+                for transfer in offsets[row.day] ?? [] {
+                    let amount = min(row.tokens - day.previousUTC - day.nextUTC, Int64(transfer.tokens))
+                    if transfer.utc < row.day { day.previousUTC += amount }
+                    else { day.nextUTC += amount }
+                }
+            }
+            return SyncTokenAuthority.record(day, early: row.day < cutoff)
         }
     }
 

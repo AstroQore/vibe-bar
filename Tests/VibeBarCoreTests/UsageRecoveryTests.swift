@@ -98,6 +98,29 @@ final class UsageRecoveryTests: XCTestCase {
         XCTAssertEqual(result[.grok]?.allTimeTokens, 200)
     }
 
+    func testCursorUTCCoverageWithoutSyncedRequests() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let db = try SyncDatabase(url: url, flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
+        try SyncStore.prepareUsageIndex(db)
+        try db.exec("""
+            INSERT INTO usage_cost_coverage VALUES ('a',X'01');
+            INSERT INTO usage_token_coverage VALUES ('a',X'02');
+            INSERT INTO usage_cost_days VALUES ('a',X'03','cursor','2026-01-02',0,100,20,NULL,'account'),
+                ('a',X'04','cursor','2026-01-01',0,100,0,NULL,'gx-workspace-Grok-Bot');
+            """)
+        let record = SyncTokenAuthority.record(
+            .init(tool: .cursor, day: "2026-01-02", tokens: 100, previousUTC: 100), early: false)
+        try SyncTokenAuthority.index(try XCTUnwrap(record.payload), binding: [.text("a"), .bytes(Data([5]))], db: db)
+        let costs = SyncCostAuthority.table(["a"], excludingEarly: [], schema: "")
+        let tokens = SyncTokenAuthority.table(["a"], excludingEarly: [], schema: "")
+        for table in [costs,tokens] {
+            XCTAssertEqual(try db.all("SELECT SUM(tokens) FROM \(table)")[0][0].int, 100)
+        }
+        try db.run("DELETE FROM usage_token_days")
+        XCTAssertEqual(try db.all("SELECT COUNT(*) FROM usage_cursor_utc")[0][0].int, 0)
+    }
+
     func testLegacyCursorDoubleImportRequiresMatchingSeries() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }
