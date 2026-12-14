@@ -97,6 +97,28 @@ final class SubscriptionCreditsTests: XCTestCase {
         XCTAssertTrue(newer.removingExpiredGrants(at: .distantFuture).buckets.isEmpty)
     }
 
+    func testSyncedFinalDuetWindowExpiresWithoutLocalWallet() throws {
+        let now = try Date("2030-01-02T10:00:00Z", strategy: .iso8601)
+        let end = try Date("2030-01-03T00:00:00Z", strategy: .iso8601)
+        let data = Data(usage.replacingOccurrences(of: "2030-01-15", with: "2030-01-03").utf8)
+        let identity = AccountIdentity(id: "sample", tool: .claude, source: .oauthCLI)
+        let quota = AccountQuota(accountId: identity.id, tool: .claude,
+            buckets: try ClaudeResponseParser.parse(data: data, now: now), queriedAt: now)
+        let stamp = Int64(now.timeIntervalSince1970)
+        let entry = try XCTUnwrap(SyncQuota.entry(.init(identity: identity, snapshot: quota),
+            scalar: Data(repeating: 7, count: 32), device: "peer", now: stamp))
+        let wire = SyncQuota.Record(publishedAt: stamp, entries: [entry]).wire
+        let decoded = try XCTUnwrap(SyncQuota.Record(wire, now: stamp)?.entries.first)
+        let received = decoded.snapshot(source: .init(deviceID: "peer", isRemote: true))
+            .overlay(on: nil, accountID: identity.id)
+        let window = try XCTUnwrap(received.bucket(id: "duet_weekly"))
+        XCTAssertNil(window.resetAt)
+        XCTAssertEqual(window.grantExpiresAt, end)
+        XCTAssertNil(received.providerExtras)
+        XCTAssertNotNil(received.removingExpiredGrants(at: end.addingTimeInterval(-1)).bucket(id: "duet_weekly"))
+        XCTAssertEqual(received.removingExpiredGrants(at: end).buckets.map(\.id), ["weekly"])
+    }
+
     func testDuetExpiryAndUncertainDailyLimit() throws {
         let end = try Date("2030-01-03T00:00:00Z", strategy: .iso8601)
         let modified = usage.replacingOccurrences(of: "2030-01-15", with: "2030-01-03")

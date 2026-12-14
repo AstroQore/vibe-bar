@@ -7,6 +7,25 @@ import XCTest
 /// while it kept drawing hours-old buckets.
 @MainActor
 final class QuotaServiceFreshnessTests: XCTestCase {
+    func testReauthenticatedAccountCanUseAnUnchangedNewerPeerReading() async {
+        let account = AccountIdentity(id: "freshness-reauth", tool: .gemini, source: .webCookie)
+        let now = Date()
+        let local = AccountQuota(accountId: account.id, tool: account.tool, buckets: [],
+                                 queriedAt: now.addingTimeInterval(-30))
+        let service = QuotaService(adapters: [.gemini: FreshnessSequenceAdapter(tool: .gemini, results: [.success(local)])],
+                                   mockProvider: { false })
+        let peer = DeviceSyncQuotaSnapshot(accountHash: "h", tool: account.tool, plan: nil,
+            buckets: [.init(id: "day", title: "Day", shortLabel: "D", usedPercent: 25)],
+            fetchedAt: now, source: .init(deviceID: "peer", isRemote: true))
+        service.applyDeviceSyncQuota(.init(sharedSnapshots: [account.id: peer]))
+        service.clear(accountId: account.id)
+        XCTAssertNil(service.cachedQuota(for: account.id))
+        _ = await service.refresh(account)
+        XCTAssertEqual(service.cachedQuota(for: account.id)?.buckets.first?.usedPercent, 25)
+        XCTAssertEqual(service.lastUpdatedByAccount[account.id], now)
+        service.clear(accountId: account.id)
+    }
+
     func testNewerLocalReadRetiresTheSyncedOverlayEvenIfThePreviousSyncFinishesLate() async {
         let account = AccountIdentity(id: "freshness-sync", tool: .gemini, source: .webCookie)
         let now = Date()

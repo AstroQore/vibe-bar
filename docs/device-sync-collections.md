@@ -28,6 +28,7 @@ One logical identifier, `quota`, per device. Kind `quota_snapshot`:
 | `buckets[].id`, `title`, `short_label`, `group_title` | Bucket ID and labels, at most 160 bytes except short label (80) |
 | `buckets[].used_ppm` | Used fraction in parts per million, 0–1,000,000, or null |
 | `buckets[].reset_at`, `window_seconds` | Reported reset time and duration, or null |
+| `buckets[].grant_expires_at` | Optional final Duet grant expiry in Unix seconds, independent of the next reset. No balance is sent. |
 | `buckets[].not_started` | Boolean |
 | `buckets[].rolling_reset` | Optional boolean, defaults to false |
 

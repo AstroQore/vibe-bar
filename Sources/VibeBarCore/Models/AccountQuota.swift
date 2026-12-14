@@ -62,13 +62,16 @@ public struct AccountQuota: Codable, Hashable, Sendable {
     /// The last promotional cycle may end without a reset. A retained
     /// snapshot must stop offering its windows once the grant itself ends.
     func removingExpiredGrants(at now: Date) -> AccountQuota {
-        guard tool == .claude, case let .claude(_, promotions) = providerExtras?.subscriptionCredits,
-              promotions.contains(where: { $0.bucketID != nil && ($0.expiresAt ?? .distantFuture) <= now })
-        else { return self }
-        var copy = self
-        copy.buckets.removeAll { bucket in
-            promotions.contains { $0.bucketID == bucket.id && ($0.expiresAt ?? .distantFuture) <= now }
+        guard tool == .claude else { return self }
+        func expired(_ bucket: QuotaBucket) -> Bool {
+            if let deadline = bucket.grantExpiresAt { return deadline <= now }
+            // Caches written before windows carried their own deadline.
+            guard case let .claude(_, promotions) = providerExtras?.subscriptionCredits else { return false }
+            return promotions.contains { $0.bucketID == bucket.id && ($0.expiresAt ?? .distantFuture) <= now }
         }
+        guard buckets.contains(where: expired) else { return self }
+        var copy = self
+        copy.buckets.removeAll(where: expired)
         return copy
     }
 

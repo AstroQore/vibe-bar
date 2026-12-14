@@ -39,12 +39,14 @@ public enum SubscriptionCredits: Codable, Hashable, Sendable {
                   (0...limitUSD).contains(remainingUSD) else { return nil }
             let daily = kind == .duetDaily
             let title = daily ? "Daily" : "Weekly"
-            return QuotaBucket(
+            var window = QuotaBucket(
                 id: bucketID, title: title, shortLabel: "Duet \(title)",
                 usedPercent: (limitUSD - remainingUSD) / limitUSD * 100,
                 resetAt: resetsAt < (expiresAt ?? .distantFuture) ? resetsAt : nil,
                 rawWindowSeconds: daily ? 86_400 : 604_800, groupTitle: "Duet"
             )
+            window.grantExpiresAt = expiresAt
+            return window
         }
 
         /// A synced percentage may be newer than the local dollar amount.

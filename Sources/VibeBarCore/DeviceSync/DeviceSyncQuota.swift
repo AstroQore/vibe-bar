@@ -24,18 +24,21 @@ public struct DeviceSyncQuotaBucket: Equatable, Sendable {
     public let groupTitle: String?
     public let usedPercent: Double?
     public let resetAt: Date?
+    public let grantExpiresAt: Date?
     public let windowSeconds: Int?
     public let notStarted: Bool
     public let hasRollingReset: Bool
 
     public init(id: String, title: String, shortLabel: String, groupTitle: String? = nil, usedPercent: Double?,
-                resetAt: Date? = nil, windowSeconds: Int? = nil, notStarted: Bool = false, hasRollingReset: Bool = false) {
+                resetAt: Date? = nil, windowSeconds: Int? = nil, notStarted: Bool = false, hasRollingReset: Bool = false,
+                grantExpiresAt: Date? = nil) {
         self.id = id
         self.title = title
         self.shortLabel = shortLabel
         self.groupTitle = groupTitle
         self.usedPercent = usedPercent
         self.resetAt = resetAt
+        self.grantExpiresAt = grantExpiresAt
         self.windowSeconds = windowSeconds
         self.notStarted = notStarted
         self.hasRollingReset = hasRollingReset
@@ -67,19 +70,24 @@ public struct DeviceSyncQuotaSnapshot: Equatable, Sendable {
         quota.queriedAt = fetchedAt
         quota.plan = plan ?? quota.plan
         quota.buckets = buckets.map { remote in
-            // An unreported percentage cannot replace a measured value with zero.
-            if remote.usedPercent == nil, let measured = localBuckets[remote.id], measured.hasPercentage {
-                return measured
-            }
             var bucket = localBuckets[remote.id] ?? QuotaBucket(
                 id: remote.id, title: remote.title, shortLabel: remote.shortLabel, usedPercent: 0,
                 groupTitle: remote.groupTitle
             )
-            bucket.usedPercent = remote.usedPercent ?? 0
+            if tool == .claude, remote.id == "duet_daily" || remote.id == "duet_weekly" {
+                bucket.grantExpiresAt = remote.grantExpiresAt ?? bucket.grantExpiresAt
+            }
+            // Carry a measured percentage only within the same cycle. Timing
+            // and window state always follow the selected observation.
+            let keepMeasurement = remote.usedPercent == nil && localBuckets[remote.id]?.hasPercentage == true
+                && bucket.resetAt.flatMap(SyncQuota.seconds) == remote.resetAt.flatMap(SyncQuota.seconds)
+                && bucket.notStarted == remote.notStarted && bucket.hasRollingReset == remote.hasRollingReset
+            if !keepMeasurement { bucket.usedPercent = remote.usedPercent ?? 0 }
             bucket.resetAt = remote.resetAt
             bucket.rawWindowSeconds = remote.windowSeconds
             bucket.notStarted = remote.notStarted
             bucket.hasRollingReset = remote.hasRollingReset
+            if keepMeasurement { return bucket }
             let quantity = bucket.quantity
             if source.isRemote || quantity?.usedPercent.map({ abs($0 - bucket.usedPercent) > 0.00005 }) == true {
                 bucket.shares = nil
@@ -228,7 +236,8 @@ enum SyncQuota {
             return .init(id: id, title: title, shortLabel: shortLabel, groupTitle: safeLabel(bucket.groupTitle, limit: 160),
                          usedPercent: percent, resetAt: bucket.resetAt.flatMap(seconds).map { Date(timeIntervalSince1970: Double($0)) },
                          windowSeconds: bucket.rawWindowSeconds.flatMap { (1...63_072_000).contains($0) ? $0 : nil },
-                         notStarted: bucket.notStarted, hasRollingReset: bucket.hasRollingReset)
+                         notStarted: bucket.notStarted, hasRollingReset: bucket.hasRollingReset,
+                         grantExpiresAt: bucket.grantExpiresAt)
         }
         return Entry(tool: quota.tool, accountHash: accountHash(local, scalar: scalar, device: device),
                      fetchedAt: fetchedAt, plan: safeLabel(quota.plan ?? local.identity.plan, limit: 96), buckets: buckets)
@@ -249,12 +258,14 @@ enum SyncQuota {
     }
 
     private static func bucketWire(_ bucket: DeviceSyncQuotaBucket) -> SyncJSON {
-        .object(["id": .string(bucket.id), "title": .string(bucket.title), "short_label": .string(bucket.shortLabel),
+        let wire = SyncJSON.object(["id": .string(bucket.id), "title": .string(bucket.title), "short_label": .string(bucket.shortLabel),
                  "group_title": bucket.groupTitle.map(SyncJSON.string) ?? .null,
                  "used_ppm": bucket.usedPercent.map { .int(Int64(($0 * 10_000).rounded())) } ?? .null,
                  "reset_at": bucket.resetAt.flatMap(seconds).map(SyncJSON.int) ?? .null,
                  "window_seconds": bucket.windowSeconds.map { .int(Int64($0)) } ?? .null,
                  "not_started": .bool(bucket.notStarted), "rolling_reset": .bool(bucket.hasRollingReset)])
+        guard let deadline = bucket.grantExpiresAt.flatMap(seconds) else { return wire }
+        return wire.setting("grant_expires_at", .int(deadline))
     }
 
     private static func decodeBucket(_ wire: SyncJSON) -> DeviceSyncQuotaBucket? {
@@ -264,13 +275,16 @@ enum SyncQuota {
               let notStarted = wire["not_started"]?.boolean else { return nil }
         let ppm = wire["used_ppm"]?.number
         let reset = wire["reset_at"]?.number
+        let expires = wire["grant_expires_at"]?.number
+        guard wire["grant_expires_at"] == nil || expires.map((1...32_503_680_000).contains) == true else { return nil }
         let window = wire["window_seconds"]?.number
         guard ppm.map((0...1_000_000).contains) ?? (wire["used_ppm"] == .null),
               reset.map((1...32_503_680_000).contains) ?? (wire["reset_at"] == .null),
               window.map((1...63_072_000).contains) ?? (wire["window_seconds"] == .null) else { return nil }
         return .init(id: id, title: title, shortLabel: shortLabel, groupTitle: safeLabel(wire["group_title"]?.text, limit: 160),
                      usedPercent: ppm.map { Double($0) / 10_000 }, resetAt: reset.map { Date(timeIntervalSince1970: Double($0)) },
-                     windowSeconds: window.map(Int.init), notStarted: notStarted, hasRollingReset: wire["rolling_reset"]?.boolean ?? false)
+                     windowSeconds: window.map(Int.init), notStarted: notStarted, hasRollingReset: wire["rolling_reset"]?.boolean ?? false,
+                     grantExpiresAt: expires.map { Date(timeIntervalSince1970: Double($0)) })
     }
 
     private static let uuid = try! NSRegularExpression(pattern: #"(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"#)

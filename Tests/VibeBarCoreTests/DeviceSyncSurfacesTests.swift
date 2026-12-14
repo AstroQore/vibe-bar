@@ -155,6 +155,14 @@ final class DeviceSyncSurfacesTests: XCTestCase {
         let unknown = try XCTUnwrap(remote.overlay(on: nil, accountID: "acct").buckets.first)
         XCTAssertFalse(unknown.hasPercentage)
         XCTAssertFalse(unknown.supportsForecast)
+        let next = DeviceSyncQuotaSnapshot(accountHash: "h", tool: .devin, plan: nil,
+            buckets: [.init(id: "day", title: "Day", shortLabel: "D", usedPercent: nil,
+                            resetAt: now, windowSeconds: 86_400, notStarted: true)],
+            fetchedAt: now, source: .init(deviceID: "peer", isRemote: true))
+        let moved = try XCTUnwrap(next.overlay(on: local, accountID: "acct").buckets.first)
+        XCTAssertEqual(moved.resetAt, now)
+        XCTAssertTrue(moved.notStarted)
+        XCTAssertFalse(moved.hasPercentage)
     }
 
     // MARK: Overview
