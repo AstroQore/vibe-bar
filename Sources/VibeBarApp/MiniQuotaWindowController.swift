@@ -358,6 +358,8 @@ final class MiniQuotaWindowController: NSObject, NSWindowDelegate {
             return "claude.opus"
         case "weekly_fable":
             return "claude.fable"
+        case "duet_daily", "duet_weekly":
+            return "claude.duet"
         case "weekly_oauth_apps":
             return "claude.oauth"
         case "models" where tool == .cursor:

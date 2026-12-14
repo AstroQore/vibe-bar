@@ -70,6 +70,7 @@ public extension MenuBarFieldCatalog {
              "daily_routines",
              "weekly_opus",
              "weekly_fable",
+             "duet_daily", "duet_weekly",
              "weekly_oauth_apps":
             return true
         default:
@@ -89,6 +90,7 @@ public extension MenuBarFieldCatalog {
         case "daily_routines": return "claude.routine"
         case "weekly_opus": return "claude.opus"
         case "weekly_fable": return "claude.fable"
+        case "duet_daily", "duet_weekly": return "claude.duet"
         case "weekly_oauth_apps": return "claude.oauth"
         case "models" where tool == .cursor: return "cursor.models"
         case "other_models" where tool == .cursor: return "cursor.other-models"

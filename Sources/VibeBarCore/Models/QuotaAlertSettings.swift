@@ -32,7 +32,7 @@ public struct QuotaAlertSettings: Codable, Equatable, Sendable {
     public var resetCreditExpiryLeadHours: Int
 
     /// "A balance fell to the amount you chose." Only providers that report
-    /// a dollar balance (Codex credits, OpenRouter, Ollama). Off by default.
+    /// a dollar balance (OpenRouter, Ollama). Off by default.
     public var lowBalanceEnabled: Bool
     public var lowBalanceThresholdUSD: Double
 

@@ -433,6 +433,8 @@ private struct MiniBranchCell: Identifiable {
         case "daily_routines": return "Daily"
         case "weekly_opus": return "Weekly"
         case "weekly_fable": return "Weekly"
+        case "duet_daily": return "Daily"
+        case "duet_weekly": return "Weekly"
         case "weekly_oauth_apps": return "Weekly"
         case let id where tool == .cursor && ["models", "other_models"].contains(id):
             return "Monthly"
@@ -483,6 +485,8 @@ private struct MiniBranchCell: Identifiable {
             return "Opus"
         case "weekly_fable":
             return "Fable"
+        case "duet_daily", "duet_weekly":
+            return "Duet"
         case "weekly_oauth_apps":
             return "OAuth"
         case "models" where tool == .cursor:

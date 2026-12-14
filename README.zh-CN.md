@@ -380,6 +380,11 @@ API Key 发到 `dot.mindreset.tech`，由那边画到你的设备上。在你填
 | DeepSeek Harness、OpenCode、WorkBuddy、CodeBuddy Code | 不跟踪额度 | 仅会话，只读：`~/.dsh/sessions`（`dsh` CLI 与 app）、`~/.local/share/opencode/opencode.db`、`~/.workbuddy` / `~/.workbuddy-ai` / `~/.codebuddy`——暂不统计用量与成本 |
 | Misc Providers | 各服务商自己的 Coding/Token Plan 接口 | 除非 Adapter 能取得本地用量，否则仅显示额度 |
 
+概览和服务商详情页分开显示 Codex 点数余额与限额重置次数。Claude 按接口返回情况显示
+Cloud 赠送额度、Duet 每周赠送额度及其 24 小时上限，以及每月额外用量。
+使用 Claude 网页登录时，Vibe Bar 还会从同一组织的 `/prepaid/credits` 读取美元预付余额。
+隐私模式会隐藏这些金额和点数。
+
 服务商的接口随时可能变化。Vibe Bar 会明确显示刷新错误，保留上一次成功的快照，
 绝不把陈旧数据伪装成一次成功更新。
 

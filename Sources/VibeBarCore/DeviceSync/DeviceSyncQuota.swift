@@ -89,6 +89,12 @@ public struct DeviceSyncQuotaSnapshot: Equatable, Sendable {
             }
             return bucket
         }
+        // Older peers do not publish Duet. Keep this Mac's active pair
+        // together until a peer reports the group, without mixing cycles.
+        if tool == .claude, source.isRemote, let local,
+           !buckets.contains(where: { $0.id == "duet_weekly" || $0.id == "duet_daily" }) {
+            quota.buckets += local.buckets.filter { $0.id == "duet_weekly" || $0.id == "duet_daily" }
+        }
         return quota
     }
 

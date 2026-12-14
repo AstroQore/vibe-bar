@@ -453,6 +453,12 @@ the room costs more than the pixels it saves.
 | DeepSeek Harness, OpenCode, WorkBuddy, CodeBuddy Code | No quota tracked | Sessions only, read-only: `~/.dsh/sessions` (the `dsh` CLI and app), `~/.local/share/opencode/opencode.db`, `~/.workbuddy` / `~/.workbuddy-ai` / `~/.codebuddy` — no usage or cost yet |
 | Misc providers | Each provider's own coding- or token-plan endpoint | Quota-only unless an adapter exposes local usage |
 
+Overview and provider pages show Codex credit balances separately from limit
+resets. Claude can report promotional Cloud and Duet credits, including the
+24-hour limit within Duet's weekly allowance, and monthly extra usage. With
+Claude Web, Vibe Bar also reads the same organization's USD balance from
+`/prepaid/credits`. Privacy mode hides these figures.
+
 Provider contracts change without notice. Vibe Bar keeps refresh errors
 visible, keeps the last known good snapshot, and never presents stale data as
 a successful update.

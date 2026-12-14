@@ -118,6 +118,7 @@ public struct CodexQuotaAdapter: QuotaAdapter {
             email: credential.email ?? account.email,
             queriedAt: Date(),
             error: nil,
+            providerExtras: CodexResponseParser.parseCredits(data: data),
             resetCredits: resetCredits,
             usageBreakdown: usageBreakdown
         )
@@ -247,6 +248,7 @@ public struct CodexQuotaAdapter: QuotaAdapter {
             email: account.email,
             queriedAt: Date(),
             error: nil,
+            providerExtras: CodexResponseParser.parseCredits(data: data),
             resetCredits: resetCredits
         )
     }

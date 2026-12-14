@@ -296,11 +296,11 @@ public final class QuotaService: ObservableObject {
     }
 
     public func cachedQuota(for accountId: String) -> AccountQuota? {
-        synchronizedQuotas[accountId] ?? localCachedQuota(for: accountId)
+        synchronizedQuotas[accountId]?.removingExpiredGrants(at: Date()) ?? localCachedQuota(for: accountId)
     }
 
     public func localCachedQuota(for accountId: String) -> AccountQuota? {
-        lastSuccessByAccount[accountId]
+        lastSuccessByAccount[accountId]?.removingExpiredGrants(at: Date())
     }
 
     public func localQuotaForSync(_ identity: AccountIdentity) -> DeviceSyncLocalQuota {
