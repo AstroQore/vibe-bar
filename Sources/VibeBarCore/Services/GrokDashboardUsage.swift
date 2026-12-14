@@ -57,7 +57,8 @@ struct GrokDashboardUsage: Codable, Equatable, Sendable {
 
     /// Fill only the difference above known local usage. The synchronized
     /// path does the same comparison after combining all devices in SQL.
-    static func supplement(_ input: [ToolType: CostSnapshot], rows: [Self], now: Date, transfers: [Transfer] = []) -> [ToolType: CostSnapshot] {
+    static func supplement(_ input: [ToolType: CostSnapshot], rows: [Self], now: Date, transfers: [Transfer] = [],
+                           ledgerDays: [ToolType: [String: Int]] = [:]) -> [ToolType: CostSnapshot] {
         guard !rows.isEmpty else { return input }
         var output = input
         let formatter = DateFormatter()
@@ -65,7 +66,7 @@ struct GrokDashboardUsage: Codable, Equatable, Sendable {
         formatter.dateFormat = "yyyy-MM-dd"
         for (tool, group) in Dictionary(grouping: rows, by: \.tool) {
             let base = input[tool]
-            var local: [String: Int] = [:]
+            var local = ledgerDays[tool] ?? [:]
             for p in base?.dailyHistory ?? [] { local[formatter.string(from: p.date), default: 0] += p.totalTokens }
             var available = local
             for transfer in transfers where transfer.tool == tool {

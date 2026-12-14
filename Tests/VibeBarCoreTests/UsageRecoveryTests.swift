@@ -98,6 +98,16 @@ final class UsageRecoveryTests: XCTestCase {
         XCTAssertEqual(result[.grok]?.allTimeTokens, 200)
     }
 
+    func testStandaloneDashboardHeadlineAddsOnlyLedgerShortfall() {
+        let rows = [GrokDashboardUsage(workspace: "test", day: "2026-01-01", product: "Grok Bot",
+                                       tokens: 200, chargedMicros: 0)]
+        for (known, expected) in [(0, 200), (150, 50), (1000, 0)] {
+            let extra = GrokDashboardUsage.supplement([:], rows: rows, now: Date(),
+                                                     ledgerDays: [.cursor: ["2026-01-01": known]])
+            XCTAssertEqual(extra[.cursor]?.allTimeTokens ?? 0, expected)
+        }
+    }
+
     func testCursorUTCCoverageWithoutSyncedRequests() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }

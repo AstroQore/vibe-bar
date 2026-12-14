@@ -62,12 +62,25 @@ public final class CostUsageService: ObservableObject {
     private var tokenHeadlineDay: Date?
     private var tokenHeadlines: [[ToolType]: UsageTokenHeadlineTotals] = [:]
 
+    /// A hidden device picker is not an explicit request to hide account-wide
+    /// imports. Keep a user-selected local view local when the picker exists.
+    public func overviewUsesLocalOnly(hasPicker: Bool, selectedLocal: Bool, tools: [ToolType]) -> Bool {
+        if hasPicker { return selectedLocal }
+        return !dashboardDays.contains { tools.contains($0.tool) && $0.tokens > 0 }
+    }
+
     public func overviewTokenHeadline(tools: [ToolType], localLedger: UsageTokenHeadlineTotals?,
                                       displayedTotals: CostTotals, selectedRemote: CostTotals,
                                       thisMacOnly: Bool, now: Date = Date()) -> UsageTokenHeadlineTotals {
         if !thisMacOnly && !hasPublishedDeviceUsage && !dashboardDays.isEmpty &&
             tools.contains(where: { $0 == .grok || $0 == .cursor }) {
-            return .merging(localLedger: nil, selectedRemote: .empty, mergedSnapshot: displayedTotals)
+            guard let localLedger, hasDashboardLedger else {
+                return .merging(localLedger: nil, selectedRemote: .empty, mergedSnapshot: displayedTotals)
+            }
+            let base = UsageTokenHeadlineTotals.merging(localLedger: localLedger, selectedRemote: selectedRemote,
+                                                        mergedSnapshot: displayedTotals)
+            return .merging(localLedger: base, selectedRemote: dashboardExtras.totals(of: tools, now: now),
+                            mergedSnapshot: displayedTotals)
         }
         if thisMacOnly || !hasPublishedDeviceUsage {
             return .merging(localLedger: localLedger, selectedRemote: selectedRemote, mergedSnapshot: displayedTotals)
@@ -90,6 +103,8 @@ public final class CostUsageService: ObservableObject {
         tokenHeadlines[tools] = headline
         return headline
     }
+    private let dashboardExtras = CostAggregationCache()
+    private var hasDashboardLedger = false
     private var dashboardDays: [GrokDashboardUsage] = []
     private var dashboardTransfers: [GrokDashboardUsage.Transfer] = []
     private var localCostForSync: DeviceSyncLocalCost?
@@ -491,6 +506,10 @@ public final class CostUsageService: ObservableObject {
             }
         }
         dashboardTransfers = dashboardDays.isEmpty ? [] : ((try? await sink?.dashboardTransfers()) ?? [])
+        let known = dashboardDays.isEmpty ? nil : try? await sink?.dashboardTokenDays()
+        hasDashboardLedger = known != nil
+        dashboardExtras.setSource(GrokDashboardUsage.supplement(
+            [:], rows: dashboardDays, now: now, transfers: dashboardTransfers, ledgerDays: known ?? [:]))
         guard !costDataSettingsProvider().privacyModeEnabled else {
             await eraseLocalCostData()
             return
@@ -635,6 +654,8 @@ public final class CostUsageService: ObservableObject {
         directRemoteSnapshots = [:]
         dashboardDays = []
         dashboardTransfers = []
+        dashboardExtras.setSource([:])
+        hasDashboardLedger = false
         localCostForSync = nil
         publishMergedSnapshots()
         extrasByTool = [:]

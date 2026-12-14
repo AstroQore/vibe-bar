@@ -3483,6 +3483,15 @@ public actor UsageEventLedger: CostUsageEventSink {
         return result
     }
 
+    func dashboardTokenDays() throws -> [ToolType: [String: Int]] {
+        var days: [ToolType: [String: Int]] = [:]
+        for row in try localTokenDays() {
+            guard let tool = ToolType(rawValue: row.tool), tool == .cursor || tool == .grok else { continue }
+            days[tool, default: [:]][row.day] = Int(row.tokens)
+        }
+        return days
+    }
+
     func dashboardTransfers() throws -> [GrokDashboardUsage.Transfer] {
         var result: [GrokDashboardUsage.Transfer] = []
         try forEachDashboardRow("""
