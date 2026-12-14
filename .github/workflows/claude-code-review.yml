@@ -29,7 +29,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 0
 
       - name: Run Claude Code Review
         id: claude-review
@@ -44,7 +44,7 @@ jobs:
             Do not execute project code, change files or delegate review.
             Inspect the actual changes and relevant callers before reporting findings.
             Use gh pr diff ${{ github.event.pull_request.number }} or, for large diffs,
-            compare the base and GitHub merge commit with git diff ${{ github.event.pull_request.base.sha }} ${{ github.sha }}.
+            use git diff ${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }} and anchor comments to the head revision.
             Check correctness, privacy, regressions, tests and applicable repository rules.
             Verify each finding against the code and avoid duplicate comments.
             Use inline comments on changed lines for concrete issues with a trigger, impact and fix.
