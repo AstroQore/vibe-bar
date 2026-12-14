@@ -204,6 +204,9 @@ public struct CostUsageScanCache: Codable, Sendable {
         public let size: Int64
         public let events: [ParsedEvent]
         public var usageParserVersion: Int? = nil
+        /// Completed files survive an interrupted parser migration. The
+        /// cache-wide stamp still requires a complete directory pass.
+        var rolloutVersion: Int? = nil
     }
 
     public var schemaVersion: Int
@@ -329,12 +332,13 @@ public struct CostUsageScanCache: Codable, Sendable {
     }
 
     public mutating func store(
-        _ events: [ParsedEvent], for path: String, mtime: Date, size: Int64, usageParserVersion: Int? = nil
+        _ events: [ParsedEvent], for path: String, mtime: Date, size: Int64, usageParserVersion: Int? = nil, rolloutVersion: Int? = nil
     ) {
         let key = entryKey(for: path)
         entries[key] = FileEntry(
             mtime: mtime, size: size, events: events,
-            usageParserVersion: usageParserVersion ?? entries[key]?.usageParserVersion
+            usageParserVersion: usageParserVersion ?? entries[key]?.usageParserVersion,
+            rolloutVersion: rolloutVersion
         )
         dirty = true
     }
@@ -404,7 +408,11 @@ public struct CostUsageScanCache: Codable, Sendable {
     public static let currentSchemaVersion = 9
 
     public static func fileURL(homeDirectory: String, tool: ToolType) -> URL {
-        URL(fileURLWithPath: homeDirectory)
+        // An isolated replay may read original logs to retain their stable
+        // source keys. Never let such a run touch the real scan cache.
+        let root = DemoMode.isEnabled && homeDirectory == RealHomeDirectory.systemPath
+            ? RealHomeDirectory.path : homeDirectory
+        return URL(fileURLWithPath: root)
             .appendingPathComponent(VibeBarLocalStore.directoryName, isDirectory: true)
             .appendingPathComponent("scan_cache", isDirectory: true)
             .appendingPathComponent("\(tool.rawValue).json")

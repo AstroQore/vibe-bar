@@ -297,6 +297,26 @@ final class CursorCostUsageFetcherTests: XCTestCase {
         XCTAssertEqual(summary.realTotalTokens, 0)
     }
 
+    func testDuplicateAppAndBrowserHistoryIsCountedOnce() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [CursorCostStubURLProtocol.self]
+        let plan = CursorSessionResolutionPlan(
+            preferred: .init(slotID: nil, header: "WorkosCursorSessionToken=app", sourceLabel: "Cursor.app"),
+            fallbacks: [.init(slotID: UUID(), header: "WorkosCursorSessionToken=web", sourceLabel: "Browser")])
+        CursorCostStubURLProtocol.handler = { _ in
+            Self.response("""
+            {"totalUsageEventsCount":1,"usageEventsDisplay":[{"timestamp":"1786967900000","model":"composer",
+            "tokenUsage":{"inputTokens":100,"outputTokens":50,"totalCents":25}}]}
+            """)
+        }
+        let result = await CursorCostUsageFetcher.fetch(homeDirectory: "/Users/example",
+            now: Date(timeIntervalSince1970: 1_786_968_000), retentionDays: 30,
+            session: URLSession(configuration: config), resolutionPlan: plan)
+        guard case .success(let snapshot) = result else { return XCTFail("missing snapshot") }
+        XCTAssertEqual(snapshot.allTimeTokens, 150)
+        XCTAssertEqual(snapshot.allTimeCostUSD, 0.25)
+    }
+
     /// Cursor.app plus a separate browser cookie slot are two independent
     /// accounts. Publishing only the preferred one used to look like a
     /// complete refresh, and `CostHistoryStore.replaceAndAugment` would drop

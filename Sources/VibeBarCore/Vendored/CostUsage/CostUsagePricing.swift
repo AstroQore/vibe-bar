@@ -492,7 +492,8 @@ public enum CostUsagePricing {
         model: String,
         inputTokens: Int,
         cachedInputTokens: Int,
-        outputTokens: Int
+        outputTokens: Int,
+        aggregate: Bool = false
     ) -> Double? {
         let grok = PricingResolver.active.providers.grok.models
         guard let pricing = grok[normalizeGrokModel(model, models: grok)] else { return nil }
@@ -500,7 +501,7 @@ public enum CostUsagePricing {
             pricing: pricing,
             inputTokens: inputTokens,
             cachedInputTokens: cachedInputTokens,
-            outputTokens: outputTokens
+            outputTokens: outputTokens, aggregate: aggregate
         )
     }
 
@@ -508,13 +509,15 @@ public enum CostUsagePricing {
         pricing: PricingDataSet.GrokEntry,
         inputTokens: Int,
         cachedInputTokens: Int,
-        outputTokens: Int
+        outputTokens: Int,
+        aggregate: Bool = false
     ) -> Double {
         let cached = min(max(0, cachedInputTokens), max(0, inputTokens))
         let nonCached = max(0, inputTokens - cached)
         let cachedRate = pricing.cacheRead ?? pricing.input
-        // Whole-request long-context billing, as for Claude and Gemini.
-        let long = isLongContext(max(0, inputTokens), threshold: pricing.thresholdTokens)
+        // The sum of several API calls gives no evidence that any single
+        // call crossed the context boundary. Use the base rate estimate.
+        let long = !aggregate && isLongContext(max(0, inputTokens), threshold: pricing.thresholdTokens)
         func rate(_ base: Double, _ above: Double?) -> Double { long ? (above ?? base) : base }
         return Double(nonCached) * rate(pricing.input, pricing.inputAboveThreshold)
             + Double(cached) * rate(cachedRate, pricing.cacheReadAboveThreshold ?? pricing.inputAboveThreshold)

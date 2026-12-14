@@ -900,7 +900,7 @@ final class CostHistoryStoreTests: XCTestCase {
     /// A file already past the correction — or a fresh one — never
     /// replaces anything.
     func testCorrectedOrFreshHistoryOnlyMaxMerges() async throws {
-        let fixture = try codexCorrectionFixture("CodexCorrectionDone", correctionVersion: 5, entries: [
+        let fixture = try codexCorrectionFixture("CodexCorrectionDone", correctionVersion: 6, entries: [
             ("codex", 2, 900, 9_000_000)
         ])
         defer { try? FileManager.default.removeItem(at: fixture.directory) }

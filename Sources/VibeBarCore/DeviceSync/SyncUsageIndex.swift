@@ -76,7 +76,7 @@ extension SyncStore {
         """
 
     /// Raise when the index learns a record kind or a field it used to skip.
-    static let usageIndexFormat: Int64 = 2
+    static let usageIndexFormat: Int64 = 3
 
     static func prepareUsageIndex(_ db: SyncDatabase) throws {
         try db.exec(usageIndexSchema)

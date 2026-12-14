@@ -83,9 +83,21 @@ enum SyncTokenAuthority {
         // Inputs are verified workspace UUIDs.
         let selected = ids.sorted().map { "'\($0)'" }.joined(separator: ",")
         let excluded = excludingEarly.sorted().map { "'\($0)'" }.joined(separator: ",")
+        // Dashboard days cover products across devices. Use the same
+        // reconciled rows as the chart rather than adding device exports.
+        let costs = SyncCostAuthority.table(ids, excludingEarly: excludingEarly, schema: schema)
         return """
-            (SELECT * FROM \(schema)usage_token_adjusted
-              WHERE device IN (\(selected)) AND (early=0 OR device NOT IN (\(excluded))))
+            (WITH chart_days AS (
+                SELECT DISTINCT tool,day FROM \(schema)usage_cost_days
+                 WHERE account GLOB 'gx-*' AND device IN (\(selected))
+                   AND (early=0 OR device NOT IN (\(excluded)))
+             )
+             SELECT t.device,t.tool,t.day,t.early,t.tokens FROM \(schema)usage_token_adjusted t
+              WHERE t.device IN (\(selected)) AND (t.early=0 OR t.device NOT IN (\(excluded)))
+                AND NOT EXISTS (SELECT 1 FROM chart_days d WHERE d.day=t.day AND d.tool=t.tool)
+             UNION ALL
+             SELECT c.device,c.tool,c.day,c.early,c.tokens FROM \(costs) c
+              JOIN chart_days d ON c.tool=d.tool AND c.day=d.day)
             """
     }
 

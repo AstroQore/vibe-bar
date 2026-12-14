@@ -2,6 +2,7 @@ import Foundation
 
 /// The device's established cost snapshots, before any peer contribution.
 public struct DeviceSyncLocalCost: Sendable, Equatable {
+    var dashboard: [GrokDashboardUsage] = []
     public let revision: UInt64
     public let snapshots: [ToolType: CostSnapshot]
 
@@ -65,6 +66,18 @@ enum SyncCostAuthority {
                 }
             }
         }
+        for row in local.dashboard where row.tokens > 0 {
+            guard let date = formatter.date(from: row.day), date <= now else { continue }
+            let product = row.product.replacingOccurrences(of: " ", with: "-")
+            let account = "gx-" + row.workspace + "-" + product
+            let id = identifier(tool: row.tool, day: row.day, account: account)
+            records.append(.init(identifier: id, payload: .object([
+                "schema": .int(1), "kind": .string(kind), "id": .string(id),
+                "tool": .string(row.tool.rawValue), "day": .string(row.day), "early": .bool(date < recent),
+                "tokens": .int(row.tokens), "micros": .int(0), "account": .string(account),
+                "models": .array([.array([.string(row.product), .int(row.tokens), .int(0)])])
+            ])))
+        }
         return records.sorted { $0.identifier < $1.identifier }
     }
 
@@ -88,7 +101,7 @@ enum SyncCostAuthority {
               let cost = value["micros"]?.number, (0...limit).contains(cost) else { return nil }
         let account = value["account"]?.text ?? ""
         if !account.isEmpty {
-            guard tool == .cursor, account.utf8.count <= 96,
+            guard tool == .cursor || (tool == .grok && account.hasPrefix("gx-")), account.utf8.count <= 96,
                   account.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0)
                       || (97...122).contains($0) || $0 == 45 || $0 == 95 }) else { return nil }
         }
@@ -158,15 +171,32 @@ extension SyncCostAuthority {
             SELECT * FROM \(schema)usage_cost_adjusted
              WHERE device IN (\(list(ids))) AND (early=0 OR device NOT IN (\(list(excludingEarly))))
             """
-        if !combineAccounts { return "(\(selected))" }
+        // A single device still needs local/dashboard reconciliation.
+        let native = combineAccounts ? "baseline" : "selected"
         return """
-            (WITH selected AS (\(selected)), ranked AS (
+            (WITH observed AS (\(selected)), selected AS (
+                SELECT * FROM observed WHERE account NOT GLOB 'gx-*'
+             ), anonymous AS (
+                SELECT device,day,tokens,micros FROM selected
+                 WHERE tool='cursor' AND account='' AND tokens>0
+             ), doubled AS (
+                -- Old desktop + browser imports could duplicate the entire
+                -- same-account stream. Require matching date sets, varied
+                -- usage, and exact duplication of BOTH series throughout.
+                SELECT a.device FROM anonymous a JOIN anonymous b ON a.day=b.day AND a.device<>b.device
+                 GROUP BY a.device,b.device
+                HAVING COUNT(*)>=7 AND COUNT(DISTINCT b.tokens)>=3 AND MIN(b.micros)>0
+                   AND COUNT(*)=(SELECT COUNT(*) FROM anonymous x WHERE x.device=a.device)
+                   AND COUNT(*)=(SELECT COUNT(*) FROM anonymous x WHERE x.device=b.device)
+                   AND MIN(a.tokens=2*b.tokens AND ABS(a.micros-2*b.micros)<=2)=1
+             ), ranked AS (
                 SELECT *,ROW_NUMBER() OVER (PARTITION BY day,account ORDER BY micros DESC,tokens DESC,device) AS copy
-                  FROM selected WHERE tool='cursor'
+                  FROM selected WHERE tool='cursor' AND (account!='' OR device NOT IN (SELECT device FROM doubled))
              ), named AS (
                 SELECT day,SUM(micros) AS micros,SUM(tokens) AS tokens
                   FROM ranked WHERE copy=1 AND account!='' GROUP BY day
              )
+             , baseline AS (
              SELECT * FROM selected WHERE tool!='cursor'
              UNION ALL
              SELECT r.device,r.tool,r.day,r.early,r.models,r.account,r.model_losses,r.tokens,r.micros
@@ -177,7 +207,21 @@ extension SyncCostAuthority {
                      SELECT 1 FROM ranked unknown WHERE unknown.day=r.day AND unknown.account='' AND unknown.copy=1
                         AND (unknown.micros,unknown.tokens)>(n.micros,n.tokens)
                  ))
-              ))
+              )), cloud AS (
+                SELECT *,ROW_NUMBER() OVER (PARTITION BY day,tool,account ORDER BY tokens DESC,device) AS choice
+                  FROM observed WHERE account GLOB 'gx-*'
+             ), covered AS (
+                SELECT day,tool,SUM(tokens) AS counted FROM \(native) WHERE tool IN ('grok','cursor') GROUP BY day,tool
+             ), remainder AS (
+                SELECT c.*,MAX(0, c.tokens - MAX(0,COALESCE(b.counted,0) -
+                    COALESCE(SUM(c.tokens) OVER (PARTITION BY c.day,c.tool
+                       ORDER BY (c.account GLOB '*-Grok-Build') DESC,(c.account GLOB '*-Cursor') DESC,c.account
+                       ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0))) AS extra
+                FROM cloud c LEFT JOIN covered b ON c.day=b.day AND c.tool=b.tool WHERE c.choice=1
+             )
+             SELECT * FROM \(native)
+             UNION ALL
+             SELECT device,tool,day,early,models,account,NULL,extra,0 FROM remainder WHERE extra>0)
             """
     }
 

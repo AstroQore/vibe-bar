@@ -100,7 +100,9 @@ private struct ServiceStatusRow: View {
                 }
                 if let snapshot {
                     let agg = snapshot.displayUptimePercent
-                    if agg > 0 {
+                    if agg > 0, !snapshot.groups.contains(where: {
+                        $0.id.hasPrefix("availability/") || $0.publishedUptime != nil
+                    }) {
                         Text(L10n.Status.Card.uptime(percent: String(format: "%.2f%%", agg)))
                             .font(.system(size: density.resetCountdownFontSize, weight: .medium, design: .rounded).monospacedDigit())
                             .foregroundStyle(.secondary)
@@ -165,6 +167,8 @@ private struct ServiceStatusRow: View {
                             components: comps,
                             density: density,
                             defaultExpanded: defaultExpanded(forGroupName: group.name),
+                            publishedUptime: group.publishedUptime,
+                            componentAverage: tool != .codex && !group.id.hasPrefix("availability/"),
                             // A merged company row carries one link, its own.
                             // A sub-provider folded into it (Cursor under
                             // SpaceXAI) publishes its own page, so its section
@@ -220,6 +224,8 @@ private struct ComponentGroupBlock: View {
     /// incident footer.
     let incidentDays: [DayUptime]?
     let incidentAdjustedUptime: Double?
+    let publishedUptime: Double?
+    let componentAverage: Bool
     /// Set when this section is a sub-provider with a status page of its own.
     let statusPageTool: ToolType?
     @State private var expanded: Bool
@@ -229,6 +235,8 @@ private struct ComponentGroupBlock: View {
         components: [ServiceComponentSummary],
         density: Theme.Density,
         defaultExpanded: Bool = false,
+        publishedUptime: Double? = nil,
+        componentAverage: Bool = true,
         incidentDays: [DayUptime]? = nil,
         incidentAdjustedUptime: Double? = nil,
         statusPageTool: ToolType? = nil
@@ -236,6 +244,8 @@ private struct ComponentGroupBlock: View {
         self.title = title
         self.components = components
         self.density = density
+        self.publishedUptime = publishedUptime
+        self.componentAverage = componentAverage
         self.incidentDays = incidentDays
         self.incidentAdjustedUptime = incidentAdjustedUptime
         self.statusPageTool = statusPageTool
@@ -315,6 +325,8 @@ private struct ComponentGroupBlock: View {
     }
 
     private var aggregateUptime: Double? {
+        if let publishedUptime { return publishedUptime }
+        guard componentAverage else { return nil }
         let values = components.compactMap(\.uptimePercent)
         guard !values.isEmpty else { return incidentAdjustedUptime }
         let official = values.reduce(0, +) / Double(values.count)

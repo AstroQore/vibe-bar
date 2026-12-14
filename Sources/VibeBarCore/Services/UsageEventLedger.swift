@@ -1961,6 +1961,8 @@ public actor UsageEventLedger: CostUsageEventSink {
                           dropsUnsourcedRows: false, rebuildsRollups: false),
         ReingestMigration(key: requestStatusKey + ":grok", tool: .grok,
                           dropsUnsourcedRows: false, rebuildsRollups: false),
+        ReingestMigration(key: "codex_response_tier_v2", tool: .codex,
+                          dropsUnsourcedRows: false, rebuildsRollups: false),
         ReingestMigration(key: codexRecordTierKey, tool: .codex,
                           dropsUnsourcedRows: false, rebuildsRollups: false)
     ]
@@ -3100,7 +3102,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                 model: model,
                 inputTokens: inputWithCache + cacheCreation,
                 cachedInputTokens: cacheRead,
-                outputTokens: output
+                outputTokens: output, aggregate: serviceTier == "turn-aggregate"
             )
         case .antigravity:
             CostUsagePricing.antigravityCostUSD(

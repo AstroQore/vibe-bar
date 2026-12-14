@@ -128,9 +128,12 @@ public struct ServiceComponentGroup: Codable, Sendable, Hashable, Identifiable {
     public let id: String
     public let name: String
 
-    public init(id: String, name: String) {
+    public let publishedUptime: Double?
+
+    public init(id: String, name: String, publishedUptime: Double? = nil) {
         self.id = id
         self.name = name
+        self.publishedUptime = publishedUptime
     }
 
     /// Group id for a sub-provider section of a merged company snapshot.
@@ -404,6 +407,7 @@ public struct ServiceStatusSnapshot: Sendable, Hashable, Codable {
         grok: ServiceStatusSnapshot?,
         cursor: ServiceStatusSnapshot?
     ) -> ServiceStatusSnapshot? {
+        if let grok, grok.groups.contains(where: { $0.id.hasPrefix("xai/") }) { return grok }
         guard let cursor else { return grok }
         // No Grok feed: stand in with an empty description rather than words
         // of our own. Empty means "the provider said nothing", and

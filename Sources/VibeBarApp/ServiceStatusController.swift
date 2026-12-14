@@ -21,7 +21,13 @@ final class ServiceStatusController: ObservableObject {
 
     init() {
         let cached = ServiceStatusCacheStore.loadAll()
-        self.snapshotByTool = cached
+        // A legacy parser fabricated 100% on empty history. A fresh fetch
+        // must replace that shape before it can be displayed.
+        self.snapshotByTool = cached.filter { tool, value in
+            if tool == .grok { return value.groups.contains { $0.id.hasPrefix("xai/") } }
+            if tool == .codex { return !value.groups.isEmpty || value.components.allSatisfy { $0.uptimePercent == nil } }
+            return true
+        }
     }
 
     func start() {

@@ -100,7 +100,7 @@ public enum CostUsageScanner {
         // A tree that could not be listed in full makes the pass incomplete:
         // the rollouts it hid were not read, however well the rest went.
         var discovery = DiscoveryOutcome()
-        let files = preferringPlainRollouts(roots.flatMap {
+        let discovered = preferringPlainRollouts(roots.flatMap {
             collectJSONL(under: $0, includingCompressed: true, discovery: &discovery)
         })
         var aggregator = CostAggregator(tool: .codex, now: now)
@@ -116,10 +116,27 @@ public enum CostUsageScanner {
         // Whether every rollout was read this pass. It decides both the
         // parser-version stamp and `CostScanCoverage.isComplete`, so the
         // cost history's one-time correction waits on the same evidence.
+        let files = discovered.map { (file: $0, fingerprint: fileFingerprint($0)) }
+            .sorted { lhs, rhs in
+                let l = lhs.fingerprint.0, r = rhs.fingerprint.0
+                return l == r ? lhs.file.path < rhs.file.path : l > r
+            }
         var allRolloutsRead = discovery.isComplete
+        var checkpoint = ContinuousClock.now
+        var seen = Set<[String]>()
+        // A copied response can occur in multiple restored rollouts.
+        // The ledger retains source evidence; totals count each native ID once.
+        func firstObservation(_ event: CostUsageScanCache.ParsedEvent) -> Bool {
+            guard let identity = event.nativeIdentity else { return true }
+            return seen.insert([event.harness?.rawValue ?? Harness.codex.rawValue, identity.kind] + identity.ids).inserted
+        }
         var coverage = ScanCoverageRecorder(now: now)
 
-        for file in files {
+        for (file, fingerprint) in files {
+            if checkpoint.duration(to: .now) >= .seconds(75), !Task.isCancelled {
+                cache.saveIfDirty(homeDirectory: homeDirectory, tool: .codex)
+                checkpoint = .now
+            }
             if Task.isCancelled {
                 CostUsageScanCacheStore.shared.checkin(
                     cache, homeDirectory: homeDirectory, tool: .codex,
@@ -129,18 +146,18 @@ public enum CostUsageScanner {
                 partial.scanCoverage = coverage.coverage(isComplete: false)
                 return partial
             }
-            let (mtime, size) = fileFingerprint(file)
+            let (mtime, size) = fingerprint
             // The cache identity is the rollout, not its current file name:
             // Codex renames a week-idle rollout to `.jsonl.zst`, and a scan
             // that keyed on the raw path would lose the tiers it had assigned
             // to that rollout's requests and reprice them at today's config.
             let cacheKey = CodexRolloutFile.canonicalPath(file.path)
-            if !shouldReparseRollouts,
-               let entry = cache.reusableEntry(for: cacheKey, mtime: mtime, size: size, projection: projection) {
+            if let entry = cache.reusableEntry(for: cacheKey, mtime: mtime, size: size, projection: projection),
+               !shouldReparseRollouts || entry.rolloutVersion == codexParserVersion {
                 let priced: [PricedUsageEvent] = autoreleasepool {
                     let retained = retainedEvents(entry.events, cutoff: cutoff)
                     if retained.count != entry.events.count {
-                        cache.store(retained, for: cacheKey, mtime: mtime, size: size)
+                        cache.store(retained, for: cacheKey, mtime: mtime, size: size, rolloutVersion: codexParserVersion)
                     }
                     var priced: [PricedUsageEvent] = []
                     priced.reserveCapacity(eventSink == nil ? 0 : retained.count)
@@ -152,6 +169,7 @@ public enum CostUsageScanner {
                         if eventSink != nil {
                             priced.append(PricedUsageEvent(event: event, costUSD: optionalCost))
                         }
+                        guard firstObservation(event) else { continue }
                         aggregator.add(at: event.date, model: event.model, input: event.input,
                                        output: event.output, cache: event.cache, costUSD: cost)
                     }
@@ -178,7 +196,7 @@ public enum CostUsageScanner {
                     // rollout never says (it is then priced at the standard
                     // tier and stored as undetermined, never guessed from
                     // today's config).
-                    let serviceTier = event.serviceTier
+                    let serviceTier = codexBillingTier(event, pricing: pricing)
                     let costingTier = serviceTier ?? "default"
                     let optionalCost = pricing.codexEntry(for: event.model, serviceTier: costingTier).flatMap {
                         CostUsagePricing.codexCostUSD(
@@ -210,6 +228,7 @@ public enum CostUsageScanner {
                     if eventSink != nil {
                         priced.append(PricedUsageEvent(event: parsedEvent, costUSD: optionalCost))
                     }
+                    guard firstObservation(parsedEvent) else { continue }
                     aggregator.add(at: parsedEvent.date, model: parsedEvent.model,
                                    input: parsedEvent.input, output: parsedEvent.output,
                                    cache: parsedEvent.cache, costUSD: cost)
@@ -221,7 +240,7 @@ public enum CostUsageScanner {
                 // fingerprint and replays the empty result. `scanGemini` has
                 // always guarded this; codex now does too.
                 if rollout.didRead {
-                    cache.store(parsed, for: cacheKey, mtime: mtime, size: size, usageParserVersion: projection.version)
+                    cache.store(parsed, for: cacheKey, mtime: mtime, size: size, usageParserVersion: projection.version, rolloutVersion: codexParserVersion)
                     coverage.record(file: file, lastWrite: mtime, eventDates: rollout.events.lazy.map(\.date))
                 }
                 return (priced, rollout.didRead)
@@ -242,7 +261,7 @@ public enum CostUsageScanner {
         // A partial listing is no evidence that the rollouts it missed are
         // gone; their cache entries stay.
         if discovery.isComplete {
-            cache.prune(known: Set(files.map { CodexRolloutFile.canonicalPath($0.path) }))
+            cache.prune(known: Set(discovered.map { CodexRolloutFile.canonicalPath($0.path) }))
         }
         if !shouldReparseRollouts || allRolloutsRead {
             cache.codexParserVersion = codexParserVersion
@@ -381,7 +400,21 @@ public enum CostUsageScanner {
     ///
     /// v3 gives a usage record the tier its paired `token_count` named
     /// itself, where the record alone only knew the thread's current tier.
-    static let codexParserVersion = 3
+    /// v4 honors response-level evidence before inherited thread settings.
+    static let codexParserVersion = 4
+
+    private static func codexBillingTier(_ event: CodexEvent, pricing: CostPricingContext) -> String? {
+        if let explicit = event.explicitServiceTier { return explicit }
+        // A parent thread can be Ultrafast while its auxiliary requests
+        // use a model without that mode. Keep those requests undetermined
+        // (standard estimate), never invent an Ultrafast multiplier.
+        if event.serviceTier == "ultrafast",
+           ["gpt-6-luna", "gpt-6.3-astra", "codex-auto-review", "gpt-6.1-terra"].contains(event.model),
+           pricing.dataSet.providers.codex.models[event.model]?.ultrafast == nil {
+            return nil
+        }
+        return event.serviceTier
+    }
 
     typealias CodexTotals = CodexEvent.Totals
 
@@ -610,7 +643,11 @@ public enum CostUsageScanner {
                     let closed = recordTiming.close()
                     guard !totals.isEmpty else { return }
                     let timestamp = (obj["timestamp"] as? String).flatMap(parseISO) ?? fileMTime(file) ?? Date()
-                    var event = CodexEvent(date: timestamp, model: currentModel, delta: totals, serviceTier: currentTier)
+                    let explicit = CostUsagePricing.normalizedCodexServiceTier(
+                        recorded["service_tier"] as? String ?? payload["service_tier"] as? String ?? obj["service_tier"] as? String
+                    )
+                    var event = CodexEvent(date: timestamp, model: currentModel, delta: totals, serviceTier: explicit ?? currentTier)
+                    event.explicitServiceTier = explicit
                     event.requestStartedAt = closed.start
                     event.firstBlockAt = closed.firstBlock
                     event.completedAt = closed.completed
@@ -713,7 +750,8 @@ public enum CostUsageScanner {
             if var left = unmatched[key], !left.isEmpty {
                 let paired = left.removeFirst()
                 unmatched[key] = left
-                if let tier = snapshot.explicitServiceTier {
+                if merged[paired].event.explicitServiceTier == nil, let tier = snapshot.explicitServiceTier {
+                    merged[paired].event.explicitServiceTier = tier
                     merged[paired].event.serviceTier = tier
                 }
                 continue
@@ -1458,7 +1496,15 @@ public enum CostUsageScanner {
         let root = URL(fileURLWithPath: homeDirectory)
             .appendingPathComponent(".grok/sessions")
         var discovery = DiscoveryOutcome()
-        let files = grokOwnershipOrder(collectGrokUpdatesFiles(under: root, discovery: &discovery))
+        let legacy = collectGrokUpdatesFiles(under: root, discovery: &discovery)
+        let host = URL(fileURLWithPath: homeDirectory).appendingPathComponent(".grok/agent-host/sessions")
+        let unified = grokHostUsageFiles(under: host, discovery: &discovery)
+        // Both CLI names share this store. A migrated session has one
+        // authoritative turn list, even if its old stream still exists.
+        let migrated = Set(unified.map { $0.deletingLastPathComponent().lastPathComponent })
+        let files = grokOwnershipOrder(unified + legacy.filter {
+            !migrated.contains($0.deletingLastPathComponent().lastPathComponent)
+        })
         var aggregator = CostAggregator(tool: .grok, now: now)
         var cache = CostUsageScanCacheStore.shared.checkout(
             homeDirectory: homeDirectory, tool: .grok, retentionDays: retentionDays
@@ -1485,7 +1531,8 @@ public enum CostUsageScanner {
                 partial.scanCoverage = coverage.coverage(isComplete: false)
                 return partial
             }
-            let (mtime, size) = grokFingerprint(file)
+            let hostUsage = file.lastPathComponent == "usage.json"
+            let (mtime, size) = hostUsage ? fileFingerprint(file) : grokFingerprint(file)
             let sourceKey = grokSourceKey(for: file)
             var events: [CostUsageScanCache.ParsedEvent]
             var emitBatch = true
@@ -1496,7 +1543,9 @@ public enum CostUsageScanner {
                 if events.count != entry.events.count {
                     cache.store(events, for: file.path, mtime: mtime, size: size)
                 }
-            } else if let parsed = autoreleasepool(invoking: { parseGrokUpdatesFile(file: file, cutoff: cutoff) }) {
+            } else if let parsed = autoreleasepool(invoking: {
+                hostUsage ? parseGrokHostUsage(file, cutoff: cutoff) : parseGrokUpdatesFile(file: file, cutoff: cutoff)
+            }) {
                 usageParserVersion = projection.version
                 events = parsed
                 cache.store(
@@ -2817,6 +2866,53 @@ public enum CostUsageScanner {
         return events
     }
 
+    private static func grokHostUsageFiles(under root: URL, discovery: inout DiscoveryOutcome) -> [URL] {
+        guard FileManager.default.fileExists(atPath: root.path),
+              (try? root.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false else { return [] }
+        do {
+            let directories = try FileManager.default.contentsOfDirectory(
+                at: root, includingPropertiesForKeys: grokDirectoryKeys, options: [.skipsHiddenFiles])
+            return directories.compactMap { directory in
+                guard let entry = try? directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                      entry.isDirectory == true, entry.isSymbolicLink != true else { return nil }
+                let url = directory.appendingPathComponent("usage.json")
+                guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                      values.isRegularFile == true, values.isSymbolicLink != true else { return nil }
+                return url
+            }
+        } catch { discovery.note(error); return [] }
+    }
+
+    /// Unified Grok Build stores cumulative session totals alongside its
+    /// turns. Only the per-turn model rows are additive. Reasoning and cache
+    /// reads are already part of output and input respectively.
+    private static func parseGrokHostUsage(_ file: URL, cutoff: Date?) -> [CostUsageScanCache.ParsedEvent]? {
+        guard fileFingerprint(file).1 <= 64 * 1024 * 1024,
+              let data = try? Data(contentsOf: file, options: .mappedIfSafe),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let session = root["sessionId"] as? String,
+              session == file.deletingLastPathComponent().lastPathComponent,
+              let turns = root["turns"] as? [[String: Any]] else { return nil }
+        var events: [CostUsageScanCache.ParsedEvent] = []
+        for turn in turns {
+            guard let id = normalizedNonEmpty(turn["turnId"] as? String),
+                  let stamp = turn["endedAt"] as? String, let date = parseISO(stamp) else { return nil }
+            guard isRetained(date, cutoff: cutoff) else { continue }
+            var rows = turn["modelUsage"] as? [String: [String: Any]] ?? [:]
+            if rows.isEmpty, let model = turn["primaryModelId"] as? String { rows[model] = turn }
+            for model in rows.keys.sorted() {
+                guard let counts = rows[model], !model.isEmpty else { continue }
+                let calls = anyInt(counts["modelCalls"] ?? turn["modelCalls"])
+                if let event = grokUsageEvent(counts, date: date, model: model, eventId: id,
+                    sessionId: session, projectPath: nil, nativeIdentity: UsageNativeIdentity("event-model", id, model),
+                    aggregatesCalls: calls > 1) {
+                    events.append(event)
+                }
+            }
+        }
+        return events
+    }
+
     /// Every `turn_completed` usage of one session, one event per model, or
     /// `nil` when the file could not be read. One pass over the file; only
     /// lines naming `turn_completed` are JSON-decoded.
@@ -2911,7 +3007,8 @@ public enum CostUsageScanner {
         eventId: String?,
         sessionId: String,
         projectPath: String?,
-        nativeIdentity: UsageNativeIdentity?
+        nativeIdentity: UsageNativeIdentity?,
+        aggregatesCalls: Bool = false
     ) -> CostUsageScanCache.ParsedEvent? {
         let prompt = max(0, anyInt(counts["inputTokens"]))
         let cacheRead = min(prompt, max(0, anyInt(counts["cachedReadTokens"])))
@@ -2928,6 +3025,7 @@ public enum CostUsageScanner {
             cacheCreation: cacheWrite > 0 ? cacheWrite : nil,
             sessionId: sessionId,
             messageId: eventId,
+            serviceTier: aggregatesCalls ? "turn-aggregate" : nil,
             harness: .grokBuild,
             projectPath: projectPath,
             reportedCostUSD: ticks > 0 ? Double(ticks) / grokCostTicksPerUSD : nil,
@@ -3690,7 +3788,7 @@ public enum CostUsageScanner {
                 pricing: entry,
                 inputTokens: event.input + event.cache,
                 cachedInputTokens: max(0, event.cache - max(0, event.cacheCreation ?? 0)),
-                outputTokens: event.output
+                outputTokens: event.output, aggregate: event.serviceTier == "turn-aggregate"
             )
         case .antigravity:
             let cacheCreation = max(0, event.cacheCreation ?? 0)

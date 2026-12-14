@@ -65,6 +65,10 @@ public final class CostUsageService: ObservableObject {
     public func overviewTokenHeadline(tools: [ToolType], localLedger: UsageTokenHeadlineTotals?,
                                       displayedTotals: CostTotals, selectedRemote: CostTotals,
                                       thisMacOnly: Bool, now: Date = Date()) -> UsageTokenHeadlineTotals {
+        if !thisMacOnly && !hasPublishedDeviceUsage && !dashboardDays.isEmpty &&
+            tools.contains(where: { $0 == .grok || $0 == .cursor }) {
+            return .merging(localLedger: nil, selectedRemote: .empty, mergedSnapshot: displayedTotals)
+        }
         if thisMacOnly || !hasPublishedDeviceUsage {
             return .merging(localLedger: localLedger, selectedRemote: selectedRemote, mergedSnapshot: displayedTotals)
         }
@@ -86,6 +90,7 @@ public final class CostUsageService: ObservableObject {
         tokenHeadlines[tools] = headline
         return headline
     }
+    private var dashboardDays: [GrokDashboardUsage] = []
     private var localCostForSync: DeviceSyncLocalCost?
 
     public func deviceSyncLocalCost() -> DeviceSyncLocalCost? {
@@ -251,8 +256,10 @@ public final class CostUsageService: ObservableObject {
         guard !costDataSettingsProvider().privacyModeEnabled else { return nil }
         if mockProvider() { return snapshot(for: tool) }
         if devices.usesLocalLedger { return preSyncAggregations.snapshot(for: tool, now: now) }
+        if devices == .all, hasPublishedDeviceUsage || !dashboardDays.isEmpty {
+            return aggregations.snapshot(for: tool, now: now)
+        }
         if hasPublishedDeviceUsage {
-            if devices == .all { return aggregations.snapshot(for: tool, now: now) }
             if case let .devices(ids) = devices {
                 let deviceIDs = Set(ids.map { $0 == UsageDeviceSelection.localIdentifier ? localID ?? $0 : $0 })
                 let parts = deviceIDs.sorted().compactMap { syncedSnapshots[$0]?[tool] }
@@ -368,6 +375,9 @@ public final class CostUsageService: ObservableObject {
         // Privacy mode is already handled above (it erases and returns), so
         // reaching here means the ledger is allowed to record.
         let sink = usageLedger
+        dashboardDays = await Task.detached(priority: .utility) {
+            GrokDashboardUsage.load(home: home, retentionDays: retentionDays, now: now)
+        }.value
         for tool in ToolType.allCases where tool.supportsTokenCost {
             if tool == .cursor {
                 let outcome = await AsyncTimeout.run(seconds: Self.perToolScanTimeoutSeconds) {
@@ -400,6 +410,24 @@ public final class CostUsageService: ObservableObject {
                     ledgerDidIngest = true
                 case .completed(.unavailable):
                     directRemoteResults.removeValue(forKey: .cursor)
+                    // An explicit import may start at the Cursor/Grok cutover.
+                    // Retain earlier days as a separate historical series only
+                    // while that archive is present, never as a live session.
+                    if let first = dashboardDays.map(\.day).min() {
+                        let formatter = DateFormatter()
+                        formatter.locale = Locale(identifier: "en_US_POSIX")
+                        formatter.dateFormat = "yyyy-MM-dd"
+                        let archived = await CostHistoryStore.shared.history(
+                            for: .cursor, now: now, retentionDays: retentionDays)
+                        var builder = RemoteCostSnapshotBuilder(tool: .cursor, now: now)
+                        var hasRows = false
+                        for point in archived.days where point.totalTokens > 0 && formatter.string(from: point.date) < first {
+                            builder.add(occurredAt: point.date, model: nil, tokens: point.totalTokens,
+                                        costUSD: point.costUSD, requestCount: 0, dailyOnly: true)
+                            hasRows = true
+                        }
+                        if hasRows { directRemoteResults[.cursor] = builder.snapshot(sourceCount: 1) }
+                    }
                     // Match the in-memory decision on the next launch: once
                     // every Cursor session is gone, an old hydrated dashboard
                     // snapshot must not reappear from cursor.json.
@@ -424,7 +452,9 @@ public final class CostUsageService: ObservableObject {
             // forever, freezing cost/usage for ALL providers. On timeout we
             // keep the tool's last-known snapshot and move on, so the loop
             // always completes and the refresh self-heals next pass.
-            let outcome = await AsyncTimeout.run(seconds: Self.perToolScanTimeoutSeconds) {
+            // Large compressed Codex histories can take several passes.
+            // Checkpoints bound repeat work even when the pass is cancelled.
+            let outcome = await AsyncTimeout.run(seconds: tool == .codex ? 1_200 : Self.perToolScanTimeoutSeconds) {
                 await CostUsageScanner.scan(
                     tool: tool,
                     homeDirectory: home,
@@ -519,7 +549,7 @@ public final class CostUsageService: ObservableObject {
                                     devices: UsageDeviceSelection, localID: String?, now: Date = Date()) async -> CostHistory {
         let base = CostHistory(tool: tool, days: [], updatedAt: now)
         guard !costDataSettingsProvider().privacyModeEnabled else { return base }
-        if hasPublishedDeviceUsage, !devices.usesLocalLedger {
+        if (hasPublishedDeviceUsage && !devices.usesLocalLedger) || (devices == .all && !dashboardDays.isEmpty) {
             let snapshot = deviceScopedSnapshot(for: tool, devices: devices, localID: localID, now: now)
             let calendar = Calendar.current
             let today = calendar.startOfDay(for: now)
@@ -597,6 +627,8 @@ public final class CostUsageService: ObservableObject {
         try? await usageLedger?.eraseAll()
         localSnapshots = [:]
         directRemoteSnapshots = [:]
+        dashboardDays = []
+        localCostForSync = nil
         publishMergedSnapshots()
         extrasByTool = [:]
         lastRefreshedAt = nil
@@ -623,8 +655,10 @@ public final class CostUsageService: ObservableObject {
             return result
         }
         let local = merged(localSnapshots, with: Array(directRemoteSnapshots))
-        if localCostForSync?.snapshots != local && (!local.isEmpty || localCostForSync != nil) {
+        if (localCostForSync?.snapshots != local || localCostForSync?.dashboard != dashboardDays)
+            && (!local.isEmpty || !dashboardDays.isEmpty || localCostForSync != nil) {
             localCostForSync = .init(revision: (localCostForSync?.revision ?? 0) &+ 1, snapshots: local)
+            localCostForSync?.dashboard = dashboardDays
         }
         let base = merged(local, with: Array(remoteSnapshots))
         let included = syncedSnapshots.keys.sorted().filter { !excludedSyncDevices.contains($0) }
@@ -639,7 +673,8 @@ public final class CostUsageService: ObservableObject {
         preSyncAggregations.setSource(base)
         remoteAggregations.setSource(hasPublishedDeviceUsage || synced.isEmpty ? remoteSnapshots
                                      : merged(remoteSnapshots, with: synced))
-        snapshots = publishedDeviceTotal ?? (synced.isEmpty ? base : merged(base, with: synced))
+        snapshots = publishedDeviceTotal ?? GrokDashboardUsage.supplement(
+            synced.isEmpty ? base : merged(base, with: synced), rows: dashboardDays, now: now)
     }
 
     struct PersistedPartition {
