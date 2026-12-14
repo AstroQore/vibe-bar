@@ -86,7 +86,8 @@ final class ServiceStatusController: ObservableObject {
         // `removeValue` publishes for a key that was never there — so every
         // view showing a status row redrew on every poll. Write only changes.
         do {
-            let snapshot = try await client.fetch(tool: tool)
+            let fresh = try await client.fetch(tool: tool)
+            let snapshot = fresh.retainingOpenAIHistory(from: snapshotByTool[tool])
             if snapshotByTool[tool] != snapshot {
                 snapshotByTool[tool] = snapshot
             }

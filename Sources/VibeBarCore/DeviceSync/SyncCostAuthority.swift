@@ -355,12 +355,15 @@ extension SyncCostAuthority {
         }
         var builder = RemoteCostSnapshotBuilder(tool: tool, now: now, calendar: calendar)
         for (day, points) in days.sorted(by: { $0.key < $1.key }) {
-            let named = points.keys.sorted().filter { !$0.isEmpty }.compactMap { points[$0] }
+            // These rows are already net of known usage. Resolve native
+            // account copies first, then add each dashboard remainder once.
+            let named = points.keys.sorted().filter { !$0.isEmpty && !$0.hasPrefix("gx-") }.compactMap { points[$0] }
+            let remainder = points.filter { $0.key.hasPrefix("gx-") }.values.reduce(0) { $0 + $1.totalTokens }
             let cost = named.reduce(0) { $0 + $1.costUSD }
             let tokens = named.reduce(0) { $0 + $1.totalTokens }
             let unknown = points[""]
             let point = unknown.flatMap { ($0.costUSD, $0.totalTokens) > (cost, tokens) ? $0 : nil }
-            builder.add(occurredAt: day, model: nil, tokens: point?.totalTokens ?? tokens,
+            builder.add(occurredAt: day, model: nil, tokens: (point?.totalTokens ?? tokens) + remainder,
                         costUSD: point?.costUSD ?? cost, requestCount: 0, dailyOnly: true)
         }
         return builder.snapshot(sourceCount: 1)

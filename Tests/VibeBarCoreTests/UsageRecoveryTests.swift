@@ -98,6 +98,33 @@ final class UsageRecoveryTests: XCTestCase {
         XCTAssertEqual(result[.grok]?.allTimeTokens, 200)
     }
 
+    func testCursorSubsetAddsNetDashboardAfterAnonymousSelection() {
+        let now = Date()
+        let day = Calendar.current.startOfDay(for: now)
+        var a = CostSnapshot.empty(tool: .cursor)
+        a.cursorAccountDays = ["": [.init(date: day, costUSD: 2, totalTokens: 150)]]
+        var b = CostSnapshot.empty(tool: .cursor)
+        b.cursorAccountDays = ["gx-workspace-Bugbot": [.init(date: day, costUSD: 0, totalTokens: 50)]]
+        let total = SyncCostAuthority.combine(tool: .cursor, snapshots: [a,b], now: now)
+        XCTAssertEqual(total.allTimeTokens, 200)
+        XCTAssertEqual(total.allTimeCostUSD, 2)
+    }
+
+    func testOpenAIKeepsHistoryAndNewStatusOnPartialFailure() {
+        let previous = ServiceStatusSnapshot(tool: .codex, indicator: .none, description: "", updatedAt: Date(),
+            groups: [.init(id: "group", name: "Codex")], components: [
+                .init(id: "one", name: "old", status: .operational, groupId: "group", uptimePercent: 97)
+            ], recentIncidents: [])
+        let current = ServiceStatusSnapshot(tool: .codex, indicator: .major, description: "", updatedAt: Date(),
+            groups: [], components: [.init(id: "one", name: "new", status: .majorOutage),
+                                     .init(id: "two", name: "extra", status: .operational)], recentIncidents: [])
+        let merged = current.retainingOpenAIHistory(from: previous)
+        XCTAssertEqual(merged.components.first?.status, .majorOutage)
+        XCTAssertEqual(merged.groups, previous.groups)
+        XCTAssertEqual(merged.components.first?.uptimePercent, 97)
+        XCTAssertNil(merged.components.last?.uptimePercent)
+    }
+
     func testStandaloneDashboardHeadlineAddsOnlyLedgerShortfall() {
         let rows = [GrokDashboardUsage(workspace: "test", day: "2026-01-01", product: "Grok Bot",
                                        tokens: 200, chargedMicros: 0)]
