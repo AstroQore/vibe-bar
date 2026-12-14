@@ -579,13 +579,18 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     }
 
     func querySessions(text: String?, filter: SessionQueryFilter, offset: Int, limit: Int) async throws -> DeviceSyncSessionPage {
+        try await querySessions(text: text, filter: filter, offset: offset, limit: limit, order: nil)
+    }
+
+    func querySessions(text: String?, filter: SessionQueryFilter, offset: Int, limit: Int,
+                       order: SessionSummaryOrder?) async throws -> DeviceSyncSessionPage {
         if let previewSessions { return try await previewSessions(text, filter, offset, limit) }
         guard canReadSyncedSessions, let sessions else {
             return .init(rows: [], totalCount: 0, offset: offset, hasMore: false)
         }
         let (index, generation) = localSessionIndex()
         let page = try await sessions.query(index: index, generation: generation, text: text, filter: filter,
-                                            offset: offset, limit: limit)
+                                            offset: offset, limit: limit, order: order)
         guard canReadSyncedSessions else { throw CancellationError() }
         return page
     }

@@ -81,7 +81,7 @@ struct SessionListView: View {
                                         chip: DeviceSyncSessionChip.chip(for: row.row.device, filter: deviceSelection, devices: devices))
                             }
                         }
-                        if model.hasMoreSummaries, model.searchText.isEmpty {
+                        if model.remoteHasMore || (model.hasMoreSummaries && model.searchText.isEmpty) {
                             moreRow
                         }
                         if model.isSummaryListCapped, model.searchText.isEmpty {
@@ -168,8 +168,9 @@ struct SessionListView: View {
     private var moreRow: some View {
         let hidden = list.hiddenCounts.filter { $0.key != .guardian }.values.reduce(0, +)
         return HStack(spacing: 8) {
-            Button(L10n.Usage.Table.loadMore(remaining: model.remainingSummaryCount)) {
+            Button(L10n.Usage.Table.loadMore(remaining: model.remainingSummaryCount + model.remainingRemoteCount)) {
                 model.loadMoreSummaries()
+                model.loadMoreRemoteRows()
             }
             .buttonStyle(WorkbenchPillButtonStyle())
             .disabled(model.isLoadingSummaries)

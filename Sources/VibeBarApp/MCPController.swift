@@ -624,7 +624,8 @@ final class MCPController: ObservableObject, MCPDataSource {
         locator: SessionLocator,
         window: TranscriptWindowRequest
     ) async throws -> SessionTranscriptResult {
-        if let device = locator.deviceID {
+        let localID = environment?.deviceSync.presentation.status.details.first(where: \.isLocal)?.id
+        if let device = locator.remoteDeviceID(localID: localID) {
             let result = await environment?.deviceSync.remoteTranscript(sessionID: locator.sessionID, device: device,
                 provider: locator.provider, waitUpTo: .seconds(20)) ?? .unavailable
             return SessionTranscriptResult(remote: result, locator: locator, request: window)

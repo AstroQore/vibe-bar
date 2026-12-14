@@ -138,6 +138,14 @@ public struct SessionLocator: Sendable, Equatable {
         self.deviceID = deviceID
     }
 
+    /// A device-qualified local hit uses the same reader as an unqualified hit.
+    /// Unknown devices stay remote so they can never fall through to a local log.
+    public func remoteDeviceID(localID: String?) -> String? {
+        guard let deviceID, deviceID != UsageDeviceSelection.localIdentifier,
+              deviceID.lowercased() != localID?.lowercased() else { return nil }
+        return deviceID
+    }
+
     /// Parse `provider:sessionID:sourcePath`, the shape of `SessionSummary.id`.
     ///
     /// Only the first two components are read. A macOS path may contain `:`,

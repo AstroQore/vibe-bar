@@ -757,7 +757,7 @@ final class AppEnvironment: ObservableObject {
     func syncedQuota(accountID: String?) -> DeviceSyncQuotaSnapshot? {
         guard let accountID else { return nil }
         return deviceSync.presentation.quota.newerRemote(
-            accountID: accountID, localFetchedAt: quotaService.cachedQuota(for: accountID)?.queriedAt)
+            accountID: accountID, localFetchedAt: quotaService.localCachedQuota(for: accountID)?.queriedAt)
     }
 
     func deviceSyncOverview(tools: [ToolType]) -> DeviceSyncCostOverview {

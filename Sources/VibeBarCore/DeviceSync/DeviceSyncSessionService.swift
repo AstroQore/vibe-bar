@@ -201,7 +201,7 @@ public actor DeviceSyncSessionService {
     /// supplies local FTS matches; peer search covers metadata.
     public func query(index: SessionIndexStore?, generation: UInt64, text: String? = nil,
                       filter: SessionQueryFilter = .init(), offset: Int = 0, limit: Int = 50,
-                      now: Date = Date()) async throws -> DeviceSyncSessionPage {
+                      now: Date = Date(), order: SessionSummaryOrder? = nil) async throws -> DeviceSyncSessionPage {
         let local: [SessionSummary]
         // A device filter that leaves this Mac out needs none of its rows.
         if let index, !filter.matchesNothing, await includesLocal(filter.devices) {
@@ -216,7 +216,7 @@ public actor DeviceSyncSessionService {
             local = []
         }
         return try await combinedPage(local: local, index: index, generation: generation, query: text, filter: filter,
-                                      devices: filter.devices, offset: offset, limit: limit, now: now)
+                                      devices: filter.devices, offset: offset, limit: limit, now: now, order: order)
     }
 
     private static func sessionPages(_ index: SessionIndexStore, filter: SessionQueryFilter) async throws -> [SessionSummary] {
@@ -236,7 +236,7 @@ public actor DeviceSyncSessionService {
     public func combinedPage(local: [SessionSummary], index: SessionIndexStore?, generation: UInt64,
                              query: String? = nil, filter: SessionQueryFilter = .init(),
                              devices: UsageDeviceSelection = .all, offset: Int, limit: Int,
-                             now: Date = Date()) async throws -> DeviceSyncSessionPage {
+                             now: Date = Date(), order: SessionSummaryOrder? = nil) async throws -> DeviceSyncSessionPage {
         let origins = await origins()
         let thisMac = origins.values.first { !$0.isRemote } ?? .init(deviceID: UsageDeviceSelection.localIdentifier, isRemote: false)
         let includeLocal: Bool
@@ -250,7 +250,10 @@ public actor DeviceSyncSessionService {
         let localRows = includeLocal ? local.filter(filter.matches).map {
             DeviceSyncSessionRow(summary: $0, source: thisMac, hasTranscript: true)
         } : []
-        let result = (localRows + remote).sorted(by: Self.recentFirst)
+        let result = (localRows + remote).sorted { lhs, rhs in
+            guard let order else { return Self.recentFirst(lhs, rhs) }
+            return DeviceSyncSessionOrder.precedes(lhs.summary, rhs.summary, order: order)
+        }
         let offset = max(0, offset)
         let page = Array(result.dropFirst(offset).prefix(max(0, limit)))
         return .init(rows: page, totalCount: result.count, offset: offset, hasMore: offset < result.count - page.count)

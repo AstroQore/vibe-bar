@@ -138,7 +138,11 @@ final class SessionsPageController {
             .removeDuplicates { $0?.id == $1?.id }
             .receive(on: RunLoop.main)
             .sink { [weak self] selection in
-                guard let self else { return }
+                guard let self, selection?.id == self.manager.selection?.id else { return }
+                if selection != nil, self.remote != nil {
+                    self.remote?.cancel()
+                    self.remote = nil
+                }
                 // A click on a Claude subagent row selects its parent and
                 // opens the thread in the same turn; the parent arriving
                 // here a turn later must not replace that thread.
@@ -240,6 +244,8 @@ final class SessionsPageController {
     func select(_ row: SessionListModel.DisplayRow) {
         if let device = row.row.device, device.isRemote {
             guard remote?.id != row.id else { return }
+            // Local actions must never target the conversation behind the remote pane.
+            manager.select(nil)
             remote?.cancel()
             remote = RemoteSessionModel(row: DeviceSyncSessionRow(summary: row.summary, source: device, hasTranscript: true),
                                         sync: manager.deviceSync)

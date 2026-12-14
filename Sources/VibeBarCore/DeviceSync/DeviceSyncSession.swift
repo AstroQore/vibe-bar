@@ -32,6 +32,48 @@ public struct DeviceSyncSessionPage: Equatable, Sendable {
     }
 }
 
+/// Match SessionIndexStore.summaryPage, including SQLite NOCASE's ASCII
+/// folding and its tie breakers. A page from either source can end first.
+public enum DeviceSyncSessionOrder {
+    public static func precedes(_ a: SessionSummary, _ b: SessionSummary, order: SessionSummaryOrder) -> Bool {
+        if order == .byProject {
+            switch (a.projectDir, b.projectDir) {
+            case let (lhs?, rhs?):
+                func fold(_ byte: UInt8) -> UInt8 { (65...90).contains(byte) ? byte + 32 : byte }
+                let l = lhs.utf8.lazy.map(fold), r = rhs.utf8.lazy.map(fold)
+                if !l.elementsEqual(r) { return l.lexicographicallyPrecedes(r) }
+            case (_?, nil): return true
+            case (nil, _?): return false
+            default: break
+            }
+        }
+        let left = a.lastActiveAt ?? a.createdAt ?? .distantPast
+        let right = b.lastActiveAt ?? b.createdAt ?? .distantPast
+        if left != right { return order == .oldestFirst ? left < right : left > right }
+        return order == .oldestFirst ? a.id < b.id : a.id > b.id
+    }
+
+    /// Only emit the prefix that cannot be displaced by a later page.
+    /// Both inputs are already in index order. Do not fetch the whole index.
+    public static func merge<Row>(
+        local: [Row], remote: [Row], moreLocal: Bool, moreRemote: Bool,
+        order: SessionSummaryOrder, summary: (Row) -> SessionSummary
+    ) -> [Row] {
+        var left = local[...], right = remote[...]
+        var result: [Row] = []
+        while let a = left.first, let b = right.first {
+            if precedes(summary(a), summary(b), order: order) {
+                result.append(left.removeFirst())
+            } else {
+                result.append(right.removeFirst())
+            }
+        }
+        if !moreLocal { result.append(contentsOf: right) }
+        if !moreRemote { result.append(contentsOf: left) }
+        return result
+    }
+}
+
 struct SyncSessionIdentity: Hashable, Sendable {
     let provider: SessionProvider
     let sessionID: String
