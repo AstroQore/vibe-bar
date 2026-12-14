@@ -147,6 +147,8 @@ MIGRATED = [
     "Sources/VibeBarApp/Views/Workbench/SkillDiscoverSheet.swift",
     "Sources/VibeBarApp/Views/Workbench/SkillImportSheet.swift",
     "Sources/VibeBarApp/Views/Workbench/SkillBackupsSheet.swift",
+    "Sources/VibeBarApp/Views/Workbench/SkillTidySheet.swift",
+    "Sources/VibeBarApp/Controllers/SkillTidyModel.swift",
     "Sources/VibeBarApp/Views/SettingsSidebarView.swift",
     "Sources/VibeBarApp/Views/MCPSettingsSection.swift",
     "Sources/VibeBarApp/Views/MiniWindowsSettingsSection.swift",
@@ -155,6 +157,14 @@ MIGRATED = [
     "Sources/VibeBarApp/Controllers/LayoutStudioWindowController.swift",
     "Sources/VibeBarApp/Views/PricingSettingsSection.swift",
     "Sources/VibeBarApp/Views/RemoteSettingsSection.swift",
+    "Sources/VibeBarApp/Views/DeviceSyncSettingsSection.swift",
+    "Sources/VibeBarApp/Views/DeviceSyncSheets.swift",
+    "Sources/VibeBarApp/Views/DeviceSyncDeviceCards.swift",
+    "Sources/VibeBarCore/DeviceSync/DeviceSyncDisplay.swift",
+    "Sources/VibeBarCore/DeviceSync/DeviceSyncSurfaces.swift",
+    "Sources/VibeBarApp/Views/DeviceSyncStatusViews.swift",
+    "Sources/VibeBarApp/Views/Workbench/DeviceSyncLibraryViews.swift",
+    "Sources/VibeBarApp/Views/Workbench/RemoteSessionPane.swift",
     "Sources/VibeBarApp/Views/MiscProviderSettingsSection.swift",
     "Sources/VibeBarApp/Views/SettingsView.swift",
     "Sources/VibeBarApp/Views/EInkDisplaysSettingsSection.swift",
@@ -661,6 +671,7 @@ ALLOWED: dict = {
     "a format mask shown as a field placeholder: it is the shape of the "
     "value the user types, and every language types the same shape": {
         "Views/RemoteSettingsSection.swift": {"VB-XXXXX-XXXXX"},
+        "Views/DeviceSyncSheets.swift": {"VB2-…", "XXXX-XXXX-XXXX-XXXX-…"},
     },
     "the names of the terminal apps the picker offers, as their bundles "
     "spell them; a catalogue term would force the generic word 'terminal' "

@@ -570,7 +570,7 @@ func miniQuotaForecast(
     now: Date
 ) -> QuotaPaceForecast? {
     guard let accountId = environment.account(for: tool)?.id else { return nil }
-    let snapshot = environment.costService.snapshot(for: tool)
+    let snapshot = environment.costService.quotaActivitySnapshot(for: tool)
     return quotaService.paceForecast(
         accountId: accountId,
         bucket: bucket,

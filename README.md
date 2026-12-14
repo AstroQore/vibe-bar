@@ -617,6 +617,7 @@ audit metadata only. Derived state stays under:
 ├── session_index.sqlite3
 ├── remote_core.json
 ├── remote_usage.sqlite3
+├── sync/               (device sync)
 ├── cost_history.json
 ├── eink_state.json
 ├── memory/             (index, usage counts and state per bound vault)
@@ -677,6 +678,19 @@ audit metadata only. Derived state stays under:
   `~`) for project suggestions — *metadata only*; and memory note text for
   the memory engine — *memory notes*. `session_insights.json` keeps counts,
   verdicts and your accepted or ignored suggestions, never what was sent.
+- Device sync is off by default. Joining a workspace sends end-to-end
+  encrypted presence, usage, quota snapshots and recent session metadata to
+  its Relay. Quota records identify accounts by a workspace-keyed hash.
+  An excluded directory hides the project field in usage records and
+  withholds the entire session from session sync. Transcript sharing and
+  pre-push are separate opt-ins. Shared excerpts contain redacted text and
+  brief tool previews and expire after 90 days. Provider credentials,
+  recovery keys and raw logs stay local. Separate opt-ins allow eligible skills,
+  shared global instruction sections and allowlisted display preferences.
+  A new skill requires confirmation before installation. The Relay sees transport metadata
+  and authenticates the device with its workspace bearer. Usage detail is
+  retained for up to 400 days. Requests without a native usage ID count on
+  each reporting device. Privacy Mode and demo mode pause device sync.
 - The other things Vibe Bar sends out are narrow and each is yours to start:
   a Skills search sends your query to `skills.sh`; Check Updates (or the
   opt-in, off-by-default daily check) asks `api.github.com` and `github.com`

@@ -478,7 +478,7 @@ private struct Context {
     // MARK: Trend
 
     mutating func trend(rows: [UsageDashboardSnapshot.SessionRow], days: [String: DayTotal]) -> UsageDashboardSnapshot.Trend {
-        if query.usesHourlyTrend { return hourlyTrend(rows: rows) }
+        if query.usesHourlyTrend && !facts.usesAuthoritativeDays { return hourlyTrend(rows: rows) }
         let interval = query.interval
         var starts: [Date] = []
         var cursor = calendar.startOfDay(for: interval.start)
@@ -510,6 +510,7 @@ private struct Context {
             guard points[key] != nil else { continue }
             points[key]?.promptTokens += total.tokens.prompt
             points[key]?.outputTokens += total.tokens.output
+            points[key]?.unattributedTokens += total.tokens.unattributed ?? 0
             points[key]?.requests += total.requests
             points[key]?.costMicros += total.costMicros
             hoursByBucket[key, default: []].formUnion(total.hours)

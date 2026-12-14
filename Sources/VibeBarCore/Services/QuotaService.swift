@@ -8,7 +8,7 @@ import Foundation
 /// the one the popover renders live; with nothing injected the forecast falls
 /// back to a time-only activity profile, which is still a valid — just less
 /// personalised — projection.
-public struct QuotaActivityContext: Sendable {
+public struct QuotaActivityContext: Equatable, Sendable {
     public let heatmap: UsageHeatmap?
     public let dailyActivity: [DailyCostPoint]
 
@@ -29,9 +29,7 @@ public final class QuotaService: ObservableObject {
     nonisolated public static let defaultRefreshTimeoutSeconds: Double = 60
     @Published public private(set) var lastSuccessByAccount: [String: AccountQuota] = [:]
     @Published public private(set) var lastErrorByAccount: [String: QuotaError] = [:]
-    /// When the *data* currently on screen was fetched. Only a success writes
-    /// here — a failed refresh used to bump it too, which made every card
-    /// claim it had just updated while it was still drawing hours-old buckets.
+    /// Fetch timestamps from the same selected snapshot used by display.
     @Published public private(set) var lastUpdatedByAccount: [String: Date] = [:]
     /// When a refresh last ran for this account, successful or not. Paired
     /// with `lastUpdatedByAccount` this separates "we keep trying" from "the
@@ -64,6 +62,14 @@ public final class QuotaService: ObservableObject {
     /// window-capacity estimate recomputes on this, never on the quota alone,
     /// so a refill that only the new evidence shows is never missed.
     @Published public private(set) var capacityEvidenceRevision: UInt64 = 0
+    /// Invalidates presentation consumers when the synchronized read model
+    /// changes, independently of this Mac's refresh and alert publishers.
+    @Published public private(set) var deviceSyncQuotaRevision: UInt64 = 0
+    private var synchronizedSelection = DeviceSyncQuotaSelection()
+    private var synchronizedBuckets: [SubscriptionHistoryKey: QuotaBucket] = [:]
+    private var synchronizedQuotas: [String: AccountQuota] = [:]
+    private var synchronizedActivity: [ToolType: QuotaActivityContext] = [:]
+
     /// Catalog-external quota buckets seen on this Mac, loaded from and
     /// persisted to `VibeBarLocalStore.quotaFieldRegistryURL`. The mini-window
     /// field picker and layouts merge this with the static catalog, which is
@@ -290,7 +296,50 @@ public final class QuotaService: ObservableObject {
     }
 
     public func cachedQuota(for accountId: String) -> AccountQuota? {
+        synchronizedQuotas[accountId] ?? localCachedQuota(for: accountId)
+    }
+
+    public func localCachedQuota(for accountId: String) -> AccountQuota? {
         lastSuccessByAccount[accountId]
+    }
+
+    public func localQuotaForSync(_ identity: AccountIdentity) -> DeviceSyncLocalQuota {
+        let snapshot = localCachedQuota(for: identity.id)
+        var evidence: [String: DeviceSyncQuotaEvidence] = [:]
+        for bucket in snapshot?.buckets ?? [] {
+            let key = SubscriptionHistoryKey(accountId: identity.id, bucketId: bucket.id)
+            evidence[bucket.id] = .init(observations: observationsByAccountBucket[key] ?? [],
+                                        cycles: historyByAccountBucket[key] ?? [])
+        }
+        return .init(identity: identity, snapshot: snapshot, evidence: evidence)
+    }
+
+    public func applyDeviceSyncQuota(_ selection: DeviceSyncQuotaSelection) {
+        guard synchronizedSelection != selection else { return }
+        synchronizedSelection = selection
+        let snapshots = selection.preferredRemoteByLocalAccountID.merging(selection.sharedSnapshots) { _, shared in shared }
+        synchronizedQuotas = Dictionary(uniqueKeysWithValues: snapshots.map { id, selected in
+            (id, selected.overlay(on: localCachedQuota(for: id), accountID: id))
+        })
+        var buckets: [SubscriptionHistoryKey: QuotaBucket] = [:]
+        for (id, quota) in synchronizedQuotas {
+            for bucket in quota.buckets { buckets[.init(accountId: id, bucketId: bucket.id)] = bucket }
+        }
+        synchronizedBuckets = buckets
+        let updated = lastSuccessByAccount.mapValues(\.queriedAt)
+            .merging(snapshots.mapValues(\.fetchedAt)) { _, selected in selected }
+        if lastUpdatedByAccount != updated { lastUpdatedByAccount = updated }
+        deviceSyncQuotaRevision &+= 1
+    }
+
+    public func applyDeviceSyncActivity(_ activity: [ToolType: QuotaActivityContext]) {
+        guard synchronizedActivity != activity else { return }
+        synchronizedActivity = activity
+        if !synchronizedSelection.sharedSnapshots.isEmpty { deviceSyncQuotaRevision &+= 1 }
+    }
+
+    public func selectedSyncSnapshot(for accountID: String) -> DeviceSyncQuotaSnapshot? {
+        synchronizedSelection.sharedSnapshots[accountID] ?? synchronizedSelection.preferredRemoteByLocalAccountID[accountID]
     }
 
     /// Opening a provider page should refresh both missing and stale cache.
@@ -348,7 +397,11 @@ public final class QuotaService: ObservableObject {
 
     /// Personal pace forecast for one bucket, memoised per data generation.
     ///
-    /// **`now` is floored to a 5-minute grid** before anything else happens.
+    /// Local forecasts floor `now` to a 5-minute grid. Shared forecasts use
+    /// the timestamp of the selected snapshot and a UTC activity profile.
+    /// Wall time only gates expiry for a shared snapshot.
+    ///
+    /// For local forecasts, the grid replaces per-surface clocks.
     /// Every render surface used to hand this a clock of its own — a per-row
     /// `TimelineView(.periodic(from: .now, by: 30))` re-anchors on every body
     /// pass, `StatusItemController` passed a fresh `Date()` per menu-bar
@@ -375,33 +428,44 @@ public final class QuotaService: ObservableObject {
         allowsPostResetGrace: Bool = false
     ) -> QuotaPaceForecast? {
         let key = SubscriptionHistoryKey(accountId: accountId, bucketId: bucket.id)
-        let observations = observationsByAccountBucket[key] ?? []
-        let cycles = historyByAccountBucket[key] ?? []
+        let shared = synchronizedSelection.sharedSnapshots[accountId]
+        let bucket = synchronizedBuckets[key] ?? bucket
+        let evidence = shared.map { _ in synchronizedSelection.forecastEvidence[key] ?? .empty }
+        let observations = evidence?.observations ?? observationsByAccountBucket[key] ?? []
+        let cycles = evidence?.cycles ?? historyByAccountBucket[key] ?? []
+        let context = shared.map { synchronizedActivity[$0.tool] ?? .empty }
+            ?? QuotaActivityContext(heatmap: activityHeatmap, dailyActivity: dailyActivity)
+        let calendar = shared == nil ? Calendar.current : QuotaActivityContext.synchronizedCalendar
+        if shared != nil, let resetAt = bucket.resetAt,
+           QuotaWindowEvaluation.date(resetAt: resetAt, now: now, allowsPostResetGrace: allowsPostResetGrace) == nil {
+            return nil
+        }
+        // Shared inputs describe the same point-in-time read on every peer.
+        // Wall time still expires a window, but never changes its prediction.
         let floored = Self.quantizedForecastClock(now)
-        let clock: Date = {
+        let clock = shared?.fetchedAt ?? {
             guard let resetAt = bucket.resetAt else { return floored }
-            // Only when the floor would put a finished window back inside its
-            // own reset. Costs one un-memoised compute per reset, per bucket.
             return (resetAt > floored && resetAt <= now) ? now : floored
         }()
-        let memoKey = PaceForecastMemoKey(now: clock, allowsPostResetGrace: allowsPostResetGrace)
+        let memoKey = PaceForecastMemoKey(now: clock, calendar: calendar, allowsPostResetGrace: allowsPostResetGrace)
 
         if var generation = paceForecastMemo[key] {
             if generation.matchesData(
                 bucket: bucket,
                 observations: observations,
                 cycles: cycles,
-                heatmap: activityHeatmap,
-                dailyActivity: dailyActivity
+                heatmap: context.heatmap,
+                dailyActivity: context.dailyActivity
             ) {
                 if let hit = generation.results[memoKey] { return hit }
                 let result = QuotaPaceForecast.compute(
                     bucket: bucket,
                     observations: observations,
                     cycles: cycles,
-                    activityHeatmap: activityHeatmap,
-                    dailyActivity: dailyActivity,
+                    activityHeatmap: context.heatmap,
+                    dailyActivity: context.dailyActivity,
                     now: clock,
+                    calendar: calendar,
                     allowsPostResetGrace: allowsPostResetGrace
                 )
                 generation.record(memoKey, result: result)
@@ -414,17 +478,18 @@ public final class QuotaService: ObservableObject {
             bucket: bucket,
             observations: observations,
             cycles: cycles,
-            activityHeatmap: activityHeatmap,
-            dailyActivity: dailyActivity,
+            activityHeatmap: context.heatmap,
+            dailyActivity: context.dailyActivity,
             now: clock,
+            calendar: calendar,
             allowsPostResetGrace: allowsPostResetGrace
         )
         var generation = PaceForecastMemo(
             bucket: bucket,
             observations: observations,
             cycles: cycles,
-            heatmap: activityHeatmap,
-            dailyActivity: dailyActivity
+            heatmap: context.heatmap,
+            dailyActivity: context.dailyActivity
         )
         generation.record(memoKey, result: result)
         paceForecastMemo[key] = generation
@@ -433,6 +498,7 @@ public final class QuotaService: ObservableObject {
 
     private struct PaceForecastMemoKey: Hashable {
         let now: Date
+        let calendar: Calendar
         let allowsPostResetGrace: Bool
     }
 
@@ -515,7 +581,7 @@ public final class QuotaService: ObservableObject {
     private func store(success: AccountQuota, now: Date = Date()) {
         lastSuccessByAccount[success.accountId] = success
         lastErrorByAccount.removeValue(forKey: success.accountId)
-        lastUpdatedByAccount[success.accountId] = success.queriedAt
+        lastUpdatedByAccount[success.accountId] = selectedSyncSnapshot(for: success.accountId)?.fetchedAt ?? success.queriedAt
         lastAttemptedByAccount[success.accountId] = now
 
         // Mock-mode buckets must not be remembered as real discoveries.
@@ -566,21 +632,28 @@ public final class QuotaService: ObservableObject {
         retentionDays: Int,
         now: Date = Date()
     ) async {
-        let context = activityContextProvider?(quota.tool) ?? .empty
-        let inputs = quota.buckets.map { bucket in
+        let shared = synchronizedSelection.sharedSnapshots[quota.accountId]
+        let quota = shared == nil ? quota : synchronizedQuotas[quota.accountId] ?? quota
+        let context = shared.map { synchronizedActivity[$0.tool] ?? .empty }
+            ?? activityContextProvider?(quota.tool) ?? .empty
+        let inputs = quota.buckets.compactMap { bucket -> ForecastInput? in
+            if shared != nil, let resetAt = bucket.resetAt, resetAt <= now { return nil }
             let key = SubscriptionHistoryKey(accountId: quota.accountId, bucketId: bucket.id)
+            let evidence = shared.map { _ in synchronizedSelection.forecastEvidence[key] ?? .empty }
             return ForecastInput(
                 bucket: bucket,
-                observations: observationsByAccountBucket[key] ?? [],
-                cycles: historyByAccountBucket[key] ?? []
+                observations: evidence?.observations ?? observationsByAccountBucket[key] ?? [],
+                cycles: evidence?.cycles ?? historyByAccountBucket[key] ?? []
             )
         }
         // Snapshot the inputs here, blend them there: the forecast is pure value
         // math, but it is a full blend per bucket over every stored observation,
         // and a thirty-bucket account paid for all of it on the main actor while
         // the popover was trying to draw.
+        let calendar = shared == nil ? Calendar.current : QuotaActivityContext.synchronizedCalendar
+        let clock = shared?.fetchedAt ?? now
         let observations = await Task.detached(priority: .utility) {
-            Self.forecastObservations(inputs: inputs, context: context, now: now)
+            Self.forecastObservations(inputs: inputs, context: context, now: clock, calendar: calendar)
         }.value
         guard !observations.isEmpty else { return }
         await UsageForecastTimelineStore.shared.observe(
@@ -603,7 +676,8 @@ public final class QuotaService: ObservableObject {
     private nonisolated static func forecastObservations(
         inputs: [ForecastInput],
         context: QuotaActivityContext,
-        now: Date
+        now: Date,
+        calendar: Calendar
     ) -> [BucketForecastObservation] {
         inputs.compactMap { input in
             guard let forecast = QuotaPaceForecast.compute(
@@ -612,7 +686,8 @@ public final class QuotaService: ObservableObject {
                 cycles: input.cycles,
                 activityHeatmap: context.heatmap,
                 dailyActivity: context.dailyActivity,
-                now: now
+                now: now,
+                calendar: calendar
             ) else { return nil }
             return BucketForecastObservation(bucket: input.bucket, forecast: forecast)
         }

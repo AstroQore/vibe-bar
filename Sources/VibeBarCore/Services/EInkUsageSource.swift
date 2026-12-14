@@ -16,19 +16,27 @@ public struct EInkLedgerUsageSource: EInkUsageQuerying {
     }
 
     public func summary(_ filter: UsageQueryFilter) async throws -> UsageSummaryMetrics {
-        try await ledger.summary(filter)
+        var filter = filter
+        filter.devices = .local
+        return try await ledger.summary(filter)
     }
 
     public func harnessStats(_ filter: UsageQueryFilter) async throws -> [UsageHarnessStat] {
-        try await ledger.harnessStats(filter)
+        var filter = filter
+        filter.devices = .local
+        return try await ledger.harnessStats(filter)
     }
 
     public func trend(_ filter: UsageQueryFilter, bucket: UsageTrendBucket) async throws -> UsageTrendSeries {
-        try await ledger.trend(filter, bucket: bucket)
+        var filter = filter
+        filter.devices = .local
+        return try await ledger.trend(filter, bucket: bucket)
     }
 
     public func modelStats(_ filter: UsageQueryFilter) async throws -> [UsageModelStat] {
-        try await ledger.modelStats(filter)
+        var filter = filter
+        filter.devices = .local
+        return try await ledger.modelStats(filter)
     }
 }
 

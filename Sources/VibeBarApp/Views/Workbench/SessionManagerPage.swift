@@ -113,9 +113,15 @@ struct SessionManagerPage: View {
                 }
                 .frame(width: layout.listWidth)
                 WorkbenchColumnDivider()
-                SessionConversationView(density: density, controller: controller, conversation: controller.conversation)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                if layout.showsOutline {
+                Group {
+                    if let remote = controller.remote {
+                        RemoteSessionPane(density: density, model: remote)
+                    } else {
+                        SessionConversationView(density: density, controller: controller, conversation: controller.conversation)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if layout.showsOutline, controller.remote == nil {
                     WorkbenchColumnDivider()
                     SessionConversationOutline(density: density, conversation: controller.conversation) {
                         controller.outlineVisibleChoice = false
@@ -331,6 +337,7 @@ struct SessionFiltersBar: View {
                     // holds at all, and at the end it sat past the right edge
                     // of a narrow window, in a strip with no scroll bar.
                     threadsMenu
+                    deviceMenu
                     directoryFilterButton
                     indexStatus
                     SectionRefreshButton(isRefreshing: model.indexProgress != nil) {
@@ -473,6 +480,41 @@ struct SessionFiltersBar: View {
         }
     }
 
+    /// Which devices' sessions the list holds; only with others in the group.
+    @ViewBuilder
+    private var deviceMenu: some View {
+        let filter = model.deviceFilter
+        if filter.isVisible {
+            let selection = filter.valid(model.deviceSelection)
+            Menu {
+                Picker(L10n.Workbench.Usage.Filter.device, selection: Binding(
+                    get: { selection },
+                    set: { model.deviceSelection = $0 }
+                )) {
+                    Text(L10n.Common.allDevices).tag(UsageDeviceSelection.all)
+                    ForEach(filter.devices) { device in
+                        Text(verbatim: device.name).tag(filter.selection(for: device))
+                    }
+                }
+                .pickerStyle(.inline)
+                if model.isLoadingRemote {
+                    Text(L10n.Workbench.Sessions.Device.loading)
+                }
+            } label: {
+                menuLabel(
+                    systemImage: "macbook.and.iphone",
+                    title: L10n.Workbench.Usage.Filter.device,
+                    detail: selection == .all ? L10n.Common.allDevices : filter.title(for: selection)
+                )
+            }
+            .menuStyle(.button)
+            .buttonStyle(WorkbenchPillButtonStyle(prominent: selection != .all))
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help(L10n.Workbench.Sessions.Device.help)
+        }
+    }
+
     private func scopeTitle(_ scope: SessionSearchScope) -> String {
         switch scope {
         case .title: L10n.Workbench.Sessions.Scope.title
@@ -510,7 +552,10 @@ struct SessionFiltersBar: View {
     private var countSummary: String {
         guard model.isIndexAvailable else { return L10n.Workbench.Sessions.Index.unavailable }
         let shown = model.rows.count
+        // The index total counts this Mac's sessions only; under a device
+        // filter "5 of 15" would compare two different sets.
         if model.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           model.deviceSelection == .all, model.remoteRows.isEmpty,
            shown < model.totalSessionCount {
             return L10n.Workbench.Sessions.Count.shownOfTotal(
                 shown: shown, total: model.totalSessionCount

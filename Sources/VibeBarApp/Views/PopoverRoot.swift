@@ -21,6 +21,10 @@ struct PopoverRoot: View {
     @State private var overviewPage: OverviewPage = .overview
     @State private var staleCacheCheckedPage: OverviewPage?
     @State private var hasAppliedInitialPage = false
+    /// Whether this Mac is in a sync group. Mirrored rather than observed:
+    /// the model publishes far more than this, and the root need not redraw
+    /// for it.
+    @State private var isInSyncGroup = false
 
     var body: some View {
         let shellDensity = shellDensity
@@ -35,8 +39,8 @@ struct PopoverRoot: View {
                 isRefreshing: isRefreshing,
                 titleFontSize: shellDensity.titleFontSize + 2,
                 subtitleFontSize: shellDensity.subtitleFontSize,
-                accessory: AnyView(OverviewPageSwitch(selection: pageSelection, density: shellDensity)),
-                onRefresh: { environment.refreshAll() },
+                accessory: AnyView(OverviewPageSwitch(selection: pageSelection, density: shellDensity, isInSyncGroup: isInSyncGroup)),
+                onRefresh: refresh,
                 onToggleMiniWindow: onToggleMiniWindow,
                 onShowWorkbench: { environment.showWorkbench() },
                 onShowSettings: { environment.showSettingsWindow() }
@@ -97,7 +101,7 @@ struct PopoverRoot: View {
                 // a tab that is not in the strip leaves nothing selected.
                 let pages = OverviewPage.visiblePages(
                     settings: settingsStore.settings,
-                    remoteConfigured: remoteProbeService.isConfigured
+                    hasDevices: remoteProbeService.hasConfiguration || environment.deviceSync.presentation.isMember
                 )
                 overviewPage = pages.contains(initialPage) ? initialPage : .overview
             }
@@ -106,6 +110,12 @@ struct PopoverRoot: View {
         .onChange(of: overviewPage) { _, _ in
             refreshStaleCacheForCurrentPage()
         }
+        .onReceive(environment.deviceSync.$presentation.map(\.isMember).removeDuplicates()) { isInSyncGroup = $0 }
+    }
+
+    private func refresh() {
+        environment.refreshAll()
+        if overviewPage == .machines, isInSyncGroup { environment.deviceSync.perform(.syncNow) }
     }
 
     private var pageSelection: Binding<OverviewPage> {
@@ -186,7 +196,7 @@ struct PopoverRoot: View {
         case .cognition: return "Cognition"
         case .mistralAI: return "Mistral AI"
         case .misc: return L10n.Popover.Tab.misc
-        case .machines: return L10n.Popover.Tab.machines
+        case .machines: return L10n.Popover.Tab.devices
         }
     }
 
@@ -195,7 +205,7 @@ struct PopoverRoot: View {
         case .overview: return L10n.Popover.Header.overviewSubtitle
         case .openAI, .claude, .googleAI, .grok, .metaAI, .cognition, .mistralAI: return nil
         case .misc: return L10n.Popover.Header.miscSubtitle
-        case .machines: return L10n.Popover.Header.machinesSubtitle
+        case .machines: return L10n.Popover.Header.devicesSubtitle
         }
     }
 
@@ -233,7 +243,9 @@ struct PopoverRoot: View {
     }
 
     private var latestUpdated: Date? {
-        if overviewPage == .machines { return remoteProbeService.lastUpdated }
+        if overviewPage == .machines {
+            return [remoteProbeService.lastUpdated, environment.deviceSync.presentation.lastSync].compactMap { $0 }.max()
+        }
         return visibleAccounts
             .compactMap { quotaService.lastUpdatedByAccount[$0.id] }
             .max()
@@ -323,18 +335,19 @@ enum OverviewPage: String, CaseIterable, Identifiable {
 
     /// Tabs currently visible in the popover, in strip order.
     ///
-    /// Remote machines is experimental and appears only once a workspace is
-    /// connected. There is no separate opt-in switch because connecting one
+    /// Devices appears once this Mac is in a sync group or bound to a
+    /// workspace of the previous remote feature, including while either is
+    /// blocked. There is no separate opt-in switch because connecting one
     /// *is* the opt-in — and an empty tab that every user carries is a worse
     /// answer than no tab, since the strip's width is shared by every
     /// provider the user actually has.
     static func visiblePages(
         settings: AppSettings,
-        remoteConfigured: Bool
+        hasDevices: Bool
     ) -> [OverviewPage] {
         [.overview]
             + settings.visibleCoreProviderList.compactMap(OverviewPage.page(for:))
-            + (remoteConfigured ? [.machines] : [])
+            + (hasDevices ? [.machines] : [])
             + [.misc]
     }
 
@@ -369,7 +382,7 @@ enum OverviewPage: String, CaseIterable, Identifiable {
         case .cognition: return "Cognition"
         case .mistralAI: return "Mistral AI"
         case .misc:     return L10n.Popover.Tab.miscShort
-        case .machines: return L10n.Popover.Tab.machines
+        case .machines: return L10n.Popover.Tab.devices
         }
     }
 
@@ -403,6 +416,7 @@ enum OverviewPage: String, CaseIterable, Identifiable {
 private struct OverviewPageSwitch: View {
     @Binding var selection: OverviewPage
     let density: Theme.Density
+    let isInSyncGroup: Bool
 
     @EnvironmentObject var settingsStore: SettingsStore
     @EnvironmentObject var remoteProbeService: RemoteProbeService
@@ -410,11 +424,11 @@ private struct OverviewPageSwitch: View {
     private var visiblePages: [OverviewPage] {
         OverviewPage.visiblePages(
             settings: settingsStore.settings,
-            remoteConfigured: remoteProbeService.isConfigured
+            hasDevices: remoteProbeService.hasConfiguration || isInSyncGroup
         )
     }
 
-    /// Marks only, in three groups — Overview, the companies, then Machines
+    /// Marks only, in three groups — Overview, the companies, then Devices
     /// and Misc. The header title beside the strip already names the page, so
     /// a label on the selected tab said it twice and cost the width a
     /// seventh or eighth company needs; every tab keeps its name in the
@@ -435,7 +449,7 @@ private struct OverviewPageSwitch: View {
         }
         // Disconnecting a workspace removes a tab while the user is standing
         // on it, so the same fallback has to watch configuration too.
-        .onChange(of: remoteProbeService.isConfigured) { _, _ in
+        .onChange(of: remoteProbeService.hasConfiguration || isInSyncGroup) { _, _ in
             fallBackIfSelectionVanished()
         }
     }
@@ -581,7 +595,7 @@ private struct OverviewSwitchIcon: View {
                 Image(systemName: "square.grid.2x2")
                     .font(.system(size: Self.iconSize, weight: .medium))
             case .machines:
-                Image(systemName: "server.rack")
+                Image(systemName: "laptopcomputer")
                     .font(.system(size: Self.iconSize, weight: .medium))
             case .openAI:
                 CompanyBrandIconView(tool: .codex, size: Self.iconSize)
@@ -1357,7 +1371,16 @@ private struct OverviewCostSummaryCard: View {
     @EnvironmentObject var environment: AppEnvironment
     @EnvironmentObject var costService: CostUsageService
     @EnvironmentObject var settingsStore: SettingsStore
+    /// All devices, or this Mac alone, when there are others to count.
+    /// Window state in `UserDefaults`, like the Workbench's page: writing it
+    /// through `AppSettings` would wake every settings subscriber.
     @State private var ledgerTokens: UsageTokenHeadlineTotals?
+    @AppStorage("overview.costDeviceScope") private var deviceScopeRaw = OverviewDeviceScope.allDevices.rawValue
+    @State private var showsDevices = false
+
+    private var deviceScope: OverviewDeviceScope {
+        OverviewDeviceScope(rawValue: deviceScopeRaw) ?? .allDevices
+    }
 
     var body: some View {
         // Headline totals span every cost-aware provider, including
@@ -1370,19 +1393,33 @@ private struct OverviewCostSummaryCard: View {
         // Ten reduce passes, a per-provider calendar scan for "yesterday", and
         // two peak scans over the combined daily history — all of it derived
         // once per cost refresh in Core rather than once per render pass here.
-        let totals = costService.totals(of: visibleCostProviders)
-        let remoteTotals = costService.remoteTotals(of: visibleCostProviders)
-        let headlineTokens = UsageTokenHeadlineTotals.merging(
-            localLedger: ledgerTokens,
-            selectedRemote: remoteTotals,
-            mergedSnapshot: totals
+        // With other devices in the sync group the headline counts them all
+        // (or this Mac alone, by choice), from the same per-device overview
+        // the Devices and Usage pages read. With none it is what it always was.
+        let overview = environment.deviceSync.costOverview(tools: visibleCostProviders)
+        let breakdown = OverviewDeviceBreakdown(overview, devices: environment.deviceSync.devices)
+        let thisMacOnly = breakdown == nil || deviceScope == .thisMac
+        let totals = thisMacOnly
+            ? breakdown?.local ?? overview.local ?? costService.totals(of: visibleCostProviders)
+            : overview.total
+        let remote = thisMacOnly ? costService.standaloneProbeTotals(of: visibleCostProviders)
+            : breakdown?.remote ?? costService.remoteTotals(of: visibleCostProviders)
+        let headlineTokens = costService.overviewTokenHeadline(
+            tools: visibleCostProviders, localLedger: ledgerTokens, displayedTotals: totals,
+            selectedRemote: remote, thisMacOnly: thisMacOnly
         )
         let tokenTaskID = visibleCostProviders.map(\.rawValue).joined(separator: ",")
             + "|\(costService.lastRefreshedAt?.timeIntervalSince1970 ?? 0)"
         VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline) {
+            // Centred: the device chip is a capsule in a smaller font, and
+            // the refresh button has no text, so a baseline row would hang
+            // both below the title.
+            HStack(alignment: .center, spacing: 8) {
                 Text(L10n.Cost.title)
                     .font(.system(size: density.bucketTitleFontSize, weight: .semibold))
+                if let breakdown {
+                    devicesChip(breakdown)
+                }
                 Spacer()
                 if let lastRefreshed = costService.lastRefreshedAt {
                     Text(ResetCountdownFormatter.updatedAgo(from: lastRefreshed, now: Date()))
@@ -1455,6 +1492,35 @@ private struct OverviewCostSummaryCard: View {
         .task(id: tokenTaskID) {
             guard let ledger = environment.usageLedger else { return }
             ledgerTokens = try? await ledger.tokenHeadlineTotals(tools: visibleCostProviders)
+        }
+    }
+
+    private func devicesChip(_ breakdown: OverviewDeviceBreakdown) -> some View {
+        Button {
+            showsDevices.toggle()
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: deviceScope == .thisMac ? "desktopcomputer" : "macbook.and.iphone")
+                    .font(.system(size: max(8, density.subtitleFontSize - 3), weight: .semibold))
+                Text(breakdown.chipTitle(scope: deviceScope))
+                    .font(.system(size: max(9, density.subtitleFontSize - 2), weight: .semibold))
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 7, weight: .bold))
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Capsule().fill(Color.primary.opacity(0.07)))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.vibeBar(cornerRadius: 9))
+        .help(L10n.Popover.Overview.Devices.help)
+        .accessibilityLabel(L10n.Popover.Overview.Devices.accessibility(scope: breakdown.chipTitle(scope: deviceScope)))
+        .popover(isPresented: $showsDevices, arrowEdge: .bottom) {
+            OverviewDeviceBreakdownView(breakdown: breakdown, scope: Binding(
+                get: { deviceScope },
+                set: { deviceScopeRaw = $0.rawValue }
+            ))
         }
     }
 
@@ -2400,7 +2466,11 @@ struct ProviderQuotaCard: View {
                 }
             }
 
-            if let freshnessWarning = currentFreshnessWarning {
+            // A newer reading from another device is what the rows show; this
+            // Mac's own staleness then says nothing about them, short of a
+            // warning that needs the person (a sign-in).
+            if let freshnessWarning = currentFreshnessWarning,
+               syncedReading == nil || freshnessWarning.requiresAction {
                 Label(
                     statusText(freshnessWarning.label),
                     systemImage: freshnessWarning.requiresAction
@@ -2436,6 +2506,16 @@ struct ProviderQuotaCard: View {
                     bucketContent(buckets, accountId: bucketAccountId, now: tickDate)
                 }
                 .opacity(actionError == nil ? 1 : 0.5)
+                if let remote = syncedReading {
+                    PageClock(interval: 30) { now in
+                        Label(DeviceSyncQuotaOverlay.note(remote, devices: environment.deviceSync.devices, now: now),
+                              systemImage: "arrow.triangle.2.circlepath")
+                            .font(.system(size: max(9, density.subtitleFontSize - 1)))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .help(L10n.Settings.DeviceSync.Quota.help)
+                    }
+                }
                 if showsResetCreditInventory, let quota = resolvedQuota, quota.resetCredits?.hasAvailable == true {
                     ResetCreditsInventoryRow(credits: quota.resetCredits, buckets: quota.buckets, density: density)
                 }
@@ -2529,8 +2609,14 @@ struct ProviderQuotaCard: View {
         )
     }
 
+    /// A newer reading another device made of this account wins the figures
+    /// (`DeviceSyncQuotaOverlay`); the note under the rows names it.
     private var visibleBuckets: [QuotaBucket] {
-        displayBuckets(from: resolvedQuota)
+        DeviceSyncQuotaOverlay.buckets(displayBuckets(from: resolvedQuota), remote: syncedReading)
+    }
+
+    private var syncedReading: DeviceSyncQuotaSnapshot? {
+        environment.syncedQuota(accountID: resolvedAccount?.id)
     }
 
     private var subProviderTitle: String {
@@ -2857,7 +2943,7 @@ struct ProviderBucketRow: View {
 
     private func paceForecast(now: Date) -> QuotaPaceForecast? {
         guard let resolvedAccountId = accountId ?? environment.account(for: tool)?.id else { return nil }
-        let snapshot = environment.costService.snapshot(for: tool)
+        let snapshot = environment.costService.quotaActivitySnapshot(for: tool)
         return quotaService.paceForecast(
             accountId: resolvedAccountId,
             bucket: bucket,

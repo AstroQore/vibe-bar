@@ -1,0 +1,1150 @@
+{
+  "added": {
+    "collections": [
+      {
+        "keys": [
+          {
+            "generation": 1,
+            "public": "BECfjaIa6iNqX1oZBNAxDBxhkqZ9DaCJNjGYaaitCDijcNz3sc8AjlcOJucr071A9z6ZoOwWKmeT4WPSxyoej1o"
+          }
+        ],
+        "name": "device"
+      },
+      {
+        "keys": [
+          {
+            "generation": 1,
+            "public": "BDAdnlAtx-BdqF2gJqeumqD6ydt9UqlbPj4_mqChtFuLZVG29rMGEiPg0jwCawF9cimNmuRoh8ph1Y22rqF-4mc"
+          }
+        ],
+        "name": "usage"
+      },
+      {
+        "keys": [
+          {
+            "generation": 1,
+            "public": "BEGaamRt24F91rCXhhGoJqrg0hN5JGv9RHOpKJRQKzNIMyVEzxEC9YRUXJ-xlUwv1RPG0HLz3uHi2x1sgbCSFLI"
+          }
+        ],
+        "name": "future-collection"
+      },
+      {
+        "keys": [
+          {
+            "generation": 1,
+            "public": "BL6gHn2q1GExvVsYWE0O4MRXtE01rkEsD6p0tNoarJHmIe3U5glNrAXYgt7SgWva9hD7nxopbdzZNMf_ZDHVHRw"
+          }
+        ],
+        "name": "future-metrics"
+      }
+    ],
+    "devices": [
+      {
+        "agreement": "BHQd1b2oF9leRiZTcyDl1VF5mDAosvgsmdUAxe6GJOPEB3C0apw4X9xWc4NVSIexVI7rkSw1ulynGZX_Is1EgdM",
+        "grants": {
+          "device": "rw",
+          "future-collection": "rw",
+          "future-metrics": "rw",
+          "usage": "rw"
+        },
+        "id": "10000000-0000-4000-8000-000000000001",
+        "kind": "full",
+        "signing": "BD7RE7eIO0xZBjg3nbDCHNoWdC7QJVBIv0MzkdN0vCHRkJkgmszEyKIkyEOvpPTGigkNBNpemIna4vju_OgqN0A",
+        "status": "active"
+      },
+      {
+        "agreement": "BMDdJBpQ1I-Z_MehhqbUTgdj7JBHjh3vjjb1xOlQ1nr7goZzLqllSLhBp83G6sBi2Np45XzgPqLWDLzRa9jK7Gw",
+        "grants": {
+          "device": "rw",
+          "future-collection": "rw",
+          "future-metrics": "rw",
+          "usage": "rw"
+        },
+        "id": "10000000-0000-4000-8000-000000000002",
+        "kind": "full",
+        "signing": "BDJQ_PaGY3x7LkrIbrRzvKU6WCE59CsVI_12Nk5nOZ6DQufDQmZ9NZOXswkNHX64jIl808M7VmqCFd4koHHUjAk",
+        "status": "active"
+      }
+    ],
+    "previous": "WQZCDG3cQrP2zbEf23-XfHCy6GHmwMZeXfrtF-BuS5o",
+    "recovery": {
+      "agreement": "BOad1X9tEQv1Ab7gT17erKvb9SlWgWf2vM95-sYE-mG6r_xDCPQe6vXd2M9pmRvsI3io4K0YjyuBFdLElaRBVzo",
+      "signing": "BM3wHXo8T0jy8MPwj5aZGtdCqQmZlX4zVgAr8e8GoeZB6MtaH_HWE3td71JhEH-Py8Qs59ERDDYPak7CO6TiIXw"
+    },
+    "signature": "VklaYxKMGwxmzvT_UfWUo_30SPK6aCx213GSITBsVtkyyA6fKXFxtzXNk1T_QAHYPk6kqka6oUfcXgb5zrtkBQ",
+    "signer": "10000000-0000-4000-8000-000000000002",
+    "v": 2,
+    "version": 3,
+    "workspace": "00000000-0000-4000-8000-000000000001"
+  },
+  "head": {
+    "base": 0,
+    "collection": "future-collection",
+    "complete": true,
+    "count": 1,
+    "digest": "I94OnOlvEA_90oQcV6H3aZsc70T8CFrAJy3yOxavLQc",
+    "head": 1,
+    "owner": "10000000-0000-4000-8000-000000000001",
+    "previous": null,
+    "roster": 1,
+    "roster_hash": "E0o8gJePM7iaWiTLUL9OU6K9kiTC-VOzp4HpNBqwF5I",
+    "signature": "4ARWKuQj45YJjRNh-9l1am0NSpq198e44Te0cvbDCloN1Sswjqis98xayp1dtkK4l8MZZXpjSTWnDGPac_gkFA",
+    "v": 2,
+    "workspace": "00000000-0000-4000-8000-000000000001"
+  },
+  "historical": {
+    "collections": [
+      {
+        "keys": [
+          {
+            "generation": 1,
+            "public": "BECfjaIa6iNqX1oZBNAxDBxhkqZ9DaCJNjGYaaitCDijcNz3sc8AjlcOJucr071A9z6ZoOwWKmeT4WPSxyoej1o"
+          }
+        ],
+        "name": "device"
+      },
+      {
+        "keys": [
+          {
+            "generation": 1,
+            "public": "BDAdnlAtx-BdqF2gJqeumqD6ydt9UqlbPj4_mqChtFuLZVG29rMGEiPg0jwCawF9cimNmuRoh8ph1Y22rqF-4mc"
+          },
+          {
+            "generation": 2,
+            "public": "BCN3x9aQokLKbEUHTo6lvu-qVX_VtoNx2dFHW9UqftDhR6E_uYQTpDk_jZDpv5AbfmZYps3s9GcW58Bnsd240rI"
+          }
+        ],
+        "name": "usage"
+      },
+      {
+        "keys": [
+          {
+            "generation": 1,
+            "public": "BEGaamRt24F91rCXhhGoJqrg0hN5JGv9RHOpKJRQKzNIMyVEzxEC9YRUXJ-xlUwv1RPG0HLz3uHi2x1sgbCSFLI"
+          }
+        ],
+        "name": "future-collection"
+      }
+    ],
+    "devices": [
+      {
+        "agreement": "BHQd1b2oF9leRiZTcyDl1VF5mDAosvgsmdUAxe6GJOPEB3C0apw4X9xWc4NVSIexVI7rkSw1ulynGZX_Is1EgdM",
+        "grants": {
+          "device": "rw",
+          "future-collection": "rw",
+          "usage": "rw"
+        },
+        "id": "10000000-0000-4000-8000-000000000001",
+        "kind": "full",
+        "signing": "BD7RE7eIO0xZBjg3nbDCHNoWdC7QJVBIv0MzkdN0vCHRkJkgmszEyKIkyEOvpPTGigkNBNpemIna4vju_OgqN0A",
+        "status": "active"
+      },
+      {
+        "agreement": "BMDdJBpQ1I-Z_MehhqbUTgdj7JBHjh3vjjb1xOlQ1nr7goZzLqllSLhBp83G6sBi2Np45XzgPqLWDLzRa9jK7Gw",
+        "grants": {
+          "device": "rw",
+          "future-collection": "rw",
+          "usage": "rw"
+        },
+        "id": "10000000-0000-4000-8000-000000000002",
+        "kind": "full",
+        "signing": "BDJQ_PaGY3x7LkrIbrRzvKU6WCE59CsVI_12Nk5nOZ6DQufDQmZ9NZOXswkNHX64jIl808M7VmqCFd4koHHUjAk",
+        "status": "active"
+      },
+      {
+        "agreement": "BGeAxfxwJ14scGGg54d7sXTereuYhwJ_P6g2VBWLp_UMPLqMNLw10g6B9zCsHHvW1mGpQvkMapylXFEvnkoAEmY",
+        "grants": {
+          "device": "w",
+          "future-collection": "w",
+          "usage": "rw"
+        },
+        "id": "10000000-0000-4000-8000-000000000003",
+        "kind": "source",
+        "signing": "BGemvsJA3uBlHPJY0ubP6KpgZ8XD1BdaWTp95pSZXS-i3mkrcCLRMVhsJJtJRk1EmRVCx-4gmspsScJM4UQf7tU",
+        "status": "active"
+      }
+    ],
+    "previous": "9Q3nUE7OldGbyrVZR-6a1U2m8tZutWhf2Ep5Jb3G6C8",
+    "recovery": {
+      "agreement": "BOad1X9tEQv1Ab7gT17erKvb9SlWgWf2vM95-sYE-mG6r_xDCPQe6vXd2M9pmRvsI3io4K0YjyuBFdLElaRBVzo",
+      "signing": "BM3wHXo8T0jy8MPwj5aZGtdCqQmZlX4zVgAr8e8GoeZB6MtaH_HWE3td71JhEH-Py8Qs59ERDDYPak7CO6TiIXw"
+    },
+    "signature": "4jU3GbX6MG7rLLMlpRAj3BsuahnOlD25nvax-LJ8onBHGvQnqaRVDRwsHVfdaHzC8q0oEboDxgItcT1NcI4JmA",
+    "signer": "10000000-0000-4000-8000-000000000002",
+    "v": 2,
+    "version": 5,
+    "workspace": "00000000-0000-4000-8000-000000000001"
+  },
+  "publication": {
+    "added": {
+      "packets": [
+        {
+          "collection": "future-metrics",
+          "generation": 1,
+          "recipient": "10000000-0000-4000-8000-000000000001",
+          "sealed": {
+            "ciphertext": "OgSOjN0AqjygOhG0c7kzOH9F3iZslRuyhnQWM1HBeNW6--Lg3N9JAlykKoMT6qJD",
+            "ephemeral": "BHjGvnK5gsxg6zbdkLBfkuen3KbGKAz6CK36OBTrBAVNSRzoHLuu-EdLTQw8XOwjMAtnZCd-D4lRpynnowsN-i0",
+            "nonce": "AAAAAAAAAAAAAADf"
+          },
+          "v": 2,
+          "workspace": "00000000-0000-4000-8000-000000000001"
+        },
+        {
+          "collection": "future-metrics",
+          "generation": 1,
+          "recipient": "10000000-0000-4000-8000-000000000002",
+          "sealed": {
+            "ciphertext": "g2Xnz8K_NsfjU1KVei4DtWWdiQQdwWuogsBm7t5KTRGoJnv6qq5YCCirlDnCZDu-",
+            "ephemeral": "BDpFPAhVlFzA05BnWdGjdUk8Y8p9dJ1r3w2WPdDAtP2DXpLS54a7NxbOCSNszl1VtoJ15U7pRlozERERz_q_ESs",
+            "nonce": "AAAAAAAAAAAAAADh"
+          },
+          "v": 2,
+          "workspace": "00000000-0000-4000-8000-000000000001"
+        },
+        {
+          "collection": "future-metrics",
+          "generation": 1,
+          "recipient": "recovery",
+          "sealed": {
+            "ciphertext": "Ta2kZM38G8KZOQsA7DpyEJ4lneIk3C89GAdhmAH9Y7my2mjMfj3MUcsBZEnTMALu",
+            "ephemeral": "BEBYnKub_227wZ0kkbhffC9QAYscxwoO7oC9gUgM4o-q-5WMVO9Kyo6DehHqPuIXkBPntIjr_SCn5EYnyHf6GDw",
+            "nonce": "AAAAAAAAAAAAAADj"
+          },
+          "v": 2,
+          "workspace": "00000000-0000-4000-8000-000000000001"
+        }
+      ],
+      "previous": "admitted",
+      "required": [
+        [
+          "future-metrics",
+          1,
+          "10000000-0000-4000-8000-000000000001"
+        ],
+        [
+          "future-metrics",
+          1,
+          "10000000-0000-4000-8000-000000000002"
+        ],
+        [
+          "future-metrics",
+          1,
+          "recovery"
+        ]
+      ]
+    },
+    "admitted": {
+      "packets": [
+        {
+          "collection": "device",
+          "generation": 1,
+          "recipient": "10000000-0000-4000-8000-000000000002",
+          "sealed": {
+            "ciphertext": "JXPw6E5gEdCMQdw_BxUJD8uR9hNpoyDwPvTIquZtdnqfkf0q6rexKZmaTpiw66W9",
+            "ephemeral": "BK_shNlKWLD2SCJcPEq2EsZOaEgG7wnBMnII3Q2gtNGh-IouKtyEY1AxP2Mfg9AQ-1Sy9N_yT7CdYWH70bHoumA",
+            "nonce": "AAAAAAAAAAAAAADD"
+          },
+          "v": 2,
+          "workspace": "00000000-0000-4000-8000-000000000001"
+        },
+        {
+          "collection": "future-collection",
+          "generation": 1,
+          "recipient": "10000000-0000-4000-8000-000000000002",
+          "sealed": {
+            "ciphertext": "3hX-ycJ4MyH-AxJ0nxAhnjGPACcHRTjETvVtVHrdOudVzWMxeaXh1jW7it-tkwxH",
+            "ephemeral": "BMaT3QRXu6jfJYfdFLUQ9ffYFhZDVCsKL0ftV_B7jbPWCyinY8CTB0xnwownsM33Lr011bytUOawSMKZ_5e9fFU",
+            "nonce": "AAAAAAAAAAAAAADF"
+          },
+          "v": 2,
+          "workspace": "00000000-0000-4000-8000-000000000001"
+        },
+        {
+          "collection": "usage",
+          "generation": 1,
+          "recipient": "10000000-0000-4000-8000-000000000002",
+          "sealed": {
+            "ciphertext": "9JQQJ2q2CyLwAM3xZbYtd4AeVFn9YxLhmnCU6k6JlojfiEGKd8MwOX07iuJ2hm4m",
+            "ephemeral": "BDpTW9C-Rm_z2Fagd6rZUE8Wql1SKPzXwndIhe4hPzs0ZquoGFszQeDC49GzrmnkfQ8B1LvXBtlXiwtl1tPeHv4",
+            "nonce": "AAAAAAAAAAAAAADH"
+          },
+          "v": 2,
+          "workspace": "00000000-0000-4000-8000-000000000001"
+        }
+      ],
+      "previous": "genesis",
+      "required": [
+        [
+          "device",
+          1,
+          "10000000-0000-4000-8000-000000000002"
+        ],
+        [
+          "future-collection",
+          1,
+          "10000000-0000-4000-8000-000000000002"
+        ],
+        [
+          "usage",
+          1,
+          "10000000-0000-4000-8000-000000000002"
+        ]
+      ]
+    },
+    "genesis": {
+      "packets": [
+        {
+          "collection": "device",
+          "generation": 1,
+          "recipient": "10000000-0000-4000-8000-000000000001",
+          "sealed": {
+            "ciphertext": "Diy3cApMVXK29U2HnQvsYvZ8u1-PQr4o7Mv7mfSKhmOjomqwUC9IXM2kF-KhJiEm",
+            "ephemeral": "BN51F8wrw3zkBgMQh-Z6gWpOyxCtTjiqVTRQxW-qVFtFxOI40_ClqMzbctbZgM0k9C1zOE8cmoFQ9KONFdbiou8",
+            "nonce": "AAAAAAAAAAAAAAC3"
+          },
+          "v": 2,
+          "workspace": "00000000-0000-4000-8000-000000000001"
+        },
+        {
+          "collection": "device",
+          "generation": 1,
+          "recipient": "recovery",
+          "sealed": {
+            "ciphertext": "mTN5sL3e2r4SRw4QDuZn1O6dgU-XduQbWYSM5JnR9NZP6_SLxR-tnlyFkmEFiUys",
+            "ephemeral": "BEXfqG43VVoRsJjxi1HWC2NzCLg1P2yKCvaRwQ5xs3hrj11qAir2f2XCWAhPFVSTNXgJTcPNufV_06jmubQ0OJE",
+            "nonce": "AAAAAAAAAAAAAAC5"
+          },
+          "v": 2,
+          "workspace": "00000000-0000-4000-8000-000000000001"
+        },
+        {
+          "collection": "future-collection",
+          "generation": 1,
+          "recipient": "10000000-0000-4000-8000-000000000001",
+          "sealed": {
+            "ciphertext": "UH4aVvyuRiwgwA5thtT_OavqO_Ejc8m5I9fZqmcDS2QE15hfzDA-BcLHqPmpDgpM",
+            "ephemeral": "BOlAqGZOf1b7910oLaxj6jjt8RmjBb2oaZOaWW2wM1RyUIlZ1ylSGQGYj7qRXAYPLenId-EUoO94rQmxMacivIQ",
+            "nonce": "AAAAAAAAAAAAAAC7"
+          },
+          "v": 2,
+          "workspace": "00000000-0000-4000-8000-000000000001"
+        },
+        {
+          "collection": "future-collection",
+          "generation": 1,
+          "recipient": "recovery",
+          "sealed": {
+            "ciphertext": "jb-GSygnj40pnrlkYIJ-hriPe1S7l05bKPpfTIipgy3zQP61mSEeA2tdx5o1Pyui",
+            "ephemeral": "BLvwRbeKM-lJC5imNsoebooj0oy_UMw_pMFM7sqWDrCo3IErNTTcBhUynUlsk7KzbMUxS2gEj5aOO3ajAjPI8Po",
+            "nonce": "AAAAAAAAAAAAAAC9"
+          },
+          "v": 2,
+          "workspace": "00000000-0000-4000-8000-000000000001"
+        },
+        {
+          "collection": "usage",
+          "generation": 1,
+          "recipient": "10000000-0000-4000-8000-000000000001",
+          "sealed": {
+            "ciphertext": "q9cOy5LwtGGX6oEiNMQBtO5C88yczHLbC0Xvk6lzr7AWFENKMHBtgc6pw8GeLugr",
+            "ephemeral": "BDZgGFFvWloicfKlbqoU9Da5x95a3v18YqO3P7Lv26k2kewarPU863gZXTWy6aAoykzyQAjRWvmdjzrp02Jq3LE",
+            "nonce": "AAAAAAAAAAAAAAC_"
+          },
+          "v": 2,
+          "workspace": "00000000-0000-4000-8000-000000000001"
+        },
+        {
+          "collection": "usage",
+          "generation": 1,
+          "recipient": "recovery",
+          "sealed": {
+            "ciphertext": "4roAn2PaO2SMuyd7JOHManzI4db-WubdZW54yDn7YCE4RmIdkTFjPb23ZZrzVr4e",
+            "ephemeral": "BHIOvBCT2MIHgfL0-zU-09APPlinMF8p3yfuJHulj7PzhMtDIq3W7za3-fAagJxBgj-pqMfOJrbqXgloe1gSNYg",
+            "nonce": "AAAAAAAAAAAAAADB"
+          },
+          "v": 2,
+          "workspace": "00000000-0000-4000-8000-000000000001"
+        }
+      ],
+      "previous": null,
+      "required": [
+        [
+          "device",
+          1,
+          "10000000-0000-4000-8000-000000000001"
+        ],
+        [
+          "device",
+          1,
+          "recovery"
+        ],
+        [
+          "future-collection",
+          1,
+          "10000000-0000-4000-8000-000000000001"
+        ],
+        [
+          "future-collection",
+          1,
+          "recovery"
+        ],
+        [
+          "usage",
+          1,
+          "10000000-0000-4000-8000-000000000001"
+        ],
+        [
+          "usage",
+          1,
+          "recovery"
+        ]
+      ]
+    },
+    "historical": {
+      "packets": [
+        {
+          "collection": "usage",
+          "generation": 1,
+          "recipient": "10000000-0000-4000-8000-000000000003",
+          "sealed": {
+            "ciphertext": "v8sqim8ECKhukSiKF1kSYmmccw3pyvaRGkzlDNvUah6M-wlbdDW5nmcfzhvLD2Ob",
+            "ephemeral": "BBBnZ0dIwlkPozOrFnIDeXTICfQNP-yoflkTFCClc8bAZLrPfNZBdls6NZECjZ8bS2hKHS1xGYDrjZeaBHkv7To",
+            "nonce": "AAAAAAAAAAAAAADb"
+          },
+          "v": 2,
+          "workspace": "00000000-0000-4000-8000-000000000001"
+        },
+        {
+          "collection": "usage",
+          "generation": 2,
+          "recipient": "10000000-0000-4000-8000-000000000003",
+          "sealed": {
+            "ciphertext": "SXH0BX-b3-HrW6IsbJJV9KuM1A8wwrNnVf96VUfemkv8vkSUkJ2rad3wteUB9YTB",
+            "ephemeral": "BHRP1KXbiTFppbaZPJloGo0hHM4gbporyIlMPm0F52WDpPzTNCrSM0taIaN8SewYdEUMVjLCOSMrN7CCe3GiEts",
+            "nonce": "AAAAAAAAAAAAAADd"
+          },
+          "v": 2,
+          "workspace": "00000000-0000-4000-8000-000000000001"
+        }
+      ],
+      "previous": "source",
+      "required": [
+        [
+          "usage",
+          1,
+          "10000000-0000-4000-8000-000000000003"
+        ],
+        [
+          "usage",
+          2,
+          "10000000-0000-4000-8000-000000000003"
+        ]
+      ]
+    },
+    "revoked": {
+      "packets": [
+        {
+          "collection": "device",
+          "generation": 2,
+          "recipient": "10000000-0000-4000-8000-000000000002",
+          "sealed": {
+            "ciphertext": "XM67poBzSmCM48VWw3ep_SyuHelhNVM9Jf36vM5T6cMp_yKp238eyHxO0N6G6Aaq",
+            "ephemeral": "BLKfdMnQ3-L9aXmNkYCD4LecDv6arjpd_VqjmLX5m4X-o85bw6bCl4XV0HEultfG2S3vY9ML9Z6A26ZCl22mBNw",
+            "nonce": "AAAAAAAAAAAAAADP"
+          },
+          "v": 2,
+          "workspace": "00000000-0000-4000-8000-000000000001"
+        },
+        {
+          "collection": "device",
+          "generation": 2,
+          "recipient": "recovery",
+          "sealed": {
+            "ciphertext": "X403iMgnROFMUb9UzDcL4MFDzt-b-qqdqvx08zJg4TKnqJyB1_cC_luLfS_JCoKC",
+            "ephemeral": "BH1Qp0stIZZFaYH9Pi5UKrysdrqm_1ZH5qab2iIFHC1974T8UemYtAFdelGHzoV-XuWJYVSwlSF3cL9aOh7HU4w",
+            "nonce": "AAAAAAAAAAAAAADR"
+          },
+          "v": 2,
+          "workspace": "00000000-0000-4000-8000-000000000001"
+        },
+        {
+          "collection": "future-collection",
+          "generation": 2,
+          "recipient": "10000000-0000-4000-8000-000000000002",
+          "sealed": {
+            "ciphertext": "TlngwPfQY1KVZZy5mRKeTdPtACU2VVf0AnPvUAbaK3otOD6MlHqwO8GlCXiksqN-",
+            "ephemeral": "BEBu694vDkkwcZHlCa57rw0Wl_T8MqaiXgSTtQ6V7OOYNyru3GkzCmUhMpaTAS5oW6nWKAjzvzf0X1xGtVAvth4",
+            "nonce": "AAAAAAAAAAAAAADT"
+          },
+          "v": 2,
+          "workspace": "00000000-0000-4000-8000-000000000001"
+        },
+        {
+          "collection": "future-collection",
+          "generation": 2,
+          "recipient": "recovery",
+          "sealed": {
+            "ciphertext": "K-d7PRUDunaijPbROwvCii6v_sapaLNSGTPh6qzXu75WP9VqSSU5p2RUd7fG-tBc",
+            "ephemeral": "BJxDTRnChrVKVwNv8YniLe3rt3RUgytGwBRB0Lb1r0dTCD3JG_Gadm2CLY9ny3QRVMFH_IhIikc2N0PeNVpgzLE",
+            "nonce": "AAAAAAAAAAAAAADV"
+          },
+          "v": 2,
+          "workspace": "00000000-0000-4000-8000-000000000001"
+        },
+        {
+          "collection": "usage",
+          "generation": 3,
+          "recipient": "10000000-0000-4000-8000-000000000002",
+          "sealed": {
+            "ciphertext": "fQ9dz5xpxSsIMoYMvzaEI-ib0KB1JbONwGO64VnSvVuAWEEJixWizFa49NtNc5EQ",
+            "ephemeral": "BD3m1tmgAUpg1rU7TYmv2Dq7j2zBcQs9am4hUhV3wJ46r3oPS3xxZ7jnK6oMHwXu2ZTRv4-mc94TMNixf1_zb-g",
+            "nonce": "AAAAAAAAAAAAAADX"
+          },
+          "v": 2,
+          "workspace": "00000000-0000-4000-8000-000000000001"
+        },
+        {
+          "collection": "usage",
+          "generation": 3,
+          "recipient": "recovery",
+          "sealed": {
+            "ciphertext": "okhYwd96Ob7WGu-dDzkBoCB1LgGZbNIUE1E9S70ud6cjkOk2dIBc2OruuAApo3QA",
+            "ephemeral": "BGd44I45hctuyo7zl5Mb3VUC753NIMLbuufq30AIMA38kJ9bHX_e8QpsPGMog5woxIa9vGMCu-8lZNPEbYPTuB0",
+            "nonce": "AAAAAAAAAAAAAADZ"
+          },
+          "v": 2,
+          "workspace": "00000000-0000-4000-8000-000000000001"
+        }
+      ],
+      "previous": "rotated",
+      "required": [
+        [
+          "device",
+          2,
+          "10000000-0000-4000-8000-000000000002"
+        ],
+        [
+          "device",
+          2,
+          "recovery"
+        ],
+        [
+          "future-collection",
+          2,
+          "10000000-0000-4000-8000-000000000002"
+        ],
+        [
+          "future-collection",
+          2,
+          "recovery"
+        ],
+        [
+          "usage",
+          3,
+          "10000000-0000-4000-8000-000000000002"
+        ],
+        [
+          "usage",
+          3,
+          "recovery"
+        ]
+      ]
+    },
+    "rotated": {
+      "packets": [
+        {
+          "collection": "usage",
+          "generation": 2,
+          "recipient": "10000000-0000-4000-8000-000000000001",
+          "sealed": {
+            "ciphertext": "IeJIkH5fM2bFKmAuWNDEYkaD4tkeh6IZtBlniGWT98lmqc704Jqhyc35PuDwuNPY",
+            "ephemeral": "BASQXnUXO6Zgy1T6Asb4zstfXxPrfDVO8nwWaKfbzgwac2PYjPujOf_HnJdT2-lNQPilZYlZ1XAjUw38GQHKZd0",
+            "nonce": "AAAAAAAAAAAAAADJ"
+          },
+          "v": 2,
+          "workspace": "00000000-0000-4000-8000-000000000001"
+        },
+        {
+          "collection": "usage",
+          "generation": 2,
+          "recipient": "10000000-0000-4000-8000-000000000002",
+          "sealed": {
+            "ciphertext": "6P8HfYYZo47DLjdz0XUYQKQpyskWZPW5Ds2ePVQ-yvrKNu1MeZiwl4IVyWznfysM",
+            "ephemeral": "BCHWq_YVSQh1ntu6UmsOf06uC7RDt0xdcNRWOgAcWaScN9PBRpAju9wBxvJRM6PSYx2mXBc9eD_TPPQlI9BdMes",
+            "nonce": "AAAAAAAAAAAAAADL"
+          },
+          "v": 2,
+          "workspace": "00000000-0000-4000-8000-000000000001"
+        },
+        {
+          "collection": "usage",
+          "generation": 2,
+          "recipient": "recovery",
+          "sealed": {
+            "ciphertext": "K4XmryVgUbFT8OJ-50sVKKOMPPeZIMwi1zBK54BoVAG_4xe6GQgWBviJrkVnOKl5",
+            "ephemeral": "BCoy_weq3ClQr77uZsPITEhdDwb5ZX-GpC3uhYTRplEZR8jUifxgDdjaAt1Wl58ofYmvQ4OehgF_p-nPZ8Auzc4",
+            "nonce": "AAAAAAAAAAAAAADN"
+          },
+          "v": 2,
+          "workspace": "00000000-0000-4000-8000-000000000001"
+        }
+      ],
+      "previous": "admitted",
+      "required": [
+        [
+          "usage",
+          2,
+          "10000000-0000-4000-8000-000000000001"
+        ],
+        [
+          "usage",
+          2,
+          "10000000-0000-4000-8000-000000000002"
+        ],
+        [
+          "usage",
+          2,
+          "recovery"
+        ]
+      ]
+    }
+  },
+  "records": {
+    "bad-known-field": {
+      "input": {
+        "ephemeral_scalar_hex": "00000000000000000000000000000000000000000000000000000000000000b2",
+        "nonce_hex": "0000000000000000000000b1"
+      },
+      "payload": {
+        "events": [
+          {
+            "cr": 0,
+            "cw": 0,
+            "cw1h": 0,
+            "future_event": [
+              1,
+              2,
+              3
+            ],
+            "id": null,
+            "in": 0,
+            "m": "synthetic-model",
+            "out": 1,
+            "s": "synthetic-session",
+            "status": null,
+            "t": 1893553200,
+            "tier": null
+          }
+        ],
+        "future_summary": {
+          "state": "synthetic"
+        },
+        "harness": "claudeCode",
+        "hour": "2030-01-02T03:00:00Z",
+        "id": "-/claudeCode/2030-01-02T03/0",
+        "kind": "usage_hour",
+        "parser": "future",
+        "schema": 1,
+        "via": null
+      },
+      "private_scalar_hex": "000000000000000000000000000000000000000000000000000000000000001f",
+      "record": {
+        "ciphertext": "Wth20mTX-GoGfmz7T5URFKjjGnhp9nL2GFnE2CBVwylDyG7LwuqPs7ZCQOP8xa11f5VJRqqhD44X_gIi2O2vl2wf_Jsva-3v5kfzDsbzpinrRJJp40uJJ9-HFlkxjGj25DS357kQT121WEhAkoaEtHJiN2tjHln7CrMHo9fa74qPxs9jGPzqOqjVzQQSlYQF2pGm9bTsDH6gZyph0FgjpkDcLPp3gMu-Fl-A0qNI1j6jCcnuzF_2rHQPu7sAxNb3AIZrDME31qBsgDUlf2oMgpKdDczi1rA8KL0OjH-PjnQcjOIUNQcBRFMfSbcIMdpvzgpCN5af5aU559wadRANFMI8ck38PRBMGHFg8AkvhzbJgO_VnU_Oeg6_c_1rV1_l2PQAANT8_MGmAPG-k5U_RLykiWxbRGw_Jeg_NuSq8b1tI4Rvy47plNxWi5fmydXk1Nwa9Ph0FD234jva1JsvDtIYqmDSGX8FrU8m8TwOOQXaS9UCFpoM-gA",
+        "collection": "usage",
+        "deleted": false,
+        "ephemeral": "BGFunNW627mG4905bCRD9luVXgeiP11KOysKRxAZYO8PlXoxtCzE6g7FVAeosC5pjNdp-RixO6XVdRZoNswdfd8",
+        "generation": 1,
+        "head": 1,
+        "key": "yxhercH2uIVizh2wR8bBPNZ2-uG9TQQKaD_8Wkv_IZo",
+        "nonce": "AAAAAAAAAAAAAACx",
+        "owner": "10000000-0000-4000-8000-000000000001",
+        "v": 2,
+        "workspace": "00000000-0000-4000-8000-000000000001"
+      },
+      "result": "integer_range"
+    },
+    "device-heartbeat": {
+      "input": {
+        "ephemeral_scalar_hex": "00000000000000000000000000000000000000000000000000000000000000aa",
+        "nonce_hex": "0000000000000000000000a9"
+      },
+      "payload": {
+        "app_version": "0.0.0",
+        "future_display": "synthetic",
+        "heads": {
+          "future-collection": 1
+        },
+        "interval": 600,
+        "name": "Synthetic Device",
+        "platform": "synthetic",
+        "roster": 1,
+        "sleep": false,
+        "sources": {
+          "synthetic": "ok"
+        },
+        "time_zone": "Etc/UTC"
+      },
+      "private_scalar_hex": "000000000000000000000000000000000000000000000000000000000000001e",
+      "record": {
+        "ciphertext": "6X_3Wpp_ihe2QQoa7n5M5JhomsCYXn6JiZ9tEe5aP-tf6fYebo-XX-JsGXk5KMTpVQtrtRkqjLhvsLP3as-NPkmT5F8kkBPxGh2kQwTdv9Sdjpyt68tJ8I4HBbawZeFoDaIGnbRA694KLnMGDUOzhmWFN4rpQWwr7Blln0yOqX74blYP0xGdLLgftLOgQaW7-BraTNiJnzvYuF9aVAht00GnpH_vPxFM5AsmwP1JAH9UqYNOmyGQkxFvoMY--c1J13XepnvGwo48NYIPauz1f1ZQwRhYyKd-cSjBFSw1HNZI9mbkyfCADbl8Rw7su6pwzA",
+        "collection": "device",
+        "deleted": false,
+        "ephemeral": "BPyIIdoC_Y4htUW6Cs7aZDxxxNr8l6phBUcUq12uQMKNiSFD4rPtFr5rvPlOc91_Zh5wIuzoq48oaGINauzJ7kA",
+        "generation": 1,
+        "head": 1,
+        "key": "YRNhPBviI5makmRwNyCtoKflCh-Wo5XWg28RZV_chNs",
+        "nonce": "AAAAAAAAAAAAAACp",
+        "owner": "10000000-0000-4000-8000-000000000001",
+        "v": 2,
+        "workspace": "00000000-0000-4000-8000-000000000001"
+      },
+      "result": {
+        "app_version": "0.0.0",
+        "heads": {
+          "future-collection": 1
+        },
+        "interval": 600,
+        "name": "Synthetic Device",
+        "platform": "synthetic",
+        "roster": 1,
+        "sleep": false,
+        "sources": {
+          "synthetic": "ok"
+        },
+        "time_zone": "Etc/UTC"
+      }
+    },
+    "extra-fields": {
+      "input": {
+        "ephemeral_scalar_hex": "00000000000000000000000000000000000000000000000000000000000000ac",
+        "nonce_hex": "0000000000000000000000ab"
+      },
+      "payload": {
+        "events": [
+          {
+            "cr": 0,
+            "cw": 0,
+            "cw1h": 0,
+            "future_event": [
+              1,
+              2,
+              3
+            ],
+            "id": null,
+            "in": 0,
+            "m": "synthetic-model",
+            "out": 1,
+            "s": "synthetic-session",
+            "status": null,
+            "t": 1893553200,
+            "tier": null
+          }
+        ],
+        "future_summary": {
+          "state": "synthetic"
+        },
+        "harness": "claudeCode",
+        "hour": "2030-01-02T03:00:00Z",
+        "id": "-/claudeCode/2030-01-02T03/0",
+        "kind": "usage_hour",
+        "parser": 1,
+        "schema": 1,
+        "via": null
+      },
+      "private_scalar_hex": "000000000000000000000000000000000000000000000000000000000000001f",
+      "record": {
+        "ciphertext": "rURH_XWnYib6DpJUEmqbi7BZU4DsTvngbvLHH9Xr_bz4g1fY40mU0ABqxv_qCQvuS1wRR9-2bo1OPtarYkas2PYXRa8EJ2s3hZ7Sm3lYueCyDt7Pcz-lu54M9sxq8SCUlVovRQU5294pavCkNPUJegihMyC7exmgmCPKsthaVecV4njOHQQaKt0nJAENMLsMTOPKad5RwOTOF7Q9mP1bQ0jBZPSdEattOkAZi8WFyLHVgoMBsv2oSbpMhGCkee-YS6hAOEtp9GDC7JVT_BQkrYkIUz80L2MTMYM4HKzQbelPyAT1zzVKIpEbjX6scZ7YTBGrLKGAT-KcqGfN78gRIWL5-scuBysY1ow21cPhI0d8IgL55q_0DMMO1TSWqU_r8dMBAV4Dtro7xr3t12Todq2DFv67OffaIouSRRHuBRB9nqZPbgf7brRvgfNEwB6HvJgj3GEtCGSyVLnZdJkG8iyOvgIAEY0LVAlsJIvGa5HoVA",
+        "collection": "usage",
+        "deleted": false,
+        "ephemeral": "BP-fSqEC7w_3M-n4xOXm3xFFltbJStgawjew757wBO6BI4t7-zvnyb4a9VdmNDoMcCL-k7m_mkTSppTO95ANv84",
+        "generation": 1,
+        "head": 1,
+        "key": "Nhas8z78ZEEgeTgYI8u7xOzN_cN9vDSd94I8THVkuPA",
+        "nonce": "AAAAAAAAAAAAAACr",
+        "owner": "10000000-0000-4000-8000-000000000001",
+        "v": 2,
+        "workspace": "00000000-0000-4000-8000-000000000001"
+      },
+      "result": {
+        "events": [
+          {
+            "cr": 0,
+            "cw": 0,
+            "cw1h": 0,
+            "id": null,
+            "in": 0,
+            "m": "synthetic-model",
+            "out": 1,
+            "s": "synthetic-session",
+            "status": null,
+            "t": 1893553200,
+            "tier": null
+          }
+        ],
+        "harness": "claudeCode",
+        "hour": "2030-01-02T03:00:00Z",
+        "id": "-/claudeCode/2030-01-02T03/0",
+        "kind": "usage_hour",
+        "parser": 1,
+        "schema": 1,
+        "via": null
+      }
+    },
+    "unknown-collection": {
+      "input": {
+        "ephemeral_scalar_hex": "00000000000000000000000000000000000000000000000000000000000000b0",
+        "nonce_hex": "0000000000000000000000af"
+      },
+      "payload": {
+        "kind": "future",
+        "opaque_data": "synthetic"
+      },
+      "private_scalar_hex": "0000000000000000000000000000000000000000000000000000000000000025",
+      "record": {
+        "ciphertext": "TwHRngXzgNQvWU4pzSDcgE-1aeXdHe09GxcoDfua0Or8zboRyGMflNQZKz0QCpWO4aHntcGu51kRg1fS",
+        "collection": "future-collection",
+        "deleted": false,
+        "ephemeral": "BAW6ehm50JFIX-zUASsNoxlbhwrIn15vK-x0RmSJpRhaMODStegsGJbkZ4I-JOPUjnYGIgvJBa4AFUPIjgHeOk4",
+        "generation": 1,
+        "head": 1,
+        "key": "Fj6chmgZZlECbMnhttVVhsKri2PaNEgm1O2rfrHbLGA",
+        "nonce": "AAAAAAAAAAAAAACv",
+        "owner": "10000000-0000-4000-8000-000000000001",
+        "v": 2,
+        "workspace": "00000000-0000-4000-8000-000000000001"
+      },
+      "result": null
+    },
+    "unknown-kind": {
+      "input": {
+        "ephemeral_scalar_hex": "00000000000000000000000000000000000000000000000000000000000000ae",
+        "nonce_hex": "0000000000000000000000ad"
+      },
+      "payload": {
+        "anything": 1,
+        "kind": "usage_future"
+      },
+      "private_scalar_hex": "000000000000000000000000000000000000000000000000000000000000001f",
+      "record": {
+        "ciphertext": "xNGHsD-CquuO0r7PderuPy_N_Xgb4CWagYQpsm0kjN-7rMGDUTbKg72wZ9nOG0YSmE6Mv6A",
+        "collection": "usage",
+        "deleted": false,
+        "ephemeral": "BB_3Yf5Z6AuQMMDt5S7llFyZ1wM0-_F82xrK-mx_rjpLthV_UiMrzMQLISEfAdCvShnjgPOQHLdzy7hysXfHt4c",
+        "generation": 1,
+        "head": 1,
+        "key": "voPdAiwf1n5-PxHeUHIgTQCjSsudLbFgWT3m7DV1Hdw",
+        "nonce": "AAAAAAAAAAAAAACt",
+        "owner": "10000000-0000-4000-8000-000000000001",
+        "v": 2,
+        "workspace": "00000000-0000-4000-8000-000000000001"
+      },
+      "result": null
+    }
+  },
+  "reject_duplicate": "duplicate_packet",
+  "reject_missing": {
+    "collection": "future-collection",
+    "reason": "missing_key_packet"
+  },
+  "seal_inputs": {
+    "publication/added/future-metrics/1/10000000-0000-4000-8000-000000000001": {
+      "ephemeral_scalar_hex": "00000000000000000000000000000000000000000000000000000000000000e0",
+      "nonce_hex": "0000000000000000000000df"
+    },
+    "publication/added/future-metrics/1/10000000-0000-4000-8000-000000000002": {
+      "ephemeral_scalar_hex": "00000000000000000000000000000000000000000000000000000000000000e2",
+      "nonce_hex": "0000000000000000000000e1"
+    },
+    "publication/added/future-metrics/1/recovery": {
+      "ephemeral_scalar_hex": "00000000000000000000000000000000000000000000000000000000000000e4",
+      "nonce_hex": "0000000000000000000000e3"
+    },
+    "publication/admitted/device/1/10000000-0000-4000-8000-000000000002": {
+      "ephemeral_scalar_hex": "00000000000000000000000000000000000000000000000000000000000000c4",
+      "nonce_hex": "0000000000000000000000c3"
+    },
+    "publication/admitted/future-collection/1/10000000-0000-4000-8000-000000000002": {
+      "ephemeral_scalar_hex": "00000000000000000000000000000000000000000000000000000000000000c6",
+      "nonce_hex": "0000000000000000000000c5"
+    },
+    "publication/admitted/usage/1/10000000-0000-4000-8000-000000000002": {
+      "ephemeral_scalar_hex": "00000000000000000000000000000000000000000000000000000000000000c8",
+      "nonce_hex": "0000000000000000000000c7"
+    },
+    "publication/genesis/device/1/10000000-0000-4000-8000-000000000001": {
+      "ephemeral_scalar_hex": "00000000000000000000000000000000000000000000000000000000000000b8",
+      "nonce_hex": "0000000000000000000000b7"
+    },
+    "publication/genesis/device/1/recovery": {
+      "ephemeral_scalar_hex": "00000000000000000000000000000000000000000000000000000000000000ba",
+      "nonce_hex": "0000000000000000000000b9"
+    },
+    "publication/genesis/future-collection/1/10000000-0000-4000-8000-000000000001": {
+      "ephemeral_scalar_hex": "00000000000000000000000000000000000000000000000000000000000000bc",
+      "nonce_hex": "0000000000000000000000bb"
+    },
+    "publication/genesis/future-collection/1/recovery": {
+      "ephemeral_scalar_hex": "00000000000000000000000000000000000000000000000000000000000000be",
+      "nonce_hex": "0000000000000000000000bd"
+    },
+    "publication/genesis/usage/1/10000000-0000-4000-8000-000000000001": {
+      "ephemeral_scalar_hex": "00000000000000000000000000000000000000000000000000000000000000c0",
+      "nonce_hex": "0000000000000000000000bf"
+    },
+    "publication/genesis/usage/1/recovery": {
+      "ephemeral_scalar_hex": "00000000000000000000000000000000000000000000000000000000000000c2",
+      "nonce_hex": "0000000000000000000000c1"
+    },
+    "publication/historical/usage/1/10000000-0000-4000-8000-000000000003": {
+      "ephemeral_scalar_hex": "00000000000000000000000000000000000000000000000000000000000000dc",
+      "nonce_hex": "0000000000000000000000db"
+    },
+    "publication/historical/usage/2/10000000-0000-4000-8000-000000000003": {
+      "ephemeral_scalar_hex": "00000000000000000000000000000000000000000000000000000000000000de",
+      "nonce_hex": "0000000000000000000000dd"
+    },
+    "publication/revoked/device/2/10000000-0000-4000-8000-000000000002": {
+      "ephemeral_scalar_hex": "00000000000000000000000000000000000000000000000000000000000000d0",
+      "nonce_hex": "0000000000000000000000cf"
+    },
+    "publication/revoked/device/2/recovery": {
+      "ephemeral_scalar_hex": "00000000000000000000000000000000000000000000000000000000000000d2",
+      "nonce_hex": "0000000000000000000000d1"
+    },
+    "publication/revoked/future-collection/2/10000000-0000-4000-8000-000000000002": {
+      "ephemeral_scalar_hex": "00000000000000000000000000000000000000000000000000000000000000d4",
+      "nonce_hex": "0000000000000000000000d3"
+    },
+    "publication/revoked/future-collection/2/recovery": {
+      "ephemeral_scalar_hex": "00000000000000000000000000000000000000000000000000000000000000d6",
+      "nonce_hex": "0000000000000000000000d5"
+    },
+    "publication/revoked/usage/3/10000000-0000-4000-8000-000000000002": {
+      "ephemeral_scalar_hex": "00000000000000000000000000000000000000000000000000000000000000d8",
+      "nonce_hex": "0000000000000000000000d7"
+    },
+    "publication/revoked/usage/3/recovery": {
+      "ephemeral_scalar_hex": "00000000000000000000000000000000000000000000000000000000000000da",
+      "nonce_hex": "0000000000000000000000d9"
+    },
+    "publication/rotated/usage/2/10000000-0000-4000-8000-000000000001": {
+      "ephemeral_scalar_hex": "00000000000000000000000000000000000000000000000000000000000000ca",
+      "nonce_hex": "0000000000000000000000c9"
+    },
+    "publication/rotated/usage/2/10000000-0000-4000-8000-000000000002": {
+      "ephemeral_scalar_hex": "00000000000000000000000000000000000000000000000000000000000000cc",
+      "nonce_hex": "0000000000000000000000cb"
+    },
+    "publication/rotated/usage/2/recovery": {
+      "ephemeral_scalar_hex": "00000000000000000000000000000000000000000000000000000000000000ce",
+      "nonce_hex": "0000000000000000000000cd"
+    }
+  },
+  "signing_inputs": {
+    "growth/added": {
+      "k_hex": "00000000000000000000000000000000000000000000000000000000000000b6",
+      "private_scalar_hex": "0000000000000000000000000000000000000000000000000000000000000015"
+    },
+    "growth/head": {
+      "k_hex": "00000000000000000000000000000000000000000000000000000000000000b3",
+      "private_scalar_hex": "000000000000000000000000000000000000000000000000000000000000000b"
+    },
+    "growth/historical": {
+      "k_hex": "00000000000000000000000000000000000000000000000000000000000000b5",
+      "private_scalar_hex": "0000000000000000000000000000000000000000000000000000000000000015"
+    },
+    "growth/source": {
+      "k_hex": "00000000000000000000000000000000000000000000000000000000000000b4",
+      "private_scalar_hex": "0000000000000000000000000000000000000000000000000000000000000015"
+    }
+  },
+  "source": {
+    "collections": [
+      {
+        "keys": [
+          {
+            "generation": 1,
+            "public": "BECfjaIa6iNqX1oZBNAxDBxhkqZ9DaCJNjGYaaitCDijcNz3sc8AjlcOJucr071A9z6ZoOwWKmeT4WPSxyoej1o"
+          }
+        ],
+        "name": "device"
+      },
+      {
+        "keys": [
+          {
+            "generation": 1,
+            "public": "BDAdnlAtx-BdqF2gJqeumqD6ydt9UqlbPj4_mqChtFuLZVG29rMGEiPg0jwCawF9cimNmuRoh8ph1Y22rqF-4mc"
+          },
+          {
+            "generation": 2,
+            "public": "BCN3x9aQokLKbEUHTo6lvu-qVX_VtoNx2dFHW9UqftDhR6E_uYQTpDk_jZDpv5AbfmZYps3s9GcW58Bnsd240rI"
+          }
+        ],
+        "name": "usage"
+      },
+      {
+        "keys": [
+          {
+            "generation": 1,
+            "public": "BEGaamRt24F91rCXhhGoJqrg0hN5JGv9RHOpKJRQKzNIMyVEzxEC9YRUXJ-xlUwv1RPG0HLz3uHi2x1sgbCSFLI"
+          }
+        ],
+        "name": "future-collection"
+      }
+    ],
+    "devices": [
+      {
+        "agreement": "BHQd1b2oF9leRiZTcyDl1VF5mDAosvgsmdUAxe6GJOPEB3C0apw4X9xWc4NVSIexVI7rkSw1ulynGZX_Is1EgdM",
+        "grants": {
+          "device": "rw",
+          "future-collection": "rw",
+          "usage": "rw"
+        },
+        "id": "10000000-0000-4000-8000-000000000001",
+        "kind": "full",
+        "signing": "BD7RE7eIO0xZBjg3nbDCHNoWdC7QJVBIv0MzkdN0vCHRkJkgmszEyKIkyEOvpPTGigkNBNpemIna4vju_OgqN0A",
+        "status": "active"
+      },
+      {
+        "agreement": "BMDdJBpQ1I-Z_MehhqbUTgdj7JBHjh3vjjb1xOlQ1nr7goZzLqllSLhBp83G6sBi2Np45XzgPqLWDLzRa9jK7Gw",
+        "grants": {
+          "device": "rw",
+          "future-collection": "rw",
+          "usage": "rw"
+        },
+        "id": "10000000-0000-4000-8000-000000000002",
+        "kind": "full",
+        "signing": "BDJQ_PaGY3x7LkrIbrRzvKU6WCE59CsVI_12Nk5nOZ6DQufDQmZ9NZOXswkNHX64jIl808M7VmqCFd4koHHUjAk",
+        "status": "active"
+      },
+      {
+        "agreement": "BGeAxfxwJ14scGGg54d7sXTereuYhwJ_P6g2VBWLp_UMPLqMNLw10g6B9zCsHHvW1mGpQvkMapylXFEvnkoAEmY",
+        "grants": {
+          "device": "w",
+          "future-collection": "w",
+          "usage": "w"
+        },
+        "id": "10000000-0000-4000-8000-000000000003",
+        "kind": "source",
+        "signing": "BGemvsJA3uBlHPJY0ubP6KpgZ8XD1BdaWTp95pSZXS-i3mkrcCLRMVhsJJtJRk1EmRVCx-4gmspsScJM4UQf7tU",
+        "status": "active"
+      }
+    ],
+    "previous": "kfleUTLFkBp7-swDWDuDRX7khqjqk_NNZQn1H9BIJLY",
+    "recovery": {
+      "agreement": "BOad1X9tEQv1Ab7gT17erKvb9SlWgWf2vM95-sYE-mG6r_xDCPQe6vXd2M9pmRvsI3io4K0YjyuBFdLElaRBVzo",
+      "signing": "BM3wHXo8T0jy8MPwj5aZGtdCqQmZlX4zVgAr8e8GoeZB6MtaH_HWE3td71JhEH-Py8Qs59ERDDYPak7CO6TiIXw"
+    },
+    "signature": "YlPi4O0H2iPWqu_8cEQnF-Pk4ef1jloPuk8EMxZyDS9caVYFnMwokGYXBSChb5y2OyySdoPf6rRKapIx0CzWeA",
+    "signer": "10000000-0000-4000-8000-000000000002",
+    "v": 2,
+    "version": 4,
+    "workspace": "00000000-0000-4000-8000-000000000001"
+  },
+  "strict": {
+    "objects": {
+      "head": {
+        "base": 0,
+        "collection": "future-collection",
+        "complete": true,
+        "count": 1,
+        "digest": "I94OnOlvEA_90oQcV6H3aZsc70T8CFrAJy3yOxavLQc",
+        "future_wire_field": 1,
+        "head": 1,
+        "owner": "10000000-0000-4000-8000-000000000001",
+        "previous": null,
+        "roster": 1,
+        "roster_hash": "E0o8gJePM7iaWiTLUL9OU6K9kiTC-VOzp4HpNBqwF5I",
+        "signature": "4ARWKuQj45YJjRNh-9l1am0NSpq198e44Te0cvbDCloN1Sswjqis98xayp1dtkK4l8MZZXpjSTWnDGPac_gkFA",
+        "v": 2,
+        "workspace": "00000000-0000-4000-8000-000000000001"
+      },
+      "keypacket": {
+        "collection": "device",
+        "future_wire_field": 1,
+        "generation": 1,
+        "recipient": "10000000-0000-4000-8000-000000000001",
+        "sealed": {
+          "ciphertext": "Diy3cApMVXK29U2HnQvsYvZ8u1-PQr4o7Mv7mfSKhmOjomqwUC9IXM2kF-KhJiEm",
+          "ephemeral": "BN51F8wrw3zkBgMQh-Z6gWpOyxCtTjiqVTRQxW-qVFtFxOI40_ClqMzbctbZgM0k9C1zOE8cmoFQ9KONFdbiou8",
+          "nonce": "AAAAAAAAAAAAAAC3"
+        },
+        "v": 2,
+        "workspace": "00000000-0000-4000-8000-000000000001"
+      },
+      "record": {
+        "ciphertext": "TwHRngXzgNQvWU4pzSDcgE-1aeXdHe09GxcoDfua0Or8zboRyGMflNQZKz0QCpWO4aHntcGu51kRg1fS",
+        "collection": "future-collection",
+        "deleted": false,
+        "ephemeral": "BAW6ehm50JFIX-zUASsNoxlbhwrIn15vK-x0RmSJpRhaMODStegsGJbkZ4I-JOPUjnYGIgvJBa4AFUPIjgHeOk4",
+        "future_wire_field": 1,
+        "generation": 1,
+        "head": 1,
+        "key": "Fj6chmgZZlECbMnhttVVhsKri2PaNEgm1O2rfrHbLGA",
+        "nonce": "AAAAAAAAAAAAAACv",
+        "owner": "10000000-0000-4000-8000-000000000001",
+        "v": 2,
+        "workspace": "00000000-0000-4000-8000-000000000001"
+      },
+      "roster": {
+        "collections": [
+          {
+            "keys": [
+              {
+                "generation": 1,
+                "public": "BECfjaIa6iNqX1oZBNAxDBxhkqZ9DaCJNjGYaaitCDijcNz3sc8AjlcOJucr071A9z6ZoOwWKmeT4WPSxyoej1o"
+              }
+            ],
+            "name": "device"
+          },
+          {
+            "keys": [
+              {
+                "generation": 1,
+                "public": "BDAdnlAtx-BdqF2gJqeumqD6ydt9UqlbPj4_mqChtFuLZVG29rMGEiPg0jwCawF9cimNmuRoh8ph1Y22rqF-4mc"
+              }
+            ],
+            "name": "usage"
+          },
+          {
+            "keys": [
+              {
+                "generation": 1,
+                "public": "BEGaamRt24F91rCXhhGoJqrg0hN5JGv9RHOpKJRQKzNIMyVEzxEC9YRUXJ-xlUwv1RPG0HLz3uHi2x1sgbCSFLI"
+              }
+            ],
+            "name": "future-collection"
+          }
+        ],
+        "devices": [
+          {
+            "agreement": "BHQd1b2oF9leRiZTcyDl1VF5mDAosvgsmdUAxe6GJOPEB3C0apw4X9xWc4NVSIexVI7rkSw1ulynGZX_Is1EgdM",
+            "grants": {
+              "device": "rw",
+              "future-collection": "rw",
+              "usage": "rw"
+            },
+            "id": "10000000-0000-4000-8000-000000000001",
+            "kind": "full",
+            "signing": "BD7RE7eIO0xZBjg3nbDCHNoWdC7QJVBIv0MzkdN0vCHRkJkgmszEyKIkyEOvpPTGigkNBNpemIna4vju_OgqN0A",
+            "status": "active"
+          }
+        ],
+        "future_wire_field": 1,
+        "previous": null,
+        "recovery": {
+          "agreement": "BOad1X9tEQv1Ab7gT17erKvb9SlWgWf2vM95-sYE-mG6r_xDCPQe6vXd2M9pmRvsI3io4K0YjyuBFdLElaRBVzo",
+          "signing": "BM3wHXo8T0jy8MPwj5aZGtdCqQmZlX4zVgAr8e8GoeZB6MtaH_HWE3td71JhEH-Py8Qs59ERDDYPak7CO6TiIXw"
+        },
+        "recovery_signature": "Z_VpCKHSGdjgKnGc0kc4bUszTjPq6QiAVCAmcc4bqQ42ikGxoV8B1a8_jjm4s63r5j1pWl8A9EcXBhrJwY9duA",
+        "signature": "mfiI_xErP11gM8YRT3Iy1vN5mHEx1e0pfz-xwfwqq_YrBQwe7chIRACnk3_n0aLRzVO7Wics25KW7wiZdB-_bA",
+        "signer": "10000000-0000-4000-8000-000000000001",
+        "v": 2,
+        "version": 1,
+        "workspace": "00000000-0000-4000-8000-000000000001"
+      }
+    },
+    "reason": "unknown_field"
+  }
+}

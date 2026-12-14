@@ -20,7 +20,7 @@ public actor ChatGPTChatHistoryStore {
     public func save(_ value: Cache, identity: String) {
         var all = (try? VibeBarLocalStore.readJSON([String: Cache].self, from: url)) ?? [:]
         all[identity] = value
-        try? VibeBarLocalStore.writeJSON(all, to: url)
+        try? VibeBarLocalStore.writeJSON(all, to: url, base: url.deletingLastPathComponent())
     }
 }
 

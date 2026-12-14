@@ -20,6 +20,53 @@ final class AppEnvironment: ObservableObject {
     /// cannot be opened — every reader treats that as "no history", so a
     /// broken ledger costs the usage page, not the app.
     let usageLedger: UsageEventLedger?
+    private(set) lazy var deviceSync: DeviceSyncModel = {
+        let preferences = settingsStore.settings.deviceSync
+        if DemoMode.isEnabled {
+            let members = deviceSyncDemo?.status.details ?? []
+            if let ledger = usageLedger, let local = members.first(where: \.isLocal)?.id {
+                let peers = Set(members.map(\.id)).subtracting([local])
+                Task { try? await ledger.attachDemoDevices(local: local, peers: peers) }
+            }
+            return DeviceSyncModel(engine: nil, usage: nil,
+                presentation: deviceSyncDemo ?? .init(preferences: preferences),
+                overview: DeviceSyncDemo.overviewPreview ?? { _ in .init(total: .empty, byDevice: [:]) },
+                libraryPreview: DeviceSyncDemo.libraryPreview,
+                previewTranscript: DeviceSyncDemo.transcriptPreview,
+                previewSessions: DeviceSyncDemo.sessionPreview)
+        }
+        let engine = DeviceSyncEngine()
+        let usage = usageLedger.map { DeviceSyncUsageService(ledger: $0, engine: engine, requiresCostAuthority: true) }
+        let library = DeviceSyncLibraryService(engine: engine, skills: skillsService,
+            ensureCollections: { _ in try await engine.ensureCurrentCollections() })
+        return DeviceSyncModel(engine: engine, usage: usage, library: library, presentation: .init(preferences: preferences),
+            quota: DeviceSyncQuotaService(engine: engine),
+            sessions: DeviceSyncSessionService(engine: engine, ledger: usageLedger),
+            transcripts: DeviceSyncTranscriptService(engine: engine),
+            localSessionIndex: { [weak self] in
+                guard let index = self?.sessionIndexStorage else { return (nil, 0) }
+                return (index.store, index.refreshes?.state.generation ?? 0)
+            },
+            overview: { [weak self] tools in
+                self?.deviceSyncOverview(tools: tools) ?? .init(total: .empty, byDevice: [:])
+            },
+            localQuota: { [weak self] in
+                guard let self else { return [] }
+                return self.accountStore.accounts.map {
+                    self.quotaService.localQuotaForSync($0)
+                }
+            },
+            localCost: { [weak self] in self?.costService.deviceSyncLocalCost() },
+            selectedProbes: { [weak self] in self?.settingsStore.settings.remoteCostIncludedMachineIDs ?? [] },
+            writePreferences: { [weak self] preferences in self?.settingsStore.settings.deviceSync = preferences },
+            usageChanged: { [weak self] in
+                guard let self else { return }
+                scheduleRemoteCostAggregation(machineIDs: settingsStore.settings.remoteCostIncludedMachineIDs)
+            },
+            forecastActivityChanged: { [weak self] activity in self?.quotaService.applyDeviceSyncActivity(activity) })
+    }()
+    private let deviceSyncDemo: DeviceSyncPresentation?
+
     /// Local MCP server. Built here so its lifetime matches the app's; the
     /// socket itself exists only while `AppSettings.mcpServer.enabled` is on.
     private(set) var mcp: MCPController!
@@ -100,6 +147,7 @@ final class AppEnvironment: ObservableObject {
     var presentPopoverHandler: (() -> Void)?
     private var einkWakeObserver: NSObjectProtocol?
     private var workbenchServicesStorage: WorkbenchServices?
+    private let sessionIndexOpener = SharedSessionIndex.StoreOpener()
     private var sessionIndexStorage: SharedSessionIndex?
     private var sessionIndexPreparation: Task<SessionIndexReparse.Outcome?, Never>?
     private var sessionIndexMaintenance: Task<Void, Never>?
@@ -128,7 +176,8 @@ final class AppEnvironment: ObservableObject {
     /// change made outside Vibe Bar still shows up on the next manual refresh.
     private static let webCookiePresenceTTL: TimeInterval = 5
 
-    init() {
+    init(deviceSyncDemo: DeviceSyncPresentation? = nil) {
+        self.deviceSyncDemo = deviceSyncDemo
         let settings = SettingsStore()
         let isDemo = DemoMode.isEnabled
         self.updateController = AppUpdateController(
@@ -192,7 +241,7 @@ final class AppEnvironment: ObservableObject {
         // Cached published state only — this runs after every successful quota
         // refresh and must never trigger a cost scan.
         service.activityContextProvider = { [weak costService] tool in
-            guard let snapshot = costService?.snapshot(for: tool) else { return .empty }
+            guard let snapshot = costService?.quotaActivitySnapshot(for: tool) else { return .empty }
             return QuotaActivityContext(
                 heatmap: snapshot.heatmap,
                 dailyActivity: snapshot.dailyHistory
@@ -298,7 +347,7 @@ final class AppEnvironment: ObservableObject {
             // polled automatically there, still refreshed when a caller names
             // `cursor` (`XSubscriptionPolicy`).
             automaticAccountFilter: { [weak accounts, weak service] candidates in
-                let grokQuota = accounts?.accounts(for: .grok).first.flatMap { service?.cachedQuota(for: $0.id) }
+                let grokQuota = accounts?.accounts(for: .grok).first.flatMap { service?.localCachedQuota(for: $0.id) }
                 return XSubscriptionPolicy.automaticallyPolledAccounts(candidates, grok: grokQuota)
             },
             intervalProvider: { [weak settings] in
@@ -528,6 +577,10 @@ final class AppEnvironment: ObservableObject {
             .sink { modelBox.value = $0 }
             .store(in: &cancellables)
 
+        // The Remote service uses a read-only ledger and skips credentials
+        // and Relay requests in demo mode.
+        remoteProbeService.start()
+
         // Demo mode stops here. Everything below either leaves the demo home
         // (provider, status, pricing and Relay refreshes; Keychain and browser
         // cookie imports) or would overwrite the snapshot the home shipped
@@ -536,7 +589,23 @@ final class AppEnvironment: ObservableObject {
 
         scheduler.start()
         serviceStatus.start()
-        remoteProbeService.start()
+        settings.$settings
+            .removeDuplicates {
+                $0.deviceSync == $1.deviceSync &&
+                    $0.costData.privacyModeEnabled == $1.costData.privacyModeEnabled &&
+                    $0.remoteCostIncludedMachineIDs == $1.remoteCostIncludedMachineIDs
+            }
+            .sink { [weak self] current in
+                guard let self else { return }
+                deviceSync.apply(preferences: current.deviceSync, privacyMode: current.costData.privacyModeEnabled)
+                deviceSync.requestRefresh()
+            }
+            .store(in: &cancellables)
+        deviceSync.$presentation.map(\.quota)
+            .removeDuplicates()
+            .sink { [weak service] in service?.applyDeviceSyncQuota($0) }
+            .store(in: &cancellables)
+        deviceSync.startWhenConfigured()
         eink.start()
         skillUpdateCheckDriver = SkillUpdateCheckDriver(service: skillsService, settings: settings)
         syncCompanionSkillsAfterLaunch()
@@ -683,16 +752,36 @@ final class AppEnvironment: ObservableObject {
         }
     }
 
+    /// Another device's reading of this account when it is newer than this
+    /// Mac's own; `nil` otherwise and outside a group.
+    func syncedQuota(accountID: String?) -> DeviceSyncQuotaSnapshot? {
+        guard let accountID else { return nil }
+        return deviceSync.presentation.quota.newerRemote(
+            accountID: accountID, localFetchedAt: quotaService.cachedQuota(for: accountID)?.queriedAt)
+    }
+
+    func deviceSyncOverview(tools: [ToolType]) -> DeviceSyncCostOverview {
+        costService.deviceSyncOverview(tools: tools, localDeviceID: deviceSync.presentation.status.details.first(where: \.isLocal)?.id)
+    }
+
     private func scheduleRemoteCostAggregation(machineIDs: Set<String>) {
         remoteCostAggregationGeneration &+= 1
         let generation = remoteCostAggregationGeneration
         Task { @MainActor [weak self] in
             guard let self else { return }
+            // Resolve both lanes for the same Probe selection, then publish
+            // them together so a newly selected Probe cannot race its mirror.
+            // A sync database that cannot be read costs its own devices, not
+            // the Probes.
+            let synced = (try? await deviceSync.costContribution(excludingMirrorsOf: machineIDs)) ?? .empty
             let snapshots = await remoteProbeService.costSnapshots(
-                includingMachineIDs: machineIDs
+                includingMachineIDs: machineIDs,
+                replacements: synced.replacements
             )
             guard generation == remoteCostAggregationGeneration else { return }
-            costService.setRemoteSnapshots(snapshots)
+            costService.setRemoteSnapshots(snapshots, synced: synced.snapshots,
+                excluding: deviceSync.presentation.preferences.excludedCostDevices, publishedTotal: synced.publishedTotal,
+                publishedTokenDays: synced.publishedTokenDays)
         }
     }
 
@@ -746,13 +835,13 @@ final class AppEnvironment: ObservableObject {
             allTimeCostSnapshots: { [weak self] in
                 await MainActor.run {
                     guard let self else { return [] }
-                    return ToolType.allCases.compactMap { self.costService.snapshot(for: $0) }
+                    return ToolType.allCases.compactMap { self.costService.quotaActivitySnapshot(for: $0) }
                 }
             },
             forecastLookup: { [weak self] tool, bucket in
                 await MainActor.run {
                     guard let self, let account = self.account(for: tool) else { return nil }
-                    let snapshot = self.costService.snapshot(for: tool)
+                    let snapshot = self.costService.quotaActivitySnapshot(for: tool)
                     return self.quotaService.paceForecast(
                         accountId: account.id,
                         bucket: bucket,
@@ -1078,7 +1167,8 @@ final class AppEnvironment: ObservableObject {
             settingsStore: settingsStore,
             skillsService: skillsService,
             sessionIndex: { [unowned self] in self.sessionIndex },
-            insights: sessionInsights
+            insights: sessionInsights,
+            deviceSync: deviceSync
         )
         workbenchServicesStorage = services
         return services
@@ -1091,36 +1181,53 @@ final class AppEnvironment: ObservableObject {
         workbenchServicesStorage?.stopBackgroundWork()
     }
 
-    /// The app's single session-index connection, opened on the first use —
-    /// which is either the Workbench's Sessions page or an agent's
-    /// `sessions.*` MCP call, whichever comes first. A menu-bar-only session
-    /// never opens the SQLite file at all.
+    /// The app's single session-index connection. The first consumer
+    /// opens it on demand if it arrives before delayed launch discovery.
     var sessionIndex: SharedSessionIndex {
         if let sessionIndexStorage { return sessionIndexStorage }
-        let index = SharedSessionIndex(settingsStore: settingsStore, startupPreparation: sessionIndexPreparation)
+        prepareSessionIndexIfNeeded()
+        let index = SharedSessionIndex(
+            settingsStore: settingsStore,
+            store: sessionIndexOpener.open(),
+            startupPreparation: sessionIndexPreparation
+        )
         sessionIndexStorage = index
         return index
     }
 
-    func startSessionIndexMaintenance() {
-        // A parser upgrade drops stale cursors before any scheduled or
-        // foreground scan. An unchanged parser leaves the index unopened.
-        let preparation = Task.detached(priority: .utility) {
+    private func prepareSessionIndexIfNeeded() {
+        guard !DemoMode.isEnabled, sessionIndexPreparation == nil else { return }
+        // Drop stale parser cursors before any pass reads them.
+        sessionIndexPreparation = Task.detached(priority: .utility) {
             await SessionIndexReparse.runIfNeededBehindGate()
         }
-        sessionIndexPreparation = preparation
+    }
+
+    func startSessionIndexMaintenance() {
+        guard !DemoMode.isEnabled, sessionIndexMaintenance == nil else { return }
+        prepareSessionIndexIfNeeded()
+        let opener = sessionIndexOpener
+        let preparation = sessionIndexPreparation
         sessionIndexMaintenance = Task(priority: .utility) { [weak self] in
-            if let outcome = await preparation.value, outcome.cursorsDropped > 0, !Task.isCancelled {
+            // Let launch and the first popover settle before opening the index.
+            let clock = SuspendingClock()
+            let maintenanceDeadline = clock.now.advanced(by: .seconds(60))
+            do { try await clock.sleep(for: .seconds(5)) }
+            catch { return }
+            let outcome = await preparation?.value
+            guard !Task.isCancelled else { return }
+            _ = await Task.detached(priority: .utility) { opener.open() }.value
+            guard !Task.isCancelled else { return }
+            self?.sessionIndex.refreshes?.enableAppDiscovery()
+            if let outcome, outcome.cursorsDropped > 0 {
                 await self?.sessionIndex.refreshes?.refreshAfterPreparation()
             }
-            do { try await SuspendingClock().sleep(for: .seconds(60)) }
+
+            do { try await clock.sleep(until: maintenanceDeadline) }
             catch { return }
             // Bring an existing index's Claude titles in line with the
-            // desktop app once per launch. The after-refresh sync never runs
-            // for an install only ever read through MCP; this is a title
-            // rewrite only — no refresh, no re-parse — and a no-op without
-            // an index. Off the main actor, at utility priority, in the same
-            // idle slot as the compactor and before it.
+            // desktop app once per launch, even if a background pass has
+            // not run yet. Use the same off-main utility slot as compaction.
             _ = await Task.detached(priority: .utility) {
                 await ClaudeTitleSync.runAtLaunch()
             }.value
@@ -1634,7 +1741,7 @@ extension AppEnvironment {
         let accounts = XSubscriptionPolicy.presentedAccounts(accountStore.accounts, grok: grokQuotaForXSubscription)
         let countsByTool = Dictionary(grouping: accounts, by: \.tool).mapValues(\.count)
         let snapshots: [QuotaAlertSnapshot] = accounts.compactMap { account in
-            guard let quota = quotaService.cachedQuota(for: account.id) else { return nil }
+            guard let quota = quotaService.localCachedQuota(for: account.id) else { return nil }
             let label: String? = (countsByTool[account.tool] ?? 0) > 1
                 ? account.email.map(EmailMasker.mask)
                 : nil
@@ -1645,7 +1752,7 @@ extension AppEnvironment {
                 buckets: quota.buckets,
                 resetCredits: quota.resetCredits,
                 balanceUSD: quota.providerExtras?.creditsRemainingUSD ?? quota.ollamaCredits?.balanceUSD,
-                queriedAt: quotaService.lastUpdatedByAccount[account.id] ?? quota.queriedAt,
+                queriedAt: quota.queriedAt,
                 isRetainedAfterFailure: quotaService.lastErrorByAccount[account.id] != nil
             )
         }
@@ -1687,7 +1794,7 @@ extension AppEnvironment {
         var cache: [SubscriptionHistoryKey: CapacityUsageEntry] = [:]
         var nextProducts: [QuotaProductUsageKey: QuotaProductLocalUsage] = [:]
         var productCache: [QuotaProductUsageKey: CapacityUsageEntry] = [:]
-        let quotas = accountStore.accounts.compactMap { quotaService.cachedQuota(for: $0.id) }
+        let quotas = accountStore.accounts.compactMap { quotaService.localCachedQuota(for: $0.id) }
         for quota in quotas {
             for bucket in quota.buckets {
                 let products = QuotaProductHarnessTable.matches(tool: quota.tool, bucket: bucket)

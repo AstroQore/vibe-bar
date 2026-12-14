@@ -487,6 +487,24 @@ public actor CostHistoryStore {
         )
     }
 
+    struct SyncDay: Equatable, Sendable {
+        let tool: ToolType
+        let day: String
+        let tokens: Int64
+        let micros: Int64
+    }
+
+    func syncDays(before day: String) -> [SyncDay] {
+        load().entries.compactMap { entry in
+            guard entry.date < day, let tool = ToolType(rawValue: entry.tool), tool != .cursor,
+                  let harness = Harness.defaultHarness(for: tool), harness != .grokBot, harness != .cursor,
+                  let micros = Int64(exactly: (entry.costUSD * 1_000_000).rounded()),
+                  (0...10_000_000_000_000).contains(micros), entry.totalTokens >= 0,
+                  entry.totalTokens <= 10_000_000_000_000, entry.totalTokens > 0 || micros > 0 else { return nil }
+            return SyncDay(tool: tool, day: entry.date, tokens: Int64(entry.totalTokens), micros: micros)
+        }
+    }
+
     public func history(
         for tool: ToolType,
         days dayCount: Int? = nil,

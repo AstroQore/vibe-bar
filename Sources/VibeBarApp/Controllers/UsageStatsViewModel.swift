@@ -106,7 +106,7 @@ final class UsageStatsViewModel {
     var harnessOptions: [Harness] { snapshot.options.harnesses.map(\.harness) }
 
     var hasActiveFilters: Bool {
-        selectedHarnesses != nil || selectedModel != nil || selectedProject != nil
+        selectedHarnesses != nil || selectedModel != nil || selectedProject != nil || selectedDevices != .all
     }
 
     // MARK: Dependencies
@@ -287,6 +287,8 @@ final class UsageStatsViewModel {
         selectedHarnesses = nil
         selectedModel = nil
         selectedProject = nil
+        selectedDevices = .all
+        updateDeviceNames()
         reload()
     }
 
@@ -652,6 +654,31 @@ final class UsageStatsViewModel {
 
     // MARK: Queries
 
+    private(set) var selectedDevices: UsageDeviceSelection = .all
+    private(set) var deviceFilter = UsageDeviceFilter()
+    /// Names for the request log's rows, by device id; empty while one
+    /// device is in view.
+    private(set) var requestDeviceNames: [String: String] = [:]
+
+    func selectDevices(_ selection: UsageDeviceSelection) {
+        guard selectedDevices != selection else { return }
+        selectedDevices = selection
+        updateDeviceNames()
+        reload()
+    }
+
+    func setDevices(_ devices: [DeviceSyncDevice]) {
+        guard deviceFilter.devices != devices else { return }
+        deviceFilter = UsageDeviceFilter(devices: devices)
+        updateDeviceNames()
+        selectDevices(deviceFilter.valid(selectedDevices))
+    }
+
+    private func updateDeviceNames() {
+        let names = deviceFilter.rowNames(in: selectedDevices)
+        if names != requestDeviceNames { requestDeviceNames = names }
+    }
+
     private func reload(silently: Bool = false) {
         generation &+= 1
         let generation = self.generation
@@ -663,12 +690,13 @@ final class UsageStatsViewModel {
         let model = selectedModel
         let project = selectedProject
         let custom = customRange
+        let devices = selectedDevices
         let started = ContinuousClock.now
         reloadTask = Task { [weak self] in
             let now = Date()
-            let interval = await aggregator.interval(for: range, harnesses: nil, custom: custom, now: now)
+            let interval = await aggregator.interval(for: range, harnesses: nil, custom: custom, devices: devices, now: now)
             let query = UsageDashboardQuery(
-                range: range, interval: interval, harnesses: harnesses, model: model, project: project
+                range: range, interval: interval, harnesses: harnesses, model: model, project: project, devices: devices
             )
             let next = await aggregator.snapshot(query, now: now)
             guard let self, !Task.isCancelled, generation == self.generation else { return }
@@ -741,11 +769,12 @@ final class UsageStatsViewModel {
     private func warmOtherRanges(model: String?, project: String?) async {
         let aggregator = self.aggregator
         let current = range
+        let devices = selectedDevices
         let now = Date()
         var queries: [UsageDashboardQuery] = []
         for other in UsageDashboardRange.presets where other != current {
-            let interval = await aggregator.interval(for: other, harnesses: nil, now: now)
-            queries.append(UsageDashboardQuery(range: other, interval: interval, model: model, project: project))
+            let interval = await aggregator.interval(for: other, harnesses: nil, devices: devices, now: now)
+            queries.append(UsageDashboardQuery(range: other, interval: interval, model: model, project: project, devices: devices))
         }
         await aggregator.warm(queries)
     }

@@ -170,7 +170,7 @@ struct ResetsPage: View {
         bucket: QuotaBucket,
         now: Date
     ) -> QuotaPaceForecast? {
-        let snapshot = environment.costService.snapshot(for: tool)
+        let snapshot = environment.costService.quotaActivitySnapshot(for: tool)
         return quotaService.paceForecast(
             accountId: accountId,
             bucket: bucket,

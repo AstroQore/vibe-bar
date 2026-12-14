@@ -65,7 +65,8 @@ struct RemoteCostSnapshotBuilder {
         model: String?,
         tokens: Int,
         costUSD: Double,
-        requestCount: Int
+        requestCount: Int,
+        dailyOnly: Bool = false
     ) {
         guard date <= now else { return }
         let model = model?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
@@ -99,7 +100,7 @@ struct RemoteCostSnapshotBuilder {
 
         let weekday = calendar.component(.weekday, from: date) - 1
         let hour = calendar.component(.hour, from: date)
-        if heatmap.indices.contains(weekday), heatmap[weekday].indices.contains(hour) {
+        if !dailyOnly, heatmap.indices.contains(weekday), heatmap[weekday].indices.contains(hour) {
             heatmap[weekday][hour] = saturatedAdd(heatmap[weekday][hour], tokens)
         }
 
@@ -111,7 +112,7 @@ struct RemoteCostSnapshotBuilder {
         accumulate(model: model, cost: costUSD, tokens: tokens, in: &dayModels)
         byDayModel[day] = dayModels
 
-        if date >= hourlyCutoff, day <= startOfToday,
+        if !dailyOnly, date >= hourlyCutoff, day <= startOfToday,
            let hourStart = calendar.dateInterval(of: .hour, for: date)?.start {
             var hourValue = byHour[hourStart] ?? (0, 0)
             hourValue.cost += costUSD

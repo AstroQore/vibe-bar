@@ -116,7 +116,7 @@ enum PageModuleCatalog {
         // `remoteConfigured` cannot change this list: Remote machines has no
         // `layoutPageID`, so the `compactMap` drops it either way. Passing
         // false keeps the editor from depending on a service it never reads.
-        OverviewPage.visiblePages(settings: settings, remoteConfigured: false).compactMap { page in
+        OverviewPage.visiblePages(settings: settings, hasDevices: false).compactMap { page in
             guard let id = page.layoutPageID else { return nil }
             return (id, page.label)
         }
@@ -593,9 +593,11 @@ enum PageModuleCatalog {
             accountId = environment.account(for: tool)?.id
             buckets = environment.quota(for: tool)?.buckets ?? []
         }
+        // A newer reading another device made of the same account wins the
+        // card's figures; the card says where they came from.
         let modules = QuotaGroupModuleBuilder.modules(
             pageTool: tool,
-            buckets: buckets,
+            buckets: DeviceSyncQuotaOverlay.buckets(buckets, remote: environment.syncedQuota(accountID: accountId)),
             primaryAccountId: accountId,
             additionalQuotaSeries: additional
         )

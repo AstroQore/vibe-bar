@@ -25,6 +25,105 @@ final class SessionIndexRefreshCoordinatorTests: XCTestCase {
         func set(_ value: Bool) { lock.withLock { allowed = value } }
     }
 
+    func testAppDiscoveryStartsOnceWithoutSubscribersAndStopsAtQuit() async {
+        let discovered = expectation(description: "launch discovery ran")
+        discovered.assertForOverFulfill = true
+        let stopped = expectation(description: "no discovery after quit")
+        stopped.isInverted = true
+        let passes = Passes([.init(changed: true, hasMore: true)])
+        let coordinator = SessionIndexRefreshCoordinator(
+            gate: SessionIndexMaintenanceGate(), backgroundAllowed: { true }
+        ) { pass, _ in
+            if await passes.observed.count > 0 { stopped.fulfill() }
+            return await passes.run(pass)
+        }
+        defer { coordinator.stop() }
+        let subscription = coordinator.$state.map(\.generation).removeDuplicates().sink {
+            if $0 == 1 { discovered.fulfill() }
+        }
+        defer { subscription.cancel() }
+
+        coordinator.enableAppDiscovery()
+        coordinator.enableAppDiscovery()
+        await fulfillment(of: [discovered], timeout: 5)
+        XCTAssertEqual(coordinator.state.generation, 1)
+        coordinator.stop()
+        coordinator.enableAppDiscovery()
+        await fulfillment(of: [stopped], timeout: 2.5)
+
+        let observed = await passes.observed
+        XCTAssertEqual(observed, [.discovery])
+    }
+
+    func testAppDiscoveryUsesOneLoopWhilePowerPolicyPausesIt() async throws {
+        let checkedPower = expectation(description: "scheduled power check")
+        checkedPower.assertForOverFulfill = true
+        let read = expectation(description: "no index work without visible pages under power pressure")
+        read.isInverted = true
+        let coordinator = SessionIndexRefreshCoordinator(
+            gate: SessionIndexMaintenanceGate(),
+            backgroundAllowed: {
+                checkedPower.fulfill()
+                return false
+            },
+            hasCachedRows: {
+                read.fulfill()
+                return false
+            }
+        ) { _, _ in
+            read.fulfill()
+            return nil
+        }
+        defer { coordinator.stop() }
+
+        coordinator.enableAppDiscovery()
+        // A second timer would check the policy on its separately timed wake.
+        try await Task.sleep(for: .milliseconds(600))
+        coordinator.enableAppDiscovery()
+        await fulfillment(of: [checkedPower], timeout: 5)
+        await fulfillment(of: [read], timeout: 1.2)
+    }
+
+    func testPowerPolicyPausesForLowPowerAndSeriousOrCriticalThermals() async {
+        let allows = SessionIndexRefreshCoordinator.allowsBackgroundWork
+        XCTAssertTrue(allows(false, .nominal))
+        XCTAssertTrue(allows(false, .fair))
+        XCTAssertFalse(allows(true, .nominal))
+        XCTAssertFalse(allows(false, .serious))
+        XCTAssertFalse(allows(false, .critical))
+    }
+
+    func testAppDiscoveryDoesNotStartInDemoMode() async {
+        let wake = expectation(description: "no scheduled power check in demo mode")
+        wake.isInverted = true
+        let coordinator = SessionIndexRefreshCoordinator(backgroundAllowed: {
+            wake.fulfill()
+            return true
+        }) { _, _ in nil }
+        defer { coordinator.stop() }
+
+        coordinator.enableAppDiscovery(isDemo: true)
+        await fulfillment(of: [wake], timeout: 2.5)
+    }
+
+    /// The demo home ships session files, not an index: a page on screen is
+    /// what builds it.
+    func testVisiblePageStillIndexesAfterDemoSkippedAppDiscovery() async {
+        let ran = expectation(description: "visible page indexed")
+        ran.assertForOverFulfill = false
+        let coordinator = SessionIndexRefreshCoordinator(
+            gate: SessionIndexMaintenanceGate(), backgroundAllowed: { true }
+        ) { _, _ in
+            ran.fulfill()
+            return .init(changed: true)
+        }
+        defer { coordinator.stop() }
+
+        coordinator.enableAppDiscovery(isDemo: true)
+        coordinator.setVisible(.sessions, true)
+        await fulfillment(of: [ran], timeout: 5)
+    }
+
     func testTwoPagesAndColdMCPShareOneRefreshAfterAWaiterLeaves() async throws {
         let gate = SessionIndexMaintenanceGate()
         let passes = Passes([.init(changed: true, completedDiscovery: true)])

@@ -12,20 +12,26 @@ extension SkillCopy.Location {
     }
 }
 
+enum SkillDateText {
+    /// "3 days ago" for the last week, "Sep 2, 2026" beyond it — a relative
+    /// phrase stops meaning much past a few days. Formatted on demand, so it
+    /// follows a language change.
+    static func recent(_ date: Date) -> String {
+        let now = Date()
+        return now.timeIntervalSince(date) < 7 * 86_400
+            ? AppLocale.relativeDateTimeFormatter(unitsStyle: .full)
+                .localizedString(for: date, relativeTo: now)
+            : AppLocale.string(date, template: "yMMMd")
+    }
+}
+
 extension SkillVersion {
-    /// "Changed 3 days ago" for the last week, "Changed Sep 2, 2026" beyond
-    /// it — a relative phrase stops meaning much past a few days. Formatted
-    /// on demand, so it follows a language change; a backup's title already
-    /// carries its date, so it has none.
+    /// "Changed 3 days ago". A backup's title already carries its date, so
+    /// it has none.
     var changedText: String? {
         if case .backup = kind { return nil }
         guard let modifiedAt else { return nil }
-        let now = Date()
-        let date = now.timeIntervalSince(modifiedAt) < 7 * 86_400
-            ? AppLocale.relativeDateTimeFormatter(unitsStyle: .full)
-                .localizedString(for: modifiedAt, relativeTo: now)
-            : AppLocale.string(modifiedAt, template: "yMMMd")
-        return L10n.Workbench.Skills.Copies.changed(date: date)
+        return L10n.Workbench.Skills.Copies.changed(date: SkillDateText.recent(modifiedAt))
     }
 }
 

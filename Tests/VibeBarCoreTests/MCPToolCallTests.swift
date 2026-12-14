@@ -23,6 +23,18 @@ final class MCPToolCallTests: XCTestCase {
         return try MCPTestSupport.structured(response)
     }
 
+    func testUsageDeviceFilterReachesTheLedgerAndPreservesTheOldResponse() async throws {
+        let baseline = try await call("usage.summary")
+        XCTAssertNil(baseline["devices"])
+        let reply = try await call("usage.summary", .object(["devices": .array([.string("local")])]))
+        XCTAssertEqual(reply["totalTokens"], baseline["totalTokens"])
+        XCTAssertEqual(source.lastUsageFilter?.devices, .devices(["local"]))
+        let bad = try MCPTestSupport.decode(await server.handle(line: MCPTestSupport.call(
+            id: 2, tool: "cost.history", arguments: .object(["tool": .string("codex"), "devices": .array([.string("bad")])])
+        )))
+        XCTAssertEqual(bad["error"]?["code"]?.intValue, -32_602)
+    }
+
     // MARK: - quota
 
     func testQuotaGetProjectsBothAxesAndMasksTheEmail() async throws {
@@ -353,6 +365,33 @@ final class MCPToolCallTests: XCTestCase {
         XCTAssertEqual(result["totalCount"]?.intValue, 1)
         XCTAssertEqual(result["sessions"]?.arrayValue?.count, 1)
         XCTAssertEqual(result["hasMore"]?.boolValue, false)
+    }
+
+    func testSessionDeviceFilterSupportsWorkspaceIDsAndLocalWithoutChangingLegacyRows() async throws {
+        let local = try await call("sessions.list", .object(["devices": .string("local")]))
+        XCTAssertEqual(source.lastSessionFilter?.devices, .local)
+        XCTAssertNil(local["sessions"]?.arrayValue?.first?["device"])
+        XCTAssertNil(local["sessions"]?.arrayValue?.first?["location"])
+
+        let peer = "b0000000-0000-4000-8000-000000000000"
+        _ = try await call("sessions.search", .object(["query": .string("test"), "devices": .string(peer)]))
+        XCTAssertEqual(source.lastSessionFilter?.devices, .devices([peer]))
+        _ = try await call("sessions.list", .object(["devices": .string("all")]))
+        XCTAssertEqual(source.lastSessionFilter?.devices, .all)
+    }
+
+    func testRemoteTranscriptTimeoutRemainsStructuredInTextMode() async throws {
+        let device = "b0000000-0000-4000-8000-000000000000"
+        source.remoteTranscriptResult = .requested(peerOffline: true)
+        let result = try await call("sessions.transcript", .object([
+            "id": .string("codex:example:remote/\(device)"), "find": .string("query"), "format": .string("text")
+        ]))
+        XCTAssertEqual(source.lastTranscriptLocator?.deviceID, device)
+        XCTAssertEqual(result["remoteStatus"]?["code"]?.stringValue, "requested")
+        XCTAssertEqual(result["remoteStatus"]?["peerOffline"]?.boolValue, true)
+        XCTAssertEqual(result["remoteStatus"]?["retryAfterSeconds"]?.intValue, 20)
+        XCTAssertEqual(result["session"]?["location"]?.stringValue, "remote")
+        XCTAssertEqual(result["messages"]?.arrayValue, [])
     }
 
     // MARK: - session filters

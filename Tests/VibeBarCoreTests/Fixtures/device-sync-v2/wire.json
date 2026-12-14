@@ -1,0 +1,223 @@
+{
+  "fields": {
+    "hex": "0000000000000002c3a900000008ffffffffffffffff0000000200010000002431303030303030302d303030302d343030302d383030302d303030303030303030303031",
+    "reject": {
+      "reason": "integer_range",
+      "values": [
+        {
+          "u64": "-1"
+        }
+      ]
+    },
+    "values": [
+      "",
+      "é",
+      {
+        "u64": "18446744073709551615"
+      },
+      {
+        "hex": "0001"
+      },
+      "10000000-0000-4000-8000-000000000001"
+    ]
+  },
+  "json": {
+    "hex": "7b2265cc81223a225c75303030305c75303030615c75303030395c75303030645c75303030385c75303030635c75303031665c225c5c2f222c226e6573746564223a7b227369676e6174757265223a2272657461696e6564227d2c227265636f766572795f7369676e6174757265223a2272656d6f766564222c227369676e6174757265223a2272656d6f766564222c227a223a5b747275652c6e756c6c2c393030373139393235343734303939312c2d393030373139393235343734303939315d2c22c3a9223a22e29883222c22ee8080223a22626d70222c22f0908080223a2261737472616c227d",
+    "object": {
+      "é": "\u0000\n\t\r\b\f\u001f\"\\/",
+      "nested": {
+        "signature": "retained"
+      },
+      "recovery_signature": "removed",
+      "signature": "removed",
+      "z": [
+        true,
+        null,
+        9007199254740991,
+        -9007199254740991
+      ],
+      "é": "☃",
+      "": "bmp",
+      "𐀀": "astral"
+    },
+    "reject": [
+      {
+        "hex": "7b2261223a312c2261223a327d",
+        "name": "duplicate",
+        "reason": "duplicate_key"
+      },
+      {
+        "hex": "7b2261223a7b2262223a312c2262223a327d7d",
+        "name": "nested-duplicate",
+        "reason": "duplicate_key"
+      },
+      {
+        "hex": "7b2261223a312c2262223a327d",
+        "name": "unknown",
+        "reason": "unknown_field"
+      },
+      {
+        "hex": "7b2262223a312c2261223a327d",
+        "name": "unsorted",
+        "reason": "noncanonical_json"
+      },
+      {
+        "hex": "7b2261223a20317d",
+        "name": "space",
+        "reason": "noncanonical_json"
+      },
+      {
+        "hex": "7b2261223a312e307d",
+        "name": "float",
+        "reason": "invalid_json_type"
+      },
+      {
+        "hex": "7b2261223a3165307d",
+        "name": "exponent",
+        "reason": "invalid_json_type"
+      },
+      {
+        "hex": "7b2261223a393030373139393235343734303939327d",
+        "name": "overflow",
+        "reason": "integer_range"
+      },
+      {
+        "hex": "7b2261223a2d307d",
+        "name": "negative-zero",
+        "reason": "noncanonical_json"
+      },
+      {
+        "hex": "7b2261223a225c6e227d",
+        "name": "short-control-escape",
+        "reason": "noncanonical_json"
+      },
+      {
+        "hex": "7b2261223a225c7530303041227d",
+        "name": "uppercase-escape",
+        "reason": "noncanonical_json"
+      },
+      {
+        "hex": "7b2261223a225c2f227d",
+        "name": "escaped-slash",
+        "reason": "noncanonical_json"
+      },
+      {
+        "hex": "7b2261223a225c7530306539227d",
+        "name": "escaped-unicode",
+        "reason": "noncanonical_json"
+      },
+      {
+        "hex": "7b2261223a225c7564383030227d",
+        "name": "surrogate",
+        "reason": "invalid_unicode"
+      },
+      {
+        "hex": "7b2261223a22ff227d",
+        "name": "utf8",
+        "reason": "invalid_unicode"
+      },
+      {
+        "hex": "7b2261223a4e614e7d",
+        "name": "constant",
+        "reason": "invalid_json_type"
+      }
+    ],
+    "valid_shape_hex": "7b2261223a317d"
+  },
+  "message": {
+    "hash": "EVR_xYThn-aA6hBpZCBuC0V_inqM81PDfvVAFzMTmyI",
+    "label": "vibebar/v2/check",
+    "m_hex": "766962656261722f76322f636865636b007b2265cc81223a225c75303030305c75303030615c75303030395c75303030645c75303030385c75303030635c75303031665c225c5c2f222c226e6573746564223a7b227369676e6174757265223a2272657461696e6564227d2c227a223a5b747275652c6e756c6c2c393030373139393235343734303939312c2d393030373139393235343734303939315d2c22c3a9223a22e29883222c22ee8080223a22626d70222c22f0908080223a2261737472616c227d",
+    "object": {
+      "é": "\u0000\n\t\r\b\f\u001f\"\\/",
+      "nested": {
+        "signature": "retained"
+      },
+      "recovery_signature": "removed",
+      "signature": "removed",
+      "z": [
+        true,
+        null,
+        9007199254740991,
+        -9007199254740991
+      ],
+      "é": "☃",
+      "": "bmp",
+      "𐀀": "astral"
+    },
+    "reject": {
+      "object": {
+        "é": "\u0000\n\t\r\b\f\u001f\"\\/",
+        "nested": {},
+        "recovery_signature": "removed",
+        "signature": "removed",
+        "z": [
+          true,
+          null,
+          9007199254740991,
+          -9007199254740991
+        ],
+        "é": "☃",
+        "": "bmp",
+        "𐀀": "astral"
+      },
+      "reason": "hash_mismatch"
+    }
+  },
+  "seal": {
+    "aad_hex": "73796e74686574696320616164",
+    "info_hex": "00000011766962656261722f76322f7265636f726400000002c3a900000008000000000000000a",
+    "input": {
+      "ephemeral_scalar_hex": "0000000000000000000000000000000000000000000000000000000000000066",
+      "nonce_hex": "000000000000000000000065"
+    },
+    "plaintext_hex": "73796e74686574696320706c61696e74657874",
+    "recipient_scalar_hex": "0000000000000000000000000000000000000000000000000000000000000009",
+    "reject": {
+      "aad_hex": "77726f6e6720616164",
+      "reason": "authentication_failed"
+    },
+    "sealed": {
+      "ciphertext": "Cgnp8lMD0iSe5c6qktWBSNThT9-0sdvfkJxn9IcDQRARUOA",
+      "ephemeral": "BOC7ThEycvfvhbb7xnno_R8eCNetZNJ5Mu-ixCnwFEuesmDJH4Cau8XPAbfWznprXW4V9RnvsHJGquQXA4aXnNM",
+      "nonce": "AAAAAAAAAAAAAABl"
+    }
+  },
+  "signature": {
+    "input": {
+      "k_hex": "0000000000000000000000000000000000000000000000000000000000000064",
+      "private_scalar_hex": "0000000000000000000000000000000000000000000000000000000000000008"
+    },
+    "label": "vibebar/v2/check",
+    "object": {
+      "é": "\u0000\n\t\r\b\f\u001f\"\\/",
+      "nested": {
+        "signature": "retained"
+      },
+      "signature": "SQoZUx8WjVw6WuYQCDm7LR2SDXjmrqw_fagZZsD3IXAyTbUD9IEPQMbXqt7ximrOI_AYhtN0ygRLk9qTFag-3Q",
+      "z": [
+        true,
+        null,
+        9007199254740991,
+        -9007199254740991
+      ],
+      "é": "☃",
+      "": "bmp",
+      "𐀀": "astral"
+    },
+    "public": "BGLZd52-6bBTQEJ0LTq1TK3B0jiYD86X27TdncHbb7OTrVrMvZHp2CRP8V13EWfO4KLtUfa752p42lQKag8JlX4",
+    "reject": {
+      "reason": "high_s",
+      "signature": "SQoZUx8WjVw6WuYQCDm7LR2SDXjmrqw_fagZZsD3IXDNskr7C37wwDkoVSEOdZUxmPbiJtOi1ICoJfAv5rrmdA"
+    }
+  },
+  "token": {
+    "bearer": "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8",
+    "digest": "yipP5yf6rs8W7NEwqG4IhcVUDAU3U0BEUHHAZXVV_UI",
+    "raw_hex": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+    "reject": {
+      "raw_hex": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e",
+      "reason": "token_length"
+    }
+  }
+}

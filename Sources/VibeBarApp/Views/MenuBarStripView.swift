@@ -349,7 +349,7 @@ enum MenuBarStripResolver {
         environment: AppEnvironment
     ) -> QuotaPaceForecast? {
         guard let accountId = environment.account(for: tool)?.id else { return nil }
-        let snapshot = environment.costService.snapshot(for: tool)
+        let snapshot = environment.costService.quotaActivitySnapshot(for: tool)
         return environment.quotaService.paceForecast(
             accountId: accountId,
             bucket: bucket,

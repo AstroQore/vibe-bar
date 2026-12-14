@@ -57,6 +57,8 @@ struct SessionListView: View {
                 // each be woken by every click).
                 let displayedID = controller.displayedID
                 let lastID = list.rows.last?.id
+                let devices = model.deviceSync?.devices ?? []
+                let deviceSelection = model.deviceSelection
                 return ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
                         if list.isGrouped {
@@ -69,12 +71,14 @@ struct SessionListView: View {
                                     .padding(.bottom, 2)
                                     .padding(.horizontal, 8)
                                 ForEach(group.rows) { row in
-                                    rowView(row, isLast: row.id == lastID, displayedID: displayedID)
+                                    rowView(row, isLast: row.id == lastID, displayedID: displayedID,
+                                        chip: DeviceSyncSessionChip.chip(for: row.row.device, filter: deviceSelection, devices: devices))
                                 }
                             }
                         } else {
                             ForEach(list.rows) { row in
-                                rowView(row, isLast: row.id == lastID, displayedID: displayedID)
+                                rowView(row, isLast: row.id == lastID, displayedID: displayedID,
+                                        chip: DeviceSyncSessionChip.chip(for: row.row.device, filter: deviceSelection, devices: devices))
                             }
                         }
                         if model.hasMoreSummaries, model.searchText.isEmpty {
@@ -94,10 +98,12 @@ struct SessionListView: View {
                 .scrollIndicators(.automatic)
     }
 
-    private func rowView(_ row: SessionListModel.DisplayRow, isLast: Bool, displayedID: String?) -> some View {
+    private func rowView(_ row: SessionListModel.DisplayRow, isLast: Bool, displayedID: String?,
+                         chip: DeviceSyncSessionChip?) -> some View {
         SessionRow(
             density: density,
             row: row,
+            deviceChip: chip,
             modelLabel: model.displayModel(for: row.summary),
             isSelected: displayedID == row.id,
             isDeleteMode: model.isDeleteMode,
@@ -111,7 +117,10 @@ struct SessionListView: View {
         .equatable()
         .opacity(row.isFilterContext ? 0.5 : 1)
         .onAppear {
-            if isLast { model.loadMoreSummaries() }
+            if isLast {
+                model.loadMoreSummaries()
+                model.loadMoreRemoteRows()
+            }
         }
         .contextMenu { contextMenu(for: row) }
     }
@@ -120,6 +129,17 @@ struct SessionListView: View {
     /// for it twice per menu — once per item — for the same answer.
     @ViewBuilder
     private func contextMenu(for row: SessionListModel.DisplayRow) -> some View {
+        if row.row.isRemote {
+            // Resume, reveal, convert and delete act on a file on this Mac;
+            // a session from another device has none here.
+            Text(L10n.Workbench.Sessions.Remote.menuNote)
+        } else {
+            localContextMenu(for: row)
+        }
+    }
+
+    @ViewBuilder
+    private func localContextMenu(for row: SessionListModel.DisplayRow) -> some View {
         let canResume = model.resumeCommand(for: row.summary) != nil
         Button(L10n.Workbench.Sessions.openInTerminal) { model.resumeInTerminal(row.summary) }
             .disabled(!canResume)
@@ -293,6 +313,9 @@ struct SessionRow: View, Equatable {
 
     let density: Theme.Density
     let row: SessionListModel.DisplayRow
+    /// The device mark: on every row from another device, and on this Mac's
+    /// rows only when the filter shows several devices.
+    let deviceChip: DeviceSyncSessionChip?
     /// Resolved by the model, not here: it holds the labels AntiGravity
     /// learned, and a row must not read a file to draw a chip.
     let modelLabel: String?
@@ -307,6 +330,7 @@ struct SessionRow: View, Equatable {
 
     static func == (lhs: SessionRow, rhs: SessionRow) -> Bool {
         lhs.row == rhs.row
+            && lhs.deviceChip == rhs.deviceChip
             && lhs.modelLabel == rhs.modelLabel
             && lhs.isSelected == rhs.isSelected
             && lhs.isDeleteMode == rhs.isDeleteMode
@@ -410,6 +434,7 @@ struct SessionRow: View, Equatable {
     private var accessibilityText: String {
         var parts = [SessionRowText.title(summary: summary, listing: row.listing), summary.effectiveHarness.displayName]
         if let kind = kindChip, let label = SessionRowText.kindLabel(kind) { parts.append(label) }
+        if let deviceChip { parts.append(L10n.Settings.DeviceSync.fromDevice(device: deviceChip.name)) }
         if let modelLabel { parts.append(modelLabel) }
         if !isThread, let project = row.row.project.chipTitle { parts.append(project) }
         if let stamp = summary.lastActiveAt ?? summary.createdAt {
@@ -491,6 +516,15 @@ struct SessionRow: View, Equatable {
 
     private var factsLine: some View {
         HStack(spacing: 6) {
+            if let deviceChip {
+                switch deviceChip {
+                case .thisMac:
+                    RemoteDeviceChip(name: deviceChip.name, platform: .mac, fontSize: max(9, density.resetCountdownFontSize - 2))
+                        .opacity(0.7)
+                case let .device(name, platform):
+                    RemoteDeviceChip(name: name, platform: platform, fontSize: max(9, density.resetCountdownFontSize - 2))
+                }
+            }
             // An AntiGravity model id that is still an internal enum says
             // nothing a reader can use; the row is better off without the
             // chip than with `MODEL_PLACEHOLDER_M318` on it.

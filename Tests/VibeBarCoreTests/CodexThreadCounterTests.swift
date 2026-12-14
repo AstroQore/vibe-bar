@@ -410,7 +410,7 @@ final class CodexThreadCounterTests: XCTestCase {
         XCTAssertEqual(reloaded.codexParserVersion, CostUsageScanner.codexParserVersion)
         XCTAssertEqual(reloaded.entries.values.first?.events.map(\.input), [50])
 
-        // A cache already at the current version is trusted: proven by
+        // A cache already at both current versions is trusted: proven by
         // planting a wrong value under the live fingerprint.
         // (Keyed exactly as the scan stored it: the temporary directory
         // may be enumerated through its resolved `/private` path.)
@@ -419,7 +419,9 @@ final class CodexThreadCounterTests: XCTestCase {
             date: at.addingTimeInterval(10), model: "gpt-5", input: 1_000_050, output: 0, cache: 0
         )
         CostUsageScanCache(
-            entries: [key: CostUsageScanCache.FileEntry(mtime: entry.mtime, size: entry.size, events: [planted])],
+            entries: [key: CostUsageScanCache.FileEntry(
+                mtime: entry.mtime, size: entry.size, events: [planted], usageParserVersion: entry.usageParserVersion
+            )],
             codexParserVersion: CostUsageScanner.codexParserVersion
         ).save(homeDirectory: home.path, tool: .codex)
         CostUsageScanCacheStore.shared.forget()

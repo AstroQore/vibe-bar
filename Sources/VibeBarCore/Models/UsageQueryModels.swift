@@ -40,6 +40,20 @@ public enum UsageRequestStatusFilter: String, Codable, Sendable, CaseIterable {
     }
 }
 
+public enum UsageDeviceSelection: Sendable, Hashable {
+    case all
+    case local
+    case devices(Set<String>)
+
+    /// The portable name of the local ledger for MCP and callers that have
+    /// no workspace device ID yet.
+    public static let localIdentifier = "local"
+
+    var usesLocalLedger: Bool {
+        self == .local || self == .devices([Self.localIdentifier])
+    }
+}
+
 public struct UsageQueryFilter: Sendable, Equatable {
     public var range: DateInterval
     public var tools: [ToolType]?
@@ -55,19 +69,22 @@ public struct UsageQueryFilter: Sendable, Equatable {
     /// requests exist only within the ledger's detail window (about 30
     /// days); older days keep how many failed, not which ones.
     public var statuses: [UsageRequestStatusFilter]?
+    public var devices: UsageDeviceSelection
 
     public init(
         range: DateInterval,
         tools: [ToolType]? = nil,
         harnesses: [Harness]? = nil,
         models: [String]? = nil,
-        statuses: [UsageRequestStatusFilter]? = nil
+        statuses: [UsageRequestStatusFilter]? = nil,
+        devices: UsageDeviceSelection = .all
     ) {
         self.range = range
         self.tools = tools
         self.harnesses = harnesses
         self.models = models
         self.statuses = statuses
+        self.devices = devices
     }
 }
 
@@ -233,6 +250,7 @@ public struct UsageSummaryMetrics: Sendable, Equatable {
     /// already folded into daily rollups, from their failed count. Never
     /// part of `requests` or of any token or cost total.
     public let failedRequests: Int
+    public let unattributedTokens: Int64
 
     public init(
         requests: Int,
@@ -242,9 +260,11 @@ public struct UsageSummaryMetrics: Sendable, Equatable {
         output: Int64,
         cacheRead: Int64,
         cacheCreation: Int64,
-        failedRequests: Int = 0
+        failedRequests: Int = 0,
+        unattributedTokens: Int64 = 0
     ) {
         self.failedRequests = failedRequests
+        self.unattributedTokens = unattributedTokens
         self.requests = requests
         self.unpricedRequests = unpricedRequests
         self.costMicros = costMicros
@@ -266,7 +286,7 @@ public struct UsageSummaryMetrics: Sendable, Equatable {
 
     /// Every token the provider actually moved, cache hits included.
     public var realTotalTokens: Int64 {
-        freshInput + output + cacheCreation + cacheRead
+        freshInput + output + cacheCreation + cacheRead + unattributedTokens
     }
 
     /// Share of *input-side* tokens served from cache. Output tokens are
@@ -307,6 +327,18 @@ public struct UsageTokenHeadlineTotals: Sendable, Equatable {
         self.last30DaysTokens = last30DaysTokens
         self.peakDayTokens = peakDayTokens
         self.peakDay = peakDay
+    }
+
+    static func daily(_ totals: [Date: Int64], today: Date, calendar: Calendar) -> Self {
+        let yesterday = calendar.date(byAdding: .day, value: -1, to: today) ?? today
+        let week = calendar.date(byAdding: .day, value: -6, to: today) ?? today
+        let month = calendar.date(byAdding: .day, value: -29, to: today) ?? today
+        let peak = totals.max { ($0.value, $0.key) < ($1.value, $1.key) }
+        return .init(allTimeTokens: totals.values.reduce(0, +),
+                     todayTokens: totals[today] ?? 0, yesterdayTokens: totals[yesterday] ?? 0,
+                     last7DaysTokens: totals.reduce(0) { $0 + (($1.key >= week && $1.key <= today) ? $1.value : 0) },
+                     last30DaysTokens: totals.reduce(0) { $0 + (($1.key >= month && $1.key <= today) ? $1.value : 0) },
+                     peakDayTokens: peak?.value ?? 0, peakDay: peak?.key)
     }
 
     /// Combines the local request ledger with selected Probe snapshots.
@@ -350,6 +382,7 @@ public struct UsageTrendPoint: Sendable, Equatable, Identifiable {
     public let cacheRead: Int64
     public let cacheCreation: Int64
     public let costMicros: Int64
+    public let unattributedTokens: Int64
 
     public var id: Date { bucketStart }
 
@@ -359,7 +392,8 @@ public struct UsageTrendPoint: Sendable, Equatable, Identifiable {
         output: Int64,
         cacheRead: Int64,
         cacheCreation: Int64,
-        costMicros: Int64
+        costMicros: Int64,
+        unattributedTokens: Int64 = 0
     ) {
         self.bucketStart = bucketStart
         self.freshInput = freshInput
@@ -367,10 +401,11 @@ public struct UsageTrendPoint: Sendable, Equatable, Identifiable {
         self.cacheRead = cacheRead
         self.cacheCreation = cacheCreation
         self.costMicros = costMicros
+        self.unattributedTokens = unattributedTokens
     }
 
     public var totalTokens: Int64 {
-        freshInput + output + cacheRead + cacheCreation
+        freshInput + output + cacheRead + cacheCreation + unattributedTokens
     }
 }
 
@@ -436,6 +471,8 @@ public struct UsageRequestRow: Sendable, Equatable, Identifiable {
     public let firstTokenMs: Int64?
     /// How the request ended, when the harness says; `nil` = unknown.
     public let status: UsageRequestStatus?
+    public let deviceID: String?
+    public let syncedProjectPath: String?
 
     public init(
         id: Int64,
@@ -453,9 +490,13 @@ public struct UsageRequestRow: Sendable, Equatable, Identifiable {
         sourceKey: String?,
         durationMs: Int64? = nil,
         firstTokenMs: Int64? = nil,
-        status: UsageRequestStatus? = nil
+        status: UsageRequestStatus? = nil,
+        deviceID: String? = nil,
+        syncedProjectPath: String? = nil
     ) {
         self.status = status
+        self.deviceID = deviceID
+        self.syncedProjectPath = syncedProjectPath
         self.id = id
         self.date = date
         self.tool = tool

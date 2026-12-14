@@ -34,6 +34,9 @@ public struct CostUsageScanCache: Codable, Sendable {
         public let cacheCreation: Int?
         public let sessionId: String?
         public let messageId: String?
+        public private(set) var nativeIdentity: UsageNativeIdentity?
+        /// A log header's session ID when the local ledger historically omitted it.
+        public let nativeSessionId: String?
         public let requestId: String?
         public let isSidechain: Bool?
         public let pathRole: PathRole?
@@ -83,6 +86,8 @@ public struct CostUsageScanCache: Codable, Sendable {
             case reportedCostUSD = "rc"
             case cacheCreation1h = "c1h"
             case requestStatus = "st"
+            case nativeIdentity = "ni"
+            case nativeSessionId = "ns"
         }
 
         public init(
@@ -107,7 +112,9 @@ public struct CostUsageScanCache: Codable, Sendable {
             completedAt: Date? = nil,
             reportedCostUSD: Double? = nil,
             cacheCreation1h: Int? = nil,
-            requestStatus: UsageRequestStatus? = nil
+            requestStatus: UsageRequestStatus? = nil,
+            nativeIdentity: UsageNativeIdentity? = nil,
+            nativeSessionId: String? = nil
         ) {
             self.date = date
             self.cacheCreation1h = cacheCreation1h.map { max(0, $0) }
@@ -121,6 +128,8 @@ public struct CostUsageScanCache: Codable, Sendable {
             self.cacheCreation = cacheCreation
             self.sessionId = sessionId
             self.messageId = messageId
+            self.nativeIdentity = nativeIdentity
+            self.nativeSessionId = nativeSessionId
             self.requestId = requestId
             self.isSidechain = isSidechain
             self.pathRole = pathRole
@@ -153,6 +162,12 @@ public struct CostUsageScanCache: Codable, Sendable {
         /// the time to first token.
         public var firstTokenMs: Int64? { timing.flatMap { $0.span(from: $0.start, to: $0.firstBlock) } }
 
+        func withNativeIdentity(_ identity: UsageNativeIdentity?) -> ParsedEvent {
+            var event = self
+            event.nativeIdentity = identity
+            return event
+        }
+
         /// The same event with the request's timing attached.
         public func withTiming(requestStartedAt: Date?, firstBlockAt: Date?, completedAt: Date?) -> ParsedEvent {
             ParsedEvent(
@@ -177,7 +192,9 @@ public struct CostUsageScanCache: Codable, Sendable {
                 completedAt: completedAt,
                 reportedCostUSD: reportedCostUSD,
                 cacheCreation1h: cacheCreation1h,
-                requestStatus: requestStatus
+                requestStatus: requestStatus,
+                nativeIdentity: nativeIdentity,
+                nativeSessionId: nativeSessionId
             )
         }
     }
@@ -186,6 +203,7 @@ public struct CostUsageScanCache: Codable, Sendable {
         public let mtime: Date
         public let size: Int64
         public let events: [ParsedEvent]
+        public var usageParserVersion: Int? = nil
     }
 
     public var schemaVersion: Int
@@ -278,6 +296,12 @@ public struct CostUsageScanCache: Codable, Sendable {
     /// otherwise. The 1-second mtime tolerance absorbs filesystem timestamp
     /// rounding (some filesystems only have second-resolution mtime).
     public mutating func reusable(for path: String, mtime: Date, size: Int64) -> [ParsedEvent]? {
+        reusableEntry(for: path, mtime: mtime, size: size)?.events
+    }
+
+    mutating func reusableEntry(
+        for path: String, mtime: Date, size: Int64, projection: UsageIdentityProjection? = nil
+    ) -> FileEntry? {
         let key = entryKey(for: path)
         let legacyEntry = entries.removeValue(forKey: path)
         if let legacyEntry {
@@ -287,7 +311,11 @@ public struct CostUsageScanCache: Codable, Sendable {
         guard let entry = entries[key] else { return nil }
         if entry.size != size { return nil }
         if abs(entry.mtime.timeIntervalSince(mtime)) > 1.0 { return nil }
-        return entry.events
+        if let projection, (entry.usageParserVersion ?? 1) < projection.version,
+           entry.events.contains(where: { $0.date >= projection.detailSince }) {
+            return nil
+        }
+        return entry
     }
 
     /// Last cached events for `path`, ignoring the file fingerprint.
@@ -300,8 +328,14 @@ public struct CostUsageScanCache: Codable, Sendable {
         entries[Self.entryKey(for: path)]?.events
     }
 
-    public mutating func store(_ events: [ParsedEvent], for path: String, mtime: Date, size: Int64) {
-        entries[entryKey(for: path)] = FileEntry(mtime: mtime, size: size, events: events)
+    public mutating func store(
+        _ events: [ParsedEvent], for path: String, mtime: Date, size: Int64, usageParserVersion: Int? = nil
+    ) {
+        let key = entryKey(for: path)
+        entries[key] = FileEntry(
+            mtime: mtime, size: size, events: events,
+            usageParserVersion: usageParserVersion ?? entries[key]?.usageParserVersion
+        )
         dirty = true
     }
 

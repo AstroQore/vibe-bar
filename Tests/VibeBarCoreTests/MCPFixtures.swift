@@ -375,6 +375,8 @@ final class FakeMCPDataSource: MCPDataSource, @unchecked Sendable {
     /// Replaces `transcriptMessages` for a test that needs other content.
     var transcriptMessagesOverride: [SessionMessage]?
 
+    var remoteTranscriptResult: DeviceSyncTranscriptResult?
+
     func sessionTranscript(
         locator: SessionLocator,
         window: TranscriptWindowRequest
@@ -382,6 +384,9 @@ final class FakeMCPDataSource: MCPDataSource, @unchecked Sendable {
         lastTranscriptLocator = locator
         lastTranscriptWindow = window
         if let transcriptFailure { throw MCPToolFailure(transcriptFailure) }
+        if locator.deviceID != nil, let remoteTranscriptResult {
+            return .init(remote: remoteTranscriptResult, locator: locator, request: window)
+        }
         return SessionTranscriptResult(
             summary: Self.sessionSummary,
             window: SessionIndexingBounds.window(

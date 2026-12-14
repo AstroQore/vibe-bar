@@ -129,19 +129,22 @@ public struct UsageDashboardQuery: Hashable, Sendable {
     public var harnesses: [Harness]?
     public var model: String?
     public var project: String?
+    public var devices: UsageDeviceSelection
 
     public init(
         range: UsageDashboardRange,
         interval: DateInterval,
         harnesses: [Harness]? = nil,
         model: String? = nil,
-        project: String? = nil
+        project: String? = nil,
+        devices: UsageDeviceSelection = .all
     ) {
         self.range = range
         self.interval = interval
         self.harnesses = harnesses.map { $0.sorted { $0.rawValue < $1.rawValue } }
         self.model = model
         self.project = project
+        self.devices = devices
     }
 
     public func includes(_ harness: Harness) -> Bool {
@@ -155,14 +158,14 @@ public struct UsageDashboardQuery: Hashable, Sendable {
     /// The ledger filter this query reads with. The project dimension is
     /// applied separately because `UsageQueryFilter` predates it.
     public var ledgerFilter: UsageQueryFilter {
-        UsageQueryFilter(range: interval, harnesses: harnesses, models: model.map { [$0] })
+        UsageQueryFilter(range: interval, harnesses: harnesses, models: model.map { [$0] }, devices: devices)
     }
 
     /// The same filter with every harness: every ledger row is keyed by its
     /// harness, so the chips narrow the reading in memory and toggling one
     /// costs no query.
     public var ledgerFilterAllHarnesses: UsageQueryFilter {
-        UsageQueryFilter(range: interval, models: model.map { [$0] })
+        UsageQueryFilter(range: interval, models: model.map { [$0] }, devices: devices)
     }
 }
 
@@ -179,6 +182,7 @@ public struct UsageRequestLogKey: Hashable, Sendable {
     public var harnesses: [Harness]?
     public var model: String?
     public var project: String?
+    public var devices: UsageDeviceSelection
     public var ledgerRevision: UInt64?
     /// A custom range's last local day. Its end is the user's choice, not the
     /// clock's, so moving it changes rows; a custom range that runs through
@@ -194,6 +198,7 @@ public struct UsageRequestLogKey: Hashable, Sendable {
         harnesses = snapshot.query.harnesses
         model = snapshot.query.model
         project = snapshot.query.project
+        devices = snapshot.query.devices
         ledgerRevision = snapshot.ledgerRevision
     }
 
@@ -213,17 +218,21 @@ public struct UsageTokenSplit: Hashable, Sendable, Codable {
     public var output: Int64
     public var cacheRead: Int64
     public var cacheWrite: Int64
+    /// Daily cost snapshots know the total without a request token split.
+    public var unattributed: Int64?
 
-    public init(input: Int64 = 0, output: Int64 = 0, cacheRead: Int64 = 0, cacheWrite: Int64 = 0) {
+    public init(input: Int64 = 0, output: Int64 = 0, cacheRead: Int64 = 0, cacheWrite: Int64 = 0,
+                unattributed: Int64? = nil) {
         self.input = input
         self.output = output
         self.cacheRead = cacheRead
         self.cacheWrite = cacheWrite
+        self.unattributed = unattributed
     }
 
     public static let zero = UsageTokenSplit()
 
-    public var total: Int64 { input + output + cacheRead + cacheWrite }
+    public var total: Int64 { input + output + cacheRead + cacheWrite + (unattributed ?? 0) }
     public var prompt: Int64 { input + cacheRead + cacheWrite }
     public var isZero: Bool { total == 0 }
 
@@ -237,7 +246,8 @@ public struct UsageTokenSplit: Hashable, Sendable, Codable {
             input: lhs.input + rhs.input,
             output: lhs.output + rhs.output,
             cacheRead: lhs.cacheRead + rhs.cacheRead,
-            cacheWrite: lhs.cacheWrite + rhs.cacheWrite
+            cacheWrite: lhs.cacheWrite + rhs.cacheWrite,
+            unattributed: lhs.unattributed == nil && rhs.unattributed == nil ? nil : (lhs.unattributed ?? 0) + (rhs.unattributed ?? 0)
         )
     }
 
@@ -402,12 +412,14 @@ public struct UsageDashboardSnapshot: Sendable, Equatable {
         public var byHarness: [HarnessValue]
 
         public var id: Date { start }
-        public var totalTokens: Int64 { promptTokens + outputTokens }
+        public var unattributedTokens: Int64
+        public var totalTokens: Int64 { promptTokens + outputTokens + unattributedTokens }
 
         public init(
             start: Date,
             promptTokens: Int64 = 0,
             outputTokens: Int64 = 0,
+            unattributedTokens: Int64 = 0,
             requests: Int = 0,
             sessions: Int = 0,
             costMicros: Int64 = 0,
@@ -417,6 +429,7 @@ public struct UsageDashboardSnapshot: Sendable, Equatable {
             self.start = start
             self.promptTokens = promptTokens
             self.outputTokens = outputTokens
+            self.unattributedTokens = unattributedTokens
             self.requests = requests
             self.sessions = sessions
             self.costMicros = costMicros

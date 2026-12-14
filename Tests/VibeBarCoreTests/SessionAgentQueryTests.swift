@@ -677,8 +677,12 @@ final class SessionAgentQueryTests: XCTestCase {
             source.contains("private func readingSessions<T>"),
             "the shared entry point should still be the thing that owns the retry"
         )
-        // And every read actually goes through it.
-        for path in ["searchSessions", "listSessions", "sessionTranscript"] {
+        let syncedSource = try String(contentsOf: repoRoot()
+            .appendingPathComponent("Sources/VibeBarApp/Controllers/MCPSyncedSessions.swift"), encoding: .utf8)
+        XCTAssertTrue(syncedSource.contains("await searchLocalSessions"))
+        XCTAssertTrue(syncedSource.contains("await listLocalSessions"))
+        // Native index reads still go through the same backfill entry point.
+        for path in ["searchLocalSessions", "listLocalSessions", "sessionTranscript"] {
             guard let range = source.range(of: "func \(path)(") else {
                 return XCTFail("\(path) not found in MCPController")
             }

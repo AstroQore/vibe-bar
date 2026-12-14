@@ -47,6 +47,22 @@ final class RemoteCostAggregationTests: XCTestCase {
         XCTAssertTrue(excluded.isEmpty)
     }
 
+    func testDeviceSyncReplacementCutsOffOnlyTheNamedProbe() async throws {
+        let ledger = try makeLedger()
+        let batch = try RemotePayloadDecoder.decode(payload(sequence: 1, previous: nil))
+        let cutoff = try XCTUnwrap(formatter.date(from: "2026-08-03T06:00:00Z"))
+        let now = cutoff.addingTimeInterval(3_600)
+        _ = try await ledger.importBatch(batch, sequence: 1, receivedAt: now)
+        let machines = try await ledger.machineSummaries(workspaceID: workspace, now: now)
+        let selected = Set(machines.map(\.id))
+        let old = try await ledger.costSnapshots(workspaceID: workspace, selectedMachineIDs: selected, now: now,
+                                                  replacements: [producer.uuidString.lowercased(): cutoff.addingTimeInterval(1)])
+        XCTAssertEqual(old[.codex]?.todayTokens, 15)
+        let replaced = try await ledger.costSnapshots(workspaceID: workspace, selectedMachineIDs: selected, now: now,
+                                                       replacements: [producer.uuidString.lowercased(): cutoff])
+        XCTAssertTrue(replaced.isEmpty)
+    }
+
     func testFreshnessUsesLearnedCadenceAndKeepsLegacyFallback() throws {
         let lastSeen = try XCTUnwrap(formatter.date(from: "2026-08-03T06:00:00Z"))
         XCTAssertEqual(

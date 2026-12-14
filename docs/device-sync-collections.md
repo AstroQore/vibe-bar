@@ -1,0 +1,283 @@
+# Device Sync v2 collection payloads
+
+These payloads sit inside the v2 authenticated record envelope. Each object
+has integer `schema: 1` and an open `kind`. Dates are integer Unix seconds
+in UTC. Optional fields use JSON `null` unless specified otherwise.
+Readers ignore unknown kinds and fields. A writer controls only its own
+records. The record owner from the verified envelope is authoritative.
+
+A full member adds missing collections at generation 1 and grants every
+active full member `rw`. The same roster transaction carries exactly the
+packets for those readers and recovery. On conflict, read the verified
+chain and add only the names still missing. Leave the source grants and
+revoked entries unchanged.
+
+## `quota`
+
+One logical identifier, `quota`, per device. Kind `quota_snapshot`:
+
+| Field | Shape |
+| --- | --- |
+| `published_at` | The writer's wall time when preparing the snapshot |
+| `accounts` | Up to 256 account objects |
+| `accounts[].provider` | Quota-axis ToolType ID |
+| `accounts[].account` | 32-byte HMAC, unpadded base64url |
+| `accounts[].fetched_at` | Time of the successful observation |
+| `accounts[].plan` | Label, up to 96 UTF-8 bytes, or null |
+| `accounts[].buckets` | Up to 128 bucket objects |
+| `buckets[].id`, `title`, `short_label`, `group_title` | Bucket ID and labels, at most 160 bytes except short label (80) |
+| `buckets[].used_ppm` | Used fraction in parts per million, 0–1,000,000, or null |
+| `buckets[].reset_at`, `window_seconds` | Reported reset time and duration, or null |
+| `buckets[].not_started` | Boolean |
+| `buckets[].rolling_reset` | Optional boolean, defaults to false |
+
+The HMAC key is the generation-1 quota scalar. The message uses v2
+length-prefixed fields: `vibebar/v2/quota-account`, provider ID and one of
+(`provider-id`, provider's account identifier), (`email`, trimmed and
+lowercased mailbox), or (`device-local`, device UUID, local account ID).
+Generation 1 keeps correlation stable across a key rotation. Devices that
+lack a portable identity do not merge their accounts. Neither the input
+identity nor provider credentials are sent. Labels with email addresses,
+UUIDs or recognizable credentials are dropped. Provider extras and error
+strings stay local. Plaintext is capped at 400 KiB.
+
+The newest fetch time wins within a matching provider and account. The
+lexically lower device UUID breaks ties at wire-second resolution. A
+new fetch time is a change even if the percentages are unchanged.
+Ordinary updates wait at least 60 seconds since publication. Removed
+accounts bypass that wait. Disabling quota publishing deletes its record.
+
+## `quota-forecast`
+
+Kind `quota_forecast_lane`. Each writer owns at most 256 live records.
+The identifier is the unpadded base64url SHA-256 of the v2 length-prefixed
+provider, quota account HMAC and bucket ID. The separate collection allows
+older clients to keep reading the single-record `quota` collection.
+It uses the existing quota scope for publication, reads, status and removal.
+Accounts without a portable provider ID or email do not publish lanes.
+
+| Field | Shape |
+| --- | --- |
+| `provider`, `account`, `bucket` | Same provider, account HMAC and bucket ID as `quota` |
+| `points` | Rows of sampled time, used ppm, reported reset time or 0, window seconds or 0 |
+| `cycles` | Rows of observed end, start or 0, first and last read times, completion time, peak ppm, window seconds or 0, and the last advertised reset time |
+
+Writers send only changed lanes, up to eight per commit, and tombstone
+removed lanes. Disabling quota sync also resets the writer's forecast
+collection. Each lane is capped at 48 KiB, 577 point rows and 64 completed
+cycles. Sample slots are UTC and use the fill timeline's window classes.
+Retain 2 days at 5-minute density for windows up to 6 hours, 21 days at
+hourly density for windows up to 8 days, 90 days at 6-hour density for
+windows up to 45 days, and 112 days at daily density for other windows.
+Cutoffs are aligned to UTC midnight. Cycles retain up to 112 previous UTC
+days and the current day, within the row cap. Local retention can shorten
+what a writer has available.
+
+Readers cap record sizes and counts, reject invalid percentages, dates
+and durations, and discard future sample and completion times. The latest
+read wins a slot, with a stable value tie-breaker. An overlapping
+completion from the same advertised window is one cycle. Longer observed
+coverage, then peak usage and stable value order choose its representative.
+Merged evidence is cached by verified collection revisions, membership
+and local input. Only a matching quota account and bucket can use a lane.
+
+Shared forecasts use the selected snapshot's fetch time and a UTC calendar.
+They expire at the existing reset boundary, including the surface's existing
+grace policy. When the usage scope is also enabled, both activity inputs
+come from the Usage page's deduplicated all-device detail slots over 30 UTC
+days, cached by ledger revision and UTC day. Folded daily rollups lack the
+timestamps needed by that projection. Disabling quota sync restores the
+local snapshot, sampling, cycles, activity and calendar.
+
+## `session`
+
+Kind `session_block`. Identifier is
+`<harness>/<UTC epoch day>/<SHA-256 first nibble>/<part>`; hash the
+v2 length-prefixed provider and session ID. Parts in a partition are sorted
+by those fields. The payload has `id`, `harness`, `day` and up to 64 `sessions`, at most 512 KiB per block.
+Session objects contain `provider`, `session_id`, `active_at`, optional
+`created_at`, `title`, `project`, `model`, `messages` and `tokens`, and
+boolean `has_transcript`. The boolean advertises eligibility for sharing a
+body. Delivery depends on the originating device and the shared budget.
+Paths under the originating home use `~`. Source paths and indexed
+excerpts are absent. The time window uses session activity, falling back
+to creation. It covers 90 days. Token totals come from retained local request detail with a matching session ID; unknown counts are null.
+
+Remote projections are derived from verified heads. A matching local
+(provider, session ID) suppresses the remote copy, even when a filter
+could otherwise expose it. Among peers, newest activity wins and the
+lowest device UUID breaks ties. Remote search matches title, project,
+model, and ID. Local search continues to use the existing native index,
+including indexed messages when enabled. Exclusions withhold the entire
+session and its transcript. Disabling publication resets the collection.
+
+## `transcript`
+
+Kind `transcript`, identifier `body/<provider>/<session_id>`. Fields are
+`provider`, `session_id`, `active_at`, boolean `excerpt`, and an ordered
+`messages` array of `role`, `text` and optional `at`. Roles are `user`,
+`assistant` and `tool`. Indices are zero-based positions in the compact
+transcript. Redact credentials before clipping and strip system, thinking
+and other messages. Use up to 200 messages, 8 KiB of UTF-8 text per user or
+assistant message, 1 KiB per tool preview, and 96 KiB combined text. The
+canonical plaintext is capped at 640 KiB and fits one v2 record after
+zlib, sealing and base64; schema 1 uses one complete excerpt, with no
+multipart reassembly. Shared records older than 90 days are removed by
+the publisher and filtered by the reader.
+
+The publication budget is 64 MiB of canonical payload bytes by default,
+per device, for pre-push and requests combined. Favor recent activity in
+pre-push. On-demand publications can displace older allocations and stay
+pinned until the request's expiration when possible. Disabling sharing
+resets the transcript collection. A receiving UI renders content as
+untrusted data only. MCP can page and search the compact copy. Its `full`
+option does not expand the shared excerpt into the original log.
+
+Pre-push reads candidate pages from the existing session index and does
+not start an index refresh. A finished pass does no session work until the
+index generation or sharing rules change. An in-progress pass yields
+between preparations, checks cancellation, and prepares up to eight
+candidates in a tick. It compares up to 500 summary rows per tick with
+per-session file identity, nanosecond modification time and size. Indexed
+summary information is a fallback for sources without a regular file.
+Decoded Codex prefixes are bounded even when their zstd input is small.
+
+The process remembers up to 32,768 checks and their content digests,
+including excerpts that were too large to publish. The writer store
+already holds published excerpts. Only six recently prepared excerpts are
+kept in memory for retries or a subsequent request. An explicit request
+can recompute an excerpt evicted from both stores. Turning off sharing
+clears the process cache. Writer restoration and peer indexing stream
+one body at a time.
+
+When the bounded source read reaches the end but the compact copy exceeds
+its message or text budget, retain up to 100 eligible messages and 48 KiB
+of text at each end. The optional `coverage` object carries `mode`
+(`headAndTail` or `headOnly`), `head`, `tail`, and `omitted` (null when
+the bounded parser could not reach EOF). Excerpt indices remain contiguous
+across the omission. MCP returns that metadata under `remoteCoverage`.
+
+## `request`
+
+A request has kind `transcript_request` and identifier `request/<nonce>`.
+Fields are a UUID `nonce`, target device UUID `device`, `provider`,
+`session_id` and `expires` (ten minutes after creation). The target
+looks up the exact ID in its local index and applies sharing, retention
+and directory rules. It never opens a path from a request.
+
+A reply has kind `transcript_response` and identifier
+`response/<recipient>/<nonce>`. It has `nonce`, requesting device UUID
+`recipient`, `expires` copied from the request, and `status` equal to
+`available`, `sharing_disabled` or `not_found`. The requester trusts
+the reply only when its verified owner matches the target. Availability
+only resolves when the transcript itself has arrived. The requester
+tombstones consumed or expired requests, and the responder tombstones
+expired replies. Blocking calls wait at most 20 seconds and reuse the
+same outstanding request until it resolves or expires.
+Queuing a request and applying a verified feed revision for either
+`request` or `transcript` wake the local transcript sync loop. The loop
+handles requests before background maintenance and speculative prepush.
+The periodic pass covers retries, expiry and local index changes.
+
+## `usage`
+
+A full device publishes two forms of evidence. `usage_cost_day` records
+come from the same local snapshots that drive the unsynced cost overview.
+These snapshots include the max-merged and corrected `cost_history.json`
+days and the Cursor account dashboard. Request ledger estimates and
+folded rollups do not replace that history.
+
+| Field | Shape |
+| --- | --- |
+| `id` | `cost/<tool>/<YYYY-MM-DD>`, with an optional opaque account suffix |
+| `day` | Publisher's original civil-date label |
+| `tool` | Stable cost tool name |
+| `tokens`, `micros` | Nonnegative total tokens and integer USD micros |
+| `early` | Day lies before the publisher's current 30 civil-day window, including today |
+| `models` | Up to 20 rows of model, tokens and USD micros, when available |
+| `account` | Opaque Cursor account fingerprint, or null for account-aggregate history |
+
+Keep day totals for the publisher's selected cost history retention.
+The `coverage/cost` marker becomes visible with the completed head.
+During upgrade the writer tombstones `usage_legacy` and backfills
+the new day records before publishing that marker. Once the new path
+is ready, readers take only authoritative day records for cost totals.
+A peer without the new marker can still supply request evidence.
+The device history preference omits that owner's days marked early.
+It leaves request lists and the owner's local data available.
+
+Request records use the protocol's `usage_hour` IDs and keep detail for
+up to 400 days. They carry `source_day`, the writer's priced amount
+(`cost` for a reported amount, otherwise `est.micros` and pricing revision),
+and optional `basis`, the original archived amount before repricing.
+Readers rank native IDs by protocol source rank, parser version, device
+ID, record ID and position. A duplicate removes the losing owner's
+tokens and its own accounted amount from that owner's day and tool.
+Use the original basis for a repriced archive. Missing prices subtract
+zero in cost. Deductions are capped by the day total. A copied log with
+no portable ID does not prove a duplicate. The `coverage/usage` marker
+continues to select the common request projection.
+
+Cursor's account dashboard also carries Grok Bot charges. Its live
+session subject supplies a one-way account fingerprint, so distinct
+identified accounts add and a shared account counts once per day. For
+copies, select the entire day row by maximum cost, then tokens, then
+stable device order. A cached account-aggregate day with no identifiers
+competes as a whole with the sum of known accounts for that day. This
+conservative fallback avoids stacking a second copy when coverage
+overlaps. Historical snapshots cannot identify disjoint accounts.
+
+The overview's dollar totals, device cards, Usage and MCP cost readers
+use the adjusted daily dollar projection. The request ledger separately
+publishes `usage_token_day` at `tokens/<tool>/<YYYY-MM-DD>`. Its
+`tokens` and `early` fields are independent of the cost snapshot.
+The source is the same detail plus folded rollups as the standalone
+`tokenHeadlineTotals`. Readers subtract only confirmed native
+duplicate tokens from the losing device's original tool and day. The
+group's overview token peak is the maximum of the adjusted daily sums.
+The Cursor day-account selection applies to cost snapshots. The
+ledger token projection does not infer request duplicates from an
+account identifier.
+
+The `coverage/tokens` marker makes the completed token backfill
+visible atomically. Existing cost day IDs stay unchanged during upgrade.
+Mixed groups retain their previous aggregate token view until the
+selected cost publishers have token coverage. The history switch
+applies to both sets of days.
+
+Day totals retain the publisher's date label. A range spanning part
+of a date can return that whole day. Request lists and activity slots
+use individual timestamps in the viewer's time zone. Shared Usage
+and MCP `usage.summary` use final ledger daily token totals with cost
+totals. Request counts and request-only dimensions come from detail.
+Day-only tokens are unattributed when a request split is unavailable.
+Model-filtered aggregates use retained, potentially partial model
+evidence. MCP cost snapshots and cost history keep their snapshot fields.
+
+This Mac and the standalone overview use the same cost snapshots,
+ledger token headlines and configured legacy Probe inputs. The
+standalone peak keeps the greater of the ledger and snapshot token
+peaks. Local Usage and MCP `usage.summary` read the request ledger.
+Local MCP `cost.snapshot` reads the pre-device-sync cost snapshots,
+and `cost.history` reads local cost history. The mini window, menu bar
+and reset forecast surface use the pre-device-sync cost evidence.
+E-ink usage remains local.
+
+## Range status and aggregation
+
+The presentation exposes enabled ranges and their last verified receipt,
+last acknowledged publication, record count and bytes, pending work,
+schedule and typed error. New ranges can be identified by strings through
+`DeviceSyncRange` and registered with their own service. All preferences
+live inside the existing `deviceSync` top-level settings object under the
+shared settings writer contract.
+
+The usage index advances by verified head and caches derived cost snapshots
+by projection revision and viewer day. The shared Overview and MCP cost
+readers use those snapshots, including their day series and independent
+token and cost peaks. Usage summaries and per-device cards read the
+same final daily totals. Separate request evidence supplies the detail
+and duplicate deductions. Projection work runs outside the main
+actor. Feed verification decodes staged records in bounded batches
+inside the existing atomic transaction. The publication hour journal is
+connection-local and a restart rebuilds it.
