@@ -19,6 +19,8 @@
         "daily_routines",
         "weekly_opus",
         "weekly_fable",
+        "duet_daily",
+        "duet_weekly",
         "weekly_oauth_apps"
       ],
       "discoveredNeedGroupTitle": true
@@ -121,6 +123,14 @@
         "key": "claude.fable"
       },
       {
+        "bucket": "duet_daily",
+        "key": "claude.duet"
+      },
+      {
+        "bucket": "duet_weekly",
+        "key": "claude.duet"
+      },
+      {
         "bucket": "weekly_oauth_apps",
         "key": "claude.oauth"
       },
@@ -150,6 +160,7 @@
     "antigravity.gemini-models": "Gemini",
     "claude.all-models": "All",
     "claude.design": "Design",
+    "claude.duet": "Duet",
     "claude.fable": "Fable",
     "claude.oauth": "OAuth",
     "claude.opus": "Opus",

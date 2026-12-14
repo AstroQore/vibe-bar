@@ -24,6 +24,29 @@ public enum SubscriptionCredits: Codable, Hashable, Sendable {
         public let resetsAt: Date?
         public let expiresAt: Date?
 
+        public var bucketID: String? {
+            switch kind {
+            case .duetDaily: "duet_daily"
+            case .duetWeekly: "duet_weekly"
+            case .cloud: nil
+            }
+        }
+
+        /// Duet uses two independent windows over the same grant. Cloud is
+        /// a one-off balance. A final, truncated cycle has no next reset.
+        var bucket: QuotaBucket? {
+            guard let bucketID, let resetsAt, limitUSD > 0,
+                  (0...limitUSD).contains(remainingUSD) else { return nil }
+            let daily = kind == .duetDaily
+            let title = daily ? "Daily" : "Weekly"
+            return QuotaBucket(
+                id: bucketID, title: title, shortLabel: "Duet \(title)",
+                usedPercent: (limitUSD - remainingUSD) / limitUSD * 100,
+                resetAt: resetsAt < (expiresAt ?? .distantFuture) ? resetsAt : nil,
+                rawWindowSeconds: daily ? 86_400 : 604_800, groupTitle: "Duet"
+            )
+        }
+
         public func isCurrent(at now: Date) -> Bool {
             limitUSD > 0 && (0...limitUSD).contains(remainingUSD)
                 && (resetsAt ?? .distantFuture) > now && (expiresAt ?? .distantFuture) > now

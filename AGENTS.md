@@ -2575,8 +2575,11 @@ Codex `credits.balance` is in native credits, outside USD alerts. Claude
 `maple_sundial` (Duet weekly and nested 24-hour limit) and `iguana_necktie`
 (Cloud) are in dollars. The Web session's optional `/prepaid/credits` balance
 and `extra_usage` spend are in minor units. Only the typed balance and promotion
-snapshot enters the quota cache. Privacy mode hides these rows. Keep them
-separate from local cost, forecasts and the reset inventory.
+snapshot enters the quota cache. Duet contributes two ordinary quota buckets,
+`duet_daily` and `duet_weekly`, in `claude.duet`. Their percentages drive the
+usual pace and history. Only their dollar captions come from the grant.
+Privacy mode hides the amounts. Wallet balances stay separate from forecasts,
+local cost and the reset inventory.
 
 Usage-limit reset credits are one provider-neutral model, `ResetCredits`
 (`AccountQuota.resetCredits`; Codex from `/wham/rate-limit-reset-credits`,

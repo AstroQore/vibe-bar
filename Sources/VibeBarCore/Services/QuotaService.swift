@@ -290,7 +290,7 @@ public final class QuotaService: ObservableObject {
     }
 
     public func cachedQuota(for accountId: String) -> AccountQuota? {
-        lastSuccessByAccount[accountId]
+        lastSuccessByAccount[accountId]?.removingExpiredGrants(at: Date())
     }
 
     /// Opening a provider page should refresh both missing and stale cache.

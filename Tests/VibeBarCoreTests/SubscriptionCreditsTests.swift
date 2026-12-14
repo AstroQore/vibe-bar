@@ -38,19 +38,56 @@ final class SubscriptionCreditsTests: XCTestCase {
 
     func testDailyExhaustionDoesNotConsumeWeeklyOrCloudBalances() throws {
         let rows = try promotions(usage)
-        XCTAssertEqual(rows.map(\.kind), [.duetWeekly, .duetDaily, .cloud])
-        XCTAssertEqual(rows.map(\.remainingUSD), [320.75, 0, 84.5])
-        XCTAssertEqual(rows.map(\.limitUSD), [500, 75, 100])
+        XCTAssertEqual(rows.map(\.kind), [.duetDaily, .duetWeekly, .cloud])
+        XCTAssertEqual(rows.map(\.remainingUSD), [0, 320.75, 84.5])
+        XCTAssertEqual(rows.map(\.limitUSD), [75, 500, 100])
         let daily = try XCTUnwrap(rows.first { $0.kind == .duetDaily })
         let reset = try XCTUnwrap(daily.resetsAt)
         XCTAssertTrue(daily.isCurrent(at: reset.addingTimeInterval(-1)))
         XCTAssertEqual(rows.filter { $0.isCurrent(at: reset) }.map(\.kind), [.duetWeekly, .cloud])
         XCTAssertNil(rows.last?.resetsAt)
         let overlapping = try promotions(usage.replacingOccurrences(of: "2030-01-02", with: "2030-01-09"))
-        let weeklyReset = try XCTUnwrap(overlapping.first?.resetsAt)
+        let weeklyReset = try XCTUnwrap(overlapping.first { $0.kind == .duetWeekly }?.resetsAt)
         XCTAssertEqual(SubscriptionCredits.currentPromotions(overlapping, at: weeklyReset).map(\.kind), [.cloud])
         XCTAssertFalse(rows.contains { $0.isCurrent(at: .distantFuture) })
-        XCTAssertEqual(try ClaudeResponseParser.parse(data: Data(usage.utf8)).map(\.id), ["weekly"])
+        XCTAssertEqual(try ClaudeResponseParser.parse(data: Data(usage.utf8), now: reset).map(\.id),
+                       ["weekly", "duet_weekly"])
+    }
+
+    func testDuetUsesTwoNativeWindowsAndSharesOneGroup() throws {
+        let now = try Date("2030-01-02T10:00:00Z", strategy: .iso8601)
+        let buckets = try ClaudeResponseParser.parse(data: Data(usage.utf8), now: now)
+        let split = QuotaBucketGroups.split(buckets)
+        XCTAssertEqual(split.primary.map(\.id), ["weekly"])
+        XCTAssertEqual(split.groups.map(\.title), ["Duet"])
+        let duet = try XCTUnwrap(split.groups.first).buckets
+        XCTAssertEqual(duet.map(\.id), ["duet_daily", "duet_weekly"])
+        XCTAssertEqual(duet.map(\.title), ["Daily", "Weekly"])
+        XCTAssertEqual(duet.map(\.rawWindowSeconds), [86_400, 604_800])
+        XCTAssertEqual(duet.first?.remainingPercent, 0)
+        XCTAssertEqual(try XCTUnwrap(duet.last?.usedPercent), 35.85, accuracy: 0.00001)
+        XCTAssertNotEqual(duet.first?.resetAt, duet.last?.resetAt)
+        XCTAssertTrue(duet.allSatisfy { UsagePace.compute(bucket: $0, now: now) != nil })
+        XCTAssertTrue(ClaudeResetCreditsParser.bucketIDsCleared(by: "seven_day_overage_included",
+                                                               in: duet.map(\.id)).isEmpty)
+        let fields = MenuBarFieldCatalog.claudeFields.filter { duet.map(\.id).contains($0.bucketId) }
+        XCTAssertEqual(fields.map(\.bucketId), duet.map(\.id))
+        XCTAssertEqual(MenuBarFieldCatalog.runs(fields, merging: true).map(\.groupKey), ["claude.duet"])
+    }
+
+    func testDuetExpiryAndUncertainDailyLimit() throws {
+        let end = try Date("2030-01-03T00:00:00Z", strategy: .iso8601)
+        let modified = usage.replacingOccurrences(of: "2030-01-15", with: "2030-01-03")
+            .replacingOccurrences(of: "\"daily_limit_unsure\":false", with: "\"daily_limit_unsure\":true")
+        let data = Data(modified.utf8)
+        let before = try ClaudeResponseParser.parse(data: data, now: end.addingTimeInterval(-43_200))
+        XCTAssertEqual(before.map(\.id), ["weekly", "duet_weekly"])
+        XCTAssertNil(before.last?.resetAt)
+        let cached = AccountQuota(accountId: "demo", tool: .claude, buckets: before,
+                                  providerExtras: ClaudeResponseParser.parseExtraUsage(data: data))
+        XCTAssertEqual(cached.removingExpiredGrants(at: end.addingTimeInterval(-1)).buckets, before)
+        XCTAssertEqual(cached.removingExpiredGrants(at: end).buckets.map(\.id), ["weekly"])
+        XCTAssertEqual(try ClaudeResponseParser.parse(data: data, now: end).map(\.id), ["weekly"])
     }
 
     func testInvalidAndInactiveGrantsAreIndependent() throws {
@@ -59,7 +96,7 @@ final class SubscriptionCreditsTests: XCTestCase {
         let partial = usage.replacingOccurrences(of: "\"daily_remaining_dollars\":0", with: "\"daily_remaining_dollars\":null")
         XCTAssertEqual(try promotions(partial).map(\.kind), [.duetWeekly, .cloud])
         let locked = usage.replacingOccurrences(of: "\"used_dollars\":15.5", with: "\"locked_reason\":\"locked\",\"remaining_dollars\":50")
-        XCTAssertEqual(try promotions(locked).map(\.kind), [.duetWeekly, .duetDaily])
+        XCTAssertEqual(try promotions(locked).map(\.kind), [.duetDaily, .duetWeekly])
         let ended = usage.replacingOccurrences(of: "2030-01-15", with: "2029-12-31")
         let now = try Date("2030-01-01T00:00:00Z", strategy: .iso8601)
         XCTAssertEqual(try promotions(ended).filter { $0.isCurrent(at: now) }.map(\.kind), [.cloud])

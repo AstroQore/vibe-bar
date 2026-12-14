@@ -1,10 +1,28 @@
 import SwiftUI
 import VibeBarCore
 
-/// Render once per source account. These amounts never enter window forecasts.
+/// Shared by wallet-only balances and the credit rows in Misc Providers.
+struct CreditAmountRow: View {
+    let label: String
+    let value: String
+    let density: Theme.Density
+    var isCompact = false
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(label)
+            Spacer()
+            Text(value)
+                .fontWeight(.semibold)
+                .monospacedDigit()
+        }
+        .font(.system(size: density.bucketTitleFontSize - (isCompact ? 2 : 1)))
+    }
+}
+
+/// Once per account. Recurring allowances travel with their quota buckets.
 struct SubscriptionCreditRows: View {
     let quota: AccountQuota
-    let mode: DisplayMode
     let density: Theme.Density
     let now: Date
     @EnvironmentObject private var settingsStore: SettingsStore
@@ -14,66 +32,64 @@ struct SubscriptionCreditRows: View {
            let extras = quota.providerExtras, extras.tool == quota.tool {
             switch (quota.tool, extras.subscriptionCredits) {
             case (.codex, .codex(let balance)):
-                amount("Codex · " + L10n.Quota.Misc.creditBalance,
-                       balance.formatted(.number.precision(.fractionLength(0...2)).locale(AppLocale.current)))
+                CreditAmountRow(label: L10n.Quota.Misc.creditBalance,
+                                value: balance.formatted(.number.precision(.fractionLength(0...2)).locale(AppLocale.current)),
+                                density: density)
             case (.claude, .claude(let prepaid, let promotions)):
-                ForEach(SubscriptionCredits.currentPromotions(promotions, at: now), id: \.kind) { promo in
-                    promotion(promo)
+                if let cloud = promotions.first(where: { $0.kind == .cloud && $0.isCurrent(at: now) }) {
+                    CreditAmountRow(label: "Claude Cloud", value: usd(cloud.remainingUSD) + " / " + usd(cloud.limitUSD),
+                                    density: density)
+                    if let expiry = cloud.expiresAt {
+                        Text(L10n.Quota.ResetCredits.expiresAt(when: AppLocale.string(expiry, template: "MMMdHHmm")))
+                            .font(.system(size: density.resetCountdownFontSize))
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 if let prepaid {
-                    amount(L10n.Quota.Misc.creditBalance, usd(prepaid))
+                    CreditAmountRow(label: L10n.Quota.Misc.creditBalance, value: usd(prepaid), density: density)
                 }
             default:
                 EmptyView()
             }
             if quota.tool == .claude, extras.extraUsageEnabled, let spend = extras.extraUsageSpendUSD {
                 let cap = extras.extraUsageLimitUSD.map { " / " + usd($0) } ?? ""
-                amount(L10n.Quota.Misc.monthlyCreditsUsed, usd(spend) + cap)
+                CreditAmountRow(label: L10n.Quota.Misc.monthlyCreditsUsed, value: usd(spend) + cap, density: density)
             }
         }
     }
+}
 
-    private func usd(_ value: Double) -> String {
-        value.formatted(.currency(code: "USD").locale(AppLocale.current))
-    }
+/// The provider's actual dollar figures occupy the usual secondary caption.
+struct QuotaCreditCaption: View {
+    let accountId: String?
+    let bucket: QuotaBucket
+    let mode: DisplayMode
+    let now: Date
+    let fontSize: CGFloat
+    @EnvironmentObject private var settingsStore: SettingsStore
+    @EnvironmentObject private var quotaService: QuotaService
 
-    private func amount(_ title: String, _ value: String, exhausted: Bool = false) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 5) {
-            Text(title)
-                .font(.system(size: density.bucketTitleFontSize, weight: .semibold))
-            Spacer(minLength: 2)
-            Text(value)
-                .font(.system(size: density.bucketTitleFontSize, weight: .semibold, design: .rounded).monospacedDigit())
-                .foregroundStyle(exhausted ? Color.red : Color.primary)
-                .lineLimit(1).minimumScaleFactor(0.8)
-                .layoutPriority(1)
-        }
-    }
-
-    private func promotion(_ promo: SubscriptionCredits.Promotion) -> some View {
-        let title = switch promo.kind {
-        case .duetWeekly: "Claude Duet · " + L10n.Quota.Group.weeklyCredits
-        case .duetDaily: "↳ " + L10n.Usage.Filters.range24h
-        case .cloud: "Claude Cloud"
-        }
-        let remaining = mode == .remaining
-        let figure = remaining ? promo.remainingUSD : promo.limitUSD - promo.remainingUSD
-        let caption = remaining ? L10n.Quota.Mode.remaining : L10n.Quota.Mode.used
-        return VStack(alignment: .leading, spacing: 4) {
-            amount(title, caption + " · " + usd(figure) + " / " + usd(promo.limitUSD),
-                   exhausted: promo.remainingUSD == 0)
-            QuotaBarShape(percent: figure / promo.limitUSD * 100, mode: mode, height: 6)
-            Group {
-                if let expiry = promo.expiresAt, expiry <= (promo.resetsAt ?? .distantFuture) {
+    var body: some View {
+        if !settingsStore.settings.costData.privacyModeEnabled, let accountId,
+           case let .claude(_, promotions) = quotaService.cachedQuota(for: accountId)?.providerExtras?.subscriptionCredits,
+           let credit = SubscriptionCredits.currentPromotions(promotions, at: now)
+               .first(where: { $0.bucketID == bucket.id }) {
+            let remaining = mode == .remaining
+            let figure = remaining ? credit.remainingUSD : credit.limitUSD - credit.remainingUSD
+            let label = remaining ? L10n.Quota.Mode.remaining : L10n.Quota.Mode.used
+            HStack(spacing: 4) {
+                Text(usd(figure) + " / " + usd(credit.limitUSD))
+                Text(label)
+                if bucket.resetAt == nil, let expiry = credit.expiresAt {
                     Text(L10n.Quota.ResetCredits.expiresAt(when: AppLocale.string(expiry, template: "MMMdHHmm")))
-                } else if let reset = promo.resetsAt,
-                          let time = ResetCountdownFormatter.stringWithAbsoluteTime(from: reset, now: now) {
-                    Text(L10n.Quota.Reset.in(when: time))
                 }
             }
-            .font(.system(size: density.resetCountdownFontSize).monospacedDigit())
+            .font(.system(size: fontSize).monospacedDigit())
             .foregroundStyle(.secondary)
         }
-        .padding(.leading, promo.kind == .duetDaily ? 12 : 0)
     }
+}
+
+private func usd(_ value: Double) -> String {
+    value.formatted(.currency(code: "USD").locale(AppLocale.current))
 }

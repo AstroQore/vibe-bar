@@ -482,7 +482,9 @@ public enum MenuBarFieldCatalog {
         option(.claude, "daily_routines", "Daily Routines", "Routines"),
         option(.claude, "weekly_opus", "Opus · Weekly", "Opus Weekly"),
         option(.claude, "weekly_fable", "Fable · Weekly", "Fable Weekly"),
-        option(.claude, "weekly_oauth_apps", "OAuth Apps · Weekly", "OAuth Weekly")
+        option(.claude, "weekly_oauth_apps", "OAuth Apps · Weekly", "OAuth Weekly"),
+        option(.claude, "duet_daily", "Duet · Daily", "Duet Daily"),
+        option(.claude, "duet_weekly", "Duet · Weekly", "Duet Weekly")
     ]
 
     // Gemini Web (`gemini.google.com`) exposes a 5-hour rolling

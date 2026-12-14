@@ -402,14 +402,8 @@ private struct MiscQuotaBody: View {
     }
 
     private func creditAmountRow(_ label: String, usd: Double) -> some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(label)
-            Spacer()
-            Text(usd.formatted(.currency(code: "USD").locale(AppLocale.current)))
-                .fontWeight(.semibold)
-                .monospacedDigit()
-        }
-        .font(.system(size: density.bucketTitleFontSize - (isCompact ? 2 : 1)))
+        CreditAmountRow(label: label, value: usd.formatted(.currency(code: "USD").locale(AppLocale.current)),
+                        density: density, isCompact: isCompact)
     }
 
     private func miscBucketRow(_ bucket: QuotaBucket) -> some View {

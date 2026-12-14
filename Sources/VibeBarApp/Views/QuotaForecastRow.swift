@@ -11,6 +11,14 @@ struct QuotaForecastRow: View {
     var displayMode: DisplayMode = .remaining
 
     var body: some View {
+        // At the cap the bar already shows exhaustion. Predicting a future
+        // run-out here produced "Estimated to run out in now".
+        if forecast.currentUsedPercent < 100 {
+            projection
+        }
+    }
+
+    private var projection: some View {
         VStack(alignment: .leading, spacing: 3) {
             if showGuidance {
                 ViewThatFits(in: .horizontal) {

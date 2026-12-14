@@ -255,7 +255,7 @@ struct QuotaGroupCard: View {
                 groupHistoryChart
             }
             if module.showsSourceMetadata, let quota = sourceQuota {
-                SubscriptionCreditRows(quota: quota, mode: mode, density: density, now: now)
+                SubscriptionCreditRows(quota: quota, density: density, now: now)
                     .opacity(needsAccountAction(quota.accountId) ? 0.5 : 1)
                 let ledger = quotaService.resetCreditLedger[quota.accountId] ?? []
                 if ResetCreditsRow.shows(credits: quota.resetCredits, ledger: ledger) {
@@ -639,6 +639,10 @@ struct QuotaGroupCard: View {
                 .font(.system(size: density.subtitleFontSize, weight: .semibold))
                 .foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)
+            if item.tool == .claude {
+                QuotaCreditCaption(accountId: item.accountId, bucket: bucket, mode: mode, now: now,
+                                   fontSize: density.subtitleFontSize)
+            }
             if let capacity = capacityText(for: item) {
                 Text(capacity)
                     .font(.system(size: max(9, density.subtitleFontSize - 1)))

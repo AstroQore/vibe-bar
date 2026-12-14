@@ -17,6 +17,7 @@ enum MiniWindowGroupLabelCatalog {
         .init(id: "claude.routine", title: "CLAUDE · Routine", defaultLabel: "Routine"),
         .init(id: "claude.opus", title: "CLAUDE · Opus", defaultLabel: "Opus"),
         .init(id: "claude.fable", title: "CLAUDE · Fable", defaultLabel: "Fable"),
+        .init(id: "claude.duet", title: "CLAUDE · Duet", defaultLabel: "Duet"),
         .init(id: "claude.oauth", title: "CLAUDE · OAuth", defaultLabel: "OAuth"),
         .init(id: "gemini.all-models", title: "GEMINI WEB · All Models", defaultLabel: "All"),
         .init(id: "gemini.pro", title: "GEMINI · Pro", defaultLabel: "Pro"),

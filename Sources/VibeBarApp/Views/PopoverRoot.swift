@@ -2436,8 +2436,7 @@ struct ProviderQuotaCard: View {
                     VStack(alignment: .leading, spacing: density.cardSpacing) {
                         bucketContent(buckets, accountId: bucketAccountId, now: tickDate)
                         if let creditQuota, creditQuota.providerExtras != nil {
-                            SubscriptionCreditRows(quota: creditQuota, mode: settingsStore.displayMode,
-                                                   density: density, now: tickDate)
+                            SubscriptionCreditRows(quota: creditQuota, density: density, now: tickDate)
                         }
                     }
                 }
@@ -2800,6 +2799,10 @@ struct ProviderBucketRow: View {
                 )
             } else if let pace {
                 UsagePaceRow(pace: pace, now: now, fontSize: density.resetCountdownFontSize)
+            }
+            if tool == .claude {
+                QuotaCreditCaption(accountId: accountId, bucket: bucket, mode: mode, now: now,
+                                   fontSize: density.resetCountdownFontSize)
             }
             // The provider page's whole-window estimate, one secondary line,
             // only where the estimate is reliable — the same dictionary read
