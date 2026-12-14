@@ -32,19 +32,18 @@ struct RemoteCoreConfigSink {
 
 public enum RemoteCoreConfigStore {
     public static func load() throws -> RemoteCoreConfig {
-        let decoded = try VibeBarLocalStore.readJSON(
-            RemoteCoreConfig.self,
-            from: VibeBarLocalStore.remoteCoreConfigURL
-        )
-        return try RemoteCoreConfig(
-            schema: decoded.schema,
-            workspaceID: decoded.workspaceID,
-            coreDeviceID: decoded.coreDeviceID,
-            relayURL: decoded.relayURL,
-            coreEpoch: decoded.coreEpoch,
-            ingestKeyID: decoded.ingestKeyID,
-            probeSigningPublicKeys: decoded.probeSigningPublicKeys
-        )
+        guard let config = try loadIfPresent() else { throw RemoteSyncError.notConfigured }
+        return config
+    }
+
+    /// Absence is the only unconfigured state. The model's decoder validates
+    /// the file, and permission, decoding and validation failures propagate.
+    static func loadIfPresent(at url: URL = VibeBarLocalStore.remoteCoreConfigURL) throws -> RemoteCoreConfig? {
+        do {
+            return try VibeBarLocalStore.readJSON(RemoteCoreConfig.self, from: url)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return nil
+        }
     }
 
     /// Install a workspace binding.
@@ -103,9 +102,8 @@ public enum RemoteCoreConfigStore {
         try sink.storeIdentity(enrollment.identity)
         try install(enrollment.provisioning, sink: sink)
         // The binding has committed, so the recovery record has done its job.
-        // Best-effort: a leftover record is harmless — `pendingEnrollment()`
-        // refuses to hand back one once a workspace is installed, and clears
-        // it then.
+        // Best-effort: pendingEnrollment() will clear a leftover record
+        // for this same binding.
         try? sink.deletePendingEnrollment()
     }
 
@@ -130,20 +128,25 @@ public enum RemoteCoreConfigStore {
         try sink.storePendingEnrollment(enrollment)
     }
 
-    /// A retained enrollment that never finished installing, if any.
-    ///
-    /// Returns nil once this Mac is bound to a workspace: the record is stale
-    /// then, and is cleared rather than offered as a resumable action.
+    /// Find an enrollment whose binding did not finish installing. A
+    /// rejoin can leave the previous binding on disk until its save succeeds.
     public static func pendingEnrollment() -> RemoteEnrollmentResult? {
         pendingEnrollment(sink: .live)
     }
 
     static func pendingEnrollment(sink: RemoteCoreConfigSink) -> RemoteEnrollmentResult? {
-        guard (try? sink.loadConfig()) == nil else {
+        guard let pending = try? sink.loadPendingEnrollment() else { return nil }
+        let provisioning = pending.provisioning
+        if let installed = try? sink.loadConfig(),
+           installed.workspaceID == provisioning.workspaceID,
+           installed.coreDeviceID == provisioning.coreDeviceID,
+           installed.coreEpoch == provisioning.coreEpoch,
+           installed.ingestKeyID == provisioning.ingestKeyID,
+           installed.relayURL == provisioning.relayURL {
             try? sink.deletePendingEnrollment()
             return nil
         }
-        return try? sink.loadPendingEnrollment()
+        return pending
     }
 
     /// Forget a retained enrollment. The workspace still counts this Mac as
@@ -203,7 +206,9 @@ public enum RemoteCoreConfigStore {
     }
 
     public static func writePublicDescriptor(to url: URL) throws {
-        let descriptor = try RemoteCoreIdentityStore.loadOrCreate().publicDescriptor
+        let descriptor = try RemoteCoreIdentityStore.loadOrCreateForManualPairing(
+            isUnconfigured: { try loadIfPresent() == nil }
+        ).publicDescriptor
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(descriptor)

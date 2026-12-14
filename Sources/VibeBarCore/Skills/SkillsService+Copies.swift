@@ -166,10 +166,7 @@ extension SkillsService {
         guard SkillFileSystem.kind(of: source.appendingPathComponent("SKILL.md")) == .regularFile else {
             throw SkillError.missingSkillMD(existing.directory)
         }
-        let copyName = SkillFrontmatterParser.parse(
-            contentsOf: source.appendingPathComponent("SKILL.md")
-        ).name ?? existing.directory
-        guard copyName == existing.name else { throw SkillError.directoryConflict(copyName) }
+        var skill = try Self.sharedContentRecord(existing, directoryName: existing.directory, from: source)
 
         try backups.createBackup(of: existing.directory, skill: existing)
 
@@ -179,15 +176,7 @@ extension SkillsService {
         }
         try SkillFileSystem.replaceDirectory(at: destination, withCopyOf: source)
 
-        let frontmatter = SkillFrontmatterParser.parse(
-            contentsOf: destination.appendingPathComponent("SKILL.md")
-        )
-        var skill = existing
-        // Identical by the check above; the registry name never changes here.
-        skill.name = existing.name
-        skill.description = frontmatter.description
         skill.contentHash = try SkillDirectoryHasher.hash(directory: destination)
-        skill.updatedAt = Date()
         for (app, materialization) in existing.apps
         where app.supportsProjection && materialization.method == .copy {
             skill.apps[app] = try engine.materialize(
@@ -199,6 +188,29 @@ extension SkillsService {
         }
         try await store.upsert(skill)
         return skill
+    }
+
+    /// Both the normal shared commit and the tidy transaction validate the
+    /// same frontmatter and preserve the same registry identity.
+    nonisolated static func sharedContentRecord(
+        _ existing: Skill?, directoryName: String, from source: URL, legacyHash: String? = nil
+    ) throws -> Skill {
+        let file = source.appendingPathComponent("SKILL.md")
+        guard SkillFileSystem.kind(of: file) == .regularFile else { throw SkillError.missingSkillMD(directoryName) }
+        let frontmatter = SkillFrontmatterParser.parse(contentsOf: file)
+        let name = frontmatter.name ?? directoryName
+        let hash = try legacyHash ?? SkillDirectoryHasher.hash(directory: source)
+        if var existing {
+            guard existing.name == name else { throw SkillError.directoryConflict(name) }
+            existing.description = frontmatter.description
+            existing.contentHash = hash
+            existing.updatedAt = Date()
+            return existing
+        }
+        return Skill(
+            id: .local(directory: directoryName), name: name, description: frontmatter.description,
+            directory: directoryName, installedAt: Date(), contentHash: hash
+        )
     }
 
     /// Installs a built-in (or any scanned copy) into the shared library
@@ -247,10 +259,12 @@ extension SkillsService {
             if directoryKey != copy.groupKey { byKey[directoryKey, default: []].append(index) }
         }
 
+        let keepBoth = SkillTidyDecisions(homeDirectory: homeDirectory).read()
         var matched: Set<Int> = []
         var installed = skills
         for position in installed.indices {
             var skill = installed[position]
+            skill.managedTidyConflictCount = managedTidyConflictCount(skill, keepBoth: keepBoth)
             let candidates = Set(
                 (byKey[skill.name.lowercased()] ?? []) + (byKey[skill.directory.lowercased()] ?? [])
             )
@@ -294,15 +308,22 @@ extension SkillsService {
                 installed[position] = skill
                 continue
             }
-            let shared = copyScanner.sharedCopy(directoryName: skill.directory)
-                .map(copyScanner.withContentHash)
+            let hasIndependentCopy = others.contains { !$0.location.isBuiltIn }
+            let shared = copyScanner.sharedCopy(directoryName: skill.directory).map {
+                copyScanner.withContentHash($0, comparingForTidy: hasIndependentCopy)
+            }
             let sharedHash = shared?.contentHash ?? skill.contentHash
             skill.otherCopies = others
                 .map { copy in
-                    var compared = copyScanner.withContentHash(copy)
+                    var compared = copyScanner.withContentHash(copy, comparingForTidy: !copy.location.isBuiltIn)
                     compared.sameAsShared = sharedHash != nil && compared.contentHash == sharedHash
-                    if case .appFolder = compared.location {
+                    if case let .appFolder(app) = compared.location {
                         compared.shadowsShared = compared.directoryName == skill.directory
+                        if let copyHash = compared.tidyContentHash, let sharedHash = shared?.tidyContentHash {
+                            let id = SkillTidyItem.ID(app: app, directoryName: compared.directoryName)
+                            compared.requiresTidyResolution = copyHash != sharedHash
+                                && !keepBoth.contains(.init(id: id, copyHash: copyHash, sharedHash: sharedHash))
+                        }
                     }
                     return compared
                 }

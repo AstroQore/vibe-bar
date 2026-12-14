@@ -133,6 +133,7 @@ struct WorkbenchRootView: View {
         // rather than under it), then the header over the content.
         let header = WorkbenchPageHeader(
             page: page,
+            subtitle: subtitle(for: page),
             status: pageStatus,
             appearanceIsDark: (appearanceOverride ?? colorScheme) == .dark,
             onToggleAppearance: toggleAppearance,
@@ -171,6 +172,19 @@ struct WorkbenchRootView: View {
         .onChange(of: navigation.selectedPage) { _, newValue in
             guard let newValue, newValue.isPrimary else { return }
             storedPage = newValue.rawValue
+        }
+    }
+
+    private func subtitle(for page: WorkbenchPage) -> String {
+        switch page {
+        case .usageStats:
+            return workbench.usageStats.deviceFilter.subtitle(for: workbench.usageStats.selectedDevices)
+        case .sessionManager:
+            let sync = environment.deviceSync.presentation
+            return sync.isMember && sync.preferences.syncSessions
+                ? L10n.Workbench.Page.Sessions.subtitleDevices : page.subtitle
+        default:
+            return page.subtitle
         }
     }
 
@@ -302,11 +316,12 @@ struct WorkbenchRootView: View {
         case .resets:
             ResetsPage(density: density)
         case .skillsManager:
-            SkillsManagerPage(density: density, model: workbench.skills, library: workbench.library, insights: environment.sessionInsights)
+            SkillsManagerPage(density: density, model: workbench.skills, library: workbench.library, insights: environment.sessionInsights,
+                              deviceSync: environment.deviceSync)
         case .libraryMCP:
             LibraryMCPPage(density: density, model: workbench.library)
         case .libraryInstructions:
-            LibraryInstructionsPage(density: density, model: workbench.library)
+            LibraryInstructionsPage(density: density, model: workbench.library, deviceSync: environment.deviceSync)
         case .libraryMemory:
             MemoryPage(density: density, controller: environment.memory)
         case .libraryResources:
@@ -344,6 +359,7 @@ private struct WorkbenchSidebar: View {
                 .padding(.horizontal, WorkbenchPorcelain.Navigation.rowPadding)
                 .padding(.bottom, 8)
 
+            WorkbenchSyncIndicator()
             row(for: .settings)
             Text(versionLabel)
                 .font(.system(size: 10, weight: .medium))
@@ -392,8 +408,22 @@ private struct WorkbenchSidebar: View {
     }
 }
 
+/// Device sync's state above the Settings row, while this Mac is in a group.
+private struct WorkbenchSyncIndicator: View {
+    @EnvironmentObject private var environment: AppEnvironment
+
+    var body: some View {
+        DeviceSyncIndicator(model: environment.deviceSync) {
+            environment.showSettings(.page(.remote))
+        }
+        .padding(.horizontal, WorkbenchPorcelain.Navigation.rowPadding - 7)
+        .padding(.bottom, 6)
+    }
+}
+
 private struct WorkbenchPageHeader: View {
     let page: WorkbenchPage
+    let subtitle: String
     let status: String?
     let appearanceIsDark: Bool
     let onToggleAppearance: () -> Void
@@ -405,7 +435,7 @@ private struct WorkbenchPageHeader: View {
                 Text(page.title)
                     .font(.system(size: 22, weight: .bold))
                     .tracking(-0.35)
-                Text(page.subtitle)
+                Text(subtitle)
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
             }

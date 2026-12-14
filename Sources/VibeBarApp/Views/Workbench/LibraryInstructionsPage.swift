@@ -8,6 +8,8 @@ import VibeBarCore
 struct LibraryInstructionsPage: View {
     let density: Theme.Density
     @ObservedObject var model: AgentLibraryManagerModel
+    /// The sync group, for AGENTS.md's state across devices.
+    var deviceSync: DeviceSyncModel?
 
     var body: some View {
         VStack(alignment: .leading, spacing: density.interSectionSpacing) {
@@ -20,6 +22,7 @@ struct LibraryInstructionsPage: View {
             LibraryMessage(message: model.message)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: density.interSectionSpacing) {
+                    if let deviceSync { DeviceSyncInstructionsCard(density: density, model: deviceSync) }
                     ForEach(model.instructions.filter { $0.status != .unsupported }) { row in instruction(row) }
                     LibraryBlocksSection(density: density, model: model)
                 }.frame(maxWidth: .infinity, alignment: .leading)

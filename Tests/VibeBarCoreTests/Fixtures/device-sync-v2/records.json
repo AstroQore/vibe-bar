@@ -1,0 +1,1145 @@
+{
+  "commit": [
+    {
+      "head": "first",
+      "records": [
+        "add",
+        "second"
+      ],
+      "result": "applied"
+    },
+    {
+      "head": "first",
+      "records": [
+        "add",
+        "second"
+      ],
+      "result": "repeated",
+      "rotate": true
+    },
+    {
+      "head": "empty",
+      "reason": "head_conflict",
+      "records": []
+    },
+    {
+      "head": "first-alternate",
+      "reason": "head_conflict",
+      "records": [
+        "add",
+        "second"
+      ]
+    },
+    {
+      "head": "stale-generation",
+      "reason": "stale_generation",
+      "records": [
+        "deletion",
+        "replacement"
+      ]
+    },
+    {
+      "head": "first",
+      "reason": "head_conflict",
+      "records": [
+        "second",
+        "add"
+      ]
+    }
+  ],
+  "commit_incomplete": [
+    {
+      "head": "first",
+      "records": [
+        "add",
+        "second"
+      ],
+      "result": "applied"
+    },
+    {
+      "head": "changed",
+      "records": [
+        "deletion",
+        "replacement"
+      ],
+      "result": "applied"
+    },
+    {
+      "head": "empty",
+      "records": [],
+      "result": "applied",
+      "rotate": true
+    },
+    {
+      "head": "current-generation-old-roster",
+      "records": [
+        "reset"
+      ],
+      "result": "applied"
+    },
+    {
+      "head": "late-after-old-roster",
+      "records": [
+        "later"
+      ],
+      "result": "applied"
+    }
+  ],
+  "digests": {
+    "adds": {
+      "buckets": {
+        "13": "Rr3eNusuqtddKrl6NsD-HiyqxdSt-8iPflz0-fQt6-0",
+        "249": "N-7lXi_vTwsNK_bu6aq8wHk_DK1zunWeatQol8tz9Bk"
+      },
+      "digest": "OgvL4Nr0HPbFHqRIem6N1qHiVT7DwprC2k3FsZWKnMg",
+      "records": [
+        "add",
+        "second"
+      ]
+    },
+    "delete": {
+      "buckets": {
+        "13": "26YHg1Bv5_Wf5SbYrhXVBTlHKeC_JW6ox8BygPD4x2s",
+        "249": "qhinVbsomcIiaTmY4KAZ5u_yItj2u_5Kcuzy57R77Qo"
+      },
+      "digest": "k-mtwEwv3Vl2aRuDLoQWX69Q8G6pO5imLL7kmCRczf8",
+      "records": [
+        "deletion",
+        "replacement"
+      ]
+    },
+    "empty": {
+      "buckets": {},
+      "digest": "Donn7XTJpZRMiGWF1jTjxo9NzNCjGWj-UtbfCHPM3sY",
+      "records": []
+    },
+    "late": {
+      "buckets": {
+        "161": "YYMokCMG0-5k6JwlB5fMrOdm6JAcEdFaZtNmllHqdn0",
+        "83": "rgHoFpQim653dqkXatVNjX1tfywC-kMgIyLqjCO_zpk"
+      },
+      "digest": "nKNqcGC0-UKpsi6FoUETv0uFEucR4ONGu4kfw88VSi0",
+      "records": [
+        "later",
+        "reset"
+      ]
+    },
+    "replace": {
+      "buckets": {
+        "13": "Rr3eNusuqtddKrl6NsD-HiyqxdSt-8iPflz0-fQt6-0",
+        "249": "qhinVbsomcIiaTmY4KAZ5u_yItj2u_5Kcuzy57R77Qo"
+      },
+      "digest": "ZFfzvDkJzyI8NDxGfMcC2_WUbQlA1WsfutP06CRIDQ0",
+      "records": [
+        "second",
+        "replacement"
+      ]
+    },
+    "reset": {
+      "buckets": {
+        "83": "rgHoFpQim653dqkXatVNjX1tfywC-kMgIyLqjCO_zpk"
+      },
+      "digest": "FVC7vjVLGIFF223HD9GdLd57nEWVagTT_mJ1luyIToo",
+      "records": [
+        "reset"
+      ]
+    },
+    "same-bucket": {
+      "buckets": {
+        "255": "K8JfsjiGDKoqEkRfUIAGZs80slgU7mmymJYhtr5HbHg"
+      },
+      "digest": "7gN5QyLCJav1pDekHsrm5pyM5AJ6raQocMK70KCYp3k",
+      "records": [
+        "same-bucket-high",
+        "same-bucket-low"
+      ]
+    }
+  },
+  "heads": {
+    "changed": {
+      "base": 0,
+      "collection": "usage",
+      "complete": true,
+      "count": 2,
+      "digest": "k-mtwEwv3Vl2aRuDLoQWX69Q8G6pO5imLL7kmCRczf8",
+      "head": 2,
+      "owner": "10000000-0000-4000-8000-000000000001",
+      "previous": "hCjT4fNNQ3PyIU16NF96Q40OB1uuBTdkbXwbDkr5kVQ",
+      "roster": 1,
+      "roster_hash": "E0o8gJePM7iaWiTLUL9OU6K9kiTC-VOzp4HpNBqwF5I",
+      "signature": "fgz-2hTouXB-XzdfoH28PLi6TQ0XkK7e3neXyPybeIdUWY2rTCxWn_uXePTykBiJV932tP8XFfy_Txss85Fk3g",
+      "v": 2,
+      "workspace": "00000000-0000-4000-8000-000000000001"
+    },
+    "current-generation-old-roster": {
+      "base": 4,
+      "collection": "usage",
+      "complete": false,
+      "count": 1,
+      "digest": "FVC7vjVLGIFF223HD9GdLd57nEWVagTT_mJ1luyIToo",
+      "head": 4,
+      "owner": "10000000-0000-4000-8000-000000000001",
+      "previous": "YpHJTIlDYbDdYvYHlSHh2IcDW6Uv2S44Huew85TSCKc",
+      "roster": 1,
+      "roster_hash": "E0o8gJePM7iaWiTLUL9OU6K9kiTC-VOzp4HpNBqwF5I",
+      "signature": "erwyRC1apqmnkRjQTFF6Q-rg5vSDpDSXKpIQD-tDlptyTaRq9kBDVirin1sdNkdlOpp_-JzATZR92PeOCfp_kg",
+      "v": 2,
+      "workspace": "00000000-0000-4000-8000-000000000001"
+    },
+    "empty": {
+      "base": 3,
+      "collection": "usage",
+      "complete": false,
+      "count": 0,
+      "digest": "Donn7XTJpZRMiGWF1jTjxo9NzNCjGWj-UtbfCHPM3sY",
+      "head": 3,
+      "owner": "10000000-0000-4000-8000-000000000001",
+      "previous": "v0SLbhSwW-NQa4Q8OlV3tbkxs_VfLtOLHH0UL05kCxg",
+      "roster": 3,
+      "roster_hash": "kfleUTLFkBp7-swDWDuDRX7khqjqk_NNZQn1H9BIJLY",
+      "signature": "p9l9H2e1KdqtK-YqaLNz9ek6Ws0uBVqeyeeF9Pd24j0p4r5gLofZj8pKOeSPrE1QSXaZJrTzJFnRsnN2k21JTQ",
+      "v": 2,
+      "workspace": "00000000-0000-4000-8000-000000000001"
+    },
+    "first": {
+      "base": 0,
+      "collection": "usage",
+      "complete": true,
+      "count": 2,
+      "digest": "OgvL4Nr0HPbFHqRIem6N1qHiVT7DwprC2k3FsZWKnMg",
+      "head": 1,
+      "owner": "10000000-0000-4000-8000-000000000001",
+      "previous": null,
+      "roster": 1,
+      "roster_hash": "E0o8gJePM7iaWiTLUL9OU6K9kiTC-VOzp4HpNBqwF5I",
+      "signature": "_cKRXmJpMbF7a__JD6RyV9-r8Ptr643cxSmiM5GipNRmCvQ9Fi9GP_iObbrGNHfYTr2V7rlm3HBtHGK9_fzvGA",
+      "v": 2,
+      "workspace": "00000000-0000-4000-8000-000000000001"
+    },
+    "first-alternate": {
+      "base": 0,
+      "collection": "usage",
+      "complete": false,
+      "count": 2,
+      "digest": "OgvL4Nr0HPbFHqRIem6N1qHiVT7DwprC2k3FsZWKnMg",
+      "head": 1,
+      "owner": "10000000-0000-4000-8000-000000000001",
+      "previous": null,
+      "roster": 1,
+      "roster_hash": "E0o8gJePM7iaWiTLUL9OU6K9kiTC-VOzp4HpNBqwF5I",
+      "signature": "u0z2X4DnMn8rOPBDoRo-EzO037AVnudMjFA7MxLWoltw_PbmUIwZ2CMZxv1XhgEMxZ2hllyk60x99JWBNZb5_A",
+      "v": 2,
+      "workspace": "00000000-0000-4000-8000-000000000001"
+    },
+    "fork": {
+      "base": 0,
+      "collection": "usage",
+      "complete": false,
+      "count": 2,
+      "digest": "k-mtwEwv3Vl2aRuDLoQWX69Q8G6pO5imLL7kmCRczf8",
+      "head": 2,
+      "owner": "10000000-0000-4000-8000-000000000001",
+      "previous": "hCjT4fNNQ3PyIU16NF96Q40OB1uuBTdkbXwbDkr5kVQ",
+      "roster": 1,
+      "roster_hash": "E0o8gJePM7iaWiTLUL9OU6K9kiTC-VOzp4HpNBqwF5I",
+      "signature": "ICNoaSD-_BCdleNKdeh4_aTUax9Ul_ianmCfW_9Pu7I7rchLofxgO6foTGdSgSyxhOBkw5lJBhDSNMInQuekhw",
+      "v": 2,
+      "workspace": "00000000-0000-4000-8000-000000000001"
+    },
+    "late": {
+      "base": 4,
+      "collection": "usage",
+      "complete": true,
+      "count": 2,
+      "digest": "nKNqcGC0-UKpsi6FoUETv0uFEucR4ONGu4kfw88VSi0",
+      "head": 5,
+      "owner": "10000000-0000-4000-8000-000000000001",
+      "previous": "5THXFRGmMQfhVSK7ZRummww11C4hT_YQBCQ0NnV0PSY",
+      "roster": 3,
+      "roster_hash": "kfleUTLFkBp7-swDWDuDRX7khqjqk_NNZQn1H9BIJLY",
+      "signature": "qinwX7uX-cT5rbOCIg017oKPaLJbVPI12xBn9TFUHaoPpEkaoIamnHHcp-OoheT-8zWD-TPVbeeA-Z3CENPP3Q",
+      "v": 2,
+      "workspace": "00000000-0000-4000-8000-000000000001"
+    },
+    "late-after-old-roster": {
+      "base": 4,
+      "collection": "usage",
+      "complete": true,
+      "count": 2,
+      "digest": "nKNqcGC0-UKpsi6FoUETv0uFEucR4ONGu4kfw88VSi0",
+      "head": 5,
+      "owner": "10000000-0000-4000-8000-000000000001",
+      "previous": "qcGQulg2RzCDt2iT3Ab7DEPNLaGdzbkxlETA_INrLJU",
+      "roster": 3,
+      "roster_hash": "kfleUTLFkBp7-swDWDuDRX7khqjqk_NNZQn1H9BIJLY",
+      "signature": "dDzTbLRv8kz1w9bPj4T23qPCFSman-LjlDPVOXuuP_VtWvBB3F_Ei-DMW2p098cXFToq6HwuMCm_174OCbiKSA",
+      "v": 2,
+      "workspace": "00000000-0000-4000-8000-000000000001"
+    },
+    "read-base-rollback": {
+      "base": 0,
+      "collection": "usage",
+      "complete": true,
+      "count": 2,
+      "digest": "nKNqcGC0-UKpsi6FoUETv0uFEucR4ONGu4kfw88VSi0",
+      "head": 6,
+      "owner": "10000000-0000-4000-8000-000000000001",
+      "previous": "4DDv0vbzemzfCSqSv4SMM7HZlMc1ER7dGPQcC7BBh2A",
+      "roster": 3,
+      "roster_hash": "kfleUTLFkBp7-swDWDuDRX7khqjqk_NNZQn1H9BIJLY",
+      "signature": "6DT-SqXDqz4ODARRBoQMUsz_Jd00oYPEFkicXWrAN9oa_FUgRlEZzeSgXr2NddUslLh195JWMA3e-xgLFyc3-A",
+      "v": 2,
+      "workspace": "00000000-0000-4000-8000-000000000001"
+    },
+    "reset": {
+      "base": 4,
+      "collection": "usage",
+      "complete": false,
+      "count": 1,
+      "digest": "FVC7vjVLGIFF223HD9GdLd57nEWVagTT_mJ1luyIToo",
+      "head": 4,
+      "owner": "10000000-0000-4000-8000-000000000001",
+      "previous": "YpHJTIlDYbDdYvYHlSHh2IcDW6Uv2S44Huew85TSCKc",
+      "roster": 3,
+      "roster_hash": "kfleUTLFkBp7-swDWDuDRX7khqjqk_NNZQn1H9BIJLY",
+      "signature": "Ke42gMPFzhnH7KJt2hBi-rOx0EdqYicvvJcvBkGyJSdZ4ggMZvDjOGrFS0oDZadF7yHH6wK7114_icKMgE80cw",
+      "v": 2,
+      "workspace": "00000000-0000-4000-8000-000000000001"
+    },
+    "stale-generation": {
+      "base": 0,
+      "collection": "usage",
+      "complete": true,
+      "count": 2,
+      "digest": "k-mtwEwv3Vl2aRuDLoQWX69Q8G6pO5imLL7kmCRczf8",
+      "head": 2,
+      "owner": "10000000-0000-4000-8000-000000000001",
+      "previous": "hCjT4fNNQ3PyIU16NF96Q40OB1uuBTdkbXwbDkr5kVQ",
+      "roster": 3,
+      "roster_hash": "kfleUTLFkBp7-swDWDuDRX7khqjqk_NNZQn1H9BIJLY",
+      "signature": "93V6XCs5opTuwFVxSi3CGOCywZLyEVHVUL18u_iySjgPInId6K5nSgdSUKAXiDzl_naU5Ch-DLDVNiv0BiOGew",
+      "v": 2,
+      "workspace": "00000000-0000-4000-8000-000000000001"
+    },
+    "unknown-roster": {
+      "base": 0,
+      "collection": "usage",
+      "complete": true,
+      "count": 2,
+      "digest": "OgvL4Nr0HPbFHqRIem6N1qHiVT7DwprC2k3FsZWKnMg",
+      "head": 1,
+      "owner": "10000000-0000-4000-8000-000000000001",
+      "previous": null,
+      "roster": 1,
+      "roster_hash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "signature": "OdryZ4ad4IH3iTJAmGYaFbuJ0IdN3induojAwIpjKdJunQY2vJGYvZCbph1zCnWqLgCYufxjlSs91OEfOlQo5Q",
+      "v": 2,
+      "workspace": "00000000-0000-4000-8000-000000000001"
+    },
+    "wrong-digest": {
+      "base": 0,
+      "collection": "usage",
+      "complete": true,
+      "count": 2,
+      "digest": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "head": 1,
+      "owner": "10000000-0000-4000-8000-000000000001",
+      "previous": null,
+      "roster": 1,
+      "roster_hash": "E0o8gJePM7iaWiTLUL9OU6K9kiTC-VOzp4HpNBqwF5I",
+      "signature": "TskSID9FydStHBl4mYHB7U0C-HKE4xvjse4r4owNaRwSMO0dB1yp9MRPAjzrANUzC8dzV4Y90zD1fuNAU4NwMw",
+      "v": 2,
+      "workspace": "00000000-0000-4000-8000-000000000001"
+    },
+    "wrong-owner": {
+      "base": 0,
+      "collection": "usage",
+      "complete": true,
+      "count": 0,
+      "digest": "Donn7XTJpZRMiGWF1jTjxo9NzNCjGWj-UtbfCHPM3sY",
+      "head": 1,
+      "owner": "10000000-0000-4000-8000-000000000002",
+      "previous": null,
+      "roster": 3,
+      "roster_hash": "kfleUTLFkBp7-swDWDuDRX7khqjqk_NNZQn1H9BIJLY",
+      "signature": "Xhxa5PsJyOqrZGjaY07Kjz4-bX-OYEZVDLhyGQj-DVhIXa0gqzw834-dzgRe36CYDG2XbkLDXdBXWrrXoat7Ew",
+      "v": 2,
+      "workspace": "00000000-0000-4000-8000-000000000001"
+    }
+  },
+  "identifiers": {
+    "add": "-/claudeCode/2030-01-02T03/0",
+    "deletion": "-/claudeCode/2030-01-02T03/1",
+    "later": "-/claudeCode/2030-01-02T03/3",
+    "replacement": "-/claudeCode/2030-01-02T03/0",
+    "reset": "-/claudeCode/2030-01-02T03/2",
+    "second": "-/claudeCode/2030-01-02T03/1"
+  },
+  "payloads": {
+    "add": {
+      "events": [],
+      "harness": "claudeCode",
+      "hour": "2030-01-02T03:00:00Z",
+      "id": "-/claudeCode/2030-01-02T03/0",
+      "kind": "usage_hour",
+      "parser": 1,
+      "schema": 1,
+      "via": null
+    },
+    "deletion": {},
+    "later": {
+      "events": [],
+      "harness": "claudeCode",
+      "hour": "2030-01-02T03:00:00Z",
+      "id": "-/claudeCode/2030-01-02T03/3",
+      "kind": "usage_hour",
+      "parser": 1,
+      "schema": 1,
+      "via": null
+    },
+    "replacement": {
+      "events": [],
+      "harness": "claudeCode",
+      "hour": "2030-01-02T03:00:00Z",
+      "id": "-/claudeCode/2030-01-02T03/0",
+      "kind": "usage_hour",
+      "parser": 2,
+      "schema": 1,
+      "via": null
+    },
+    "reset": {
+      "events": [],
+      "harness": "claudeCode",
+      "hour": "2030-01-02T03:00:00Z",
+      "id": "-/claudeCode/2030-01-02T03/2",
+      "kind": "usage_hour",
+      "parser": 1,
+      "schema": 1,
+      "via": null
+    },
+    "second": {
+      "events": [],
+      "harness": "claudeCode",
+      "hour": "2030-01-02T03:00:00Z",
+      "id": "-/claudeCode/2030-01-02T03/1",
+      "kind": "usage_hour",
+      "parser": 1,
+      "schema": 1,
+      "via": null
+    }
+  },
+  "reader": [
+    {
+      "name": "replaced-between-pages",
+      "pages": [
+        {
+          "drained": false,
+          "head": "first",
+          "reason": null,
+          "records": [
+            "add"
+          ],
+          "state": "pending",
+          "verified": null,
+          "visible": null
+        },
+        {
+          "drained": true,
+          "head": "changed",
+          "reason": null,
+          "records": [
+            "deletion",
+            "replacement"
+          ],
+          "state": "current",
+          "verified": 2,
+          "visible": 2
+        }
+      ]
+    },
+    {
+      "name": "incomplete-then-complete",
+      "pages": [
+        {
+          "drained": true,
+          "head": "first",
+          "reason": null,
+          "records": [
+            "add",
+            "second"
+          ],
+          "state": "current",
+          "verified": 1,
+          "visible": 1
+        },
+        {
+          "drained": true,
+          "head": "reset",
+          "reason": null,
+          "records": [
+            "reset"
+          ],
+          "state": "incomplete",
+          "verified": 4,
+          "visible": 1
+        },
+        {
+          "drained": true,
+          "head": "late",
+          "reason": null,
+          "records": [
+            "later",
+            "reset"
+          ],
+          "state": "current",
+          "verified": 5,
+          "visible": 5
+        }
+      ]
+    },
+    {
+      "name": "late-reset",
+      "pages": [
+        {
+          "drained": true,
+          "head": "first",
+          "reason": null,
+          "records": [
+            "add",
+            "second"
+          ],
+          "state": "current",
+          "verified": 1,
+          "visible": 1
+        },
+        {
+          "drained": true,
+          "head": "late",
+          "reason": null,
+          "records": [
+            "later",
+            "reset"
+          ],
+          "state": "current",
+          "verified": 5,
+          "visible": 5
+        }
+      ]
+    },
+    {
+      "name": "incomplete-pins",
+      "pages": [
+        {
+          "drained": true,
+          "head": "first",
+          "reason": null,
+          "records": [
+            "add",
+            "second"
+          ],
+          "state": "current",
+          "verified": 1,
+          "visible": 1
+        },
+        {
+          "drained": true,
+          "head": "reset",
+          "reason": null,
+          "records": [
+            "reset"
+          ],
+          "state": "incomplete",
+          "verified": 4,
+          "visible": 1
+        },
+        {
+          "drained": true,
+          "head": "changed",
+          "reason": "head_rollback",
+          "records": [
+            "deletion",
+            "replacement"
+          ],
+          "state": "conflict",
+          "verified": 4,
+          "visible": 1
+        }
+      ]
+    },
+    {
+      "name": "empty-reset",
+      "pages": [
+        {
+          "drained": true,
+          "head": "first",
+          "reason": null,
+          "records": [
+            "add",
+            "second"
+          ],
+          "state": "current",
+          "verified": 1,
+          "visible": 1
+        },
+        {
+          "drained": true,
+          "head": "empty",
+          "reason": null,
+          "records": [],
+          "state": "incomplete",
+          "verified": 3,
+          "visible": 1
+        }
+      ]
+    },
+    {
+      "floor": "changed",
+      "name": "below-floor",
+      "pages": [
+        {
+          "drained": true,
+          "head": "first",
+          "reason": "below_floor",
+          "records": [
+            "add",
+            "second"
+          ],
+          "state": "incomplete",
+          "verified": null,
+          "visible": null
+        }
+      ]
+    },
+    {
+      "floor": "changed",
+      "name": "floor-match",
+      "pages": [
+        {
+          "drained": true,
+          "head": "changed",
+          "reason": null,
+          "records": [
+            "deletion",
+            "replacement"
+          ],
+          "state": "current",
+          "verified": 2,
+          "visible": 2
+        }
+      ]
+    },
+    {
+      "floor": "changed",
+      "name": "floor-fork",
+      "pages": [
+        {
+          "drained": true,
+          "head": "fork",
+          "reason": "head_fork",
+          "records": [
+            "deletion",
+            "replacement"
+          ],
+          "state": "conflict",
+          "verified": null,
+          "visible": null
+        }
+      ]
+    },
+    {
+      "name": "rollback",
+      "pages": [
+        {
+          "drained": true,
+          "head": "first",
+          "reason": null,
+          "records": [
+            "add",
+            "second"
+          ],
+          "state": "current",
+          "verified": 1,
+          "visible": 1
+        },
+        {
+          "drained": true,
+          "head": "changed",
+          "reason": null,
+          "records": [
+            "deletion",
+            "replacement"
+          ],
+          "state": "current",
+          "verified": 2,
+          "visible": 2
+        },
+        {
+          "drained": true,
+          "head": "first",
+          "reason": "head_rollback",
+          "records": [],
+          "state": "conflict",
+          "verified": 2,
+          "visible": 2
+        }
+      ]
+    },
+    {
+      "name": "fork",
+      "pages": [
+        {
+          "drained": true,
+          "head": "first",
+          "reason": null,
+          "records": [
+            "add",
+            "second"
+          ],
+          "state": "current",
+          "verified": 1,
+          "visible": 1
+        },
+        {
+          "drained": true,
+          "head": "changed",
+          "reason": null,
+          "records": [
+            "deletion",
+            "replacement"
+          ],
+          "state": "current",
+          "verified": 2,
+          "visible": 2
+        },
+        {
+          "drained": true,
+          "head": "fork",
+          "reason": "head_fork",
+          "records": [],
+          "state": "conflict",
+          "verified": 2,
+          "visible": 2
+        }
+      ]
+    },
+    {
+      "name": "wrong-owner",
+      "pages": [
+        {
+          "drained": true,
+          "head": "wrong-owner",
+          "reason": "wrong_owner_scope",
+          "records": [],
+          "state": "incomplete",
+          "verified": null,
+          "visible": null
+        }
+      ]
+    },
+    {
+      "name": "unknown-roster",
+      "pages": [
+        {
+          "drained": true,
+          "head": "unknown-roster",
+          "reason": "unknown_roster",
+          "records": [],
+          "state": "incomplete",
+          "verified": null,
+          "visible": null
+        }
+      ]
+    },
+    {
+      "name": "missing-record",
+      "pages": [
+        {
+          "drained": true,
+          "head": "first",
+          "reason": "count_mismatch",
+          "records": [
+            "add"
+          ],
+          "state": "incomplete",
+          "verified": null,
+          "visible": null
+        }
+      ]
+    },
+    {
+      "name": "withheld-or-altered",
+      "pages": [
+        {
+          "drained": true,
+          "head": "wrong-digest",
+          "reason": "digest_mismatch",
+          "records": [
+            "add",
+            "second"
+          ],
+          "state": "incomplete",
+          "verified": null,
+          "visible": null
+        }
+      ]
+    },
+    {
+      "name": "base-rollback",
+      "pages": [
+        {
+          "drained": true,
+          "head": "first",
+          "reason": null,
+          "records": [
+            "add",
+            "second"
+          ],
+          "state": "current",
+          "verified": 1,
+          "visible": 1
+        },
+        {
+          "drained": true,
+          "head": "late",
+          "reason": null,
+          "records": [
+            "later",
+            "reset"
+          ],
+          "state": "current",
+          "verified": 5,
+          "visible": 5
+        },
+        {
+          "drained": true,
+          "head": "read-base-rollback",
+          "reason": "base_rollback",
+          "records": [],
+          "state": "incomplete",
+          "verified": 5,
+          "visible": 5
+        }
+      ]
+    },
+    {
+      "name": "at-revocation-last",
+      "pages": [
+        {
+          "drained": true,
+          "head": "changed",
+          "reason": null,
+          "records": [
+            "deletion",
+            "replacement"
+          ],
+          "state": "current",
+          "verified": 2,
+          "visible": 2
+        }
+      ],
+      "revoked": true
+    },
+    {
+      "name": "past-revocation-last",
+      "pages": [
+        {
+          "drained": true,
+          "head": "changed",
+          "reason": null,
+          "records": [
+            "deletion",
+            "replacement"
+          ],
+          "state": "current",
+          "verified": 2,
+          "visible": 2
+        },
+        {
+          "drained": true,
+          "head": "late",
+          "reason": "revoked_last",
+          "records": [
+            "later",
+            "reset"
+          ],
+          "state": "incomplete",
+          "verified": 2,
+          "visible": 2
+        }
+      ],
+      "revoked": true
+    }
+  ],
+  "record_secret_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+  "records": {
+    "add": {
+      "ciphertext": "8ChlaN9i7XC9BVwwH4bbTHs_syk8quMA3fn9ni3ez77_QqmouLXFcOe5L1NixsfkeaqpX70vcP-osFTlgVFVYfSvT40K3YJsTkLGo420YdI_TYMU5vq-ULRkOcwKE92N6eVQh6yPrL4eSx4kngiLfe-W9HCbIgxs8vH_bGjYORvtGo9wMNM47I9t2TeXFh_-juDnLCPVpInLnos0ICncVPmVgx--EpmOpe2tEg",
+      "collection": "usage",
+      "deleted": false,
+      "ephemeral": "BL8UMWA6NVoB5PD_hUV2JA86280C8Nyv5FtFJVG2akNdU4OSve5NQRuKoVNAtJ-1nKOEsqmY9sLbIppksY6YlfA",
+      "generation": 1,
+      "head": 1,
+      "key": "-ZYMILvjWB6A878w7_pMJVX9OKe78-HAsiIOJwwlP2M",
+      "nonce": "AAAAAAAAAAAAAABr",
+      "owner": "10000000-0000-4000-8000-000000000001",
+      "v": 2,
+      "workspace": "00000000-0000-4000-8000-000000000001"
+    },
+    "deletion": {
+      "ciphertext": "GoBVyYkcMM5_ENqctwQGK8M6FQ",
+      "collection": "usage",
+      "deleted": true,
+      "ephemeral": "BGz-EcDgfGMRVrM71ya3a-ZgtyTP_6diBkBbvnmfse15Zf1uvf7ff7PlVfyn6aTYCjBacEdnVHMaKuEvi_DAWF8",
+      "generation": 1,
+      "head": 2,
+      "key": "DbpMFUofUln5DPYsRI9qGJcEqESTWYlCTH80TesgiS4",
+      "nonce": "AAAAAAAAAAAAAABx",
+      "owner": "10000000-0000-4000-8000-000000000001",
+      "v": 2,
+      "workspace": "00000000-0000-4000-8000-000000000001"
+    },
+    "inflation": {
+      "ciphertext": "gmjspvXoMhP6N9-nqmsduICe2XnA_rIaYiSZ3MLt-hzgJqFqRigWfE0qLg6wGDoe8E6EbjTKrDmlgKq4Jpe2XfgYpvKFPqrKrAQjrpuvBya17ts0kte0LCG02jZRppl5Q-aMquxSv5GpyIeIH_rpnB3DFdDBVnWFhDngtlQxWU953qk2Lac2aZuucGIaaPPB7-akox8WJ7fE3SrCbemK1kr78R8npiBZJIHgjiw2m8ulUDxeBPvB_g2kUGdOWr4YCUciWHg_PcK1uFYR_yIO16lNEF0mR8fDEvj_LKQektH045ZBZDwQTE5nsAd-JpA2o1T7m1mdOe3d4WXcdBTgz8Nu9hmw91cuQGsF3Pc-XerFqmadTc68p9ySNiae18Oo53lXGG02Fox4_P8BVdHFzvHhO1M61QvdofbrOd4amVGzkTnDvFsf9ITV5j6vx_T06mcJxKLJiIRFJTIbhl40z14jvjgEDQkpSS92zmDG0NnwcmgSamrKztK8se3T39dme8wKK8YWT9q8NqMGBS1z4yuD-1I68bMdWuqrZLD67dxFK4_jZg7j7ptLoCIl_W-v6GKzr4BAujlOhR3GMXWQuqw_pyW26o_nMtaV-g9OlkTHbEMWM00SLhX23lsHQutCgjjT9QfpPztAc184pN9-JPcCxmmMXUS0kgBWjLNrSQ47lChgIq6l28lFNQKX7X_bFxTDI0A2NirxfxITNA8-v4bT3L5-UgZwrO0Dhm5zGT17O621R5GtBFXqE6FN8_sBoDWFFDleY7D0H87qBgXPCj0SNY3tvLzv4bW0S9cf8TIkczRoJdAtpMYmFUHPW1ZDn9FlPYtf47TVrzxZKulphmcKxaKmqzyNdXjWZ-y9p78I-f46t_pzawp8lU36ZFODyE0hldiACFGWcsBoLIlIEjR4cKsTs0AXsY9f4_UUfpCG-6dXLoQFAGEeR-Og-2otiq7431pLRpWgJLPTNNbE2rp0K15fukkMAcC-YHj5jBtf7vYa6otNrI1nsfyKedsUcO8yz9loopqAD_IfBEpkb7Nj9d4DYO32vRdbZQJe51BQHu6JGK6lGgWoBmit0QIJlsJ8Gg1_VRiLyKObWrLx4UHkHLT2iNNXIFSkSM70-b-LwJvrdyOKCoZoQkOCN7bWDW0S0NPTVGajT0am_Q8QF06n1xkSBGMq7B3lt88XlGRqO1qs-06Nxpmt-eLEVtyEquQOs8RjNC8sOiwQ8OYTu5JDL8F5fh0JwBPamdRdeiS-2D6f8HqJ0xnMtDuc8mbMLFs5ancakBJFbkm_L68-1Bd6GpkRYKFZCqc3u-Rs-E3zbptAdJco9nscKbm2Op05zaNj0KMjegFV9dSteCJ2t1b9LW2nTQJ7MvdqF1oXtBun-NC6ysafmQpxWXeWFXTr3JL0yp4Ja9bnorelUlYlMQRMUJGgEOyswjqJ8Efmaf_AAaGDDdXxAk9jPftGqeDS38Q4pe4cLFpXryOL0tnMsm_nvp5pmzD4yf-yADnFHzGt1RTRIRjQXUeFxCnYLex9sXpGPoz7kll_UsToYaLZ6-frHyp9mjPiU3_rmJPuWZqzc_jmGOGDfh2-1iOMKBh3rIhNmZSSBVWkVRuKDjqTWsLA7vwWyKdMSfLrkvXbcVkVcWPVXL0DfLP6ZjOkOcOWdrqniBIJVdT_XzFHb61QgRK5Sl92Ls0M3In6IGRuREr6Gk7T3u_AHHrfWdPN8u1ZBALHsPwISSs5vCVv7GQ827okEYwmofYNOIgEh83ja21558hDwN9PykeowceCLpbB_aNRYDVQ70tVd2PFH97Xtd26P7c-h04OjL_ehgZmQxbZy87R7Eil_VKV2CKgovI6TICS9u_n6gWID3NbPDvDtAVpBoRBfdndexgyERdKEmtKX73PAOh10xLqi0mTDtjEKWUwbLRetjRYI5CwSTrLQgdaA1O47_LbkoNMzAy-l2VR3O6cqJNpSiTZ4JEBEZ8_GdHzmcEujcYqkfLgnQMBOX-emXztYYj7MyoSIE5x7eO1TrE2624NYV12LXBymtaFnCXK5enYHsd5CTUAMgtOrmLfmrHmGHzxCnzfL9KV0jOEH43p43t3zbwo5t3MapEgRz_GcVD9vAOBAXcu2iIh3igbbZ1yh2_rHaM6nXBho7f6hvl1JQ1LIvlm8HHiFoLlw1aRNtuANRorNSV8hn1zfwyaiQsQ4dIl4jsgJDwe31llFxxYFSuxV-uyWhBrwy6cAXEWYbrLO56OhN1lBWo4W76-AbSysIav2n24E0e0ZEbImb9sTIW0CGdvihDASfkYVS1K1Qd2HaZ-_vK_DPQrtJ9TZl6Tk18Nf1jeeQJ6ievQ6oFM-ESp2EYTPnfEJUyuM3h5znhqKrMWIDxTbLXUfXB6AFbzY40SgvOtCFlqENYGMvZYufpgClK-0kE3jyEOYBzUlPah8iNQgHUSMq1vGXkM2-4KCm1Br7Kb7g_DyAuWWmVe7gpG2OYEh9ZP7LUsvqK3RQQn8Dfr5fOzcZRwxVLckWAH5JGG8if4-cuJj-6ugHam3L0XQVn5Um7e1L-2uO-ygHovekv1sePVOvDWKOdXBtqlPhAmOqG4NsevOq-T78bhVD4ttH9WHuNKo2-V55rg6cB9Z5gBbhRom3JZCkMU261D1Miaoraej9feXp3ZqkPc-unzM4S67_IsUuLaFpMCFRZX49wWSvP1wlMr5ZNcJg4ukJPaXSxtofC2Fw9DpZ36eS8akh5HSUlSoRnK4KF61tuElCKo5Fp8KMaDaxyIWGisdm3PTfu1aNFN2yA8XRon4qtzUdxCyfA38e8YbQUIgdxSVtS7Ew_rhL-qnCuFV3Ol4Joaexlc1kNTvBxNBc78jo-A9Hj8QERPJAAfyzssFbSAgOri_bUrO9rnZBTUCUr423JhxDtzAPGmw3ouYjKLqFaIxGCHIDKn762mCK4bThWWzB8xUeYeldS5ISK3c7Rkxdi_6Pgi4NqlpTvwxGozHKEJhXy32RTwZ8poMQF7P0f6yOrxi-vsAnsjK1VZ1vSj92_go8x1rdXaTVCZiMzg0zc8KUMa3RGSKcp-y8dztvLIl8RyNcZ_DJycNfYuyboxqkC1Gwv3A-x2D1CN0DnYF74yedqNsOjXllESc87OcV5AauIHvOJIzE1Pw07K3narJzWVFURtQ4cRgacK-flLzNXYlkDW7NRxgQ4RbN9eCKfxk6ArbTC84Sch20BhHmR07GWCnCdwmLByyKsJb7z_Fv3c284_S-TyAMSA3xLSLuXhKxKO_CCLwOTEHTPVlO34Sd4-pU-yXVfnwAS-Bu69p6f30ugktAsrA--VWX25-6k7jnDnAlrwvF21qGINXDN2kTgarWb-rhaN-V1rPb14qvh2E2hFAE9u8bpPWUC3yZjebsruvFYaeOv7bHTf3ZI0WB7JQF9kgi_RWtNO3h_qT1O2Y3SWI56jV3u0RwgOZBPpQkPrP9-l5CwrelIacbqZGteLlYKEhvPNPyye2xeU1hGAIWx4pUroXrjFsCGhp63fglTZW7nC5tcGjIilms6u9ZzG11dppROD57eoe4CSvGp2hjh564YMgc8S4ItUjKtbWFYF_kczl9nnXs1rztuvNUYLJ7wMIHkK3T3Yk0LVm3ZEvr4CuMJ52BVNJjAgAweA927mU81JbyZ4xuXdMnMqNQl4RvLdibXnk4DLZaYssLfZQbM7bHNkRDtRaEH3LhsTtWNBDN-3BnPH1To_S1BE6QnvcLrXuD-IchOmhmGkIeKYFvKmR3O39WedZ8MjOz1XPhb0GGQBM8zGM1VonvikwG--YSElObTZVMqedsUWT0w945y1KlEHe2Pgn2yIpIYuz0Hwk9ZXxDPV521K_gBZNTB3eVW2vgsaZjUSkJCT9XgOLVs1IShxiYfqldRt72XIoI-ID6hib9lH7TDT0W05deep1xlJCHBpSbGIvOcDsx-0edCWgm7lEfx1CvdNV_hbthY8zEGGy8wXG0g9_nreVwydZfE68fzqZTayY2xeXaetaXCXBKAf72SXCRxq9_RO4Qt2TotpOi2v9Xi-rJ6UvIjlxLqmxAYVhfcnA2El4iLxR9R3-vyNo0PoIOVGFVEsYwrWIFcaxgQHAnoO3iVxmzFHWoagPHHkkgyYw0nTzK0WAInUCXIpZLTRw6O3TX_OzZhLV-dAjlcetFk02opivUrb6xDmtc2ALYUdV3eDF8C0ThCmeddLyzLmUVbhOINAYpCAkIQi568sJWfLXzqWganBxD1zS6P9LFsVxEo5DeTO5ZCTsFdceIrNS51vN0TnHiZtX-ZmiRgMIE5rKvAI-yctqIjOQDOdyXzVzkSe3Mn1DOPsY1PLyFmlvTr4nF0BqjPTsz0125FqFxpan4H54tGibCdw2_Skc1xmifQN5XaMlIj4yyA3eAezrgLmKpnIMNzVcw1kB5xZisiTqgfEZtYSd5jVSM_n0EG5L2euPDaud64mbLgNBJta0Ol822pnbvU_gGAo5pBXKGsdLuXcT4aoSWuKX8qFqZ6y9NSs2lap6ONkVeIAwKsQnC5X3fdhM8HicRBwMVEg6ziuO0wQQxezxIsjcG7uNMgIvORp6l7e4JtCee-Cx_p2m0xCVrQpOZ7wZXTvab-Nlulo-kjic9umaLOc9DndSMzsHXCD-6X-DCEyjEuWu84YGtJq83syUIyIYiw4IL_phTvNX9FV6usUz98zoBSmecaPUsLiG-kRBz8jA0wQ711ahsp2GicUEOS1Fi1rKbVKFgoHTMXoqtdikn70CIkyAWGLerk0OyZ05YRfrfhUT8510H62l9V1XDj2VSfxr8wmC2094UbLmlxN08-TMvfmxRVF_fDr55spKJbhD0DSxcZXDuupu-hh-O477xf1hv2bhp3pHOKbYxZ_5H3Ay7ZdelSS3_KYmiq9QwIbiJOs46j3hm-Vko_-oFtO54aLm5_p2z0zAhzuczkLVzP9fZt0QrvzI-07nEHLwjePPl4VMGVdwqlIgzaNHOOPtX3sLh7H_h1avJgqvczH3yIrMlVjBe-cUfesYIY9pH2N2xiSp83FkZviOMIeZyXjlwxc1CzgsN1Znfuu28LtbjNFdVy-YPnrqjguPxnI4neyPP_uAtiPoiyrqJm6otE9-3sk--dLuV6V1z9_6IkuzYaWoYX-N6IzjFMBf6tNtBV3ra2ZZhBxTNcttisRz20DE68VNADica6WHlmiyP3n0m18e8u4P-W8Prx27oRpp_XfqO5UhB-bGrM2daNAoec2dybqoSrVl5CTyFfQGtuD-xJTIOa0qbf420FrzyjWkrDWrauqceMmBfv2zTbqcUKJ6woDVjOv94GEIjJPaX9PAHJ8_QakyHBbqEUYOZAUxzX71pqaGcH0ltPYbWmISK2dgtQ4zBM1CCWq46UnGmzppq9BuRaOPbDl3nmil5serM8TBr4-OsIbwGu8Wgpwpbz4TTCVUGecCkg8wgdBBP9CVvSmQVw4SwIzCyh1knJhjP4h63GPtHLLNyTLbSJYlCnqbfl8xu34NzVo-mriQtRuHFlIX-3xIjrUk70vd2jyX_oZXeRp-WGyVQCiTy-SXRZCpGRo8q0-X-KkvqBTA13wyjPfGqzUv1pFWGn8nAhkDKr6dmnsl0ENtpGEyjl1bYuASh1LMsxIVRZziMt0PfNc1sCeAF3O7uGxpFog1TFWcWmoxcEbp5bXeJu4Y89BANLMKnrBMwe_OviOFDJlKmuTYdQbFHtJIvrKYD9DU2c5DAmBTYNNResU_e_gyI0-X4Hn4S9CyabDl1QAhQxt9qLXH0Ca4qoI1BAomhCnTglawPf3I9yawtwdey-dSjVkjkLhiZVq7LuIjoKURAWxM7AF1gkRntvOntzcBh4rcznq-S88tWTGsZkN1oP0xtMV-YxPy_MIMovUaepCjVH7IprYfuFrx5oHN3TXtwJ0FAktijbQ_pywTza7FTdJYrkeOfDc4sSphuzuGXAJcEJ4YaYmjfU1Ym1HfZkhvuohiMbWONqPQ_TOQs7ZPgq3mOH529gRQWZHlY-toIhmUntR6B9Hm6KvUy5amw-W9jgdblHX2uG8GZaWRVEOoNxZKFGuHIYK-oEHzqyml4G4XdejwVOGsTJuvSxkGgceS6UAGnKVWUsRJw_IRmQkpDpG1jGkgAsKCjNcXobfSR4z_7SAmZaMi6MqMs10AOnq85wWv37KtBuSF49Gd4Hw7EdeD3ChqbZJl7DotDspR39lTriZhLeM9K7VJ94rnYjirFaRm220RvrTTazTn6NPoF53dIPAViNXef_p5VdtGe6-MhwQprAfgvxu8IXwv6k7gIXORyDLzcwx7ciVk7hf7HPLMVG6kdO3QgYC04sQh7IEvxwceGjUivrJKAZc3dsj-i31PU_Eh79qMRtRFp32p3tMyam9udfRF7MI5sYDkpPdAgY1g_oCbPhO-ql7bMn77WHnicfL8L93hMvYt1s-zKvWT-m4XuP_OlRCM8xy5E5TmAjE8JB3MVWuwKgEduKDpwU9MPrwfnvAXducVkhpc2JYS2oHWmFEPIAKaIAKd9KO7fYbHaoP6fMjxlUz_H6eeBmn9hh9jqAIfSU9TMvjDHKXvbbfIJVfn1-y-8fNRz6XUBKvhavhgvu2ScqwdKYRJAJG05kNIPvjZLH6ac3O3V-mppj1D7KL7Z8pFECSQVcSxp8vCS6aprsvS1s7Wq7A3RvqyJq67TaMne0GT11qpCTh1Gg59gkPkv-170fd0l0m1BFpDoClBsjfardeOCl0sGorTZC9BVCbteDebTLldjD-KkFv-UlGz1Qieq3F-rn6AwJYt9ANq0-Rt5jjFvXhrMXgmS_VoZ7vPwClhBbCbNtrkO2NbGnoZcceg1zq85kzQkViQ00mKwoU6YGE8ukJ9cfUIogEdfqhlfSNXNrhf7_CMiFKRKCmQlMW_aRhIj5mfmo_PdGjtbST-DmqrfQsYa6eYubPw8d4loeZXE6Hre1Qkczs2JnXp8Ix62bQKTN14QYJs5ySYloqt_DsITI7MiXvc-RImgvS-j8LY92r8kG4bSbyO_6-mN-IMZNaa5P4vq7aOTcvZ3oK2muwGE6Kjq85KtHef82fAT3CvQWUEEYlbFfwmsDnH0iEssUxeUeK8WzFI-9IFN_lMyjJKx8koYzLvLIHZ3XoKbkUI6nV2Hb4qaT-bs0KMvOWFiKqc5WUrZCP8azx98SyXkSHlAiFDdL7OeteCsul8CJezq5KktSNVFQY1Qe-SFEmj7JTInGMhzN5lSU5emjf8MKotSNFjlZZdRQxWbRBBTDMOplvcNGmLjO8EIE4TokgQp5z9Spo0bpx8AShlf3vPdTdxPbvKqExR-Gh2c7orzxixFlG9TZ69dBLoQbtBA0hXEFUuyTAnuv0rKOvplT4V8U8j8n_mOvzA8f_Z5Pn1ATRMCcqliwLRBqaJs6HIYP8JzChbuUVyXAUe8gYAPfVVNvQcXXBcF7MyoZOnsfKfquK05R9dtDluvVMzr5dUw1z05HmiRsaYPkuSzermPD_bg-GdrOZ0OdSazdEo2TlF3d5UTsUzHxiM8OR04pFpuqvXORjOqFbRqO2XZPOq34-77PnSDRLiRTIIpyGLCUJbDcVoqVhJRD15ht7XJdUeBnajMAcZBkplFc1lDxlq15kJUHRwctgs1xT4kPW5yV9w8lCvxhZKVgSygj1VftY3RoTx5vH9MhEikUlD8_Ao3TlRkac_u9BAAnxTc-v39AzxAjgdezwXvCNa5VAVz8_G4ViJTknEQGFAlIQzO4cx7b_YhSZd-bh0Vdmvm5MsDCP-eJOTdstwzDeBQcpiIJuTWg3lkvQArwjvlHlIFoYQ9BvC4DGkzqgnq_yIidkcCg6IeAgHLbP_esZB0HHtjdwOmeLjSaNcFe0Q_55H1797RwY9CRv5EAxJgjfcEpefJOq34xtvjqiSJaMXReGi22FkMtEqyTWOrwvE9aQxxFDAmaDLgUiVIb79Gca9695G-13ZSUzegCKkCO3Z3oTfCSu95GTUzeLa-4jVwWUcTx3EjlvQfGiMcEwVAiX-wAJuYEy6Ly1HojL9Mx_3C2sV_MBF12tO6bGTpJOCIGiSSXWo4GbeVWz-knDfieWxwuOM0wgs_3jTMHbwHCn0GVrR8kwEWXHn605vFAYDSfR2Sue2_OYB2x4Y1o3dmeyii27UOngk76KUB4GQkh1RDHH8-9Tj57AcnLKDAecSjXMVBXHxE461rLyLaOU9k6aSmvbO_0aX2JJMMS8SjpivD320SaNsG8d_lKIkUnXo6Orz87Ljawy7JSzhf5fv-8w9pNk-JyufLk1VfXxSwZO9lbEBG1Iy3Y5UGMz-fd1klmqffOld3423x9gVpgcSVoL4-abgWV19SzZ6bPc7fqw-Zx9TXMcm8KukEATEfKVtoU8tqaXi4-6P0biYIWWI__zpctVVBryIzAnewmU-yOGX_jMAMxuh2N3H3TrTUPp8zPC9aEs_tMBhKoM5qyMIiwaM_z_XV9e-9xUAFgpcTJ2gr2hGbo27sqjcw7QYPw_2AgnmGcsqtpVmGJyW0RoGvuQQbrRddmwaX5l0E1WJTR-QTjGD0BCBfyK2L0UIFPMbWwKNFXuXyTJnqtc5HYnKF4SKR_5GgntB3cMx0MwnGGpaMLx-RgjK2w8B5tN7cnUqCN8gOT9TO2IjNYF7wxTHZeF5efEUu95egO4RQBTWAWUEB6vEkoLqS_EY8JUsPkJXjH9Jsj0RezOrPPjE57wmLd6E1SQ9Sx7Uup0jJ6PF2hKRpWzWze1TIja3s4lM2eBQlIyyN3mVNI555r9tw_C6jt4m7LnFKug3ZbhMJiyRhpxHaH8VieepU2oifBgjKGDHAwBYBkuGIe1XXHcU9Pq28A9wab554dNOmNXlXG_tM7iRXuR6rtjvIKaCLDa0dhZFRgAGyBcW0oMB6w63BvfG5ze-t1OVsfjgYl1x2ucTxItDQpHLtSKWPDj12JLY02L8Ayw_y3iz6HFVOJP5l21gqPkNH5iM30TxcRV3lcop4aVlBsn1jHanKvJfVEZP-IWXLRXZ2szG4oRhSkD6ef-o8ClOEJXw7GgXSLLn7FGDEjnRbOEYMAUA1qmyUYQEfTgFZXMZb0P9Tt6K04hTqJRqM1mTaFyo8JO1a9zfqoLjItJBDVC-DA9bGzoHgOjczBKw0A9y8W78hgvT6wAotA55yGUB--_Wri4tN-7n1QcUj6kh2IQYvOj-ujLspSb8L3aLnkPKBWPuVD1fucr7liYCMkX6fZIA6OWhL2md8fsnLAr_LMb9jWnQVucLN2kppp4dQ0LzYscIDeq1-1F9Pa7blqu6jDrHbbzg1XFHGVwm56_zQMbuRi7u5-DhuJ0dXsudNAKiBhnnKQVDXyV6cBKzEQ8SYSTpbPpTnO8rm-zjfLgoyYMzKRQsGd6Os0wE7GtmMZ1kTv30UX8WPTH3VsvjcEvVJQroGk8iVWcBv0kuiXhO2LfghtSiiTAe-EXi4Nz1OjUPvvRteULcvBDreZP-ZNIqz2RBeZXa0Jmfz6Fu8LhJkxF_X1xzUTg7IP2_DrMlVlFqtrbepaMi5Ld8v362PPAi9aBp8O3tQSJ4KXeBREHOGfn-fFcGAq1cDYG6mySU_b7WP3hkG4q5YMRGnevbuZlUP5l3cMvk_mgeB5ihUobLmnwTjWyLJIjBYmS9W0Dz8xKiwlXGhwt54vUCRr2D_Kknl7OfX3z2aQxczvSMFqWyjN_PRUJeOVJg6QbYkoR8gWQo0nCqx-LNKtgqlWkWieQgSUxg38qG4PRwpTN7zuZgK9LPrmvUMZSOGUzrjmpoXKb9ehgk4WO4g-UaD4GwIdx4dTSptNZhb3MN4tHGuKbYyFVfhoRdkB-6NVvpHr19K1T-kBjcpuUO9rWKKdRiwkIUdrz2Hc3y23vjU4y0OhZ8aqFhjX88xuA4zMYVVg1GbVM-qLEnHvc6Jwh3thv7Fd80TsYMDXk0q0MREjV9DGABaNbiIurN1TWnVU4G8XQjgjo9lQu_-nhXmFaH44N1XOCOtBEK1l-prLqqWSBzoJDoNP_8g3w1PFVXdSd7lCRP93aF-4zC2BCi9blXy7YAip6TRMC0yVemYr74snWIghpBtYyKheTyhHJIkzFu7r20gtHBoxPeDB2bjbdnh1f7LGylfLLBbLpfBl88uRH1Nv4CWHsW-WHZc0okggv19ZqHKZd4omYfkgSUiwnDmJPciDme74jM0rcHZh9nsXmABPsjsIZ2JcHFCvbbd4fMUUR1DAqUO3pw1ETN2qBBO78JrIQ6c6ZytUEq1lNNf6U4SEw9vVU9FuM219Fk4NySXQ1Tj3a2VMqI3i5nZ6P90-I9qivAxrW_bBWYOmOSGqb-8uxTgxvSyHwD3U4eTpUSvpx17zs2v5mMWJoJtMdKysbhS_JhKqo3xOI-oVIAINHWmV8F894Cwtpx830_-BLsx4jFBDm4__wHwZrMjpDTDdLJ-pT33QR6Un9eF79io1EwfXvDecgBZmEqPZGXu_G676Mhh5a-4LOSS7_SKrNjD9uEyZ1dwpRG9iHorn-Ooe9oAdo5s-lure4CKsLFUJV-cUP1wNfN5mKDwkeOc3v2OZepR9bIFaHrNhn1bWtCbiiFmqS3xLV8KQD-UEYoRhUgTd-iMFg8-xGicbKPXDnxtXMcSWr58IcfoG6KOs1xLcRvmSWaUC9v7Pp_ekX2yn7ISnD8j56D5so0uAn4iDuQLfVYdwr6xvWRpvyRgMqlwNwacQHi5_kDvZyKRInyg0Lb6F7e6KGeYEfgP4krFjoFtB0j5RbjoCT9tHoAyNqjtTRWffk1QmDZOg1LfL6wxPeEwEvLkcWJ8kuLppqT8gbeEoaUQz1du_qel8cessaFSkI39FoIgpgMAHNSRNUwxKcXEzsWQE",
+      "collection": "usage",
+      "deleted": false,
+      "ephemeral": "BOGxGzUNoCEx9_VFhZBg0rs4byMv_kIV9-gi9my2cqHY_IugLGsn_C-IRU30atvuzyuICGFvERaHtjqp7GgfZ5w",
+      "generation": 1,
+      "head": 1,
+      "key": "-ZYMILvjWB6A878w7_pMJVX9OKe78-HAsiIOJwwlP2M",
+      "nonce": "AAAAAAAAAAAAAAB3",
+      "owner": "10000000-0000-4000-8000-000000000001",
+      "v": 2,
+      "workspace": "00000000-0000-4000-8000-000000000001"
+    },
+    "later": {
+      "ciphertext": "j5rPb3o3Q_l-JIy0y8-SkzGqMOZ2OJlUwhR3T_hiHjec-h06mXz6JOHtDyR1Bl0A34Vn1k316X2-5NQUB9LV0J2kCsm_geKOfW2MZn4w0uUdQxEOWzsbPIITT8YNzX3JXSh4xLR8ne822yI63w7t5CgT5ypt97YlQiHqBS57MIGM1jHBrkiHkDuS201MuLAV0bd3elHX9CMtH7wmD7D5LveijR0-N8qKKPHwcQ",
+      "collection": "usage",
+      "deleted": false,
+      "ephemeral": "BA6fmBe96LMTu7DWbjK2fOfSIw8rCyj-itSGrd_pS9BbqHFdVUVT09MrYhwpRyo_VQsYuLwRyx18U3nG_F_g7-4",
+      "generation": 2,
+      "head": 5,
+      "key": "oYewoNM-aXZAHj1jT8Vns6XlPydivl_1VJ4mvik7GXI",
+      "nonce": "AAAAAAAAAAAAAAB1",
+      "owner": "10000000-0000-4000-8000-000000000001",
+      "v": 2,
+      "workspace": "00000000-0000-4000-8000-000000000001"
+    },
+    "mode": {
+      "ciphertext": "_hJvgY1XfT6SlfvCWjwlzGN20Q",
+      "collection": "usage",
+      "deleted": false,
+      "ephemeral": "BPO9Imx5Jt5TR2Ka5Txg_rnAj---ao5FVJcLucasaq6Kiyukl_isPiaHxhbhk98d5BZHmWPaM_CXCSjS4O7mvaU",
+      "generation": 1,
+      "head": 1,
+      "key": "-ZYMILvjWB6A878w7_pMJVX9OKe78-HAsiIOJwwlP2M",
+      "nonce": "AAAAAAAAAAAAAAB7",
+      "owner": "10000000-0000-4000-8000-000000000001",
+      "v": 2,
+      "workspace": "00000000-0000-4000-8000-000000000001"
+    },
+    "replacement": {
+      "ciphertext": "ajFL8TruPNRBkZOu66gee6_9zOOE8toERkbhOjClT5LRJ4xLDQDFcxn7mpWV3K0whBMk7Np34AQmeSuhICLdzamPPrC2iPmKyV_BVn9I_eGs-_xHgELgqaD2FiecH_CiJOEpD7HJAITgNxifK4RuY13H2qAkJmydBWi5VTgn2BO42uwhwHzfvZXEZjb0OA",
+      "collection": "usage",
+      "deleted": false,
+      "ephemeral": "BLQzRi5_G2vCyzQXfcvG7jQHA-h9_CMJ5Di7szTu-HKGoNpUUm7Stf44P05ywWkub53OIIBqLOpLesBH9oQUltk",
+      "generation": 1,
+      "head": 2,
+      "key": "-ZYMILvjWB6A878w7_pMJVX9OKe78-HAsiIOJwwlP2M",
+      "nonce": "AAAAAAAAAAAAAABv",
+      "owner": "10000000-0000-4000-8000-000000000001",
+      "v": 2,
+      "workspace": "00000000-0000-4000-8000-000000000001"
+    },
+    "reset": {
+      "ciphertext": "O284TnbA6iX99BBez5wlIdaX1mQVIvoWBQO7OQUZT8GueRWaQ_hi8ByIyycUt6LmLIRiVJyp6LSE249QlK2GLeMGfLR7dRZvJfjv_gO52G2I_ADspOaywc6yRvVIxNageSutVabDQ9lGKtFHWHpjXJ6p4U81GHjEZdscfnpKAO-fuV3O2Fii6ECoxqpkoabl0I5fGX3sL6PcUg6z-9MwZNQv2ThaBu2plCnlDA",
+      "collection": "usage",
+      "deleted": false,
+      "ephemeral": "BHktpwDPp8HNrT7AJa2ze4Wv4jko-SfnaDKZNk1xZWOYcnXk6nUDMWrhIQo4h970qGdvhsnG4qjbD8vr-em5JHk",
+      "generation": 2,
+      "head": 4,
+      "key": "U73SxREkpTMg2z4K-UcqYDxAEiShuQbdRrCbrg3qAEY",
+      "nonce": "AAAAAAAAAAAAAABz",
+      "owner": "10000000-0000-4000-8000-000000000001",
+      "v": 2,
+      "workspace": "00000000-0000-4000-8000-000000000001"
+    },
+    "same-bucket-high": {
+      "ciphertext": "qUdOWdBWMxY6Aurjm5E0cvr8IxnnTyKTsIu6jkYBcysV46ZLe6n4WdoZUbkEi0kTXWgN3mhNpjD26PHcJXI_KWwYk5vY_6tHHxVok8Q-ehjIY6aaZwumsp8tQ2KuWGWIJzRI8WYHbSdljAJeMtt8NGVVezHxqVvZnEtWxacoNEItkJ0g-Fg4XhD1SG_Mt1-lb4UD4FKT1r0btyJxPq_rkxpdeEvnK6x2PmuGlQ",
+      "collection": "usage",
+      "deleted": false,
+      "ephemeral": "BK4_fboL3otq184vju3kt2LFVt6mePhZYmqeYjWmdMT2HAVJ_AppmVokuMITJJ25qXlAUA0IX4pcHuBVPnEfS1M",
+      "generation": 1,
+      "head": 1,
+      "key": "__kAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "nonce": "AAAAAAAAAAAAAAB_",
+      "owner": "10000000-0000-4000-8000-000000000001",
+      "v": 2,
+      "workspace": "00000000-0000-4000-8000-000000000001"
+    },
+    "same-bucket-low": {
+      "ciphertext": "eZYVossFAFAL50wZgO2Eqed2l5T60wMjv4uSg1OgyznuVaBpYUGW1-s88LOiRHGggP3xpn2RdchN6floRaiiKvLP1-aeDpMaWtuAlMI1QZyT7YWobzx6A3jrFIHP3dPKQaK0cDBSKTfmvImomvzRw8GoztACkYM7OXE4wFEX_6V241Y-EHzlr9yF9B84D8ldqUKApf2Go0f83I920nDCQQ8xih1XuRo5euYzlQ",
+      "collection": "usage",
+      "deleted": false,
+      "ephemeral": "BLBZxUa75uAlXxEtOk6KILTCD97mibyQ6Sy1mDBRm4dDjQDjt_pf6iy3K2xC4QwT0ZuJEML1eUB9ix7LqhPcEJg",
+      "generation": 1,
+      "head": 1,
+      "key": "_wEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "nonce": "AAAAAAAAAAAAAAB9",
+      "owner": "10000000-0000-4000-8000-000000000001",
+      "v": 2,
+      "workspace": "00000000-0000-4000-8000-000000000001"
+    },
+    "second": {
+      "ciphertext": "nZYW04MHDX0Ruj7CN1_eWtP0rGs2C6Py5wbg4gctZ6zdO9ZkROIZyolI4BR7K36-5hEP_GnykMPGUhebeXh_t_y9VXdMk9BVLe4yeOIT81373kOhJ6e4_mqLrWJT2vQnrezRIgpJHP0Hbu916xeTlRojNwDWQMhAN07U_0MBd3IH-JtYs4y3iR7hD5Zua8_OOSRK93ThYJBcjRl3pQB06c1JxOj7Rl1Wi7BnRA",
+      "collection": "usage",
+      "deleted": false,
+      "ephemeral": "BGpxKj31d19RdDLX16cW67YPMiYS6OT5wwlJQQ-7DgOPzyGxZe89ebW2zwAOQEPuqWGBt2qSrH0W3G6ZG_douKI",
+      "generation": 1,
+      "head": 1,
+      "key": "DbpMFUofUln5DPYsRI9qGJcEqESTWYlCTH80TesgiS4",
+      "nonce": "AAAAAAAAAAAAAABt",
+      "owner": "10000000-0000-4000-8000-000000000001",
+      "v": 2,
+      "workspace": "00000000-0000-4000-8000-000000000001"
+    },
+    "trailing-zlib": {
+      "ciphertext": "jWdm89LHzNQjUUHq-4YzyHeMl6ApXJeaLiaF3mPAWs144jEpW8J17M99zqGrPN3uwe7ilt7vWWge17F3R2Yp4x_U7WU6lf8FkObteXmeRlog0lXSgxMUexageAdG2moTWnv3BZb2UM0bkGw7_R05I3JLxiEjdJtfuJGyIToW896kS1DfZpI5tX1R4qGZ8Q",
+      "collection": "usage",
+      "deleted": false,
+      "ephemeral": "BG0Oi60aVNBRb9b6eOP_GBikN-bCHfi8cxCvoMYxAyJYuZ95jWTNvkiZLfhJ3eEcAS3G2EY7ZHUXWjV4wS3_qMo",
+      "generation": 1,
+      "head": 1,
+      "key": "-ZYMILvjWB6A878w7_pMJVX9OKe78-HAsiIOJwwlP2M",
+      "nonce": "AAAAAAAAAAAAAAB5",
+      "owner": "10000000-0000-4000-8000-000000000001",
+      "v": 2,
+      "workspace": "00000000-0000-4000-8000-000000000001"
+    }
+  },
+  "reject_digest": {
+    "reason": "duplicate_record",
+    "records": [
+      "add",
+      "add"
+    ]
+  },
+  "reject_open": {
+    "inflation": "inflated_size",
+    "mode": "compression_mode",
+    "trailing-zlib": "invalid_zlib"
+  },
+  "ring_scalars_hex": [
+    "000000000000000000000000000000000000000000000000000000000000001f",
+    "0000000000000000000000000000000000000000000000000000000000000020"
+  ],
+  "scope": {
+    "collection": "usage",
+    "owner": "10000000-0000-4000-8000-000000000001",
+    "v": 2,
+    "workspace": "00000000-0000-4000-8000-000000000001"
+  },
+  "seal_inputs": {
+    "add": {
+      "ephemeral_scalar_hex": "000000000000000000000000000000000000000000000000000000000000006c",
+      "nonce_hex": "00000000000000000000006b"
+    },
+    "deletion": {
+      "ephemeral_scalar_hex": "0000000000000000000000000000000000000000000000000000000000000072",
+      "nonce_hex": "000000000000000000000071"
+    },
+    "inflation": {
+      "ephemeral_scalar_hex": "0000000000000000000000000000000000000000000000000000000000000078",
+      "nonce_hex": "000000000000000000000077"
+    },
+    "later": {
+      "ephemeral_scalar_hex": "0000000000000000000000000000000000000000000000000000000000000076",
+      "nonce_hex": "000000000000000000000075"
+    },
+    "mode": {
+      "ephemeral_scalar_hex": "000000000000000000000000000000000000000000000000000000000000007c",
+      "nonce_hex": "00000000000000000000007b"
+    },
+    "replacement": {
+      "ephemeral_scalar_hex": "0000000000000000000000000000000000000000000000000000000000000070",
+      "nonce_hex": "00000000000000000000006f"
+    },
+    "reset": {
+      "ephemeral_scalar_hex": "0000000000000000000000000000000000000000000000000000000000000074",
+      "nonce_hex": "000000000000000000000073"
+    },
+    "same-bucket-high": {
+      "ephemeral_scalar_hex": "0000000000000000000000000000000000000000000000000000000000000080",
+      "nonce_hex": "00000000000000000000007f"
+    },
+    "same-bucket-low": {
+      "ephemeral_scalar_hex": "000000000000000000000000000000000000000000000000000000000000007e",
+      "nonce_hex": "00000000000000000000007d"
+    },
+    "second": {
+      "ephemeral_scalar_hex": "000000000000000000000000000000000000000000000000000000000000006e",
+      "nonce_hex": "00000000000000000000006d"
+    },
+    "trailing-zlib": {
+      "ephemeral_scalar_hex": "000000000000000000000000000000000000000000000000000000000000007a",
+      "nonce_hex": "000000000000000000000079"
+    }
+  },
+  "signing_inputs": {
+    "head/changed": {
+      "k_hex": "0000000000000000000000000000000000000000000000000000000000000083",
+      "private_scalar_hex": "000000000000000000000000000000000000000000000000000000000000000b"
+    },
+    "head/current-generation-old-roster": {
+      "k_hex": "000000000000000000000000000000000000000000000000000000000000008b",
+      "private_scalar_hex": "000000000000000000000000000000000000000000000000000000000000000b"
+    },
+    "head/empty": {
+      "k_hex": "0000000000000000000000000000000000000000000000000000000000000084",
+      "private_scalar_hex": "000000000000000000000000000000000000000000000000000000000000000b"
+    },
+    "head/first": {
+      "k_hex": "0000000000000000000000000000000000000000000000000000000000000081",
+      "private_scalar_hex": "000000000000000000000000000000000000000000000000000000000000000b"
+    },
+    "head/first-alternate": {
+      "k_hex": "0000000000000000000000000000000000000000000000000000000000000082",
+      "private_scalar_hex": "000000000000000000000000000000000000000000000000000000000000000b"
+    },
+    "head/fork": {
+      "k_hex": "0000000000000000000000000000000000000000000000000000000000000087",
+      "private_scalar_hex": "000000000000000000000000000000000000000000000000000000000000000b"
+    },
+    "head/late": {
+      "k_hex": "0000000000000000000000000000000000000000000000000000000000000086",
+      "private_scalar_hex": "000000000000000000000000000000000000000000000000000000000000000b"
+    },
+    "head/late-after-old-roster": {
+      "k_hex": "000000000000000000000000000000000000000000000000000000000000008c",
+      "private_scalar_hex": "000000000000000000000000000000000000000000000000000000000000000b"
+    },
+    "head/read-base-rollback": {
+      "k_hex": "000000000000000000000000000000000000000000000000000000000000008e",
+      "private_scalar_hex": "000000000000000000000000000000000000000000000000000000000000000b"
+    },
+    "head/reset": {
+      "k_hex": "0000000000000000000000000000000000000000000000000000000000000085",
+      "private_scalar_hex": "000000000000000000000000000000000000000000000000000000000000000b"
+    },
+    "head/stale-generation": {
+      "k_hex": "000000000000000000000000000000000000000000000000000000000000008d",
+      "private_scalar_hex": "000000000000000000000000000000000000000000000000000000000000000b"
+    },
+    "head/unknown-roster": {
+      "k_hex": "0000000000000000000000000000000000000000000000000000000000000089",
+      "private_scalar_hex": "000000000000000000000000000000000000000000000000000000000000000b"
+    },
+    "head/wrong-digest": {
+      "k_hex": "000000000000000000000000000000000000000000000000000000000000008a",
+      "private_scalar_hex": "000000000000000000000000000000000000000000000000000000000000000b"
+    },
+    "head/wrong-owner": {
+      "k_hex": "0000000000000000000000000000000000000000000000000000000000000088",
+      "private_scalar_hex": "0000000000000000000000000000000000000000000000000000000000000015"
+    }
+  }
+}

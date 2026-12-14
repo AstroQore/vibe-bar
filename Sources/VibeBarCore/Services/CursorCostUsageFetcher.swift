@@ -16,6 +16,7 @@ struct CursorCostUsageFetcher: Sendable {
     struct PreparedSnapshot: Sendable {
         let snapshot: CostSnapshot
         let eventBatch: UsageEventFileBatch?
+        let account: String?
     }
 
     private let session: URLSession
@@ -108,11 +109,15 @@ struct CursorCostUsageFetcher: Sendable {
                 if let batch = prepared.eventBatch { await eventSink.consume(batch) }
             }
         }
-        return .success(CostSnapshotAggregator.combinedSnapshot(
-            tool: .cursor,
-            snapshots: preparedSnapshots.map(\.snapshot),
-            now: now
-        ))
+        var snapshot = CostSnapshotAggregator.combinedSnapshot(
+            tool: .cursor, snapshots: preparedSnapshots.map(\.snapshot), now: now)
+        if preparedSnapshots.allSatisfy({ $0.account != nil }) {
+            let accounts = Dictionary(grouping: preparedSnapshots, by: { $0.account! })
+            snapshot.cursorAccountDays = accounts.mapValues {
+                CostSnapshotAggregator.combinedDailyHistory($0.map(\.snapshot), calendar: calendar)
+            }
+        }
+        return .success(snapshot)
     }
 
     /// Whether a Cursor ledger event is Grok Bot's: by the client type the
@@ -208,8 +213,19 @@ struct CursorCostUsageFetcher: Sendable {
         }
         return PreparedSnapshot(
             snapshot: accumulator.snapshot(jsonlFilesFound: includedEvents),
-            eventBatch: eventBatch
+            eventBatch: eventBatch,
+            account: Self.accountFingerprint(cookieHeader)
         )
+    }
+
+    private static func accountFingerprint(_ header: String) -> String? {
+        let name = "WorkosCursorSessionToken="
+        let token = header.split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { $0.hasPrefix(name) }?.dropFirst(name.count)
+        guard let decoded = token.flatMap({ String($0).removingPercentEncoding }),
+              let jwt = decoded.components(separatedBy: "::").last,
+              let identity = try? CursorAppAuthIdentity(jwt: jwt) else { return nil }
+        return PrivacyPreservingHash.fileComponent(prefix: "cursor-account-v1", rawValue: identity.userID)
     }
 
     private static func sourceIdentifier(for resolution: MiscCookieResolver.Resolution) -> String {

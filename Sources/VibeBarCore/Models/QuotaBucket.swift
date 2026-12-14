@@ -21,6 +21,8 @@ public struct QuotaBucket: Codable, Identifiable, Hashable, Sendable {
     public var shortLabel: String
     public var usedPercent: Double
     public var resetAt: Date?
+    /// A promotional grant can expire without another reset.
+    public var grantExpiresAt: Date?
     public var rawWindowSeconds: Int?
     public var groupTitle: String?
     public var quantity: QuotaQuantity?
@@ -103,6 +105,7 @@ public struct QuotaBucket: Codable, Identifiable, Hashable, Sendable {
         case shortLabel
         case usedPercent
         case resetAt
+        case grantExpiresAt
         case rawWindowSeconds
         case groupTitle
         case quantity
@@ -126,6 +129,7 @@ public struct QuotaBucket: Codable, Identifiable, Hashable, Sendable {
             shares: try container.decodeIfPresent([QuotaBucketShare].self, forKey: .shares),
             notStarted: try container.decodeIfPresent(Bool.self, forKey: .notStarted) ?? false
         )
+        grantExpiresAt = try container.decodeIfPresent(Date.self, forKey: .grantExpiresAt)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -135,6 +139,7 @@ public struct QuotaBucket: Codable, Identifiable, Hashable, Sendable {
         try container.encode(shortLabel, forKey: .shortLabel)
         try container.encode(usedPercent, forKey: .usedPercent)
         try container.encodeIfPresent(resetAt, forKey: .resetAt)
+        try container.encodeIfPresent(grantExpiresAt, forKey: .grantExpiresAt)
         try container.encodeIfPresent(rawWindowSeconds, forKey: .rawWindowSeconds)
         try container.encodeIfPresent(groupTitle, forKey: .groupTitle)
         try container.encodeIfPresent(quantity, forKey: .quantity)

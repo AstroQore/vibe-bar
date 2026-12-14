@@ -60,16 +60,36 @@ enum SkillFileSystem {
     /// Mutation paths may not escape through a symlinked ancestor, even
     /// when their lexical spelling is inside the allowlist.
     static func validateDirectoryAncestors(_ url: URL, homeDirectory: String) throws {
-        let home = URL(fileURLWithPath: homeDirectory).standardizedFileURL
-        var parent = url.standardizedFileURL.deletingLastPathComponent()
-        guard SkillAppCatalog.isPath(parent, under: home) else {
-            throw SkillError.writeOutsideAllowedRoots(url.path)
+        try walkAncestors(of: url, homeDirectory: homeDirectory) { kind(of: $0) == .directory }
+    }
+
+    /// Checks all existing ancestors, allowing genuinely missing folders
+    /// that a later scoped operation may create.
+    static func validateExistingDirectoryAncestors(_ url: URL, homeDirectory: String) throws {
+        try walkAncestors(of: url, homeDirectory: homeDirectory) {
+            switch presence(of: $0) {
+            case .absent, .present(.directory): true
+            default: false
+            }
         }
+    }
+
+    /// Every directory strictly between `url` and the home directory.
+    ///
+    /// Each step is standardized again: `standardizedFileURL` drops a leading
+    /// `/private` only from a path that exists, so a missing leaf and its
+    /// existing home can spell one location two ways. Comparing the two
+    /// spellings would walk past the home, reach `/`, and never stop.
+    private static func walkAncestors(
+        of url: URL, homeDirectory: String, accepts: (URL) -> Bool
+    ) throws {
+        let home = URL(fileURLWithPath: homeDirectory).standardizedFileURL
+        var parent = url.standardizedFileURL.deletingLastPathComponent().standardizedFileURL
         while parent.path != home.path {
-            guard kind(of: parent) == .directory else {
+            guard SkillAppCatalog.isPath(parent, under: home), accepts(parent) else {
                 throw SkillError.writeOutsideAllowedRoots(url.path)
             }
-            parent.deleteLastPathComponent()
+            parent = parent.deletingLastPathComponent().standardizedFileURL
         }
     }
 
@@ -137,6 +157,11 @@ enum SkillFileSystem {
         guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: link.path) else {
             return nil
         }
+        return lexicalSymlinkTarget(target, relativeTo: link)
+    }
+
+    static func lexicalSymlinkTarget(_ target: String, relativeTo link: URL) -> URL? {
+        guard !target.isEmpty, !target.utf8.contains(0) else { return nil }
         return URL(fileURLWithPath: target, relativeTo: link.deletingLastPathComponent())
             .absoluteURL
             .standardizedFileURL
@@ -427,6 +452,23 @@ public struct SkillSyncEngine: Sendable {
             throw SkillError.directoryConflict(skillDirectoryName)
         }
         return try link(source: source, destination: destination)
+    }
+
+    /// The tidy journal already evacuated the original. The creation itself
+    /// is exclusive, so a new arrival cannot be replaced between checks.
+    func materializeNewSymlink(skillDirectoryName: String, into app: SkillAppTarget) throws {
+        try SkillPathValidator.validate(directoryName: skillDirectoryName)
+        guard app.supportsProjection else { throw SkillError.projectionUnsupported(app) }
+        let source = sourceDirectory(for: skillDirectoryName)
+        let destination = destination(for: skillDirectoryName, app: app)
+        guard SkillAppCatalog.isWriteAllowed(destination, homeDirectory: homeDirectory),
+              SkillFileSystem.kind(of: source) == .directory,
+              SkillFileSystem.kind(of: source.appendingPathComponent("SKILL.md")) == .regularFile else {
+            throw SkillResolutionError.contentChanged
+        }
+        try SkillFileSystem.validateDirectoryAncestors(source, homeDirectory: homeDirectory)
+        try SkillFileSystem.validateDirectoryAncestors(destination, homeDirectory: homeDirectory)
+        _ = try link(source: source, destination: destination)
     }
 
     private func link(source: URL, destination: URL) throws -> SkillMaterialization {

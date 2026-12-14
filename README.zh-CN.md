@@ -380,6 +380,11 @@ API Key 发到 `dot.mindreset.tech`，由那边画到你的设备上。在你填
 | DeepSeek Harness、OpenCode、WorkBuddy、CodeBuddy Code | 不跟踪额度 | 仅会话，只读：`~/.dsh/sessions`（`dsh` CLI 与 app）、`~/.local/share/opencode/opencode.db`、`~/.workbuddy` / `~/.workbuddy-ai` / `~/.codebuddy`——暂不统计用量与成本 |
 | Misc Providers | 各服务商自己的 Coding/Token Plan 接口 | 除非 Adapter 能取得本地用量，否则仅显示额度 |
 
+概览和服务商详情页分开显示 Codex 点数余额与限额重置次数。Claude 按接口返回情况显示
+Cloud 赠送额度、Duet 每周赠送额度及其 24 小时上限，以及每月额外用量。
+使用 Claude 网页登录时，Vibe Bar 还会从同一组织的 `/prepaid/credits` 读取美元预付余额。
+隐私模式会隐藏这些金额和点数。
+
 服务商的接口随时可能变化。Vibe Bar 会明确显示刷新错误，保留上一次成功的快照，
 绝不把陈旧数据伪装成一次成功更新。
 
@@ -517,6 +522,7 @@ Vibe Bar 没有遥测管线，也没有托管的明文分析后端。本地与�
 ├── session_index.sqlite3
 ├── remote_core.json
 ├── remote_usage.sqlite3
+├── sync/               （设备同步）
 ├── cost_history.json
 ├── eink_state.json
 ├── memory/             （每个已绑定 Vault 的索引、命中计数与状态）
@@ -561,6 +567,13 @@ Vibe Bar 没有遥测管线，也没有托管的明文分析后端。本地与�
   项目归属用的会话标题与其使用过的路径（主目录写作 `~`）——仅元数据；记忆引擎用的
   笔记文本——记忆笔记。`session_insights.json` 只保存计数、判断结果和你接受或忽略的
   建议，从不保存发送过的内容。
+- 设备同步默认关闭。加入工作区后，本机会把端到端加密的设备状态、用量、额度快照和
+  近期会话索引发到工作区 Relay。额度记录只使用工作区内的账号哈希。排除目录会隐藏
+  用量记录的项目字段，并省略该目录的整条会话。会话正文共享和预推送均需单独开启。
+  共享的是脱敏文本和简短的工具摘要，最多保留 90 天。服务商凭据、恢复密钥和原始日志
+  留在本机。技能、全局指令的共享段落和允许同步的显示设置可分别开启，
+  新收到的技能须经确认才会安装。Relay 可见传输元数据，并用设备的工作区凭据进行认证。用量明细最多保留
+  400 天，缺少原生用量 ID 的请求逐设备计数。隐私模式和演示模式会暂停设备同步。
 - Vibe Bar 其余的外发都很窄，而且每一项都由你自己发起：Skills 搜索会把你的查询
   发给 `skills.sh`；检查更新（或默认关闭的每日检查）会向 `api.github.com` 和
   `github.com` 询问已安装技能来源仓库所在的 commit，只下载有变化的仓库归档，

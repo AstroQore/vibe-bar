@@ -267,16 +267,18 @@ public enum UsageRequestCSV {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime]
         formatter.timeZone = timeZone
-        var lines = [columns.joined(separator: ",")]
+        let hasDevices = rows.contains { $0.row.deviceID != nil }
+        let header = hasDevices ? columns + ["device"] : columns
+        var lines = [header.joined(separator: ",")]
         lines.reserveCapacity(rows.count + 1)
         for entry in rows {
             let row = entry.row
             let speed = row.outputTokensPerSecond
-            let fields: [String] = [
+            var fields: [String] = [
                 formatter.string(from: row.date),
                 text(row.harness.displayName, homeDirectory: homeDirectory),
                 text(row.model, homeDirectory: homeDirectory),
-                text(entry.projectPath ?? "", homeDirectory: homeDirectory),
+                text(row.syncedProjectPath ?? entry.projectPath ?? "", homeDirectory: homeDirectory),
                 text(entry.sessionTitle ?? "", homeDirectory: homeDirectory),
                 text(row.sessionId ?? "", homeDirectory: homeDirectory),
                 String(row.freshInput),
@@ -292,6 +294,7 @@ public enum UsageRequestCSV {
                 row.speedKind?.rawValue ?? "",
                 row.status?.rawValue ?? "",
             ]
+            if hasDevices { fields.append(text(row.deviceID ?? "", homeDirectory: homeDirectory)) }
             lines.append(fields.map(escape).joined(separator: ","))
         }
         return "\u{FEFF}" + lines.joined(separator: "\r\n") + "\r\n"

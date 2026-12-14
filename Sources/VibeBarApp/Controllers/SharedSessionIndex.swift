@@ -34,21 +34,34 @@ final class SharedSessionIndex {
 
     private var cancellables: Set<AnyCancellable> = []
 
+    /// One open shared by the delayed utility task and a foreground
+    /// consumer that arrives first. An early page keeps its existing
+    /// synchronous access, but ordinary app launch opens off the main actor.
+    final class StoreOpener: @unchecked Sendable {
+        private let lock = NSLock()
+        private var result: Result<SessionIndexStore, Error>?
+
+        func open() -> SessionIndexStore? {
+            lock.withLock {
+                if let result { return try? result.get() }
+                let opened = Result { try SessionIndexStore(url: VibeBarLocalStore.sessionIndexURL) }
+                if case .failure(let error) = opened {
+                    SafeLog.warn("Opening the session index failed: \(SafeLog.sanitize(error.localizedDescription))")
+                }
+                result = opened
+                return try? opened.get()
+            }
+        }
+    }
+
     init(
         settingsStore: SettingsStore,
+        store opened: SessionIndexStore?,
         homeDirectory: String = RealHomeDirectory.path,
         startupPreparation: Task<SessionIndexReparse.Outcome?, Never>? = nil
     ) {
         let flag = BodyIndexingFlag(settingsStore.settings.sessionBodyIndexingEnabled)
         self.bodyIndexing = flag
-
-        let opened: SessionIndexStore?
-        do {
-            opened = try SessionIndexStore(url: VibeBarLocalStore.sessionIndexURL)
-        } catch {
-            SafeLog.warn("Opening the session index failed: \(SafeLog.sanitize(error.localizedDescription))")
-            opened = nil
-        }
         self.store = opened
         let service = opened.map {
             SessionIndexService(

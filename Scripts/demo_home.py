@@ -266,7 +266,10 @@ class Builder:
             src = self.source / "quotas" / quota_cache_name(live)
             dst = self.output / "quotas" / quota_cache_name(demo)
             dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.write_text(self.rewrite_text(src.read_text()))
+            # Public captures must not expose a maintainer's wallet.
+            payload = json.loads(self.rewrite_text(src.read_text()))
+            (payload.get("quota") or payload).pop("subscriptionCredits", None)
+            write_json(dst, payload)
         self.fabricate_new_provider_quotas()
         self.fabricate_codex_usage_breakdown()
 

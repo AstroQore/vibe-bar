@@ -92,6 +92,9 @@ private final class FakeDotClient: DotDeviceClienting, @unchecked Sendable {
 
     @discardableResult
     func sendCanvas(deviceID: String, payload: DotCanvasPayload, apiKey: String) async throws -> String {
+        // Measure request starts. A lock wait or a slow digest on the first
+        // payload must not shorten the measured interval to the next call.
+        let started = ContinuousClock.now
         lock.lock()
         let error = sendErrors.isEmpty ? nil : sendErrors.removeFirst()
         pushLog.append(
@@ -104,7 +107,7 @@ private final class FakeDotClient: DotDeviceClienting, @unchecked Sendable {
                 payload: payload,
                 windowDataDigest: EInkSyncService.digest(of: payload),
                 at: Date(),
-                elapsed: ContinuousClock.now
+                elapsed: started
             )
         )
         let delay = sendDelay

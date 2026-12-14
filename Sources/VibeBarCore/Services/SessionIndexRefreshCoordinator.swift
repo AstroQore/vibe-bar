@@ -102,21 +102,35 @@ public final class SessionIndexRefreshCoordinator {
 
     public init(
         gate: SessionIndexMaintenanceGate = .shared,
-        backgroundAllowed: @escaping @Sendable () -> Bool = {
-            let process = ProcessInfo.processInfo
-            return !process.isLowPowerModeEnabled
-                && process.thermalState != .serious
-                && process.thermalState != .critical
-        },
+        backgroundAllowed: (@Sendable () -> Bool)? = nil,
         hasCachedRows: @escaping @Sendable () async -> Bool = { false },
         prepare: @escaping @Sendable () async -> Void = {},
         run: @escaping Run
     ) {
         self.gate = gate
-        self.backgroundAllowed = backgroundAllowed
+        self.backgroundAllowed = backgroundAllowed ?? {
+            let process = ProcessInfo.processInfo
+            return Self.allowsBackgroundWork(
+                lowPower: process.isLowPowerModeEnabled, thermalState: process.thermalState
+            )
+        }
         self.hasCachedRows = hasCachedRows
         self.prepare = prepare
         self.run = run
+    }
+
+    nonisolated static func allowsBackgroundWork(
+        lowPower: Bool, thermalState: ProcessInfo.ThermalState
+    ) -> Bool {
+        !lowPower && thermalState != .serious && thermalState != .critical
+    }
+
+    /// Keep the index fresh for MCP without granting the visible-page
+    /// exception to the power policy. Demo mode indexes only for a page that
+    /// is on screen.
+    public func enableAppDiscovery(isDemo: Bool = DemoMode.isEnabled) {
+        guard !isDemo else { return }
+        startPreloading(initialDelay: Schedule.initialDelay)
     }
 
     /// Opt in on first use of an index-backed page in this process.
@@ -171,7 +185,9 @@ public final class SessionIndexRefreshCoordinator {
     }
 
     /// Called once the launch-time parser repair has dropped stale cursors.
-    /// An overlapping refresh may already have re-read them.
+    /// An overlapping refresh may already have re-read them. Background
+    /// slices alone would leave an oversized whole-file source on its old
+    /// reading: only a full pass reads those.
     public func refreshAfterPreparation() async {
         guard !didCompleteFullRefresh else { return }
         _ = await requestRefresh()?.value
@@ -214,7 +230,7 @@ public final class SessionIndexRefreshCoordinator {
     /// short delay when it actually ran, so a busy or hot machine backs off.
     @discardableResult
     func preloadOnce() async -> Bool {
-        guard latest == nil else { return false }
+        guard !stopped, latest == nil else { return false }
         guard backgroundAllowed() else { return await preloadVisibleColdIndex() }
         let clock = SuspendingClock()
         let discoveryDue = lastDiscoveryFinishedAt.map {

@@ -453,6 +453,12 @@ the room costs more than the pixels it saves.
 | DeepSeek Harness, OpenCode, WorkBuddy, CodeBuddy Code | No quota tracked | Sessions only, read-only: `~/.dsh/sessions` (the `dsh` CLI and app), `~/.local/share/opencode/opencode.db`, `~/.workbuddy` / `~/.workbuddy-ai` / `~/.codebuddy` — no usage or cost yet |
 | Misc providers | Each provider's own coding- or token-plan endpoint | Quota-only unless an adapter exposes local usage |
 
+Overview and provider pages show Codex credit balances separately from limit
+resets. Claude can report promotional Cloud and Duet credits, including the
+24-hour limit within Duet's weekly allowance, and monthly extra usage. With
+Claude Web, Vibe Bar also reads the same organization's USD balance from
+`/prepaid/credits`. Privacy mode hides these figures.
+
 Provider contracts change without notice. Vibe Bar keeps refresh errors
 visible, keeps the last known good snapshot, and never presents stale data as
 a successful update.
@@ -617,6 +623,7 @@ audit metadata only. Derived state stays under:
 ├── session_index.sqlite3
 ├── remote_core.json
 ├── remote_usage.sqlite3
+├── sync/               (device sync)
 ├── cost_history.json
 ├── eink_state.json
 ├── memory/             (index, usage counts and state per bound vault)
@@ -677,6 +684,19 @@ audit metadata only. Derived state stays under:
   `~`) for project suggestions — *metadata only*; and memory note text for
   the memory engine — *memory notes*. `session_insights.json` keeps counts,
   verdicts and your accepted or ignored suggestions, never what was sent.
+- Device sync is off by default. Joining a workspace sends end-to-end
+  encrypted presence, usage, quota snapshots and recent session metadata to
+  its Relay. Quota records identify accounts by a workspace-keyed hash.
+  An excluded directory hides the project field in usage records and
+  withholds the entire session from session sync. Transcript sharing and
+  pre-push are separate opt-ins. Shared excerpts contain redacted text and
+  brief tool previews and expire after 90 days. Provider credentials,
+  recovery keys and raw logs stay local. Separate opt-ins allow eligible skills,
+  shared global instruction sections and allowlisted display preferences.
+  A new skill requires confirmation before installation. The Relay sees transport metadata
+  and authenticates the device with its workspace bearer. Usage detail is
+  retained for up to 400 days. Requests without a native usage ID count on
+  each reporting device. Privacy Mode and demo mode pause device sync.
 - The other things Vibe Bar sends out are narrow and each is yours to start:
   a Skills search sends your query to `skills.sh`; Check Updates (or the
   opt-in, off-by-default daily check) asks `api.github.com` and `github.com`

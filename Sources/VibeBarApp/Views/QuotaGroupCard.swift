@@ -254,13 +254,24 @@ struct QuotaGroupCard: View {
                 }
                 groupHistoryChart
             }
-            if module.showsSourceMetadata,
-               let quota = module.accountId.flatMap({ quotaService.cachedQuota(for: $0) })
-                   ?? environment.quota(for: module.tool),
-               case let ledger = quotaService.resetCreditLedger[quota.accountId] ?? [],
-               ResetCreditsRow.shows(credits: quota.resetCredits, ledger: ledger) {
-                Divider()
-                ResetCreditsRow(credits: quota.resetCredits, ledger: ledger, buckets: quota.buckets, density: density)
+            if module.showsSourceMetadata, let remote = environment.syncedQuota(accountID: module.accountId) {
+                PageClock(interval: 30) { now in
+                    Label(DeviceSyncQuotaOverlay.note(remote, devices: environment.deviceSync.devices, now: now),
+                          systemImage: "arrow.triangle.2.circlepath")
+                        .font(.system(size: max(9, density.subtitleFontSize - 1)))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .help(L10n.Settings.DeviceSync.Quota.help)
+                }
+            }
+            if module.showsSourceMetadata, let quota = sourceQuota {
+                SubscriptionCreditRows(quota: quota, density: density, now: now)
+                    .opacity(needsAccountAction(quota.accountId) ? 0.5 : 1)
+                let ledger = quotaService.resetCreditLedger[quota.accountId] ?? []
+                if ResetCreditsRow.shows(credits: quota.resetCredits, ledger: ledger) {
+                    Divider()
+                    ResetCreditsRow(credits: quota.resetCredits, ledger: ledger, buckets: quota.buckets, density: density)
+                }
             }
             if module.pageTool == .codex, module.showsProviderHeader {
                 unavailableChatGPTSources
@@ -278,6 +289,11 @@ struct QuotaGroupCard: View {
     }
 
     // MARK: - Header
+
+    private var sourceQuota: AccountQuota? {
+        if let id = module.accountId { return quotaService.cachedQuota(for: id) }
+        return environment.quota(for: module.tool)
+    }
 
     @ViewBuilder
     private var header: some View {
@@ -335,7 +351,8 @@ struct QuotaGroupCard: View {
                     PlanBadgeView(text: sourcePlan, fontSize: max(9, density.subtitleFontSize - 1))
                 }
             }
-            if let warning = providerFreshnessWarning {
+            if let warning = providerFreshnessWarning,
+               environment.syncedQuota(accountID: module.accountId) == nil || warning.requiresAction {
                 Label(
                     scopedWarning(warning.label),
                     systemImage: warning.requiresAction
@@ -633,6 +650,10 @@ struct QuotaGroupCard: View {
                 .font(.system(size: density.subtitleFontSize, weight: .semibold))
                 .foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)
+            if item.tool == .claude {
+                QuotaCreditCaption(accountId: item.accountId, bucket: bucket, mode: mode, now: now,
+                                   fontSize: density.subtitleFontSize)
+            }
             if let capacity = capacityText(for: item) {
                 Text(capacity)
                     .font(.system(size: max(9, density.subtitleFontSize - 1)))
@@ -754,7 +775,7 @@ struct QuotaGroupCard: View {
 
     private func paceForecast(for item: QuotaGroupModule.Row) -> QuotaPaceForecast? {
         guard let accountId = item.accountId else { return nil }
-        let snapshot = environment.costService.snapshot(for: item.tool)
+        let snapshot = environment.costService.quotaActivitySnapshot(for: item.tool)
         return quotaService.paceForecast(
             accountId: accountId,
             bucket: item.bucket,

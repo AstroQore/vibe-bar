@@ -76,6 +76,9 @@ public struct CostSnapshot: Sendable, Equatable, Codable {
     /// cached, remote, mock). Never persisted. `CostHistoryStore` needs it
     /// to tell a complete re-derivation from a partial one.
     public var scanCoverage: CostScanCoverage? = nil
+    /// Opaque account identifiers with the daily totals of the Cursor
+    /// dashboard. Absent for older cached snapshots or unidentified slots.
+    var cursorAccountDays: [String: [DailyCostPoint]]? = nil
 
     public struct ModelBreakdown: Sendable, Equatable, Identifiable, Codable {
         public let modelName: String
@@ -211,7 +214,7 @@ public struct CostSnapshot: Sendable, Equatable, Codable {
         // when the cached snapshot's `updatedAt` is from a previous
         // day (otherwise yesterday's TPM/RPM bleed into "today").
         let todayIsFresh = calendar.isDate(updatedAt, inSameDayAs: now)
-        return CostSnapshot(
+        var result = CostSnapshot(
             tool: tool,
             todayCostUSD: hasDailyHistory ? todayCost : (todayIsFresh ? todayCostUSD : 0),
             last7DaysCostUSD: hasDailyHistory ? weekCost : last7DaysCostUSD,
@@ -238,6 +241,8 @@ public struct CostSnapshot: Sendable, Equatable, Codable {
             jsonlFilesFound: jsonlFilesFound,
             updatedAt: updatedAt
         )
+        result.cursorAccountDays = cursorAccountDays
+        return result
     }
 
     /// Top 3 models for a given day — used by the cost history chart tooltip.
@@ -266,7 +271,7 @@ public struct CostSnapshot: Sendable, Equatable, Codable {
         case todayTokens, last7DaysTokens, last30DaysTokens, allTimeTokens
         case todayRequests, last7DaysRequests, last30DaysRequests, allTimeRequests
         case dailyHistory, todayHourlyHistory, yesterdayHourlyHistory, heatmap, modelBreakdowns, last7DaysModelBreakdowns
-        case recentHourlyHistory, hourlyCoverageStart
+        case recentHourlyHistory, hourlyCoverageStart, cursorAccountDays
         case dailyModelBreakdown, hourlyModelBreakdown
         case jsonlFilesFound, updatedAt
     }
@@ -279,6 +284,7 @@ public struct CostSnapshot: Sendable, Equatable, Codable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.cursorAccountDays = try c.decodeIfPresent([String: [DailyCostPoint]].self, forKey: .cursorAccountDays)
         self.tool = try c.decode(ToolType.self, forKey: .tool)
         self.todayCostUSD = try c.decode(Double.self, forKey: .todayCostUSD)
         self.last7DaysCostUSD = try c.decode(Double.self, forKey: .last7DaysCostUSD)
@@ -339,6 +345,7 @@ public struct CostSnapshot: Sendable, Equatable, Codable {
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(tool, forKey: .tool)
+        try c.encodeIfPresent(cursorAccountDays, forKey: .cursorAccountDays)
         try c.encode(todayCostUSD, forKey: .todayCostUSD)
         try c.encode(last7DaysCostUSD, forKey: .last7DaysCostUSD)
         try c.encode(last30DaysCostUSD, forKey: .last30DaysCostUSD)

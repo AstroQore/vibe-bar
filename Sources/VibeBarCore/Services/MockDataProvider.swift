@@ -241,7 +241,11 @@ public enum MockDataProvider {
                 QuotaBucket(id: "weekly_opus", title: "Weekly", shortLabel: "Opus wk",
                             usedPercent: 18, resetAt: weeklyReset, rawWindowSeconds: 604_800, groupTitle: "Opus"),
                 QuotaBucket(id: "weekly_fable", title: "Weekly", shortLabel: "Fable wk",
-                            usedPercent: 15, resetAt: weeklyReset, rawWindowSeconds: 604_800, groupTitle: "Fable")
+                            usedPercent: 15, resetAt: weeklyReset, rawWindowSeconds: 604_800, groupTitle: "Fable"),
+                QuotaBucket(id: "duet_daily", title: "Daily", shortLabel: "Duet Daily",
+                            usedPercent: 62, resetAt: dayReset, rawWindowSeconds: 86_400, groupTitle: "Duet"),
+                QuotaBucket(id: "duet_weekly", title: "Weekly", shortLabel: "Duet Weekly",
+                            usedPercent: 31, resetAt: weeklyReset, rawWindowSeconds: 604_800, groupTitle: "Duet")
             ]
         case .gemini:
             // Partial-primary mock: per-model buckets keep the Google

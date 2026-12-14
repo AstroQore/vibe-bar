@@ -36,6 +36,10 @@ public struct SessionQueryFilter: Sendable, Equatable {
     /// same rule as `usage.*`. A session whose log never recorded a model
     /// matches no model filter; it is never inferred.
     public var models: [String]?
+    public var devices: UsageDeviceSelection
+    /// Workbench directory terms. Apply to peer metadata before pagination.
+    public var directoryIncludes: [String] = []
+    public var directoryExcludes: [String] = []
 
     public init(
         providers: [SessionProvider]? = nil,
@@ -43,7 +47,8 @@ public struct SessionQueryFilter: Sendable, Equatable {
         projectDir: String? = nil,
         from: Date? = nil,
         to: Date? = nil,
-        models: [String]? = nil
+        models: [String]? = nil,
+        devices: UsageDeviceSelection = .all
     ) {
         self.providers = providers
         self.harnesses = harnesses
@@ -51,6 +56,7 @@ public struct SessionQueryFilter: Sendable, Equatable {
         self.from = from
         self.to = to
         self.models = models
+        self.devices = devices
     }
 
     /// Project terms in the shape `SessionIndexStore` takes them.
@@ -96,11 +102,12 @@ public struct SessionQueryFilter: Sendable, Equatable {
         // what makes "nothing" mean nothing.
         if let providers, !providers.contains(summary.provider) { return false }
         if let harnesses, !harnesses.contains(summary.effectiveHarness) { return false }
-        if let needle = projectIncludes.first {
-            guard let directory = summary.projectDir,
-                  directory.range(of: needle, options: .caseInsensitive) != nil
-            else { return false }
+        func matchesPath(_ term: String) -> Bool {
+            summary.projectDir?.range(of: term, options: .caseInsensitive) != nil
         }
+        if let needle = projectIncludes.first, !matchesPath(needle) { return false }
+        if !directoryIncludes.isEmpty && !directoryIncludes.contains(where: matchesPath) { return false }
+        if directoryExcludes.contains(where: matchesPath) { return false }
         if let models {
             guard let model = summary.model, !model.isEmpty else { return false }
             guard models.contains(where: { $0.compare(model, options: .caseInsensitive) == .orderedSame })
@@ -127,10 +134,20 @@ public struct SessionQueryFilter: Sendable, Equatable {
 public struct SessionLocator: Sendable, Equatable {
     public var provider: SessionProvider
     public var sessionID: String
+    public var deviceID: String?
 
-    public init(provider: SessionProvider, sessionID: String) {
+    public init(provider: SessionProvider, sessionID: String, deviceID: String? = nil) {
         self.provider = provider
         self.sessionID = sessionID
+        self.deviceID = deviceID
+    }
+
+    /// A device-qualified local hit uses the same reader as an unqualified hit.
+    /// Unknown devices stay remote so they can never fall through to a local log.
+    public func remoteDeviceID(localID: String?) -> String? {
+        guard let deviceID, deviceID != UsageDeviceSelection.localIdentifier,
+              deviceID.lowercased() != localID?.lowercased() else { return nil }
+        return deviceID
     }
 
     /// Parse `provider:sessionID:sourcePath`, the shape of `SessionSummary.id`.
@@ -144,7 +161,12 @@ public struct SessionLocator: Sendable, Equatable {
               let provider = SessionProvider(rawValue: String(parts[0])),
               !parts[1].isEmpty
         else { return nil }
-        return SessionLocator(provider: provider, sessionID: String(parts[1]))
+        let remote: String?
+        if parts.count == 3, parts[2].hasPrefix("remote/") {
+            guard let id = UUID(uuidString: String(parts[2].dropFirst("remote/".count))) else { return nil }
+            remote = id.uuidString.lowercased()
+        } else { remote = nil }
+        return SessionLocator(provider: provider, sessionID: String(parts[1]), deviceID: remote)
     }
 }
 
@@ -488,6 +510,10 @@ public struct SessionTranscriptResult: Sendable {
 
     public let summary: SessionSummary
     public let window: TranscriptWindow
+    public let syncedRow: DeviceSyncSessionRow?
+    public let remoteStatus: MCPRemoteTranscriptStatusDTO?
+    public let remoteExcerpt: Bool?
+    public let remoteCoverage: DeviceSyncTranscriptCoverage?
     /// Codex: the session's Auto Reviews, oldest first, at most
     /// `autoReviewListLimit`; `autoReviewCount` is all of them.
     public let autoReviews: [SessionSummary]
@@ -497,10 +523,18 @@ public struct SessionTranscriptResult: Sendable {
         summary: SessionSummary,
         window: TranscriptWindow,
         autoReviews: [SessionSummary] = [],
-        autoReviewCount: Int? = nil
+        autoReviewCount: Int? = nil,
+        syncedRow: DeviceSyncSessionRow? = nil,
+        remoteStatus: MCPRemoteTranscriptStatusDTO? = nil,
+        remoteExcerpt: Bool? = nil,
+        remoteCoverage: DeviceSyncTranscriptCoverage? = nil
     ) {
         self.summary = summary
         self.window = window
+        self.syncedRow = syncedRow
+        self.remoteStatus = remoteStatus
+        self.remoteExcerpt = remoteExcerpt
+        self.remoteCoverage = remoteCoverage
         self.autoReviews = autoReviews
         self.autoReviewCount = max(autoReviewCount ?? autoReviews.count, autoReviews.count)
     }

@@ -1,0 +1,1096 @@
+import Foundation
+
+public enum SyncDeviceState: String, Sendable, Equatable {
+    case revoked, conflict, incomplete, current, asleep, stale, unknown
+    case notConfigured = "not_configured"
+    case keysUnavailable = "keys_unavailable"
+    case identityInUse = "identity_in_use"
+    case relayUnreachable = "relay_unreachable"
+    case rejected
+}
+
+public struct SyncDeviceSnapshot: Sendable, Equatable {
+    public let local: SyncDeviceState
+    public let devices: [String: SyncDeviceState]
+    public let details: [SyncDeviceInfo]
+
+    public init(local: SyncDeviceState, devices: [String: SyncDeviceState] = [:], details: [SyncDeviceInfo] = []) {
+        self.local = local
+        self.devices = devices
+        self.details = details
+    }
+}
+
+public struct SyncMutation: Sendable {
+    public let identifier: String
+    public let payload: SyncJSON?
+    let originalProjects: SyncJSON?
+
+    public init(identifier: String, payload: SyncJSON?) {
+        self.init(identifier: identifier, payload: payload, originalProjects: nil)
+    }
+
+    init(identifier: String, payload: SyncJSON?, originalProjects: SyncJSON?) {
+        self.identifier = identifier
+        self.payload = payload
+        self.originalProjects = originalProjects
+    }
+}
+
+public actor DeviceSyncEngine: DeviceSyncControlling {
+    struct Configuration: Sendable {
+        enum Phase: String, Sendable { case bootstrap, joining, member, recovering }
+        let account: String
+        let workspace: String
+        var device: String?
+        let origin: SyncRelayOrigin
+        let kind: SyncDeviceKind
+        var phase: Phase
+        var genesis: String?
+
+        var wire: SyncJSON {
+            .object(["account": .string(account), "workspace": .string(workspace),
+                     "device": device.map(SyncJSON.string) ?? .null, "origin": .string(origin.url.absoluteString),
+                     "kind": .string(kind.rawValue), "phase": .string(phase.rawValue),
+                     "genesis": genesis.map(SyncJSON.string) ?? .null])
+        }
+
+        init(account: String, workspace: String, device: String?, origin: SyncRelayOrigin,
+             kind: SyncDeviceKind, phase: Phase, genesis: String?) {
+            self.account = account
+            self.workspace = workspace
+            self.device = device
+            self.origin = origin
+            self.kind = kind
+            self.phase = phase
+            self.genesis = genesis
+        }
+
+        init(_ value: SyncJSON, allowLoopback: Bool) throws {
+            try value.shape(["account", "workspace", "device", "origin", "kind", "phase", "genesis"])
+            account = try value["account"]!.uuid()
+            workspace = try value["workspace"]!.uuid()
+            device = value["device"] == .null ? nil : try value["device"]!.uuid()
+            origin = try SyncRelayOrigin(value["origin"]!.nonempty(), allowLoopback: allowLoopback)
+            guard let kind = SyncDeviceKind(rawValue: value["kind"]!.text ?? ""),
+                  let phase = Phase(rawValue: value["phase"]!.text ?? "") else {
+                throw SyncProtocolError("invalid_identity")
+            }
+            self.kind = kind
+            self.phase = phase
+            genesis = value["genesis"]?.text
+        }
+    }
+
+    struct Context: Sendable {
+        var configuration: Configuration
+        var identity: SyncIdentity
+        var pin: SyncRosterPin?
+        let relay: SyncRelayClient
+        var floors: [String: [String: SyncCheckpoint]]
+
+        var workspace: String { configuration.workspace }
+        var device: String { configuration.device ?? "" }
+    }
+
+    let store: SyncStore
+    let vault: SyncIdentityStore
+    let allowLoopback: Bool
+    private let attempts: Int
+    private let transport: SyncRelayClient.Transport?
+    let timing: SyncPollTiming
+    private let systemEvents: (@Sendable () -> AsyncStream<SyncSystemEvent>)?
+    var context: Context?
+    private var libraryWriterCache: (owner: String, head: Int64?, records: [String: SyncJSON])?
+
+    private struct QueuedOperation {
+        let id: UUID
+        let continuation: CheckedContinuation<Void, Error>
+    }
+
+    private enum PollPause: Error { case sleeping }
+
+    private struct Observation {
+        var head: Int64?
+        var freshAt: Duration?
+        let since: Duration
+    }
+
+    private var operating = false
+    private var operations: [QueuedOperation] = []
+    private var loop: Task<Void, Never>?
+    private var signals: Task<Void, Never>?
+    private var keyCleanup: (id: UUID, task: Task<Void, Never>)?
+    private var loopID: UUID?
+    private var pollRevision: UInt64 = 0
+    private var interruptPoll: (id: UUID, cancel: @Sendable () -> Void)?
+    private var skipSlowPoll = false
+    private var retry = SyncRetrySchedule()
+    private var sleeping = false
+    private var networkSatisfied: Bool?
+    private var stoppedWriting = false
+    private var observers: [UUID: AsyncStream<SyncDeviceSnapshot>.Continuation] = [:]
+    private var awakeSince: Duration?
+    private var connectedBefore: Duration = .zero
+    private var observed: [String: Observation] = [:]
+    private var heartbeat: SyncJSON?
+    private var lastHeartbeat: Duration?
+    private var pendingCollectionChanges: Set<String> = []
+    private var collectionRevisions: [String: UInt64] = [:]
+    private var collectionObservers: [UUID: (names: Set<String>, continuation: AsyncStream<Void>.Continuation)] = [:]
+
+    func collectionRevision(_ name: String) -> UInt64 { collectionRevisions[name, default: 0] }
+
+    func collectionChanges(in names: Set<String>) -> AsyncStream<Void> {
+        let id = UUID()
+        let (stream, continuation) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
+        collectionObservers[id] = (names, continuation)
+        continuation.onTermination = { [weak self] _ in Task { await self?.removeCollectionObserver(id) } }
+        return stream
+    }
+
+    private func removeCollectionObserver(_ id: UUID) { collectionObservers[id] = nil }
+
+    public private(set) var snapshot = SyncDeviceSnapshot(local: .notConfigured)
+
+    public init(homeDirectory: String = RealHomeDirectory.path) {
+        store = SyncStore(homeDirectory: homeDirectory)
+        vault = SyncIdentityStore()
+        allowLoopback = false
+        attempts = 5
+        transport = nil
+        timing = .live()
+        systemEvents = { SyncSystemEvent.live() }
+    }
+
+    init(store: SyncStore, vault: SyncIdentityStore, allowLoopback: Bool, attempts: Int = 4,
+         transport: SyncRelayClient.Transport? = nil, timing: SyncPollTiming = .live(),
+         systemEvents: (@Sendable () -> AsyncStream<SyncSystemEvent>)? = nil) {
+        self.store = store
+        self.vault = vault
+        self.allowLoopback = allowLoopback
+        self.attempts = attempts
+        self.transport = transport
+        self.timing = timing
+        self.systemEvents = systemEvents
+    }
+
+    public func devices() -> [SyncDeviceInfo] { snapshot.details }
+
+    public func hasStoredState() async -> Bool {
+        guard !DemoMode.isEnabled else { return false }
+        return await store.exists()
+    }
+
+    public func states() -> AsyncStream<SyncDeviceSnapshot> {
+        let id = UUID()
+        let (stream, continuation) = AsyncStream.makeStream(of: SyncDeviceSnapshot.self, bufferingPolicy: .bufferingNewest(1))
+        observers[id] = continuation
+        continuation.yield(snapshot)
+        continuation.onTermination = { [weak self] _ in Task { await self?.removeObserver(id) } }
+        return stream
+    }
+
+    private func removeObserver(_ id: UUID) { observers[id] = nil }
+
+    func publish(_ state: SyncDeviceState, devices: [String: SyncDeviceState]? = nil,
+                 details: [SyncDeviceInfo]? = nil) {
+        let rows = (details ?? snapshot.details).map { row in
+            row.state(row.isLocal ? state : (devices?[row.id] ?? row.state))
+        }
+        let value = SyncDeviceSnapshot(local: state, devices: devices ?? snapshot.devices, details: rows)
+        guard value != snapshot else { return }
+        snapshot = value
+        for continuation in observers.values { continuation.yield(value) }
+    }
+
+    func relay(_ origin: SyncRelayOrigin) -> SyncRelayClient {
+        .init(origin: origin, attempts: attempts, transport: transport)
+    }
+
+    func exclusive<T>(reportFailures: Bool = true, _ body: () async throws -> T) async throws -> T {
+        guard !DemoMode.isEnabled else { throw SyncStoreError.disabled }
+        try await acquireOperation()
+        defer { releaseOperation() }
+        try Task.checkCancellation()
+        do { return try await body() }
+        catch {
+            if reportFailures { await report(error) }
+            throw error
+        }
+    }
+
+    private func acquireOperation() async throws {
+        try Task.checkCancellation()
+        if !operating {
+            operating = true
+            return
+        }
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled { continuation.resume(throwing: CancellationError()) }
+                else { operations.append(QueuedOperation(id: id, continuation: continuation)) }
+            }
+        } onCancel: {
+            Task { await self.cancelOperation(id) }
+        }
+    }
+
+    private func cancelOperation(_ id: UUID) {
+        if let index = operations.firstIndex(where: { $0.id == id }) {
+            operations.remove(at: index).continuation.resume(throwing: CancellationError())
+        }
+    }
+
+    private func releaseOperation() {
+        if operations.isEmpty { operating = false }
+        else { operations.removeFirst().continuation.resume() }
+    }
+
+    private func report(_ error: Error) async {
+        switch error {
+        case SyncStoreError.identityInUse:
+            publish(.identityInUse)
+        case let error as SyncProtocolError:
+            switch error.code {
+            case "roster_fork":
+                stoppedWriting = true
+                endPolling()
+                publish(.conflict)
+            case "keys_unavailable":
+                context = nil
+                retry.deferFailure(at: timing.now(), jitter: timing.jitter())
+                disconnect()
+                invalidatePoll()
+                publish(.keysUnavailable)
+            case "identity_in_use": publish(.identityInUse)
+            default: break
+            }
+        case let error as SyncRelayError:
+            if error == .unauthorized {
+                let wasRejected = retry.restriction(at: timing.now()) == .unauthorized
+                retry.deferFailure(at: timing.now(), jitter: timing.jitter(), error: error)
+                disconnect()
+                invalidatePoll()
+                publish(.rejected)
+                if !wasRejected {
+                    try? await store.setMetadata("rejected_until", .int(timing.wallSeconds() + 601))
+                }
+            } else if error == .unavailable || error.rateLimitDelay != nil {
+                retry.deferFailure(at: timing.now(), jitter: timing.jitter(), error: error)
+                disconnect()
+                invalidatePoll()
+                publish(.relayUnreachable)
+            }
+        default: break
+        }
+    }
+
+    func restore() async throws -> Context? {
+        if let context { return context }
+        if !(try await removeRetiredKeys()) { scheduleKeyCleanup() }
+        guard let wire = try await store.metadata("configuration") else { return nil }
+        let config = try Configuration(wire, allowLoopback: allowLoopback)
+        let identity = try await vault.read(config.account)
+        let floors = try await store.metadata("floors").map(SyncPairing.floors) ?? [:]
+        let pin: SyncRosterPin?
+        if let genesis = config.genesis { pin = try await store.pin(genesis: genesis) }
+        else { pin = nil }
+        stoppedWriting = try await store.metadata("identity_in_use") == .bool(true)
+        if retry.restriction(at: timing.now()) == nil,
+           let until = try await store.metadata("rejected_until")?.number, until > timing.wallSeconds() {
+            retry.reject(until: timing.now() + .seconds(until - timing.wallSeconds()))
+        }
+        let loaded = Context(configuration: config, identity: identity, pin: pin, relay: relay(config.origin), floors: floors)
+        context = loaded
+        return try await pruneInvitations(loaded)
+    }
+
+    func configure(_ config: Configuration, identity: SyncIdentity,
+                   metadata: [(String, SyncJSON?)] = []) async throws -> Context {
+        let missing = try await store.metadata("configuration") == nil
+        try syncRequire(missing, "already_configured")
+        _ = try await removeRetiredKeys()
+        try await store.stageNewAccount(config.account)
+        do { try await vault.create(identity, account: config.account) }
+        catch { throw SyncProtocolError("keys_unavailable") }
+        try await store.activateAccount(config.account, metadata: [("configuration", config.wire)] + metadata)
+        let context = Context(configuration: config, identity: identity, pin: nil, relay: relay(config.origin), floors: [:])
+        self.context = context
+        return context
+    }
+
+    func saveIdentity(_ current: Context) async throws {
+        try await vault.update(current.identity, account: current.configuration.account)
+        context = current
+    }
+
+    func member(writing: Bool = false) async throws -> Context {
+        guard let current = try await restore(), current.configuration.phase == .member,
+              current.pin?.latest != nil else { throw SyncProtocolError("not_configured") }
+        if let restriction = retry.restriction(at: timing.now()) { throw restriction }
+        if writing {
+            try syncRequire(!stoppedWriting, "identity_in_use")
+            try syncRequire(current.pin?.forked == false && snapshot.local != .conflict, "roster_fork")
+            try syncRequire(current.pin?.latest?.devices[current.device]?.active == true, "revoked")
+        }
+        return current
+    }
+
+    /// Restore locally, then keep attempting synchronization independently
+    /// of the result of the first network request.
+    @discardableResult
+    public func start(automaticPull: Bool = true) async throws -> SyncDeviceState {
+        guard !DemoMode.isEnabled else { return .notConfigured }
+        return try await exclusive(reportFailures: false) {
+            if automaticPull, loop != nil { return snapshot.local }
+            do {
+                guard try await restore() != nil else {
+                    publish(.notConfigured, devices: [:], details: [])
+                    return .notConfigured
+                }
+                if automaticPull { startPolling() }
+                _ = try await synchronize()
+            } catch PollPause.sleeping {
+                // Wake will start a new request on the existing loop.
+            } catch {
+                // Restore already-verified device and usage scope even when
+                // the first network request of this launch cannot connect.
+                if snapshot.details.isEmpty, let current = context, current.configuration.phase == .member,
+                   let relay = error as? SyncRelayError, relay == .unavailable || relay.rateLimitDelay != nil {
+                    _ = try? await refreshStates(current, revision: pollRevision)
+                }
+                await report(error)
+                if (error as? SyncProtocolError)?.code == "keys_unavailable" {
+                    if automaticPull { startPolling() }
+                } else if let relay = error as? SyncRelayError,
+                          relay == .unauthorized || relay == .unavailable || relay.rateLimitDelay != nil {
+                    // The running loop owns the retry.
+                } else if let relay = error as? SyncRelayError, [.notFound, .joinMissing].contains(relay),
+                          context?.configuration.phase == .joining {
+                    publish(.unknown)
+                    retry.deferFailure(at: timing.now(), jitter: timing.jitter())
+                } else {
+                    endPolling()
+                    throw error
+                }
+            }
+            return snapshot.local
+        }
+    }
+
+    public func stop() async {
+        guard !DemoMode.isEnabled else { return }
+        try? await exclusive {
+            endPolling()
+            keyCleanup?.task.cancel()
+            keyCleanup = nil
+            context = nil
+            disconnect()
+            await store.close()
+        }
+    }
+
+    @discardableResult
+    public func leave() async throws -> SyncLeaveResult {
+        try await exclusive { try await forgetMembership() }
+    }
+
+    func forgetMembership() async throws -> SyncLeaveResult {
+        endPolling()
+        context = nil
+        disconnect()
+        heartbeat = nil
+        lastHeartbeat = nil
+        connectedBefore = .zero
+        stoppedWriting = false
+        retry = SyncRetrySchedule()
+        try await store.leaveWorkspace()
+        publish(.notConfigured, devices: [:], details: [])
+        let complete = try await removeRetiredKeys()
+        if !complete { scheduleKeyCleanup() }
+        await store.close()
+        return complete ? .completed : .keyRemovalDeferred
+    }
+
+    private func removeRetiredKeys() async throws -> Bool {
+        let accounts = try await store.retiredAccounts()
+        guard !accounts.isEmpty else { return true }
+        try await store.purgeRetiredWAL()
+        var allRemoved = true
+        for account in accounts {
+            do { try await vault.remove(account) }
+            catch {
+                allRemoved = false
+                continue
+            }
+            try await store.didRemoveRetiredAccount(account)
+        }
+        return allRemoved
+    }
+
+    /// Retry only retired vault entries. This task cannot poll or mutate
+    /// any workspace and does not keep the sync store open after leaving.
+    private func scheduleKeyCleanup() {
+        guard keyCleanup == nil else { return }
+        let id = UUID()
+        let task = Task { [weak self, timing] in
+            var delay = Duration.seconds(30)
+            while !Task.isCancelled {
+                do { try await timing.sleep(delay) }
+                catch { return }
+                guard let self else { return }
+                let complete = try? await self.retryKeyCleanup(id)
+                if complete == true { return }
+                delay = min(delay * 2, .seconds(300))
+            }
+        }
+        keyCleanup = (id, task)
+    }
+
+    private func retryKeyCleanup(_ id: UUID) async throws -> Bool {
+        try await exclusive(reportFailures: false) {
+            guard keyCleanup?.id == id else { return true }
+            do {
+                let complete = try await removeRetiredKeys()
+                if context == nil, loopID == nil { await store.close() }
+                if complete { keyCleanup = nil }
+                return complete
+            } catch {
+                if context == nil, loopID == nil { await store.close() }
+                throw error
+            }
+        }
+    }
+
+    public func pull() async throws {
+        try await exclusive {
+            _ = try await synchronize()
+        }
+    }
+
+    /// Wake an existing loop promptly. Server-imposed waits are retained.
+    public func poke() {
+        retry.softUntil = nil
+        skipSlowPoll = true
+        invalidatePoll()
+    }
+
+    private func startPolling() {
+        guard loop == nil else { return }
+        let id = UUID()
+        loopID = id
+        loop = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                await self.pollOnce(id)
+            }
+        }
+        if let systemEvents {
+            signals = Task { [weak self] in
+                for await event in systemEvents() {
+                    guard let self else { return }
+                    await self.systemEvent(event, loopID: id)
+                }
+            }
+        }
+    }
+
+    private func endPolling() {
+        loopID = nil
+        loop?.cancel()
+        loop = nil
+        signals?.cancel()
+        signals = nil
+        sleeping = false
+        networkSatisfied = nil
+        invalidatePoll()
+    }
+
+    private func invalidatePoll() {
+        pollRevision &+= 1
+        interruptPoll?.cancel()
+        interruptPoll = nil
+    }
+
+    private func systemEvent(_ event: SyncSystemEvent, loopID: UUID) async {
+        guard self.loopID == loopID else { return }
+        switch event {
+        case let .network(available):
+            let previous = networkSatisfied
+            networkSatisfied = available
+            if previous == true, !available {
+                disconnect()
+                invalidatePoll()
+                if snapshot.local != .rejected && snapshot.local != .keysUnavailable && snapshot.local != .conflict {
+                    publish(.relayUnreachable)
+                }
+            } else if previous == false, available {
+                disconnect()
+                poke()
+            }
+        case .willSleep:
+            sleeping = true
+            disconnect()
+            invalidatePoll()
+            if let heartbeat, context?.configuration.phase == .member {
+                self.heartbeat = heartbeat.setting("sleep", .bool(true))
+                try? await exclusive { try await commitHeartbeat(heartbeat.setting("sleep", .bool(true))) }
+            }
+        case .didWake:
+            sleeping = false
+            heartbeat = heartbeat?.setting("sleep", .bool(false))
+            lastHeartbeat = nil
+            disconnect()
+            poke()
+        }
+    }
+
+    private func waitForPoll(_ delay: Duration) async throws {
+        let sleeper = Task { [timing] in try await timing.sleep(delay) }
+        let id = UUID()
+        interruptPoll = (id, { sleeper.cancel() })
+        defer { if interruptPoll?.id == id { interruptPoll = nil } }
+        try await sleeper.value
+    }
+
+    /// Immediate feed requests and writes hold the operation permit.
+    /// The idle long poll and retry timer are both interruptible and hold none.
+    private func pollOnce(_ id: UUID) async {
+        guard loopID == id, !Task.isCancelled else { return }
+        do {
+            let delay = retry.wait(at: timing.now())
+            if sleeping || delay > .zero {
+                try await waitForPoll(sleeping ? .seconds(86_400) : delay)
+                return
+            }
+            if timing.slow(), awakeSince != nil, !skipSlowPoll {
+                try await waitForPoll(.seconds(15))
+            }
+            skipSlowPoll = false
+            try Task.checkCancellation()
+            let request: (Context, String, UInt64)? = try await exclusive(reportFailures: false) {
+                guard loopID == id, !sleeping else { return nil }
+                guard retry.wait(at: timing.now()) == .zero else { return nil }
+                if awakeSince == nil || context?.configuration.phase != .member {
+                    if !(try await synchronize()) { retry.softUntil = timing.now() + .seconds(30) }
+                    return nil
+                }
+                let current = try await pruneInvitations(member())
+                return (current, try await store.cursor(), pollRevision)
+            }
+            guard let (current, cursor, revision) = request else { return }
+            guard loopID == id, revision == pollRevision else { return }
+            let requestTask = Task {
+                try await current.relay.changes(current.workspace, token: current.identity.token, after: cursor)
+            }
+            let requestID = UUID()
+            interruptPoll = (requestID, { requestTask.cancel() })
+            let page: SyncFeedPage
+            do { page = try await requestTask.value }
+            catch {
+                if interruptPoll?.id == requestID { interruptPoll = nil }
+                guard loopID == id, revision == pollRevision else { return }
+                throw error
+            }
+            if interruptPoll?.id == requestID { interruptPoll = nil }
+            try Task.checkCancellation()
+            try await exclusive(reportFailures: false) {
+                guard loopID == id, revision == pollRevision, !sleeping,
+                      try await store.cursor() == cursor, context?.identity.token == current.identity.token else { return }
+                let drained = try await consume(page, revision: revision)
+                if !drained { try await catchUp() }
+                if !stoppedWriting && snapshot.local != .revoked { try await flush() }
+                try await sendScheduledHeartbeat()
+                retry.recovered(at: timing.now())
+            }
+        } catch is CancellationError {
+            return
+        } catch PollPause.sleeping {
+            return
+        } catch {
+            // Serialize failure updates with state mutations as well.
+            try? await exclusive(reportFailures: false) {
+                guard loopID == id else { return }
+                await report(error)
+                if loopID == id, retry.wait(at: timing.now()) == .zero {
+                    retry.deferFailure(at: timing.now(), jitter: timing.jitter())
+                }
+            }
+        }
+    }
+
+    /// Restore interrupted enrollment, then drain before publishing a new
+    /// connected baseline. Returns false when recovery awaits user input.
+    private func synchronize() async throws -> Bool {
+        guard let restored = try await restore() else {
+            publish(.notConfigured, devices: [:], details: [])
+            return false
+        }
+        if let restriction = retry.restriction(at: timing.now()) { throw restriction }
+        let current = try await pruneInvitations(restored)
+        switch current.configuration.phase {
+        case .bootstrap: try await finishBootstrap(current)
+        case .joining: _ = try await finishJoin(current)
+        case .recovering:
+            guard try await store.metadata("control") != nil else {
+                publish(.unknown)
+                return false
+            }
+            try await resumeRecovery(current)
+        case .member: break
+        }
+        if let pending = context, pending.identity.pendingToken != nil, !stoppedWriting {
+            try await finishTokenRotation(pending)
+        }
+        try await catchUp()
+        if !stoppedWriting && snapshot.local != .revoked { try await flush() }
+        if try await store.metadata("rejected_until") != nil {
+            try await store.setMetadata("rejected_until", nil)
+        }
+        retry.recovered(at: timing.now())
+        return true
+    }
+
+    func catchUp() async throws {
+        for _ in 0..<10_000 {
+            guard !sleeping else { throw PollPause.sleeping }
+            let current = try await member()
+            let cursor = try await store.cursor()
+            let revision = pollRevision
+            let page = try await current.relay.changes(current.workspace, token: current.identity.token, after: cursor, wait: 0)
+            try Task.checkCancellation()
+            guard revision == pollRevision, !sleeping else { continue }
+            if try await consume(page, revision: revision) { return }
+        }
+        throw SyncProtocolError("feed_not_drained")
+    }
+
+    @discardableResult
+    private func consume(_ page: SyncFeedPage, revision: UInt64) async throws -> Bool {
+        var current = try await member()
+        let previous = current.pin!
+        do {
+            current.pin = try await store.apply(page, workspace: current.workspace, device: current.device,
+                pin: previous, floors: current.floors, receivedAt: timing.wallSeconds(), decode: { [identity = current.identity] in try identity.decrypt($0) })
+        } catch let error as SyncProtocolError where error.code == "roster_fork" {
+            stoppedWriting = true
+            publish(.conflict)
+            throw error
+        }
+        context = current
+        for change in page.changes where change.kind == .head {
+            if let name = change.object["collection"]?.text, SyncRecord.known(name) {
+                pendingCollectionChanges.insert(name)
+            }
+        }
+        let latest = current.pin!.latest!
+        if page.changes.contains(where: { $0.kind == .keyPacket || $0.kind == .roster }) {
+            try await importPackets(&current, latest: latest)
+        } else if page.drained {
+            try await importPackets(&current, latest: latest, onlyIfMissing: true)
+        }
+        let cursor = try await store.cursor()
+        let drained = page.drained && !(cursor == "0" && page.next != "0")
+        if drained {
+            if latest.devices[current.device]?.active != true {
+                if !(try await refreshStates(current, revision: revision)) { publish(.revoked) }
+                endPolling()
+            } else {
+                try verifyAvailableKeys(current, latest: latest)
+                let empty = try SyncFeedPage(.object(["changes": .array([]), "next_after": .string(cursor), "drained": .bool(true)]))
+                _ = try await store.apply(empty, workspace: current.workspace, device: current.device,
+                    pin: current.pin!, floors: current.floors, receivedAt: timing.wallSeconds(), decode: { [identity = current.identity] in try identity.decrypt($0) })
+                pendingCollectionChanges.formUnion(try await store.rereadUnreadable(
+                    local: current.device, decode: { [identity = current.identity] in try identity.decrypt($0) }))
+                for name in pendingCollectionChanges { collectionRevisions[name, default: 0] &+= 1 }
+                for observer in collectionObservers.values where !observer.names.isDisjoint(with: pendingCollectionChanges) {
+                    observer.continuation.yield(())
+                }
+                pendingCollectionChanges.removeAll(keepingCapacity: true)
+                // A durable page can finish applying as the Mac sleeps or
+                // the route changes. It cannot begin the new connection's
+                // presence baseline.
+                return try await refreshStates(current, revision: revision)
+            }
+        }
+        return drained
+    }
+
+    private func importPackets(_ current: inout Context, latest: SyncRoster, onlyIfMissing: Bool = false) async throws {
+        if onlyIfMissing, (try? verifyAvailableKeys(current, latest: latest)) != nil { return }
+        let before = current.identity.keys
+        for packet in try await store.packets(recipient: current.device) {
+            let index = packet.index
+            let key = SyncCollectionKey.generation(index.collection, index.generation)
+            guard latest.devices[current.device]?.reads(index.collection) == true,
+                  current.identity.keys[key] == nil else { continue }
+            do { current.identity.keys[key] = try packet.open(current.identity.agreement, roster: latest) }
+            catch { throw SyncProtocolError("keys_unavailable") }
+        }
+        if before != current.identity.keys { try await saveIdentity(current) }
+    }
+
+    private func verifyAvailableKeys(_ current: Context, latest: SyncRoster) throws {
+        for (collection, points) in latest.collections where latest.devices[current.device]?.reads(collection) == true {
+            for i in points.indices {
+                guard current.identity.keys[.generation(collection, Int64(i + 1))] != nil else {
+                    throw SyncProtocolError("keys_unavailable")
+                }
+            }
+        }
+    }
+
+    private var connectedTime: Duration {
+        connectedBefore + (awakeSince.map { timing.now() - $0 } ?? .zero)
+    }
+
+    private func disconnect() {
+        connectedBefore = connectedTime
+        awakeSince = nil
+        observed.removeAll()
+        let states = snapshot.devices.mapValues { state in
+            switch state {
+            case .current, .asleep, .stale: return SyncDeviceState.unknown
+            default: return state
+            }
+        }
+        let local = [.current, .asleep, .stale].contains(snapshot.local) ? .unknown : snapshot.local
+        publish(local, devices: states)
+    }
+
+    private func refreshStates(_ current: Context, revision: UInt64) async throws -> Bool {
+        guard revision == pollRevision, !sleeping else { return false }
+        let baseline = awakeSince == nil
+        var nextObserved = observed
+        let latest = current.pin!.latest!
+        let streamStates = try await store.streamStates()
+        let checkpoints = try await store.checkpoints()
+        var states: [String: SyncDeviceState] = [:]
+        var details: [SyncDeviceInfo] = []
+        let now = timing.now()
+        for owner in latest.devices.values.sorted(by: { $0.id < $1.id }) {
+            let scope = SyncScope(workspace: current.workspace, collection: "device", owner: owner.id)
+            let payload = try await store.visible(owner: owner.id, collection: "device").first
+            let visibleHead = try await store.head(scope, phase: .visible)?.number
+            var observation = nextObserved[owner.id] ?? Observation(head: nil, freshAt: nil, since: now)
+            if !baseline, let visibleHead, visibleHead > (observation.head ?? 0) {
+                observation.freshAt = now
+            }
+            observation.head = visibleHead
+            nextObserved[owner.id] = observation
+
+            let stream = streamStates[owner.id]?.values.map { $0 } ?? []
+            let claimed = payload?["heads"]?.dictionary ?? [:]
+            let withheld = claimed.contains { key, value in
+                latest.devices[current.device]?.reads(key.text) == true &&
+                    (checkpoints[owner.id]?[key.text]?.number ?? 0) < (value.number ?? 0)
+            }
+            let interval = Duration.seconds(2 * (payload?["interval"]?.number ?? 600))
+            let state: SyncDeviceState
+            if !owner.active {
+                state = .revoked
+            } else if stream.contains("conflict") {
+                state = .conflict
+            } else if stream.contains("incomplete") || withheld {
+                state = .incomplete
+            } else if let fresh = observation.freshAt, now - fresh <= interval {
+                state = .current
+            } else if now - (observation.freshAt ?? observation.since) <= interval {
+                state = .unknown
+            } else {
+                state = payload?["sleep"] == .bool(true) ? .asleep : .stale
+            }
+            states[owner.id] = state
+            var sources: [String: SyncDeviceSourceState] = [:]
+            for (key, value) in payload?["sources"]?.dictionary ?? [:] {
+                if let text = value.text, let status = SyncDeviceSourceState(rawValue: text) { sources[key.text] = status }
+            }
+            let usageScope = SyncScope(workspace: current.workspace, collection: "usage", owner: owner.id)
+            let usageHead = try await store.head(usageScope, phase: .visible)?.number
+            details.append(SyncDeviceInfo(id: owner.id, name: payload?["name"]?.text, platform: payload?["platform"]?.text,
+                version: payload?["app_version"]?.text, at: payload?["at"]?.number, sources: sources,
+                isLocal: owner.id == current.device, state: state,
+                timeZone: payload?["time_zone"]?.text, usageHead: usageHead))
+        }
+        guard revision == pollRevision, !sleeping else { return false }
+        observed = nextObserved
+        if baseline { awakeSince = now }
+        let ownState = states[current.device] ?? .unknown
+        let local = stoppedWriting && ownState != .revoked ? SyncDeviceState.identityInUse : ownState
+        publish(local, devices: states, details: details)
+        return true
+    }
+
+    public func visibleRecords(owner: String, collection: String) async throws -> [SyncJSON] {
+        guard !DemoMode.isEnabled else { return [] }
+        return try await store.visible(owner: owner, collection: collection)
+    }
+
+    func indexedCostContribution(now: Date, calendar: Calendar, scope: SyncUsageAttachment?, excludingMirrorsOf probeIDs: Set<String>) async throws -> DeviceSyncCostContribution {
+        guard context?.configuration.phase == .member else { return .empty }
+        return try await store.costContribution(now: now, calendar: calendar, scope: scope, excludingMirrorsOf: probeIDs)
+    }
+
+    func hasVisibleUsageCoverage() async throws -> Bool {
+        guard let current = context, current.configuration.phase == .member else { return false }
+        let key = try SyncCrypto.binary(.string(SyncCrypto.recordKey(current.identity.recordSecret, SyncUsage.coverageID)), 32)
+        return try await store.hasVisibleUsageCoverage(owner: current.device, key: key)
+    }
+
+    func indexVisibleUsage(identityBatch: [SyncLocalUsageID]?, floors: [ToolType: Date],
+                           now: Date) async throws -> (SyncUsageAttachment?, Bool) {
+        guard let current = context, current.configuration.phase == .member,
+              let latest = current.pin?.latest,
+              latest.devices[current.device]?.reads("usage") == true else { return (nil, false) }
+        let devices = latest.devices.mapValues(\.kind)
+        let peers = Set(devices.keys).subtracting([current.device])
+        guard !peers.isEmpty else { return (nil, false) }
+        let changed = try await store.updateUsageIndex(local: current.device, devices: devices, identityBatch: identityBatch,
+                                                      floors: floors, now: now)
+        let published = try await store.usesPublishedUsage(local: current.device)
+        return (SyncUsageAttachment(url: await store.databaseURL, localDevice: current.device,
+                                    devices: peers, published: published, authoritative: try await store.hasCostAuthority(local: current.device)), changed)
+    }
+
+    func usagePublicationState() async throws -> SyncUsagePublicationState {
+        try await exclusive {
+            let current = try await member(writing: true)
+            try await flush("usage")
+            let scope = SyncScope(workspace: current.workspace, collection: "usage", owner: current.device)
+            let complete = try await store.head(scope, phase: .writer)?.complete ?? false
+            return try await SyncUsagePublicationState(complete: complete, receipts: store.publishedUsage(now: timing.wallSeconds()),
+                                                       rulesDigest: store.metadata("usage_project_rules")?.text,
+                                                       archivePricing: store.metadata("usage_archive_pricing")?.text)
+        }
+    }
+
+    func recordUsageArchivePricing(_ revision: String) async throws {
+        try await store.setMetadata("usage_archive_pricing", .string(revision))
+    }
+
+    func usageArchivedPart(_ id: String) async throws -> SyncMutation? {
+        try await exclusive {
+            let current = try await member(writing: true)
+            let key = try SyncCrypto.binary(.string(SyncCrypto.recordKey(current.identity.recordSecret, id)), 32)
+            guard let (record, projects) = try await store.usageArchivePart(id: id, key: key, owner: current.device),
+                  let payload = try current.identity.decrypt(record) else { return nil }
+            return SyncMutation(identifier: id, payload: payload, originalProjects: projects)
+        }
+    }
+
+    func updateLocalUsageProjects(_ unchanged: [SyncMutation], rules: String?) async throws {
+        try await exclusive {
+            _ = try await member(writing: true)
+            try await store.updateLocalUsageProjects(unchanged, rules: rules)
+        }
+    }
+
+    public func submit(collection: String, changes: [SyncMutation], reset: Bool = false,
+                       complete: Bool = true) async throws {
+        try await exclusive {
+            _ = try await member(writing: true)
+            try await flush(collection)
+            let work = Self.plaintext(changes, reset: reset, complete: complete)
+            let pending = try await makeCommit(collection, work: work)
+            try await store.save(pending)
+            try await send(pending)
+        }
+    }
+
+    func libraryWriterRecords(_ membership: LibraryMembership) async throws -> [String: SyncJSON] {
+        try await exclusive {
+            let current = try await member(writing: true)
+            guard current.workspace == membership.workspace, current.device == membership.owner else {
+                throw DeviceSyncLibraryError.changed
+            }
+            try await flush(SyncLibraryRecords.collection)
+            let scope = SyncScope(workspace: current.workspace, collection: SyncLibraryRecords.collection, owner: current.device)
+            let head = try await store.head(scope, phase: .writer)?.number
+            if let cache = libraryWriterCache, cache.owner == current.device, cache.head == head { return cache.records }
+            let records = try await store.libraryWriterBodies(owner: current.device)
+            var decoded: [String: SyncJSON] = [:]
+            for record in records {
+                if let payload = try current.identity.decrypt(record), let id = payload["id"]?.text {
+                    decoded[id] = payload
+                }
+            }
+            libraryWriterCache = (current.device, head, decoded)
+            return decoded
+        }
+    }
+
+    func submitLibrary(_ changes: [SyncMutation], in membership: LibraryMembership) async throws {
+        try await exclusive {
+            let current = try await member(writing: true)
+            guard current.workspace == membership.workspace, current.device == membership.owner else {
+                throw DeviceSyncLibraryError.changed
+            }
+            let collection = SyncLibraryRecords.collection
+            try await flush(collection)
+            let pending = try await makeCommit(collection, work: Self.plaintext(changes, reset: false, complete: true))
+            try await store.save(pending)
+            try await send(pending)
+        }
+    }
+
+    private static func plaintext(_ changes: [SyncMutation], reset: Bool, complete: Bool) -> SyncJSON {
+        .object(["reset": .bool(reset), "complete": .bool(complete), "changes": .array(changes.map {
+            let change = SyncJSON.object(["id": .string($0.identifier), "deleted": .bool($0.payload == nil),
+                                          "payload": $0.payload ?? .object([:])])
+            // Only 'payload' is sealed for Relay; this field remains in the local outbox.
+            return change.setting("local_projects", $0.originalProjects)
+        })])
+    }
+
+    private func makeCommit(_ collection: String, work: SyncJSON) async throws -> SyncStore.Pending {
+        let current = try await member(writing: true)
+        let roster = current.pin!.latest!
+        _ = try SyncJSON.string(collection).collection()
+        guard let keys = roster.collections[collection], let recipient = keys.last,
+              roster.devices[current.device]?.writes(collection) == true else { throw SyncProtocolError("write_grant") }
+        let scope = SyncScope(workspace: current.workspace, collection: collection, owner: current.device)
+        let old = try await store.head(scope, phase: .writer)
+        let number = (old?.number ?? 0) + 1
+        let reset = work["reset"] == .bool(true)
+        var used: Set<Data> = []
+        var records: [SyncRecord] = []
+        var serializedRecordBytes = 0
+        for change in work["changes"]!.items! {
+            let id = try change["id"]!.nonempty()
+            if collection == "device" { try syncRequire(id == "device", "invalid_identifier") }
+            let key = try SyncCrypto.recordKey(current.identity.recordSecret, id)
+            try syncRequire(used.insert(Data(id.utf8)).inserted, "duplicate_record")
+            let payload = change["payload"]!
+            if collection == "usage", ["usage_hour", "usage_legacy", SyncCostAuthority.kind, SyncCostAuthority.coverageKind, SyncTokenAuthority.kind, SyncTokenAuthority.coverageKind].contains(payload["kind"]?.text ?? "") {
+                try syncRequire(payload["id"] == .string(id), "invalid_identifier")
+            }
+            let header = scope.fields.merging(.object(["head": .int(number), "generation": .int(Int64(keys.count)),
+                "key": .string(key), "deleted": change["deleted"]!]))
+            let compress = try collection == SyncLibraryRecords.collection || (collection == "transcript" && change["deleted"] != .bool(true)) || payload.encoded().count > 48_000
+            let record = try SyncRecord.make(header, recipient: recipient, payload: payload, compress: compress)
+            serializedRecordBytes += record.bytes.count + 1
+            try syncRequire(serializedRecordBytes < SyncRelayClient.maximum, "commit_size")
+            records.append(record)
+        }
+        let digest = try await store.proposedDigest(scope: scope, records: records, reset: reset)
+        let unsigned = scope.fields.merging(.object(["head": .int(number), "base": .int(reset ? number : (old?.base ?? 0)),
+            "previous": old.map { .string($0.checkpoint.hash) } ?? .null, "complete": work["complete"]!,
+            "count": .int(Int64(digest.count)), "digest": .string(SyncCrypto.b64(digest.digest)),
+            "roster": .int(roster.version), "roster_hash": .string(roster.hash)]))
+        let signature = try SyncCrypto.sign(current.identity.signing, label: SyncHead.label, object: unsigned)
+        let bytes = try SyncJSON.object(["head": unsigned.setting("signature", signature),
+                                         "records": .array(records.map(\.wire))]).encoded()
+        try syncRequire(bytes.count <= SyncRelayClient.maximum, "commit_size")
+        return try SyncStore.Pending(collection: collection, body: bytes, plaintext: work.encoded())
+    }
+
+    func flush(_ collection: String? = nil) async throws {
+        for pending in try await store.pending(collection) { try await send(pending) }
+    }
+
+    private func send(_ initial: SyncStore.Pending) async throws {
+        var pending = initial
+        for _ in 0..<3 {
+            let current = try await member(writing: true)
+            let body = try SyncJSON.parse(pending.body)
+            let head = try SyncHead(body["head"]!)
+            let records = try body["records"]!.items!.map(SyncRecord.init)
+            do {
+                let receipt = try await current.relay.commits(current.workspace, token: current.identity.token, bytes: pending.body)
+                try receipt.shape(["head", "hash", "duplicate"])
+                try syncRequire(receipt["head"] == .int(head.number) &&
+                    receipt["hash"] == .string(head.checkpoint.hash) &&
+                    receipt["duplicate"]?.boolean != nil, "invalid_receipt")
+                try await store.acknowledge(pending, head: head, records: records, at: timing.wallSeconds())
+                return
+            } catch let error as SyncRelayError {
+                switch error {
+                case .staleGeneration, .rosterConflict:
+                    try await catchUp()
+                    pending = try await makeCommit(pending.collection, work: SyncJSON.parse(pending.plaintext))
+                    try await store.save(pending)
+                case let .headConflict(wire):
+                    if let wire {
+                        let conflicting = try SyncHead(wire)
+                        if (try? conflicting.verify(pin: current.pin!, scope: head.scope)) == nil { try await catchUp() }
+                        let updated = try await member(writing: true)
+                        try conflicting.verify(pin: updated.pin!, scope: head.scope)
+                        if conflicting.checkpoint == head.checkpoint {
+                            try await store.acknowledge(pending, head: head, records: records, at: timing.wallSeconds())
+                            return
+                        }
+                        let writer = try await store.head(head.scope, phase: .writer)
+                        if writer?.checkpoint == conflicting.checkpoint { throw error }
+                        stoppedWriting = true
+                        try await store.setMetadata("identity_in_use", .bool(true))
+                        publish(.identityInUse)
+                        throw SyncProtocolError("identity_in_use")
+                    }
+                    throw error
+                default: throw error
+                }
+            }
+        }
+        throw SyncRelayError.staleGeneration
+    }
+
+    /// Supply device metadata once and refresh it with locally committed heads.
+    /// An explicit call also sends sleep transitions immediately.
+    public func sendHeartbeat(_ metadata: SyncJSON) async throws {
+        try await exclusive {
+            let current = metadata.setting("sleep", .bool(sleeping || metadata["sleep"] == .bool(true)))
+            heartbeat = current.setting("at", nil)
+            try await commitHeartbeat(current)
+        }
+    }
+
+    private func sendScheduledHeartbeat() async throws {
+        guard let heartbeat, !stoppedWriting, snapshot.local != .revoked,
+              lastHeartbeat.map({ connectedTime - $0 >= .seconds(600) }) ?? true else { return }
+        try await commitHeartbeat(heartbeat)
+    }
+
+    private func commitHeartbeat(_ metadata: SyncJSON) async throws {
+        let current = try await member(writing: true)
+        try await flush("device")
+        let heads = try await store.writerHeads().filter { $0.key != "device" }
+        let payload = metadata.merging(.object(["roster": .int(current.pin!.latest!.version), "interval": .int(600),
+            "heads": .object(Dictionary(uniqueKeysWithValues: heads.map { (SyncJSONKey($0.key), .int($0.value)) })),
+            "at": metadata["at"] ?? .int(timing.wallSeconds())]))
+        let mutation = SyncMutation(identifier: "device", payload: try SyncUsage.validateDevice(payload))
+        let pending = try await makeCommit("device", work: Self.plaintext([mutation], reset: false, complete: true))
+        try await store.save(pending)
+        try await send(pending)
+        lastHeartbeat = connectedTime
+    }
+
+    public func rotateToken() async throws {
+        try await exclusive {
+            var current = try await member(writing: true)
+            if current.identity.pendingToken == nil {
+                current.identity.pendingToken = SyncCrypto.random(32)
+                try await saveIdentity(current)
+            }
+            try await finishTokenRotation(current)
+        }
+    }
+
+    private func finishTokenRotation(_ current: Context) async throws {
+        var current = current
+        let next = current.identity.pendingToken!
+        do {
+            let receipt = try await current.relay.rotate(current.workspace, token: current.identity.token, replacement: next)
+            try receipt.shape(["accepted"])
+            try syncRequire(receipt["accepted"] == .bool(true), "invalid_receipt")
+        } catch SyncRelayError.unauthorized {
+            // First use may already have succeeded before the local save.
+        }
+        let cursor = try await store.cursor()
+        _ = try await current.relay.changes(current.workspace, token: next, after: cursor, wait: 0)
+        current.identity.token = next
+        current.identity.pendingToken = nil
+        try await saveIdentity(current)
+    }
+}

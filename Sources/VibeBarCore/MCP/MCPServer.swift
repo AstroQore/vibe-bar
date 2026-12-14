@@ -39,6 +39,7 @@ public struct MCPSessionSearchOutcome: Sendable {
     /// session it reviewed (`SessionVisibleRows.fold`).
     public var hits: [SessionSearchHit]
     public var notice: String?
+    public var synchronizedRows: [String: DeviceSyncSessionRow]
     /// The review a hit actually matched in, keyed by the hit's row `id`.
     /// For those hits `matchedSeq` counts that review's messages.
     public var matchedReviews: [String: SessionSummary]
@@ -51,10 +52,12 @@ public struct MCPSessionSearchOutcome: Sendable {
         hits: [SessionSearchHit],
         notice: String? = nil,
         matchedReviews: [String: SessionSummary] = [:],
-        bodyIndexed: Bool? = nil
+        bodyIndexed: Bool? = nil,
+        synchronizedRows: [String: DeviceSyncSessionRow] = [:]
     ) {
         self.hits = hits
         self.notice = notice
+        self.synchronizedRows = synchronizedRows
         self.matchedReviews = matchedReviews
         self.bodyIndexed = bodyIndexed
     }
@@ -74,6 +77,7 @@ public struct MCPSessionListing: Sendable {
     public var hasMore: Bool
     /// Set when a host-side filter stopped at its scan cap.
     public var notice: String?
+    public var synchronizedRows: [String: DeviceSyncSessionRow]
 
     public init(
         summaries: [SessionSummary],
@@ -81,7 +85,8 @@ public struct MCPSessionListing: Sendable {
         offset: Int,
         limit: Int,
         hasMore: Bool,
-        notice: String? = nil
+        notice: String? = nil,
+        synchronizedRows: [String: DeviceSyncSessionRow] = [:]
     ) {
         self.summaries = summaries
         self.totalCount = totalCount
@@ -89,6 +94,7 @@ public struct MCPSessionListing: Sendable {
         self.limit = limit
         self.hasMore = hasMore
         self.notice = notice
+        self.synchronizedRows = synchronizedRows
     }
 }
 
@@ -113,8 +119,11 @@ public protocol MCPDataSource: AnyObject, Sendable {
         pageSize: Int
     ) async throws -> UsageRequestPage
 
+    func usageDeviceIDs(_ selection: UsageDeviceSelection) async -> [String]?
     func costSnapshots(tools: [ToolType]?) async throws -> MCPCostSnapshotsDTO
     func costHistory(tool: ToolType, timeframe: MCPCostHistoryTimeframe) async throws -> CostHistory
+    func costSnapshots(tools: [ToolType]?, devices: UsageDeviceSelection) async throws -> MCPCostSnapshotsDTO
+    func costHistory(tool: ToolType, timeframe: MCPCostHistoryTimeframe, devices: UsageDeviceSelection) async throws -> CostHistory
 
     func searchSessions(
         query: String,
@@ -146,6 +155,18 @@ public protocol MCPDataSource: AnyObject, Sendable {
         apps: [SkillAppTarget],
         method: SkillSyncMethod
     ) async throws -> MCPSkillInstallDTO
+}
+
+public extension MCPDataSource {
+    func usageDeviceIDs(_ selection: UsageDeviceSelection) async -> [String]? { nil }
+
+    func costSnapshots(tools: [ToolType]?, devices: UsageDeviceSelection) async throws -> MCPCostSnapshotsDTO {
+        try await costSnapshots(tools: tools)
+    }
+
+    func costHistory(tool: ToolType, timeframe: MCPCostHistoryTimeframe, devices: UsageDeviceSelection) async throws -> CostHistory {
+        try await costHistory(tool: tool, timeframe: timeframe)
+    }
 }
 
 // MARK: - Server
@@ -316,8 +337,8 @@ public final class MCPServer: @unchecked Sendable {
         }
         let arguments = try MCPArguments(tool: tool, raw: params?["arguments"])
         do {
-            if let text = try await invokeAsText(tool: name, arguments: arguments) {
-                return Self.textResult(text)
+            if let result = try await invokeAsText(tool: name, arguments: arguments) {
+                return result
             }
             return try Self.successResult(try await invoke(tool: name, arguments: arguments))
         } catch let failure as MCPToolFailure {
@@ -353,19 +374,22 @@ public final class MCPServer: @unchecked Sendable {
     /// The session tools' `format: "text"`: the same call, the same DTO, then
     /// rendered by `MCPSessionText` instead of encoded. `nil` for every other
     /// call, which takes the JSON path unchanged.
-    private func invokeAsText(tool: String, arguments: MCPArguments) async throws -> String? {
+    private func invokeAsText(tool: String, arguments: MCPArguments) async throws -> MCPJSON? {
         guard Self.sessionTextTools.contains(tool),
               try arguments.optionalEnum("format", MCPResponseFormat.self) == .text
         else { return nil }
         switch tool {
         case "sessions.search":
             let query = try arguments.requiredString("query")
-            return MCPSessionText.sessions(try await sessionsSearch(arguments), search: query)
+            return Self.textResult(MCPSessionText.sessions(try await sessionsSearch(arguments), search: query))
         case "sessions.list":
-            return MCPSessionText.sessions(try await sessionsList(arguments), search: nil)
+            return Self.textResult(MCPSessionText.sessions(try await sessionsList(arguments), search: nil))
         default:
             let (dto, seen, full) = try await transcript(arguments)
-            return MCPSessionText.transcript(dto, messagesSeen: seen, full: full)
+            if dto.remoteStatus?.code != nil && dto.remoteStatus?.code != .available {
+                return try Self.successResult(dto)
+            }
+            return Self.textResult(MCPSessionText.transcript(dto, messagesSeen: seen, full: full))
         }
     }
 
@@ -426,7 +450,8 @@ public final class MCPServer: @unchecked Sendable {
             filters: filter.mcpFilters,
             metrics: metrics,
             groupBy: grouping?.rawValue,
-            rows: rows
+            rows: rows,
+            devices: await dataSource.usageDeviceIDs(filter.devices)
         )
     }
 
@@ -438,7 +463,8 @@ public final class MCPServer: @unchecked Sendable {
             generatedAt: now(),
             range: MCPRangeDTO(from: filter.range.start, to: filter.range.end),
             filters: filter.mcpFilters,
-            series: series
+            series: series,
+            devices: await dataSource.usageDeviceIDs(filter.devices)
         )
     }
 
@@ -459,20 +485,23 @@ public final class MCPServer: @unchecked Sendable {
             generatedAt: now(),
             range: MCPRangeDTO(from: filter.range.start, to: filter.range.end),
             filters: filter.mcpFilters,
-            page: page
+            page: page,
+            devices: await dataSource.usageDeviceIDs(filter.devices)
         )
     }
 
     private func costSnapshot(_ arguments: MCPArguments) async throws -> MCPCostSnapshotsDTO {
         let tools = try arguments.optionalEnumList("tools", ToolType.self)
-        return try await dataSource.costSnapshots(tools: tools)
+        return try await dataSource.costSnapshots(tools: tools, devices: arguments.deviceSelection())
     }
 
     private func costHistory(_ arguments: MCPArguments) async throws -> MCPCostHistoryDTO {
         let tool = try arguments.requiredEnum("tool", ToolType.self)
         let timeframe = try arguments.optionalEnum("timeframe", MCPCostHistoryTimeframe.self) ?? .thirtyDays
-        let history = try await dataSource.costHistory(tool: tool, timeframe: timeframe)
-        return MCPCostHistoryDTO(timeframe: timeframe.rawValue, history: history)
+        let devices = try arguments.deviceSelection()
+        let history = try await dataSource.costHistory(tool: tool, timeframe: timeframe, devices: devices)
+        return MCPCostHistoryDTO(timeframe: timeframe.rawValue, history: history,
+                                 devices: await dataSource.usageDeviceIDs(devices))
     }
 
     /// The narrowing both session tools share. `since` is `sessions.list`'s
@@ -490,7 +519,8 @@ public final class MCPServer: @unchecked Sendable {
             projectDir: try arguments.optionalString("projectDir"),
             from: from,
             to: to,
-            models: try arguments.optionalStringList("models")
+            models: try arguments.optionalStringList("models"),
+            devices: try arguments.sessionDevices()
         )
     }
 
@@ -537,10 +567,12 @@ public final class MCPServer: @unchecked Sendable {
                         summary: hit.summary,
                         snippet: hit.snippet,
                         matchedSeq: nil,
-                        matchedReview: MCPSessionReviewMatchDTO(review: review, matchedSeq: hit.matchedSeq)
+                        matchedReview: MCPSessionReviewMatchDTO(review: review, matchedSeq: hit.matchedSeq),
+                        syncedRow: outcome.synchronizedRows[hit.summary.id]
                     )
                 }
-                return MCPSessionSummaryDTO(summary: hit.summary, snippet: hit.snippet, matchedSeq: hit.matchedSeq)
+                return MCPSessionSummaryDTO(summary: hit.summary, snippet: hit.snippet, matchedSeq: hit.matchedSeq,
+                    syncedRow: outcome.synchronizedRows[hit.summary.id])
             },
             totalCount: nil,
             offset: nil,
@@ -561,7 +593,7 @@ public final class MCPServer: @unchecked Sendable {
         )
         return MCPSessionListDTO(
             generatedAt: now(),
-            sessions: listing.summaries.map { MCPSessionSummaryDTO(summary: $0) },
+            sessions: listing.summaries.map { MCPSessionSummaryDTO(summary: $0, syncedRow: listing.synchronizedRows[$0.id]) },
             totalCount: listing.totalCount,
             offset: listing.offset,
             limit: listing.limit,
@@ -632,7 +664,12 @@ public final class MCPServer: @unchecked Sendable {
         guard let provider = try arguments.optionalEnum("provider", SessionProvider.self) else {
             throw MCPRPCError.invalidParams("'sessionId' needs 'provider' alongside it.")
         }
-        return SessionLocator(provider: provider, sessionID: sessionID)
+        let device: String?
+        if let raw = try arguments.optionalString("device") {
+            guard let uuid = UUID(uuidString: raw) else { throw MCPRPCError.invalidParams("'device' must be a workspace device UUID.") }
+            device = uuid.uuidString.lowercased()
+        } else { device = nil }
+        return SessionLocator(provider: provider, sessionID: sessionID, deviceID: device)
     }
 
     private func statusGet(_ arguments: MCPArguments) async throws -> MCPServiceStatusDTO {
@@ -812,6 +849,28 @@ enum MCPResponseFormat: String, CaseIterable {
 extension MCPArguments {
     /// `from` / `to` / `days` collapsed into the half-open interval every
     /// ledger query takes, plus the three list filters.
+    func deviceSelection() throws -> UsageDeviceSelection {
+        guard let list = try optionalStringList("devices") else { return .all }
+        guard list.count <= 256 else { throw MCPRPCError.invalidParams("'devices' accepts up to 256 IDs.") }
+        return try .devices(Set(list.map { value in
+            if value == UsageDeviceSelection.localIdentifier { return value }
+            guard value.utf8.count == 36, let uuid = UUID(uuidString: value) else {
+                throw MCPRPCError.invalidParams("'devices' takes workspace device UUIDs or 'local'.")
+            }
+            return uuid.uuidString.lowercased()
+        }))
+    }
+
+    func sessionDevices() throws -> UsageDeviceSelection {
+        guard let value = present("devices")?.stringValue else { return try deviceSelection() }
+        if value == "all" { return .all }
+        if value == "local" { return .local }
+        guard value.utf8.count == 36, let id = UUID(uuidString: value) else {
+            throw MCPRPCError.invalidParams("'devices' takes 'all', 'local', a workspace device UUID or an array of IDs.")
+        }
+        return .devices([id.uuidString.lowercased()])
+    }
+
     func usageFilter(now: Date) throws -> UsageQueryFilter {
         let end = try optionalDate("to") ?? now
         let start: Date
@@ -831,7 +890,8 @@ extension MCPArguments {
             tools: try optionalEnumList("tools", ToolType.self),
             harnesses: try optionalEnumList("harnesses", Harness.self),
             models: try optionalStringList("models"),
-            statuses: try optionalEnumList("statuses", UsageRequestStatusFilter.self)
+            statuses: try optionalEnumList("statuses", UsageRequestStatusFilter.self),
+            devices: try deviceSelection()
         )
     }
 }

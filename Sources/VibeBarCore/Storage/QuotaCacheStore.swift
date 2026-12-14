@@ -9,12 +9,14 @@ public enum QuotaCacheStore {
         var chatGPTChat: ChatGPTChatSummary?
         var resetCredits: ResetCredits?
         var ollamaCredits: OllamaCreditUsage?
+        var subscriptionCredits: SubscriptionCredits?
         /// The daily usage split (ChatGPT Agentic). Decoded leniently: a
         /// copy this build cannot read is dropped, never the quota.
         var usageBreakdown: QuotaUsageBreakdown?
 
         private enum CodingKeys: String, CodingKey {
             case tool, buckets, plan, queriedAt, chatGPTChat, resetCredits, ollamaCredits, usageBreakdown
+            case subscriptionCredits
         }
 
         init(from decoder: Decoder) throws {
@@ -26,6 +28,7 @@ public enum QuotaCacheStore {
             chatGPTChat = try c.decodeIfPresent(ChatGPTChatSummary.self, forKey: .chatGPTChat)
             resetCredits = try c.decodeIfPresent(ResetCredits.self, forKey: .resetCredits)
             ollamaCredits = try c.decodeIfPresent(OllamaCreditUsage.self, forKey: .ollamaCredits)
+            subscriptionCredits = try? c.decodeIfPresent(SubscriptionCredits.self, forKey: .subscriptionCredits)
             usageBreakdown = (try? c.decodeIfPresent(QuotaUsageBreakdown.self, forKey: .usageBreakdown)) ?? nil
         }
 
@@ -37,6 +40,7 @@ public enum QuotaCacheStore {
             self.chatGPTChat = quota.chatGPTChat
             self.resetCredits = quota.resetCredits
             self.ollamaCredits = quota.ollamaCredits
+            self.subscriptionCredits = quota.providerExtras?.subscriptionCredits
             self.usageBreakdown = quota.usageBreakdown
         }
 
@@ -49,7 +53,9 @@ public enum QuotaCacheStore {
                 email: nil,
                 queriedAt: queriedAt,
                 error: nil,
-                providerExtras: ollamaCredits.map {
+                providerExtras: subscriptionCredits.map {
+                    ProviderExtras(tool: tool, updatedAt: queriedAt, subscriptionCredits: $0)
+                } ?? ollamaCredits.map {
                     ProviderExtras(tool: .ollama, updatedAt: queriedAt, ollamaCredits: $0)
                 },
                 resetCredits: resetCredits,

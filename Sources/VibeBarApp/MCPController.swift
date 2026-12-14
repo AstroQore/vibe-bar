@@ -33,7 +33,7 @@ final class MCPController: ObservableObject, MCPDataSource {
         return "~" + socketPath.dropFirst(home.count)
     }
 
-    private weak var environment: AppEnvironment?
+    private(set) weak var environment: AppEnvironment?
     private var server: MCPServer?
     private var socketServer: MCPSocketServer?
     private var cancellables: Set<AnyCancellable> = []
@@ -159,7 +159,8 @@ final class MCPController: ObservableObject, MCPDataSource {
             grok: environment.grokQuotaForXSubscription
         )
 
-        return identities.map { identity in
+        let selection = environment.deviceSync.presentation.quota
+        let accounts = identities.map { identity in
             let quota = quotaService.cachedQuota(for: identity.id)
                 ?? AccountQuota(
                     accountId: identity.id,
@@ -169,6 +170,7 @@ final class MCPController: ObservableObject, MCPDataSource {
                     email: identity.email,
                     queriedAt: Date(timeIntervalSince1970: 0)
                 )
+            let selected = quotaService.selectedSyncSnapshot(for: identity.id)
             var forecasts: [String: QuotaPaceForecast] = [:]
             var capacity: [String: QuotaCapacityEstimate] = [:]
             if includeForecast {
@@ -176,9 +178,11 @@ final class MCPController: ObservableObject, MCPDataSource {
                 // refresh; never a ledger query on the request path.
                 for bucket in quota.buckets {
                     let key = SubscriptionHistoryKey(accountId: quota.accountId, bucketId: bucket.id)
-                    if let estimate = environment.capacityEstimates[key] { capacity[bucket.id] = estimate }
+                    if selected?.source.isRemote != true, let estimate = environment.capacityEstimates[key] {
+                        capacity[bucket.id] = estimate
+                    }
                 }
-                let snapshot = environment.costService.snapshot(for: quota.tool)
+                let snapshot = environment.costService.quotaActivitySnapshot(for: quota.tool)
                 for bucket in quota.buckets {
                     forecasts[bucket.id] = quotaService.paceForecast(
                         accountId: quota.accountId,
@@ -192,13 +196,20 @@ final class MCPController: ObservableObject, MCPDataSource {
                 quota: quota,
                 // A never-refreshed account has no timestamps at all; the
                 // sentinel `queriedAt` above would otherwise read as 1970.
-                lastUpdated: quotaService.lastUpdatedByAccount[identity.id],
+                lastUpdated: selected?.fetchedAt ?? quotaService.lastUpdatedByAccount[identity.id],
                 lastAttempted: quotaService.lastAttemptedByAccount[identity.id],
                 inFlight: quotaService.inFlightAccountIds.contains(identity.id),
                 error: quotaService.lastErrorByAccount[identity.id],
                 forecastsByBucketID: forecasts,
-                capacityByBucketID: capacity
+                capacityByBucketID: capacity,
+                source: selected.map { .init(device: $0.source, fetchedAt: $0.fetchedAt) }
+                    ?? selection.localDevice.flatMap { quota.queriedAt.timeIntervalSince1970 > 0
+                        ? .init(device: $0, fetchedAt: quota.queriedAt) : nil }
             )
+        }
+        return accounts + selection.remoteOnly.compactMap { remote in
+            guard tools?.contains(remote.tool) ?? true else { return nil }
+            return MCPQuotaAccountDTO(synced: remote)
         }
     }
 
@@ -328,6 +339,34 @@ final class MCPController: ObservableObject, MCPDataSource {
 
     // MARK: - MCPDataSource: cost
 
+    func usageDeviceIDs(_ selection: UsageDeviceSelection) async -> [String]? {
+        guard let environment, !environment.settingsStore.settings.costData.privacyModeEnabled else { return nil }
+        let members = environment.deviceSync.presentation.status.details
+        guard !members.isEmpty || selection != .all else { return nil }
+        return await environment.usageLedger?.usageDeviceIDs(selection)
+    }
+
+    func costSnapshots(tools: [ToolType]?, devices: UsageDeviceSelection) async throws -> MCPCostSnapshotsDTO {
+        guard let environment else { throw MCPToolFailure("Vibe Bar is shutting down.") }
+        let members = environment.deviceSync.presentation.status.details
+        if devices == .all, members.isEmpty { return try await costSnapshots(tools: tools) }
+        let wanted = tools.map(Set.init)
+        let local = members.first(where: \.isLocal)?.id
+        let snapshots = ToolType.costAwareProviders.filter { wanted?.contains($0) ?? true }.compactMap {
+            environment.costService.deviceScopedSnapshot(for: $0, devices: devices, localID: local)
+        }
+        return MCPCostSnapshotsDTO(generatedAt: Date(),
+            privacyModeEnabled: environment.settingsStore.settings.costData.privacyModeEnabled,
+            tools: snapshots.map(MCPCostToolSnapshotDTO.init(snapshot:)), devices: await usageDeviceIDs(devices))
+    }
+
+    func costHistory(tool: ToolType, timeframe: MCPCostHistoryTimeframe, devices: UsageDeviceSelection) async throws -> CostHistory {
+        guard let environment else { throw MCPToolFailure("Vibe Bar is shutting down.") }
+        let local = environment.deviceSync.presentation.status.details.first(where: \.isLocal)?.id
+        return await environment.costService.deviceScopedHistory(for: tool, timeframe: timeframe.timeframe,
+                                                               devices: devices, localID: local)
+    }
+
     func costSnapshots(tools: [ToolType]?) async throws -> MCPCostSnapshotsDTO {
         guard let environment else { throw MCPToolFailure("Vibe Bar is shutting down.") }
         let wanted = tools.map(Set.init)
@@ -396,7 +435,7 @@ final class MCPController: ObservableObject, MCPDataSource {
         return true
     }
 
-    func searchSessions(
+    func searchLocalSessions(
         query: String,
         filter: SessionQueryFilter,
         limit: Int
@@ -484,7 +523,7 @@ final class MCPController: ObservableObject, MCPDataSource {
     private static let listScanCap = 4_000
     private static let listStorePageSize = 500
 
-    func listSessions(
+    func listLocalSessions(
         filter: SessionQueryFilter,
         offset: Int,
         limit: Int
@@ -585,6 +624,12 @@ final class MCPController: ObservableObject, MCPDataSource {
         locator: SessionLocator,
         window: TranscriptWindowRequest
     ) async throws -> SessionTranscriptResult {
+        let localID = environment?.deviceSync.presentation.status.details.first(where: \.isLocal)?.id
+        if let device = locator.remoteDeviceID(localID: localID) {
+            let result = await environment?.deviceSync.remoteTranscript(sessionID: locator.sessionID, device: device,
+                provider: locator.provider, waitUpTo: .seconds(20)) ?? .unavailable
+            return SessionTranscriptResult(remote: result, locator: locator, request: window)
+        }
         let found = try await readingSessions(isEmpty: { $0 == nil }) { index in
             try await index.summary(provider: locator.provider, sessionID: locator.sessionID)
         }

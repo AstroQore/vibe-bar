@@ -155,7 +155,7 @@ public struct SkillBackupManager: Sendable {
             // Native harness config snapshots share the parent backup root,
             // but are not restorable Skill payloads and must never appear in
             // the Skills backup browser.
-            guard !name.hasPrefix("."), name != "harness-config" else { return nil }
+            guard !name.hasPrefix("."), name != "harness-config", name.lowercased() != "tidy" else { return nil }
             let url = root.appendingPathComponent(name, isDirectory: true)
             guard SkillFileSystem.kind(of: url) == .directory else { return nil }
             let metadata = self.metadata(at: url)
@@ -174,7 +174,8 @@ public struct SkillBackupManager: Sendable {
     /// before restoring.
     @discardableResult
     public func restore(backupURL: URL) throws -> Skill {
-        guard SkillAppCatalog.isPath(backupURL, under: rootDirectory) else {
+        guard SkillAppCatalog.isPath(backupURL, under: rootDirectory),
+              !Self.isTidyBackupPath(backupURL, root: rootDirectory) else {
             throw SkillError.writeOutsideAllowedRoots(backupURL.path)
         }
         guard SkillFileSystem.kind(of: backupURL) == .directory else {
@@ -211,6 +212,7 @@ public struct SkillBackupManager: Sendable {
         let root = rootDirectory
         guard
             SkillAppCatalog.isPath(url, under: root),
+            !Self.isTidyBackupPath(url, root: root),
             url.standardizedFileURL.path != root.standardizedFileURL.path
         else {
             throw SkillError.writeOutsideAllowedRoots(url.path)
@@ -230,6 +232,12 @@ public struct SkillBackupManager: Sendable {
     }
 
     // MARK: - Internals
+
+    private static func isTidyBackupPath(_ url: URL, root: URL) -> Bool {
+        let reserved = root.appendingPathComponent("tidy").standardizedFileURL.path.lowercased()
+        let candidate = url.standardizedFileURL.path.lowercased()
+        return candidate == reserved || candidate.hasPrefix(reserved + "/")
+    }
 
     private var homeURL: URL { URL(fileURLWithPath: homeDirectory, isDirectory: true) }
 

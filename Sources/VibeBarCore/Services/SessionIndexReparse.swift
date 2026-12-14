@@ -99,14 +99,9 @@ public enum SessionIndexReparse {
     /// A gate that cannot be claimed leaves the stamp alone, so the next
     /// launch tries again.
     ///
-    /// Dropping a cursor only makes the next indexing pass re-read the file;
-    /// it does not run one. Nothing else may: the Workbench refreshes when it
-    /// is opened, and the MCP tools back-fill only an index that has never
-    /// held a row, so on a Mac where only agents read sessions the rows would
-    /// keep their old reading indefinitely. So when any step dropped a cursor,
-    /// `refreshAfterDrop` — one indexing pass — runs straight away, inside
-    /// the same hold of the gate, and owes nothing to the Workbench's own
-    /// rescan throttle.
+    /// Dropping a cursor makes the next indexing pass re-read the file; it
+    /// does not run one. App launch requests a full pass when any step
+    /// dropped a cursor (`refreshAfterPreparation`).
     @discardableResult
     public static func runIfNeededBehindGate(
         databaseURL: URL = VibeBarLocalStore.sessionIndexURL,
@@ -173,7 +168,7 @@ public enum SessionIndexReparse {
         // No index yet is the good case: whatever is scanned next is scanned
         // by the new parser. Stamp it so this never runs on that database.
         guard FileManager.default.fileExists(atPath: databaseURL.path) else {
-            try? VibeBarLocalStore.writeJSON(Stamp(version: target), to: stampURL)
+            try? VibeBarLocalStore.writeJSON(Stamp(version: target), to: stampURL, base: stampURL.deletingLastPathComponent())
             return nil
         }
         var handle: OpaquePointer?
@@ -196,7 +191,7 @@ public enum SessionIndexReparse {
             reached = step.version
             // Every delete of this step ran, so its stamp is earned. A
             // provider with nothing indexed drops nothing and is equally done.
-            try? VibeBarLocalStore.writeJSON(Stamp(version: step.version), to: stampURL)
+            try? VibeBarLocalStore.writeJSON(Stamp(version: step.version), to: stampURL, base: stampURL.deletingLastPathComponent())
             let what = (step.providers + step.targeted.map(\.rawValue)).joined(separator: ", ")
             SafeLog.info("Session index reparse v\(step.version): dropped \(stepDropped) cursor(s) for \(what)")
         }

@@ -512,6 +512,29 @@ final class RemoteEnrollmentTests: XCTestCase {
         XCTAssertNil(sink.pendingRecord)
     }
 
+    func testRejoinCanResumeWhileThePreviousBindingStillExists() async throws {
+        respond(status: 201, json: successBody())
+        let enrollment = try await makeClient().enrollCore(
+            code: "VB-ABCDE-23456",
+            deviceName: "Example Mac"
+        )
+        let sink = RecordingSink()
+        sink.config = try RemoteCoreConfig(
+            workspaceID: workspace, coreDeviceID: UUID(),
+            relayURL: enrollment.provisioning.relayURL, coreEpoch: 1,
+            ingestKeyID: "previous-epoch", probeSigningPublicKeys: [:]
+        )
+        try RemoteCoreConfigStore.retainPendingEnrollment(enrollment, sink: sink.make())
+        sink.failNextConfigWrite = true
+        XCTAssertThrowsError(try RemoteCoreConfigStore.install(enrollment, sink: sink.make()))
+
+        let resumed = try XCTUnwrap(RemoteCoreConfigStore.pendingEnrollment(sink: sink.make()))
+        XCTAssertEqual(resumed.provisioning.coreDeviceID, device)
+        try RemoteCoreConfigStore.install(resumed, sink: sink.make())
+        XCTAssertEqual(sink.config?.coreDeviceID, device)
+        XCTAssertNil(sink.pendingRecord)
+    }
+
     func testDiscardingAPendingEnrollmentDeletesTheRecord() async throws {
         respond(status: 201, json: successBody())
         let enrollment = try await makeClient().enrollCore(

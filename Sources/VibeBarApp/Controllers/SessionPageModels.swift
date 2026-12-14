@@ -32,6 +32,9 @@ final class SessionsPageController {
     let list: SessionListModel
     let conversation: SessionConversationModel
     let exporter: SessionMarkdownExporter
+    /// The session from another device the pane shows instead of a local
+    /// conversation; `nil` while a local one is open.
+    private(set) var remote: RemoteSessionModel?
 
     /// Turns or the raw transcript. Sticky across sessions; a provider the
     /// turn view cannot read always shows the transcript.
@@ -135,7 +138,11 @@ final class SessionsPageController {
             .removeDuplicates { $0?.id == $1?.id }
             .receive(on: RunLoop.main)
             .sink { [weak self] selection in
-                guard let self else { return }
+                guard let self, selection?.id == self.manager.selection?.id else { return }
+                if selection != nil, self.remote != nil {
+                    self.remote?.cancel()
+                    self.remote = nil
+                }
                 // A click on a Claude subagent row selects its parent and
                 // opens the thread in the same turn; the parent arriving
                 // here a turn later must not replace that thread.
@@ -168,7 +175,12 @@ final class SessionsPageController {
     /// A demo launch opens the first listed session once its stats have
     /// folded the list, so a capture shows a conversation.
     private func selectFirstRowInDemo(_ rows: [SessionListModel.DisplayRow]) {
-        guard DemoMode.isEnabled, manager.selection == nil, let first = rows.first,
+        if DemoMode.isEnabled, remote == nil, manager.selection == nil, let pick = DeviceSyncDemo.remoteSessionPick,
+           let row = rows.filter(\.row.isRemote).dropFirst(pick).first {
+            select(row)
+            return
+        }
+        guard DemoMode.isEnabled, manager.selection == nil, remote == nil, let first = rows.first(where: { !$0.row.isRemote }),
               first.listing != nil || !SessionStructureService.supports(first.summary.provider)
         else { return }
         manager.select(first.row)
@@ -185,6 +197,7 @@ final class SessionsPageController {
     }
 
     func stop() {
+        remote?.cancel()
         exporter.cancel()
         manager.stop()
         list.stop()
@@ -203,7 +216,7 @@ final class SessionsPageController {
     }
 
     /// The session the conversation pane shows — the list highlights it.
-    var displayedID: String? { conversation.summary?.id }
+    var displayedID: String? { remote?.id ?? conversation.summary?.id }
 
     /// The project the masthead shows for `summary`. Reading the generation
     /// subscribes the caller to signal refreshes; the placement itself is
@@ -229,6 +242,20 @@ final class SessionsPageController {
     }
 
     func select(_ row: SessionListModel.DisplayRow) {
+        if let device = row.row.device, device.isRemote {
+            guard remote?.id != row.id else { return }
+            // Local actions must never target the conversation behind the remote pane.
+            manager.select(nil)
+            remote?.cancel()
+            remote = RemoteSessionModel(row: DeviceSyncSessionRow(summary: row.summary, source: device, hasTranscript: true),
+                                        sync: manager.deviceSync)
+            remote?.load()
+            return
+        }
+        if remote != nil {
+            remote?.cancel()
+            remote = nil
+        }
         guard ClaudeSubagentFiles.isSubagentSummary(row.summary) else {
             let sameSession = SessionRowClick.refreshesSearchFocusDirectly(
                 rowID: row.id, selectedID: manager.selection?.id
@@ -508,7 +535,8 @@ final class SessionListModel {
     func ingest(_ rows: [SessionManagerModel.Row]) {
         source = rows
         rebuild()
-        enqueue(rows.map(\.summary), atFront: true)
+        // A row from another device has no file here to read stats from.
+        enqueue(rows.filter { !$0.isRemote }.map(\.summary), atFront: true)
     }
 
     func setGrouped(_ grouped: Bool) {
@@ -537,7 +565,7 @@ final class SessionListModel {
     func resume() {
         guard !source.isEmpty else { return }
         rebuild()
-        enqueue(source.map(\.summary), atFront: true)
+        enqueue(source.filter { !$0.isRemote }.map(\.summary), atFront: true)
     }
 
     func listing(for summary: SessionSummary) -> SessionStructureListing? {

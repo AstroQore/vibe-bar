@@ -1,0 +1,848 @@
+{
+  "cases": [
+    {
+      "reports": [
+        "source",
+        "full-low"
+      ],
+      "winners": [
+        "10000000-0000-4000-8000-000000000001"
+      ]
+    },
+    {
+      "reports": [
+        "bridge",
+        "source"
+      ],
+      "winners": [
+        "10000000-0000-4000-8000-000000000003"
+      ]
+    },
+    {
+      "reports": [
+        "full-low",
+        "full-high"
+      ],
+      "winners": [
+        "10000000-0000-4000-8000-000000000002"
+      ]
+    },
+    {
+      "reports": [
+        "full-high",
+        "full-tied"
+      ],
+      "winners": [
+        "10000000-0000-4000-8000-000000000001"
+      ]
+    },
+    {
+      "reports": [
+        "null-full-low",
+        "null-source"
+      ],
+      "winners": [
+        "10000000-0000-4000-8000-000000000001",
+        "10000000-0000-4000-8000-000000000003"
+      ]
+    },
+    {
+      "reports": [
+        "full-low",
+        "full-low"
+      ],
+      "winners": [
+        "10000000-0000-4000-8000-000000000001"
+      ]
+    },
+    {
+      "legacy_count": 1,
+      "reports": [
+        "full-low",
+        "legacy"
+      ],
+      "total_in": 10,
+      "winners": [
+        "10000000-0000-4000-8000-000000000001"
+      ]
+    },
+    {
+      "include_legacy": true,
+      "legacy_count": 1,
+      "reports": [
+        "full-low",
+        "legacy"
+      ],
+      "total_in": 20,
+      "winners": [
+        "10000000-0000-4000-8000-000000000001"
+      ]
+    },
+    {
+      "replacements": {
+        "synthetic-probe": "2030-01-02T03:00:00Z"
+      },
+      "reports": [
+        "bridge"
+      ],
+      "winners": []
+    },
+    {
+      "reason": "usage_ambiguous",
+      "reports": [
+        "full-low",
+        "ambiguous"
+      ]
+    },
+    {
+      "reports": [
+        "repeated"
+      ],
+      "total_out": 10,
+      "winners": [
+        "10000000-0000-4000-8000-000000000001"
+      ]
+    },
+    {
+      "reports": [
+        "id-last",
+        "id-first"
+      ],
+      "total_out": 6,
+      "winners": [
+        "10000000-0000-4000-8000-000000000001"
+      ]
+    },
+    {
+      "reports": [
+        "future-kind"
+      ],
+      "winners": []
+    },
+    {
+      "reason": "account_wide_usage",
+      "reports": [
+        "excluded"
+      ]
+    },
+    {
+      "reason": "account_wide_usage",
+      "reports": [
+        "excluded-grok"
+      ]
+    },
+    {
+      "reason": "cache_write_subset",
+      "reports": [
+        "invalid-cache"
+      ]
+    }
+  ],
+  "device": {
+    "app_version": "0.0.0",
+    "at": 1796700000,
+    "future_display": "ignored",
+    "heads": {
+      "future-collection": 1,
+      "usage": 2
+    },
+    "interval": 600,
+    "name": "Synthetic Device",
+    "platform": "synthetic",
+    "replaces": {
+      "hour": "2030-01-02T03:00:00Z",
+      "via": "synthetic-probe"
+    },
+    "roster": 2,
+    "sleep": false,
+    "sources": {
+      "synthetic": "ok"
+    },
+    "time_zone": "Etc/UTC"
+  },
+  "identities": [
+    {
+      "harness": "claudeCode",
+      "id": "CGKHtTtDVDvolp6BNrwOZYHsRXM4by_XmS2Iq_cYQCE",
+      "ids": [
+        "synthetic-message",
+        "synthetic-request"
+      ],
+      "jsonl": "{\"message\":{\"id\":\"synthetic-message\",\"usage\":{}},\"requestId\":\"synthetic-request\",\"type\":\"assistant\"}\n",
+      "kind": "message-request",
+      "model_row": null,
+      "native": {
+        "message_id": "synthetic-message",
+        "request_id": "synthetic-request"
+      },
+      "paths": [
+        "fixtures/log-a.jsonl",
+        "copied/log-a.jsonl"
+      ]
+    },
+    {
+      "harness": "grokBuild",
+      "id": "_cZqiQlIgKCN5WLiflaxtqgBGTsXGk-YYfRaPyvOL88",
+      "ids": [
+        "synthetic-event",
+        "synthetic-model"
+      ],
+      "jsonl": "{\"params\":{\"_meta\":{\"eventId\":\"synthetic-event\"},\"update\":{\"sessionUpdate\":\"turn_completed\",\"usage\":{\"modelUsage\":{\"synthetic-model\":{\"outputTokens\":1}}}}}}\n",
+      "kind": "event-model",
+      "model_row": "synthetic-model",
+      "native": {
+        "event_id": "synthetic-event",
+        "model": "synthetic-model"
+      },
+      "paths": [
+        "fixtures/log-a.jsonl",
+        "copied/log-a.jsonl"
+      ]
+    },
+    {
+      "harness": "grokBuild",
+      "id": "AFj5zvXAhTzPshU2LZasy113QHH77YSTnc_C_Wtb9K8",
+      "ids": [
+        "synthetic-event",
+        "model-b"
+      ],
+      "jsonl": "{\"params\":{\"_meta\":{\"eventId\":\"synthetic-event\"},\"update\":{\"sessionUpdate\":\"turn_completed\",\"usage\":{\"modelUsage\":{\"model-b\":{\"outputTokens\":1}}}}}}\n",
+      "kind": "event-model",
+      "model_row": "model-b",
+      "native": {
+        "event_id": "synthetic-event",
+        "model": "model-b"
+      },
+      "paths": [
+        "fixtures/log-a.jsonl",
+        "copied/log-a.jsonl"
+      ]
+    },
+    {
+      "harness": "claudeCode",
+      "id": null,
+      "ids": [
+        "synthetic-message",
+        null
+      ],
+      "jsonl": "{\"message\":{\"id\":\"synthetic-message\",\"usage\":{}},\"type\":\"assistant\"}\n",
+      "kind": "message-request",
+      "model_row": null,
+      "native": {
+        "message_id": "synthetic-message"
+      },
+      "paths": [
+        "fixtures/log-a.jsonl",
+        "copied/log-a.jsonl"
+      ]
+    },
+    {
+      "harness": "grokBuild",
+      "id": null,
+      "ids": [
+        "synthetic-event",
+        null
+      ],
+      "jsonl": "{\"params\":{\"_meta\":{\"eventId\":\"synthetic-event\"},\"update\":{\"sessionUpdate\":\"turn_completed\"}}}\n",
+      "kind": "event-model",
+      "model_row": null,
+      "native": {
+        "event_id": "synthetic-event"
+      },
+      "paths": [
+        "fixtures/log-a.jsonl",
+        "copied/log-a.jsonl"
+      ]
+    },
+    {
+      "harness": "codex",
+      "id": "SzBz4iw72ItgBlD9pb7KKdDjuiqRkFFWA4ldt3ltEvg",
+      "ids": [
+        "synthetic-response"
+      ],
+      "jsonl": "{\"payload\":{\"response_id\":\"synthetic-response\"},\"type\":\"token_usage_record\"}\n",
+      "kind": "response",
+      "model_row": null,
+      "native": {
+        "response_id": "synthetic-response"
+      },
+      "paths": [
+        "fixtures/log-a.jsonl",
+        "copied/log-a.jsonl"
+      ]
+    },
+    {
+      "harness": "codex",
+      "id": null,
+      "ids": [
+        null
+      ],
+      "jsonl": "{\"payload\":{},\"type\":\"token_usage_record\"}\n",
+      "kind": "response",
+      "model_row": null,
+      "native": {},
+      "paths": [
+        "fixtures/log-a.jsonl",
+        "copied/log-a.jsonl"
+      ]
+    },
+    {
+      "harness": "chatgptWork",
+      "id": "sqS8mnVQ9rq0_bnR00LPYwYm3qZfxTvZ8U8o8AvH-38",
+      "ids": [
+        "synthetic-response"
+      ],
+      "jsonl": "{\"payload\":{\"response_id\":\"synthetic-response\"},\"type\":\"token_usage_record\"}\n",
+      "kind": "response",
+      "model_row": null,
+      "native": {
+        "response_id": "synthetic-response"
+      },
+      "paths": [
+        "fixtures/log-a.jsonl",
+        "copied/log-a.jsonl"
+      ]
+    }
+  ],
+  "reports": {
+    "ambiguous": {
+      "device": "10000000-0000-4000-8000-000000000001",
+      "kind": "full",
+      "payload": {
+        "events": [
+          {
+            "cost": null,
+            "cr": 3,
+            "cw": 2,
+            "cw1h": 1,
+            "id": "CGKHtTtDVDvolp6BNrwOZYHsRXM4by_XmS2Iq_cYQCE",
+            "in": 10,
+            "m": "synthetic-model",
+            "out": 6,
+            "s": "synthetic-session",
+            "status": null,
+            "t": 1893553200,
+            "tier": null
+          }
+        ],
+        "harness": "claudeCode",
+        "hour": "2030-01-02T03:00:00Z",
+        "id": "-/claudeCode/2030-01-02T03/0",
+        "kind": "usage_hour",
+        "parser": 1,
+        "schema": 1,
+        "via": null
+      }
+    },
+    "bridge": {
+      "device": "10000000-0000-4000-8000-000000000001",
+      "kind": "full",
+      "payload": {
+        "events": [
+          {
+            "cost": null,
+            "cr": 3,
+            "cw": 2,
+            "cw1h": 1,
+            "id": "CGKHtTtDVDvolp6BNrwOZYHsRXM4by_XmS2Iq_cYQCE",
+            "in": 10,
+            "m": "synthetic-model",
+            "out": 5,
+            "s": "synthetic-session",
+            "status": null,
+            "t": 1893553200,
+            "tier": null
+          }
+        ],
+        "harness": "claudeCode",
+        "hour": "2030-01-02T03:00:00Z",
+        "id": "synthetic-probe/claudeCode/2030-01-02T03/0",
+        "kind": "usage_hour",
+        "parser": 99,
+        "schema": 1,
+        "via": "synthetic-probe"
+      }
+    },
+    "excluded": {
+      "device": "10000000-0000-4000-8000-000000000001",
+      "kind": "full",
+      "payload": {
+        "events": [
+          {
+            "cost": null,
+            "cr": 3,
+            "cw": 2,
+            "cw1h": 1,
+            "id": "CGKHtTtDVDvolp6BNrwOZYHsRXM4by_XmS2Iq_cYQCE",
+            "in": 10,
+            "m": "synthetic-model",
+            "out": 5,
+            "s": "synthetic-session",
+            "status": null,
+            "t": 1893553200,
+            "tier": null
+          }
+        ],
+        "harness": "cursor",
+        "hour": "2030-01-02T03:00:00Z",
+        "id": "-/cursor/2030-01-02T03/0",
+        "kind": "usage_hour",
+        "parser": 1,
+        "schema": 1,
+        "via": null
+      }
+    },
+    "excluded-grok": {
+      "device": "10000000-0000-4000-8000-000000000001",
+      "kind": "full",
+      "payload": {
+        "events": [
+          {
+            "cost": null,
+            "cr": 3,
+            "cw": 2,
+            "cw1h": 1,
+            "id": "CGKHtTtDVDvolp6BNrwOZYHsRXM4by_XmS2Iq_cYQCE",
+            "in": 10,
+            "m": "synthetic-model",
+            "out": 5,
+            "s": "synthetic-session",
+            "status": null,
+            "t": 1893553200,
+            "tier": null
+          }
+        ],
+        "harness": "grokBot",
+        "hour": "2030-01-02T03:00:00Z",
+        "id": "-/grokBot/2030-01-02T03/0",
+        "kind": "usage_hour",
+        "parser": 1,
+        "schema": 1,
+        "via": null
+      }
+    },
+    "full-high": {
+      "device": "10000000-0000-4000-8000-000000000002",
+      "kind": "full",
+      "payload": {
+        "events": [
+          {
+            "cost": null,
+            "cr": 3,
+            "cw": 2,
+            "cw1h": 1,
+            "id": "CGKHtTtDVDvolp6BNrwOZYHsRXM4by_XmS2Iq_cYQCE",
+            "in": 10,
+            "m": "synthetic-model",
+            "out": 5,
+            "s": "synthetic-session",
+            "status": null,
+            "t": 1893553200,
+            "tier": null
+          }
+        ],
+        "harness": "claudeCode",
+        "hour": "2030-01-02T03:00:00Z",
+        "id": "-/claudeCode/2030-01-02T03/0",
+        "kind": "usage_hour",
+        "parser": 7,
+        "schema": 1,
+        "via": null
+      }
+    },
+    "full-low": {
+      "device": "10000000-0000-4000-8000-000000000001",
+      "kind": "full",
+      "payload": {
+        "events": [
+          {
+            "cost": null,
+            "cr": 3,
+            "cw": 2,
+            "cw1h": 1,
+            "id": "CGKHtTtDVDvolp6BNrwOZYHsRXM4by_XmS2Iq_cYQCE",
+            "in": 10,
+            "m": "synthetic-model",
+            "out": 5,
+            "s": "synthetic-session",
+            "status": null,
+            "t": 1893553200,
+            "tier": null
+          }
+        ],
+        "harness": "claudeCode",
+        "hour": "2030-01-02T03:00:00Z",
+        "id": "-/claudeCode/2030-01-02T03/0",
+        "kind": "usage_hour",
+        "parser": 1,
+        "schema": 1,
+        "via": null
+      }
+    },
+    "full-tied": {
+      "device": "10000000-0000-4000-8000-000000000001",
+      "kind": "full",
+      "payload": {
+        "events": [
+          {
+            "cost": null,
+            "cr": 3,
+            "cw": 2,
+            "cw1h": 1,
+            "id": "CGKHtTtDVDvolp6BNrwOZYHsRXM4by_XmS2Iq_cYQCE",
+            "in": 10,
+            "m": "synthetic-model",
+            "out": 5,
+            "s": "synthetic-session",
+            "status": null,
+            "t": 1893553200,
+            "tier": null
+          }
+        ],
+        "harness": "claudeCode",
+        "hour": "2030-01-02T03:00:00Z",
+        "id": "-/claudeCode/2030-01-02T03/0",
+        "kind": "usage_hour",
+        "parser": 7,
+        "schema": 1,
+        "via": null
+      }
+    },
+    "future-kind": {
+      "device": "10000000-0000-4000-8000-000000000001",
+      "kind": "full",
+      "payload": {
+        "kind": "usage_future",
+        "schema": 2
+      }
+    },
+    "id-first": {
+      "device": "10000000-0000-4000-8000-000000000001",
+      "kind": "full",
+      "payload": {
+        "events": [
+          {
+            "cost": null,
+            "cr": 3,
+            "cw": 2,
+            "cw1h": 1,
+            "id": "CGKHtTtDVDvolp6BNrwOZYHsRXM4by_XmS2Iq_cYQCE",
+            "in": 10,
+            "m": "synthetic-model",
+            "out": 5,
+            "s": "synthetic-session",
+            "status": null,
+            "t": 1893553200,
+            "tier": null
+          }
+        ],
+        "harness": "claudeCode",
+        "hour": "2030-01-02T03:00:00Z",
+        "id": "-/claudeCode/2030-01-02T03/10",
+        "kind": "usage_hour",
+        "parser": 1,
+        "schema": 1,
+        "via": null
+      }
+    },
+    "id-last": {
+      "device": "10000000-0000-4000-8000-000000000001",
+      "kind": "full",
+      "payload": {
+        "events": [
+          {
+            "cost": null,
+            "cr": 3,
+            "cw": 2,
+            "cw1h": 1,
+            "id": "CGKHtTtDVDvolp6BNrwOZYHsRXM4by_XmS2Iq_cYQCE",
+            "in": 10,
+            "m": "synthetic-model",
+            "out": 6,
+            "s": "synthetic-session",
+            "status": null,
+            "t": 1893553200,
+            "tier": null
+          }
+        ],
+        "harness": "claudeCode",
+        "hour": "2030-01-02T03:00:00Z",
+        "id": "-/claudeCode/2030-01-02T03/2",
+        "kind": "usage_hour",
+        "parser": 1,
+        "schema": 1,
+        "via": null
+      }
+    },
+    "invalid-cache": {
+      "device": "10000000-0000-4000-8000-000000000001",
+      "kind": "full",
+      "payload": {
+        "events": [
+          {
+            "cost": null,
+            "cr": 3,
+            "cw": 2,
+            "cw1h": 3,
+            "id": "CGKHtTtDVDvolp6BNrwOZYHsRXM4by_XmS2Iq_cYQCE",
+            "in": 10,
+            "m": "synthetic-model",
+            "out": 5,
+            "s": "synthetic-session",
+            "status": null,
+            "t": 1893553200,
+            "tier": null
+          }
+        ],
+        "harness": "claudeCode",
+        "hour": "2030-01-02T03:00:00Z",
+        "id": "-/claudeCode/2030-01-02T03/0",
+        "kind": "usage_hour",
+        "parser": 1,
+        "schema": 1,
+        "via": null
+      }
+    },
+    "legacy": {
+      "device": "10000000-0000-4000-8000-000000000002",
+      "kind": "full",
+      "payload": {
+        "day": "2030-01-01",
+        "harness": "claudeCode",
+        "id": "legacy/claudeCode/2030-01-01",
+        "kind": "usage_legacy",
+        "schema": 1,
+        "totals": {
+          "cr": 3,
+          "cw": 2,
+          "cw1h": 1,
+          "in": 10,
+          "out": 5
+        }
+      }
+    },
+    "null-full-low": {
+      "device": "10000000-0000-4000-8000-000000000001",
+      "kind": "full",
+      "payload": {
+        "events": [
+          {
+            "cost": null,
+            "cr": 3,
+            "cw": 2,
+            "cw1h": 1,
+            "id": null,
+            "in": 10,
+            "m": "synthetic-model",
+            "out": 5,
+            "s": "synthetic-session",
+            "status": null,
+            "t": 1893553200,
+            "tier": null
+          }
+        ],
+        "harness": "claudeCode",
+        "hour": "2030-01-02T03:00:00Z",
+        "id": "-/claudeCode/2030-01-02T03/0",
+        "kind": "usage_hour",
+        "parser": 1,
+        "schema": 1,
+        "via": null
+      }
+    },
+    "null-source": {
+      "device": "10000000-0000-4000-8000-000000000003",
+      "kind": "source",
+      "payload": {
+        "events": [
+          {
+            "cost": null,
+            "cr": 3,
+            "cw": 2,
+            "cw1h": 1,
+            "id": null,
+            "in": 10,
+            "m": "synthetic-model",
+            "out": 5,
+            "s": "synthetic-session",
+            "status": null,
+            "t": 1893553200,
+            "tier": null
+          }
+        ],
+        "harness": "claudeCode",
+        "hour": "2030-01-02T03:00:00Z",
+        "id": "-/claudeCode/2030-01-02T03/0",
+        "kind": "usage_hour",
+        "parser": 20,
+        "schema": 1,
+        "via": null
+      }
+    },
+    "repeated": {
+      "device": "10000000-0000-4000-8000-000000000001",
+      "kind": "full",
+      "payload": {
+        "events": [
+          {
+            "cost": null,
+            "cr": 3,
+            "cw": 2,
+            "cw1h": 1,
+            "id": "CGKHtTtDVDvolp6BNrwOZYHsRXM4by_XmS2Iq_cYQCE",
+            "in": 10,
+            "m": "synthetic-model",
+            "out": 5,
+            "s": "synthetic-session",
+            "status": null,
+            "t": 1893553200,
+            "tier": null
+          },
+          {
+            "cost": null,
+            "cr": 3,
+            "cw": 2,
+            "cw1h": 1,
+            "id": "CGKHtTtDVDvolp6BNrwOZYHsRXM4by_XmS2Iq_cYQCE",
+            "in": 10,
+            "m": "synthetic-model",
+            "out": 10,
+            "s": "synthetic-session",
+            "status": null,
+            "t": 1893553200,
+            "tier": null
+          }
+        ],
+        "harness": "claudeCode",
+        "hour": "2030-01-02T03:00:00Z",
+        "id": "-/claudeCode/2030-01-02T03/0",
+        "kind": "usage_hour",
+        "parser": 1,
+        "schema": 1,
+        "via": null
+      }
+    },
+    "source": {
+      "device": "10000000-0000-4000-8000-000000000003",
+      "kind": "source",
+      "payload": {
+        "events": [
+          {
+            "cost": null,
+            "cr": 3,
+            "cw": 2,
+            "cw1h": 1,
+            "id": "CGKHtTtDVDvolp6BNrwOZYHsRXM4by_XmS2Iq_cYQCE",
+            "in": 10,
+            "m": "synthetic-model",
+            "out": 5,
+            "s": "synthetic-session",
+            "status": null,
+            "t": 1893553200,
+            "tier": null
+          }
+        ],
+        "harness": "claudeCode",
+        "hour": "2030-01-02T03:00:00Z",
+        "id": "-/claudeCode/2030-01-02T03/0",
+        "kind": "usage_hour",
+        "parser": 20,
+        "schema": 1,
+        "via": null
+      }
+    }
+  },
+  "tuples": [
+    {
+      "harness": "claudeCowork",
+      "id": "6ayt1PUU0deB9hXZin_6hX6GNV8IkyJXXWOszaOGLK4",
+      "ids": [
+        "synthetic-message",
+        "synthetic-request"
+      ],
+      "kind": "message-request",
+      "native": {
+        "message_id": "synthetic-message",
+        "request_id": "synthetic-request"
+      }
+    },
+    {
+      "harness": "devin",
+      "id": "kKunp8KbK2k_kKrWmwmvdQu2ZEj8q3QtMw87kAP6XMg",
+      "ids": [
+        "synthetic-session",
+        "synthetic-request"
+      ],
+      "kind": "session-request",
+      "native": {
+        "request_id": "synthetic-request",
+        "session_id": "synthetic-session"
+      }
+    },
+    {
+      "harness": "museCode",
+      "id": "jtyBI5s2kdPGuRD0sTTJ_U25cY2R_YKDPwTY1LZH9AI",
+      "ids": [
+        "synthetic-session",
+        "synthetic-record"
+      ],
+      "kind": "stream-record",
+      "native": {
+        "record_id": "synthetic-record",
+        "session_id": "synthetic-session"
+      }
+    },
+    {
+      "harness": "openCode",
+      "id": "V9liAbgTlGJM3XoR0-p6rQFvpPt5J6lVtS0QKjYddAY",
+      "ids": [
+        "synthetic-session",
+        "synthetic-reply"
+      ],
+      "kind": "session-reply",
+      "native": {
+        "reply_id": "synthetic-reply",
+        "session_id": "synthetic-session"
+      }
+    },
+    {
+      "harness": "workBuddy",
+      "id": "zrTSu2UXrFKca-myy8Lo1yPn-BzQP_CHmQtemIQkYVQ",
+      "ids": [
+        "synthetic-session",
+        "synthetic-reply"
+      ],
+      "kind": "session-reply",
+      "native": {
+        "reply_id": "synthetic-reply",
+        "session_id": "synthetic-session"
+      }
+    },
+    {
+      "harness": "codeBuddy",
+      "id": "HGgIx_I4-GW3kAhtd5maK4WnrDyy4_C2GijAOKi0Iis",
+      "ids": [
+        "synthetic-session",
+        "synthetic-reply"
+      ],
+      "kind": "session-reply",
+      "native": {
+        "reply_id": "synthetic-reply",
+        "session_id": "synthetic-session"
+      }
+    },
+    {
+      "harness": "geminiCLI",
+      "id": null,
+      "ids": [
+        "synthetic-session",
+        "synthetic-request"
+      ],
+      "kind": "session-request",
+      "native": {
+        "request_id": "synthetic-request",
+        "session_id": "synthetic-session"
+      }
+    }
+  ]
+}

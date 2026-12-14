@@ -156,6 +156,16 @@ public struct MCPQuotaShareDTO: Codable, Equatable, Sendable {
 
 /// One account's live quota, named on the **quota axis**: L1 `company`,
 /// L2 `subProvider`, L3 bucket group / bucket. See `AGENTS.md` § 7.1.
+public struct MCPQuotaSourceDTO: Codable, Equatable, Sendable {
+    public let device: DeviceSyncOrigin
+    public let fetchedAt: Date
+
+    public init(device: DeviceSyncOrigin, fetchedAt: Date) {
+        self.device = device
+        self.fetchedAt = fetchedAt
+    }
+}
+
 public struct MCPQuotaAccountDTO: Codable, Equatable, Sendable {
     public let accountId: String
     public let tool: String
@@ -166,6 +176,7 @@ public struct MCPQuotaAccountDTO: Codable, Equatable, Sendable {
     public let email: String?
     public let buckets: [MCPQuotaBucketDTO]
     public let queriedAt: Date?
+    public let source: MCPQuotaSourceDTO?
     public let lastUpdated: Date?
     public let lastAttempted: Date?
     public let inFlight: Bool
@@ -195,7 +206,8 @@ public struct MCPQuotaAccountDTO: Codable, Equatable, Sendable {
         chatAllowance: MCPChatAllowanceDTO? = nil,
         ollamaCredits: MCPOllamaCreditUsageDTO? = nil,
         resetCredits: MCPResetCreditsDTO? = nil,
-        usageBreakdown: MCPUsageBreakdownDTO? = nil
+        usageBreakdown: MCPUsageBreakdownDTO? = nil,
+        source: MCPQuotaSourceDTO? = nil
     ) {
         self.accountId = accountId
         self.tool = tool
@@ -205,6 +217,7 @@ public struct MCPQuotaAccountDTO: Codable, Equatable, Sendable {
         self.email = email
         self.buckets = buckets
         self.queriedAt = queriedAt
+        self.source = source
         self.lastUpdated = lastUpdated
         self.lastAttempted = lastAttempted
         self.inFlight = inFlight
@@ -379,7 +392,8 @@ extension MCPQuotaAccountDTO {
         inFlight: Bool,
         error: QuotaError?,
         forecastsByBucketID: [String: QuotaPaceForecast] = [:],
-        capacityByBucketID: [String: QuotaCapacityEstimate] = [:]
+        capacityByBucketID: [String: QuotaCapacityEstimate] = [:],
+        source: MCPQuotaSourceDTO? = nil
     ) {
         self.init(
             accountId: quota.accountId,
@@ -403,7 +417,8 @@ extension MCPQuotaAccountDTO {
             chatAllowance: quota.chatGPTChat.map(MCPChatAllowanceDTO.init),
             ollamaCredits: quota.ollamaCredits.map(MCPOllamaCreditUsageDTO.init),
             resetCredits: quota.resetCredits.map(MCPResetCreditsDTO.init),
-            usageBreakdown: quota.usageBreakdown.map(MCPUsageBreakdownDTO.init)
+            usageBreakdown: quota.usageBreakdown.map(MCPUsageBreakdownDTO.init),
+            source: source
         )
     }
 }
@@ -481,9 +496,12 @@ public struct MCPUsageSummaryDTO: Codable, Equatable, Sendable {
     public let cacheReadTokens: Int64
     public let cacheCreationTokens: Int64
     public let totalTokens: Int64
+    public let unattributedTokens: Int64?
     public let cacheHitRate: Double?
     public let groupBy: String?
     public let rows: [MCPUsageGroupRowDTO]?
+
+    public let devices: [String]?
 
     public init(
         generatedAt: Date,
@@ -491,8 +509,9 @@ public struct MCPUsageSummaryDTO: Codable, Equatable, Sendable {
         filters: MCPUsageFiltersDTO,
         metrics: UsageSummaryMetrics,
         groupBy: String?,
-        rows: [MCPUsageGroupRowDTO]?
+        rows: [MCPUsageGroupRowDTO]?, devices: [String]? = nil
     ) {
+        self.devices = devices
         self.generatedAt = generatedAt
         self.range = range
         self.filters = filters
@@ -506,6 +525,7 @@ public struct MCPUsageSummaryDTO: Codable, Equatable, Sendable {
         self.cacheReadTokens = metrics.cacheRead
         self.cacheCreationTokens = metrics.cacheCreation
         self.totalTokens = metrics.realTotalTokens
+        self.unattributedTokens = metrics.unattributedTokens > 0 ? metrics.unattributedTokens : nil
         self.cacheHitRate = metrics.cacheHitRate
         self.groupBy = groupBy
         self.rows = rows
@@ -521,6 +541,7 @@ public struct MCPUsageTrendPointDTO: Codable, Equatable, Sendable {
     public let cacheReadTokens: Int64
     public let cacheCreationTokens: Int64
     public let totalTokens: Int64
+    public let unattributedTokens: Int64?
     public let costMicros: Int64
     public let costUSD: Double
 
@@ -531,6 +552,7 @@ public struct MCPUsageTrendPointDTO: Codable, Equatable, Sendable {
         self.cacheReadTokens = point.cacheRead
         self.cacheCreationTokens = point.cacheCreation
         self.totalTokens = point.totalTokens
+        self.unattributedTokens = point.unattributedTokens > 0 ? point.unattributedTokens : nil
         self.costMicros = point.costMicros
         self.costUSD = MCPMoney.usd(point.costMicros)
     }
@@ -546,12 +568,15 @@ public struct MCPUsageTrendDTO: Codable, Equatable, Sendable {
     public let bucket: String
     public let points: [MCPUsageTrendPointDTO]
 
+    public let devices: [String]?
+
     public init(
         generatedAt: Date,
         range: MCPRangeDTO,
         filters: MCPUsageFiltersDTO,
-        series: UsageTrendSeries
+        series: UsageTrendSeries, devices: [String]? = nil
     ) {
+        self.devices = devices
         self.generatedAt = generatedAt
         self.range = range
         self.filters = filters
@@ -591,9 +616,11 @@ public struct MCPUsageRequestRowDTO: Codable, Equatable, Sendable {
     /// `succeeded` / `failed` when the harness's log says how the request
     /// ended; absent when it does not.
     public let status: String?
+    public let deviceId: String?
 
     public init(row: UsageRequestRow) {
         self.status = row.status?.rawValue
+        self.deviceId = row.deviceID
         self.id = row.id
         self.date = row.date
         self.tool = row.tool.rawValue
@@ -626,12 +653,15 @@ public struct MCPUsageRequestsDTO: Codable, Equatable, Sendable {
     /// sequence ended.
     public let nextCursor: String?
 
+    public let devices: [String]?
+
     public init(
         generatedAt: Date,
         range: MCPRangeDTO,
         filters: MCPUsageFiltersDTO,
-        page: UsageRequestPage
+        page: UsageRequestPage, devices: [String]? = nil
     ) {
+        self.devices = devices
         self.generatedAt = generatedAt
         self.range = range
         self.filters = filters
@@ -724,7 +754,10 @@ public struct MCPCostSnapshotsDTO: Codable, Equatable, Sendable {
     public let privacyModeEnabled: Bool
     public let tools: [MCPCostToolSnapshotDTO]
 
-    public init(generatedAt: Date, privacyModeEnabled: Bool, tools: [MCPCostToolSnapshotDTO]) {
+    public let devices: [String]?
+
+    public init(generatedAt: Date, privacyModeEnabled: Bool, tools: [MCPCostToolSnapshotDTO], devices: [String]? = nil) {
+        self.devices = devices
         self.generatedAt = generatedAt
         self.privacyModeEnabled = privacyModeEnabled
         self.tools = tools
@@ -751,7 +784,10 @@ public struct MCPCostHistoryDTO: Codable, Equatable, Sendable {
     public let updatedAt: Date
     public let days: [MCPCostHistoryPointDTO]
 
-    public init(timeframe: String, history: CostHistory) {
+    public let devices: [String]?
+
+    public init(timeframe: String, history: CostHistory, devices: [String]? = nil) {
+        self.devices = devices
         self.tool = history.tool.rawValue
         self.timeframe = timeframe
         self.updatedAt = history.updatedAt
@@ -760,6 +796,11 @@ public struct MCPCostHistoryDTO: Codable, Equatable, Sendable {
 }
 
 // MARK: - sessions.*
+
+public struct MCPSessionDeviceDTO: Codable, Equatable, Sendable {
+    public let id: String
+    public let name: String?
+}
 
 public struct MCPSessionSummaryDTO: Codable, Equatable, Sendable {
     public let id: String
@@ -780,6 +821,10 @@ public struct MCPSessionSummaryDTO: Codable, Equatable, Sendable {
     public let messageCount: Int?
     public let sizeBytes: Int64
     public let sourcePath: String
+    public let device: MCPSessionDeviceDTO?
+    public let location: String?
+    public let totalTokens: Int64?
+    public let hasTranscript: Bool?
     /// Search only: the matched excerpt, with `<b>` markers around the hit.
     public let snippet: String?
     public let matchedSeq: Int?
@@ -793,7 +838,8 @@ public struct MCPSessionSummaryDTO: Codable, Equatable, Sendable {
         summary: SessionSummary,
         snippet: String? = nil,
         matchedSeq: Int? = nil,
-        matchedReview: MCPSessionReviewMatchDTO? = nil
+        matchedReview: MCPSessionReviewMatchDTO? = nil,
+        syncedRow: DeviceSyncSessionRow? = nil
     ) {
         self.id = summary.id
         self.sessionId = summary.sessionID
@@ -808,7 +854,11 @@ public struct MCPSessionSummaryDTO: Codable, Equatable, Sendable {
         self.lastActiveAt = summary.lastActiveAt
         self.messageCount = summary.hasKnownMessageCount ? summary.messageCount : nil
         self.sizeBytes = summary.sizeBytes
-        self.sourcePath = summary.sourcePath
+        self.sourcePath = syncedRow?.isRemote == true ? "" : summary.sourcePath
+        self.device = syncedRow.map { MCPSessionDeviceDTO(id: $0.source.deviceID, name: $0.source.deviceName) }
+        self.location = syncedRow.map { $0.isRemote ? "remote" : "local" }
+        self.totalTokens = syncedRow?.totalTokens
+        self.hasTranscript = syncedRow?.hasTranscript
         self.snippet = snippet
         self.matchedSeq = matchedSeq
         self.matchedReview = matchedReview
@@ -923,6 +973,9 @@ public struct MCPTranscriptDTO: Codable, Equatable, Sendable {
     /// Who this transcript belongs to, so a caller that started from a
     /// `sessionId` does not need a second round trip to label the answer.
     public let session: MCPSessionSummaryDTO
+    public let remoteStatus: MCPRemoteTranscriptStatusDTO?
+    public let remoteExcerpt: Bool?
+    public let remoteCoverage: DeviceSyncTranscriptCoverage?
     public let messages: [MCPTranscriptMessageDTO]
     public let firstSeq: Int?
     public let lastSeq: Int?
@@ -964,7 +1017,10 @@ public struct MCPTranscriptDTO: Codable, Equatable, Sendable {
     public init(generatedAt: Date, result: SessionTranscriptResult) {
         let window = result.window
         self.generatedAt = generatedAt
-        self.session = MCPSessionSummaryDTO(summary: result.summary)
+        self.session = MCPSessionSummaryDTO(summary: result.summary, syncedRow: result.syncedRow)
+        self.remoteStatus = result.remoteStatus
+        self.remoteExcerpt = result.remoteExcerpt
+        self.remoteCoverage = result.remoteCoverage
         self.messages = zip(
             window.messages,
             zip(window.textTruncated, window.textBytes)
@@ -978,7 +1034,14 @@ public struct MCPTranscriptDTO: Codable, Equatable, Sendable {
         self.nextFrom = window.nextFrom
         self.truncated = window.isTruncated
         self.truncationReasons = window.reasons.map(\.rawValue)
-        self.notice = window.notice { Self.megabytes($0) }
+        let coverageNotice = result.remoteCoverage.map { coverage in
+            if let omitted = coverage.omittedCount {
+                return "Long transcript: first \(coverage.headCount) and last \(coverage.tailCount) messages are available. \(omitted) messages in the middle are omitted."
+            }
+            return "The source read was bounded. Only the first \(coverage.headCount) messages are available."
+        }
+        let notices = [result.remoteStatus?.message, coverageNotice, window.notice { Self.megabytes($0) }].compactMap { $0 }
+        self.notice = notices.isEmpty ? nil : notices.joined(separator: " ")
         self.bytesRead = window.bytesRead
         self.fileBytes = window.fileBytes
         self.autoReviewCount = result.autoReviewCount > 0 ? result.autoReviewCount : nil

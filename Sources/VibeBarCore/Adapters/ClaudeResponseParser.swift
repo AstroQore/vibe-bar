@@ -11,6 +11,7 @@ import Foundation
 ///   - `seven_day_omelette`     → "Designs" (own section)
 ///   - `seven_day_opus`         → "Opus" (own section, when present)
 ///   - `seven_day_fable`        → "Fable" (own section, when present)
+///   - `maple_sundial`         → "Duet" (Daily and Weekly)
 ///   - `seven_day_oauth_apps`   → "OAuth Apps" (own section, when present)
 ///
 /// Adding a new per-model dimension is a checklist, not a one-liner: see
@@ -87,7 +88,7 @@ public enum ClaudeResponseParser {
         "cowork"
     ]
 
-    public static func parse(data: Data) throws -> [QuotaBucket] {
+    public static func parse(data: Data, now: Date = Date()) throws -> [QuotaBucket] {
         let json: Any
         do {
             json = try JSONSerialization.jsonObject(with: data, options: [])
@@ -133,6 +134,8 @@ public enum ClaudeResponseParser {
         }
 
         attachWeeklyBreakdown(from: root, to: &out)
+        let active = SubscriptionCredits.currentPromotions(duetWindows(in: root), at: now)
+        out.append(contentsOf: active.compactMap(\.bucket))
 
         if out.isEmpty {
             throw QuotaError.parseFailure("no recognized buckets")
@@ -257,41 +260,78 @@ public enum ClaudeResponseParser {
         return result.trimmingCharacters(in: CharacterSet(charactersIn: "_"))
     }
 
-    /// Pull the raw `extra_usage` block out of the OAuth usage response so the
-    /// live extras pipeline can surface spend / limit / utilization. The API
-    /// returns amounts in **cents** (minor units), so we divide by 100 here.
-    ///
-    /// Returns nil when the field is missing or has no usable numeric value.
-    public static func parseExtraUsage(data: Data) -> ProviderExtras? {
+    /// Monthly spend and the prepaid wallet are in cents. Promotional amounts
+    /// are already dollars and can be present when extra usage is disabled.
+    public static func parseExtraUsage(data: Data, prepaidUSD: Double? = nil) -> ProviderExtras? {
         guard let json = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else { return nil }
-        guard let extra = json["extra_usage"] as? [String: Any] else { return nil }
-        // Anthropic's actual key set:
-        //   `is_enabled` (Bool), `monthly_limit` (cents), `used_credits` (cents),
-        //   `utilization` (0-100), `currency`. Older / web aliases included as
-        //   defensive fallbacks in case the schema rotates again.
-        let usedCents = Self.numberValue(extra["used_credits"])
-            ?? Self.numberValue(extra["amount_used"])
-            ?? Self.numberValue(extra["spend"])
-            ?? Self.numberValue(extra["used"])
-        let limitCents = Self.numberValue(extra["monthly_limit"])
-            ?? Self.numberValue(extra["amount_limit"])
-            ?? Self.numberValue(extra["limit"])
-            ?? Self.numberValue(extra["cap"])
+        var promotions = duetWindows(in: json)
+        if let cloud = cloudCredit(in: json) { promotions.append(cloud) }
+        let credits: SubscriptionCredits? = prepaidUSD == nil && promotions.isEmpty
+            ? nil : .claude(prepaidUSD: prepaidUSD, promotions: promotions)
+        let extra = json["extra_usage"] as? [String: Any] ?? [:]
+        func dollars(_ keys: [String]) -> Double? {
+            guard ((extra["currency"] as? String)?.uppercased() ?? "USD") == "USD" else { return nil }
+            let digits = SubscriptionCredits.amount(extra["decimal_places"]) ?? 2
+            guard digits == 2 else { return nil }
+            return keys.lazy.compactMap { SubscriptionCredits.amount(extra[$0]) }.first.map { $0 / 100 }
+        }
+        let spendUSD = dollars(["used_credits", "amount_used", "spend", "used"])
+        let limitUSD = dollars(["monthly_limit", "monthly_credit_limit", "amount_limit", "limit", "cap"])
         let enabled = (extra["is_enabled"] as? Bool)
             ?? (extra["enabled"] as? Bool)
-            ?? (usedCents != nil)
-        // Convert from cents to dollars to match the rest of the app.
-        let spendUSD = usedCents.map { $0 / 100.0 }
-        let limitUSD = limitCents.map { $0 / 100.0 }
-        guard spendUSD != nil || limitUSD != nil || enabled else { return nil }
+            ?? (spendUSD != nil)
+        guard credits != nil || spendUSD != nil || limitUSD != nil || enabled else { return nil }
         return ProviderExtras(
             tool: .claude,
-            creditsRemainingUSD: nil,
-            creditsTopupURL: nil,
             extraUsageSpendUSD: spendUSD,
             extraUsageLimitUSD: limitUSD,
-            extraUsageEnabled: enabled
+            extraUsageEnabled: enabled,
+            subscriptionCredits: credits
         )
+    }
+
+    static func prepaidBalanceUSD(data: Data) -> Double? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (json["currency"] as? String)?.uppercased() == "USD",
+              let cents = SubscriptionCredits.amount(json["amount"]) else { return nil }
+        return cents / 100
+    }
+
+    private static func duetWindows(in json: [String: Any]) -> [SubscriptionCredits.Promotion] {
+        var rows: [SubscriptionCredits.Promotion] = []
+        if let duet = json["maple_sundial"] as? [String: Any],
+           duet["started"] as? Bool == true, !(duet["locked_reason"] is String),
+           let end = parseDate(duet["ends_at"] as? String),
+           let reset = parseDate(duet["resets_at"] as? String),
+           let limit = SubscriptionCredits.amount(duet["limit_dollars"]), limit > 0,
+           let left = SubscriptionCredits.amount(duet["remaining_dollars"]), left <= limit {
+            // A second constraint on this same grant, never an additional balance.
+            if duet["daily_limit_unsure"] as? Bool != true,
+               let daily = SubscriptionCredits.amount(duet["daily_limit_dollars"]), daily > 0,
+               let remaining = SubscriptionCredits.amount(duet["daily_remaining_dollars"]), remaining <= daily,
+               let next = parseDate(duet["daily_resets_at"] as? String) {
+                rows.append(.init(kind: .duetDaily, limitUSD: daily, remainingUSD: remaining,
+                                  resetsAt: next, expiresAt: end))
+            }
+            rows.append(.init(kind: .duetWeekly, limitUSD: limit, remainingUSD: left,
+                              resetsAt: reset, expiresAt: end))
+        }
+        return rows
+    }
+
+    private static func cloudCredit(in json: [String: Any]) -> SubscriptionCredits.Promotion? {
+        if let cloud = json["iguana_necktie"] as? [String: Any], !(cloud["locked_reason"] is String),
+           let limit = SubscriptionCredits.amount(cloud["limit_dollars"]), limit > 0 {
+            let expiry = parseDate(cloud["resets_at"] as? String)
+            if cloud["resets_at"] != nil, !(cloud["resets_at"] is NSNull), expiry == nil { return nil }
+            let remaining = SubscriptionCredits.amount(cloud["remaining_dollars"])
+                ?? SubscriptionCredits.amount(cloud["used_dollars"]).map { limit - $0 }
+            if let remaining, (0...limit).contains(remaining) {
+                return .init(kind: .cloud, limitUSD: limit, remainingUSD: remaining,
+                             resetsAt: nil, expiresAt: expiry)
+            }
+        }
+        return nil
     }
 
     private static func numberValue(_ any: Any?) -> Double? {

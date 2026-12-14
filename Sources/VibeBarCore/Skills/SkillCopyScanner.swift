@@ -55,6 +55,10 @@ public struct SkillCopy: Sendable, Hashable, Identifiable {
     /// loads it in place of the shared copy.
     public internal(set) var shadowsShared: Bool = false
 
+    var tidyContentHash: String?
+    /// A confirmed difference that has not been dismissed with Keep Both.
+    public internal(set) var requiresTidyResolution = false
+
     public var id: String { url.path }
 
     public init(
@@ -112,6 +116,7 @@ public final class SkillCopyScanner {
         /// Set by `withContentHash`; guards `contentHash`.
         var tree: SkillDirectoryHasher.TreeMetadata?
         var contentHash: String?
+        var tidyContentHash: String?
     }
 
     public let homeDirectory: String
@@ -228,24 +233,35 @@ public final class SkillCopyScanner {
     /// only when that stamp differs from the one the cached hash was taken
     /// under.
     public func withContentHash(_ copy: SkillCopy) -> SkillCopy {
+        withContentHash(copy, comparingForTidy: false)
+    }
+
+    func withContentHash(_ copy: SkillCopy, comparingForTidy: Bool) -> SkillCopy {
         let key = copy.url.standardizedFileURL.path
         touched.insert(key)
-        guard let tree = try? SkillDirectoryHasher.treeMetadata(directory: copy.url) else { return copy }
+        let comparisonTree = comparingForTidy
+            && (try? SkillFileSystem.validateDirectoryAncestors(copy.url, homeDirectory: homeDirectory)) != nil
+            ? try? SkillDirectoryHasher.tidyTreeMetadata(directory: copy.url) : nil
+        guard let tree = comparisonTree ?? (try? SkillDirectoryHasher.treeMetadata(directory: copy.url)) else { return copy }
         var detailed = copy
         detailed.modifiedAt = tree.newestModification
         if let cached = cache[key], cached.tree?.stamp == tree.stamp, let hash = cached.contentHash {
             detailed.contentHash = hash
+            detailed.tidyContentHash = cached.tidyContentHash
             return detailed
         }
         hashComputations += 1
-        let hash = try? SkillDirectoryHasher.hash(directory: copy.url)
+        let comparison = comparisonTree != nil ? try? SkillDirectoryHasher.tidyFingerprint(directory: copy.url) : nil
+        let hash = comparison?.legacy ?? (try? SkillDirectoryHasher.hash(directory: copy.url))
         cache[key]?.tree = tree
         cache[key]?.contentHash = hash
+        cache[key]?.tidyContentHash = comparison?.strict
         detailed.contentHash = hash
+        detailed.tidyContentHash = comparison?.strict
         return detailed
     }
 
-    private func copy(at directory: URL, directoryName: String, location: SkillCopy.Location) -> SkillCopy? {
+    func copy(at directory: URL, directoryName: String, location: SkillCopy.Location) -> SkillCopy? {
         let key = directory.standardizedFileURL.path
         touched.insert(key)
         let skillFile = directory.appendingPathComponent("SKILL.md")

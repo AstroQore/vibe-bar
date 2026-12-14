@@ -66,6 +66,16 @@ public enum CodexResponseParser {
         return buckets
     }
 
+    /// Separate from the count of manual rate-limit resets. An explicit zero
+    /// is useful, but an unlimited plan or a missing balance is not zero.
+    public static func parseCredits(data: Data) -> ProviderExtras? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let credits = root["credits"] as? [String: Any],
+              credits["unlimited"] as? Bool != true,
+              let balance = SubscriptionCredits.amount(credits["balance"]) else { return nil }
+        return ProviderExtras(tool: .codex, subscriptionCredits: .codex(balance: balance))
+    }
+
     /// Available manual rate-limit reset count inlined in the `/wham/usage`
     /// payload under `rate_limit_reset_credits.available_count`. This is the
     /// free, no-extra-request source for the headline number; the dedicated

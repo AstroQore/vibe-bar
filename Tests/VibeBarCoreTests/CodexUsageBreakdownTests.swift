@@ -466,7 +466,7 @@ final class CodexUsageBreakdownTests: XCTestCase {
 
     func testAdapterAttachesTheBreakdownWithTheSameBearerAndSurvivesItsFailure() async throws {
         let usage = Data("""
-        {"plan_type":"plus","rate_limit":{"secondary_window":{"used_percent":40,"limit_window_seconds":604800,"reset_at":\(Int(Date().timeIntervalSince1970) + 172_800)}}}
+        {"plan_type":"plus","credits":{"balance":"400.25"},"rate_limit":{"secondary_window":{"used_percent":40,"limit_window_seconds":604800,"reset_at":\(Int(Date().timeIntervalSince1970) + 172_800)}}}
         """.utf8)
         let breakdown = Self.fixture(days: [
             (CodexUsageBreakdownSummarizer.utcDay(Date()), [Self.attribution("user", "cli", "gpt-5.5", 4)], ["cli": 3, "vscode": 1], [])
@@ -501,6 +501,7 @@ final class CodexUsageBreakdownTests: XCTestCase {
         )
         let account = AccountIdentity(id: "oauth-codex", tool: .codex, source: .oauthCLI)
         let quota = try await adapter.fetch(for: account)
+        XCTAssertEqual(quota.providerExtras?.subscriptionCredits, .codex(balance: 400.25))
         let weekly = try XCTUnwrap(quota.weeklyBucket)
         XCTAssertEqual(weekly.usedPercent, 40)
         XCTAssertEqual(weekly.shares?.map(\.label), ["CLI", "IDE extensions"])

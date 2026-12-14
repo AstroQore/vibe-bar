@@ -84,8 +84,12 @@ final class SessionManagerModel: ObservableObject {
         /// Where the session sits, project-wise, decided once when the row
         /// is built (`SessionProjectScope`) — never per render.
         let project: ProjectBucket
+        /// The device the session ran on, for a row from another device;
+        /// `nil` for this Mac's own.
+        let device: DeviceSyncOrigin?
 
         var id: String { summary.id }
+        var isRemote: Bool { device?.isRemote == true }
 
         init(
             summary: SessionSummary,
@@ -93,9 +97,11 @@ final class SessionManagerModel: ObservableObject {
             matchedSeq: Int?,
             matchedRelated: SessionSummary?,
             reviewCount: Int,
-            signals: SessionProjectlessSignals? = nil
+            signals: SessionProjectlessSignals? = nil,
+            device: DeviceSyncOrigin? = nil
         ) {
             self.summary = summary
+            self.device = device
             self.snippet = snippet
             self.matchedSeq = matchedSeq
             self.matchedRelated = matchedRelated
@@ -207,6 +213,7 @@ final class SessionManagerModel: ObservableObject {
         didSet {
             guard oldValue != searchText else { return }
             scheduleSearch()
+            reloadRemoteRows(debounced: true)
             // Debounced: a keystroke used to re-filter, re-sort and re-group
             // every loaded summary synchronously on the main actor before the
             // character it typed was drawn.
@@ -236,6 +243,7 @@ final class SessionManagerModel: ObservableObject {
     /// § 7.1).
     @Published var harnessFilter: Set<Harness>? {
         didSet {
+            reloadRemoteRows()
             reloadSummaryPage(reset: true)
             rerunSearch()
             refreshRows()
@@ -245,6 +253,7 @@ final class SessionManagerModel: ObservableObject {
     // list, so both changes rerun the search as well as reloading the page.
     @Published var dateRange: DateRange = .all {
         didSet {
+            reloadRemoteRows()
             reloadSummaryPage(reset: true)
             rerunSearch()
             refreshRows()
@@ -252,12 +261,138 @@ final class SessionManagerModel: ObservableObject {
     }
     @Published var sortOrder: SortOrder = .recentFirst {
         didSet {
+            reloadRemoteRows()
             reloadSummaryPage(reset: true)
             rerunSearch()
         }
     }
     @Published var groupByProject = false {
         didSet { refreshRows() }
+    }
+
+    // MARK: - Other devices
+
+    /// The sync group, when this Mac is in one. Sessions from its other
+    /// devices join the list as rows of their own (`Row.device`).
+    weak var deviceSync: DeviceSyncModel? {
+        didSet {
+            if sessionChanges != nil { observeRemoteSessions() }
+            reloadRemoteRows()
+        }
+    }
+    private var sessionChanges: AnyCancellable?
+
+    private func observeRemoteSessions() {
+        sessionChanges = deviceSync?.$sessionRevision.dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.reloadRemoteRows(preservingPage: true) }
+    }
+    /// Which devices' sessions the list holds.
+    @Published var deviceSelection: UsageDeviceSelection = .all {
+        didSet {
+            guard oldValue != deviceSelection else { return }
+            // A session of this Mac's stays open only while the list holds it.
+            if !includesLocalRows, selection != nil { select(nil) }
+            reloadRemoteRows()
+            refreshRows()
+        }
+    }
+    /// The other devices' sessions under the current filters, one page.
+    @Published private(set) var remoteRows: [DeviceSyncSessionRow] = []
+    @Published private(set) var remoteHasMore = false
+    @Published private(set) var remainingRemoteCount = 0
+    @Published private(set) var isLoadingRemote = false
+    private var remoteTask: Task<Void, Never>?
+    static let remotePageSize = 200
+
+    /// The device choice, when there is one to make.
+    var deviceFilter: UsageDeviceFilter {
+        guard let deviceSync, deviceSync.presentation.preferences.syncSessions else { return UsageDeviceFilter() }
+        return UsageDeviceFilter(devices: deviceSync.devices.filter { $0.status != .removed || $0.isLocal })
+    }
+
+    /// Whether a session row came from another device. Such a row's
+    /// `sourcePath` names the device, never a file on this Mac.
+    nonisolated static func isRemote(_ summary: SessionSummary) -> Bool {
+        summary.sourcePath.hasPrefix("remote/")
+    }
+
+    private var includesLocalRows: Bool {
+        switch deviceSelection {
+        case .all, .local: true
+        case let .devices(ids):
+            ids.contains(UsageDeviceSelection.localIdentifier)
+                || (deviceSync?.devices.first(where: \.isLocal).map { ids.contains($0.id) } ?? false)
+        }
+    }
+
+    /// Asks the sync index for the other devices' rows: a page, never all of
+    /// them. Debounced behind a keystroke the way the local search is.
+    func reloadRemoteRows(debounced: Bool = false, more: Bool = false, preservingPage: Bool = false) {
+        remoteTask?.cancel()
+        remoteTask = nil
+        func resetRemoteRows() {
+            remainingRemoteCount = 0
+            remoteHasMore = false
+            if !remoteRows.isEmpty {
+                remoteRows = []
+                refreshRows()
+            }
+        }
+        guard let deviceSync, deviceSync.presentation.isMember, deviceSync.presentation.preferences.syncSessions,
+              deviceSync.canReadSyncedSessions || DemoMode.isEnabled,
+              deviceSelection != .local, !HarnessSelection.isNothing(harnessFilter) else {
+            resetRemoteRows()
+            isLoadingRemote = false
+            return
+        }
+        let remoteIDs = deviceSync.devices.filter { !$0.isLocal }.map(\.id)
+        let devices: UsageDeviceSelection
+        switch deviceSelection {
+        case let .devices(ids): devices = .devices(ids.filter { remoteIDs.contains($0) })
+        default: devices = .devices(Set(remoteIDs))
+        }
+        guard case let .devices(ids) = devices, !ids.isEmpty else {
+            resetRemoteRows()
+            isLoadingRemote = false
+            return
+        }
+        if !more && !preservingPage { resetRemoteRows() }
+        let limit = preservingPage ? max(Self.remotePageSize, remoteRows.count) : Self.remotePageSize
+        var filter = SessionQueryFilter(harnesses: harnessFilter.map { Array($0) }, from: dateRange.start(), devices: devices)
+        filter.directoryIncludes = directoryIncludes
+        filter.directoryExcludes = directoryExcludes
+        let needle = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let offset = more ? remoteRows.count : 0
+        let existing = more ? remoteRows : []
+        let order = summaryOrder
+        isLoadingRemote = true
+        remoteTask = Task { [weak self, weak deviceSync] in
+            defer {
+                // A cancelled request no longer owns the next request's spinner.
+                if !Task.isCancelled {
+                    self?.isLoadingRemote = false
+                    self?.remoteTask = nil
+                }
+            }
+            if debounced { try? await Task.sleep(for: Self.searchDebounce) }
+            guard !Task.isCancelled, let deviceSync else { return }
+            let page = try? await deviceSync.querySessions(text: needle.isEmpty ? nil : needle, filter: filter,
+                                                           offset: offset, limit: limit, order: order)
+            guard let self, !Task.isCancelled else { return }
+            guard let page else { return }
+            var seen = Set(existing.map(\.id))
+            let rows = existing + page.rows.filter { $0.isRemote && seen.insert($0.id).inserted }
+            self.remoteHasMore = page.hasMore && rows.count > offset
+            self.remainingRemoteCount = max(0, page.totalCount - rows.count)
+            self.remoteRows = rows
+            self.refreshRows()
+        }
+    }
+
+    func loadMoreRemoteRows() {
+        guard remoteHasMore, !isLoadingRemote else { return }
+        reloadRemoteRows(more: true)
     }
 
     @Published private(set) var selection: SessionSummary?
@@ -413,12 +548,12 @@ final class SessionManagerModel: ObservableObject {
     }
 
     var hasMoreSummaries: Bool {
-        summaries.count < min(totalSessionCount, Self.maximumLoadedSummaries)
+        includesLocalRows && summaries.count < min(totalSessionCount, Self.maximumLoadedSummaries)
     }
 
     /// Sessions the list can still page in, within the ceiling.
     var remainingSummaryCount: Int {
-        max(0, min(totalSessionCount, Self.maximumLoadedSummaries) - summaries.count)
+        hasMoreSummaries && searchText.isEmpty ? max(0, min(totalSessionCount, Self.maximumLoadedSummaries) - summaries.count) : 0
     }
 
     /// True when the list stops short of the index because of the ceiling
@@ -490,7 +625,9 @@ final class SessionManagerModel: ObservableObject {
     // MARK: - Lifecycle
 
     func activate() {
+        observeRemoteSessions()
         refreshProjectScope()
+        reloadRemoteRows()
         guard indexUpdates == nil, let refreshes = index.refreshes else { return }
         indexGeneration = refreshes.state.generation
         parentSummaryCache.removeAll(keepingCapacity: true)
@@ -516,6 +653,7 @@ final class SessionManagerModel: ObservableObject {
         if isBuildingIndex != building { isBuildingIndex = building }
         guard indexGeneration != state.generation else { return }
         indexGeneration = state.generation
+        reloadRemoteRows(preservingPage: true)
         refreshProjectScope()
         parentSummaryCache.removeAll(keepingCapacity: true)
         reloadSummaryPage(reset: true, preservingLoadedRows: true)
@@ -525,6 +663,10 @@ final class SessionManagerModel: ObservableObject {
     /// A tab change ends its observation of the app-wide refresh. The
     /// selected conversation can finish independently.
     func deactivate() {
+        sessionChanges = nil
+        remoteTask?.cancel()
+        remoteTask = nil
+        isLoadingRemote = false
         indexUpdates?.cancel()
         indexUpdates = nil
         index.refreshes?.setVisible(.sessions, false)
@@ -664,7 +806,10 @@ final class SessionManagerModel: ObservableObject {
                 let added = fetched.filter { !existing.contains($0.id) }.prefix(room)
                 if !added.isEmpty { self.summaries.append(contentsOf: added) }
             }
-            if self.totalSessionCount != total { self.totalSessionCount = total }
+            if self.totalSessionCount != total {
+                self.totalSessionCount = total
+                self.refreshRows()
+            }
             if DemoMode.isEnabled, self.selectsFirstSummaryInDemo, self.selection == nil,
                let first = fetched.first {
                 self.select(first)
@@ -872,6 +1017,7 @@ final class SessionManagerModel: ObservableObject {
         directoryFilterTask = Task { [weak self] in
             try? await Task.sleep(for: Self.searchDebounce)
             guard let self, !Task.isCancelled else { return }
+            self.reloadRemoteRows()
             self.reloadSummaryPage(reset: true)
             self.rerunSearch()
         }
@@ -909,7 +1055,12 @@ final class SessionManagerModel: ObservableObject {
             since: dateRange.start(),
             sortOrder: sortOrder,
             groupByProject: groupByProject,
-            signals: SessionProjectlessSignalsCache.shared.current
+            signals: SessionProjectlessSignalsCache.shared.current,
+            remote: remoteRows,
+            moreLocal: hasMoreSummaries,
+            moreRemote: remoteHasMore,
+            summaryOrder: summaryOrder,
+            includesLocal: includesLocalRows
         )
         isPreparingRows = true
         rowsTask = Task { [weak self] in
@@ -941,6 +1092,11 @@ final class SessionManagerModel: ObservableObject {
         let sortOrder: SortOrder
         let groupByProject: Bool
         let signals: SessionProjectlessSignals
+        let remote: [DeviceSyncSessionRow]
+        let moreLocal: Bool
+        let moreRemote: Bool
+        let summaryOrder: SessionSummaryOrder
+        let includesLocal: Bool
     }
 
     private struct RowOutput: Sendable {
@@ -987,10 +1143,36 @@ final class SessionManagerModel: ObservableObject {
                         signals: signals
                     )
                 }
-            let base = hitRows + labelRows
-            let rows = input.needle.isEmpty
-                ? base
-                : sorted(base.filter { passesFilters($0, input) }, order: input.sortOrder)
+            let local = input.includesLocal ? hitRows + labelRows : []
+            // Rows from other devices: the sync index already applied the
+            // harness, date and text filters.
+            let remote = input.remote.map {
+                Row(summary: $0.summary, snippet: nil, matchedSeq: nil, matchedRelated: nil, reviewCount: 0,
+                    signals: signals, device: $0.source)
+            }
+            let base = local
+            let rows: [Row]
+            if !input.needle.isEmpty {
+                let matches = base.filter { passesFilters($0, input) }
+                if remote.isEmpty {
+                    rows = sorted(matches, order: input.sortOrder)
+                } else {
+                    let ordered = matches.sorted {
+                        DeviceSyncSessionOrder.precedes($0.summary, $1.summary, order: input.summaryOrder)
+                    }
+                    rows = DeviceSyncSessionOrder.merge(
+                        local: ordered, remote: remote, moreLocal: false,
+                        moreRemote: input.moreRemote, order: input.summaryOrder, summary: { $0.summary }
+                    )
+                }
+            } else if remote.isEmpty {
+                rows = base
+            } else {
+                rows = DeviceSyncSessionOrder.merge(
+                    local: base, remote: remote, moreLocal: input.moreLocal,
+                    moreRemote: input.moreRemote, order: input.summaryOrder, summary: { $0.summary }
+                )
+            }
             return RowOutput(
                 rows: rows,
                 groupedRows: input.groupByProject ? grouped(rows) : []
@@ -1510,7 +1692,7 @@ final class SessionManagerModel: ObservableObject {
     func resumeCommand(for summary: SessionSummary) -> String? {
         // A Claude subagent transcript is not a session the CLI can resume;
         // its agent id would resume nothing, or the wrong thing.
-        guard !ClaudeSubagentFiles.isSubagentSummary(summary) else { return nil }
+        guard !ClaudeSubagentFiles.isSubagentSummary(summary), !Self.isRemote(summary) else { return nil }
         return try? SessionResumeCommandBuilder.command(
             provider: summary.provider,
             sessionID: summary.sessionID,
@@ -1598,6 +1780,7 @@ final class SessionManagerModel: ObservableObject {
     /// off the main actor (a slow volume must not freeze the Workbench), and a
     /// second click while that probe runs is dropped.
     func revealInFinder(_ summary: SessionSummary) {
+        guard !Self.isRemote(summary) else { return }
         let path = summary.sourcePath
         Task { [revealer] in await revealer.reveal(sourcePath: path) }
     }
@@ -1635,7 +1818,7 @@ final class SessionManagerModel: ObservableObject {
     /// the gate and the adapters cannot drift apart.
     static func isDeletable(_ summary: SessionSummary) -> Bool {
         // A subagent transcript goes with the session that wrote it.
-        summary.provider.supportsDeletion && !ClaudeSubagentFiles.isSubagentSummary(summary)
+        summary.provider.supportsDeletion && !ClaudeSubagentFiles.isSubagentSummary(summary) && !isRemote(summary)
     }
 
     var checkedSummaries: [SessionSummary] {
@@ -1806,7 +1989,7 @@ final class SessionManagerModel: ObservableObject {
     // MARK: - Conversion
 
     static func isConvertible(_ summary: SessionSummary) -> Bool {
-        SessionConverter.canConvert(summary) && !ClaudeSubagentFiles.isSubagentSummary(summary)
+        SessionConverter.canConvert(summary) && !ClaudeSubagentFiles.isSubagentSummary(summary) && !isRemote(summary)
     }
 
     func requestConvert(_ summary: SessionSummary) {

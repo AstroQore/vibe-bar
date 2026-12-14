@@ -141,6 +141,35 @@ final class SessionAgentQueryTests: XCTestCase {
         XCTAssertFalse(SessionQueryFilter(models: []).isAnsweredEntirelyByTheIndex)
     }
 
+    func testMixedSessionPageStopsAtFirstIncompleteSource() {
+        func row(_ time: Int, _ project: String? = nil) -> SessionSummary {
+            SessionSummary(provider: .codex, sessionID: String(time), projectDir: project,
+                           lastActiveAt: epoch.addingTimeInterval(Double(time)), sourcePath: "/example/" + String(time))
+        }
+        let local = [row(9), row(7)], remote = [row(8), row(4)]
+        func page(_ a: [SessionSummary], _ b: [SessionSummary], _ moreA: Bool, _ moreB: Bool,
+                  _ order: SessionSummaryOrder = .recentFirst) -> [String] {
+            DeviceSyncSessionOrder.merge(local: a, remote: b, moreLocal: moreA, moreRemote: moreB,
+                                         order: order, summary: { $0 }).map(\.sessionID)
+        }
+        XCTAssertEqual(page(local, remote, true, true), ["9", "8", "7"])
+        XCTAssertEqual(page(local + [row(6)], remote, false, false), ["9", "8", "7", "6", "4"])
+        XCTAssertEqual(page(local, [row(10)], false, true), ["10"])
+        XCTAssertEqual(page([row(4)], [row(3), row(7)], true, true, .oldestFirst), ["3", "4"])
+        XCTAssertEqual(page([row(4, "alpha"), row(9)], [row(8, "Beta")], false, false, .byProject),
+                       ["4", "8", "9"])
+        XCTAssertEqual(page([], remote, false, true), ["8", "4"])
+    }
+
+    func testTranscriptUsesLocalReaderOnlyForThisDevice() {
+        let local = UUID().uuidString, peer = UUID().uuidString
+        let hit = SessionLocator(provider: .codex, sessionID: "example", deviceID: local.lowercased())
+        XCTAssertNil(hit.remoteDeviceID(localID: local))
+        XCTAssertEqual(hit.remoteDeviceID(localID: peer), local.lowercased())
+        XCTAssertEqual(hit.remoteDeviceID(localID: nil), local.lowercased())
+        XCTAssertNil(SessionLocator(provider: .codex, sessionID: "example").remoteDeviceID(localID: local))
+    }
+
     // MARK: - Locator
 
     func testACompositeIDParsesEvenWhenThePathHasColons() {
@@ -677,8 +706,12 @@ final class SessionAgentQueryTests: XCTestCase {
             source.contains("private func readingSessions<T>"),
             "the shared entry point should still be the thing that owns the retry"
         )
-        // And every read actually goes through it.
-        for path in ["searchSessions", "listSessions", "sessionTranscript"] {
+        let syncedSource = try String(contentsOf: repoRoot()
+            .appendingPathComponent("Sources/VibeBarApp/Controllers/MCPSyncedSessions.swift"), encoding: .utf8)
+        XCTAssertTrue(syncedSource.contains("await searchLocalSessions"))
+        XCTAssertTrue(syncedSource.contains("await listLocalSessions"))
+        // Native index reads still go through the same backfill entry point.
+        for path in ["searchLocalSessions", "listLocalSessions", "sessionTranscript"] {
             guard let range = source.range(of: "func \(path)(") else {
                 return XCTFail("\(path) not found in MCPController")
             }

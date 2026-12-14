@@ -139,7 +139,8 @@ final class MenuBarFieldCatalogTests: XCTestCase {
             try XCTUnwrap(byName["Claude"]).bucketIds,
             [
                 "five_hour", "weekly", "weekly_sonnet", "weekly_design",
-                "daily_routines", "weekly_opus", "weekly_fable", "weekly_oauth_apps"
+                "daily_routines", "weekly_opus", "weekly_fable", "weekly_oauth_apps",
+                "duet_daily", "duet_weekly"
             ]
         )
         XCTAssertEqual(try XCTUnwrap(byName["Gemini Web"]).bucketIds, ["five_hour", "weekly"])

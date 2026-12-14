@@ -27,6 +27,8 @@ final class WorkbenchServices: ObservableObject {
     /// Sessions page should be able to cause that.
     private let sessionIndex: () -> SharedSessionIndex
     private let insights: SessionInsightsController
+    /// The sync group: other devices' sessions, transcripts and skill states.
+    let deviceSync: DeviceSyncModel?
 
     private var usageStatsStorage: UsageStatsViewModel?
     private var sessionsStorage: SessionManagerModel?
@@ -40,8 +42,10 @@ final class WorkbenchServices: ObservableObject {
         settingsStore: SettingsStore,
         skillsService: SkillsService,
         sessionIndex: @escaping () -> SharedSessionIndex,
-        insights: SessionInsightsController
+        insights: SessionInsightsController,
+        deviceSync: DeviceSyncModel? = nil
     ) {
+        self.deviceSync = deviceSync
         self.usageLedger = usageLedger
         self.costService = costService
         self.settingsStore = settingsStore
@@ -60,6 +64,7 @@ final class WorkbenchServices: ObservableObject {
     var sessions: SessionManagerModel {
         if let sessionsStorage { return sessionsStorage }
         let model = SessionManagerModel(settingsStore: settingsStore, index: sessionIndex())
+        model.deviceSync = deviceSync
         sessionsStorage = model
         return model
     }

@@ -1,0 +1,116 @@
+{
+  "alias_text": "ooog4or4om3oe2o9l85gr38elw8l24gk2gahc5rr34dlp7ox3rfp63ed",
+  "derived": {
+    "agreement": {
+      "point": "BOad1X9tEQv1Ab7gT17erKvb9SlWgWf2vM95-sYE-mG6r_xDCPQe6vXd2M9pmRvsI3io4K0YjyuBFdLElaRBVzo",
+      "scalar_hex": "e21b84c6ee6ae76beb3dab7bc5e4a677e9cd533bee8428494f4cbc32a5156e9c"
+    },
+    "signing": {
+      "point": "BM3wHXo8T0jy8MPwj5aZGtdCqQmZlX4zVgAr8e8GoeZB6MtaH_HWE3td71JhEH-Py8Qs59ERDDYPak7CO6TiIXw",
+      "scalar_hex": "e56db8eae0ffda2d5d20e860fa758c29de57037c40fd3ab297e6aa399c671c5f"
+    }
+  },
+  "packet": {
+    "object": {
+      "collection": "usage",
+      "generation": 1,
+      "recipient": "recovery",
+      "sealed": {
+        "ciphertext": "qg1hXMFwPGCSFY-TbexI4azULyc2VG3jog4A3hFaMU74i9f-OPWO4jEpsyc2MfYt",
+        "ephemeral": "BAgOGLowcd0WaUsSHXy2yuB0rcdzPSwgDoxKesYzE92TcgMTbrzWEZsNDIm-BEDXB6z-tDC1KkoWcri1R7xdpzk",
+        "nonce": "AAAAAAAAAAAAAACl"
+      },
+      "v": 2,
+      "workspace": "00000000-0000-4000-8000-000000000001"
+    },
+    "reject": {
+      "object": {
+        "collection": "usage",
+        "generation": 1,
+        "recipient": "recovery",
+        "sealed": {
+          "ciphertext": "ErnNZtWFbDqxIKEAXT0obgPJjxBdTRKLFTX0es7aYMO4yRYCYlVMbbMj2fT1j2HY",
+          "ephemeral": "BKjTtf_qLP7WPUu7g7as_F6JVcRPT6-d9-UAc_A_AjLIdKGLAqdxxWlJVtw_FLN_ZfbcPrflk2v2tyJWGfbl9zg",
+          "nonce": "AAAAAAAAAAAAAACn"
+        },
+        "v": 2,
+        "workspace": "00000000-0000-4000-8000-000000000001"
+      },
+      "reason": "wrong_scalar",
+      "scalar_hex": "000000000000000000000000000000000000000000000000000000000000001e"
+    },
+    "scalar_hex": "000000000000000000000000000000000000000000000000000000000000001f"
+  },
+  "reject_text": {
+    "reason": "recovery_checksum",
+    "text": "000G-40R4-0M30-E209-185G-R38E-1W81-24GK-2GAH-C5RR-34D1-P70X-3RFP-63E0"
+  },
+  "roster": {
+    "collections": [
+      {
+        "keys": [
+          {
+            "generation": 1,
+            "public": "BECfjaIa6iNqX1oZBNAxDBxhkqZ9DaCJNjGYaaitCDijcNz3sc8AjlcOJucr071A9z6ZoOwWKmeT4WPSxyoej1o"
+          }
+        ],
+        "name": "device"
+      },
+      {
+        "keys": [
+          {
+            "generation": 1,
+            "public": "BDAdnlAtx-BdqF2gJqeumqD6ydt9UqlbPj4_mqChtFuLZVG29rMGEiPg0jwCawF9cimNmuRoh8ph1Y22rqF-4mc"
+          }
+        ],
+        "name": "usage"
+      },
+      {
+        "keys": [
+          {
+            "generation": 1,
+            "public": "BEGaamRt24F91rCXhhGoJqrg0hN5JGv9RHOpKJRQKzNIMyVEzxEC9YRUXJ-xlUwv1RPG0HLz3uHi2x1sgbCSFLI"
+          }
+        ],
+        "name": "future-collection"
+      }
+    ],
+    "devices": [
+      {
+        "agreement": "BHQd1b2oF9leRiZTcyDl1VF5mDAosvgsmdUAxe6GJOPEB3C0apw4X9xWc4NVSIexVI7rkSw1ulynGZX_Is1EgdM",
+        "grants": {
+          "device": "rw",
+          "future-collection": "rw",
+          "usage": "rw"
+        },
+        "id": "10000000-0000-4000-8000-000000000001",
+        "kind": "full",
+        "signing": "BD7RE7eIO0xZBjg3nbDCHNoWdC7QJVBIv0MzkdN0vCHRkJkgmszEyKIkyEOvpPTGigkNBNpemIna4vju_OgqN0A",
+        "status": "active"
+      }
+    ],
+    "previous": null,
+    "recovery": {
+      "agreement": "BOad1X9tEQv1Ab7gT17erKvb9SlWgWf2vM95-sYE-mG6r_xDCPQe6vXd2M9pmRvsI3io4K0YjyuBFdLElaRBVzo",
+      "signing": "BM3wHXo8T0jy8MPwj5aZGtdCqQmZlX4zVgAr8e8GoeZB6MtaH_HWE3td71JhEH-Py8Qs59ERDDYPak7CO6TiIXw"
+    },
+    "recovery_signature": "Z_VpCKHSGdjgKnGc0kc4bUszTjPq6QiAVCAmcc4bqQ42ikGxoV8B1a8_jjm4s63r5j1pWl8A9EcXBhrJwY9duA",
+    "signature": "mfiI_xErP11gM8YRT3Iy1vN5mHEx1e0pfz-xwfwqq_YrBQwe7chIRACnk3_n0aLRzVO7Wics25KW7wiZdB-_bA",
+    "signer": "10000000-0000-4000-8000-000000000001",
+    "v": 2,
+    "version": 1,
+    "workspace": "00000000-0000-4000-8000-000000000001"
+  },
+  "seal_inputs": {
+    "packet/right": {
+      "ephemeral_scalar_hex": "00000000000000000000000000000000000000000000000000000000000000a6",
+      "nonce_hex": "0000000000000000000000a5"
+    },
+    "packet/wrong": {
+      "ephemeral_scalar_hex": "00000000000000000000000000000000000000000000000000000000000000a8",
+      "nonce_hex": "0000000000000000000000a7"
+    }
+  },
+  "seed_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "text": "000G-40R4-0M30-E209-185G-R38E-1W81-24GK-2GAH-C5RR-34D1-P70X-3RFP-63ED"
+}

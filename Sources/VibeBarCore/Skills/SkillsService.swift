@@ -60,15 +60,20 @@ public actor SkillsService {
     private struct DirectoryVerification: Sendable {
         let metadataStamp: String
         let contentHash: String
+        let tidyContentHash: String?
     }
     /// Keyed by the app-side copy's standardized path.
     private var copyVerificationCache: [String: DirectoryVerification] = [:]
     /// Keyed by the SSOT directory's standardized path. Separate from the copy
     /// cache so each can be evicted against its own set of live paths.
     private var ssotVerificationCache: [String: DirectoryVerification] = [:]
+    var libraryArchiveCache: [String: (stamp: Data, value: SyncLibraryValue)] = [:]
     /// Full content hashes computed on behalf of the reload path. Tests read it
     /// to prove an unchanged tree is not re-read; nothing else should.
     private(set) var reloadRehashCount = 0
+    var tidyMutationInProgress = false
+    var tidyRecoveryDirectories: Set<String>?
+
     /// Every copy of a skill outside the shared library; see
     /// `SkillsService+Copies.swift`. Owns its own stamp-keyed cache, so the
     /// two-second reload never rehashes an unchanged tree.
@@ -185,7 +190,12 @@ public actor SkillsService {
                SkillFileSystem.kind(of: ssot) == .directory {
                 let key = ssot.standardizedFileURL.path
                 liveSSOTKeys.insert(key)
-                let local = verifiedHash(at: ssot, key: key, cache: &ssotVerificationCache)
+                let comparesProjection = snapshot.apps.contains { app, receipt in
+                    SkillAppTarget.managedHarnesses.contains(app) && app.supportsProjection && receipt.method == .copy
+                }
+                let local = verifiedHash(
+                    at: ssot, key: key, cache: &ssotVerificationCache, comparingForTidy: comparesProjection
+                )
                 reconciled.localContentHash = local
                 // A row from an older build has no recorded hash, so there is
                 // no baseline to call an edit against. Today's tree becomes
@@ -199,14 +209,18 @@ public actor SkillsService {
             // A changed link is not re-read into the registry: until the user
             // re-confirms or unlinks it, its recorded projections stay as
             // they were, and nothing is written on its behalf.
-            let reconcilesApps = !snapshot.isLinked || liveReceipt != nil
+            let reconcilesApps = (!snapshot.isLinked || liveReceipt != nil)
+                && !tidyRegistryIsProtected(snapshot.directory)
             for (app, recorded) in recordedApps where reconcilesApps {
                 let currentCopyHash: String?
                 if recorded.method == .copy {
                     let destination = engine.destination(for: snapshot.directory, app: app)
                     let key = destination.standardizedFileURL.path
                     liveCopyKeys.insert(key)
-                    currentCopyHash = verifiedHash(at: destination, key: key, cache: &copyVerificationCache)
+                    currentCopyHash = verifiedHash(
+                        at: destination, key: key, cache: &copyVerificationCache,
+                        comparingForTidy: SkillAppTarget.managedHarnesses.contains(app) && app.supportsProjection
+                    )
                 } else {
                     currentCopyHash = nil
                 }
@@ -284,9 +298,13 @@ public actor SkillsService {
     private func verifiedHash(
         at directory: URL,
         key: String,
-        cache: inout [String: DirectoryVerification]
+        cache: inout [String: DirectoryVerification],
+        comparingForTidy: Bool = false
     ) -> String? {
-        guard let stamp = try? SkillDirectoryHasher.metadataStamp(directory: directory) else {
+        let comparisonTree = comparingForTidy
+            && (try? SkillFileSystem.validateDirectoryAncestors(directory, homeDirectory: homeDirectory)) != nil
+            ? try? SkillDirectoryHasher.tidyTreeMetadata(directory: directory) : nil
+        guard let stamp = comparisonTree?.stamp ?? (try? SkillDirectoryHasher.metadataStamp(directory: directory)) else {
             cache[key] = nil
             return nil
         }
@@ -294,11 +312,12 @@ public actor SkillsService {
             return cached.contentHash
         }
         reloadRehashCount += 1
-        guard let hash = try? SkillDirectoryHasher.hash(directory: directory) else {
+        let comparison = comparisonTree != nil ? try? SkillDirectoryHasher.tidyFingerprint(directory: directory) : nil
+        guard let hash = comparison?.legacy ?? (try? SkillDirectoryHasher.hash(directory: directory)) else {
             cache[key] = nil
             return nil
         }
-        cache[key] = DirectoryVerification(metadataStamp: stamp, contentHash: hash)
+        cache[key] = DirectoryVerification(metadataStamp: stamp, contentHash: hash, tidyContentHash: comparison?.strict)
         return hash
     }
 
@@ -309,7 +328,24 @@ public actor SkillsService {
         guard SkillPathValidator.isValid(directoryName) else { return nil }
         let ssot = ssotDirectory(for: directoryName)
         guard SkillFileSystem.kind(of: ssot) == .directory else { return nil }
-        return verifiedHash(at: ssot, key: ssot.standardizedFileURL.path, cache: &ssotVerificationCache)
+        let key = ssot.standardizedFileURL.path
+        let comparingForTidy = ssotVerificationCache[key]?.tidyContentHash != nil
+        return verifiedHash(at: ssot, key: key, cache: &ssotVerificationCache, comparingForTidy: comparingForTidy)
+    }
+
+    /// A legacy receipt may still match a copy whose hidden files or mode
+    /// changed. Keep its projection ownership and show the strict conflict
+    /// without adding it to the independent copies inventory.
+    func managedTidyConflictCount(_ skill: Skill, keepBoth: Set<SkillTidyKeepBoth>) -> Int {
+        let sharedPath = ssotDirectory(for: skill.directory).standardizedFileURL.path
+        guard let sharedHash = ssotVerificationCache[sharedPath]?.tidyContentHash else { return 0 }
+        return skill.apps.count { app, receipt in
+            guard receipt.method == .copy else { return false }
+            let path = engine.destination(for: skill.directory, app: app).standardizedFileURL.path
+            guard let copyHash = copyVerificationCache[path]?.tidyContentHash, copyHash != sharedHash else { return false }
+            let id = SkillTidyItem.ID(app: app, directoryName: skill.directory)
+            return !keepBoth.contains(.init(id: id, copyHash: copyHash, sharedHash: sharedHash))
+        }
     }
 
     /// Records the shared copy's current contents as the known state, clearing
@@ -371,7 +407,8 @@ public actor SkillsService {
         // the cache vouching for a baseline the registry never recorded.
         ssotVerificationCache[directory.standardizedFileURL.path] = DirectoryVerification(
             metadataStamp: stamp,
-            contentHash: hash
+            contentHash: hash,
+            tidyContentHash: nil
         )
         // Transient, so set on the returned value only: the store keeps rows
         // as they would decode from disk.
@@ -600,6 +637,10 @@ public actor SkillsService {
     @discardableResult
     public func uninstall(_ id: SkillID) async throws -> UninstallResult {
         guard let skill = await store.skill(with: id) else { throw SkillError.notInstalled(id) }
+        return try await uninstall(skill)
+    }
+
+    func uninstall(_ skill: Skill) async throws -> UninstallResult {
         if let receipt = skill.linkReceipt {
             return try await unlinkLinkedSkill(skill, receipt: receipt)
         }
@@ -637,7 +678,7 @@ public actor SkillsService {
             )
         }
         try removeFromSSOT(skill.directory)
-        try await store.remove(id: id)
+        try await store.remove(id: skill.id)
         return UninstallResult(backupURL: backupURL, removedByApp: removedByApp)
     }
 
@@ -838,7 +879,7 @@ public actor SkillsService {
         }
     }
 
-    private func makeLocalSkill(directoryName: String) throws -> Skill {
+    func makeLocalSkill(directoryName: String) throws -> Skill {
         let directory = SkillAppCatalog.ssotDirectory(homeDirectory: homeDirectory)
             .appendingPathComponent(directoryName, isDirectory: true)
         let frontmatter = SkillFrontmatterParser.parse(

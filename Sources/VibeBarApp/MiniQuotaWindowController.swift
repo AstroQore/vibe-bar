@@ -161,7 +161,9 @@ final class MiniQuotaWindowController: NSObject, NSWindowDelegate {
                 guard let self, let environment else { return }
                 self.reconcile(settings: settings, environment: environment)
             }
-        quotaCancellable = environment.quotaService.$lastSuccessByAccount
+        let quota = environment.quotaService
+        quotaCancellable = Publishers.Merge(quota.$lastSuccessByAccount.map { _ in () },
+                                            quota.$deviceSyncQuotaRevision.map { _ in () })
             .receive(on: DispatchQueue.main)
             .sink { [weak self, weak environment] _ in
                 guard let self, let environment else { return }
@@ -356,6 +358,8 @@ final class MiniQuotaWindowController: NSObject, NSWindowDelegate {
             return "claude.opus"
         case "weekly_fable":
             return "claude.fable"
+        case "duet_daily", "duet_weekly":
+            return "claude.duet"
         case "weekly_oauth_apps":
             return "claude.oauth"
         case "models" where tool == .cursor:

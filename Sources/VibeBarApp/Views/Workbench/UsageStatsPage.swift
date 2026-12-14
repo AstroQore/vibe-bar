@@ -13,6 +13,8 @@ struct UsageStatsPage: View {
     /// Opens a session on the Sessions page.
     let onOpenSession: (SessionSummary) -> Void
 
+    @EnvironmentObject private var environment: AppEnvironment
+
     var body: some View {
         VStack(spacing: 0) {
             UsageFiltersBar(density: density, model: model)
@@ -42,6 +44,7 @@ struct UsageStatsPage: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear { UsageStallProbe.shared.start() }
+        .onReceive(environment.deviceSync.$devices) { model.setDevices($0) }
     }
 
     @ViewBuilder
