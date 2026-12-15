@@ -1888,6 +1888,8 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// days of conversations, so the folded days have nothing to rebuild
     /// them from.
     static let antigravityFieldsReingestKey = "antigravity_fields_v1"
+    /// Re-read unchanged databases once. Only replace rows for readable sources.
+    static let antigravityStepDateReingestKey = "antigravity_model_step_clock_v1"
     /// Muse Code, Devin and Gemini CLI join source replacement with their
     /// numbers unchanged: dropping their fingerprints makes the next scan
     /// re-ingest each source, and every row the parse still produces
@@ -1945,6 +1947,8 @@ public actor UsageEventLedger: CostUsageEventSink {
                           dropsUnsourcedRows: true, rebuildsRollups: true),
         ReingestMigration(key: antigravityFieldsReingestKey, tool: .antigravity,
                           dropsUnsourcedRows: true, rebuildsRollups: false),
+        ReingestMigration(key: antigravityStepDateReingestKey, tool: .antigravity,
+                          dropsUnsourcedRows: false, rebuildsRollups: false),
         ReingestMigration(key: sourceKeyBackfillKey + ":muse", tool: .muse,
                           dropsUnsourcedRows: false, rebuildsRollups: false),
         ReingestMigration(key: sourceKeyBackfillKey + ":devin", tool: .devin,

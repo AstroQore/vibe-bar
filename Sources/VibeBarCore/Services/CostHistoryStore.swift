@@ -172,7 +172,8 @@ public actor CostHistoryStore {
     /// a request both its chat files and its telemetry log recorded (the
     /// stored days hold the sum of both). Their recent days are
     /// replaced by the first complete scan, as v3 did for Codex.
-    private static let currentHistoryCorrectionVersion = 6
+    /// v7: move reopened AntiGravity desktop requests to their model-step days.
+    private static let currentHistoryCorrectionVersion = 7
 
     /// How far back a pending recent-day replacement reaches, counting
     /// today: the request ledger's detail window, so the cost cards and the
@@ -766,6 +767,13 @@ public actor CostHistoryStore {
             var recent = storage.pendingRecentDayReplacements ?? []
             for tool in [ToolType.codex, .claude, .antigravity, .gemini] where !recent.contains(tool.rawValue) {
                 recent.append(tool.rawValue)
+            }
+            storage.pendingRecentDayReplacements = recent
+        }
+        if applied < 7 {
+            var recent = storage.pendingRecentDayReplacements ?? []
+            if !recent.contains(ToolType.antigravity.rawValue) {
+                recent.append(ToolType.antigravity.rawValue)
             }
             storage.pendingRecentDayReplacements = recent
         }
