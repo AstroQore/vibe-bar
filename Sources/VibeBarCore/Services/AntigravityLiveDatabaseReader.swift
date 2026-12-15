@@ -11,8 +11,9 @@ import AgentSessionKit
 /// checkpointed yet, which is the one being worked in — is invisible to it.
 /// `LiveSQLiteReader` opens the store read-only (a reader that replays the
 /// WAL, never writes it and never checkpoints it), and falls back to a
-/// private snapshot of the file and its journal siblings. The turns are
-/// decoded by the library's own `decodeTurn(blob:baseDate:)`.
+/// private snapshot of the file and its journal siblings. The library decodes token
+/// counters. For turns without an absolute
+/// generation timestamp, a matching model step can supply the request date.
 enum AntigravityLiveDatabaseReader {
     enum ReadError: Error {
         case unreadable
@@ -24,19 +25,80 @@ enum AntigravityLiveDatabaseReader {
             let statement = try LiveSQLiteReader.prepare(handle, "SELECT idx, data FROM gen_metadata ORDER BY idx")
             defer { sqlite3_finalize(statement) }
             var turns: [AntigravitySessionReader.Turn] = []
+            var stepDates: [StepIdentity: Date]?
             while true {
                 let step = sqlite3_step(statement)
                 if step == SQLITE_DONE { break }
                 guard step == SQLITE_ROW else { throw LiveSQLiteReader.ReadError.statement }
-                guard let blob = LiveSQLiteReader.blob(statement, 1), !blob.isEmpty,
-                      let turn = AntigravitySessionReader.decodeTurn(blob: blob, baseDate: baseDate)
-                else { continue }
-                turns.append(turn)
+                guard let blob = LiveSQLiteReader.blob(statement, 1), !blob.isEmpty else { continue }
+                if let absoluteTurn = AntigravitySessionReader.decodeTurn(blob: blob) {
+                    turns.append(absoluteTurn)
+                    continue
+                }
+                if stepDates == nil {
+                    stepDates = try modelStepDates(handle)
+                }
+                // Some desktop builds write a duration in the relative-clock
+                // field. It cannot place a request on the calendar. Match both
+                // identifiers before replacing the date; legacy stores without
+                // a matching model step still use their existing decoder.
+                let bytes = [UInt8](blob)
+                if let outer = lengthDelimited(bytes, field: 1),
+                   let stepID = lengthDelimited(bytes, field: 4),
+                   let usage = lengthDelimited(outer, field: 4),
+                   let modelMessageID = lengthDelimited(usage, field: 7),
+                   let date = stepDates?[StepIdentity(stepID: stepID, modelMessageID: modelMessageID)],
+                   // A matched step supplies a clock even without a trajectory
+                   // start. Discard the decoder's relative date in this case.
+                   let turn = AntigravitySessionReader.decodeTurn(blob: blob, baseDate: date) {
+                    turns.append(AntigravitySessionReader.Turn(
+                        date: date, inputTokens: turn.inputTokens, outputTokens: turn.outputTokens,
+                        cacheReadTokens: turn.cacheReadTokens, cacheCreationTokens: turn.cacheCreationTokens,
+                        reasoningTokens: turn.reasoningTokens, visibleOutputTokens: turn.visibleOutputTokens,
+                        requestId: turn.requestId, model: turn.model, routedModel: turn.routedModel
+                    ))
+                } else if let turn = AntigravitySessionReader.decodeTurn(blob: blob, baseDate: baseDate) {
+                    turns.append(turn)
+                }
             }
             return turns
         }
         guard let turns else { return .failure(.unreadable) }
         return .success(turns)
+    }
+
+    private struct StepIdentity: Hashable {
+        var stepID: [UInt8]
+        var modelMessageID: [UInt8]
+    }
+
+    private static func modelStepDates(_ handle: OpaquePointer) throws -> [StepIdentity: Date] {
+        // Older conversation databases may not have a model-step table.
+        guard let statement = try? LiveSQLiteReader.prepare(handle, "SELECT metadata FROM steps") else { return [:] }
+        defer { sqlite3_finalize(statement) }
+        var dates: [StepIdentity: Date] = [:]
+        var ambiguous: Set<StepIdentity> = []
+        while true {
+            let step = sqlite3_step(statement)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW else { throw LiveSQLiteReader.ReadError.statement }
+            guard let blob = LiveSQLiteReader.blob(statement, 0) else { continue }
+            let metadata = [UInt8](blob)
+            guard let clock = lengthDelimited(metadata, field: 1),
+                  let date = timestamp(clock),
+                  let stepID = lengthDelimited(metadata, field: 12), !stepID.isEmpty,
+                  let model = lengthDelimited(metadata, field: 9),
+                  let messageID = lengthDelimited(model, field: 7), !messageID.isEmpty
+            else { continue }
+            let identity = StepIdentity(stepID: stepID, modelMessageID: messageID)
+            if let previous = dates.updateValue(date, forKey: identity), previous != date {
+                ambiguous.insert(identity)
+            }
+        }
+        for identity in ambiguous {
+            dates.removeValue(forKey: identity)
+        }
+        return dates
     }
 
     /// The conversation's start (`trajectory_metadata_blob.data`, protobuf
@@ -51,10 +113,13 @@ enum AntigravityLiveDatabaseReader {
               let blob = LiveSQLiteReader.blob(statement, 0)
         else { return nil }
         let bytes = [UInt8](blob)
-        guard let time = lengthDelimited(bytes, field: 2),
-              let seconds = varint(time, field: 1), seconds > 0
-        else { return nil }
-        let nanos = varint(time, field: 2) ?? 0
+        return lengthDelimited(bytes, field: 2).flatMap(timestamp)
+    }
+
+    private static func timestamp(_ bytes: [UInt8]) -> Date? {
+        guard let seconds = varint(bytes, field: 1), seconds > 0 else { return nil }
+        let nanos = varint(bytes, field: 2) ?? 0
+        guard nanos < 1_000_000_000 else { return nil }
         return Date(timeIntervalSince1970: TimeInterval(seconds) + TimeInterval(nanos) / 1_000_000_000)
     }
 

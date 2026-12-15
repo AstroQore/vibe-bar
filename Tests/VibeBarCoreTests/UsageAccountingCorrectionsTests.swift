@@ -345,7 +345,7 @@ final class UsageAccountingCorrectionsTests: XCTestCase {
 
     // MARK: - History correction v5
 
-    func testHistoryCorrectionsFiveAndSixQueueAllAffectedScanners() async throws {
+    func testHistoryCorrectionsFiveThroughSevenQueueAllAffectedScanners() async throws {
         let url = home.appendingPathComponent("cost_history.json")
         try #"{"schemaVersion":2,"calculationVersion":\#(CostUsagePricing.calculationVersion),"historyCorrectionVersion":4,"entries":[]}"#
             .write(to: url, atomically: true, encoding: .utf8)
@@ -356,7 +356,7 @@ final class UsageAccountingCorrectionsTests: XCTestCase {
         for tool in ["codex", "claude", "antigravity", "gemini", "grok"] {
             XCTAssertTrue(raw.contains(#""\#(tool)""#), "\(tool) pending: \(raw)")
         }
-        XCTAssertTrue(raw.contains(#""historyCorrectionVersion":6"#), raw)
+        XCTAssertTrue(raw.contains(#""historyCorrectionVersion":7"#), raw)
     }
 
     // MARK: - Review round (#484)

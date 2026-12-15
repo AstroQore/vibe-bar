@@ -3238,7 +3238,9 @@ public enum CostUsageScanner {
     /// parts, so adding them counted every output twice), and field 5 is the
     /// request's own cache read — it falls back to 0 within a conversation —
     /// not a running pool to difference.
-    static let antigravityDBParserVersion = 4
+    /// v6 prefers the matched request step's wall time over a desktop
+    /// generation duration previously interpreted as a conversation offset.
+    static let antigravityDBParserVersion = 6
 
     private static func scanAntigravity(
         homeDirectory: String,
@@ -3257,6 +3259,10 @@ public enum CostUsageScanner {
             homeDirectory: homeDirectory, tool: .antigravity, retentionDays: retentionDays
         )
         let cutoff = retentionCutoff(now: now, retentionDays: retentionDays)
+        let historyStart = Calendar.current.date(
+            byAdding: .day, value: 1 - CostHistoryStore.recentDayReplacementDays,
+            to: Calendar.current.startOfDay(for: now)
+        ) ?? now
         let shouldReparseDatabases =
             cache.antigravityDBParserVersion != antigravityDBParserVersion
         // Resolve placeholder model ids (e.g. MODEL_PLACEHOLDER_M132) to
@@ -3296,6 +3302,14 @@ public enum CostUsageScanner {
                 // A turn lands in the conversation's `-wal` long before a
                 // checkpoint touches the main file.
                 let (mtime, size) = sqliteDatabaseFingerprint(dbFile)
+                // An unused CLI database can stay empty indefinitely. It
+                // has no turns to migrate. Never treat a truncated source
+                // with known events or a live WAL as an empty placeholder.
+                if size == 0, mtime != .distantPast,
+                   cache.lastKnownEvents(for: dbFile.path)?.isEmpty != false,
+                   !FileManager.default.fileExists(atPath: dbFile.path + "-wal") {
+                    continue
+                }
                 let cached = cache.reusable(for: dbFile.path, mtime: mtime, size: size)
                 if let cached, !shouldReparseDatabases {
                     let retained = retainedEvents(cached, cutoff: cutoff)
@@ -3306,7 +3320,7 @@ public enum CostUsageScanner {
                         retained, labels: labels, pricing: pricing,
                         into: &aggregator, collecting: eventSink != nil
                     )
-                    coverage.record(eventDates: priced.lazy.map(\.event.date), lastWrite: mtime)
+                    coverage.record(eventDates: retained.lazy.map(\.date), lastWrite: mtime)
                     await emit(eventSink, tool: .antigravity, file: dbFile, mtime: mtime, size: size, events: priced,
                                retainedSince: cutoff)
                     if !cached.isEmpty { handledByDB = true }
@@ -3314,13 +3328,30 @@ public enum CostUsageScanner {
                 }
                 let readResult = AntigravityLiveDatabaseReader.readTurns(at: dbFile)
                 if case let .success(turns) = readResult, !turns.isEmpty {
-                    let parsed = antigravityEvents(fromDB: turns, sessionId: cascade.id, cutoff: cutoff)
+                    // Keep already folded requests on their original days. We
+                    // cannot subtract a single request from a historical rollup.
+                    // A new request in the same old conversation has a new ID.
+                    let previous = cache.lastKnownEvents(for: dbFile.path) ?? []
+                    var frozen: [String: Date] = [:]
+                    for event in previous where event.date < historyStart {
+                        if let id = event.messageId { frozen[id] = event.date }
+                    }
+                    let parsed = antigravityEvents(
+                        fromDB: turns, sessionId: cascade.id, cutoff: cutoff, frozenDates: frozen
+                    )
+                    // A moved request can leave its old day entirely empty.
+                    // Cover that day even when no corrected event starts there.
+                    if shouldReparseDatabases {
+                        for event in previous where event.date >= historyStart {
+                            coverage.record(start: event.date, lastWrite: event.date)
+                        }
+                    }
                     cache.store(parsed, for: dbFile.path, mtime: mtime, size: size)
                     let priced = aggregateAntigravity(
                         parsed, labels: labels, pricing: pricing,
                         into: &aggregator, collecting: eventSink != nil
                     )
-                    coverage.record(eventDates: priced.lazy.map(\.event.date), lastWrite: mtime)
+                    coverage.record(eventDates: parsed.lazy.map(\.date), lastWrite: mtime)
                     await emit(eventSink, tool: .antigravity, file: dbFile, mtime: mtime, size: size, events: priced,
                                retainedSince: cutoff)
                     handledByDB = true
@@ -3530,7 +3561,8 @@ public enum CostUsageScanner {
     private static func antigravityEvents(
         fromDB turns: [AntigravitySessionReader.Turn],
         sessionId: String,
-        cutoff: Date?
+        cutoff: Date?,
+        frozenDates: [String: Date]
     ) -> [CostUsageScanCache.ParsedEvent] {
         var parsed: [CostUsageScanCache.ParsedEvent] = []
         parsed.reserveCapacity(turns.count)
@@ -3543,7 +3575,7 @@ public enum CostUsageScanner {
             let fallback = normalizedNonEmpty(turn.routedModel)
                 .flatMap { $0 == model ? nil : $0 }
             let event = CostUsageScanCache.ParsedEvent(
-                date: turn.date,
+                date: turn.requestId.flatMap { frozenDates[$0] } ?? turn.date,
                 model: model,
                 modelFallback: fallback,
                 input: input,

@@ -123,6 +123,74 @@ final class AntigravityCostScannerTests: XCTestCase {
         }
     }
 
+    func testDesktopRequestUsesMatchingStepDateAndPreservesOtherTimestamps() throws {
+        let folder = try makeTempHome()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("conversation.db")
+        let base: UInt64 = 1_796_100_000
+        let expected = base + 86_400
+        let relativeClock = encodeLengthDelimited(10, encodeVarintField(1, 2_000))
+        let usage = encodeVarintField(2, 11)
+            + encodeVarintField(3, 7)
+            + encodeString(7, "model-message")
+            + encodeString(11, "response")
+        let outer = encodeLengthDelimited(4, usage) + encodeLengthDelimited(9, relativeClock)
+        let first = Data(encodeLengthDelimited(1, outer) + encodeString(4, "model-step"))
+        let unmatched = Data(encodeLengthDelimited(1, outer) + encodeString(4, "different-step"))
+        let absolute = encodeTurnBlob(
+            seconds: base + 100, input: 5, output: 2, cumulativeCache: 0
+        )
+        try writeAntigravityDB(at: url, turns: [
+            TurnSpec(idx: 1, blob: first),
+            TurnSpec(idx: 2, blob: unmatched),
+            TurnSpec(idx: 3, blob: absolute)
+        ])
+
+        do {
+            var db: OpaquePointer?
+            XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
+            defer { sqlite3_close(db) }
+            let schema = """
+                CREATE TABLE steps(metadata BLOB);
+                CREATE TABLE trajectory_metadata_blob(id INTEGER PRIMARY KEY, data BLOB);
+                """
+            XCTAssertEqual(sqlite3_exec(db, schema, nil, nil, nil), SQLITE_OK)
+            let metadata = encodeLengthDelimited(1, encodeVarintField(1, expected))
+                + encodeString(12, "model-step")
+                + encodeLengthDelimited(9, encodeString(7, "model-message"))
+            let unrelated = encodeLengthDelimited(1, encodeVarintField(1, base))
+                + encodeString(12, "model-step")
+                + encodeLengthDelimited(9, encodeString(7, "different-message"))
+            let start = encodeLengthDelimited(2, encodeVarintField(1, base))
+            let rows = [
+                ("INSERT INTO steps VALUES (?)", metadata),
+                ("INSERT INTO steps VALUES (?)", unrelated),
+                ("INSERT INTO trajectory_metadata_blob VALUES (1, ?)", start)
+            ]
+            for (query, bytes) in rows {
+                var statement: OpaquePointer?
+                XCTAssertEqual(sqlite3_prepare_v2(db, query, -1, &statement, nil), SQLITE_OK)
+                defer { sqlite3_finalize(statement) }
+                bytes.withUnsafeBytes {
+                    _ = sqlite3_bind_blob(statement, 1, $0.baseAddress, Int32($0.count),
+                                          unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+                }
+                XCTAssertEqual(sqlite3_step(statement), SQLITE_DONE)
+            }
+        }
+
+        let turns = try AntigravityLiveDatabaseReader.readTurns(at: url).get()
+        XCTAssertEqual(turns.map { UInt64($0.date.timeIntervalSince1970) }, [expected, base + 2, base + 100])
+        XCTAssertEqual(turns.map(\.inputTokens), [11, 11, 5])
+
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_exec(db, "DROP TABLE trajectory_metadata_blob", nil, nil, nil), SQLITE_OK)
+        let withoutStart = try AntigravityLiveDatabaseReader.readTurns(at: url).get()
+        XCTAssertEqual(withoutStart.map { UInt64($0.date.timeIntervalSince1970) }, [expected, base + 100])
+    }
+
     private func makeTempHome() throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("VibeBarAntigravityScannerTests-\(UUID().uuidString)",
@@ -234,6 +302,62 @@ final class AntigravityCostScannerTests: XCTestCase {
     }
 
     // MARK: - End-to-end scanner tests
+
+    func testMigrationCoversVacatedDayAndLeavesFoldedRequestInPlace() async throws {
+        let home = try makeTempHome()
+        defer { cleanup(home) }
+        let directory = home.appendingPathComponent(".gemini/antigravity/conversations")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let db = directory.appendingPathComponent("reopened.db")
+        let now = Date(timeIntervalSince1970: 1_779_434_500)
+        let old = now.addingTimeInterval(-40 * 86_400)
+        let yesterday = now.addingTimeInterval(-86_400)
+        try writeAntigravityDB(at: db, turns: ["folded", "recent", "new"].enumerated().map { index, id in
+            TurnSpec(idx: index, blob: encodeTurnBlob(
+                seconds: UInt64(now.timeIntervalSince1970), input: 12, output: 3,
+                cumulativeCache: 0, requestId: id
+            ))
+        })
+        try Data().write(to: directory.appendingPathComponent("unused.db"))
+        var cache = CostUsageScanCache(antigravityDBParserVersion: 4)
+        let previous = [("folded", old), ("recent", yesterday)].map { id, date in
+            CostUsageScanCache.ParsedEvent(
+                date: date, model: "gemini", input: 12, output: 3, cache: 0,
+                sessionId: "reopened", messageId: id
+            )
+        }
+        let path = try XCTUnwrap(FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: nil
+        ).first { $0.lastPathComponent == db.lastPathComponent }).path
+        cache.store(previous, for: path, mtime: now, size: 1)
+        cache.save(homeDirectory: home.path, tool: .antigravity)
+        let historyURL = home.appendingPathComponent("cost_history.json")
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        let seed = """
+        {"schemaVersion":2,"calculationVersion":\(CostUsagePricing.calculationVersion),"historyCorrectionVersion":6,
+         "entries":[{"tool":"antigravity","date":"\(formatter.string(from: yesterday))","costUSD":1,"totalTokens":15}]}
+        """
+        try seed.write(to: historyURL, atomically: true, encoding: .utf8)
+        let store = CostHistoryStore(fileURL: historyURL)
+        let initial = await store.history(for: .antigravity, days: 2, now: now)
+        XCTAssertEqual(initial.days.map(\.totalTokens), [15, 0])
+        for pass in 1...2 {
+            let result = await CostUsageScanner.scan(tool: .antigravity, homeDirectory: home.path, now: now)
+            let snapshot = try XCTUnwrap(result)
+            XCTAssertEqual(snapshot.todayTokens, 30)
+            XCTAssertEqual(snapshot.allTimeTokens, 45)
+            _ = await store.mergeAndAugment(snapshot, retentionDays: 0)
+            let history = await store.history(for: .antigravity, days: 2, now: now)
+            XCTAssertEqual(history.days.map(\.totalTokens), [0, 30])
+            let coverage = try XCTUnwrap(snapshot.scanCoverage)
+            XCTAssertTrue(coverage.isComplete)
+            if pass == 1 {
+                XCTAssertTrue(coverage.coveredDays.contains(Calendar.current.startOfDay(for: yesterday)))
+            }
+        }
+    }
 
     func testSingleConversationFlowsThroughScanner() async throws {
         let home = try makeTempHome()
