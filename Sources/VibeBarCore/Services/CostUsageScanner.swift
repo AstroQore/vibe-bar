@@ -30,11 +30,12 @@ public enum CostUsageScanner {
         homeDirectory: String = RealHomeDirectory.path,
         now: Date = Date(),
         retentionDays: Int? = nil,
-        eventSink: (any CostUsageEventSink)? = nil
+        eventSink: (any CostUsageEventSink)? = nil,
+        historyStore: CostHistoryStore? = nil
     ) async -> CostSnapshot? {
         let snapshot = await scanTool(
             tool: tool, homeDirectory: homeDirectory, now: now,
-            retentionDays: retentionDays, eventSink: eventSink
+            retentionDays: retentionDays, eventSink: eventSink, historyStore: historyStore
         )
         // The one completeness fact (`CostSnapshot.scanCoverage`) reaches the
         // ledger as well as the cost history: a rollup rebuild and a history
@@ -51,7 +52,7 @@ public enum CostUsageScanner {
         homeDirectory: String,
         now: Date,
         retentionDays: Int?,
-        eventSink: (any CostUsageEventSink)?
+        eventSink: (any CostUsageEventSink)?, historyStore: CostHistoryStore?
     ) async -> CostSnapshot? {
         // One pricing snapshot for the whole pass — see `CostPricingContext`.
         let pricing = CostPricingContext()
@@ -65,7 +66,7 @@ public enum CostUsageScanner {
         case .grok:
             return await scanGrok(homeDirectory: homeDirectory, now: now, retentionDays: retentionDays, pricing: pricing, eventSink: eventSink)
         case .antigravity:
-            return await scanAntigravity(homeDirectory: homeDirectory, now: now, retentionDays: retentionDays, pricing: pricing, eventSink: eventSink)
+            return await scanAntigravity(homeDirectory: homeDirectory, now: now, retentionDays: retentionDays, pricing: pricing, eventSink: eventSink, historyStore: historyStore)
         case .muse:
             return await scanMuse(homeDirectory: homeDirectory, now: now, retentionDays: retentionDays, pricing: pricing, eventSink: eventSink)
         case .devin:
@@ -3247,7 +3248,7 @@ public enum CostUsageScanner {
         now: Date,
         retentionDays: Int?,
         pricing: CostPricingContext,
-        eventSink: (any CostUsageEventSink)? = nil
+        eventSink: (any CostUsageEventSink)? = nil, historyStore: CostHistoryStore?
     ) async -> CostSnapshot {
         let roots = antigravityConversationDirs.map {
             URL(fileURLWithPath: homeDirectory).appendingPathComponent($0)
@@ -3316,7 +3317,7 @@ public enum CostUsageScanner {
                 canReclock = false
             }
         }
-        var movedUsage: [DailyCostPoint] = []
+        var movedUsage: [String: [DailyCostPoint]] = [:]
         for cascade in cascades {
             if Task.isCancelled {
                 CostUsageScanCacheStore.shared.checkin(
@@ -3366,7 +3367,7 @@ public enum CostUsageScanner {
                         retained, labels: labels, pricing: pricing,
                         into: &aggregator, collecting: eventSink != nil
                     )
-                    movedUsage.append(contentsOf: moved)
+                    if !moved.isEmpty { movedUsage[sourceKey] = moved }
                     coverage.record(eventDates: retained.lazy.map(\.date), lastWrite: mtime)
                     await emit(eventSink, tool: .antigravity, file: dbFile, mtime: mtime, size: size, events: priced,
                                retainedSince: cutoff)
@@ -3405,9 +3406,18 @@ public enum CostUsageScanner {
                         moved = displacedUsage(previous: previous, current: parsed,
                                                since: historyStart, now: now, labels: labels, pricing: pricing)
                     }
+                    // Journal the original dates before replacing either the
+                    // ledger rows or the rebuildable projection.
+                    if !moved.isEmpty, let historyStore,
+                       !(await historyStore.stageStepMoves(moved, source: sourceKey)) {
+                        allDatabasesRead = false
+                        completedRequiredDatabaseReparses = false
+                        handledByDB = true
+                        continue
+                    }
                     cache.store(parsed, for: dbFile.path, mtime: mtime, size: size)
                     if !moved.isEmpty { cache.entries[sourceKey]?.movedUsage = moved }
-                    movedUsage.append(contentsOf: moved)
+                    if !moved.isEmpty { movedUsage[sourceKey] = moved }
                     let priced = aggregateAntigravity(
                         parsed, labels: labels, pricing: pricing,
                         into: &aggregator, collecting: eventSink != nil
@@ -3541,14 +3551,11 @@ public enum CostUsageScanner {
             cache, homeDirectory: homeDirectory, tool: .antigravity, retentionDays: retentionDays
         )
         var snapshot = aggregator.snapshot(jsonlFilesFound: fileCount)
-        for point in movedUsage where point.date >= historyStart {
+        for point in movedUsage.values.joined() where point.date >= historyStart {
             coverage.record(start: point.date, lastWrite: point.date)
         }
         snapshot.scanCoverage = coverage.coverage(isComplete: allDatabasesRead)
-        snapshot.scanCoverage?.movedUsage = Dictionary(grouping: movedUsage, by: \.date).map { date, moves in
-            DailyCostPoint(date: date, costUSD: moves.reduce(0) { $0 + $1.costUSD },
-                           totalTokens: moves.reduce(0) { $0 + $1.totalTokens })
-        }
+        snapshot.scanCoverage?.stepMoves = movedUsage
         return snapshot
     }
 

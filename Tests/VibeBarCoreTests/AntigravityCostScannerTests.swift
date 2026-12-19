@@ -550,8 +550,37 @@ final class AntigravityCostScannerTests: XCTestCase {
         try await checkMigration(includeFolded: false, rotated: 10, version: 4, cold: true)
     }
 
+    func testInterruptedV6RepairSurvivesCacheLossAndRestart() async throws {
+        try await checkMigration(includeFolded: false, rotated: 10, cold: true, restart: true)
+    }
+
+    func testOfflineSiblingDoesNotSuppressHealthyUsageDuringUpgrade() async throws {
+        let home = try makeTempHome()
+        defer { cleanup(home); CostUsageScanner.antigravityTurnFetcherForTesting = nil }
+        let root = home.appendingPathComponent(".gemini/antigravity/conversations")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try Data([1]).write(to: root.appendingPathComponent("offline.pb"))
+        CostUsageScanner.antigravityTurnFetcherForTesting = { _ in nil }
+        let now = Date()
+        try writeAntigravityDB(at: root.appendingPathComponent("healthy.db"), turns: [
+            TurnSpec(idx: 1, blob: encodeTurnBlob(seconds: UInt64(now.timeIntervalSince1970),
+                input: 11, output: 4, cumulativeCache: 0))
+        ])
+        let url = home.appendingPathComponent("cost_history.json")
+        let seed = """
+        {"schemaVersion":2,"calculationVersion":\(CostUsagePricing.calculationVersion),"historyCorrectionVersion":6,"entries":[]}
+        """
+        try seed.write(to: url, atomically: true, encoding: .utf8)
+        let store = CostHistoryStore(fileURL: url)
+        let result = await CostUsageScanner.scan(tool: .antigravity, homeDirectory: home.path, now: now)
+        let snapshot = try XCTUnwrap(result)
+        XCTAssertEqual(snapshot.scanCoverage?.isComplete, false)
+        let merged = await store.mergeAndAugment(snapshot, retentionDays: 0)
+        XCTAssertEqual(merged.todayTokens, 15)
+    }
+
     private func checkMigration(includeFolded: Bool, rotated: Int = 0, destination: Int = 0,
-                                version: Int = 6, cold: Bool = false) async throws {
+                                version: Int = 6, cold: Bool = false, restart: Bool = false) async throws {
         defer { CostUsageScanner.antigravityTurnFetcherForTesting = nil }
         let home = try makeTempHome()
         defer { cleanup(home) }
@@ -603,19 +632,24 @@ final class AntigravityCostScannerTests: XCTestCase {
                     {"tool":"antigravity","date":"\(formatter.string(from: yesterday))","costUSD":1,"totalTokens":\(15 + rotated + retained)}]}
         """
         try seed.write(to: historyURL, atomically: true, encoding: .utf8)
-        let store = CostHistoryStore(fileURL: historyURL)
+        var store = CostHistoryStore(fileURL: historyURL)
         let initial = await store.history(for: .antigravity, days: 2, now: now)
         XCTAssertEqual(initial.days.map(\.totalTokens), [15 + rotated + retained, destination])
         if !includeFolded {
             try Data([1]).write(to: directory.appendingPathComponent("offline.pb"))
             CostUsageScanner.antigravityTurnFetcherForTesting = { _ in nil }
-            let partial = await CostUsageScanner.scan(tool: .antigravity, homeDirectory: home.path, now: now, eventSink: ledger)
+            let partial = await CostUsageScanner.scan(tool: .antigravity, homeDirectory: home.path, now: now, eventSink: ledger, historyStore: store)
             XCTAssertEqual(partial?.scanCoverage?.isComplete, false)
-            _ = await store.mergeAndAugment(try XCTUnwrap(partial), retentionDays: 0)
+            if restart {
+                CostUsageScanCache.eraseAll(homeDirectory: home.path)
+                store = CostHistoryStore(fileURL: historyURL)
+            } else {
+                _ = await store.mergeAndAugment(try XCTUnwrap(partial), retentionDays: 0)
+            }
             CostUsageScanner.antigravityTurnFetcherForTesting = { _ in [] }
         }
         for pass in 1...2 {
-            let result = await CostUsageScanner.scan(tool: .antigravity, homeDirectory: home.path, now: now, eventSink: ledger)
+            let result = await CostUsageScanner.scan(tool: .antigravity, homeDirectory: home.path, now: now, eventSink: ledger, historyStore: store)
             let snapshot = try XCTUnwrap(result)
             XCTAssertEqual(snapshot.todayTokens, 30)
             XCTAssertEqual(snapshot.allTimeTokens, includeFolded ? 45 : 30 + retained)

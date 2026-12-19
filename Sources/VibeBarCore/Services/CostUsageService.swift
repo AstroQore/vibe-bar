@@ -476,7 +476,7 @@ public final class CostUsageService: ObservableObject {
                     homeDirectory: home,
                     now: now,
                     retentionDays: retentionDays,
-                    eventSink: sink
+                    eventSink: sink, historyStore: .shared
                 )
             }
             let scanned: CostSnapshot?

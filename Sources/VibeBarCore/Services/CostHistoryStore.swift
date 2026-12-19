@@ -72,6 +72,7 @@ public actor CostHistoryStore {
         // nil once v7 is consumed. False means v7 overlaps an older
         // replacement, which still applies on days without any moves.
         var pendingStepDateRepair: Bool? = nil
+        var pendingStepMoves: [String: [DailyCostPoint]]? = nil
         /// Tools whose whole retained history the next complete scan must
         /// replace — see `applyHistoryCorrectionsIfNeeded` (v4) and
         /// `mergeAndAugment`. `nil` when nothing is pending.
@@ -96,7 +97,7 @@ public actor CostHistoryStore {
 
         private enum CodingKeys: String, CodingKey {
             case schemaVersion, calculationVersion, historyCorrectionVersion, pendingRecentDayReplacements
-            case pendingFullHistoryReplacements, pendingStepDateRepair, entries
+            case pendingFullHistoryReplacements, pendingStepDateRepair, pendingStepMoves, entries
         }
 
         init(from decoder: Decoder) throws {
@@ -104,6 +105,7 @@ public actor CostHistoryStore {
             self.schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
             self.calculationVersion = try c.decodeIfPresent(Int.self, forKey: .calculationVersion)
             self.historyCorrectionVersion = try c.decodeIfPresent(Int.self, forKey: .historyCorrectionVersion)
+            self.pendingStepMoves = try c.decodeIfPresent([String: [DailyCostPoint]].self, forKey: .pendingStepMoves)
             self.pendingStepDateRepair = try c.decodeIfPresent(Bool.self, forKey: .pendingStepDateRepair)
             self.pendingRecentDayReplacements = try c.decodeIfPresent(
                 [String].self, forKey: .pendingRecentDayReplacements
@@ -262,7 +264,10 @@ public actor CostHistoryStore {
         if let replacement {
             // Cleared in the same write as the replacement it stands for. A
             // whole-history replacement covers the recent days too.
-            if tool == .antigravity { storage.pendingStepDateRepair = nil }
+            if tool == .antigravity {
+                storage.pendingStepDateRepair = nil
+                storage.pendingStepMoves = nil
+            }
             storage.pendingRecentDayReplacements?.removeAll { $0 == tool.rawValue }
             if storage.pendingRecentDayReplacements?.isEmpty == true {
                 storage.pendingRecentDayReplacements = nil
@@ -337,7 +342,7 @@ public actor CostHistoryStore {
             }
         }
         prune(&storage, retentionDays: retentionDays)
-        save(storage)
+        save(storage, immediately: replacement?.movedUsage != nil)
     }
 
     /// Merge a CostSnapshot's daily history with stored data and return a fresh
@@ -360,12 +365,28 @@ public actor CostHistoryStore {
         var replacement: DayReplacement?
         let storage = load()
         let toolKey = snapshot.tool.rawValue
-        // Do not max-merge a destination before the matching debit and
-        // credit can be committed together. Replay from the per-file cache.
         let dateRepair = snapshot.tool == .antigravity && storage.pendingStepDateRepair != nil
             && storage.pendingRecentDayReplacements?.contains(toolKey) == true
-            && snapshot.scanCoverage?.movedUsage != nil
-        if dateRepair, snapshot.scanCoverage?.isComplete == false {
+        var receipts = storage.pendingStepMoves ?? [:]
+        if dateRepair, let incoming = snapshot.scanCoverage?.stepMoves {
+            receipts.merge(incoming) { saved, _ in saved }
+        }
+        let totals = Dictionary(grouping: receipts.values.joined(), by: \.date).map { date, moves in
+            DailyCostPoint(date: date, costUSD: moves.reduce(0) { $0 + $1.costUSD },
+                           totalTokens: moves.reduce(0) { $0 + $1.totalTokens })
+        }
+        if dateRepair, snapshot.scanCoverage?.isComplete != true, !totals.isEmpty {
+            // Defer only days with an outstanding transfer. Every other
+            // day can still advance while a different source is offline.
+            if storage.pendingStepMoves != receipts {
+                var staged = storage
+                staged.pendingStepMoves = receipts
+                save(staged, immediately: true)
+            }
+            let affected = Set(totals.map { dateFormatter.string(from: $0.date) })
+            mergeSeries(snapshot.dailyHistory.filter { !affected.contains(dateFormatter.string(from: $0.date)) },
+                        tool: snapshot.tool, retentionDays: retentionDays,
+                        dailyModels: snapshot.dailyModelBreakdown, replacement: nil)
             return augmentedSnapshot(snapshot, retentionDays: retentionDays)
         }
         if let coverage = snapshot.scanCoverage, coverage.isComplete {
@@ -381,7 +402,7 @@ public actor CostHistoryStore {
                     fromKey: dateFormatter.string(from: start),
                     coveredKeys: coveredKeys,
                     wholeHistory: false,
-                    movedUsage: dateRepair ? coverage.movedUsage : nil,
+                    movedUsage: dateRepair ? totals : nil,
                     repairOtherDays: storage.pendingStepDateRepair == false
                 )
             }
@@ -817,10 +838,27 @@ public actor CostHistoryStore {
         return true
     }
 
-    private func save(_ storage: Storage) {
+    /// A crash after ledger ingest must not erase the only remaining
+    /// evidence of the original day. Keep the first receipt per source.
+    func stageStepMoves(_ moves: [DailyCostPoint], source: String) -> Bool {
+        var storage = load()
+        guard storage.pendingStepDateRepair != nil, !moves.isEmpty,
+              storage.pendingStepMoves?[source] == nil else { return true }
+        if storage.pendingStepMoves == nil { storage.pendingStepMoves = [:] }
+        storage.pendingStepMoves?[source] = moves
+        guard persist(storage) else { return false }
+        cachedStorage = storage
+        pendingStorage = nil
+        pendingFlushTask?.cancel()
+        pendingFlushTask = nil
+        lastSavedAt = Date()
+        return true
+    }
+
+    private func save(_ storage: Storage, immediately: Bool = false) {
         cachedStorage = storage
         let now = Date()
-        if let last = lastSavedAt, now.timeIntervalSince(last) < Self.saveThrottleInterval {
+        if !immediately, let last = lastSavedAt, now.timeIntervalSince(last) < Self.saveThrottleInterval {
             // Inside the throttle window: defer the write. The pending flush
             // task wakes after the remaining delay and persists the latest
             // value, coalescing any further writes that arrive in between.
@@ -835,13 +873,16 @@ public actor CostHistoryStore {
         lastSavedAt = now
     }
 
-    private func persist(_ storage: Storage) {
-        guard !isFileUnreadable else { return }
-        guard let data = try? JSONEncoder().encode(storage) else { return }
+    @discardableResult
+    private func persist(_ storage: Storage) -> Bool {
+        guard !isFileUnreadable else { return false }
+        guard let data = try? JSONEncoder().encode(storage) else { return false }
         do {
             try stateFile.write(data) { (try? JSONDecoder().decode(Storage.self, from: $0)) != nil }
+            return true
         } catch {
             SafeLog.warn("Saving cost history failed: \(SafeLog.sanitize(error.localizedDescription))")
+            return false
         }
     }
 
