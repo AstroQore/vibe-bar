@@ -391,7 +391,8 @@ public actor CostHistoryStore {
         if dateRepair, let incoming = snapshot.scanCoverage?.stepMoves {
             for (source, latest) in incoming {
                 if let saved = receipts[source] {
-                    receipts[source] = saved.advancing(with: latest.observed)
+                    receipts[source] = snapshot.scanCoverage?.returningMoves.contains(source) == true
+                        ? latest : saved.advancing(with: latest.observed)
                 } else if snapshot.scanCoverage?.returningMoves.isEmpty != false
                             || snapshot.scanCoverage?.returningMoves.contains(source) == true {
                     receipts[source] = latest
@@ -883,7 +884,7 @@ public actor CostHistoryStore {
         }
         guard storage.pendingStepDateRepair != nil else { return true }
         let saved = storage.pendingStepMoves?[source]
-        let moves = saved?.advancing(with: receipt.observed) ?? receipt
+        let moves = returning ? receipt : (saved?.advancing(with: receipt.observed) ?? receipt)
         guard moves != saved else { return true }
         if storage.pendingStepMoves == nil { storage.pendingStepMoves = [:] }
         storage.pendingStepMoves?[source] = moves

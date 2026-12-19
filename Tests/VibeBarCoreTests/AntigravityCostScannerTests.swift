@@ -312,6 +312,19 @@ final class AntigravityCostScannerTests: XCTestCase {
         XCTAssertEqual(matches.first?.hash, AntigravityFoldHistory.key(source, "first"))
     }
 
+    func testMultipleLegacyTurnsShareTheOldDoubledOutput() throws {
+        let date = Date(timeIntervalSince1970: 1_796_100_000)
+        let candidates = try ["one", "two"].map { id in
+            let turn = try XCTUnwrap(AntigravitySessionReader.decodeTurn(blob: encodeTurnBlob(
+                seconds: 1_796_100_000, input: 12, output: 3, cumulativeCache: 0, requestId: id
+            )))
+            return AntigravityFoldHistory.Candidate(file: "db", session: "c", turn: turn, step: date)
+        }
+        var history = AntigravityFoldHistory(source: "c")
+        history.legacyDays[Calendar.current.startOfDay(for: date)] = .init(requests: 2, input: 24, output: 12, cache: 0)
+        XCTAssertEqual(history.recover(candidates).count, 2)
+    }
+
     func testLaterBatchReleasesEarlierProvisionalClaim() async throws {
         let (ledger, home) = try UsageLedgerFixtures.makeLedger("LegacyOrder")
         defer { cleanup(home) }
@@ -623,12 +636,16 @@ final class AntigravityCostScannerTests: XCTestCase {
         try await checkMigration(includeFolded: false, late: true)
     }
 
+    func testTwoLateStepsInOneSourceAcrossIncompleteScans() async throws {
+        try await checkMigration(includeFolded: false, stationary: true, late: true, secondMove: true)
+    }
+
     private func checkMigration(includeFolded: Bool, rotated: Int = 0, destination: Int = 0,
                                 version: Int = 6, cold: Bool = false, restart: Bool = false,
                                 delayed: Bool = false, unrelated: Bool = false,
                                 disappear: Bool = false, grow: Bool = false,
                                 doubled: Bool = false, missing: Bool = false, truncated: Bool = false,
-                                failWrite: Bool = false, stationary: Bool = false, late: Bool = false) async throws {
+                                failWrite: Bool = false, stationary: Bool = false, late: Bool = false, secondMove: Bool = false) async throws {
         defer { CostUsageScanner.antigravityTurnFetcherForTesting = nil }
         let home = try makeTempHome()
         defer { cleanup(home) }
@@ -672,14 +689,14 @@ final class AntigravityCostScannerTests: XCTestCase {
             ledger = nil
             var prior = includeFolded ? previous : Array(previous.suffix(1))
             if stationary {
-                prior.append(.init(date: yesterday, model: "gemini", input: 12, output: 6,
+                prior.append(.init(date: yesterday, model: "gemini", input: 12, output: doubled ? 6 : 3,
                                    cache: 0, sessionId: "reopened", messageId: "same-day"))
             }
             cache.store(prior, for: path, mtime: now, size: 1)
             cache.save(homeDirectory: home.path, tool: .antigravity)
         }
         let retained = cold ? 3 : (stationary ? 15 : 0)
-        let priorDay = (doubled ? 18 : 15) + rotated + (stationary ? 18 : retained)
+        let priorDay = (doubled ? 18 : 15) + rotated + (stationary && doubled ? 18 : retained)
         let historyURL = home.appendingPathComponent("cost_history.json")
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -748,6 +765,14 @@ final class AntigravityCostScannerTests: XCTestCase {
             }
             CostUsageScanner.antigravityTurnFetcherForTesting = { _ in [] }
         }
+        if secondMove {
+            try FileManager.default.removeItem(at: db)
+            try writeAntigravityDB(at: db, turns: ["recent", "new", "same-day"].enumerated().map { index, id in
+                TurnSpec(idx: index, blob: encodeTurnBlob(seconds: UInt64(now.timeIntervalSince1970),
+                    input: 12, output: 3, cumulativeCache: 0, requestId: id))
+            })
+            try FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: db.path)
+        }
         if disappear || grow { try FileManager.default.removeItem(at: db) }
         if grow {
             try writeAntigravityDB(at: db, turns: ["recent", "new", "appended"].enumerated().map { index, id in
@@ -755,16 +780,17 @@ final class AntigravityCostScannerTests: XCTestCase {
                     input: 12, output: 3, cumulativeCache: 0, requestId: id))
             })
         }
-        let target = grow ? 45 : 30
+        let target = grow || secondMove ? 45 : 30
+        let remaining = secondMove ? 0 : retained
         let retry = delayed ? Calendar.current.date(byAdding: .day, value: 30, to: now)! : now
         for pass in 1...2 {
             let result = await CostUsageScanner.scan(tool: .antigravity, homeDirectory: home.path, now: retry, eventSink: ledger, historyStore: store)
             let snapshot = try XCTUnwrap(result)
             XCTAssertEqual(snapshot.todayTokens, delayed || disappear ? 0 : target)
-            XCTAssertEqual(snapshot.allTimeTokens, disappear ? 0 : (includeFolded || unrelated ? 45 : target + retained))
+            XCTAssertEqual(snapshot.allTimeTokens, disappear ? 0 : (includeFolded || unrelated ? 45 : target + remaining))
             _ = await store.mergeAndAugment(snapshot, retentionDays: 0)
             let history = await store.history(for: .antigravity, days: 2, now: now)
-            XCTAssertEqual(history.days.map(\.totalTokens), [rotated + retained, target + destination])
+            XCTAssertEqual(history.days.map(\.totalTokens), [rotated + remaining, target + destination])
             let coverage = try XCTUnwrap(snapshot.scanCoverage)
             XCTAssertTrue(coverage.isComplete)
             if pass == 1 && !delayed && !disappear {

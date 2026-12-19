@@ -698,6 +698,29 @@ struct StepDateReceipt: Codable, Equatable, Sendable {
     var moves: [DailyCostPoint]
     var observed: [DailyCostPoint]
 
+    /// For an already affected day, the original amount is always
+    /// moves + observed. Rebase against that fixed amount if another
+    /// request changes date, even if a retry reports the same move twice.
+    func recording(_ changes: [DailyCostPoint], totals: [DailyCostPoint]) -> Self {
+        var next = self
+        for change in changes {
+            guard let live = totals.first(where: { $0.date == change.date }) else { continue }
+            if let i = next.observed.firstIndex(where: { $0.date == change.date }),
+               let j = next.moves.firstIndex(where: { $0.date == change.date }) {
+                let old = next.observed[i]
+                let move = next.moves[j]
+                next.moves[j] = DailyCostPoint(date: change.date,
+                    costUSD: move.costUSD + (old.costUSD - live.costUSD),
+                    totalTokens: move.totalTokens + (old.totalTokens - live.totalTokens))
+                next.observed[i] = live
+            } else {
+                next.moves.append(change)
+                next.observed.append(live)
+            }
+        }
+        return next.advancing(with: totals)
+    }
+
     func advancing(with totals: [DailyCostPoint]) -> Self {
         var next = self
         for point in totals {

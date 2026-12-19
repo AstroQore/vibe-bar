@@ -7,16 +7,18 @@ struct AntigravityFoldHistory: Sendable {
     var dates: [String: Date] = [:]
     struct Remaining: Sendable {
         var requests, input, output, cache: Int
+        var correctedOutput = 0
         mutating func consume(_ item: Candidate) -> Bool {
             // Pre-v4 projections added reasoning and visible output to
             // the inclusive output total and differenced cache hits. An
             // exact match on those two fields would reject a folded turn.
             guard requests > 0, input >= item.input, output >= item.output else { return false }
             if requests == 1 {
-                guard input == item.input, output - item.output <= item.output else { return false }
+                guard input == item.input, output - item.output <= item.output + correctedOutput else { return false }
             }
             requests -= 1
             input -= item.input
+            correctedOutput += item.output
             output -= item.output
             cache = max(0, cache - item.cache)
             return true

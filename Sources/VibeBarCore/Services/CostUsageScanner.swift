@@ -3409,24 +3409,23 @@ public enum CostUsageScanner {
                     let parsed = antigravityEvents(
                         fromDB: turns, sessionId: cascade.id, cutoff: cutoff, frozenDates: frozen
                     )
-                    var moves = receipt?.moves ?? []
-                    // Model steps can arrive in a later WAL transaction,
-                    // independently of the cache-wide parser revision.
-                    let needsReceipt = moves.isEmpty
-                    if needsReceipt, !previous.isEmpty {
-                        moves = displacedUsage(previous: previous, current: parsed,
-                                               since: historyStart, now: now, labels: labels, pricing: pricing)
-                    }
-                    if !moves.isEmpty {
+                    // A second step can arrive while the first transfer
+                    // is waiting on an unrelated source. Check every read.
+                    let changes = displacedUsage(previous: previous, current: parsed,
+                                                 since: historyStart, now: now, labels: labels, pricing: pricing)
+                    let needsReceipt = !changes.isEmpty
+                    if needsReceipt || receipt != nil {
                         if needsReceipt { returningMoves.insert(sourceKey) }
                         var live = CostAggregator(tool: .antigravity, now: now)
                         _ = aggregateAntigravity(parsed, labels: labels, pricing: pricing, into: &live)
-                        let observed = moves.map { move in
-                            let amount = live.byDay[move.date]
-                            return DailyCostPoint(date: move.date, costUSD: amount?.cost ?? 0,
+                        let pending = receipt ?? StepDateReceipt(moves: [], observed: [])
+                        let days = Set((pending.moves + changes).map(\.date))
+                        let observed = days.map { date in
+                            let amount = live.byDay[date]
+                            return DailyCostPoint(date: date, costUSD: amount?.cost ?? 0,
                                                   totalTokens: amount?.tokens ?? 0)
                         }
-                        receipt = receipt?.advancing(with: observed) ?? StepDateReceipt(moves: moves, observed: observed)
+                        receipt = pending.recording(changes, totals: observed)
                     }
                     // Journal the original dates before replacing either the
                     // ledger rows or the rebuildable projection.
