@@ -374,7 +374,7 @@ public actor CostHistoryStore {
         var storage = load()
         let toolKey = snapshot.tool.rawValue
         // Standalone scans may not have the history actor at ingest time.
-        // Only a newly witnessed ledger transition may reopen a completed
+        // Only a newly witnessed request transition may reopen a completed
         // repair. A warm cache alone cannot replay old credits.
         if snapshot.tool == .antigravity, storage.pendingStepDateRepair == nil,
            let coverage = snapshot.scanCoverage, !coverage.returningMoves.isEmpty {

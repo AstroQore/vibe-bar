@@ -3383,13 +3383,11 @@ public enum CostUsageScanner {
                 }
                 let folds: AntigravityFoldHistory?
                 var previous = cache.lastKnownEvents(for: dbFile.path) ?? []
-                var returning = false
                 do {
                     guard canReclock else { throw AntigravityLiveDatabaseReader.ReadError.unreadable }
                     folds = try await ledger?.antigravityFolds(sessionID: cascade.id)
                     if previous.isEmpty, let ledger {
                         previous = try await ledger.previousAntigravityEvents(fileKey: sourceKey)
-                        returning = !previous.isEmpty
                     }
                 } catch {
                     // Missing evidence is not an empty ledger. Retry without
@@ -3412,12 +3410,15 @@ public enum CostUsageScanner {
                         fromDB: turns, sessionId: cascade.id, cutoff: cutoff, frozenDates: frozen
                     )
                     var moves = receipt?.moves ?? []
-                    if (shouldReparseDatabases || returning), moves.isEmpty, !previous.isEmpty {
+                    // Model steps can arrive in a later WAL transaction,
+                    // independently of the cache-wide parser revision.
+                    let needsReceipt = moves.isEmpty
+                    if needsReceipt, !previous.isEmpty {
                         moves = displacedUsage(previous: previous, current: parsed,
                                                since: historyStart, now: now, labels: labels, pricing: pricing)
                     }
                     if !moves.isEmpty {
-                        if returning { returningMoves.insert(sourceKey) }
+                        if needsReceipt { returningMoves.insert(sourceKey) }
                         var live = CostAggregator(tool: .antigravity, now: now)
                         _ = aggregateAntigravity(parsed, labels: labels, pricing: pricing, into: &live)
                         let observed = moves.map { move in
@@ -3430,7 +3431,7 @@ public enum CostUsageScanner {
                     // Journal the original dates before replacing either the
                     // ledger rows or the rebuildable projection.
                     if let receipt, let historyStore,
-                       !(await historyStore.stageStepMoves(receipt, source: sourceKey, returning: returning)) {
+                       !(await historyStore.stageStepMoves(receipt, source: sourceKey, returning: needsReceipt)) {
                         allDatabasesRead = false
                         completedRequiredDatabaseReparses = false
                         handledByDB = true
@@ -3600,7 +3601,10 @@ public enum CostUsageScanner {
             guard before[old.messageId]?.count == 1, let matches = after[old.messageId],
                   matches.count == 1, let new = matches.first, new.date >= start
             else { return false }
+            // Same-day corrections must participate, too. A mixed day
+            // may also contain a moved turn and usage from rotated files.
             return !calendar.isDate(old.date, inSameDayAs: new.date)
+                || old.input != new.input || old.output != new.output || old.cache != new.cache
         }
         guard !shifted.isEmpty else { return [] }
         // Keep both sides of a move. A positive value is an amount to
