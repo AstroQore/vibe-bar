@@ -4810,6 +4810,21 @@ extension UsageEventLedger {
         }
     }
 
+    /// A zero-byte file is a placeholder only in the absence of
+    /// evidence in both the rebuildable scanner and the retained ledger.
+    func hasAntigravityUsage(fileKey: String, sessionID: String) throws -> Bool {
+        let source = PrivacyPreservingHash.fileComponent(prefix: "ag-session", rawValue: sessionID)
+        let tool = Binding.text(ToolType.antigravity.rawValue)
+        return try scalarText("""
+            SELECT 1 WHERE EXISTS (SELECT 1 FROM usage_events WHERE tool=? AND source_key=?)
+                OR EXISTS (SELECT 1 FROM antigravity_folded WHERE source_key=?)
+                OR EXISTS (SELECT 1 FROM antigravity_legacy_files WHERE file_key=?)
+                OR EXISTS (SELECT 1 FROM antigravity_replay WHERE file_key=?)
+                OR EXISTS (SELECT 1 FROM ingested_files WHERE tool=? AND file_key=? AND size>0)
+            """, [tool, .text(fileKey), .text(source), .text(fileKey), .text(fileKey),
+                  tool, .text(fileKey)]) != nil
+    }
+
     /// A cold cache may still have request-level evidence in the ledger.
     /// Read it before ingest replaces the source.
     func previousAntigravityEvents(fileKey: String) throws -> [CostUsageScanCache.ParsedEvent] {

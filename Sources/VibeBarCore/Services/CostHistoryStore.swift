@@ -371,13 +371,32 @@ public actor CostHistoryStore {
         retentionDays: Int = CostDataSettings.defaultRetentionDays
     ) -> CostSnapshot {
         var replacement: DayReplacement?
-        let storage = load()
+        var storage = load()
         let toolKey = snapshot.tool.rawValue
+        // Standalone scans may not have the history actor at ingest time.
+        // Only a newly witnessed ledger transition may reopen a completed
+        // repair. A warm cache alone cannot replay old credits.
+        if snapshot.tool == .antigravity, storage.pendingStepDateRepair == nil,
+           let coverage = snapshot.scanCoverage, !coverage.returningMoves.isEmpty {
+            for key in coverage.returningMoves {
+                if let receipt = coverage.stepMoves?[key] {
+                    _ = stageStepMoves(receipt, source: key, returning: true)
+                }
+            }
+            storage = load()
+        }
         let dateRepair = snapshot.tool == .antigravity && storage.pendingStepDateRepair != nil
             && storage.pendingRecentDayReplacements?.contains(toolKey) == true
         var receipts = storage.pendingStepMoves ?? [:]
         if dateRepair, let incoming = snapshot.scanCoverage?.stepMoves {
-            receipts.merge(incoming) { saved, latest in saved.advancing(with: latest.observed) }
+            for (source, latest) in incoming {
+                if let saved = receipts[source] {
+                    receipts[source] = saved.advancing(with: latest.observed)
+                } else if snapshot.scanCoverage?.returningMoves.isEmpty != false
+                            || snapshot.scanCoverage?.returningMoves.contains(source) == true {
+                    receipts[source] = latest
+                }
+            }
         }
         let totals = Dictionary(grouping: receipts.values.flatMap(\.moves), by: \.date).map { date, moves in
             DailyCostPoint(date: date, costUSD: moves.reduce(0) { $0 + $1.costUSD },
@@ -853,8 +872,15 @@ public actor CostHistoryStore {
     /// A crash after ledger ingest must not erase the only remaining
     /// evidence of the original day. Preserve the debit while allowing
     /// a still-growing file to advance its contribution.
-    func stageStepMoves(_ receipt: StepDateReceipt, source: String) -> Bool {
+    func stageStepMoves(_ receipt: StepDateReceipt, source: String, returning: Bool) -> Bool {
         var storage = load()
+        if returning, storage.pendingStepDateRepair == nil {
+            let key = ToolType.antigravity.rawValue
+            var recent = storage.pendingRecentDayReplacements ?? []
+            storage.pendingStepDateRepair = !recent.contains(key)
+            if !recent.contains(key) { recent.append(key) }
+            storage.pendingRecentDayReplacements = recent
+        }
         guard storage.pendingStepDateRepair != nil else { return true }
         let saved = storage.pendingStepMoves?[source]
         let moves = saved?.advancing(with: receipt.observed) ?? receipt

@@ -595,10 +595,23 @@ final class AntigravityCostScannerTests: XCTestCase {
         try await checkMigration(includeFolded: false, destination: 100, restart: true, grow: true)
     }
 
+    func testV3CounterAndDateCorrectionUsesSeparateDebitAndCredit() async throws {
+        try await checkMigration(includeFolded: false, version: 4, doubled: true)
+    }
+
+    func testDatabaseReturningAfterCompletedUpgradeReopensItsOwnRepair() async throws {
+        try await checkMigration(includeFolded: false, cold: true, missing: true)
+    }
+
+    func testTruncatedSourceWithLedgerEvidenceBlocksWholeDayReplacement() async throws {
+        try await checkMigration(includeFolded: false, version: 4, cold: true, truncated: true)
+    }
+
     private func checkMigration(includeFolded: Bool, rotated: Int = 0, destination: Int = 0,
                                 version: Int = 6, cold: Bool = false, restart: Bool = false,
                                 delayed: Bool = false, unrelated: Bool = false,
-                                disappear: Bool = false, grow: Bool = false) async throws {
+                                disappear: Bool = false, grow: Bool = false,
+                                doubled: Bool = false, missing: Bool = false, truncated: Bool = false) async throws {
         defer { CostUsageScanner.antigravityTurnFetcherForTesting = nil }
         let home = try makeTempHome()
         defer { cleanup(home) }
@@ -618,10 +631,10 @@ final class AntigravityCostScannerTests: XCTestCase {
             ))
         })
         try Data().write(to: directory.appendingPathComponent("unused.db"))
-        var cache = CostUsageScanCache(antigravityDBParserVersion: 4)
+        var cache = CostUsageScanCache(antigravityDBParserVersion: doubled ? 3 : 4)
         let previous = [("folded", old), ("recent", yesterday)].map { id, date in
             CostUsageScanCache.ParsedEvent(
-                date: date, model: "gemini", input: 12, output: 3, cache: 0,
+                date: date, model: "gemini", input: 12, output: doubled ? 6 : 3, cache: 0,
                 sessionId: "reopened", messageId: id
             )
         }
@@ -650,7 +663,7 @@ final class AntigravityCostScannerTests: XCTestCase {
         let seed = """
         {"schemaVersion":2,"calculationVersion":\(CostUsagePricing.calculationVersion),"historyCorrectionVersion":\(version),
          "entries":[{"tool":"antigravity","date":"\(formatter.string(from: now))","costUSD":0,"totalTokens":\(destination)},
-                    {"tool":"antigravity","date":"\(formatter.string(from: yesterday))","costUSD":1,"totalTokens":\(15 + rotated + retained)}]}
+                    {"tool":"antigravity","date":"\(formatter.string(from: yesterday))","costUSD":1,"totalTokens":\((doubled ? 18 : 15) + rotated + retained)}]}
         """
         let historySeed = disappear ? seed.replacingOccurrences(
             of: #"\{"tool":"antigravity","date":"[^"]+","costUSD":0,"totalTokens":0\},"#,
@@ -659,8 +672,22 @@ final class AntigravityCostScannerTests: XCTestCase {
         try historySeed.write(to: historyURL, atomically: true, encoding: .utf8)
         var store = CostHistoryStore(fileURL: historyURL)
         let initial = await store.history(for: .antigravity, days: 2, now: now)
-        XCTAssertEqual(initial.days.map(\.totalTokens), [15 + rotated + retained, destination])
-        if !includeFolded {
+        XCTAssertEqual(initial.days.map(\.totalTokens), [(doubled ? 18 : 15) + rotated + retained, destination])
+        if missing || truncated {
+            let backup = home.appendingPathComponent("held.db")
+            try FileManager.default.moveItem(at: db, to: backup)
+            if truncated { try Data().write(to: db) }
+            let firstPass = await CostUsageScanner.scan(tool: .antigravity, homeDirectory: home.path,
+                now: now, eventSink: ledger, historyStore: store)
+            let prior = try XCTUnwrap(firstPass)
+            XCTAssertEqual(prior.scanCoverage?.isComplete, !truncated)
+            _ = await store.mergeAndAugment(prior, retentionDays: 0)
+            let kept = await store.history(for: .antigravity, days: 2, now: now)
+            XCTAssertEqual(kept.days.map(\.totalTokens), [18, 0])
+            if truncated { try FileManager.default.removeItem(at: db) }
+            try FileManager.default.moveItem(at: backup, to: db)
+        }
+        if !includeFolded && !missing && !truncated {
             try Data([1]).write(to: directory.appendingPathComponent("offline.pb"))
             CostUsageScanner.antigravityTurnFetcherForTesting = { _ in nil }
             let partial = await CostUsageScanner.scan(tool: .antigravity, homeDirectory: home.path, now: now, eventSink: ledger, historyStore: store)

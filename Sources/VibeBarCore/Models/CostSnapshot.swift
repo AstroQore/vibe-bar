@@ -720,6 +720,7 @@ public struct CostScanCoverage: Sendable, Equatable {
     /// Source-backed amounts moved off each old day during date correction.
     /// Nil for scans that use ordinary whole-day replacement.
     var stepMoves: [String: StepDateReceipt]? = nil
+    var returningMoves: Set<String> = []
 
     /// Every source file was read (or replayed from a cache entry cooked by
     /// the current parser): the pass ran to the end, and no file failed to
