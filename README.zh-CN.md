@@ -33,6 +33,10 @@ Windows 和 Linux 用户请看 [Vibe Bar Desktop](https://github.com/AstroQore/v
 2. 点击菜单栏图标，在设置里先接入一家服务商。根据服务商提供的方式，使用已有的 CLI 登录、登录网页控制台或填写 API Key。导入失败时可查阅[浏览器权限说明](docs/browser-data-permissions.md)。
 3. 在总览里查看下次重置时间。用编程工具发送一次请求，再到 **Workbench → Usage Stats** 查看处理请求的模型。即使工具没有本地请求记录，服务商仍可能返回订阅额度。
 
+如果 Gatekeeper 拦截了临时签名版本，请先核对发布页上的 ZIP 校验值，确认来源可信后再到“系统设置 → 隐私与安全性”批准打开。
+
+本文介绍 main 分支的功能，稳定版可能稍后才会提供部分更新。
+
 **更新渠道**可在“设置 → 系统”中选择。Main 提供稳定版，Dev 同时接收预览版和稳定版。也可以手动点击“检查更新”。
 
 ## 额度能撑到下次重置吗？
@@ -94,7 +98,7 @@ claude mcp add --scope user vibebar -- "/Applications/Vibe Bar.app/Contents/MacO
 | Mistral Vibe | Mistral AI 的 Monthly 窗口，来自 console.mistral.ai 的浏览器会话；Mistral 状态 | `~/.vibe/logs/session/*/meta.json`，按 Mistral API 单价折算；Vibe 3.1 的统一存储（`~/.vibe/logs/session/unified/`）作为只读会话 |
 | Muse Code | Meta AI 的 5 Hours 与 Weekly 窗口，macOS 允许后读取 `muse` CLI 的登录信息；Meta Model API 状态 | `~/.local/share/muse/sessions/**/session.jsonl` —— token 用量，成本按 Meta API 单价折算（订阅本身不按 token 计费） |
 | Muse | Meta AI 的 Weekly 窗口与套餐，来自 muse.ai 的浏览器会话，调用网页自身的订阅请求（其随部署变化的 id 从 muse.ai 的公开脚本中自动发现并缓存）；没有公开状态页 | Muse.app 缓存的主聊天（`~/Library/Caches/ConversationCache/hatch-*.json`），作为只读会话 —— 不含模型与 token 数，因此没有成本 |
-|| DeepSeek Harness、OpenCode、WorkBuddy、CodeBuddy Code | 不跟踪额度 | 从本地回复读取 Token，有匹配价格时估算成本。WorkBuddy 和 CodeBuddy 的统计仍待更多实测。 |
+| DeepSeek Harness、OpenCode、WorkBuddy、CodeBuddy Code | 不跟踪额度 | 从本地回复读取 Token，有匹配价格时估算成本。WorkBuddy 和 CodeBuddy 的统计仍待更多实测。 |
 | Misc Providers | 各服务商自己的 Coding/Token Plan 接口 | 除非 Adapter 能取得本地用量，否则仅显示额度 |
 
 概览和服务商详情页分开显示 Codex 点数余额与限额重置次数。Claude 按接口返回情况显示

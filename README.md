@@ -33,6 +33,10 @@ For Windows and Linux, see [Vibe Bar Desktop](https://github.com/AstroQore/vibe-
 2. Click the menu bar icon. Open Settings and connect one provider. Depending on the service, use an existing CLI login, sign in to the web console or provide an API key. See [browser permissions](docs/browser-data-permissions.md) if import fails.
 3. Check the reset time on Overview. Run a request in your coding tool, then open **Workbench → Usage Stats** to see which model handled it. A subscription can report quota even when the tool has no local request history.
 
+If Gatekeeper blocks an ad-hoc build, verify the ZIP against its release checksum and confirm the source before approving it in **System Settings → Privacy & Security**.
+
+This guide follows the main branch. Some features may reach stable releases later.
+
 **Updates.** Choose Main for stable releases or Dev for previews in **Settings → System**. Dev also receives Main releases. Use **Check for Updates** to check manually.
 
 ## Will the plan last until reset?
@@ -94,7 +98,7 @@ To share context across agents, bind an Obsidian vault in **Workbench → Memory
 | Mistral Vibe | Mistral AI's Monthly window from a console.mistral.ai browser session; Mistral status | `~/.vibe/logs/session/*/meta.json`, costed at Mistral's API rates; Vibe 3.1's unified store (`~/.vibe/logs/session/unified/`) as read-only sessions |
 | Muse Code | Meta AI's 5 Hours and Weekly windows, read with the `muse` CLI's login once macOS allows it; Meta Model API status | `~/.local/share/muse/sessions/**/session.jsonl` — tokens, costed at Meta's API rates (a subscription has no per-token bill) |
 | Muse | Meta AI's Weekly window and plan from a muse.ai browser session, through the web app's own subscription request (its per-deployment id is found in muse.ai's public scripts and cached); no public status page | Muse.app's cached main chat (`~/Library/Caches/ConversationCache/hatch-*.json`) as read-only sessions — no model or token counts, so no cost |
-|| DeepSeek Harness, OpenCode, WorkBuddy, CodeBuddy Code | No quota tracked | Local reply tokens and estimated costs when prices are available. WorkBuddy and CodeBuddy usage support is provisional. |
+| DeepSeek Harness, OpenCode, WorkBuddy, CodeBuddy Code | No quota tracked | Local reply tokens and estimated costs when prices are available. WorkBuddy and CodeBuddy usage support is provisional. |
 | Misc providers | Each provider's own coding- or token-plan endpoint | Quota-only unless an adapter exposes local usage |
 
 Overview and provider pages show Codex credit balances separately from limit
