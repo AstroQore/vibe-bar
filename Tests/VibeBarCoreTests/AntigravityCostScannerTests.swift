@@ -124,6 +124,14 @@ final class AntigravityCostScannerTests: XCTestCase {
     }
 
     func testColdScanAfterFolding() async throws {
+        try await checkFoldedScan(legacy: false)
+    }
+
+    func testUpgradeUnchangedDatabaseWithLegacyRollups() async throws {
+        try await checkFoldedScan(legacy: true)
+    }
+
+    private func checkFoldedScan(legacy: Bool) async throws {
         let folder = try makeTempHome()
         defer { try? FileManager.default.removeItem(at: folder) }
         let root = folder.appendingPathComponent(".gemini/antigravity/conversations")
@@ -178,18 +186,82 @@ final class AntigravityCostScannerTests: XCTestCase {
         let old = UsageLedgerFixtures.event(date: Date(timeIntervalSince1970: Double(base + 2)),
             model: "antigravity-default", input: 11, output: 7, sessionId: "conversation",
             messageId: "response", harness: .antigravity)
-        try await ledger.ingest(UsageLedgerFixtures.batch(tool: .antigravity, path: url.path,
+        let discovered = try XCTUnwrap(FileManager.default.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: nil
+        ).first { $0.lastPathComponent == url.lastPathComponent })
+        try FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: discovered.path)
+        let values = try discovered.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+        try await ledger.ingest(UsageLedgerFixtures.batch(tool: .antigravity, path: legacy ? discovered.path : url.path,
+            mtime: try XCTUnwrap(values.contentModificationDate), size: Int64(try XCTUnwrap(values.fileSize)),
             events: [UsageLedgerFixtures.priced(old)]))
         try await ledger.rollupAndPrune(now: now, detailDays: 30, retentionDays: 90)
+        if legacy {
+            // Simulate a pre-upgrade ledger with only the old source fingerprint.
+            var db: OpaquePointer?
+            XCTAssertEqual(sqlite3_open(folder.appendingPathComponent("usage_events.sqlite3").path, &db), SQLITE_OK)
+            defer { sqlite3_close(db) }
+            XCTAssertEqual(sqlite3_exec(db, """
+                DELETE FROM antigravity_folded;
+                DELETE FROM ledger_meta WHERE key = 'antigravity_model_step_clock_v1';
+                """, nil, nil, nil), SQLITE_OK)
+        }
+        let reopened = try UsageEventLedger(url: folder.appendingPathComponent("usage_events.sqlite3"))
         let filter = UsageLedgerFixtures.wideFilter(around: now)
-        let before = try await ledger.summary(filter)
+        let before = try await reopened.summary(filter)
         XCTAssertEqual(before.requests, 1)
         for _ in 1...2 {
+            CostUsageScanCache.eraseAll(homeDirectory: folder.path)
             let snap = await CostUsageScanner.scan(tool: .antigravity, homeDirectory: folder.path,
-                                                    now: now, eventSink: ledger)
+                                                    now: now, eventSink: reopened)
             XCTAssertEqual(snap?.allTimeTokens, 18)
-            let after = try await ledger.summary(filter)
+            XCTAssertEqual(snap?.todayTokens, 0)
+            let after = try await reopened.summary(filter)
             XCTAssertEqual(after.requests, 1, "A single request must stay single after re-ingest")
+        }
+        // A new request in this same old conversation shares its
+        // legacy day, but has a later step and its own response ID.
+        do {
+            var db: OpaquePointer?
+            XCTAssertEqual(sqlite3_open(discovered.path, &db), SQLITE_OK)
+            defer { sqlite3_close(db) }
+            let nextUsage = encodeVarintField(2, 11) + encodeVarintField(3, 7)
+                + encodeString(7, "next-message") + encodeString(11, "next-response")
+            let nextOuter = encodeLengthDelimited(4, nextUsage) + encodeLengthDelimited(9, relativeClock)
+            let next = encodeLengthDelimited(1, nextOuter) + encodeString(4, "next-step")
+            let metadata = encodeLengthDelimited(1, encodeVarintField(1, expected + 60))
+                + encodeString(12, "next-step")
+                + encodeLengthDelimited(9, encodeString(7, "next-message"))
+            for (sql, bytes) in [("INSERT INTO gen_metadata(idx,data) VALUES (2,?)", next),
+                                 ("INSERT INTO steps VALUES (?)", metadata)] {
+                var stmt: OpaquePointer?
+                XCTAssertEqual(sqlite3_prepare_v2(db, sql, -1, &stmt, nil), SQLITE_OK)
+                defer { sqlite3_finalize(stmt) }
+                bytes.withUnsafeBytes {
+                    _ = sqlite3_bind_blob(stmt, 1, $0.baseAddress, Int32($0.count),
+                                          unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+                }
+                XCTAssertEqual(sqlite3_step(stmt), SQLITE_DONE)
+            }
+        }
+        for _ in 1...2 {
+            CostUsageScanCache.eraseAll(homeDirectory: folder.path)
+            let snap = await CostUsageScanner.scan(tool: .antigravity, homeDirectory: folder.path,
+                                                    now: now.addingTimeInterval(120), eventSink: reopened)
+            XCTAssertEqual(snap?.todayTokens, 18)
+            XCTAssertEqual(snap?.allTimeTokens, 36)
+            let after = try await reopened.summary(filter)
+            XCTAssertEqual(after.requests, 2)
+        }
+        let other = try await reopened.antigravityFolds(sessionID: "another", fileKey: "another", mtime: now, size: 0)
+        XCTAssertTrue(other.dates.isEmpty)
+        let key = CostUsageScanCache.entryKey(for: discovered.path)
+        let receipts = try await reopened.antigravityFolds(sessionID: "conversation", fileKey: key, mtime: now, size: 0)
+        XCTAssertNil(receipts.date(for: "brand-new", step: now, legacy: nil))
+        if !legacy {
+            XCTAssertEqual(receipts.dates.count, 1)
+            try await reopened.rollupAndPrune(now: now, detailDays: 30, retentionDays: 35)
+            let expired = try await reopened.antigravityFolds(sessionID: "conversation", fileKey: key, mtime: now, size: 0)
+            XCTAssertTrue(expired.dates.isEmpty)
         }
     }
 

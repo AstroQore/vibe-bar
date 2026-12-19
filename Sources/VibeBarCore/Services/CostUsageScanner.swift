@@ -3330,7 +3330,20 @@ public enum CostUsageScanner {
                     if !cached.isEmpty { handledByDB = true }
                     continue
                 }
-                let readResult = AntigravityLiveDatabaseReader.readTurns(at: dbFile)
+                let folds: AntigravityFoldHistory?
+                do {
+                    folds = try await (eventSink as? UsageEventLedger)?.antigravityFolds(
+                        sessionID: cascade.id, fileKey: sourceKey, mtime: mtime, size: size
+                    )
+                } catch {
+                    // Missing evidence is not an empty ledger. Retry without
+                    // committing a corrected date or an authoritative scan.
+                    allDatabasesRead = false
+                    completedRequiredDatabaseReparses = false
+                    handledByDB = true
+                    continue
+                }
+                let readResult = AntigravityLiveDatabaseReader.readTurns(at: dbFile, folds: folds)
                 if case let .success(turns) = readResult, !turns.isEmpty {
                     // Keep already folded requests on their original days. We
                     // cannot subtract a single request from a historical rollup.
