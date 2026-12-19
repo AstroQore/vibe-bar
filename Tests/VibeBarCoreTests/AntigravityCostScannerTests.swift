@@ -324,7 +324,7 @@ final class AntigravityCostScannerTests: XCTestCase {
             INSERT INTO antigravity_legacy_days(day, requests,input,output,cache_read) VALUES ('\(day)',1,11,7,0);
             """, nil, nil, nil), SQLITE_OK)
         try await ledger.recoverAntigravityFolds([
-            .init(file: "b", session: "later", turn: first, step: original.addingTimeInterval(60))
+            .init(file: "b", session: "later", turn: first, step: original.addingTimeInterval(40 * 86_400))
         ], completed: ["b"])
         let b = try await ledger.antigravityFolds(sessionID: "later")
         XCTAssertEqual(b.dates.count, 1)
@@ -337,6 +337,13 @@ final class AntigravityCostScannerTests: XCTestCase {
         XCTAssertTrue(released.dates.isEmpty)
         XCTAssertEqual(winner.dates.count, 1)
         XCTAssertEqual(replay, ["b"])
+        let later = original.addingTimeInterval(40 * 86_400)
+        try await ledger.rollupAndPrune(now: later, detailDays: 30, retentionDays: 35)
+        let pending = try await ledger.antigravityReplayFiles()
+        XCTAssertEqual(pending, ["b"])
+        try await ledger.rollupAndPrune(now: later.addingTimeInterval(40 * 86_400), detailDays: 30, retentionDays: 35)
+        let expired = try await ledger.antigravityReplayFiles()
+        XCTAssertTrue(expired.isEmpty)
     }
 
     func testDesktopRequestUsesMatchingStepDateAndPreservesOtherTimestamps() throws {

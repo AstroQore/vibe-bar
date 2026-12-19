@@ -4776,8 +4776,12 @@ extension UsageEventLedger {
                         [.text(lost.source), .text(lost.hash)])
                 try run("DELETE FROM ingested_files WHERE file_key=? AND tool=?",
                         [.text(lost.file), .text(ToolType.antigravity.rawValue)])
-                try run("INSERT OR REPLACE INTO antigravity_replay VALUES (?, ?)",
-                        [.text(lost.file), .text(dayString(for: lost.day))])
+                // The old aggregate can expire before the displaced
+                // request. Keep the retry through its actual step day.
+                try run("""
+                    INSERT INTO antigravity_replay(file_key, day) VALUES (?, ?)
+                    ON CONFLICT(file_key) DO UPDATE SET day = MAX(day, excluded.day)
+                    """, [.text(lost.file), .text(dayString(for: max(lost.day, lost.step)))])
             }
             for item in matches where !item.hash.isEmpty {
                 try Task.checkCancellation()
