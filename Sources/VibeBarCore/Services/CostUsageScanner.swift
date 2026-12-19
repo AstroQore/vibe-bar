@@ -3284,6 +3284,31 @@ public enum CostUsageScanner {
         var allDatabasesRead = discovery.isComplete
         var coverage = ScanCoverageRecorder(now: now)
 
+        let ledger = eventSink as? UsageEventLedger
+        if let ledger {
+            do {
+                let legacy = try await ledger.legacyAntigravityFiles()
+                if !legacy.isEmpty {
+                    guard discovery.isComplete else { throw AntigravityLiveDatabaseReader.ReadError.unreadable }
+                    var candidates: [AntigravityFoldHistory.Candidate] = []
+                    for cascade in cascades {
+                        for file in cascade.dbFiles {
+                            guard let stamp = legacy[CostUsageScanCache.entryKey(for: file.path)] else { continue }
+                            try Task.checkCancellation()
+                            _ = try AntigravityLiveDatabaseReader.readTurns(at: file) { turn, step in
+                                guard step <= stamp.addingTimeInterval(1) else { return }
+                                candidates.append(.init(session: cascade.id, turn: turn, step: step))
+                            }.get()
+                        }
+                    }
+                    try await ledger.recoverAntigravityFolds(candidates)
+                }
+            } catch {
+                allDatabasesRead = false
+                completedRequiredDatabaseReparses = false
+            }
+        }
+        let canReclock = completedRequiredDatabaseReparses
         var movedUsage: [DailyCostPoint] = []
         for cascade in cascades {
             if Task.isCancelled {
@@ -3331,10 +3356,13 @@ public enum CostUsageScanner {
                     continue
                 }
                 let folds: AntigravityFoldHistory?
+                var previous = cache.lastKnownEvents(for: dbFile.path) ?? []
                 do {
-                    folds = try await (eventSink as? UsageEventLedger)?.antigravityFolds(
-                        sessionID: cascade.id, fileKey: sourceKey, mtime: mtime, size: size
-                    )
+                    guard canReclock else { throw AntigravityLiveDatabaseReader.ReadError.unreadable }
+                    folds = try await ledger?.antigravityFolds(sessionID: cascade.id)
+                    if shouldReparseDatabases, previous.isEmpty, let ledger {
+                        previous = try await ledger.previousAntigravityEvents(fileKey: sourceKey)
+                    }
                 } catch {
                     // Missing evidence is not an empty ledger. Retry without
                     // committing a corrected date or an authoritative scan.
@@ -3348,7 +3376,6 @@ public enum CostUsageScanner {
                     // Keep already folded requests on their original days. We
                     // cannot subtract a single request from a historical rollup.
                     // A new request in the same old conversation has a new ID.
-                    let previous = cache.lastKnownEvents(for: dbFile.path) ?? []
                     var frozen: [String: Date] = [:]
                     for event in previous where event.date < historyStart {
                         if let id = event.messageId { frozen[id] = event.date }
@@ -3500,7 +3527,10 @@ public enum CostUsageScanner {
             coverage.record(start: point.date, lastWrite: point.date)
         }
         snapshot.scanCoverage = coverage.coverage(isComplete: allDatabasesRead)
-        snapshot.scanCoverage?.movedUsage = movedUsage
+        snapshot.scanCoverage?.movedUsage = Dictionary(grouping: movedUsage, by: \.date).map { date, moves in
+            DailyCostPoint(date: date, costUSD: moves.reduce(0) { $0 + $1.costUSD },
+                           totalTokens: moves.reduce(0) { $0 + $1.totalTokens })
+        }
         return snapshot
     }
 

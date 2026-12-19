@@ -252,15 +252,14 @@ final class AntigravityCostScannerTests: XCTestCase {
             let after = try await reopened.summary(filter)
             XCTAssertEqual(after.requests, 2)
         }
-        let other = try await reopened.antigravityFolds(sessionID: "another", fileKey: "another", mtime: now, size: 0)
+        let other = try await reopened.antigravityFolds(sessionID: "another")
         XCTAssertTrue(other.dates.isEmpty)
-        let key = CostUsageScanCache.entryKey(for: discovered.path)
-        let receipts = try await reopened.antigravityFolds(sessionID: "conversation", fileKey: key, mtime: now, size: 0)
+        let receipts = try await reopened.antigravityFolds(sessionID: "conversation")
         XCTAssertNil(receipts.dates[AntigravityFoldHistory.key(receipts.source, "brand-new")])
         if !legacy {
             XCTAssertEqual(receipts.dates.count, 1)
             try await reopened.rollupAndPrune(now: now, detailDays: 30, retentionDays: 35)
-            let expired = try await reopened.antigravityFolds(sessionID: "conversation", fileKey: key, mtime: now, size: 0)
+            let expired = try await reopened.antigravityFolds(sessionID: "conversation")
             XCTAssertTrue(expired.dates.isEmpty)
         }
     }
@@ -277,8 +276,13 @@ final class AntigravityCostScannerTests: XCTestCase {
         var folds = AntigravityFoldHistory(source: "conversation")
         folds.legacyDays[Calendar.current.startOfDay(for: original)] =
             .init(requests: 1, input: 11, output: 7, cache: 0)
-        XCTAssertEqual(folds.date(for: first, step: step, legacy: original), original)
-        XCTAssertNil(folds.date(for: second, step: step, legacy: original))
+        let matches = folds.recover([
+            .init(session: "later", turn: second, step: step),
+            .init(session: "first", turn: first, step: original)
+        ])
+        let source = PrivacyPreservingHash.fileComponent(prefix: "ag-session", rawValue: "first")
+        XCTAssertEqual(matches.count, 1)
+        XCTAssertNotNil(matches[source]?[AntigravityFoldHistory.key(source, "first")])
     }
 
     func testDesktopRequestUsesMatchingStepDateAndPreservesOtherTimestamps() throws {
@@ -481,7 +485,12 @@ final class AntigravityCostScannerTests: XCTestCase {
         try await checkMigration(includeFolded: false, rotated: 10, version: 4)
     }
 
-    private func checkMigration(includeFolded: Bool, rotated: Int = 0, destination: Int = 0, version: Int = 6) async throws {
+    func testColdOlderUpgradeUsesLedgerDetailAndKeepsRotatedUsage() async throws {
+        try await checkMigration(includeFolded: false, rotated: 10, version: 4, cold: true)
+    }
+
+    private func checkMigration(includeFolded: Bool, rotated: Int = 0, destination: Int = 0,
+                                version: Int = 6, cold: Bool = false) async throws {
         defer { CostUsageScanner.antigravityTurnFetcherForTesting = nil }
         let home = try makeTempHome()
         defer { cleanup(home) }
@@ -508,8 +517,21 @@ final class AntigravityCostScannerTests: XCTestCase {
         let path = try XCTUnwrap(FileManager.default.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: nil
         ).first { $0.lastPathComponent == db.lastPathComponent }).path
-        cache.store(includeFolded ? previous : Array(previous.suffix(1)), for: path, mtime: now, size: 1)
-        cache.save(homeDirectory: home.path, tool: .antigravity)
+        let ledger: UsageEventLedger?
+        if cold {
+            ledger = try UsageEventLedger(url: home.appendingPathComponent("usage_events.sqlite3"))
+            try await ledger?.ingest(UsageLedgerFixtures.batch(tool: .antigravity, path: path,
+                events: [UsageLedgerFixtures.priced(previous[1])]))
+            try writeAntigravityDB(at: directory.appendingPathComponent("stays.db"), turns: [
+                TurnSpec(idx: 1, blob: encodeTurnBlob(seconds: UInt64(yesterday.timeIntervalSince1970),
+                    input: 2, output: 1, cumulativeCache: 0, requestId: "stays"))
+            ])
+        } else {
+            ledger = nil
+            cache.store(includeFolded ? previous : Array(previous.suffix(1)), for: path, mtime: now, size: 1)
+            cache.save(homeDirectory: home.path, tool: .antigravity)
+        }
+        let retained = cold ? 3 : 0
         let historyURL = home.appendingPathComponent("cost_history.json")
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -517,28 +539,28 @@ final class AntigravityCostScannerTests: XCTestCase {
         let seed = """
         {"schemaVersion":2,"calculationVersion":\(CostUsagePricing.calculationVersion),"historyCorrectionVersion":\(version),
          "entries":[{"tool":"antigravity","date":"\(formatter.string(from: now))","costUSD":0,"totalTokens":\(destination)},
-                    {"tool":"antigravity","date":"\(formatter.string(from: yesterday))","costUSD":1,"totalTokens":\(15 + rotated)}]}
+                    {"tool":"antigravity","date":"\(formatter.string(from: yesterday))","costUSD":1,"totalTokens":\(15 + rotated + retained)}]}
         """
         try seed.write(to: historyURL, atomically: true, encoding: .utf8)
         let store = CostHistoryStore(fileURL: historyURL)
         let initial = await store.history(for: .antigravity, days: 2, now: now)
-        XCTAssertEqual(initial.days.map(\.totalTokens), [15 + rotated, destination])
+        XCTAssertEqual(initial.days.map(\.totalTokens), [15 + rotated + retained, destination])
         if !includeFolded {
             try Data([1]).write(to: directory.appendingPathComponent("offline.pb"))
             CostUsageScanner.antigravityTurnFetcherForTesting = { _ in nil }
-            let partial = await CostUsageScanner.scan(tool: .antigravity, homeDirectory: home.path, now: now)
+            let partial = await CostUsageScanner.scan(tool: .antigravity, homeDirectory: home.path, now: now, eventSink: ledger)
             XCTAssertEqual(partial?.scanCoverage?.isComplete, false)
             _ = await store.mergeAndAugment(try XCTUnwrap(partial), retentionDays: 0)
             CostUsageScanner.antigravityTurnFetcherForTesting = { _ in [] }
         }
         for pass in 1...2 {
-            let result = await CostUsageScanner.scan(tool: .antigravity, homeDirectory: home.path, now: now)
+            let result = await CostUsageScanner.scan(tool: .antigravity, homeDirectory: home.path, now: now, eventSink: ledger)
             let snapshot = try XCTUnwrap(result)
             XCTAssertEqual(snapshot.todayTokens, 30)
-            XCTAssertEqual(snapshot.allTimeTokens, includeFolded ? 45 : 30)
+            XCTAssertEqual(snapshot.allTimeTokens, includeFolded ? 45 : 30 + retained)
             _ = await store.mergeAndAugment(snapshot, retentionDays: 0)
             let history = await store.history(for: .antigravity, days: 2, now: now)
-            XCTAssertEqual(history.days.map(\.totalTokens), [rotated, 30 + destination])
+            XCTAssertEqual(history.days.map(\.totalTokens), [rotated + retained, 30 + destination])
             let coverage = try XCTUnwrap(snapshot.scanCoverage)
             XCTAssertTrue(coverage.isComplete)
             if pass == 1 {

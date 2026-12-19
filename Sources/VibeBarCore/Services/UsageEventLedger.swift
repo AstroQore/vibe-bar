@@ -4680,7 +4680,7 @@ extension UsageEventLedger {
         }
     }
 
-    func antigravityFolds(sessionID: String, fileKey: String, mtime: Date, size: Int64) throws -> AntigravityFoldHistory {
+    func antigravityFolds(sessionID: String) throws -> AntigravityFoldHistory {
         try runReingestMigrationsIfNeeded()
         // The native conversation id survives path aliases and database moves.
         let source = PrivacyPreservingHash.fileComponent(prefix: "ag-session", rawValue: sessionID)
@@ -4695,18 +4695,26 @@ extension UsageEventLedger {
                   let date = dayFormatter.date(from: day) else { throw UsageLedgerError.statement }
             result.dates[key] = date
         }
-        // A changed source may contain new turns. Only the portion whose
-        // model step predates the original write can belong to the old scan.
-        let file = try prepare("SELECT mtime, size, last_day FROM antigravity_legacy_files WHERE file_key = ?")
-        defer { sqlite3_finalize(file) }
-        bindAll([.text(fileKey)], to: file)
-        let status = sqlite3_step(file)
-        if status == SQLITE_DONE { return result }
-        guard status == SQLITE_ROW, let lastDay = columnText(file, 2) else { throw UsageLedgerError.statement }
-        let previousTime = sqlite3_column_double(file, 0)
-        if size != sqlite3_column_int64(file, 1) || abs(previousTime - mtime.timeIntervalSince1970) > 1 {
-            result.legacyThrough = Date(timeIntervalSince1970: previousTime)
+        return result
+    }
+
+    func legacyAntigravityFiles() throws -> [String: Date] {
+        try runReingestMigrationsIfNeeded()
+        let rows = try prepare("SELECT file_key, mtime FROM antigravity_legacy_files")
+        defer { sqlite3_finalize(rows) }
+        var files: [String: Date] = [:]
+        while true {
+            let step = sqlite3_step(rows)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW, let file = columnText(rows, 0) else { throw UsageLedgerError.statement }
+            files[file] = Date(timeIntervalSince1970: sqlite3_column_double(rows, 1))
         }
+        return files
+    }
+
+    func recoverAntigravityFolds(_ candidates: [AntigravityFoldHistory.Candidate]) throws {
+        guard let lastDay = try scalarText("SELECT MAX(last_day) FROM antigravity_legacy_files", []) else { return }
+        var result = AntigravityFoldHistory(source: "")
         let days = try prepare("""
             SELECT day, SUM(requests), SUM(fresh_input), SUM(output), SUM(cache_read)
             FROM usage_daily_rollups WHERE tool = ? AND day <= ? GROUP BY day
@@ -4722,7 +4730,43 @@ extension UsageEventLedger {
                 input: Int(sqlite3_column_int64(days, 2)), output: Int(sqlite3_column_int64(days, 3)),
                 cache: Int(sqlite3_column_int64(days, 4)))
         }
-        return result
+        let matches = result.recover(candidates)
+        try execute("BEGIN IMMEDIATE")
+        do {
+            for (source, requests) in matches {
+                for (key, date) in requests {
+                    try Task.checkCancellation()
+                    try run("INSERT OR IGNORE INTO antigravity_folded VALUES(?, ?, ?)",
+                            [.text(source), .text(key), .text(dayString(for: date))])
+                }
+            }
+            try execute("DELETE FROM antigravity_legacy_files")
+            try execute("COMMIT")
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
+    }
+
+    /// A cold cache may still have request-level evidence in the ledger.
+    /// Read it before ingest replaces the source.
+    func previousAntigravityEvents(fileKey: String) throws -> [CostUsageScanCache.ParsedEvent] {
+        let rows = try prepare("""
+            SELECT ts, model, fresh_input, output, cache_read, session_id, message_id FROM usage_events
+            WHERE tool = ? AND source_key = ? AND message_id <> ''
+            """)
+        defer { sqlite3_finalize(rows) }
+        bindAll([.text(ToolType.antigravity.rawValue), .text(fileKey)], to: rows)
+        var events: [CostUsageScanCache.ParsedEvent] = []
+        while true {
+            let step = sqlite3_step(rows)
+            if step == SQLITE_DONE { return events }
+            guard step == SQLITE_ROW, let model = columnText(rows, 1) else { throw UsageLedgerError.statement }
+            events.append(.init(date: Date(timeIntervalSince1970: sqlite3_column_double(rows, 0)),
+                                model: model, input: Int(sqlite3_column_int64(rows, 2)),
+                                output: Int(sqlite3_column_int64(rows, 3)), cache: Int(sqlite3_column_int64(rows, 4)),
+                                sessionId: columnText(rows, 5), messageId: columnText(rows, 6)))
+        }
     }
 }
 
