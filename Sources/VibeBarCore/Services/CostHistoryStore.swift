@@ -285,8 +285,9 @@ public actor CostHistoryStore {
         if let replacement, let moves = replacement.movedUsage {
             for point in moves {
                 let key = dateFormatter.string(from: point.date)
-                guard key >= replacement.fromKey,
-                      let i = storage.entries.firstIndex(where: { $0.tool == tool.rawValue && $0.date == key }),
+                // The scanner established eligibility when it recorded both
+                // sides. A retry after midnight must not drop only the debit.
+                guard let i = storage.entries.firstIndex(where: { $0.tool == tool.rawValue && $0.date == key }),
                       storage.entries[i].totalTokens >= point.totalTokens else { continue }
                 storage.entries[i].totalTokens -= point.totalTokens
                 storage.entries[i].costUSD = max(0, storage.entries[i].costUSD - point.costUSD)

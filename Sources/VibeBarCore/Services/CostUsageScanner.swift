@@ -3584,10 +3584,15 @@ public enum CostUsageScanner {
         var totals = CostAggregator(tool: .antigravity, now: now)
         _ = aggregateAntigravity(shifted, labels: labels, pricing: pricing, into: &totals)
         let movedIDs = Set(shifted.compactMap(\.messageId))
+        let destinations = Set(current.compactMap { event -> Date? in
+            guard let id = event.messageId, movedIDs.contains(id) else { return nil }
+            return calendar.startOfDay(for: event.date)
+        })
         let incoming = current.filter { event in
             guard let id = event.messageId, !id.isEmpty, event.date >= start,
                   after[id]?.count == 1 else { return false }
-            return movedIDs.contains(id) || before[id] == nil
+            return movedIDs.contains(id)
+                || (before[id] == nil && destinations.contains(calendar.startOfDay(for: event.date)))
         }
         var credits = CostAggregator(tool: .antigravity, now: now)
         _ = aggregateAntigravity(incoming, labels: labels, pricing: pricing, into: &credits)

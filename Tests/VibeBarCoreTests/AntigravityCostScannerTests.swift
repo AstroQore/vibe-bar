@@ -550,6 +550,14 @@ final class AntigravityCostScannerTests: XCTestCase {
         try await checkMigration(includeFolded: false, rotated: 10, version: 4, cold: true)
     }
 
+    func testInterruptedMoveKeepsBothSidesAfterWindowAdvances() async throws {
+        try await checkMigration(includeFolded: false, rotated: 10, cold: true, restart: true, delayed: true)
+    }
+
+    func testUnrelatedDayInMovingDatabaseRemainsVisible() async throws {
+        try await checkMigration(includeFolded: false, unrelated: true)
+    }
+
     func testInterruptedV6RepairSurvivesCacheLossAndRestart() async throws {
         try await checkMigration(includeFolded: false, rotated: 10, cold: true, restart: true)
     }
@@ -580,7 +588,8 @@ final class AntigravityCostScannerTests: XCTestCase {
     }
 
     private func checkMigration(includeFolded: Bool, rotated: Int = 0, destination: Int = 0,
-                                version: Int = 6, cold: Bool = false, restart: Bool = false) async throws {
+                                version: Int = 6, cold: Bool = false, restart: Bool = false,
+                                delayed: Bool = false, unrelated: Bool = false) async throws {
         defer { CostUsageScanner.antigravityTurnFetcherForTesting = nil }
         let home = try makeTempHome()
         defer { cleanup(home) }
@@ -590,9 +599,12 @@ final class AntigravityCostScannerTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_779_434_500)
         let old = now.addingTimeInterval(-40 * 86_400)
         let yesterday = now.addingTimeInterval(-86_400)
-        try writeAntigravityDB(at: db, turns: (includeFolded ? ["folded", "recent", "new"] : ["recent", "new"]).enumerated().map { index, id in
-            TurnSpec(idx: index, blob: encodeTurnBlob(
-                seconds: UInt64(now.timeIntervalSince1970), input: 12, output: 3,
+        var ids = includeFolded ? ["folded", "recent", "new"] : ["recent", "new"]
+        if unrelated { ids.append("other-day") }
+        try writeAntigravityDB(at: db, turns: ids.enumerated().map { index, id in
+            let date = id == "other-day" ? now.addingTimeInterval(-2 * 86_400) : now
+            return TurnSpec(idx: index, blob: encodeTurnBlob(
+                seconds: UInt64(date.timeIntervalSince1970), input: 12, output: 3,
                 cumulativeCache: 0, requestId: id
             ))
         })
@@ -640,6 +652,11 @@ final class AntigravityCostScannerTests: XCTestCase {
             CostUsageScanner.antigravityTurnFetcherForTesting = { _ in nil }
             let partial = await CostUsageScanner.scan(tool: .antigravity, homeDirectory: home.path, now: now, eventSink: ledger, historyStore: store)
             XCTAssertEqual(partial?.scanCoverage?.isComplete, false)
+            if unrelated {
+                _ = await store.mergeAndAugment(try XCTUnwrap(partial), retentionDays: 0)
+                let during = await store.history(for: .antigravity, days: 3, now: now)
+                XCTAssertEqual(during.days.map(\.totalTokens), [15, 15, 0])
+            }
             if restart {
                 CostUsageScanCache.eraseAll(homeDirectory: home.path)
                 store = CostHistoryStore(fileURL: historyURL)
@@ -648,17 +665,18 @@ final class AntigravityCostScannerTests: XCTestCase {
             }
             CostUsageScanner.antigravityTurnFetcherForTesting = { _ in [] }
         }
+        let retry = delayed ? Calendar.current.date(byAdding: .day, value: 30, to: now)! : now
         for pass in 1...2 {
-            let result = await CostUsageScanner.scan(tool: .antigravity, homeDirectory: home.path, now: now, eventSink: ledger, historyStore: store)
+            let result = await CostUsageScanner.scan(tool: .antigravity, homeDirectory: home.path, now: retry, eventSink: ledger, historyStore: store)
             let snapshot = try XCTUnwrap(result)
-            XCTAssertEqual(snapshot.todayTokens, 30)
-            XCTAssertEqual(snapshot.allTimeTokens, includeFolded ? 45 : 30 + retained)
+            XCTAssertEqual(snapshot.todayTokens, delayed ? 0 : 30)
+            XCTAssertEqual(snapshot.allTimeTokens, includeFolded || unrelated ? 45 : 30 + retained)
             _ = await store.mergeAndAugment(snapshot, retentionDays: 0)
             let history = await store.history(for: .antigravity, days: 2, now: now)
             XCTAssertEqual(history.days.map(\.totalTokens), [rotated + retained, 30 + destination])
             let coverage = try XCTUnwrap(snapshot.scanCoverage)
             XCTAssertTrue(coverage.isComplete)
-            if pass == 1 {
+            if pass == 1 && !delayed {
                 XCTAssertTrue(coverage.coveredDays.contains(Calendar.current.startOfDay(for: yesterday)))
             }
         }
