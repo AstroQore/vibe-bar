@@ -284,6 +284,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                     DROP TABLE IF EXISTS ingested_files;
                     DROP TABLE IF EXISTS antigravity_folded;
                     DROP TABLE IF EXISTS antigravity_legacy_files;
+                    DROP TABLE IF EXISTS antigravity_legacy_days;
                     DELETE FROM ledger_meta;
                     """
                 guard sqlite3_exec(database, reset, nil, nil, nil) == SQLITE_OK else {
@@ -345,6 +346,10 @@ public actor UsageEventLedger: CostUsageEventSink {
             CREATE TABLE IF NOT EXISTS antigravity_folded (
                 source_key TEXT NOT NULL, request_hash TEXT NOT NULL, day TEXT NOT NULL,
                 PRIMARY KEY(source_key, request_hash)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS antigravity_legacy_days (
+                day TEXT PRIMARY KEY, requests INTEGER NOT NULL, input INTEGER NOT NULL,
+                output INTEGER NOT NULL, cache_read INTEGER NOT NULL
             ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS antigravity_legacy_files (
                 file_key TEXT PRIMARY KEY, mtime REAL NOT NULL, size INTEGER NOT NULL, last_day TEXT NOT NULL
@@ -412,6 +417,9 @@ public actor UsageEventLedger: CostUsageEventSink {
         // The marker guards subsequent opens, including a restart before ingest.
         if storedMetaValue(database, antigravityStepDateReingestKey) == nil {
             let capture = """
+                INSERT OR IGNORE INTO antigravity_legacy_days
+                SELECT day, SUM(requests), SUM(fresh_input), SUM(output), SUM(cache_read)
+                FROM usage_daily_rollups WHERE tool = 'antigravity' GROUP BY day;
                 INSERT OR IGNORE INTO antigravity_legacy_files
                 SELECT file_key, mtime, size, (SELECT MAX(day) FROM usage_daily_rollups WHERE tool = 'antigravity')
                 FROM ingested_files WHERE tool = 'antigravity' AND size > 0
@@ -2651,7 +2659,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                 // the days past retention together.
                 for table in [
                     "usage_daily_rollups", "usage_events", "usage_source_rollups",
-                    "usage_rollup_rebuild", "usage_rollup_rebuild_days", "antigravity_folded"
+                    "usage_rollup_rebuild", "usage_rollup_rebuild_days", "antigravity_folded", "antigravity_legacy_days"
                 ] {
                     try run("DELETE FROM \(table) WHERE day < ?", [.text(retentionDay)])
                 }
@@ -2735,6 +2743,7 @@ public actor UsageEventLedger: CostUsageEventSink {
             try execute("DELETE FROM ingested_files")
             try execute("DELETE FROM antigravity_folded")
             try execute("DELETE FROM antigravity_legacy_files")
+            try execute("DELETE FROM antigravity_legacy_days")
             try execute("DELETE FROM usage_rollup_rebuild")
             try execute("DELETE FROM usage_rollup_rebuild_days")
             try execute("DELETE FROM usage_source_rollups")
@@ -4712,27 +4721,28 @@ extension UsageEventLedger {
         return files
     }
 
-    func recoverAntigravityFolds(_ candidates: [AntigravityFoldHistory.Candidate]) throws {
-        guard let lastDay = try scalarText("SELECT MAX(last_day) FROM antigravity_legacy_files", []) else { return }
-        var result = AntigravityFoldHistory(source: "")
-        let days = try prepare("""
-            SELECT day, SUM(requests), SUM(fresh_input), SUM(output), SUM(cache_read)
-            FROM usage_daily_rollups WHERE tool = ? AND day <= ? GROUP BY day
-            """)
-        defer { sqlite3_finalize(days) }
-        bindAll([.text(ToolType.antigravity.rawValue), .text(lastDay)], to: days)
-        while true {
-            let step = sqlite3_step(days)
-            if step == SQLITE_DONE { break }
-            guard step == SQLITE_ROW, let day = columnText(days, 0), let date = dayFormatter.date(from: day)
-            else { throw UsageLedgerError.statement }
-            result.legacyDays[date] = .init(requests: Int(sqlite3_column_int64(days, 1)),
-                input: Int(sqlite3_column_int64(days, 2)), output: Int(sqlite3_column_int64(days, 3)),
-                cache: Int(sqlite3_column_int64(days, 4)))
-        }
-        let matches = result.recover(candidates)
+    func recoverAntigravityFolds(_ candidates: [AntigravityFoldHistory.Candidate], completed: Set<String>) throws {
+        guard !completed.isEmpty else { return }
         try execute("BEGIN IMMEDIATE")
         do {
+            // A second scan may already have committed some of these files.
+            // Never spend the same portion of a historical total twice.
+            guard completed.isSubset(of: try legacyAntigravityFiles().keys) else {
+                throw UsageLedgerError.statement
+            }
+            var result = AntigravityFoldHistory(source: "")
+            let days = try prepare("SELECT day, requests, input, output, cache_read FROM antigravity_legacy_days")
+            defer { sqlite3_finalize(days) }
+            while true {
+                let step = sqlite3_step(days)
+                if step == SQLITE_DONE { break }
+                guard step == SQLITE_ROW, let day = columnText(days, 0), let date = dayFormatter.date(from: day)
+                else { throw UsageLedgerError.statement }
+                result.legacyDays[date] = .init(requests: Int(sqlite3_column_int64(days, 1)),
+                    input: Int(sqlite3_column_int64(days, 2)), output: Int(sqlite3_column_int64(days, 3)),
+                    cache: Int(sqlite3_column_int64(days, 4)))
+            }
+            let matches = result.recover(candidates)
             for (source, requests) in matches {
                 for (key, date) in requests {
                     try Task.checkCancellation()
@@ -4740,7 +4750,20 @@ extension UsageEventLedger {
                             [.text(source), .text(key), .text(dayString(for: date))])
                 }
             }
-            try execute("DELETE FROM antigravity_legacy_files")
+            for file in completed {
+                try run("DELETE FROM antigravity_legacy_files WHERE file_key = ?", [.text(file)])
+            }
+            // Unavailable files retain both their fingerprints and the
+            // unclaimed portion of each day, even across a restart.
+            if try scalarText("SELECT 1 FROM antigravity_legacy_files LIMIT 1", []) == nil {
+                try execute("DELETE FROM antigravity_legacy_days")
+            } else {
+                for (day, left) in result.legacyDays {
+                    try run("UPDATE antigravity_legacy_days SET requests=?, input=?, output=?, cache_read=? WHERE day=?",
+                            [.integer(Int64(left.requests)), .integer(Int64(left.input)), .integer(Int64(left.output)),
+                             .integer(Int64(left.cache)), .text(dayString(for: day))])
+                }
+            }
             try execute("COMMIT")
         } catch {
             try? execute("ROLLBACK")

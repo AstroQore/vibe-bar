@@ -131,7 +131,11 @@ final class AntigravityCostScannerTests: XCTestCase {
         try await checkFoldedScan(legacy: true)
     }
 
-    private func checkFoldedScan(legacy: Bool) async throws {
+    func testReturningLegacySourceAfterOtherDatabaseWasScanned() async throws {
+        try await checkFoldedScan(legacy: true, temporarilyUnavailable: true)
+    }
+
+    private func checkFoldedScan(legacy: Bool, temporarilyUnavailable: Bool = false) async throws {
         let folder = try makeTempHome()
         defer { try? FileManager.default.removeItem(at: folder) }
         let root = folder.appendingPathComponent(".gemini/antigravity/conversations")
@@ -206,9 +210,28 @@ final class AntigravityCostScannerTests: XCTestCase {
                 """, nil, nil, nil), SQLITE_OK)
         }
         let reopened = try UsageEventLedger(url: folder.appendingPathComponent("usage_events.sqlite3"))
+        if temporarilyUnavailable {
+            let backup = folder.appendingPathComponent("away.db")
+            try FileManager.default.moveItem(at: discovered, to: backup)
+            let healthy = root.appendingPathComponent("healthy.db")
+            try writeAntigravityDB(at: healthy, turns: [TurnSpec(idx: 1, blob: encodeTurnBlob(
+                seconds: expected, input: 3, output: 2, cumulativeCache: 0, requestId: "fresh"))])
+            for corrupt in [false, true] {
+                if corrupt { try Data("unreadable".utf8).write(to: discovered) }
+                let partial = await CostUsageScanner.scan(tool: .antigravity, homeDirectory: folder.path,
+                                                        now: now, eventSink: reopened)
+                XCTAssertEqual(partial?.todayTokens, 5)
+                let pending = try await reopened.legacyAntigravityFiles()
+                XCTAssertNotNil(pending[CostUsageScanCache.entryKey(for: discovered.path)])
+            }
+            try FileManager.default.removeItem(at: discovered)
+            try FileManager.default.moveItem(at: backup, to: discovered)
+            try FileManager.default.removeItem(at: healthy)
+        }
+        let extra = temporarilyUnavailable ? 1 : 0
         let filter = UsageLedgerFixtures.wideFilter(around: now)
         let before = try await reopened.summary(filter)
-        XCTAssertEqual(before.requests, 1)
+        XCTAssertEqual(before.requests, 1 + extra)
         for _ in 1...2 {
             CostUsageScanCache.eraseAll(homeDirectory: folder.path)
             let snap = await CostUsageScanner.scan(tool: .antigravity, homeDirectory: folder.path,
@@ -216,7 +239,7 @@ final class AntigravityCostScannerTests: XCTestCase {
             XCTAssertEqual(snap?.allTimeTokens, 18)
             XCTAssertEqual(snap?.todayTokens, 0)
             let after = try await reopened.summary(filter)
-            XCTAssertEqual(after.requests, 1, "A single request must stay single after re-ingest")
+            XCTAssertEqual(after.requests, 1 + extra, "A single request must stay single after re-ingest")
         }
         // A new request in this same old conversation shares its
         // legacy day, but has a later step and its own response ID.
@@ -250,7 +273,7 @@ final class AntigravityCostScannerTests: XCTestCase {
             XCTAssertEqual(snap?.todayTokens, 18)
             XCTAssertEqual(snap?.allTimeTokens, 36)
             let after = try await reopened.summary(filter)
-            XCTAssertEqual(after.requests, 2)
+            XCTAssertEqual(after.requests, 2 + extra)
         }
         let other = try await reopened.antigravityFolds(sessionID: "another")
         XCTAssertTrue(other.dates.isEmpty)

@@ -3285,30 +3285,33 @@ public enum CostUsageScanner {
         var coverage = ScanCoverageRecorder(now: now)
 
         let ledger = eventSink as? UsageEventLedger
+        var canReclock = true
         if let ledger {
             do {
                 let legacy = try await ledger.legacyAntigravityFiles()
                 if !legacy.isEmpty {
-                    guard discovery.isComplete else { throw AntigravityLiveDatabaseReader.ReadError.unreadable }
+                    var completed = Set<String>()
                     var candidates: [AntigravityFoldHistory.Candidate] = []
                     for cascade in cascades {
                         for file in cascade.dbFiles {
-                            guard let stamp = legacy[CostUsageScanCache.entryKey(for: file.path)] else { continue }
+                            let key = CostUsageScanCache.entryKey(for: file.path)
+                            guard let stamp = legacy[key] else { continue }
                             try Task.checkCancellation()
-                            _ = try AntigravityLiveDatabaseReader.readTurns(at: file) { turn, step in
+                            let read = AntigravityLiveDatabaseReader.readTurns(at: file) { turn, step in
                                 guard step <= stamp.addingTimeInterval(1) else { return }
                                 candidates.append(.init(session: cascade.id, turn: turn, step: step))
-                            }.get()
+                            }
+                            if case .success = read { completed.insert(key) }
                         }
                     }
-                    try await ledger.recoverAntigravityFolds(candidates)
+                    try await ledger.recoverAntigravityFolds(candidates, completed: completed)
                 }
             } catch {
                 allDatabasesRead = false
                 completedRequiredDatabaseReparses = false
+                canReclock = false
             }
         }
-        let canReclock = completedRequiredDatabaseReparses
         var movedUsage: [DailyCostPoint] = []
         for cascade in cascades {
             if Task.isCancelled {
