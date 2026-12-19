@@ -285,6 +285,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                     DROP TABLE IF EXISTS antigravity_folded;
                     DROP TABLE IF EXISTS antigravity_legacy_files;
                     DROP TABLE IF EXISTS antigravity_legacy_days;
+                    DROP TABLE IF EXISTS antigravity_replay;
                     DELETE FROM ledger_meta;
                     """
                 guard sqlite3_exec(database, reset, nil, nil, nil) == SQLITE_OK else {
@@ -347,9 +348,13 @@ public actor UsageEventLedger: CostUsageEventSink {
                 source_key TEXT NOT NULL, request_hash TEXT NOT NULL, day TEXT NOT NULL,
                 PRIMARY KEY(source_key, request_hash)
             ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS antigravity_replay (
+                file_key TEXT PRIMARY KEY, day TEXT NOT NULL
+            ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS antigravity_legacy_days (
                 day TEXT PRIMARY KEY, requests INTEGER NOT NULL, input INTEGER NOT NULL,
-                output INTEGER NOT NULL, cache_read INTEGER NOT NULL
+                output INTEGER NOT NULL, cache_read INTEGER NOT NULL,
+                winners TEXT NOT NULL DEFAULT '[]'
             ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS antigravity_legacy_files (
                 file_key TEXT PRIMARY KEY, mtime REAL NOT NULL, size INTEGER NOT NULL, last_day TEXT NOT NULL
@@ -417,7 +422,7 @@ public actor UsageEventLedger: CostUsageEventSink {
         // The marker guards subsequent opens, including a restart before ingest.
         if storedMetaValue(database, antigravityStepDateReingestKey) == nil {
             let capture = """
-                INSERT OR IGNORE INTO antigravity_legacy_days
+                INSERT OR IGNORE INTO antigravity_legacy_days(day, requests, input, output, cache_read)
                 SELECT day, SUM(requests), SUM(fresh_input), SUM(output), SUM(cache_read)
                 FROM usage_daily_rollups WHERE tool = 'antigravity' GROUP BY day;
                 INSERT OR IGNORE INTO antigravity_legacy_files
@@ -1493,6 +1498,9 @@ public actor UsageEventLedger: CostUsageEventSink {
                         sources: coveredSources
                     )
                 }
+            }
+            if batch.tool == .antigravity, batch.size >= 0 {
+                try run("DELETE FROM antigravity_replay WHERE file_key = ?", [.text(fileKey)])
             }
             try run(
                 """
@@ -2659,7 +2667,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                 // the days past retention together.
                 for table in [
                     "usage_daily_rollups", "usage_events", "usage_source_rollups",
-                    "usage_rollup_rebuild", "usage_rollup_rebuild_days", "antigravity_folded", "antigravity_legacy_days"
+                    "usage_rollup_rebuild", "usage_rollup_rebuild_days", "antigravity_folded", "antigravity_legacy_days", "antigravity_replay"
                 ] {
                     try run("DELETE FROM \(table) WHERE day < ?", [.text(retentionDay)])
                 }
@@ -2742,6 +2750,7 @@ public actor UsageEventLedger: CostUsageEventSink {
             try execute("DELETE FROM usage_daily_rollups")
             try execute("DELETE FROM ingested_files")
             try execute("DELETE FROM antigravity_folded")
+            try execute("DELETE FROM antigravity_replay")
             try execute("DELETE FROM antigravity_legacy_files")
             try execute("DELETE FROM antigravity_legacy_days")
             try execute("DELETE FROM usage_rollup_rebuild")
@@ -4721,8 +4730,21 @@ extension UsageEventLedger {
         return files
     }
 
+    func antigravityReplayFiles() throws -> Set<String> {
+        let rows = try prepare("SELECT file_key FROM antigravity_replay")
+        defer { sqlite3_finalize(rows) }
+        var keys = Set<String>()
+        while true {
+            let step = sqlite3_step(rows)
+            if step == SQLITE_DONE { return keys }
+            guard step == SQLITE_ROW, let key = columnText(rows, 0) else { throw UsageLedgerError.statement }
+            keys.insert(key)
+        }
+    }
+
     func recoverAntigravityFolds(_ candidates: [AntigravityFoldHistory.Candidate], completed: Set<String>) throws {
         guard !completed.isEmpty else { return }
+        try runReingestMigrationsIfNeeded()
         try execute("BEGIN IMMEDIATE")
         do {
             // A second scan may already have committed some of these files.
@@ -4731,24 +4753,36 @@ extension UsageEventLedger {
                 throw UsageLedgerError.statement
             }
             var result = AntigravityFoldHistory(source: "")
-            let days = try prepare("SELECT day, requests, input, output, cache_read FROM antigravity_legacy_days")
+            var prior: [AntigravityFoldHistory.Candidate] = []
+            let days = try prepare("SELECT day, requests, input, output, cache_read, winners FROM antigravity_legacy_days")
             defer { sqlite3_finalize(days) }
             while true {
                 let step = sqlite3_step(days)
                 if step == SQLITE_DONE { break }
                 guard step == SQLITE_ROW, let day = columnText(days, 0), let date = dayFormatter.date(from: day)
                 else { throw UsageLedgerError.statement }
+                guard let json = columnText(days, 5) else { throw UsageLedgerError.statement }
+                prior += try JSONDecoder().decode([AntigravityFoldHistory.Candidate].self, from: Data(json.utf8))
                 result.legacyDays[date] = .init(requests: Int(sqlite3_column_int64(days, 1)),
                     input: Int(sqlite3_column_int64(days, 2)), output: Int(sqlite3_column_int64(days, 3)),
                     cache: Int(sqlite3_column_int64(days, 4)))
             }
-            let matches = result.recover(candidates)
-            for (source, requests) in matches {
-                for (key, date) in requests {
-                    try Task.checkCancellation()
-                    try run("INSERT OR IGNORE INTO antigravity_folded VALUES(?, ?, ?)",
-                            [.text(source), .text(key), .text(dayString(for: date))])
-                }
+            let matches = result.recover(prior + candidates)
+            let winning = Set(matches.map(\.hash))
+            for lost in prior where !lost.hash.isEmpty && !winning.contains(lost.hash) {
+                // A late earlier turn displaced this claim. Both the parsed
+                // cache and the SQL fingerprint have to admit the released row.
+                try run("DELETE FROM antigravity_folded WHERE source_key=? AND request_hash=?",
+                        [.text(lost.source), .text(lost.hash)])
+                try run("DELETE FROM ingested_files WHERE file_key=? AND tool=?",
+                        [.text(lost.file), .text(ToolType.antigravity.rawValue)])
+                try run("INSERT OR REPLACE INTO antigravity_replay VALUES (?, ?)",
+                        [.text(lost.file), .text(dayString(for: lost.day))])
+            }
+            for item in matches where !item.hash.isEmpty {
+                try Task.checkCancellation()
+                try run("INSERT OR IGNORE INTO antigravity_folded VALUES(?, ?, ?)",
+                        [.text(item.source), .text(item.hash), .text(dayString(for: item.day))])
             }
             for file in completed {
                 try run("DELETE FROM antigravity_legacy_files WHERE file_key = ?", [.text(file)])
@@ -4758,10 +4792,11 @@ extension UsageEventLedger {
             if try scalarText("SELECT 1 FROM antigravity_legacy_files LIMIT 1", []) == nil {
                 try execute("DELETE FROM antigravity_legacy_days")
             } else {
-                for (day, left) in result.legacyDays {
-                    try run("UPDATE antigravity_legacy_days SET requests=?, input=?, output=?, cache_read=? WHERE day=?",
-                            [.integer(Int64(left.requests)), .integer(Int64(left.input)), .integer(Int64(left.output)),
-                             .integer(Int64(left.cache)), .text(dayString(for: day))])
+                let grouped = Dictionary(grouping: matches, by: \.day)
+                for day in result.legacyDays.keys {
+                    let data = try JSONEncoder().encode(grouped[day] ?? [])
+                    try run("UPDATE antigravity_legacy_days SET winners=? WHERE day=?",
+                            [.text(String(decoding: data, as: UTF8.self)), .text(dayString(for: day))])
                 }
             }
             try execute("COMMIT")

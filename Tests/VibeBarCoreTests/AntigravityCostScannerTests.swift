@@ -300,12 +300,43 @@ final class AntigravityCostScannerTests: XCTestCase {
         folds.legacyDays[Calendar.current.startOfDay(for: original)] =
             .init(requests: 1, input: 11, output: 7, cache: 0)
         let matches = folds.recover([
-            .init(session: "later", turn: second, step: step),
-            .init(session: "first", turn: first, step: original)
+            .init(file: "b", session: "later", turn: second, step: step),
+            .init(file: "a", session: "first", turn: first, step: original)
         ])
         let source = PrivacyPreservingHash.fileComponent(prefix: "ag-session", rawValue: "first")
         XCTAssertEqual(matches.count, 1)
-        XCTAssertNotNil(matches[source]?[AntigravityFoldHistory.key(source, "first")])
+        XCTAssertEqual(matches.first?.hash, AntigravityFoldHistory.key(source, "first"))
+    }
+
+    func testLaterBatchReleasesEarlierProvisionalClaim() async throws {
+        let (ledger, home) = try UsageLedgerFixtures.makeLedger("LegacyOrder")
+        defer { cleanup(home) }
+        let original = Date(timeIntervalSince1970: 1_796_100_000)
+        let first = try XCTUnwrap(AntigravitySessionReader.decodeTurn(blob: encodeTurnBlob(
+            seconds: 1_796_100_000, input: 11, output: 7, cumulativeCache: 0, requestId: "response"
+        )))
+        let day = await ledger.dayString(for: original)
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(home.appendingPathComponent("usage_events.sqlite3").path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_exec(db, """
+            INSERT INTO antigravity_legacy_files VALUES ('a',1,1,'\(day)'),('b',1,1,'\(day)');
+            INSERT INTO antigravity_legacy_days(day, requests,input,output,cache_read) VALUES ('\(day)',1,11,7,0);
+            """, nil, nil, nil), SQLITE_OK)
+        try await ledger.recoverAntigravityFolds([
+            .init(file: "b", session: "later", turn: first, step: original.addingTimeInterval(60))
+        ], completed: ["b"])
+        let b = try await ledger.antigravityFolds(sessionID: "later")
+        XCTAssertEqual(b.dates.count, 1)
+        try await ledger.recoverAntigravityFolds([
+            .init(file: "a", session: "earlier", turn: first, step: original)
+        ], completed: ["a"])
+        let released = try await ledger.antigravityFolds(sessionID: "later")
+        let winner = try await ledger.antigravityFolds(sessionID: "earlier")
+        let replay = try await ledger.antigravityReplayFiles()
+        XCTAssertTrue(released.dates.isEmpty)
+        XCTAssertEqual(winner.dates.count, 1)
+        XCTAssertEqual(replay, ["b"])
     }
 
     func testDesktopRequestUsesMatchingStepDateAndPreservesOtherTimestamps() throws {

@@ -3286,6 +3286,8 @@ public enum CostUsageScanner {
 
         let ledger = eventSink as? UsageEventLedger
         var canReclock = true
+        var failedRecovery = Set<String>()
+        var replayFiles = Set<String>()
         if let ledger {
             do {
                 let legacy = try await ledger.legacyAntigravityFiles()
@@ -3299,13 +3301,15 @@ public enum CostUsageScanner {
                             try Task.checkCancellation()
                             let read = AntigravityLiveDatabaseReader.readTurns(at: file) { turn, step in
                                 guard step <= stamp.addingTimeInterval(1) else { return }
-                                candidates.append(.init(session: cascade.id, turn: turn, step: step))
+                                candidates.append(.init(file: key, session: cascade.id, turn: turn, step: step))
                             }
                             if case .success = read { completed.insert(key) }
+                            else { failedRecovery.insert(key) }
                         }
                     }
                     try await ledger.recoverAntigravityFolds(candidates, completed: completed)
                 }
+                replayFiles = try await ledger.antigravityReplayFiles()
             } catch {
                 allDatabasesRead = false
                 completedRequiredDatabaseReparses = false
@@ -3341,8 +3345,19 @@ public enum CostUsageScanner {
                 }
                 let cached = cache.reusable(for: dbFile.path, mtime: mtime, size: size)
                 let sourceKey = CostUsageScanCache.entryKey(for: dbFile.path)
+                if failedRecovery.contains(sourceKey) {
+                    allDatabasesRead = false
+                    completedRequiredDatabaseReparses = false
+                    if let cached {
+                        _ = aggregateAntigravity(retainedEvents(cached, cutoff: cutoff), labels: labels,
+                                                 pricing: pricing, into: &aggregator)
+                    }
+                    handledByDB = true
+                    continue
+                }
+                let replay = replayFiles.contains(sourceKey)
                 var moved = cache.entries[sourceKey]?.movedUsage ?? []
-                if let cached, !shouldReparseDatabases {
+                if let cached, !shouldReparseDatabases, !replay {
                     let retained = retainedEvents(cached, cutoff: cutoff)
                     if retained.count != cached.count {
                         cache.store(retained, for: dbFile.path, mtime: mtime, size: size)
@@ -3380,7 +3395,7 @@ public enum CostUsageScanner {
                     // cannot subtract a single request from a historical rollup.
                     // A new request in the same old conversation has a new ID.
                     var frozen: [String: Date] = [:]
-                    for event in previous where event.date < historyStart {
+                    for event in previous where !replay && event.date < historyStart {
                         if let id = event.messageId { frozen[id] = event.date }
                     }
                     let parsed = antigravityEvents(

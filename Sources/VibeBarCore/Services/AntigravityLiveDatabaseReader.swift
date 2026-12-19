@@ -7,42 +7,50 @@ struct AntigravityFoldHistory: Sendable {
     var dates: [String: Date] = [:]
     struct Remaining: Sendable {
         var requests, input, output, cache: Int
-        mutating func consume(_ turn: AntigravitySessionReader.Turn) -> Bool {
-            let used = CostUsageScanner.antigravityOutputTokens(turn)
-            guard requests > 0, input >= turn.inputTokens, output >= used, cache >= turn.cacheReadTokens else { return false }
-            if requests == 1 && (input != turn.inputTokens || output != used || cache != turn.cacheReadTokens) {
+        mutating func consume(_ item: Candidate) -> Bool {
+            guard requests > 0, input >= item.input, output >= item.output, cache >= item.cache else { return false }
+            if requests == 1 && (input != item.input || output != item.output || cache != item.cache) {
                 return false
             }
             requests -= 1
-            input -= turn.inputTokens
-            output -= used
-            cache -= turn.cacheReadTokens
+            input -= item.input
+            output -= item.output
+            cache -= item.cache
             return true
         }
     }
     var legacyDays: [Date: Remaining] = [:]
-    struct Candidate: Sendable {
-        let session: String
-        let turn: AntigravitySessionReader.Turn
-        let step: Date
+
+    /// Only provisional winners survive between recovery batches. No
+    /// plaintext identifiers or session content leave the source database.
+    struct Candidate: Sendable, Codable, Equatable {
+        let file, source, hash: String
+        let day, step: Date
+        let input, output, cache: Int
+
+        init(file: String, session: String, turn: AntigravitySessionReader.Turn, step: Date) {
+            self.file = file
+            self.source = PrivacyPreservingHash.fileComponent(prefix: "ag-session", rawValue: session)
+            self.hash = turn.requestId.flatMap { $0.isEmpty ? nil : $0 }.map {
+                AntigravityFoldHistory.key(PrivacyPreservingHash.fileComponent(prefix: "ag-session", rawValue: session), $0)
+            } ?? ""
+            self.day = Calendar.current.startOfDay(for: turn.date)
+            self.step = step
+            input = turn.inputTokens
+            output = CostUsageScanner.antigravityOutputTokens(turn)
+            cache = turn.cacheReadTokens
+        }
     }
 
-    // Allocate each historical request once across all files, in the
-    // order in which the provider actually generated those requests.
-    mutating func recover(_ candidates: [Candidate]) -> [String: [String: Date]] {
-        var matches: [String: [String: Date]] = [:]
+    // Compete against earlier batches as well as this one. For an equal
+    // amount, opening databases in a different order cannot change the winner.
+    mutating func recover(_ candidates: [Candidate]) -> [Candidate] {
         let ordered = candidates.sorted {
             if $0.step != $1.step { return $0.step < $1.step }
-            return $0.session < $1.session
+            if $0.source != $1.source { return $0.source < $1.source }
+            return $0.hash < $1.hash
         }
-        for item in ordered {
-            let day = Calendar.current.startOfDay(for: item.turn.date)
-            guard legacyDays[day]?.consume(item.turn) == true,
-                  let id = item.turn.requestId, !id.isEmpty else { continue }
-            let session = PrivacyPreservingHash.fileComponent(prefix: "ag-session", rawValue: item.session)
-            matches[session, default: [:]][Self.key(session, id)] = day
-        }
-        return matches
+        return ordered.filter { legacyDays[$0.day]?.consume($0) == true }
     }
 
     static func key(_ source: String, _ id: String) -> String {
