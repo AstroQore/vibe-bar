@@ -72,7 +72,7 @@ public actor CostHistoryStore {
         // nil once v7 is consumed. False means v7 overlaps an older
         // replacement, which still applies on days without any moves.
         var pendingStepDateRepair: Bool? = nil
-        var pendingStepMoves: [String: [DailyCostPoint]]? = nil
+        var pendingStepMoves: [String: StepDateReceipt]? = nil
         /// Tools whose whole retained history the next complete scan must
         /// replace — see `applyHistoryCorrectionsIfNeeded` (v4) and
         /// `mergeAndAugment`. `nil` when nothing is pending.
@@ -105,7 +105,7 @@ public actor CostHistoryStore {
             self.schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
             self.calculationVersion = try c.decodeIfPresent(Int.self, forKey: .calculationVersion)
             self.historyCorrectionVersion = try c.decodeIfPresent(Int.self, forKey: .historyCorrectionVersion)
-            self.pendingStepMoves = try c.decodeIfPresent([String: [DailyCostPoint]].self, forKey: .pendingStepMoves)
+            self.pendingStepMoves = try c.decodeIfPresent([String: StepDateReceipt].self, forKey: .pendingStepMoves)
             self.pendingStepDateRepair = try c.decodeIfPresent(Bool.self, forKey: .pendingStepDateRepair)
             self.pendingRecentDayReplacements = try c.decodeIfPresent(
                 [String].self, forKey: .pendingRecentDayReplacements
@@ -287,8 +287,15 @@ public actor CostHistoryStore {
                 let key = dateFormatter.string(from: point.date)
                 // The scanner established eligibility when it recorded both
                 // sides. A retry after midnight must not drop only the debit.
-                guard let i = storage.entries.firstIndex(where: { $0.tool == tool.rawValue && $0.date == key }),
-                      storage.entries[i].totalTokens >= point.totalTokens else { continue }
+                guard let i = storage.entries.firstIndex(where: { $0.tool == tool.rawValue && $0.date == key }) else {
+                    // A vanished source cannot recreate the destination below.
+                    if point.totalTokens < 0 {
+                        storage.entries.append(Entry(tool: tool.rawValue, date: key,
+                            costUSD: max(0, -point.costUSD), totalTokens: -point.totalTokens))
+                    }
+                    continue
+                }
+                guard storage.entries[i].totalTokens >= point.totalTokens else { continue }
                 storage.entries[i].totalTokens -= point.totalTokens
                 storage.entries[i].costUSD = max(0, storage.entries[i].costUSD - point.costUSD)
                 storage.entries[i].models = nil
@@ -370,9 +377,9 @@ public actor CostHistoryStore {
             && storage.pendingRecentDayReplacements?.contains(toolKey) == true
         var receipts = storage.pendingStepMoves ?? [:]
         if dateRepair, let incoming = snapshot.scanCoverage?.stepMoves {
-            receipts.merge(incoming) { saved, _ in saved }
+            receipts.merge(incoming) { saved, latest in saved.advancing(with: latest.observed) }
         }
-        let totals = Dictionary(grouping: receipts.values.joined(), by: \.date).map { date, moves in
+        let totals = Dictionary(grouping: receipts.values.flatMap(\.moves), by: \.date).map { date, moves in
             DailyCostPoint(date: date, costUSD: moves.reduce(0) { $0 + $1.costUSD },
                            totalTokens: moves.reduce(0) { $0 + $1.totalTokens })
         }
@@ -839,12 +846,19 @@ public actor CostHistoryStore {
         return true
     }
 
+    func pendingStepReceipts() -> [String: StepDateReceipt] {
+        load().pendingStepMoves ?? [:]
+    }
+
     /// A crash after ledger ingest must not erase the only remaining
-    /// evidence of the original day. Keep the first receipt per source.
-    func stageStepMoves(_ moves: [DailyCostPoint], source: String) -> Bool {
+    /// evidence of the original day. Preserve the debit while allowing
+    /// a still-growing file to advance its contribution.
+    func stageStepMoves(_ receipt: StepDateReceipt, source: String) -> Bool {
         var storage = load()
-        guard storage.pendingStepDateRepair != nil, !moves.isEmpty,
-              storage.pendingStepMoves?[source] == nil else { return true }
+        guard storage.pendingStepDateRepair != nil else { return true }
+        let saved = storage.pendingStepMoves?[source]
+        let moves = saved?.advancing(with: receipt.observed) ?? receipt
+        guard moves != saved else { return true }
         if storage.pendingStepMoves == nil { storage.pendingStepMoves = [:] }
         storage.pendingStepMoves?[source] = moves
         guard persist(storage) else { return false }

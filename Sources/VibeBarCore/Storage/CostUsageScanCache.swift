@@ -209,7 +209,7 @@ public struct CostUsageScanCache: Codable, Sendable {
         var rolloutVersion: Int? = nil
         /// A partial scan can cache corrected events before history accepts
         /// the replacement. Keep the old days with their source across retries.
-        var movedUsage: [DailyCostPoint]? = nil
+        var movedUsage: StepDateReceipt? = nil
     }
 
     public var schemaVersion: Int

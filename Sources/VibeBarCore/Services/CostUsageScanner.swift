@@ -3317,7 +3317,8 @@ public enum CostUsageScanner {
                 canReclock = false
             }
         }
-        var movedUsage: [String: [DailyCostPoint]] = [:]
+        let savedMoves = await historyStore?.pendingStepReceipts() ?? [:]
+        var movedUsage: [String: StepDateReceipt] = [:]
         for cascade in cascades {
             if Task.isCancelled {
                 CostUsageScanCacheStore.shared.checkin(
@@ -3357,7 +3358,7 @@ public enum CostUsageScanner {
                     continue
                 }
                 let replay = replayFiles.contains(sourceKey)
-                var moved = cache.entries[sourceKey]?.movedUsage ?? []
+                var receipt = savedMoves[sourceKey] ?? cache.entries[sourceKey]?.movedUsage
                 if let cached, !shouldReparseDatabases, !replay {
                     let retained = retainedEvents(cached, cutoff: cutoff)
                     if retained.count != cached.count {
@@ -3367,7 +3368,7 @@ public enum CostUsageScanner {
                         retained, labels: labels, pricing: pricing,
                         into: &aggregator, collecting: eventSink != nil
                     )
-                    if !moved.isEmpty { movedUsage[sourceKey] = moved }
+                    if let receipt { movedUsage[sourceKey] = receipt }
                     coverage.record(eventDates: retained.lazy.map(\.date), lastWrite: mtime)
                     await emit(eventSink, tool: .antigravity, file: dbFile, mtime: mtime, size: size, events: priced,
                                retainedSince: cutoff)
@@ -3402,22 +3403,33 @@ public enum CostUsageScanner {
                     let parsed = antigravityEvents(
                         fromDB: turns, sessionId: cascade.id, cutoff: cutoff, frozenDates: frozen
                     )
-                    if shouldReparseDatabases, moved.isEmpty, !previous.isEmpty {
-                        moved = displacedUsage(previous: previous, current: parsed,
+                    var moves = receipt?.moves ?? []
+                    if shouldReparseDatabases, moves.isEmpty, !previous.isEmpty {
+                        moves = displacedUsage(previous: previous, current: parsed,
                                                since: historyStart, now: now, labels: labels, pricing: pricing)
+                    }
+                    if !moves.isEmpty {
+                        var live = CostAggregator(tool: .antigravity, now: now)
+                        _ = aggregateAntigravity(parsed, labels: labels, pricing: pricing, into: &live)
+                        let observed = moves.map { move in
+                            let amount = live.byDay[move.date]
+                            return DailyCostPoint(date: move.date, costUSD: amount?.cost ?? 0,
+                                                  totalTokens: amount?.tokens ?? 0)
+                        }
+                        receipt = receipt?.advancing(with: observed) ?? StepDateReceipt(moves: moves, observed: observed)
                     }
                     // Journal the original dates before replacing either the
                     // ledger rows or the rebuildable projection.
-                    if !moved.isEmpty, let historyStore,
-                       !(await historyStore.stageStepMoves(moved, source: sourceKey)) {
+                    if let receipt, let historyStore,
+                       !(await historyStore.stageStepMoves(receipt, source: sourceKey)) {
                         allDatabasesRead = false
                         completedRequiredDatabaseReparses = false
                         handledByDB = true
                         continue
                     }
                     cache.store(parsed, for: dbFile.path, mtime: mtime, size: size)
-                    if !moved.isEmpty { cache.entries[sourceKey]?.movedUsage = moved }
-                    if !moved.isEmpty { movedUsage[sourceKey] = moved }
+                    if let receipt { cache.entries[sourceKey]?.movedUsage = receipt }
+                    if let receipt { movedUsage[sourceKey] = receipt }
                     let priced = aggregateAntigravity(
                         parsed, labels: labels, pricing: pricing,
                         into: &aggregator, collecting: eventSink != nil
@@ -3551,7 +3563,7 @@ public enum CostUsageScanner {
             cache, homeDirectory: homeDirectory, tool: .antigravity, retentionDays: retentionDays
         )
         var snapshot = aggregator.snapshot(jsonlFilesFound: fileCount)
-        for point in movedUsage.values.joined() where point.date >= historyStart {
+        for point in movedUsage.values.flatMap(\.moves) where point.date >= historyStart {
             coverage.record(start: point.date, lastWrite: point.date)
         }
         snapshot.scanCoverage = coverage.coverage(isComplete: allDatabasesRead)

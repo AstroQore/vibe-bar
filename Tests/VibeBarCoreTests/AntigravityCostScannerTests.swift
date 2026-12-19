@@ -587,9 +587,18 @@ final class AntigravityCostScannerTests: XCTestCase {
         XCTAssertEqual(merged.todayTokens, 15)
     }
 
+    func testPendingCreditCreatesAbsentDestinationAfterSourceDisappears() async throws {
+        try await checkMigration(includeFolded: false, restart: true, disappear: true)
+    }
+
+    func testPendingCreditAdvancesAsDatabaseGrowsWithoutCountingTwice() async throws {
+        try await checkMigration(includeFolded: false, destination: 100, restart: true, grow: true)
+    }
+
     private func checkMigration(includeFolded: Bool, rotated: Int = 0, destination: Int = 0,
                                 version: Int = 6, cold: Bool = false, restart: Bool = false,
-                                delayed: Bool = false, unrelated: Bool = false) async throws {
+                                delayed: Bool = false, unrelated: Bool = false,
+                                disappear: Bool = false, grow: Bool = false) async throws {
         defer { CostUsageScanner.antigravityTurnFetcherForTesting = nil }
         let home = try makeTempHome()
         defer { cleanup(home) }
@@ -643,7 +652,11 @@ final class AntigravityCostScannerTests: XCTestCase {
          "entries":[{"tool":"antigravity","date":"\(formatter.string(from: now))","costUSD":0,"totalTokens":\(destination)},
                     {"tool":"antigravity","date":"\(formatter.string(from: yesterday))","costUSD":1,"totalTokens":\(15 + rotated + retained)}]}
         """
-        try seed.write(to: historyURL, atomically: true, encoding: .utf8)
+        let historySeed = disappear ? seed.replacingOccurrences(
+            of: #"\{"tool":"antigravity","date":"[^"]+","costUSD":0,"totalTokens":0\},"#,
+            with: "", options: .regularExpression) : seed
+        if disappear { XCTAssertNotEqual(historySeed, seed) }
+        try historySeed.write(to: historyURL, atomically: true, encoding: .utf8)
         var store = CostHistoryStore(fileURL: historyURL)
         let initial = await store.history(for: .antigravity, days: 2, now: now)
         XCTAssertEqual(initial.days.map(\.totalTokens), [15 + rotated + retained, destination])
@@ -665,18 +678,26 @@ final class AntigravityCostScannerTests: XCTestCase {
             }
             CostUsageScanner.antigravityTurnFetcherForTesting = { _ in [] }
         }
+        if disappear || grow { try FileManager.default.removeItem(at: db) }
+        if grow {
+            try writeAntigravityDB(at: db, turns: ["recent", "new", "appended"].enumerated().map { index, id in
+                TurnSpec(idx: index, blob: encodeTurnBlob(seconds: UInt64(now.timeIntervalSince1970),
+                    input: 12, output: 3, cumulativeCache: 0, requestId: id))
+            })
+        }
+        let target = grow ? 45 : 30
         let retry = delayed ? Calendar.current.date(byAdding: .day, value: 30, to: now)! : now
         for pass in 1...2 {
             let result = await CostUsageScanner.scan(tool: .antigravity, homeDirectory: home.path, now: retry, eventSink: ledger, historyStore: store)
             let snapshot = try XCTUnwrap(result)
-            XCTAssertEqual(snapshot.todayTokens, delayed ? 0 : 30)
-            XCTAssertEqual(snapshot.allTimeTokens, includeFolded || unrelated ? 45 : 30 + retained)
+            XCTAssertEqual(snapshot.todayTokens, delayed || disappear ? 0 : target)
+            XCTAssertEqual(snapshot.allTimeTokens, disappear ? 0 : (includeFolded || unrelated ? 45 : target + retained))
             _ = await store.mergeAndAugment(snapshot, retentionDays: 0)
             let history = await store.history(for: .antigravity, days: 2, now: now)
-            XCTAssertEqual(history.days.map(\.totalTokens), [rotated + retained, 30 + destination])
+            XCTAssertEqual(history.days.map(\.totalTokens), [rotated + retained, target + destination])
             let coverage = try XCTUnwrap(snapshot.scanCoverage)
             XCTAssertTrue(coverage.isComplete)
-            if pass == 1 && !delayed {
+            if pass == 1 && !delayed && !disappear {
                 XCTAssertTrue(coverage.coveredDays.contains(Calendar.current.startOfDay(for: yesterday)))
             }
         }
