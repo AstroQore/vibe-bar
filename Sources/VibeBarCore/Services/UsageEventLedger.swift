@@ -408,6 +408,17 @@ public actor UsageEventLedger: CostUsageEventSink {
         guard Self.migrateCursorToolRows(database) else {
             throw UsageLedgerError.open
         }
+        // Capture before *any* older re-ingest removes source fingerprints.
+        // The marker guards subsequent opens, including a restart before ingest.
+        if storedMetaValue(database, antigravityStepDateReingestKey) == nil {
+            let capture = """
+                INSERT OR IGNORE INTO antigravity_legacy_files
+                SELECT file_key, mtime, size, (SELECT MAX(day) FROM usage_daily_rollups WHERE tool = 'antigravity')
+                FROM ingested_files WHERE tool = 'antigravity' AND size > 0
+                AND EXISTS (SELECT 1 FROM usage_daily_rollups WHERE tool = 'antigravity');
+                """
+            guard sqlite3_exec(database, capture, nil, nil, nil) == SQLITE_OK else { throw UsageLedgerError.open }
+        }
         guard Self.migrateAntigravityRelativeClockReingest(database) else {
             throw UsageLedgerError.open
         }
@@ -2026,16 +2037,6 @@ public actor UsageEventLedger: CostUsageEventSink {
                         [.text(migration.tool.rawValue)]
                     )
                     deletedRows = sqlite3_changes(database)
-                }
-                if migration.key == Self.antigravityStepDateReingestKey {
-                    // Existing rollups predate request receipts. Preserve evidence
-                    // that a specific file was ingested before changing its clock.
-                    try run("""
-                        INSERT OR IGNORE INTO antigravity_legacy_files
-                        SELECT file_key, mtime, size, (SELECT MAX(day) FROM usage_daily_rollups WHERE tool = ?)
-                        FROM ingested_files WHERE tool = ? AND size > 0
-                        AND EXISTS (SELECT 1 FROM usage_daily_rollups WHERE tool = ?)
-                        """, Array(repeating: .text(migration.tool.rawValue), count: 3))
                 }
                 try run("DELETE FROM ingested_files WHERE tool = ?", [.text(migration.tool.rawValue)])
                 if migration.rebuildsRollups {
@@ -4706,7 +4707,10 @@ extension UsageEventLedger {
         if size != sqlite3_column_int64(file, 1) || abs(previousTime - mtime.timeIntervalSince1970) > 1 {
             result.legacyThrough = Date(timeIntervalSince1970: previousTime)
         }
-        let days = try prepare("SELECT DISTINCT day FROM usage_daily_rollups WHERE tool = ? AND day <= ?")
+        let days = try prepare("""
+            SELECT day, SUM(requests), SUM(fresh_input), SUM(output), SUM(cache_read)
+            FROM usage_daily_rollups WHERE tool = ? AND day <= ? GROUP BY day
+            """)
         defer { sqlite3_finalize(days) }
         bindAll([.text(ToolType.antigravity.rawValue), .text(lastDay)], to: days)
         while true {
@@ -4714,7 +4718,9 @@ extension UsageEventLedger {
             if step == SQLITE_DONE { break }
             guard step == SQLITE_ROW, let day = columnText(days, 0), let date = dayFormatter.date(from: day)
             else { throw UsageLedgerError.statement }
-            result.legacyDays.insert(date)
+            result.legacyDays[date] = .init(requests: Int(sqlite3_column_int64(days, 1)),
+                input: Int(sqlite3_column_int64(days, 2)), output: Int(sqlite3_column_int64(days, 3)),
+                cache: Int(sqlite3_column_int64(days, 4)))
         }
         return result
     }

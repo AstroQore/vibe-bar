@@ -5,17 +5,32 @@ import AgentSessionKit
 struct AntigravityFoldHistory: Sendable {
     let source: String
     var dates: [String: Date] = [:]
-    var legacyDays: Set<Date> = []
+    struct Remaining: Sendable {
+        var requests, input, output, cache: Int
+        mutating func consume(_ turn: AntigravitySessionReader.Turn) -> Bool {
+            let used = CostUsageScanner.antigravityOutputTokens(turn)
+            guard requests > 0, input >= turn.inputTokens, output >= used, cache >= turn.cacheReadTokens else { return false }
+            if requests == 1 && (input != turn.inputTokens || output != used || cache != turn.cacheReadTokens) {
+                return false
+            }
+            requests -= 1
+            input -= turn.inputTokens
+            output -= used
+            cache -= turn.cacheReadTokens
+            return true
+        }
+    }
+    var legacyDays: [Date: Remaining] = [:]
     var legacyThrough: Date = .distantFuture
 
     static func key(_ source: String, _ id: String) -> String {
         PrivacyPreservingHash.fileComponent(prefix: "ag-fold", rawValue: source + ":" + id)
     }
 
-    func date(for id: String?, step: Date, legacy: @autoclosure () -> Date?) -> Date? {
-        if !dates.isEmpty, let id, let date = dates[Self.key(source, id)] { return date }
+    mutating func date(for turn: AntigravitySessionReader.Turn, step: Date, legacy: @autoclosure () -> Date?) -> Date? {
+        if !dates.isEmpty, let id = turn.requestId, let date = dates[Self.key(source, id)] { return date }
         guard step <= legacyThrough, !legacyDays.isEmpty, let original = legacy(),
-              legacyDays.contains(Calendar.current.startOfDay(for: original)) else { return nil }
+              legacyDays[Calendar.current.startOfDay(for: original)]?.consume(turn) == true else { return nil }
         return original
     }
 }
@@ -39,6 +54,7 @@ enum AntigravityLiveDatabaseReader {
 
     static func readTurns(at url: URL, folds: AntigravityFoldHistory? = nil) -> Result<[AntigravitySessionReader.Turn], ReadError> {
         let turns: [AntigravitySessionReader.Turn]? = LiveSQLiteReader.read(at: url) { handle in
+            var folds = folds
             let baseDate = trajectoryBaseDate(handle)
             let statement = try LiveSQLiteReader.prepare(handle, "SELECT idx, data FROM gen_metadata ORDER BY idx")
             defer { sqlite3_finalize(statement) }
@@ -50,6 +66,7 @@ enum AntigravityLiveDatabaseReader {
                 guard step == SQLITE_ROW else { throw LiveSQLiteReader.ReadError.statement }
                 guard let blob = LiveSQLiteReader.blob(statement, 1), !blob.isEmpty else { continue }
                 if let absoluteTurn = AntigravitySessionReader.decodeTurn(blob: blob) {
+                    _ = folds?.legacyDays[Calendar.current.startOfDay(for: absoluteTurn.date)]?.consume(absoluteTurn)
                     turns.append(absoluteTurn)
                     continue
                 }
@@ -70,7 +87,7 @@ enum AntigravityLiveDatabaseReader {
                    // start. Discard the decoder's relative date in this case.
                    let turn = AntigravitySessionReader.decodeTurn(blob: blob, baseDate: date) {
                     turns.append(AntigravitySessionReader.Turn(
-                        date: folds?.date(for: turn.requestId, step: date, legacy:
+                        date: folds?.date(for: turn, step: date, legacy:
                             AntigravitySessionReader.decodeTurn(blob: blob, baseDate: baseDate)?.date
                         ) ?? date,
                         inputTokens: turn.inputTokens, outputTokens: turn.outputTokens,

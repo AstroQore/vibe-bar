@@ -69,7 +69,8 @@ public actor CostHistoryStore {
         /// `applyHistoryCorrectionsIfNeeded` (v3) and `mergeAndAugment`.
         /// `nil` when nothing is pending.
         var pendingRecentDayReplacements: [String]?
-        // Older corrections still need their own whole-day replacement.
+        // nil once v7 is consumed. False means v7 overlaps an older
+        // replacement, which still applies on days without any moves.
         var pendingStepDateRepair: Bool? = nil
         /// Tools whose whole retained history the next complete scan must
         /// replace — see `applyHistoryCorrectionsIfNeeded` (v4) and
@@ -240,6 +241,7 @@ public actor CostHistoryStore {
         /// Which pending list this replacement clears.
         let wholeHistory: Bool
         var movedUsage: [DailyCostPoint]? = nil
+        var repairOtherDays: Bool = false
     }
 
     /// With a `replacement`, a day from its `fromKey` on that the series
@@ -253,7 +255,9 @@ public actor CostHistoryStore {
         dailyModels: [Date: [CostSnapshot.ModelBreakdown]],
         replacement: DayReplacement?
     ) {
-        let replacingFrom = replacement?.movedUsage == nil ? replacement?.fromKey : nil
+        let replacingFrom = replacement?.movedUsage == nil || replacement?.repairOtherDays == true
+            ? replacement?.fromKey : nil
+        let adjusted = Set((replacement?.movedUsage ?? []).map { dateFormatter.string(from: $0.date) })
         var storage = load()
         if let replacement {
             // Cleared in the same write as the replacement it stands for. A
@@ -294,7 +298,7 @@ public actor CostHistoryStore {
         for point in series {
             let key = dateFormatter.string(from: point.date)
             if let cutoffKey, key < cutoffKey { continue }
-            if let replacingFrom, key >= replacingFrom,
+            if let replacingFrom, key >= replacingFrom, !adjusted.contains(key),
                point.costUSD > 0 || point.totalTokens > 0,
                let idx = storage.entries.firstIndex(where: { $0.tool == toolKey && $0.date == key }) {
                 storage.entries[idx].costUSD = point.costUSD
@@ -320,7 +324,7 @@ public actor CostHistoryStore {
                 ))
             }
         }
-        if let replacement, replacement.movedUsage == nil {
+        if let replacement, replacingFrom != nil {
             let reported = Set(series.lazy
                 .filter { $0.costUSD > 0 || $0.totalTokens > 0 }
                 .map { self.dateFormatter.string(from: $0.date) })
@@ -328,6 +332,7 @@ public actor CostHistoryStore {
                 entry.tool == toolKey
                     && entry.date >= replacement.fromKey
                     && replacement.coveredKeys.contains(entry.date)
+                    && !adjusted.contains(entry.date)
                     && !reported.contains(entry.date)
             }
         }
@@ -357,9 +362,9 @@ public actor CostHistoryStore {
         let toolKey = snapshot.tool.rawValue
         // Do not max-merge a destination before the matching debit and
         // credit can be committed together. Replay from the per-file cache.
-        let dateRepair = snapshot.tool == .antigravity
+        let dateRepair = snapshot.tool == .antigravity && storage.pendingStepDateRepair != nil
             && storage.pendingRecentDayReplacements?.contains(toolKey) == true
-            && snapshot.scanCoverage?.movedUsage?.isEmpty == false
+            && snapshot.scanCoverage?.movedUsage != nil
         if dateRepair, snapshot.scanCoverage?.isComplete == false {
             return augmentedSnapshot(snapshot, retentionDays: retentionDays)
         }
@@ -376,8 +381,8 @@ public actor CostHistoryStore {
                     fromKey: dateFormatter.string(from: start),
                     coveredKeys: coveredKeys,
                     wholeHistory: false,
-                    movedUsage: dateRepair || (snapshot.tool == .antigravity && storage.pendingStepDateRepair == true)
-                        ? coverage.movedUsage : nil
+                    movedUsage: dateRepair ? coverage.movedUsage : nil,
+                    repairOtherDays: storage.pendingStepDateRepair == false
                 )
             }
         }
@@ -802,8 +807,8 @@ public actor CostHistoryStore {
         }
         if applied < 7 {
             var recent = storage.pendingRecentDayReplacements ?? []
-            if !recent.contains(ToolType.antigravity.rawValue) {
-                storage.pendingStepDateRepair = true
+            storage.pendingStepDateRepair = !recent.contains(ToolType.antigravity.rawValue)
+            if storage.pendingStepDateRepair == true {
                 recent.append(ToolType.antigravity.rawValue)
             }
             storage.pendingRecentDayReplacements = recent

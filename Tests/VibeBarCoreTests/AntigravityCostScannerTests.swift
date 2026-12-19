@@ -202,7 +202,7 @@ final class AntigravityCostScannerTests: XCTestCase {
             defer { sqlite3_close(db) }
             XCTAssertEqual(sqlite3_exec(db, """
                 DELETE FROM antigravity_folded;
-                DELETE FROM ledger_meta WHERE key = 'antigravity_model_step_clock_v1';
+                DELETE FROM ledger_meta WHERE key IN ('antigravity_model_step_clock_v1', 'antigravity_fields_v1', 'antigravity_reclock_v1');
                 """, nil, nil, nil), SQLITE_OK)
         }
         let reopened = try UsageEventLedger(url: folder.appendingPathComponent("usage_events.sqlite3"))
@@ -256,13 +256,29 @@ final class AntigravityCostScannerTests: XCTestCase {
         XCTAssertTrue(other.dates.isEmpty)
         let key = CostUsageScanCache.entryKey(for: discovered.path)
         let receipts = try await reopened.antigravityFolds(sessionID: "conversation", fileKey: key, mtime: now, size: 0)
-        XCTAssertNil(receipts.date(for: "brand-new", step: now, legacy: nil))
+        XCTAssertNil(receipts.dates[AntigravityFoldHistory.key(receipts.source, "brand-new")])
         if !legacy {
             XCTAssertEqual(receipts.dates.count, 1)
             try await reopened.rollupAndPrune(now: now, detailDays: 30, retentionDays: 35)
             let expired = try await reopened.antigravityFolds(sessionID: "conversation", fileKey: key, mtime: now, size: 0)
             XCTAssertTrue(expired.dates.isEmpty)
         }
+    }
+
+    func testLegacyBudgetCannotHideAnotherTurnAfterAnUnchangedScan() throws {
+        let original = Date(timeIntervalSince1970: 1_796_100_000)
+        let step = original.addingTimeInterval(40 * 86_400)
+        let first = try XCTUnwrap(AntigravitySessionReader.decodeTurn(blob: encodeTurnBlob(
+            seconds: 1_796_100_000, input: 11, output: 7, cumulativeCache: 0, requestId: "first"
+        )))
+        let second = try XCTUnwrap(AntigravitySessionReader.decodeTurn(blob: encodeTurnBlob(
+            seconds: 1_796_100_000, input: 11, output: 7, cumulativeCache: 0, requestId: "second"
+        )))
+        var folds = AntigravityFoldHistory(source: "conversation")
+        folds.legacyDays[Calendar.current.startOfDay(for: original)] =
+            .init(requests: 1, input: 11, output: 7, cache: 0)
+        XCTAssertEqual(folds.date(for: first, step: step, legacy: original), original)
+        XCTAssertNil(folds.date(for: second, step: step, legacy: original))
     }
 
     func testDesktopRequestUsesMatchingStepDateAndPreservesOtherTimestamps() throws {
