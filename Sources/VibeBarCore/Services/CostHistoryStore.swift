@@ -355,6 +355,14 @@ public actor CostHistoryStore {
         var replacement: DayReplacement?
         let storage = load()
         let toolKey = snapshot.tool.rawValue
+        // Do not max-merge a destination before the matching debit and
+        // credit can be committed together. Replay from the per-file cache.
+        let dateRepair = snapshot.tool == .antigravity
+            && storage.pendingRecentDayReplacements?.contains(toolKey) == true
+            && snapshot.scanCoverage?.movedUsage?.isEmpty == false
+        if dateRepair, snapshot.scanCoverage?.isComplete == false {
+            return augmentedSnapshot(snapshot, retentionDays: retentionDays)
+        }
         if let coverage = snapshot.scanCoverage, coverage.isComplete {
             let coveredKeys = Set(coverage.coveredDays.map { dateFormatter.string(from: $0) })
             if storage.pendingFullHistoryReplacements?.contains(toolKey) == true {
@@ -368,7 +376,7 @@ public actor CostHistoryStore {
                     fromKey: dateFormatter.string(from: start),
                     coveredKeys: coveredKeys,
                     wholeHistory: false,
-                    movedUsage: snapshot.tool == .antigravity && storage.pendingStepDateRepair == true
+                    movedUsage: dateRepair || (snapshot.tool == .antigravity && storage.pendingStepDateRepair == true)
                         ? coverage.movedUsage : nil
                 )
             }

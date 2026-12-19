@@ -3510,9 +3510,25 @@ public enum CostUsageScanner {
             return !calendar.isDate(old.date, inSameDayAs: new.date)
         }
         guard !shifted.isEmpty else { return [] }
+        // Keep both sides of a move. A positive value is an amount to
+        // remove, a negative value is a credit. Include newly seen requests
+        // on the destination day so max-merge cannot hide rotated sessions.
         var totals = CostAggregator(tool: .antigravity, now: now)
         _ = aggregateAntigravity(shifted, labels: labels, pricing: pricing, into: &totals)
-        return totals.byDay.map { DailyCostPoint(date: $0.key, costUSD: $0.value.cost, totalTokens: $0.value.tokens) }
+        let movedIDs = Set(shifted.compactMap(\.messageId))
+        let incoming = current.filter { event in
+            guard let id = event.messageId, !id.isEmpty, event.date >= start,
+                  after[id]?.count == 1 else { return false }
+            return movedIDs.contains(id) || before[id] == nil
+        }
+        var credits = CostAggregator(tool: .antigravity, now: now)
+        _ = aggregateAntigravity(incoming, labels: labels, pricing: pricing, into: &credits)
+        return Set(totals.byDay.keys).union(credits.byDay.keys).map { day in
+            let debit = totals.byDay[day]
+            let credit = credits.byDay[day]
+            return DailyCostPoint(date: day, costUSD: (debit?.cost ?? 0) - (credit?.cost ?? 0),
+                                  totalTokens: (debit?.tokens ?? 0) - (credit?.tokens ?? 0))
+        }
     }
 
     /// One cascade (conversation), grouping the `.db` and `.pb` files
