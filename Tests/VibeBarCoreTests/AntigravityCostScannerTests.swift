@@ -304,6 +304,15 @@ final class AntigravityCostScannerTests: XCTestCase {
     // MARK: - End-to-end scanner tests
 
     func testMigrationCoversVacatedDayAndLeavesFoldedRequestInPlace() async throws {
+        try await checkMigration(includeFolded: true)
+    }
+
+    func testMigrationRetainsVacatedDayUntilCompleteScan() async throws {
+        try await checkMigration(includeFolded: false)
+    }
+
+    private func checkMigration(includeFolded: Bool) async throws {
+        defer { CostUsageScanner.antigravityTurnFetcherForTesting = nil }
         let home = try makeTempHome()
         defer { cleanup(home) }
         let directory = home.appendingPathComponent(".gemini/antigravity/conversations")
@@ -312,7 +321,7 @@ final class AntigravityCostScannerTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_779_434_500)
         let old = now.addingTimeInterval(-40 * 86_400)
         let yesterday = now.addingTimeInterval(-86_400)
-        try writeAntigravityDB(at: db, turns: ["folded", "recent", "new"].enumerated().map { index, id in
+        try writeAntigravityDB(at: db, turns: (includeFolded ? ["folded", "recent", "new"] : ["recent", "new"]).enumerated().map { index, id in
             TurnSpec(idx: index, blob: encodeTurnBlob(
                 seconds: UInt64(now.timeIntervalSince1970), input: 12, output: 3,
                 cumulativeCache: 0, requestId: id
@@ -329,7 +338,7 @@ final class AntigravityCostScannerTests: XCTestCase {
         let path = try XCTUnwrap(FileManager.default.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: nil
         ).first { $0.lastPathComponent == db.lastPathComponent }).path
-        cache.store(previous, for: path, mtime: now, size: 1)
+        cache.store(includeFolded ? previous : Array(previous.suffix(1)), for: path, mtime: now, size: 1)
         cache.save(homeDirectory: home.path, tool: .antigravity)
         let historyURL = home.appendingPathComponent("cost_history.json")
         let formatter = DateFormatter()
@@ -343,11 +352,19 @@ final class AntigravityCostScannerTests: XCTestCase {
         let store = CostHistoryStore(fileURL: historyURL)
         let initial = await store.history(for: .antigravity, days: 2, now: now)
         XCTAssertEqual(initial.days.map(\.totalTokens), [15, 0])
+        if !includeFolded {
+            try Data([1]).write(to: directory.appendingPathComponent("offline.pb"))
+            CostUsageScanner.antigravityTurnFetcherForTesting = { _ in nil }
+            let partial = await CostUsageScanner.scan(tool: .antigravity, homeDirectory: home.path, now: now)
+            XCTAssertEqual(partial?.scanCoverage?.isComplete, false)
+            _ = await store.mergeAndAugment(try XCTUnwrap(partial), retentionDays: 0)
+            CostUsageScanner.antigravityTurnFetcherForTesting = { _ in [] }
+        }
         for pass in 1...2 {
             let result = await CostUsageScanner.scan(tool: .antigravity, homeDirectory: home.path, now: now)
             let snapshot = try XCTUnwrap(result)
             XCTAssertEqual(snapshot.todayTokens, 30)
-            XCTAssertEqual(snapshot.allTimeTokens, 45)
+            XCTAssertEqual(snapshot.allTimeTokens, includeFolded ? 45 : 30)
             _ = await store.mergeAndAugment(snapshot, retentionDays: 0)
             let history = await store.history(for: .antigravity, days: 2, now: now)
             XCTAssertEqual(history.days.map(\.totalTokens), [0, 30])

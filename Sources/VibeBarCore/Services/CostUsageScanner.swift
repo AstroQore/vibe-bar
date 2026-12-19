@@ -3311,6 +3311,8 @@ public enum CostUsageScanner {
                     continue
                 }
                 let cached = cache.reusable(for: dbFile.path, mtime: mtime, size: size)
+                let sourceKey = CostUsageScanCache.entryKey(for: dbFile.path)
+                var previousDays = cache.entries[sourceKey]?.previousUsageDays ?? []
                 if let cached, !shouldReparseDatabases {
                     let retained = retainedEvents(cached, cutoff: cutoff)
                     if retained.count != cached.count {
@@ -3320,6 +3322,9 @@ public enum CostUsageScanner {
                         retained, labels: labels, pricing: pricing,
                         into: &aggregator, collecting: eventSink != nil
                     )
+                    for day in previousDays where day >= historyStart {
+                        coverage.record(start: day, lastWrite: day)
+                    }
                     coverage.record(eventDates: retained.lazy.map(\.date), lastWrite: mtime)
                     await emit(eventSink, tool: .antigravity, file: dbFile, mtime: mtime, size: size, events: priced,
                                retainedSince: cutoff)
@@ -3339,14 +3344,18 @@ public enum CostUsageScanner {
                     let parsed = antigravityEvents(
                         fromDB: turns, sessionId: cascade.id, cutoff: cutoff, frozenDates: frozen
                     )
-                    // A moved request can leave its old day entirely empty.
-                    // Cover that day even when no corrected event starts there.
                     if shouldReparseDatabases {
                         for event in previous where event.date >= historyStart {
-                            coverage.record(start: event.date, lastWrite: event.date)
+                            previousDays.insert(Calendar.current.startOfDay(for: event.date))
                         }
                     }
                     cache.store(parsed, for: dbFile.path, mtime: mtime, size: size)
+                    if !previousDays.isEmpty {
+                        cache.entries[sourceKey]?.previousUsageDays = previousDays
+                    }
+                    for day in previousDays where day >= historyStart {
+                        coverage.record(start: day, lastWrite: day)
+                    }
                     let priced = aggregateAntigravity(
                         parsed, labels: labels, pricing: pricing,
                         into: &aggregator, collecting: eventSink != nil

@@ -207,6 +207,9 @@ public struct CostUsageScanCache: Codable, Sendable {
         /// Completed files survive an interrupted parser migration. The
         /// cache-wide stamp still requires a complete directory pass.
         var rolloutVersion: Int? = nil
+        /// A partial scan can cache corrected events before history accepts
+        /// the replacement. Keep the old days with their source across retries.
+        var previousUsageDays: Set<Date>? = nil
     }
 
     public var schemaVersion: Int
@@ -338,7 +341,8 @@ public struct CostUsageScanCache: Codable, Sendable {
         entries[key] = FileEntry(
             mtime: mtime, size: size, events: events,
             usageParserVersion: usageParserVersion ?? entries[key]?.usageParserVersion,
-            rolloutVersion: rolloutVersion
+            rolloutVersion: rolloutVersion,
+            previousUsageDays: entries[key]?.previousUsageDays
         )
         dirty = true
     }
