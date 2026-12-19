@@ -607,11 +607,16 @@ final class AntigravityCostScannerTests: XCTestCase {
         try await checkMigration(includeFolded: false, version: 4, cold: true, truncated: true)
     }
 
+    func testFailedLedgerWriteLeavesDateTransferPendingAcrossColdRetry() async throws {
+        try await checkMigration(includeFolded: false, cold: true, failWrite: true)
+    }
+
     private func checkMigration(includeFolded: Bool, rotated: Int = 0, destination: Int = 0,
                                 version: Int = 6, cold: Bool = false, restart: Bool = false,
                                 delayed: Bool = false, unrelated: Bool = false,
                                 disappear: Bool = false, grow: Bool = false,
-                                doubled: Bool = false, missing: Bool = false, truncated: Bool = false) async throws {
+                                doubled: Bool = false, missing: Bool = false, truncated: Bool = false,
+                                failWrite: Bool = false) async throws {
         defer { CostUsageScanner.antigravityTurnFetcherForTesting = nil }
         let home = try makeTempHome()
         defer { cleanup(home) }
@@ -687,7 +692,26 @@ final class AntigravityCostScannerTests: XCTestCase {
             if truncated { try FileManager.default.removeItem(at: db) }
             try FileManager.default.moveItem(at: backup, to: db)
         }
-        if !includeFolded && !missing && !truncated {
+        if failWrite {
+            var handle: OpaquePointer?
+            XCTAssertEqual(sqlite3_open(home.appendingPathComponent("usage_events.sqlite3").path, &handle), SQLITE_OK)
+            defer { sqlite3_close(handle) }
+            XCTAssertEqual(sqlite3_exec(handle, """
+                CREATE TRIGGER reject_move BEFORE INSERT ON usage_events
+                WHEN NEW.message_id = 'recent' BEGIN SELECT RAISE(ABORT, 'fixture'); END;
+                """, nil, nil, nil), SQLITE_OK)
+            let attempt = await CostUsageScanner.scan(tool: .antigravity, homeDirectory: home.path,
+                now: now, eventSink: ledger, historyStore: store)
+            let failed = try XCTUnwrap(attempt)
+            XCTAssertEqual(failed.scanCoverage?.isComplete, false)
+            _ = await store.mergeAndAugment(failed, retentionDays: 0)
+            let before = await store.history(for: .antigravity, days: 2, now: now)
+            XCTAssertEqual(before.days.map(\.totalTokens), [18, 0])
+            XCTAssertEqual(sqlite3_exec(handle, "DROP TRIGGER reject_move", nil, nil, nil), SQLITE_OK)
+            CostUsageScanCache.eraseAll(homeDirectory: home.path)
+            store = CostHistoryStore(fileURL: historyURL)
+        }
+        if !includeFolded && !missing && !truncated && !failWrite {
             try Data([1]).write(to: directory.appendingPathComponent("offline.pb"))
             CostUsageScanner.antigravityTurnFetcherForTesting = { _ in nil }
             let partial = await CostUsageScanner.scan(tool: .antigravity, homeDirectory: home.path, now: now, eventSink: ledger, historyStore: store)

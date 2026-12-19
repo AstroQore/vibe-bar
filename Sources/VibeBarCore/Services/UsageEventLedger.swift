@@ -1033,6 +1033,12 @@ public actor UsageEventLedger: CostUsageEventSink {
         }
     }
 
+    /// Check before scanPassFinished consumes the flag. Date correction
+    /// must not commit history while the ledger still holds the old day.
+    func failedToIngestDuringPass(_ tool: ToolType) -> Bool {
+        passIngestFailures.contains(tool)
+    }
+
     /// `CostUsageEventSink` conformance: the scanner finished a pass over
     /// `tool`. A complete pass whose every batch was ingested finishes a
     /// pending rollup rebuild; see `finishRollupRebuildIfPending`.

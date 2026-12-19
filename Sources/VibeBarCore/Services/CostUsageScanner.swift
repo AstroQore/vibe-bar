@@ -3575,6 +3575,9 @@ public enum CostUsageScanner {
         for point in movedUsage.values.flatMap(\.moves) where point.date >= historyStart {
             coverage.record(start: point.date, lastWrite: point.date)
         }
+        if let ledger, await ledger.failedToIngestDuringPass(.antigravity) {
+            allDatabasesRead = false
+        }
         snapshot.scanCoverage = coverage.coverage(isComplete: allDatabasesRead)
         snapshot.scanCoverage?.stepMoves = movedUsage
         snapshot.scanCoverage?.returningMoves = returningMoves
