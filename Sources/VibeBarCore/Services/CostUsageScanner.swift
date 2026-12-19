@@ -30,11 +30,12 @@ public enum CostUsageScanner {
         homeDirectory: String = RealHomeDirectory.path,
         now: Date = Date(),
         retentionDays: Int? = nil,
-        eventSink: (any CostUsageEventSink)? = nil
+        eventSink: (any CostUsageEventSink)? = nil,
+        historyStore: CostHistoryStore? = nil
     ) async -> CostSnapshot? {
         let snapshot = await scanTool(
             tool: tool, homeDirectory: homeDirectory, now: now,
-            retentionDays: retentionDays, eventSink: eventSink
+            retentionDays: retentionDays, eventSink: eventSink, historyStore: historyStore
         )
         // The one completeness fact (`CostSnapshot.scanCoverage`) reaches the
         // ledger as well as the cost history: a rollup rebuild and a history
@@ -51,7 +52,7 @@ public enum CostUsageScanner {
         homeDirectory: String,
         now: Date,
         retentionDays: Int?,
-        eventSink: (any CostUsageEventSink)?
+        eventSink: (any CostUsageEventSink)?, historyStore: CostHistoryStore?
     ) async -> CostSnapshot? {
         // One pricing snapshot for the whole pass — see `CostPricingContext`.
         let pricing = CostPricingContext()
@@ -65,7 +66,7 @@ public enum CostUsageScanner {
         case .grok:
             return await scanGrok(homeDirectory: homeDirectory, now: now, retentionDays: retentionDays, pricing: pricing, eventSink: eventSink)
         case .antigravity:
-            return await scanAntigravity(homeDirectory: homeDirectory, now: now, retentionDays: retentionDays, pricing: pricing, eventSink: eventSink)
+            return await scanAntigravity(homeDirectory: homeDirectory, now: now, retentionDays: retentionDays, pricing: pricing, eventSink: eventSink, historyStore: historyStore)
         case .muse:
             return await scanMuse(homeDirectory: homeDirectory, now: now, retentionDays: retentionDays, pricing: pricing, eventSink: eventSink)
         case .devin:
@@ -3238,14 +3239,16 @@ public enum CostUsageScanner {
     /// parts, so adding them counted every output twice), and field 5 is the
     /// request's own cache read — it falls back to 0 within a conversation —
     /// not a running pool to difference.
-    static let antigravityDBParserVersion = 4
+    /// v6 prefers the matched request step's wall time over a desktop
+    /// generation duration previously interpreted as a conversation offset.
+    static let antigravityDBParserVersion = 6
 
     private static func scanAntigravity(
         homeDirectory: String,
         now: Date,
         retentionDays: Int?,
         pricing: CostPricingContext,
-        eventSink: (any CostUsageEventSink)? = nil
+        eventSink: (any CostUsageEventSink)? = nil, historyStore: CostHistoryStore?
     ) async -> CostSnapshot {
         let roots = antigravityConversationDirs.map {
             URL(fileURLWithPath: homeDirectory).appendingPathComponent($0)
@@ -3257,6 +3260,10 @@ public enum CostUsageScanner {
             homeDirectory: homeDirectory, tool: .antigravity, retentionDays: retentionDays
         )
         let cutoff = retentionCutoff(now: now, retentionDays: retentionDays)
+        let historyStart = Calendar.current.date(
+            byAdding: .day, value: 1 - CostHistoryStore.recentDayReplacementDays,
+            to: Calendar.current.startOfDay(for: now)
+        ) ?? now
         let shouldReparseDatabases =
             cache.antigravityDBParserVersion != antigravityDBParserVersion
         // Resolve placeholder model ids (e.g. MODEL_PLACEHOLDER_M132) to
@@ -3278,6 +3285,41 @@ public enum CostUsageScanner {
         var allDatabasesRead = discovery.isComplete
         var coverage = ScanCoverageRecorder(now: now)
 
+        let ledger = eventSink as? UsageEventLedger
+        var canReclock = true
+        var failedRecovery = Set<String>()
+        var replayFiles = Set<String>()
+        if let ledger {
+            do {
+                let legacy = try await ledger.legacyAntigravityFiles()
+                if !legacy.isEmpty {
+                    var completed = Set<String>()
+                    var candidates: [AntigravityFoldHistory.Candidate] = []
+                    for cascade in cascades {
+                        for file in cascade.dbFiles {
+                            let key = CostUsageScanCache.entryKey(for: file.path)
+                            guard let stamp = legacy[key] else { continue }
+                            try Task.checkCancellation()
+                            let read = AntigravityLiveDatabaseReader.readTurns(at: file) { turn, step in
+                                guard step <= stamp.addingTimeInterval(1) else { return }
+                                candidates.append(.init(file: key, session: cascade.id, turn: turn, step: step))
+                            }
+                            if case .success = read { completed.insert(key) }
+                            else { failedRecovery.insert(key) }
+                        }
+                    }
+                    try await ledger.recoverAntigravityFolds(candidates, completed: completed)
+                }
+                replayFiles = try await ledger.antigravityReplayFiles()
+            } catch {
+                allDatabasesRead = false
+                completedRequiredDatabaseReparses = false
+                canReclock = false
+            }
+        }
+        let savedMoves = await historyStore?.pendingStepReceipts() ?? [:]
+        var movedUsage: [String: StepDateReceipt] = [:]
+        var returningMoves = Set<String>()
         for cascade in cascades {
             if Task.isCancelled {
                 CostUsageScanCacheStore.shared.checkin(
@@ -3296,8 +3338,34 @@ public enum CostUsageScanner {
                 // A turn lands in the conversation's `-wal` long before a
                 // checkpoint touches the main file.
                 let (mtime, size) = sqliteDatabaseFingerprint(dbFile)
+                let sourceKey = CostUsageScanCache.entryKey(for: dbFile.path)
                 let cached = cache.reusable(for: dbFile.path, mtime: mtime, size: size)
-                if let cached, !shouldReparseDatabases {
+                if size == 0, mtime != .distantPast,
+                   !FileManager.default.fileExists(atPath: dbFile.path + "-wal") {
+                    let known = cache.lastKnownEvents(for: dbFile.path)?.isEmpty == false
+                        || savedMoves[sourceKey] != nil
+                    let retained: Bool
+                    if let ledger {
+                        retained = (try? await ledger.hasAntigravityUsage(fileKey: sourceKey, sessionID: cascade.id)) ?? true
+                    } else {
+                        retained = false
+                    }
+                    if !known && !retained && !failedRecovery.contains(sourceKey) { continue }
+                    failedRecovery.insert(sourceKey)
+                }
+                if failedRecovery.contains(sourceKey) {
+                    allDatabasesRead = false
+                    completedRequiredDatabaseReparses = false
+                    if let cached {
+                        _ = aggregateAntigravity(retainedEvents(cached, cutoff: cutoff), labels: labels,
+                                                 pricing: pricing, into: &aggregator)
+                    }
+                    handledByDB = true
+                    continue
+                }
+                let replay = replayFiles.contains(sourceKey)
+                var receipt = savedMoves[sourceKey] ?? (historyStore == nil ? cache.entries[sourceKey]?.movedUsage : nil)
+                if let cached, !shouldReparseDatabases, !replay {
                     let retained = retainedEvents(cached, cutoff: cutoff)
                     if retained.count != cached.count {
                         cache.store(retained, for: dbFile.path, mtime: mtime, size: size)
@@ -3306,21 +3374,76 @@ public enum CostUsageScanner {
                         retained, labels: labels, pricing: pricing,
                         into: &aggregator, collecting: eventSink != nil
                     )
-                    coverage.record(eventDates: priced.lazy.map(\.event.date), lastWrite: mtime)
+                    if let receipt { movedUsage[sourceKey] = receipt }
+                    coverage.record(eventDates: retained.lazy.map(\.date), lastWrite: mtime)
                     await emit(eventSink, tool: .antigravity, file: dbFile, mtime: mtime, size: size, events: priced,
                                retainedSince: cutoff)
                     if !cached.isEmpty { handledByDB = true }
                     continue
                 }
-                let readResult = AntigravityLiveDatabaseReader.readTurns(at: dbFile)
+                let folds: AntigravityFoldHistory?
+                var previous = cache.lastKnownEvents(for: dbFile.path) ?? []
+                do {
+                    guard canReclock else { throw AntigravityLiveDatabaseReader.ReadError.unreadable }
+                    folds = try await ledger?.antigravityFolds(sessionID: cascade.id)
+                    if previous.isEmpty, let ledger {
+                        previous = try await ledger.previousAntigravityEvents(fileKey: sourceKey)
+                    }
+                } catch {
+                    // Missing evidence is not an empty ledger. Retry without
+                    // committing a corrected date or an authoritative scan.
+                    allDatabasesRead = false
+                    completedRequiredDatabaseReparses = false
+                    handledByDB = true
+                    continue
+                }
+                let readResult = AntigravityLiveDatabaseReader.readTurns(at: dbFile, folds: folds)
                 if case let .success(turns) = readResult, !turns.isEmpty {
-                    let parsed = antigravityEvents(fromDB: turns, sessionId: cascade.id, cutoff: cutoff)
+                    // Keep already folded requests on their original days. We
+                    // cannot subtract a single request from a historical rollup.
+                    // A new request in the same old conversation has a new ID.
+                    var frozen: [String: Date] = [:]
+                    for event in previous where !replay && event.date < historyStart {
+                        if let id = event.messageId { frozen[id] = event.date }
+                    }
+                    let parsed = antigravityEvents(
+                        fromDB: turns, sessionId: cascade.id, cutoff: cutoff, frozenDates: frozen
+                    )
+                    // A second step can arrive while the first transfer
+                    // is waiting on an unrelated source. Check every read.
+                    let changes = displacedUsage(previous: previous, current: parsed,
+                                                 since: historyStart, now: now, labels: labels, pricing: pricing)
+                    let needsReceipt = !changes.isEmpty
+                    if needsReceipt || receipt != nil {
+                        if needsReceipt { returningMoves.insert(sourceKey) }
+                        var live = CostAggregator(tool: .antigravity, now: now)
+                        _ = aggregateAntigravity(parsed, labels: labels, pricing: pricing, into: &live)
+                        let pending = receipt ?? StepDateReceipt(moves: [], observed: [])
+                        let days = Set((pending.moves + changes).map(\.date))
+                        let observed = days.map { date in
+                            let amount = live.byDay[date]
+                            return DailyCostPoint(date: date, costUSD: amount?.cost ?? 0,
+                                                  totalTokens: amount?.tokens ?? 0)
+                        }
+                        receipt = pending.recording(changes, totals: observed)
+                    }
+                    // Journal the original dates before replacing either the
+                    // ledger rows or the rebuildable projection.
+                    if let receipt, let historyStore,
+                       !(await historyStore.stageStepMoves(receipt, source: sourceKey, returning: needsReceipt)) {
+                        allDatabasesRead = false
+                        completedRequiredDatabaseReparses = false
+                        handledByDB = true
+                        continue
+                    }
                     cache.store(parsed, for: dbFile.path, mtime: mtime, size: size)
+                    if let receipt { cache.entries[sourceKey]?.movedUsage = receipt }
+                    if let receipt { movedUsage[sourceKey] = receipt }
                     let priced = aggregateAntigravity(
                         parsed, labels: labels, pricing: pricing,
                         into: &aggregator, collecting: eventSink != nil
                     )
-                    coverage.record(eventDates: priced.lazy.map(\.event.date), lastWrite: mtime)
+                    coverage.record(eventDates: parsed.lazy.map(\.date), lastWrite: mtime)
                     await emit(eventSink, tool: .antigravity, file: dbFile, mtime: mtime, size: size, events: priced,
                                retainedSince: cutoff)
                     handledByDB = true
@@ -3449,8 +3572,64 @@ public enum CostUsageScanner {
             cache, homeDirectory: homeDirectory, tool: .antigravity, retentionDays: retentionDays
         )
         var snapshot = aggregator.snapshot(jsonlFilesFound: fileCount)
+        for point in movedUsage.values.flatMap(\.moves) where point.date >= historyStart {
+            coverage.record(start: point.date, lastWrite: point.date)
+        }
+        if let ledger, await ledger.failedToIngestDuringPass(.antigravity) {
+            allDatabasesRead = false
+        }
         snapshot.scanCoverage = coverage.coverage(isComplete: allDatabasesRead)
+        snapshot.scanCoverage?.stepMoves = movedUsage
+        snapshot.scanCoverage?.returningMoves = returningMoves
         return snapshot
+    }
+
+    /// Missing files can share a day with a moved request. Only a unique
+    /// request authorizes a debit. Use its old counters for that debit and
+    /// the corrected counters for the credit when upgrading older parsers.
+    private static func displacedUsage(
+        previous: [CostUsageScanCache.ParsedEvent], current: [CostUsageScanCache.ParsedEvent],
+        since start: Date, now: Date, labels: AntigravityModelLabelStore, pricing: CostPricingContext
+    ) -> [DailyCostPoint] {
+        let calendar = Calendar.current
+        let candidates = previous.filter { $0.date >= start && $0.messageId?.isEmpty == false }
+        guard !candidates.isEmpty else { return [] }
+        let before = Dictionary(grouping: candidates, by: \.messageId)
+        let after = Dictionary(grouping: current, by: \.messageId)
+        let shifted = candidates.filter { old in
+            guard before[old.messageId]?.count == 1, let matches = after[old.messageId],
+                  matches.count == 1, let new = matches.first, new.date >= start
+            else { return false }
+            // Same-day corrections must participate, too. A mixed day
+            // may also contain a moved turn and usage from rotated files.
+            return !calendar.isDate(old.date, inSameDayAs: new.date)
+                || old.input != new.input || old.output != new.output || old.cache != new.cache
+        }
+        guard !shifted.isEmpty else { return [] }
+        // Keep both sides of a move. A positive value is an amount to
+        // remove, a negative value is a credit. Include newly seen requests
+        // on the destination day so max-merge cannot hide rotated sessions.
+        var totals = CostAggregator(tool: .antigravity, now: now)
+        _ = aggregateAntigravity(shifted, labels: labels, pricing: pricing, into: &totals)
+        let movedIDs = Set(shifted.compactMap(\.messageId))
+        let destinations = Set(current.compactMap { event -> Date? in
+            guard let id = event.messageId, movedIDs.contains(id) else { return nil }
+            return calendar.startOfDay(for: event.date)
+        })
+        let incoming = current.filter { event in
+            guard let id = event.messageId, !id.isEmpty, event.date >= start,
+                  after[id]?.count == 1 else { return false }
+            return movedIDs.contains(id)
+                || (before[id] == nil && destinations.contains(calendar.startOfDay(for: event.date)))
+        }
+        var credits = CostAggregator(tool: .antigravity, now: now)
+        _ = aggregateAntigravity(incoming, labels: labels, pricing: pricing, into: &credits)
+        return Set(totals.byDay.keys).union(credits.byDay.keys).map { day in
+            let debit = totals.byDay[day]
+            let credit = credits.byDay[day]
+            return DailyCostPoint(date: day, costUSD: (debit?.cost ?? 0) - (credit?.cost ?? 0),
+                                  totalTokens: (debit?.tokens ?? 0) - (credit?.tokens ?? 0))
+        }
     }
 
     /// One cascade (conversation), grouping the `.db` and `.pb` files
@@ -3530,7 +3709,8 @@ public enum CostUsageScanner {
     private static func antigravityEvents(
         fromDB turns: [AntigravitySessionReader.Turn],
         sessionId: String,
-        cutoff: Date?
+        cutoff: Date?,
+        frozenDates: [String: Date]
     ) -> [CostUsageScanCache.ParsedEvent] {
         var parsed: [CostUsageScanCache.ParsedEvent] = []
         parsed.reserveCapacity(turns.count)
@@ -3543,7 +3723,7 @@ public enum CostUsageScanner {
             let fallback = normalizedNonEmpty(turn.routedModel)
                 .flatMap { $0 == model ? nil : $0 }
             let event = CostUsageScanCache.ParsedEvent(
-                date: turn.date,
+                date: turn.requestId.flatMap { frozenDates[$0] } ?? turn.date,
                 model: model,
                 modelFallback: fallback,
                 input: input,

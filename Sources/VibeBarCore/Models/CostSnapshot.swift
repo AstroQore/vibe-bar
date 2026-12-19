@@ -691,8 +691,60 @@ public enum CostTimeframe: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// An interrupted transfer can outlive both the scan cache and the source.
+/// Preserve its original signed amounts plus a per-source high-water mark.
+/// Only growth since the last observation is credited on a subsequent scan.
+struct StepDateReceipt: Codable, Equatable, Sendable {
+    var moves: [DailyCostPoint]
+    var observed: [DailyCostPoint]
+
+    /// For an already affected day, the original amount is always
+    /// moves + observed. Rebase against that fixed amount if another
+    /// request changes date, even if a retry reports the same move twice.
+    func recording(_ changes: [DailyCostPoint], totals: [DailyCostPoint]) -> Self {
+        var next = self
+        for change in changes {
+            guard let live = totals.first(where: { $0.date == change.date }) else { continue }
+            if let i = next.observed.firstIndex(where: { $0.date == change.date }),
+               let j = next.moves.firstIndex(where: { $0.date == change.date }) {
+                let old = next.observed[i]
+                let move = next.moves[j]
+                next.moves[j] = DailyCostPoint(date: change.date,
+                    costUSD: move.costUSD + (old.costUSD - live.costUSD),
+                    totalTokens: move.totalTokens + (old.totalTokens - live.totalTokens))
+                next.observed[i] = live
+            } else {
+                next.moves.append(change)
+                next.observed.append(live)
+            }
+        }
+        return next.advancing(with: totals)
+    }
+
+    func advancing(with totals: [DailyCostPoint]) -> Self {
+        var next = self
+        for point in totals {
+            guard let i = next.observed.firstIndex(where: { $0.date == point.date }),
+                  let j = next.moves.firstIndex(where: { $0.date == point.date }) else { continue }
+            let old = next.observed[i]
+            guard point.totalTokens > old.totalTokens else { continue }
+            let move = next.moves[j]
+            next.moves[j] = DailyCostPoint(date: point.date,
+                costUSD: move.costUSD - max(0, point.costUSD - old.costUSD),
+                totalTokens: move.totalTokens - (point.totalTokens - old.totalTokens))
+            next.observed[i] = point
+        }
+        return next
+    }
+}
+
 /// How much of a tool's source logs one local cost scan covered.
 public struct CostScanCoverage: Sendable, Equatable {
+    /// Source-backed amounts moved off each old day during date correction.
+    /// Nil for scans that use ordinary whole-day replacement.
+    var stepMoves: [String: StepDateReceipt]? = nil
+    var returningMoves: Set<String> = []
+
     /// Every source file was read (or replayed from a cache entry cooked by
     /// the current parser): the pass ran to the end, and no file failed to
     /// read. A timed-out scan never produces a snapshot at all.

@@ -69,6 +69,10 @@ public actor CostHistoryStore {
         /// `applyHistoryCorrectionsIfNeeded` (v3) and `mergeAndAugment`.
         /// `nil` when nothing is pending.
         var pendingRecentDayReplacements: [String]?
+        // nil once v7 is consumed. False means v7 overlaps an older
+        // replacement, which still applies on days without any moves.
+        var pendingStepDateRepair: Bool? = nil
+        var pendingStepMoves: [String: StepDateReceipt]? = nil
         /// Tools whose whole retained history the next complete scan must
         /// replace — see `applyHistoryCorrectionsIfNeeded` (v4) and
         /// `mergeAndAugment`. `nil` when nothing is pending.
@@ -93,7 +97,7 @@ public actor CostHistoryStore {
 
         private enum CodingKeys: String, CodingKey {
             case schemaVersion, calculationVersion, historyCorrectionVersion, pendingRecentDayReplacements
-            case pendingFullHistoryReplacements, entries
+            case pendingFullHistoryReplacements, pendingStepDateRepair, pendingStepMoves, entries
         }
 
         init(from decoder: Decoder) throws {
@@ -101,6 +105,8 @@ public actor CostHistoryStore {
             self.schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
             self.calculationVersion = try c.decodeIfPresent(Int.self, forKey: .calculationVersion)
             self.historyCorrectionVersion = try c.decodeIfPresent(Int.self, forKey: .historyCorrectionVersion)
+            self.pendingStepMoves = try c.decodeIfPresent([String: StepDateReceipt].self, forKey: .pendingStepMoves)
+            self.pendingStepDateRepair = try c.decodeIfPresent(Bool.self, forKey: .pendingStepDateRepair)
             self.pendingRecentDayReplacements = try c.decodeIfPresent(
                 [String].self, forKey: .pendingRecentDayReplacements
             )
@@ -172,7 +178,8 @@ public actor CostHistoryStore {
     /// a request both its chat files and its telemetry log recorded (the
     /// stored days hold the sum of both). Their recent days are
     /// replaced by the first complete scan, as v3 did for Codex.
-    private static let currentHistoryCorrectionVersion = 6
+    /// v7: move reopened AntiGravity desktop requests to their model-step days.
+    private static let currentHistoryCorrectionVersion = 7
 
     /// How far back a pending recent-day replacement reaches, counting
     /// today: the request ledger's detail window, so the cost cards and the
@@ -235,6 +242,8 @@ public actor CostHistoryStore {
         let coveredKeys: Set<String>
         /// Which pending list this replacement clears.
         let wholeHistory: Bool
+        var movedUsage: [DailyCostPoint]? = nil
+        var repairOtherDays: Bool = false
     }
 
     /// With a `replacement`, a day from its `fromKey` on that the series
@@ -248,11 +257,17 @@ public actor CostHistoryStore {
         dailyModels: [Date: [CostSnapshot.ModelBreakdown]],
         replacement: DayReplacement?
     ) {
-        let replacingFrom = replacement?.fromKey
+        let replacingFrom = replacement?.movedUsage == nil || replacement?.repairOtherDays == true
+            ? replacement?.fromKey : nil
+        let adjusted = Set((replacement?.movedUsage ?? []).map { dateFormatter.string(from: $0.date) })
         var storage = load()
         if let replacement {
             // Cleared in the same write as the replacement it stands for. A
             // whole-history replacement covers the recent days too.
+            if tool == .antigravity {
+                storage.pendingStepDateRepair = nil
+                storage.pendingStepMoves = nil
+            }
             storage.pendingRecentDayReplacements?.removeAll { $0 == tool.rawValue }
             if storage.pendingRecentDayReplacements?.isEmpty == true {
                 storage.pendingRecentDayReplacements = nil
@@ -264,6 +279,29 @@ public actor CostHistoryStore {
                 }
             }
         }
+        // A complete scan covers the remaining files, not every source
+        // that contributed to a saved day. Subtract only proven moves,
+        // then use the regular max merge for any unrelated usage.
+        if let replacement, let moves = replacement.movedUsage {
+            for point in moves {
+                let key = dateFormatter.string(from: point.date)
+                // The scanner established eligibility when it recorded both
+                // sides. A retry after midnight must not drop only the debit.
+                guard let i = storage.entries.firstIndex(where: { $0.tool == tool.rawValue && $0.date == key }) else {
+                    // A vanished source cannot recreate the destination below.
+                    if point.totalTokens < 0 {
+                        storage.entries.append(Entry(tool: tool.rawValue, date: key,
+                            costUSD: max(0, -point.costUSD), totalTokens: -point.totalTokens))
+                    }
+                    continue
+                }
+                guard storage.entries[i].totalTokens >= point.totalTokens else { continue }
+                storage.entries[i].totalTokens -= point.totalTokens
+                storage.entries[i].costUSD = max(0, storage.entries[i].costUSD - point.costUSD)
+                storage.entries[i].models = nil
+                if storage.entries[i].totalTokens == 0 { storage.entries.remove(at: i) }
+            }
+        }
         let toolKey = tool.rawValue
         let cutoffKey = retentionCutoffKey(retentionDays: retentionDays)
         var modelsByKey: [String: [CostSnapshot.ModelBreakdown]] = [:]
@@ -273,7 +311,7 @@ public actor CostHistoryStore {
         for point in series {
             let key = dateFormatter.string(from: point.date)
             if let cutoffKey, key < cutoffKey { continue }
-            if let replacingFrom, key >= replacingFrom,
+            if let replacingFrom, key >= replacingFrom, !adjusted.contains(key),
                point.costUSD > 0 || point.totalTokens > 0,
                let idx = storage.entries.firstIndex(where: { $0.tool == toolKey && $0.date == key }) {
                 storage.entries[idx].costUSD = point.costUSD
@@ -299,7 +337,7 @@ public actor CostHistoryStore {
                 ))
             }
         }
-        if let replacement {
+        if let replacement, replacingFrom != nil {
             let reported = Set(series.lazy
                 .filter { $0.costUSD > 0 || $0.totalTokens > 0 }
                 .map { self.dateFormatter.string(from: $0.date) })
@@ -307,11 +345,12 @@ public actor CostHistoryStore {
                 entry.tool == toolKey
                     && entry.date >= replacement.fromKey
                     && replacement.coveredKeys.contains(entry.date)
+                    && !adjusted.contains(entry.date)
                     && !reported.contains(entry.date)
             }
         }
         prune(&storage, retentionDays: retentionDays)
-        save(storage)
+        save(storage, immediately: replacement?.movedUsage != nil)
     }
 
     /// Merge a CostSnapshot's daily history with stored data and return a fresh
@@ -332,8 +371,52 @@ public actor CostHistoryStore {
         retentionDays: Int = CostDataSettings.defaultRetentionDays
     ) -> CostSnapshot {
         var replacement: DayReplacement?
-        let storage = load()
+        var storage = load()
         let toolKey = snapshot.tool.rawValue
+        // Standalone scans may not have the history actor at ingest time.
+        // Only a newly witnessed request transition may reopen a completed
+        // repair. A warm cache alone cannot replay old credits.
+        if snapshot.tool == .antigravity, storage.pendingStepDateRepair == nil,
+           let coverage = snapshot.scanCoverage, !coverage.returningMoves.isEmpty {
+            for key in coverage.returningMoves {
+                if let receipt = coverage.stepMoves?[key] {
+                    _ = stageStepMoves(receipt, source: key, returning: true)
+                }
+            }
+            storage = load()
+        }
+        let dateRepair = snapshot.tool == .antigravity && storage.pendingStepDateRepair != nil
+            && storage.pendingRecentDayReplacements?.contains(toolKey) == true
+        var receipts = storage.pendingStepMoves ?? [:]
+        if dateRepair, let incoming = snapshot.scanCoverage?.stepMoves {
+            for (source, latest) in incoming {
+                if let saved = receipts[source] {
+                    receipts[source] = snapshot.scanCoverage?.returningMoves.contains(source) == true
+                        ? latest : saved.advancing(with: latest.observed)
+                } else if snapshot.scanCoverage?.returningMoves.isEmpty != false
+                            || snapshot.scanCoverage?.returningMoves.contains(source) == true {
+                    receipts[source] = latest
+                }
+            }
+        }
+        let totals = Dictionary(grouping: receipts.values.flatMap(\.moves), by: \.date).map { date, moves in
+            DailyCostPoint(date: date, costUSD: moves.reduce(0) { $0 + $1.costUSD },
+                           totalTokens: moves.reduce(0) { $0 + $1.totalTokens })
+        }
+        if dateRepair, snapshot.scanCoverage?.isComplete != true, !totals.isEmpty {
+            // Defer only days with an outstanding transfer. Every other
+            // day can still advance while a different source is offline.
+            if storage.pendingStepMoves != receipts {
+                var staged = storage
+                staged.pendingStepMoves = receipts
+                save(staged, immediately: true)
+            }
+            let affected = Set(totals.map { dateFormatter.string(from: $0.date) })
+            mergeSeries(snapshot.dailyHistory.filter { !affected.contains(dateFormatter.string(from: $0.date)) },
+                        tool: snapshot.tool, retentionDays: retentionDays,
+                        dailyModels: snapshot.dailyModelBreakdown, replacement: nil)
+            return augmentedSnapshot(snapshot, retentionDays: retentionDays)
+        }
         if let coverage = snapshot.scanCoverage, coverage.isComplete {
             let coveredKeys = Set(coverage.coveredDays.map { dateFormatter.string(from: $0) })
             if storage.pendingFullHistoryReplacements?.contains(toolKey) == true {
@@ -346,7 +429,9 @@ public actor CostHistoryStore {
                 replacement = DayReplacement(
                     fromKey: dateFormatter.string(from: start),
                     coveredKeys: coveredKeys,
-                    wholeHistory: false
+                    wholeHistory: false,
+                    movedUsage: dateRepair ? totals : nil,
+                    repairOtherDays: storage.pendingStepDateRepair == false
                 )
             }
         }
@@ -769,14 +854,53 @@ public actor CostHistoryStore {
             }
             storage.pendingRecentDayReplacements = recent
         }
+        if applied < 7 {
+            var recent = storage.pendingRecentDayReplacements ?? []
+            storage.pendingStepDateRepair = !recent.contains(ToolType.antigravity.rawValue)
+            if storage.pendingStepDateRepair == true {
+                recent.append(ToolType.antigravity.rawValue)
+            }
+            storage.pendingRecentDayReplacements = recent
+        }
         storage.historyCorrectionVersion = Self.currentHistoryCorrectionVersion
         return true
     }
 
-    private func save(_ storage: Storage) {
+    func pendingStepReceipts() -> [String: StepDateReceipt] {
+        load().pendingStepMoves ?? [:]
+    }
+
+    /// A crash after ledger ingest must not erase the only remaining
+    /// evidence of the original day. Preserve the debit while allowing
+    /// a still-growing file to advance its contribution.
+    func stageStepMoves(_ receipt: StepDateReceipt, source: String, returning: Bool) -> Bool {
+        var storage = load()
+        if returning, storage.pendingStepDateRepair == nil {
+            let key = ToolType.antigravity.rawValue
+            var recent = storage.pendingRecentDayReplacements ?? []
+            storage.pendingStepDateRepair = !recent.contains(key)
+            if !recent.contains(key) { recent.append(key) }
+            storage.pendingRecentDayReplacements = recent
+        }
+        guard storage.pendingStepDateRepair != nil else { return true }
+        let saved = storage.pendingStepMoves?[source]
+        let moves = returning ? receipt : (saved?.advancing(with: receipt.observed) ?? receipt)
+        guard moves != saved else { return true }
+        if storage.pendingStepMoves == nil { storage.pendingStepMoves = [:] }
+        storage.pendingStepMoves?[source] = moves
+        guard persist(storage) else { return false }
+        cachedStorage = storage
+        pendingStorage = nil
+        pendingFlushTask?.cancel()
+        pendingFlushTask = nil
+        lastSavedAt = Date()
+        return true
+    }
+
+    private func save(_ storage: Storage, immediately: Bool = false) {
         cachedStorage = storage
         let now = Date()
-        if let last = lastSavedAt, now.timeIntervalSince(last) < Self.saveThrottleInterval {
+        if !immediately, let last = lastSavedAt, now.timeIntervalSince(last) < Self.saveThrottleInterval {
             // Inside the throttle window: defer the write. The pending flush
             // task wakes after the remaining delay and persists the latest
             // value, coalescing any further writes that arrive in between.
@@ -791,13 +915,16 @@ public actor CostHistoryStore {
         lastSavedAt = now
     }
 
-    private func persist(_ storage: Storage) {
-        guard !isFileUnreadable else { return }
-        guard let data = try? JSONEncoder().encode(storage) else { return }
+    @discardableResult
+    private func persist(_ storage: Storage) -> Bool {
+        guard !isFileUnreadable else { return false }
+        guard let data = try? JSONEncoder().encode(storage) else { return false }
         do {
             try stateFile.write(data) { (try? JSONDecoder().decode(Storage.self, from: $0)) != nil }
+            return true
         } catch {
             SafeLog.warn("Saving cost history failed: \(SafeLog.sanitize(error.localizedDescription))")
+            return false
         }
     }
 

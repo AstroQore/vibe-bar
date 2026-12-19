@@ -282,6 +282,10 @@ public actor UsageEventLedger: CostUsageEventSink {
                     DROP TABLE IF EXISTS usage_events;
                     DROP TABLE IF EXISTS usage_daily_rollups;
                     DROP TABLE IF EXISTS ingested_files;
+                    DROP TABLE IF EXISTS antigravity_folded;
+                    DROP TABLE IF EXISTS antigravity_legacy_files;
+                    DROP TABLE IF EXISTS antigravity_legacy_days;
+                    DROP TABLE IF EXISTS antigravity_replay;
                     DELETE FROM ledger_meta;
                     """
                 guard sqlite3_exec(database, reset, nil, nil, nil) == SQLITE_OK else {
@@ -340,6 +344,21 @@ public actor UsageEventLedger: CostUsageEventSink {
                 failed INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY(day, tool, harness, model)
             );
+            CREATE TABLE IF NOT EXISTS antigravity_folded (
+                source_key TEXT NOT NULL, request_hash TEXT NOT NULL, day TEXT NOT NULL,
+                PRIMARY KEY(source_key, request_hash)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS antigravity_replay (
+                file_key TEXT PRIMARY KEY, day TEXT NOT NULL
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS antigravity_legacy_days (
+                day TEXT PRIMARY KEY, requests INTEGER NOT NULL, input INTEGER NOT NULL,
+                output INTEGER NOT NULL, cache_read INTEGER NOT NULL,
+                winners TEXT NOT NULL DEFAULT '[]'
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS antigravity_legacy_files (
+                file_key TEXT PRIMARY KEY, mtime REAL NOT NULL, size INTEGER NOT NULL, last_day TEXT NOT NULL
+            ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS ingested_files (
                 tool TEXT NOT NULL,
                 file_key TEXT NOT NULL,
@@ -398,6 +417,20 @@ public actor UsageEventLedger: CostUsageEventSink {
         }
         guard Self.migrateCursorToolRows(database) else {
             throw UsageLedgerError.open
+        }
+        // Capture before *any* older re-ingest removes source fingerprints.
+        // The marker guards subsequent opens, including a restart before ingest.
+        if storedMetaValue(database, antigravityStepDateReingestKey) == nil {
+            let capture = """
+                INSERT OR IGNORE INTO antigravity_legacy_days(day, requests, input, output, cache_read)
+                SELECT day, SUM(requests), SUM(fresh_input), SUM(output), SUM(cache_read)
+                FROM usage_daily_rollups WHERE tool = 'antigravity' GROUP BY day;
+                INSERT OR IGNORE INTO antigravity_legacy_files
+                SELECT file_key, mtime, size, (SELECT MAX(day) FROM usage_daily_rollups WHERE tool = 'antigravity')
+                FROM ingested_files WHERE tool = 'antigravity' AND size > 0
+                AND EXISTS (SELECT 1 FROM usage_daily_rollups WHERE tool = 'antigravity');
+                """
+            guard sqlite3_exec(database, capture, nil, nil, nil) == SQLITE_OK else { throw UsageLedgerError.open }
         }
         guard Self.migrateAntigravityRelativeClockReingest(database) else {
             throw UsageLedgerError.open
@@ -1000,6 +1033,12 @@ public actor UsageEventLedger: CostUsageEventSink {
         }
     }
 
+    /// Check before scanPassFinished consumes the flag. Date correction
+    /// must not commit history while the ledger still holds the old day.
+    func failedToIngestDuringPass(_ tool: ToolType) -> Bool {
+        passIngestFailures.contains(tool)
+    }
+
     /// `CostUsageEventSink` conformance: the scanner finished a pass over
     /// `tool`. A complete pass whose every batch was ingested finishes a
     /// pending rollup rebuild; see `finishRollupRebuildIfPending`.
@@ -1466,6 +1505,9 @@ public actor UsageEventLedger: CostUsageEventSink {
                     )
                 }
             }
+            if batch.tool == .antigravity, batch.size >= 0 {
+                try run("DELETE FROM antigravity_replay WHERE file_key = ?", [.text(fileKey)])
+            }
             try run(
                 """
                 INSERT INTO ingested_files(tool, file_key, mtime, size, usage_parser_version) VALUES(?, ?, ?, ?, ?)
@@ -1888,6 +1930,8 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// days of conversations, so the folded days have nothing to rebuild
     /// them from.
     static let antigravityFieldsReingestKey = "antigravity_fields_v1"
+    /// Re-read unchanged databases once. Only replace rows for readable sources.
+    static let antigravityStepDateReingestKey = "antigravity_model_step_clock_v1"
     /// Muse Code, Devin and Gemini CLI join source replacement with their
     /// numbers unchanged: dropping their fingerprints makes the next scan
     /// re-ingest each source, and every row the parse still produces
@@ -1945,6 +1989,8 @@ public actor UsageEventLedger: CostUsageEventSink {
                           dropsUnsourcedRows: true, rebuildsRollups: true),
         ReingestMigration(key: antigravityFieldsReingestKey, tool: .antigravity,
                           dropsUnsourcedRows: true, rebuildsRollups: false),
+        ReingestMigration(key: antigravityStepDateReingestKey, tool: .antigravity,
+                          dropsUnsourcedRows: false, rebuildsRollups: false),
         ReingestMigration(key: sourceKeyBackfillKey + ":muse", tool: .muse,
                           dropsUnsourcedRows: false, rebuildsRollups: false),
         ReingestMigration(key: sourceKeyBackfillKey + ":devin", tool: .devin,
@@ -2613,6 +2659,7 @@ public actor UsageEventLedger: CostUsageEventSink {
             // A tool whose rollups are being rebuilt keeps its detail rows
             // and its floor until the rebuild finishes; see
             // `finishRollupRebuildIfPending`.
+            try recordAntigravityFolds(before: rollupCutoffDay)
             try run(Self.rollupSQL, [.text(rollupCutoffDay)])
             try run(Self.sourceShareFoldSQL, [.text(rollupCutoffDay)])
             try run(
@@ -2620,12 +2667,13 @@ public actor UsageEventLedger: CostUsageEventSink {
                 [.text(rollupCutoffDay)]
             )
             if let retentionDay {
+                try run("DELETE FROM antigravity_legacy_files WHERE last_day < ?", [.text(retentionDay)])
                 // Every table that holds a day's usage — the per-source
                 // shares and a pending rebuild's staging included — loses
                 // the days past retention together.
                 for table in [
                     "usage_daily_rollups", "usage_events", "usage_source_rollups",
-                    "usage_rollup_rebuild", "usage_rollup_rebuild_days"
+                    "usage_rollup_rebuild", "usage_rollup_rebuild_days", "antigravity_folded", "antigravity_legacy_days", "antigravity_replay"
                 ] {
                     try run("DELETE FROM \(table) WHERE day < ?", [.text(retentionDay)])
                 }
@@ -2707,6 +2755,10 @@ public actor UsageEventLedger: CostUsageEventSink {
             try execute("DELETE FROM usage_events")
             try execute("DELETE FROM usage_daily_rollups")
             try execute("DELETE FROM ingested_files")
+            try execute("DELETE FROM antigravity_folded")
+            try execute("DELETE FROM antigravity_replay")
+            try execute("DELETE FROM antigravity_legacy_files")
+            try execute("DELETE FROM antigravity_legacy_days")
             try execute("DELETE FROM usage_rollup_rebuild")
             try execute("DELETE FROM usage_rollup_rebuild_days")
             try execute("DELETE FROM usage_source_rollups")
@@ -4621,6 +4673,183 @@ public actor UsageEventLedger: CostUsageEventSink {
     private func columnText(_ statement: OpaquePointer, _ index: Int32) -> String? {
         guard let raw = sqlite3_column_text(statement, index) else { return nil }
         return String(cString: raw)
+    }
+}
+
+// MARK: - AntiGravity date corrections
+
+extension UsageEventLedger {
+    /// Retain only a source-scoped digest and local day. The receipt has
+    /// the same lifetime and transaction boundary as its aggregate.
+    private func recordAntigravityFolds(before cutoff: String) throws {
+        let rows = try prepare("""
+            SELECT session_id, message_id, day FROM usage_events
+            WHERE tool = ? AND day < ? AND session_id <> ''
+              AND message_id <> '' AND tool NOT IN \(Self.rebuildingToolsSQL)
+            """)
+        defer { sqlite3_finalize(rows) }
+        bindAll([.text(ToolType.antigravity.rawValue), .text(cutoff)], to: rows)
+        let insert = try prepare("INSERT OR IGNORE INTO antigravity_folded VALUES(?, ?, ?)")
+        defer { sqlite3_finalize(insert) }
+        while true {
+            let result = sqlite3_step(rows)
+            if result == SQLITE_DONE { break }
+            guard result == SQLITE_ROW, let source = columnText(rows, 0),
+                  let id = columnText(rows, 1), let day = columnText(rows, 2)
+            else { throw UsageLedgerError.statement }
+            sqlite3_reset(insert)
+            let session = PrivacyPreservingHash.fileComponent(prefix: "ag-session", rawValue: source)
+            bindAll([.text(session), .text(AntigravityFoldHistory.key(session, id)), .text(day)], to: insert)
+            guard sqlite3_step(insert) == SQLITE_DONE else { throw UsageLedgerError.statement }
+        }
+    }
+
+    func antigravityFolds(sessionID: String) throws -> AntigravityFoldHistory {
+        try runReingestMigrationsIfNeeded()
+        // The native conversation id survives path aliases and database moves.
+        let source = PrivacyPreservingHash.fileComponent(prefix: "ag-session", rawValue: sessionID)
+        var result = AntigravityFoldHistory(source: source)
+        let rows = try prepare("SELECT request_hash, day FROM antigravity_folded WHERE source_key = ?")
+        defer { sqlite3_finalize(rows) }
+        bindAll([.text(source)], to: rows)
+        while true {
+            let step = sqlite3_step(rows)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW, let key = columnText(rows, 0), let day = columnText(rows, 1),
+                  let date = dayFormatter.date(from: day) else { throw UsageLedgerError.statement }
+            result.dates[key] = date
+        }
+        return result
+    }
+
+    func legacyAntigravityFiles() throws -> [String: Date] {
+        try runReingestMigrationsIfNeeded()
+        let rows = try prepare("SELECT file_key, mtime FROM antigravity_legacy_files")
+        defer { sqlite3_finalize(rows) }
+        var files: [String: Date] = [:]
+        while true {
+            let step = sqlite3_step(rows)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW, let file = columnText(rows, 0) else { throw UsageLedgerError.statement }
+            files[file] = Date(timeIntervalSince1970: sqlite3_column_double(rows, 1))
+        }
+        return files
+    }
+
+    func antigravityReplayFiles() throws -> Set<String> {
+        let rows = try prepare("SELECT file_key FROM antigravity_replay")
+        defer { sqlite3_finalize(rows) }
+        var keys = Set<String>()
+        while true {
+            let step = sqlite3_step(rows)
+            if step == SQLITE_DONE { return keys }
+            guard step == SQLITE_ROW, let key = columnText(rows, 0) else { throw UsageLedgerError.statement }
+            keys.insert(key)
+        }
+    }
+
+    func recoverAntigravityFolds(_ candidates: [AntigravityFoldHistory.Candidate], completed: Set<String>) throws {
+        guard !completed.isEmpty else { return }
+        try runReingestMigrationsIfNeeded()
+        try execute("BEGIN IMMEDIATE")
+        do {
+            // A second scan may already have committed some of these files.
+            // Never spend the same portion of a historical total twice.
+            guard completed.isSubset(of: try legacyAntigravityFiles().keys) else {
+                throw UsageLedgerError.statement
+            }
+            var result = AntigravityFoldHistory(source: "")
+            var prior: [AntigravityFoldHistory.Candidate] = []
+            let days = try prepare("SELECT day, requests, input, output, cache_read, winners FROM antigravity_legacy_days")
+            defer { sqlite3_finalize(days) }
+            while true {
+                let step = sqlite3_step(days)
+                if step == SQLITE_DONE { break }
+                guard step == SQLITE_ROW, let day = columnText(days, 0), let date = dayFormatter.date(from: day)
+                else { throw UsageLedgerError.statement }
+                guard let json = columnText(days, 5) else { throw UsageLedgerError.statement }
+                prior += try JSONDecoder().decode([AntigravityFoldHistory.Candidate].self, from: Data(json.utf8))
+                result.legacyDays[date] = .init(requests: Int(sqlite3_column_int64(days, 1)),
+                    input: Int(sqlite3_column_int64(days, 2)), output: Int(sqlite3_column_int64(days, 3)),
+                    cache: Int(sqlite3_column_int64(days, 4)))
+            }
+            let matches = result.recover(prior + candidates)
+            let winning = Set(matches.map(\.hash))
+            for lost in prior where !lost.hash.isEmpty && !winning.contains(lost.hash) {
+                // A late earlier turn displaced this claim. Both the parsed
+                // cache and the SQL fingerprint have to admit the released row.
+                try run("DELETE FROM antigravity_folded WHERE source_key=? AND request_hash=?",
+                        [.text(lost.source), .text(lost.hash)])
+                try run("DELETE FROM ingested_files WHERE file_key=? AND tool=?",
+                        [.text(lost.file), .text(ToolType.antigravity.rawValue)])
+                // The old aggregate can expire before the displaced
+                // request. Keep the retry through its actual step day.
+                try run("""
+                    INSERT INTO antigravity_replay(file_key, day) VALUES (?, ?)
+                    ON CONFLICT(file_key) DO UPDATE SET day = MAX(day, excluded.day)
+                    """, [.text(lost.file), .text(dayString(for: max(lost.day, lost.step)))])
+            }
+            for item in matches where !item.hash.isEmpty {
+                try Task.checkCancellation()
+                try run("INSERT OR IGNORE INTO antigravity_folded VALUES(?, ?, ?)",
+                        [.text(item.source), .text(item.hash), .text(dayString(for: item.day))])
+            }
+            for file in completed {
+                try run("DELETE FROM antigravity_legacy_files WHERE file_key = ?", [.text(file)])
+            }
+            // Unavailable files retain both their fingerprints and the
+            // unclaimed portion of each day, even across a restart.
+            if try scalarText("SELECT 1 FROM antigravity_legacy_files LIMIT 1", []) == nil {
+                try execute("DELETE FROM antigravity_legacy_days")
+            } else {
+                let grouped = Dictionary(grouping: matches, by: \.day)
+                for day in result.legacyDays.keys {
+                    let data = try JSONEncoder().encode(grouped[day] ?? [])
+                    try run("UPDATE antigravity_legacy_days SET winners=? WHERE day=?",
+                            [.text(String(decoding: data, as: UTF8.self)), .text(dayString(for: day))])
+                }
+            }
+            try execute("COMMIT")
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
+    }
+
+    /// A zero-byte file is a placeholder only in the absence of
+    /// evidence in both the rebuildable scanner and the retained ledger.
+    func hasAntigravityUsage(fileKey: String, sessionID: String) throws -> Bool {
+        let source = PrivacyPreservingHash.fileComponent(prefix: "ag-session", rawValue: sessionID)
+        let tool = Binding.text(ToolType.antigravity.rawValue)
+        return try scalarText("""
+            SELECT 1 WHERE EXISTS (SELECT 1 FROM usage_events WHERE tool=? AND source_key=?)
+                OR EXISTS (SELECT 1 FROM antigravity_folded WHERE source_key=?)
+                OR EXISTS (SELECT 1 FROM antigravity_legacy_files WHERE file_key=?)
+                OR EXISTS (SELECT 1 FROM antigravity_replay WHERE file_key=?)
+                OR EXISTS (SELECT 1 FROM ingested_files WHERE tool=? AND file_key=? AND size>0)
+            """, [tool, .text(fileKey), .text(source), .text(fileKey), .text(fileKey),
+                  tool, .text(fileKey)]) != nil
+    }
+
+    /// A cold cache may still have request-level evidence in the ledger.
+    /// Read it before ingest replaces the source.
+    func previousAntigravityEvents(fileKey: String) throws -> [CostUsageScanCache.ParsedEvent] {
+        let rows = try prepare("""
+            SELECT ts, model, fresh_input, output, cache_read, session_id, message_id FROM usage_events
+            WHERE tool = ? AND source_key = ? AND message_id <> ''
+            """)
+        defer { sqlite3_finalize(rows) }
+        bindAll([.text(ToolType.antigravity.rawValue), .text(fileKey)], to: rows)
+        var events: [CostUsageScanCache.ParsedEvent] = []
+        while true {
+            let step = sqlite3_step(rows)
+            if step == SQLITE_DONE { return events }
+            guard step == SQLITE_ROW, let model = columnText(rows, 1) else { throw UsageLedgerError.statement }
+            events.append(.init(date: Date(timeIntervalSince1970: sqlite3_column_double(rows, 0)),
+                                model: model, input: Int(sqlite3_column_int64(rows, 2)),
+                                output: Int(sqlite3_column_int64(rows, 3)), cache: Int(sqlite3_column_int64(rows, 4)),
+                                sessionId: columnText(rows, 5), messageId: columnText(rows, 6)))
+        }
     }
 }
 
