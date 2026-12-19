@@ -55,7 +55,7 @@ Windows 和 Linux 用户请看 [Vibe Bar Desktop](https://github.com/AstroQore/v
 
 **Usage Stats** 按实际执行请求的工具统计。Claude Code 和 Cowork 可以共用订阅额度，用量记录仍然分开。筛选后可把请求明细导出为 CSV。按 API 价格估算的成本适合比较模型，实际费用以服务商账单为准。
 
-![每日用量和工具分布](docs/screenshots/workbench-usage-light.png)
+![近 30 天的用量、工具分布和额度窗口](docs/screenshots/workbench-usage-light.png)
 
 在 **Sessions** 搜索本地会话，查看工具调用、导出 Markdown，或将支持的会话转换成新的 Codex 或 Claude Code 会话。转换会保留原记录。
 
@@ -68,7 +68,7 @@ Windows 和 Linux 用户请看 [Vibe Bar Desktop](https://github.com/AstroQore/v
 - **多台 Mac** 加入同一工作区后，可加密同步用量、额度快照和近期会话元数据。共享会话正文需要单独开启。缺少原生用量 ID 的请求会按上报设备分别计数。详见[同步数据项](docs/device-sync-collections.md)和[资源库同步](docs/device-sync-library.md)。
 - **Linux 服务器** 可在使用 systemd 的主机上安装 [VibeBar Probe](https://github.com/AstroQore/vibebar-probe)，通过 Relay 转发加密用量，无需开放入站端口。在机器列表中逐台开启“计入总量”。[安装指南](https://vibebar.aqor.io/docs/guide/remote-probes)
 
-![远端机器和汇总开关](docs/screenshots/popover-machines-light.png)
+![两台离线设备和计入总量开关](docs/screenshots/popover-machines-light.png)
 
 <a id="mcp"></a>
 
@@ -120,12 +120,11 @@ Kimi、MiniMax、讯飞星火、阿里百炼、火山引擎 Coding/Agent Plan、
 在 **设置 → 其他厂商 → OpenCode Go** 中粘贴 Go 订阅所在工作区的 API Key。
 默认卡片也可以读取应用环境中的 `OPENCODE_API_KEY`。
 
-![Misc 页面：OpenCode Go、Ollama、智谱 GLM 与 MiniMax 的套餐窗口](docs/screenshots/popover-misc-light.png)
+![Ollama、智谱 GLM、Kimi 和 MiniMax 的套餐窗口](docs/screenshots/popover-misc-light.png)
 
 ## 关于截图
 
-这一页上的每张图都是真实的应用，以它的 **demo 模式**启动：同一个二进制，指向
-一个由 [`Scripts/demo_home.py`](Scripts/demo_home.py) 生成的 home 目录。额度、
+截图于 2026 年 12 月 20 日使用正式构建的 **演示模式** 拍摄。应用读取由 [`Scripts/demo_home.py`](Scripts/demo_home.py) 生成的独立主目录。额度、
 预测、成本和账本的数字是一位维护者的真实用量，原样复制；所有会指向某个人的东西
 ——账号 ID、机器名、路径、会话、Cookie、Keychain 条目——都被替换或重新编造，
 所有会离开那个目录的刷新都被关掉。Agent 会话和 Skill 是专为截图写的。
