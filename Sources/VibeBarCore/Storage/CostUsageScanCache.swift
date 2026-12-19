@@ -209,7 +209,7 @@ public struct CostUsageScanCache: Codable, Sendable {
         var rolloutVersion: Int? = nil
         /// A partial scan can cache corrected events before history accepts
         /// the replacement. Keep the old days with their source across retries.
-        var previousUsageDays: Set<Date>? = nil
+        var movedUsage: [DailyCostPoint]? = nil
     }
 
     public var schemaVersion: Int
@@ -342,7 +342,7 @@ public struct CostUsageScanCache: Codable, Sendable {
             mtime: mtime, size: size, events: events,
             usageParserVersion: usageParserVersion ?? entries[key]?.usageParserVersion,
             rolloutVersion: rolloutVersion,
-            previousUsageDays: entries[key]?.previousUsageDays
+            movedUsage: entries[key]?.movedUsage
         )
         dirty = true
     }

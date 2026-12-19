@@ -3284,6 +3284,7 @@ public enum CostUsageScanner {
         var allDatabasesRead = discovery.isComplete
         var coverage = ScanCoverageRecorder(now: now)
 
+        var movedUsage: [DailyCostPoint] = []
         for cascade in cascades {
             if Task.isCancelled {
                 CostUsageScanCacheStore.shared.checkin(
@@ -3312,7 +3313,7 @@ public enum CostUsageScanner {
                 }
                 let cached = cache.reusable(for: dbFile.path, mtime: mtime, size: size)
                 let sourceKey = CostUsageScanCache.entryKey(for: dbFile.path)
-                var previousDays = cache.entries[sourceKey]?.previousUsageDays ?? []
+                var moved = cache.entries[sourceKey]?.movedUsage ?? []
                 if let cached, !shouldReparseDatabases {
                     let retained = retainedEvents(cached, cutoff: cutoff)
                     if retained.count != cached.count {
@@ -3322,9 +3323,7 @@ public enum CostUsageScanner {
                         retained, labels: labels, pricing: pricing,
                         into: &aggregator, collecting: eventSink != nil
                     )
-                    for day in previousDays where day >= historyStart {
-                        coverage.record(start: day, lastWrite: day)
-                    }
+                    movedUsage.append(contentsOf: moved)
                     coverage.record(eventDates: retained.lazy.map(\.date), lastWrite: mtime)
                     await emit(eventSink, tool: .antigravity, file: dbFile, mtime: mtime, size: size, events: priced,
                                retainedSince: cutoff)
@@ -3344,18 +3343,13 @@ public enum CostUsageScanner {
                     let parsed = antigravityEvents(
                         fromDB: turns, sessionId: cascade.id, cutoff: cutoff, frozenDates: frozen
                     )
-                    if shouldReparseDatabases {
-                        for event in previous where event.date >= historyStart {
-                            previousDays.insert(Calendar.current.startOfDay(for: event.date))
-                        }
+                    if shouldReparseDatabases, moved.isEmpty, !previous.isEmpty {
+                        moved = displacedUsage(previous: previous, current: parsed,
+                                               since: historyStart, now: now, labels: labels, pricing: pricing)
                     }
                     cache.store(parsed, for: dbFile.path, mtime: mtime, size: size)
-                    if !previousDays.isEmpty {
-                        cache.entries[sourceKey]?.previousUsageDays = previousDays
-                    }
-                    for day in previousDays where day >= historyStart {
-                        coverage.record(start: day, lastWrite: day)
-                    }
+                    if !moved.isEmpty { cache.entries[sourceKey]?.movedUsage = moved }
+                    movedUsage.append(contentsOf: moved)
                     let priced = aggregateAntigravity(
                         parsed, labels: labels, pricing: pricing,
                         into: &aggregator, collecting: eventSink != nil
@@ -3489,8 +3483,36 @@ public enum CostUsageScanner {
             cache, homeDirectory: homeDirectory, tool: .antigravity, retentionDays: retentionDays
         )
         var snapshot = aggregator.snapshot(jsonlFilesFound: fileCount)
+        for point in movedUsage where point.date >= historyStart {
+            coverage.record(start: point.date, lastWrite: point.date)
+        }
         snapshot.scanCoverage = coverage.coverage(isComplete: allDatabasesRead)
+        snapshot.scanCoverage?.movedUsage = movedUsage
         return snapshot
+    }
+
+    /// Missing files can share a day with a moved request. Only a unique
+    /// request with unchanged counters authorizes a debit from that day.
+    private static func displacedUsage(
+        previous: [CostUsageScanCache.ParsedEvent], current: [CostUsageScanCache.ParsedEvent],
+        since start: Date, now: Date, labels: AntigravityModelLabelStore, pricing: CostPricingContext
+    ) -> [DailyCostPoint] {
+        let calendar = Calendar.current
+        let candidates = previous.filter { $0.date >= start && $0.messageId?.isEmpty == false }
+        guard !candidates.isEmpty else { return [] }
+        let before = Dictionary(grouping: candidates, by: \.messageId)
+        let after = Dictionary(grouping: current, by: \.messageId)
+        let shifted = candidates.filter { old in
+            guard before[old.messageId]?.count == 1, let matches = after[old.messageId],
+                  matches.count == 1, let new = matches.first, new.date >= start,
+                  old.input == new.input, old.output == new.output, old.cache == new.cache
+            else { return false }
+            return !calendar.isDate(old.date, inSameDayAs: new.date)
+        }
+        guard !shifted.isEmpty else { return [] }
+        var totals = CostAggregator(tool: .antigravity, now: now)
+        _ = aggregateAntigravity(shifted, labels: labels, pricing: pricing, into: &totals)
+        return totals.byDay.map { DailyCostPoint(date: $0.key, costUSD: $0.value.cost, totalTokens: $0.value.tokens) }
     }
 
     /// One cascade (conversation), grouping the `.db` and `.pb` files

@@ -693,6 +693,10 @@ public enum CostTimeframe: String, CaseIterable, Identifiable, Sendable {
 
 /// How much of a tool's source logs one local cost scan covered.
 public struct CostScanCoverage: Sendable, Equatable {
+    /// Source-backed amounts moved off each old day during date correction.
+    /// Nil for scans that use ordinary whole-day replacement.
+    var movedUsage: [DailyCostPoint]? = nil
+
     /// Every source file was read (or replayed from a cache entry cooked by
     /// the current parser): the pass ran to the end, and no file failed to
     /// read. A timed-out scan never produces a snapshot at all.

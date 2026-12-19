@@ -311,7 +311,11 @@ final class AntigravityCostScannerTests: XCTestCase {
         try await checkMigration(includeFolded: false)
     }
 
-    private func checkMigration(includeFolded: Bool) async throws {
+    func testMigrationPreservesRotatedUsageOnVacatedDay() async throws {
+        try await checkMigration(includeFolded: false, rotated: 10)
+    }
+
+    private func checkMigration(includeFolded: Bool, rotated: Int = 0) async throws {
         defer { CostUsageScanner.antigravityTurnFetcherForTesting = nil }
         let home = try makeTempHome()
         defer { cleanup(home) }
@@ -346,12 +350,12 @@ final class AntigravityCostScannerTests: XCTestCase {
         formatter.dateFormat = "yyyy-MM-dd"
         let seed = """
         {"schemaVersion":2,"calculationVersion":\(CostUsagePricing.calculationVersion),"historyCorrectionVersion":6,
-         "entries":[{"tool":"antigravity","date":"\(formatter.string(from: yesterday))","costUSD":1,"totalTokens":15}]}
+         "entries":[{"tool":"antigravity","date":"\(formatter.string(from: yesterday))","costUSD":1,"totalTokens":\(15 + rotated)}]}
         """
         try seed.write(to: historyURL, atomically: true, encoding: .utf8)
         let store = CostHistoryStore(fileURL: historyURL)
         let initial = await store.history(for: .antigravity, days: 2, now: now)
-        XCTAssertEqual(initial.days.map(\.totalTokens), [15, 0])
+        XCTAssertEqual(initial.days.map(\.totalTokens), [15 + rotated, 0])
         if !includeFolded {
             try Data([1]).write(to: directory.appendingPathComponent("offline.pb"))
             CostUsageScanner.antigravityTurnFetcherForTesting = { _ in nil }
@@ -367,7 +371,7 @@ final class AntigravityCostScannerTests: XCTestCase {
             XCTAssertEqual(snapshot.allTimeTokens, includeFolded ? 45 : 30)
             _ = await store.mergeAndAugment(snapshot, retentionDays: 0)
             let history = await store.history(for: .antigravity, days: 2, now: now)
-            XCTAssertEqual(history.days.map(\.totalTokens), [0, 30])
+            XCTAssertEqual(history.days.map(\.totalTokens), [rotated, 30])
             let coverage = try XCTUnwrap(snapshot.scanCoverage)
             XCTAssertTrue(coverage.isComplete)
             if pass == 1 {

@@ -69,6 +69,8 @@ public actor CostHistoryStore {
         /// `applyHistoryCorrectionsIfNeeded` (v3) and `mergeAndAugment`.
         /// `nil` when nothing is pending.
         var pendingRecentDayReplacements: [String]?
+        // Older corrections still need their own whole-day replacement.
+        var pendingStepDateRepair: Bool? = nil
         /// Tools whose whole retained history the next complete scan must
         /// replace — see `applyHistoryCorrectionsIfNeeded` (v4) and
         /// `mergeAndAugment`. `nil` when nothing is pending.
@@ -93,7 +95,7 @@ public actor CostHistoryStore {
 
         private enum CodingKeys: String, CodingKey {
             case schemaVersion, calculationVersion, historyCorrectionVersion, pendingRecentDayReplacements
-            case pendingFullHistoryReplacements, entries
+            case pendingFullHistoryReplacements, pendingStepDateRepair, entries
         }
 
         init(from decoder: Decoder) throws {
@@ -101,6 +103,7 @@ public actor CostHistoryStore {
             self.schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
             self.calculationVersion = try c.decodeIfPresent(Int.self, forKey: .calculationVersion)
             self.historyCorrectionVersion = try c.decodeIfPresent(Int.self, forKey: .historyCorrectionVersion)
+            self.pendingStepDateRepair = try c.decodeIfPresent(Bool.self, forKey: .pendingStepDateRepair)
             self.pendingRecentDayReplacements = try c.decodeIfPresent(
                 [String].self, forKey: .pendingRecentDayReplacements
             )
@@ -236,6 +239,7 @@ public actor CostHistoryStore {
         let coveredKeys: Set<String>
         /// Which pending list this replacement clears.
         let wholeHistory: Bool
+        var movedUsage: [DailyCostPoint]? = nil
     }
 
     /// With a `replacement`, a day from its `fromKey` on that the series
@@ -249,11 +253,12 @@ public actor CostHistoryStore {
         dailyModels: [Date: [CostSnapshot.ModelBreakdown]],
         replacement: DayReplacement?
     ) {
-        let replacingFrom = replacement?.fromKey
+        let replacingFrom = replacement?.movedUsage == nil ? replacement?.fromKey : nil
         var storage = load()
         if let replacement {
             // Cleared in the same write as the replacement it stands for. A
             // whole-history replacement covers the recent days too.
+            if tool == .antigravity { storage.pendingStepDateRepair = nil }
             storage.pendingRecentDayReplacements?.removeAll { $0 == tool.rawValue }
             if storage.pendingRecentDayReplacements?.isEmpty == true {
                 storage.pendingRecentDayReplacements = nil
@@ -263,6 +268,21 @@ public actor CostHistoryStore {
                 if storage.pendingFullHistoryReplacements?.isEmpty == true {
                     storage.pendingFullHistoryReplacements = nil
                 }
+            }
+        }
+        // A complete scan covers the remaining files, not every source
+        // that contributed to a saved day. Subtract only proven moves,
+        // then use the regular max merge for any unrelated usage.
+        if let replacement, let moves = replacement.movedUsage {
+            for point in moves {
+                let key = dateFormatter.string(from: point.date)
+                guard key >= replacement.fromKey,
+                      let i = storage.entries.firstIndex(where: { $0.tool == tool.rawValue && $0.date == key }),
+                      storage.entries[i].totalTokens >= point.totalTokens else { continue }
+                storage.entries[i].totalTokens -= point.totalTokens
+                storage.entries[i].costUSD = max(0, storage.entries[i].costUSD - point.costUSD)
+                storage.entries[i].models = nil
+                if storage.entries[i].totalTokens == 0 { storage.entries.remove(at: i) }
             }
         }
         let toolKey = tool.rawValue
@@ -300,7 +320,7 @@ public actor CostHistoryStore {
                 ))
             }
         }
-        if let replacement {
+        if let replacement, replacement.movedUsage == nil {
             let reported = Set(series.lazy
                 .filter { $0.costUSD > 0 || $0.totalTokens > 0 }
                 .map { self.dateFormatter.string(from: $0.date) })
@@ -347,7 +367,9 @@ public actor CostHistoryStore {
                 replacement = DayReplacement(
                     fromKey: dateFormatter.string(from: start),
                     coveredKeys: coveredKeys,
-                    wholeHistory: false
+                    wholeHistory: false,
+                    movedUsage: snapshot.tool == .antigravity && storage.pendingStepDateRepair == true
+                        ? coverage.movedUsage : nil
                 )
             }
         }
@@ -773,6 +795,7 @@ public actor CostHistoryStore {
         if applied < 7 {
             var recent = storage.pendingRecentDayReplacements ?? []
             if !recent.contains(ToolType.antigravity.rawValue) {
+                storage.pendingStepDateRepair = true
                 recent.append(ToolType.antigravity.rawValue)
             }
             storage.pendingRecentDayReplacements = recent
