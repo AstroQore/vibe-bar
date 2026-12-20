@@ -208,6 +208,8 @@ struct SettingsSidebarView: View {
             return ["Moonshot", "月之暗面"]
         case .copilot:
             return ["GitHub"]
+        case .vercelTokenPass:
+            return ["Vercel", "AI Gateway", "Token Pass"]
         case .openCodeGo:
             return ["OpenCode"]
         default:

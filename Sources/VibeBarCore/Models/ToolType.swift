@@ -81,6 +81,7 @@ public enum ToolType: String, Codable, CaseIterable, Hashable, Sendable {
     case volcengineAgentPlan
     case baiduQianfan
     case openCodeGo
+    case vercelTokenPass
     case kilo
     case kiro
     case ollama
@@ -101,7 +102,7 @@ public enum ToolType: String, Codable, CaseIterable, Hashable, Sendable {
     public var isPrimary: Bool {
         switch self {
         case .codex, .claude: return true
-        case .chatgptChat, .alibaba, .alibabaTokenPlan, .gemini, .antigravity, .grok, .copilot, .zai, .minimax, .kimi, .cursor, .muse, .museAgent, .devin, .mistralVibe, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
+        case .chatgptChat, .alibaba, .alibabaTokenPlan, .gemini, .antigravity, .grok, .copilot, .zai, .minimax, .kimi, .cursor, .muse, .museAgent, .devin, .mistralVibe, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .vercelTokenPass, .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
             return false
         }
     }
@@ -116,7 +117,7 @@ public enum ToolType: String, Codable, CaseIterable, Hashable, Sendable {
     public var supportsDedicatedCard: Bool {
         switch self {
         case .codex, .chatgptChat, .claude, .gemini, .antigravity, .grok, .cursor, .muse, .museAgent, .devin, .mistralVibe: return true
-        case .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
+        case .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .vercelTokenPass, .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
             return false
         }
     }
@@ -210,7 +211,7 @@ public enum ToolType: String, Codable, CaseIterable, Hashable, Sendable {
             return .grok
         case .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi,
              .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan,
-             .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo,
+             .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .vercelTokenPass,
              .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
             return nil
         }
@@ -292,7 +293,7 @@ public enum ToolType: String, Codable, CaseIterable, Hashable, Sendable {
     public var supportsTokenCost: Bool {
         switch self {
         case .codex, .claude, .gemini, .antigravity, .grok, .cursor, .muse, .devin, .mistralVibe, .noQuotaHarness: return true
-        case .chatgptChat, .museAgent, .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
+        case .chatgptChat, .museAgent, .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .vercelTokenPass, .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
             return false
         }
     }
@@ -314,7 +315,7 @@ public enum ToolType: String, Codable, CaseIterable, Hashable, Sendable {
     public var supportsStatusPage: Bool {
         switch self {
         case .codex, .claude, .gemini, .antigravity, .grok, .cursor, .muse, .devin, .mistralVibe: return true
-        case .chatgptChat, .museAgent, .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
+        case .chatgptChat, .museAgent, .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .vercelTokenPass, .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
             return false
         }
     }
@@ -367,6 +368,7 @@ public enum ToolType: String, Codable, CaseIterable, Hashable, Sendable {
         case .volcengineAgentPlan: return ProviderHierarchyCatalog.volcengineAgentPlan
         case .baiduQianfan:     return ProviderHierarchyCatalog.baiduQianfan
         case .openCodeGo:       return ProviderHierarchyCatalog.openCodeGo
+        case .vercelTokenPass:  return ProviderHierarchyCatalog.vercelTokenPass
         case .kilo:             return ProviderHierarchyCatalog.kilo
         case .kiro:             return ProviderHierarchyCatalog.kiro
         case .ollama:           return ProviderHierarchyCatalog.ollama
@@ -416,6 +418,7 @@ public enum ToolType: String, Codable, CaseIterable, Hashable, Sendable {
         case .volcengineAgentPlan: return "Volcengine Agent Plan"
         case .baiduQianfan:     return "Baidu Qianfan Coding Plan"
         case .openCodeGo:       return "OpenCode Go"
+        case .vercelTokenPass:  return "Vercel Token Pass"
         case .kilo:             return "Kilo"
         case .kiro:             return "Kiro"
         case .ollama:           return "Ollama"
@@ -449,6 +452,7 @@ public enum ToolType: String, Codable, CaseIterable, Hashable, Sendable {
         case .volcengineAgentPlan: return "Agent Plan"
         case .baiduQianfan:     return "Coding Plan"
         case .openCodeGo:       return "Workspace"
+        case .vercelTokenPass:  return "AI Gateway"
         case .kilo:             return "Credits"
         case .kiro:             return "CLI Usage"
         case .ollama:           return "Cloud"
@@ -479,6 +483,7 @@ public enum ToolType: String, Codable, CaseIterable, Hashable, Sendable {
         case .volcengine, .volcengineAgentPlan: return "Volcengine"
         case .baiduQianfan:     return "Baidu Qianfan"
         case .openCodeGo:       return "OpenCode Go"
+        case .vercelTokenPass:  return "Vercel Token Pass"
         case .kilo:             return "Kilo"
         case .kiro:             return "Kiro"
         case .ollama:           return "Ollama"
@@ -507,6 +512,7 @@ public enum ToolType: String, Codable, CaseIterable, Hashable, Sendable {
         case .volcengine, .volcengineAgentPlan: return "Volcengine"
         case .baiduQianfan:     return "Baidu Qianfan"
         case .openCodeGo:       return "OpenCode"
+        case .vercelTokenPass:  return "Vercel"
         case .kilo:             return "Kilo"
         case .kiro:             return "Kiro"
         case .ollama:           return "Ollama"
@@ -540,14 +546,15 @@ public enum ToolType: String, Codable, CaseIterable, Hashable, Sendable {
         // status.devin.ai redirects here; the Statuspage feeds live on this host.
         case .devin:       return URL(string: "https://www.devinstatus.com/")!
         case .mistralVibe: return URL(string: "https://status.mistral.ai/")!
-        case .mimo:        return URL(string: "https://platform.xiaomimimo.com/")!
+        case .mimo:        return URL(string: "https://mimo.mi.com/platform/console/plan-manage")!
         case .iflytek:     return URL(string: "https://maas.xfyun.cn/")!
         case .tencentHunyuan:   return URL(string: "https://console.cloud.tencent.com/tokenhub/codingplan")!
         case .tencentTokenPlan: return URL(string: "https://console.cloud.tencent.com/tokenhub/tokenplan")!
         case .volcengine:  return URL(string: "https://console.volcengine.com/ark")!
         case .volcengineAgentPlan: return URL(string: "https://console.volcengine.com/ark/region:ark+cn-beijing/openManagement?advancedActiveKey=agentPlan")!
         case .baiduQianfan: return URL(string: "https://console.bce.baidu.com/qianfan/resource/subscribe")!
-        case .openCodeGo:  return URL(string: "https://opencode.ai/")!
+        case .openCodeGo:  return URL(string: "https://opencode.ai/console")!
+        case .vercelTokenPass: return URL(string: "https://vercel.com/~/ai-gateway/api-keys")!
         case .kilo:        return URL(string: "https://app.kilo.ai/")!
         case .kiro:        return URL(string: "https://kiro.dev/")!
         case .ollama:      return URL(string: "https://ollama.com/")!

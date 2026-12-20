@@ -19,6 +19,24 @@ final class OllamaQuotaAdapterTests: XCTestCase {
     </section>
     """
 
+    func testWeeklyBlockAndLongModelListHaveIndependentResetTimes() throws {
+        let html = """
+        <span>Session usage</span><span>Weekly limit reached</span>
+        <div aria-valuenow="0"></div>
+        <div class="local-time" data-time="2027-01-05T00:00:00Z">
+            Sessions resume in 14 hours.
+        </div>
+        <span>Weekly usage</span><span>100% used</span>
+        \(String(repeating: "<span>Model usage</span>", count: 350))
+        <div class="local-time" data-time="2027-01-05T00:00:00Z">Resets in 14 hours.</div>
+        """
+        let snapshot = try OllamaResponseParser.parse(html: html, now: now)
+        let expected = ISO8601DateFormatter().date(from: "2027-01-05T00:00:00Z")
+        XCTAssertEqual(snapshot.buckets.map(\.resetAt), [expected, expected])
+        XCTAssertEqual(snapshot.buckets.first?.groupTitle, "Weekly limit reached")
+        XCTAssertEqual(snapshot.buckets.map(\.usedPercent), [0, 100])
+    }
+
     func testMonthlyIncludedCreditsUseReportedDenominatorAndReset() throws {
         let html = """
         <h2><span>Included usage</span><span>pro</span

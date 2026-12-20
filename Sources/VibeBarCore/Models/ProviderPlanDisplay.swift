@@ -102,7 +102,7 @@ public enum ProviderPlanDisplay {
         case .devin, .mistralVibe:
             // Both send the bare tier ("Pro"); the card names the product.
             return prefixed(codexDisplayName(rawPlan), brand: tool.productName)
-        case .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
+        case .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .vercelTokenPass, .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
             // Misc providers feed `plan` straight through. Each adapter
             // is responsible for normalizing the raw API response
             // (e.g. `Pro Coding` → `Pro`) before it reaches this map.
@@ -174,7 +174,7 @@ public enum ProviderPlanDisplay {
 
     public static func claudeDisplayName(_ rawPlan: String?) -> String? {
         guard let raw = trimmed(rawPlan) else { return nil }
-        if let multiplier = claudeMaxMultiplier(raw) { return "Max " + multiplier }
+        if let plan = claudeIndividualTier(raw) { return plan }
         if let plan = ClaudePlan.fromCompatibilityLoginMethod(raw) {
             return plan.compactLoginMethod
         }
@@ -182,7 +182,7 @@ public enum ProviderPlanDisplay {
     }
 
     public static func claudeDisplayName(rateLimitTier: String?, billingType: String? = nil) -> String? {
-        if let multiplier = claudeMaxMultiplier(rateLimitTier) { return "Max " + multiplier }
+        if let plan = claudeIndividualTier(rateLimitTier) { return plan }
         return ClaudePlan.webPlan(rateLimitTier: rateLimitTier, billingType: billingType)?.compactLoginMethod
     }
 
@@ -223,11 +223,13 @@ public enum ProviderPlanDisplay {
         }
     }
 
-    private static func claudeMaxMultiplier(_ raw: String?) -> String? {
+    static func claudeIndividualTier(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let token = raw.lowercased().filter { $0.isLetter || $0.isNumber }
-        if token.hasSuffix("max20x") { return "20x" }
-        if token.hasSuffix("max5x") { return "5x" }
+        // The $200 plan is Ultra. Older CLI and cached Web readings
+        // still identify it as Max 20x. Preserve the explicit multiplier.
+        if token.hasSuffix("max20x") || token.hasSuffix("ultra20x") { return "Ultra 20x" }
+        if token.hasSuffix("max5x") { return "Max 5x" }
         return nil
     }
 
@@ -319,6 +321,7 @@ public enum ClaudePlan: String, CaseIterable, Sendable {
     }
 
     public static func fromCompatibilityLoginMethod(_ loginMethod: String?) -> Self? {
+        if ProviderPlanDisplay.claudeIndividualTier(loginMethod) == "Ultra 20x" { return .ultra }
         let words = normalizedWords(loginMethod)
         if words.contains("max") {
             return .max
@@ -339,6 +342,7 @@ public enum ClaudePlan: String, CaseIterable, Sendable {
     }
 
     private static func fromRateLimitTier(_ rateLimitTier: String?) -> Self? {
+        if ProviderPlanDisplay.claudeIndividualTier(rateLimitTier) == "Ultra 20x" { return .ultra }
         let tier = normalized(rateLimitTier)
         if tier.contains("max") {
             return .max

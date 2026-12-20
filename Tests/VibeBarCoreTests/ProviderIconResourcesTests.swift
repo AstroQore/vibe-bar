@@ -23,6 +23,7 @@ final class ProviderIconResourcesTests: XCTestCase {
             "iflytek",
             "tencentHunyuan",
             "volcengine",
+            "vercel",
             "opencodego",
             "kilo",
             "kiro",

@@ -120,9 +120,12 @@ Bailian, Volcengine Coding and Agent Plans, Tencent Hunyuan, Baidu Qianfan and
 Warp. Sign in through the app's own WebView, import a browser cookie, or paste
 a key — whatever the provider's console offers.
 
-For OpenCode Go, paste an API key from the workspace with your Go subscription
-in **Settings → Misc Providers → OpenCode Go**. The default card can also
-use `OPENCODE_API_KEY` from the app's environment.
+In **Settings → Misc Providers**, enable the plans you want to see.
+
+- **OpenCode Go** — In the subscribed workspace, open [Console](https://opencode.ai/console) → API → API keys. A personal key with Models Read and Usage Read is sufficient. The default card also accepts `OPENCODE_API_KEY`. A rejected key and an inactive subscription are reported separately.
+- **Vercel Token Pass** — Create an [AI Gateway key](https://vercel.com/~/ai-gateway/api-keys) for the subscribed team. A Token Pass-only key works. Vibe Bar sends it only to the [credits endpoint](https://vercel.com/docs/ai-gateway/sdks-and-apis/rest-api) and shows the monthly grant and the five-hour window when present. Plus has no five-hour cap. The ordinary Gateway balance is separate.
+- **Xiaomi MiMo** — Sign in on the [Token Plan page](https://mimo.mi.com/platform/console/plan-manage) and import the current session. Cookies for the previous domain cannot authenticate this console.
+- **Ollama** — Sign in at [Usage](https://ollama.com/settings). When a weekly limit blocks the session, the card displays the provider’s resumption time.
 
 ![Ollama, Zhipu GLM, Kimi and MiniMax plan windows](docs/screenshots/popover-misc-light.png)
 

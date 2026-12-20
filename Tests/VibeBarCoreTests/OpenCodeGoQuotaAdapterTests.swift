@@ -19,7 +19,7 @@ final class OpenCodeGoQuotaAdapterTests: XCTestCase {
             environmentKey: "key-from-environment"
         )
         respond(200, Self.usage(0.1, 0.5, 99)) { request in
-            XCTAssertEqual(request.url?.absoluteString, "https://opencode.ai/zen/go/v1/usage")
+            XCTAssertEqual(request.url?.absoluteString, "https://opencode.ai/inference/go/v1/usage")
             XCTAssertEqual(request.httpMethod, "GET")
             XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer key-for-copy")
             XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "application/json")
@@ -62,7 +62,7 @@ final class OpenCodeGoQuotaAdapterTests: XCTestCase {
     func testHTTPFailuresAreDistinctAndDoNotRetryWithTheEnvironmentKey() async {
         let adapter = makeAdapter(storedKeys: [defaultID: "key-for-default"], environmentKey: "key-from-environment")
         let failureCases: [(Int, String, QuotaError)] = [
-            (401, #"{"error":{"type":"AuthError","message":"do not display this upstream body"}}"#, .credentialRejected("")),
+            (401, #"{"error":{"type":"AuthError","message":"do not display this upstream body"}}"#, .credentialRejected(L10n.Error.credentialRejected + " · OpenCode Console → API → API keys")),
             (403, #"{"error":{"type":"EntitlementError","message":"do not display this upstream body"}}"#,
              .openCodeGoSubscriptionRequired),
             (403, "unexpected access error", .network("HTTP 403")),

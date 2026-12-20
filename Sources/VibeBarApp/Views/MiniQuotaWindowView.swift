@@ -555,6 +555,7 @@ func providerTitle(for tool: ToolType) -> String {
     case .volcengine:  return "DOUBAO"
     case .volcengineAgentPlan: return "DOUBAO AP"
     case .baiduQianfan: return "QIANFAN"
+    case .vercelTokenPass: return "VERCEL"
     case .openCodeGo:  return "OPENCODE"
     case .kilo:        return "KILO"
     case .kiro:        return "KIRO"

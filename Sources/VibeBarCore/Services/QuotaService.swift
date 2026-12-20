@@ -189,6 +189,7 @@ public final class QuotaService: ObservableObject {
                 .volcengineAgentPlan: VolcengineAgentPlanQuotaAdapter(),
                 .baiduQianfan: BaiduQianfanQuotaAdapter(),
                 .openCodeGo: OpenCodeGoQuotaAdapter(),
+                .vercelTokenPass: VercelTokenPassQuotaAdapter(),
                 .kilo: KiloQuotaAdapter(),
                 .kiro: KiroQuotaAdapter(),
                 .ollama: OllamaQuotaAdapter(),

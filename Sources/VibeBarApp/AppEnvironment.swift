@@ -197,7 +197,7 @@ final class AppEnvironment: ObservableObject {
             initialAccountIds: accounts.accounts.compactMap { account in
                 // An old OpenCode Go cookie cache must not hide setup when
                 // this instance has no API key.
-                if account.tool == .openCodeGo, account.source == .notConfigured, !DemoMode.isEnabled {
+                if (account.tool == .openCodeGo || account.tool == .vercelTokenPass), account.source == .notConfigured, !DemoMode.isEnabled {
                     return nil
                 }
                 return account.id

@@ -1,52 +1,34 @@
 import Foundation
 
-/// Xiaomi MiMo (`platform.xiaomimimo.com`) Token Plan usage adapter.
-///
-/// Auth: three same-domain cookies set by Xiaomi's `/sts` callback after a
-/// Xiaomi-account SSO login — `userId`, `api-platform_slh`, `api-platform_ph`.
-/// Source resolution flows through `MiscCookieResolver`. Xiaomi SSO runs a
-/// miVerify slider captcha so headless username/password login is not viable;
-/// users sign in once in their browser and Vibe Bar imports the cookies.
-///
-/// Endpoints:
-/// - `/api/v1/tokenPlan/usage` returns the monthly Token Plan counter.
-/// - `/api/v1/tokenPlan/detail` returns the plan name and current-period end.
-///
-/// The `monthUsage.items[name=month_total_token]` entry is
-/// preferred over the alternative `usage.items[name=plan_total_token]` because
-/// it matches the headline number on the console exactly.
-///
-/// Output: a single QuotaBucket carrying the month's used / limit tokens.
+/// Xiaomi MiMo Token Plan on the current first-party console.
+/// Never forward credentials collected on the retired console host.
 public struct MimoQuotaAdapter: QuotaAdapter {
     public let tool: ToolType = .mimo
 
     private let session: URLSession
     private let now: @Sendable () -> Date
 
+    private static let loginCookies: Set<String> = [
+        "userId", "mimo-mi-st_slh", "mimo-mi-st_ph", "mimo-mi-st_serviceToken"
+    ]
     public static let cookieSpec = MiscCookieResolver.Spec(
         tool: .mimo,
-        domains: [
-            "platform.xiaomimimo.com",
-            ".xiaomimimo.com",
-            "xiaomimimo.com"
-        ],
-        // Four cookies, not three. The provider research doc spelled out
-        // `userId` + `api-platform_slh` + `api-platform_ph` as the only
-        // names needed, but live MiMo also rejects requests that omit
-        // `api-platform_serviceToken` (set by `/sts` alongside the others)
-        // — verified against status=401 + JSON body redirecting to the
-        // Xiaomi SSO loginUrl when the token is missing. Browsers send
-        // it implicitly with `credentials: 'include'` because it's
-        // HttpOnly; we have to list it so our minimised header doesn't
-        // drop it.
-        requiredNames: ["userId", "api-platform_slh", "api-platform_ph", "api-platform_serviceToken"]
+        domains: ["mimo.mi.com", ".mi.com"],
+        requiredNames: loginCookies,
+        credentialNames: loginCookies,
+        requiresEveryCredentialName: true
     )
 
+    public static func acceptsCookie(domain: String, name: String) -> Bool {
+        let host = domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        return loginCookies.contains(name) && (host == "mimo.mi.com" || (host == "mi.com" && name == "userId"))
+    }
+
     private static let usageEndpoint = URL(string:
-        "https://platform.xiaomimimo.com/api/v1/tokenPlan/usage"
+        "https://mimo.mi.com/platform/api/v1/tokenPlan/usage"
     )!
     private static let detailEndpoint = URL(string:
-        "https://platform.xiaomimimo.com/api/v1/tokenPlan/detail"
+        "https://mimo.mi.com/platform/api/v1/tokenPlan/detail"
     )!
 
     public init(
@@ -115,10 +97,12 @@ public struct MimoQuotaAdapter: QuotaAdapter {
     ) async throws -> Data {
         var request = URLRequest(url: endpoint)
         request.httpMethod = "GET"
+        request.httpShouldHandleCookies = false
+        request.timeoutInterval = 15
         request.setValue(resolution.header, forHTTPHeaderField: "Cookie")
         request.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
-        request.setValue("https://platform.xiaomimimo.com", forHTTPHeaderField: "Origin")
-        request.setValue("https://platform.xiaomimimo.com/console/plan-manage",
+        request.setValue("https://mimo.mi.com", forHTTPHeaderField: "Origin")
+        request.setValue("https://mimo.mi.com/platform/console/plan-manage",
                          forHTTPHeaderField: "Referer")
         request.setValue(
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36",
@@ -127,7 +111,7 @@ public struct MimoQuotaAdapter: QuotaAdapter {
 
         let (data, response): (Data, URLResponse)
         do {
-            (data, response) = try await self.session.data(for: request)
+            (data, response) = try await self.session.data(for: request, delegate: RemoteNoRedirectDelegate())
         } catch {
             throw QuotaError.network("MiMo network error: \(error.localizedDescription)")
         }
@@ -135,7 +119,7 @@ public struct MimoQuotaAdapter: QuotaAdapter {
             throw QuotaError.network("MiMo: invalid response object")
         }
         guard http.statusCode == 200 else {
-            if http.statusCode == 401 || http.statusCode == 403 {
+            if (300..<400).contains(http.statusCode) || http.statusCode == 401 || http.statusCode == 403 {
                 throw QuotaError.needsLogin
             }
             if http.statusCode == 429 {
@@ -178,8 +162,7 @@ enum MimoResponseParser {
             if code == 401 || code == 403 {
                 throw QuotaError.needsLogin
             }
-            let message = response.message?.trimmed ?? "code \(code)"
-            throw QuotaError.network("MiMo: \(message)")
+            throw QuotaError.network("MiMo: code \(code)")
         }
 
         guard let dataField = response.data else {
@@ -216,7 +199,8 @@ enum MimoResponseParser {
             shortLabel: "Month",
             usedPercent: percent,
             resetAt: detail?.periodEnd,
-            rawWindowSeconds: 30 * 86_400
+            rawWindowSeconds: 30 * 86_400,
+            quantity: limit > 0 ? QuotaQuantity(used: used, remaining: max(0, limit - max(0, used)), limit: limit) : nil
         )
 
         return Snapshot(buckets: [bucket], planName: detail?.planName)
@@ -340,7 +324,7 @@ struct MimoNumeric: Decodable {
         let c = try decoder.singleValueContainer()
         if let n = try? c.decode(Int.self) { self.value = n; return }
         if let n = try? c.decode(Int64.self) { self.value = Int(n); return }
-        if let d = try? c.decode(Double.self) { self.value = Int(d); return }
+        if let d = try? c.decode(Double.self), let n = Int(exactly: d) { self.value = n; return }
         if let s = try? c.decode(String.self),
            let n = Int(s.trimmingCharacters(in: .whitespacesAndNewlines)) {
             self.value = n

@@ -359,6 +359,7 @@ enum Theme {
         case .volcengine:  return Color(red: 0.92, green: 0.30, blue: 0.30)  // doubao red
         case .volcengineAgentPlan: return Color(red: 0.96, green: 0.45, blue: 0.22)  // doubao agent amber
         case .baiduQianfan: return Color(red: 0.16, green: 0.40, blue: 0.93)  // baidu blue
+        case .vercelTokenPass: return adaptiveInkAccent
         case .openCodeGo:  return Color(red: 0.22, green: 0.66, blue: 0.50)  // green
         case .kilo:        return Color(red: 0.47, green: 0.37, blue: 0.93)  // purple
         case .kiro:        return Color(red: 0.24, green: 0.48, blue: 0.94)  // blue

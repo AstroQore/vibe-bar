@@ -210,6 +210,7 @@ final class MiscWebLoginController: NSObject, NSWindowDelegate, WKNavigationDele
                     return stripped == normalized || stripped.hasSuffix("." + normalized)
                 }
                 guard domainOK else { return false }
+                if config.tool == .mimo { return MimoQuotaAdapter.acceptsCookie(domain: domain, name: cookie.name) }
                 if config.requiredCookieNames.isEmpty { return true }
                 return config.requiredCookieNames.contains(cookie.name)
             }
@@ -222,6 +223,7 @@ final class MiscWebLoginController: NSObject, NSWindowDelegate, WKNavigationDele
             pairs.append("\(cookie.name)=\(cookie.value)")
         }
         let header = pairs.joined(separator: "; ")
+        if config.tool == .mimo { return MimoQuotaAdapter.cookieSpec.minimizedHeader(from: header) }
         return header.isEmpty ? nil : header
     }
 
@@ -635,12 +637,12 @@ final class MiscWebLoginRegistry {
         case .mimo:
             return MiscWebLoginController.Config(
                 tool: .mimo,
-                loginURL: URL(string: "https://platform.xiaomimimo.com/console/plan-manage")!,
-                cookieDomainSuffixes: ["xiaomimimo.com"],
+                loginURL: URL(string: "https://mimo.mi.com/platform/console/plan-manage")!,
+                cookieDomainSuffixes: ["mimo.mi.com", "mi.com"],
                 requiredCookieNames: MimoQuotaAdapter.cookieSpec.requiredNames,
                 trustedAuthHostSuffixes: [
                     // Xiaomi MiMo platform + own console assets.
-                    "xiaomimimo.com",
+                    "mimo.mi.com",
                     // Xiaomi SSO + login flow assets.
                     "xiaomi.com",
                     "mi.com",

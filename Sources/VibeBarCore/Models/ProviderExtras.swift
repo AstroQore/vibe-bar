@@ -11,6 +11,7 @@ public struct ProviderExtras: Sendable, Equatable, Codable, Hashable {
     public let extraUsageEnabled: Bool          // whether the user has opted in
     public let updatedAt: Date
     public let ollamaCredits: OllamaCreditUsage?
+    public let tokenPass: TokenPassCredit?
 
     public init(
         tool: ToolType,
@@ -21,6 +22,7 @@ public struct ProviderExtras: Sendable, Equatable, Codable, Hashable {
         extraUsageEnabled: Bool = false,
         updatedAt: Date = Date(),
         ollamaCredits: OllamaCreditUsage? = nil,
+        tokenPass: TokenPassCredit? = nil,
         subscriptionCredits: SubscriptionCredits? = nil
     ) {
         self.tool = tool
@@ -31,12 +33,13 @@ public struct ProviderExtras: Sendable, Equatable, Codable, Hashable {
         self.extraUsageEnabled = extraUsageEnabled
         self.updatedAt = updatedAt
         self.ollamaCredits = ollamaCredits
+        self.tokenPass = tokenPass
         self.subscriptionCredits = subscriptionCredits
     }
 
     public var hasAnyData: Bool {
         creditsRemainingUSD != nil || extraUsageSpendUSD != nil || subscriptionCredits != nil
-            || ollamaCredits?.hasReportedAmounts == true
+            || ollamaCredits?.hasReportedAmounts == true || tokenPass != nil
     }
 }
 

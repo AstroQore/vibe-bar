@@ -211,14 +211,19 @@ final class MimoParserTests: XCTestCase {
         }
     }
 
-    func testCookieSpecRequiresAllThreeNamedCookies() {
+    func testCookieSpecRequiresAllFourNamedCookies() {
         let spec = MimoQuotaAdapter.cookieSpec
         XCTAssertEqual(spec.tool, .mimo)
         XCTAssertTrue(spec.requiredNames.contains("userId"))
-        XCTAssertTrue(spec.requiredNames.contains("api-platform_slh"))
-        XCTAssertTrue(spec.requiredNames.contains("api-platform_ph"))
-        XCTAssertTrue(spec.requiredNames.contains("api-platform_serviceToken"))
+        XCTAssertTrue(spec.requiredNames.contains("mimo-mi-st_slh"))
+        XCTAssertTrue(spec.requiredNames.contains("mimo-mi-st_ph"))
+        XCTAssertTrue(spec.requiredNames.contains("mimo-mi-st_serviceToken"))
         XCTAssertEqual(spec.requiredNames.count, 4)
-        XCTAssertTrue(spec.domains.contains("platform.xiaomimimo.com"))
+        XCTAssertTrue(spec.domains.contains("mimo.mi.com"))
+        XCTAssertNil(spec.minimizedHeader(from: "userId=fixture; api-platform_serviceToken=old"))
+        XCTAssertTrue(MimoQuotaAdapter.acceptsCookie(domain: ".mi.com", name: "userId"))
+        XCTAssertFalse(MimoQuotaAdapter.acceptsCookie(domain: "other.mi.com", name: "userId"))
+        XCTAssertFalse(MimoQuotaAdapter.acceptsCookie(domain: ".mi.com", name: "mimo-mi-st_serviceToken"))
+        XCTAssertTrue(MimoQuotaAdapter.acceptsCookie(domain: ".mimo.mi.com", name: "mimo-mi-st_serviceToken"))
     }
 }

@@ -13,6 +13,7 @@ final class MiscCookieSpecCatalogTests: XCTestCase {
         .zai,                // API key
         .minimax,            // API key
         .volcengineAgentPlan, // AK/SK signed Ark API
+        .vercelTokenPass,     // AI Gateway API key
         .openCodeGo,         // API key
         .kilo,               // API key / ~/.local/share/kilo/auth.json
         .kiro,               // local `kiro-cli` probe

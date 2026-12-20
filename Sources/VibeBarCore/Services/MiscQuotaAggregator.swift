@@ -185,7 +185,9 @@ public enum MiscQuotaAggregator {
                     usedPercent: avg,
                     resetAt: earliestReset[template.id] ?? template.resetAt,
                     rawWindowSeconds: template.rawWindowSeconds,
-                    groupTitle: template.groupTitle
+                    groupTitle: template.groupTitle,
+                    quantity: count == 1 ? template.quantity : nil,
+                    notStarted: count == 1 && template.notStarted
                 )
             }
     }
