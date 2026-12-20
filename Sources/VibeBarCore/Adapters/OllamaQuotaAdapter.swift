@@ -213,7 +213,8 @@ enum OllamaResponseParser {
                     shortLabel: "5h",
                     usedPercent: fiveHour.percent,
                     resetAt: fiveHour.resetAt,
-                    rawWindowSeconds: 5 * 3600
+                    rawWindowSeconds: 5 * 3600,
+                    groupTitle: fiveHour.blockedByWeek ? "Weekly limit reached" : nil
                 ))
             }
             if let weekly = parseWindow(["Weekly usage"], in: page) {
@@ -244,7 +245,7 @@ enum OllamaResponseParser {
         _ labels: [String],
         in page: String,
         supportsDollarRatio: Bool = false
-    ) -> (percent: Double, resetAt: Date?)? {
+    ) -> (percent: Double, resetAt: Date?, blockedByWeek: Bool)? {
         let nextLabel = #">\s*(?:\#(usageLabels)|Monthly credits used)\s*<"#
         for label in labels {
             guard let chunk = content(after: #">\s*\#(label)\s*<"#, in: page, stoppingAt: nextLabel) else { continue }
@@ -253,11 +254,12 @@ enum OllamaResponseParser {
                 ?? capture(#"(?<![-\w])width\s*:\s*([0-9]+(?:\.[0-9]+)?)%"#, in: chunk).flatMap(Double.init)
                 ?? capture(#"aria-valuenow\s*=\s*["']([0-9]+(?:\.[0-9]+)?)["']"#, in: chunk).flatMap(Double.init)
             guard let percent, percent.isFinite else { continue }
-            let timestamp = #"\bdata-time\s*=\s*["']([^"']+)["']"#
+            let timestamp = #"\b(?:data-time|datetime)\s*=\s*["']([^"']+)["']"#
             let reset = capture(
-                #"<time\b[^>]*\#(timestamp)|<[a-z][^>]*\#(timestamp)[^>]*>\s*Resets?\b"#, in: chunk
+                #"<time\b[^>]*\#(timestamp)|<[a-z][^>]*\#(timestamp)[^>]*>\s*(?:Resets?|Sessions?\s+resumes?)\b"#, in: chunk
             ).flatMap(parseDate)
-            return (percent, reset)
+            let blocked = chunk.range(of: "Weekly limit reached", options: .caseInsensitive) != nil
+            return (percent, reset, blocked)
         }
         return nil
     }
@@ -300,7 +302,9 @@ enum OllamaResponseParser {
     /// Bound a window at the next meter, heading, or section boundary.
     private static func content(after pattern: String, in page: String, stoppingAt nextLabel: String) -> String? {
         guard let label = page.range(of: pattern, options: [.regularExpression, .caseInsensitive]) else { return nil }
-        let tail = page[label.upperBound...].prefix(5000)
+        // Long per-model tooltips precede the weekly reset. Only the
+        // next meter, heading or section bounds a window.
+        let tail = page[label.upperBound...]
         let boundary = #"</(?:section|main)\s*>|<h[1-6]\b|\#(nextLabel)"#
         let end = tail.range(of: boundary, options: [.regularExpression, .caseInsensitive])?.lowerBound ?? tail.endIndex
         return String(tail[..<end])
@@ -323,7 +327,7 @@ enum OllamaResponseParser {
     }
 
     private static func parseDate(_ raw: String) -> Date? {
-        if let number = Double(raw), number.isFinite {
+        if let number = Double(raw), number.isFinite, number > 0, number < 253_402_300_800_000 {
             return Date(timeIntervalSince1970: number > 1_000_000_000_000 ? number / 1000 : number)
         }
         let fractional = ISO8601DateFormatter()

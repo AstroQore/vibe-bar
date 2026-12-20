@@ -182,6 +182,7 @@ public final class AccountStore: ObservableObject {
     nonisolated static func miscAccounts(
         for instances: [MiscProviderInstance],
         now: Date = Date(),
+        hasVercelAPIKey: (String) -> Bool = { _ in false },
         hasOpenCodeGoAPIKey: (String) -> Bool = { _ in false }
     ) -> [AccountIdentity] {
         instances.map { instance in
@@ -189,7 +190,8 @@ public final class AccountStore: ObservableObject {
                 id: miscAccountId(forInstanceID: instance.id),
                 tool: instance.tool,
                 alias: instance.displayName ?? instance.tool.menuTitle,
-                source: instance.tool == .openCodeGo && hasOpenCodeGoAPIKey(instance.id) ? .apiToken : .notConfigured,
+                source: (instance.tool == .openCodeGo && hasOpenCodeGoAPIKey(instance.id))
+                    || (instance.tool == .vercelTokenPass && hasVercelAPIKey(instance.id)) ? .apiToken : .notConfigured,
                 createdAt: now,
                 updatedAt: now
             )
@@ -268,9 +270,11 @@ enum AccountDetector {
         detected.append(CursorSessionResolver.accountIdentity())
 
         // Misc provider instances always present, regardless of credentials.
-        detected.append(contentsOf: AccountStore.miscAccounts(for: request.miscProviderInstances) { instanceID in
-            OpenCodeGoQuotaAdapter.resolveAPIKey(for: instanceID) != nil
-        })
+        detected.append(contentsOf: AccountStore.miscAccounts(
+            for: request.miscProviderInstances,
+            hasVercelAPIKey: { VercelTokenPassQuotaAdapter.storedKey($0) != nil },
+            hasOpenCodeGoAPIKey: { OpenCodeGoQuotaAdapter.resolveAPIKey(for: $0) != nil }
+        ))
 
         return detected
     }

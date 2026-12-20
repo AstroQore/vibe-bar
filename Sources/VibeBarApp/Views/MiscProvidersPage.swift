@@ -131,7 +131,7 @@ private struct MiscProviderGroupCard: View {
             Divider().opacity(0.25)
             // Credit wallets belong to individual copies. Only quota windows
             // have an aggregate to show above the per-copy rows.
-            if quota.ollamaCredits == nil || !quota.buckets.isEmpty {
+            if (quota.ollamaCredits == nil && quota.tokenPass == nil) || !quota.buckets.isEmpty {
                 MiscQuotaBody(
                     tool: group.tool,
                     density: density,
@@ -180,7 +180,7 @@ private struct MiscProviderGroupCard: View {
         var seenBucketIDs = Set<String>()
         for instance in group.instances {
             guard let quota = environment.quota(for: instance),
-                  quota.ollamaCredits == nil,
+                  quota.ollamaCredits == nil, quota.tokenPass == nil,
                   !quota.buckets.isEmpty,
                   quota.error == nil else {
                 return true
@@ -338,7 +338,8 @@ private struct MiscQuotaBody: View {
     var body: some View {
         let visibleError = displayableError(liveError, with: quota)
         let credits = instanceID == nil ? nil : quota?.ollamaCredits
-        if let quota, !quota.buckets.isEmpty || credits != nil {
+        let pass = instanceID == nil ? nil : quota?.tokenPass
+        if let quota, !quota.buckets.isEmpty || credits != nil || pass != nil {
             VStack(alignment: .leading, spacing: max(4, density.bucketRowSpacing - (isCompact ? 2 : 0))) {
                 // Past the grace window an account-class failure is the
                 // card's state: the reading below it is the last one the
@@ -354,6 +355,17 @@ private struct MiscQuotaBody: View {
                 if let credits {
                     if !quota.buckets.isEmpty { Divider().opacity(0.2) }
                     ollamaCreditDetails(credits)
+                }
+                if let pass {
+                    if let remaining = pass.remainingUSD, !settingsStore.settings.costData.privacyModeEnabled {
+                        creditAmountRow(L10n.Quota.Misc.creditBalance, usd: remaining)
+                    }
+                    if !quota.buckets.contains(where: { $0.id == "vercel.monthly" }),
+                       let reset = ResetCountdownFormatter.stringWithAbsoluteTime(from: pass.resetAt) {
+                        Text(L10n.Quota.Reset.`in`(when: reset))
+                            .font(.system(size: density.resetCountdownFontSize))
+                            .foregroundStyle(.tertiary)
+                    }
                 }
                 if let lastUpdated {
                     Text(ResetCountdownFormatter.updatedAgo(from: lastUpdated, now: Date()))
@@ -429,7 +441,8 @@ private struct MiscQuotaBody: View {
                         weight: .medium
                     ))
                 Spacer()
-                Text(L10n.Common.percent(value: Int(percent.rounded())))
+                Text(verbatim: percent > 0 && percent < 1 ? "<1%" :
+                    (percent > 99 && percent < 100 ? ">99%" : L10n.Common.percent(value: Int(percent.rounded()))))
                     .font(.system(
                         size: density.bucketPercentFontSize - (isCompact ? 2 : 0),
                         weight: .semibold
@@ -458,12 +471,27 @@ private struct MiscQuotaBody: View {
                     fontSize: density.resetCountdownFontSize - (isCompact ? 1 : 0)
                 )
             }
+            if tool == .mimo, let quantity = bucket.quantity, let limit = quantity.limit,
+               let used = quantity.used {
+                Text(verbatim: "\(used.formatted(.number.locale(AppLocale.current))) / \(limit.formatted(.number.locale(AppLocale.current)))")
+                    .font(.system(size: density.resetCountdownFontSize))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
             if let group = bucket.groupTitle, !group.isEmpty, group != bucket.title {
                 Text(QuotaGroupLabelLocalizer.displayComposed(group))
                     .font(.system(size: density.resetCountdownFontSize))
                     .foregroundStyle(.tertiary)
             }
-            if let countdown = ResetCountdownFormatter.stringWithAbsoluteTime(from: bucket.countdownResetAt) {
+            if bucket.notStarted {
+                Text(L10n.Quota.Window.notStarted)
+                    .font(.system(size: density.resetCountdownFontSize))
+                    .foregroundStyle(.tertiary)
+            } else if tool == .ollama && bucket.resetAt == nil {
+                Text(L10n.Quota.Bucket.noResetInfo)
+                    .font(.system(size: density.resetCountdownFontSize))
+                    .foregroundStyle(.tertiary)
+            } else if let countdown = ResetCountdownFormatter.stringWithAbsoluteTime(from: bucket.countdownResetAt) {
                 Text(L10n.Quota.Reset.`in`(when: countdown))
                     .font(.system(size: density.resetCountdownFontSize))
                     .foregroundStyle(.tertiary)

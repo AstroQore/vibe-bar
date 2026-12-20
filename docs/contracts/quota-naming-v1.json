@@ -285,6 +285,10 @@
       "company": "Tencent",
       "subProvider": "Hunyuan"
     },
+    "vercelTokenPass": {
+      "company": "Vercel",
+      "subProvider": "Token Pass"
+    },
     "volcengine": {
       "company": "ByteDance",
       "subProvider": "Doubao"

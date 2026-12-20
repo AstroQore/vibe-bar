@@ -870,6 +870,7 @@ public enum MiscCookieResolver {
                 guard !cookies.isEmpty else { continue }
                 let pairs = cookies.compactMap { record -> String? in
                     guard spec.keepsCookie(named: record.name) else { return nil }
+                    if spec.tool == .mimo, !MimoQuotaAdapter.acceptsCookie(domain: record.domain, name: record.name) { return nil }
                     return "\(record.name)=\(record.value)"
                 }
                 guard !pairs.isEmpty else { continue }

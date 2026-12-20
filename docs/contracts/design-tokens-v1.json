@@ -37,6 +37,10 @@
     "mimo": "#F78033",
     "minimax": "#F74D73",
     "ollama": "#2E2E2E",
+    "vercelTokenPass": {
+      "dark": "#E0EBF7",
+      "light": "#212B3B"
+    },
     "openCodeGo": "#38A880",
     "openRouter": "#FA9E29",
     "tencentHunyuan": "#007DE8",

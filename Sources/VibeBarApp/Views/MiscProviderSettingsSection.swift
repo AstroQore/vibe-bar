@@ -219,7 +219,7 @@ struct MiscProviderCredentialRows: View {
                 CookieSourceControls(
                     tool: .mimo,
                     instanceID: instanceID,
-                    manualPrompt: "Paste platform.xiaomimimo.com Cookie header (userId=...; api-platform_slh=...; api-platform_ph=...; api-platform_serviceToken=...)"
+                    manualPrompt: "Paste mimo.mi.com Cookie header (userId=...; mimo-mi-st_slh=...; mimo-mi-st_ph=...; mimo-mi-st_serviceToken=...)"
                 )
                 MiscWebLoginRow(
                     tool: .mimo,
@@ -294,6 +294,13 @@ struct MiscProviderCredentialRows: View {
                     helpText: "Sign in to console.bce.baidu.com once with the Baidu Cloud account that owns the Qianfan Coding Plan. Vibe Bar then refreshes the BCE console session in the background."
                 )
             }
+        case .vercelTokenPass:
+            ApiKeyField(
+                tool: .vercelTokenPass,
+                instanceID: instanceID,
+                prompt: L10n.Settings.Models.Field.apiKey,
+                helpText: L10n.Settings.Misc.apiKeyStorageNote
+            )
         case .openCodeGo:
             ApiKeyField(
                 tool: .openCodeGo,
@@ -408,7 +415,7 @@ extension ToolType {
         case .kimi:
             return "Sign in at www.kimi.com in your browser, then import: Vibe Bar keeps the kimi-auth and kimi-refresh values (Chrome stores them in localStorage, which the importer also reads). Kimi publishes no API key for Coding Plan usage."
         case .mimo:
-            return "Sign in at platform.xiaomimimo.com; Vibe Bar keeps userId, api-platform_slh, api-platform_ph and api-platform_serviceToken. There is no API key for Token Plan usage."
+            return "Sign in at mimo.mi.com; Vibe Bar keeps userId, mimo-mi-st_slh, mimo-mi-st_ph and mimo-mi-st_serviceToken. There is no API key for Token Plan usage."
         case .iflytek:
             return "Sign in at maas.xfyun.cn with the account that owns the Coding Plan. The usage API checks HttpOnly tickets, so the whole maas.xfyun.cn / passport.xfyun.cn jar is kept rather than a few named cookies. No API key exposes this usage."
         case .tencentHunyuan:
@@ -422,7 +429,9 @@ extension ToolType {
         case .baiduQianfan:
             return "Sign in at console.bce.baidu.com with the Baidu Cloud account that owns the Coding Plan; Vibe Bar keeps the BCE console jar. There is no API key for this usage endpoint."
         case .openCodeGo:
-            return L10n.Settings.Misc.Setup.openCodeGo
+            return L10n.Settings.Misc.Setup.openCodeGo + "  Console → API → API keys"
+        case .vercelTokenPass:
+            return "Vercel → AI Gateway → API Keys → Token Pass"
         case .kilo:
             return "The key comes from app.kilo.ai → API Keys and is optional — `kilo login` writes an auth file Vibe Bar reads instead."
         case .kiro:
@@ -548,8 +557,8 @@ struct ApiKeyField: View {
 
     private var accountID: String { AccountStore.miscAccountId(forInstanceID: instanceID) }
 
-    private var isOpenCodeGoRefreshing: Bool {
-        tool == .openCodeGo && quotaService.inFlightAccountIds.contains(accountID)
+    private var isQuotaKeyRefreshing: Bool {
+        (tool == .openCodeGo || tool == .vercelTokenPass) && quotaService.inFlightAccountIds.contains(accountID)
     }
 
     var body: some View {
@@ -559,13 +568,13 @@ struct ApiKeyField: View {
                     .textFieldStyle(.roundedBorder)
                     .onSubmit(save)
                 Button(L10n.Common.save, action: save)
-                    .disabled(draft.isEmpty || isOpenCodeGoRefreshing)
+                    .disabled(draft.isEmpty || isQuotaKeyRefreshing)
                 if hasStored {
                     Button(role: .destructive, action: clear) {
                         Image(systemName: "trash")
                     }
                     .help(L10n.Settings.Misc.removeApiKey(provider: tool.menuTitle))
-                    .disabled(isOpenCodeGoRefreshing)
+                    .disabled(isQuotaKeyRefreshing)
                 }
             }
             HStack(spacing: 4) {
@@ -593,7 +602,7 @@ struct ApiKeyField: View {
     }
 
     private func save() {
-        guard !isOpenCodeGoRefreshing else { return }
+        guard !isQuotaKeyRefreshing else { return }
         let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         // Shape-check before writing: a key that is silently the wrong kind
@@ -618,9 +627,9 @@ struct ApiKeyField: View {
     }
 
     private func clear() {
-        guard !isOpenCodeGoRefreshing else { return }
+        guard !isQuotaKeyRefreshing else { return }
         let removed = MiscCredentialStore.delete(tool: tool, kind: .apiKey, instanceID: instanceID)
-        if tool == .openCodeGo, !removed {
+        if (tool == .openCodeGo || tool == .vercelTokenPass), !removed {
             saveError = .keychainRemove
             return
         }
@@ -631,11 +640,11 @@ struct ApiKeyField: View {
     }
 
     private func triggerRefresh() {
-        if tool == .openCodeGo {
+        if (tool == .openCodeGo || tool == .vercelTokenPass) {
             quotaService.clear(accountId: accountID)
         }
         Task {
-            if tool == .openCodeGo {
+            if (tool == .openCodeGo || tool == .vercelTokenPass) {
                 await environment.reloadAccounts()
             }
             guard let account = environment.accountStore.account(forMiscProviderInstanceID: instanceID) else { return }

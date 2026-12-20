@@ -117,8 +117,12 @@ Kimi、MiniMax、讯飞星火、阿里百炼、火山引擎 Coding/Agent Plan、
 和 Warp。在应用自带的 WebView 里登录、导入浏览器 Cookie，或者粘贴一个 Key——
 服务商控制台提供什么就用什么。
 
-在 **设置 → 其他厂商 → OpenCode Go** 中粘贴 Go 订阅所在工作区的 API Key。
-默认卡片也可以读取应用环境中的 `OPENCODE_API_KEY`。
+在 **设置 → 其他厂商** 中启用需要的套餐。
+
+- **OpenCode Go** 在已订阅的工作区进入 [Console](https://opencode.ai/console) → API → API keys，使用个人密钥。实测 Models Read 和 Usage Read 权限即可。默认卡片也可读取 `OPENCODE_API_KEY`。密钥被拒和未开通订阅会分别提示。
+- **Vercel Token Pass** 使用已订阅团队的 [AI Gateway 密钥](https://vercel.com/~/ai-gateway/api-keys)，支持限定为 Token Pass 的密钥。应用只向[额度接口](https://vercel.com/docs/ai-gateway/sdks-and-apis/rest-api)查询，显示月度额度和适用的 5 小时窗口。Plus 没有 5 小时限制，普通 Gateway 余额单独计算。
+- **小米 MiMo** 在[套餐管理页](https://mimo.mi.com/platform/console/plan-manage)登录后导入当前会话。旧域名的 Cookie 无法用于新控制台。
+- **Ollama** 在[用量页](https://ollama.com/settings)登录。周额度耗尽时，卡片会显示服务商给出的恢复时间。
 
 ![Ollama、智谱 GLM、Kimi 和 MiniMax 的套餐窗口](docs/screenshots/popover-misc-light.png)
 

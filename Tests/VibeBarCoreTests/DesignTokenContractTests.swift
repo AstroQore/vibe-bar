@@ -82,7 +82,7 @@ final class DesignTokenContractTests: XCTestCase {
         )
         // Not literals in the palette, so the `red:`/`green:`/`blue:` scrape
         // below cannot see them.
-        let appearanceDependentAccents: Set<String> = ["grok", "cursor"]
+        let appearanceDependentAccents: Set<String> = ["grok", "cursor", "vercelTokenPass"]
 
         let block = try XCTUnwrap(slice(
             source,

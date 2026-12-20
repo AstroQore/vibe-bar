@@ -10,7 +10,7 @@ public struct OpenCodeGoQuotaAdapter: QuotaAdapter {
     private let storedAPIKey: @Sendable (String) -> String?
     private let now: @Sendable () -> Date
 
-    private static let endpoint = URL(string: "https://opencode.ai/zen/go/v1/usage")!
+    private static let endpoint = URL(string: "https://opencode.ai/inference/go/v1/usage")!
     private static let apiSession: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCache = nil
@@ -43,7 +43,9 @@ public struct OpenCodeGoQuotaAdapter: QuotaAdapter {
     public func fetch(for account: AccountIdentity) async throws -> AccountQuota {
         try Task.checkCancellation()
         let instanceID = AccountStore.miscInstanceID(fromAccountID: account.id, fallbackTool: .openCodeGo)
-        guard account.tool == tool, account.id == AccountStore.miscAccountId(forInstanceID: instanceID),
+        guard account.tool == tool,
+              instanceID == tool.rawValue || instanceID.hasPrefix(tool.rawValue + "-"),
+              account.id == AccountStore.miscAccountId(forInstanceID: instanceID),
               let key = Self.resolveAPIKey(for: instanceID, environment: environment, storedAPIKey: storedAPIKey) else {
             throw QuotaError.noCredential
         }
@@ -73,7 +75,7 @@ public struct OpenCodeGoQuotaAdapter: QuotaAdapter {
         case 200:
             break
         case 401:
-            throw QuotaError.credentialRejected("")
+            throw QuotaError.credentialRejected(L10n.Error.credentialRejected + " · OpenCode Console → API → API keys")
         case 403 where OpenCodeGoUsageResponse.requiresSubscription(data):
             throw QuotaError.openCodeGoSubscriptionRequired
         case 429:

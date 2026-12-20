@@ -255,7 +255,7 @@ enum ProviderBrandIcon {
         switch tool {
         case .codex, .chatgptChat:  return "sparkle.magnifyingglass"
         case .claude: return "sparkles"
-        case .alibaba, .alibabaTokenPlan, .gemini, .antigravity, .grok, .copilot, .zai, .minimax, .kimi, .cursor, .muse, .museAgent, .devin, .mistralVibe, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
+        case .alibaba, .alibabaTokenPlan, .gemini, .antigravity, .grok, .copilot, .zai, .minimax, .kimi, .cursor, .muse, .museAgent, .devin, .mistralVibe, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .vercelTokenPass, .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
             return tool.miscFallbackSymbol
         }
     }
@@ -914,6 +914,7 @@ extension ToolType {
         case .volcengine:  return "ProviderIcon-volcengine"
         case .volcengineAgentPlan: return "ProviderIcon-volcengine"
         case .baiduQianfan: return "ProviderIcon-baiduQianfan"
+        case .vercelTokenPass: return "ProviderIcon-vercel"
         case .openCodeGo:  return "ProviderIcon-opencodego"
         case .kilo:        return "ProviderIcon-kilo"
         case .kiro:        return "ProviderIcon-kiro"
@@ -955,6 +956,8 @@ extension ToolType {
             return 1.25
         case .alibaba, .alibabaTokenPlan, .minimax, .kimi, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
             return 1.36
+        case .vercelTokenPass:
+            return 1.0
         case .zai:
             return 1.5
         }
@@ -989,6 +992,7 @@ extension ToolType {
         case .volcengine:  return "flame.fill"
         case .volcengineAgentPlan: return "flame.circle.fill"
         case .baiduQianfan: return "pawprint.fill"
+        case .vercelTokenPass: return "triangle.fill"
         case .openCodeGo:  return "terminal"
         case .kilo:        return "k.circle.fill"
         case .kiro:        return "command"

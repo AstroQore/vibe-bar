@@ -3196,7 +3196,7 @@ public actor UsageEventLedger: CostUsageEventSink {
             )
         case .chatgptChat, .museAgent, .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi,
              .cursor, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan,
-             .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo,
+             .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .vercelTokenPass,
              .kilo, .kiro, .ollama, .openRouter, .warp:
             nil
         }

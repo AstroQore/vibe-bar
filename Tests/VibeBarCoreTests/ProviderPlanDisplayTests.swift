@@ -6,7 +6,7 @@ final class ProviderPlanDisplayTests: XCTestCase {
         let examples: [(ToolType, String, [String])] = [
             (.codex, "pro", ["ChatGPT Pro 200", "ChatGPT Pro 200", "Pro 200", "Pro 200", "Pro 200"]),
             (.chatgptChat, "pro_lite", ["ChatGPT Pro 100", "ChatGPT Pro 100", "Pro 100", "Pro 100", "Pro 100"]),
-            (.claude, "default_claude_max_20x", ["Claude Max 20x", "Claude Max", "Max", "Max 20x", "20x"]),
+            (.claude, "default_claude_max_20x", ["Claude Ultra 20x", "Claude Ultra", "Ultra", "Ultra 20x", "20x"]),
             (.gemini, "Google AI Ultra 5X", ["Google AI Ultra 5x", "Google AI Ultra", "Ultra", "Ultra 5x", "5x"]),
             (.antigravity, "Google AI Ultra Lite", ["Google AI Ultra Lite", "Google AI Ultra Lite", "Ultra Lite", "Ultra Lite", "Ultra Lite"]),
             (.grok, "supergrok_heavy", ["SuperGrok Heavy", "SuperGrok Heavy", "Heavy", "Heavy", "Heavy"]),
@@ -37,7 +37,7 @@ final class ProviderPlanDisplayTests: XCTestCase {
     }
 
     func testClaudePlanDisplayRecognizesRateLimitTiers() {
-        XCTAssertEqual(ProviderPlanDisplay.displayName(for: .claude, rawPlan: "default_claude_max_20x"), "Claude Max 20x")
+        XCTAssertEqual(ProviderPlanDisplay.displayName(for: .claude, rawPlan: "default_claude_max_20x"), "Claude Ultra 20x")
         XCTAssertEqual(ProviderPlanDisplay.displayName(for: .claude, rawPlan: "claude_pro"), "Claude Pro")
         XCTAssertEqual(ProviderPlanDisplay.displayName(for: .claude, rawPlan: "Claude Enterprise Account"), "Claude Enterprise")
         XCTAssertEqual(ProviderPlanDisplay.displayName(for: .claude, rawPlan: "Experimental"), "Claude Experimental")
@@ -84,7 +84,7 @@ final class ProviderPlanDisplayTests: XCTestCase {
         let credential = try ClaudeCredentialReader.decode(jsonString: json, source: .cliDetected)
 
         XCTAssertEqual(credential.rateLimitTier, "default_claude_max_20x")
-        XCTAssertEqual(ProviderPlanDisplay.displayName(for: .claude, rawPlan: credential.rateLimitTier), "Claude Max 20x")
+        XCTAssertEqual(ProviderPlanDisplay.displayName(for: .claude, rawPlan: credential.rateLimitTier), "Claude Ultra 20x")
     }
 
     func testMiscProviderDisplayNamesUseNormalizedPlanNames() {
@@ -156,8 +156,11 @@ final class ProviderPlanDisplayTests: XCTestCase {
         XCTAssertEqual(ProviderPlanDisplay.displayName(for: .gemini, rawPlan: "pro"), "Google AI Pro")
         XCTAssertEqual(ProviderPlanDisplay.displayName(for: .cursor, rawPlan: "pro"), "Pro")
         XCTAssertEqual(ProviderPlanDisplay.claudeDisplayName(rateLimitTier: "default_claude_max_5x"), "Max 5x")
-        XCTAssertEqual(ProviderPlanDisplay.claudeDisplayName(rateLimitTier: "default_claude_max_20x"), "Max 20x")
+        XCTAssertEqual(ProviderPlanDisplay.claudeDisplayName(rateLimitTier: "default_claude_max_20x"), "Ultra 20x")
         XCTAssertEqual(ProviderPlanDisplay.displayName(for: .claude, rawPlan: "Max"), "Claude Max")
+        XCTAssertEqual(ProviderPlanDisplay.displayName(for: .claude, rawPlan: "Max 20x", format: .name), "Claude Ultra")
+        XCTAssertEqual(ProviderPlanDisplay.displayName(for: .claude, rawPlan: "Ultra"), "Claude Ultra")
+        XCTAssertEqual(ClaudePlan.fromCompatibilityLoginMethod("Max 20x"), .ultra)
         for name in ["supergrok", "supergrok_plus", "supergrok_pro", "supergrok_heavy"] {
             XCTAssertNotNil(ProviderPlanDisplay.displayName(for: .grok, rawPlan: name))
         }
