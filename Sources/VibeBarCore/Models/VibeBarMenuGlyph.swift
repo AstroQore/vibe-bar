@@ -139,26 +139,29 @@ public enum VibeBarMenuGlyph {
         // slot at 1x, and 2 + 1 + 2 ... is 14), in which case rounded down,
         // and at worst one pixel.
         let gapCount = Double(artwork.bars.count - 1)
-        let widthCandidates: [(Double) -> Double] = [
-            { ($0 * factor).rounded() },
-            { ($0 * factor).rounded(.down) },
-            { _ in 1 },
-        ]
-        let widths = widthCandidates.lazy
-            .map { width in artwork.bars.map { max(1, width($0.width)) } }
-            .first { $0.reduce(0, +) + gapCount <= limit }
-            ?? artwork.bars.map { _ in 1 }
-        let heights = artwork.bars.map { max(1, min(limit, ($0.height * factor).rounded())) }
+        let sources: [Double] = artwork.bars.map { $0.width }
+        let rounded: [Double] = sources.map { Double.maximum(1, ($0 * factor).rounded()) }
+        let floored: [Double] = sources.map { Double.maximum(1, ($0 * factor).rounded(.down)) }
+        let single: [Double] = sources.map { _ in 1 }
+        func fits(_ candidate: [Double]) -> Bool {
+            let total: Double = candidate.reduce(0, +) + gapCount
+            return total <= limit
+        }
+        let widths: [Double] = fits(rounded) ? rounded : (fits(floored) ? floored : single)
+        let heights: [Double] = artwork.bars.map { bar in
+            let scaled: Double = (bar.height * factor).rounded()
+            return Double.maximum(1, Double.minimum(limit, scaled))
+        }
 
-        var lefts = artwork.bars.map { ($0.x * factor).rounded() }
+        var lefts: [Double] = artwork.bars.map { ($0.x * factor).rounded() }
         // Forward: in the slot, and at least one pixel after the previous bar.
         for index in lefts.indices {
-            let earliest = index == 0 ? 0 : lefts[index - 1] + widths[index - 1] + 1
+            let earliest: Double = index == 0 ? 0 : lefts[index - 1] + widths[index - 1] + 1
             lefts[index] = max(lefts[index], earliest)
         }
         // Backward: nothing past the slot, gaps kept.
         for index in lefts.indices.reversed() {
-            let latest = index == lefts.count - 1
+            let latest: Double = index == lefts.count - 1
                 ? limit - widths[index]
                 : lefts[index + 1] - 1 - widths[index]
             lefts[index] = min(lefts[index], latest)
@@ -171,7 +174,8 @@ public enum VibeBarMenuGlyph {
         return artwork.bars.indices.map { index in
             let bar = artwork.bars[index]
             let height = heights[index]
-            let top = max(0, min((bar.y * factor).rounded(), limit - height))
+            let scaledTop: Double = (bar.y * factor).rounded()
+            let top: Double = Double.maximum(0, Double.minimum(scaledTop, limit - height))
             let width = widths[index]
             return Bar(
                 x: lefts[index] / pixelsPerPoint,
