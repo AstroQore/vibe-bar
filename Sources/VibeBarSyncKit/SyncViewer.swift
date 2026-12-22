@@ -23,9 +23,11 @@ public actor SyncViewer {
         self.wallSeconds = wallSeconds
     }
 
-    private func records(_ collection: String) async throws -> [String: [SyncJSON]] {
+    /// A removed device no longer reports quota or sessions, but the usage
+    /// it published before it left is still history.
+    private func records(_ collection: String, includingRevoked: Bool = false) async throws -> [String: [SyncJSON]] {
         var result: [String: [SyncJSON]] = [:]
-        for device in await engine.devices() where !device.isLocal && device.state != .revoked {
+        for device in await engine.devices() where !device.isLocal && (includingRevoked || device.state != .revoked) {
             result[device.id] = try await engine.visibleRecords(owner: device.id, collection: collection)
         }
         return result
@@ -40,7 +42,7 @@ public actor SyncViewer {
     }
 
     public func usageDays() async throws -> [SyncViewUsageDay] {
-        SyncViewerPayloads.usageDays(try await records(SyncCollection.usage))
+        SyncViewerPayloads.usageDays(try await records(SyncCollection.usage, includingRevoked: true))
     }
 
     /// Presence other devices list. `sources` stays empty: a viewer reads no agent logs.

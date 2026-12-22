@@ -89,6 +89,9 @@ final class DeviceSyncViewerTests: XCTestCase {
         XCTAssertTrue(body.isExcerpt)
         XCTAssertNil(SyncViewerPayloads.transcript(payload(String(repeating: "x", count: 9_000), coverage: nil),
                                                    device: mac, now: now))
+        let huge = SyncJSON.object(["mode": .string("headAndTail"), "head": .int(.max), "tail": .int(.max),
+                                    "omitted": .int(1)])
+        XCTAssertNil(SyncViewerPayloads.transcript(payload("hello", coverage: huge), device: mac, now: now))
     }
 
     func testTranscriptRequestMatchesTheServiceWireFormAndReadsItsAnswer() throws {
@@ -110,8 +113,7 @@ final class DeviceSyncViewerTests: XCTestCase {
         return .object(["schema": .int(1), "kind": .string("usage_cost_day"), "id": .string(id), "tool": .string(tool),
                         "day": .string(day), "tokens": .int(tokens), "micros": .int(micros), "early": .bool(false),
                         "account": account.map(SyncJSON.string) ?? .null,
-                        "models": .array([.object(["model": .string("example-model"), "tokens": .int(tokens),
-                                                   "micros": .int(micros)])])])
+                        "models": .array([.array([.string("example-model"), .int(tokens), .int(micros)])])])
     }
 
     func testUsageDaysAddDevicesAndCountASharedAccountOnce() {
@@ -132,6 +134,34 @@ final class DeviceSyncViewerTests: XCTestCase {
         let cursor = days.first { $0.tool == .cursor }
         XCTAssertEqual(cursor?.micros, 700_000)
         XCTAssertEqual(cursor?.byDevice, [server: 700_000])
+    }
+
+    func testUsageDaysReadWhatTheCostPublisherWrites() throws {
+        let date = Date(timeIntervalSince1970: 1_767_225_600)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        var builder = RemoteCostSnapshotBuilder(tool: .codex, now: date, calendar: calendar)
+        builder.add(occurredAt: date, model: "example-model", tokens: 1_200, costUSD: 0.75, requestCount: 1,
+                    dailyOnly: false)
+        let source = DeviceSyncLocalCost(revision: 1, snapshots: [.codex: builder.snapshot(sourceCount: 1)])
+        let published = SyncCostAuthority.records(source, calendar: calendar, now: date).compactMap(\.payload)
+        let days = SyncViewerPayloads.usageDays([mac: published])
+        XCTAssertEqual(days.map(\.id), ["codex/2026-01-01"])
+        XCTAssertEqual(days.first?.micros, 750_000)
+        XCTAssertEqual(days.first?.tokens, 1_200)
+        XCTAssertEqual(days.first?.models, [.init(name: "example-model", tokens: 1_200, micros: 750_000)])
+    }
+
+    func testUsageDaysSaturateInsteadOfTrappingOnHugeTotals() {
+        let limit = SyncCostAuthority.limit
+        var records: [String: [SyncJSON]] = [:]
+        for index in 0..<1_000_000 where index % 1_000 == 0 {
+            let device = String(format: "%08d-0000-4000-8000-000000000000", index)
+            records[device] = [cost("codex", "2026-12-20", tokens: limit, micros: limit)]
+        }
+        let days = SyncViewerPayloads.usageDays(records)
+        XCTAssertEqual(days.first?.micros, limit * 1_000)
+        XCTAssertEqual(days.first?.models.first?.micros, limit * 1_000)
     }
 
     func testViewerRoleIsASourceEntryWithReadGrants() throws {

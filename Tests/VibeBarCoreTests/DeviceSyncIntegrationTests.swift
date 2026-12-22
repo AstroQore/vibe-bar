@@ -851,6 +851,26 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         XCTAssertEqual(extended.grants[SyncQuotaForecast.collection], .read)
         XCTAssertNil(extended.grants[SyncLibraryRecords.collection])
 
+        // A read-only entry that a build older than viewers left without a
+        // collection it should read gets the grant and its key.
+        let other = DeviceSyncEngine(store: SyncStore(directory: root.appendingPathComponent("tablet", isDirectory: true)),
+                                     vault: SyncIdentityStore(backend: DeviceSyncTestVault().backend),
+                                     allowLoopback: true, attempts: 1)
+        let secondCode = try await first.announcePairing()
+        let secondCheck = try await other.join(code: secondCode, name: "Tablet", kind: .source)
+        let otherID = try await first.approvePairing(code: secondCode, matchingCheck: secondCheck,
+                                                     sourceGrants: ["device": .readWrite, "usage": .read])
+        try await other.completeJoin()
+        let before = await first.context?.pin?.latest
+        XCTAssertNil(before?.devices[otherID]?.grants["quota"])
+        try await first.ensureCollections(["quota"])
+        let repaired = await first.context?.pin?.latest
+        XCTAssertEqual(repaired?.devices[otherID]?.grants["quota"], .read)
+        XCTAssertEqual(repaired?.devices[otherID]?.grants["usage"], .read)
+        try await other.pull()
+        let otherKey = await other.collectionKey("quota")
+        XCTAssertNotNil(otherKey)
+
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let identity = AccountIdentity(id: "local", tool: .codex, accountId: "stable-example", source: .oauthCLI)
         let snapshot = AccountQuota(accountId: "local", tool: .codex, buckets: [
@@ -879,6 +899,7 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         XCTAssertEqual(listed?.name, "Phone")
         await first.stop()
         await phone.stop()
+        await other.stop()
     }
 
     func testQuotaLatestAccountPrivacyThrottleAndDisableThroughLoopbackRelay() async throws {

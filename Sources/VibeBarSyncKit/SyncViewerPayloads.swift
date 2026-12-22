@@ -316,8 +316,9 @@ public enum SyncViewerPayloads {
         var head: Int?
         var omitted: Int?
         if let coverage = payload["coverage"], coverage != .null {
+            let count = Int64(messages.count)
             guard let first = coverage["head"]?.number, let last = coverage["tail"]?.number,
-                  first >= 0, last >= 0, first + last == Int64(messages.count) else { return nil }
+                  (0...count).contains(first), (0...count).contains(last), first + last == count else { return nil }
             head = last > 0 ? Int(first) : nil
             omitted = coverage["omitted"]?.number.flatMap { (0...10_000_000).contains($0) ? Int($0) : nil }
         }
@@ -352,6 +353,12 @@ public enum SyncViewerPayloads {
 
     // MARK: usage
 
+    /// Totals from other devices are untrusted numbers: never trap on them.
+    private static func sum(_ left: Int64, _ right: Int64) -> Int64 {
+        let (value, overflow) = left.addingReportingOverflow(right)
+        return overflow ? Int64.max : value
+    }
+
     /// Daily totals from each device's `usage_cost_day` and `usage_token_day`
     /// records. Devices add up. A Cursor or Grok account that several devices
     /// report counts once per day, at its largest row, and competes as a
@@ -375,10 +382,12 @@ public enum SyncViewerPayloads {
                 guard payload["kind"] == .string(SyncCostAuthority.kind), let valid = SyncCostAuthority.validate(payload),
                       let tool = valid["tool"]?.text.flatMap(ToolType.init(rawValue:)), let day = valid["day"]?.text,
                       let tokens = valid["tokens"]?.number, let micros = valid["micros"]?.number else { continue }
+                // Each row is `[model, tokens, micros]`, bounded by its day's totals.
                 let models: [SyncViewUsageDay.Model] = (valid["models"]?.items ?? []).prefix(20).compactMap {
-                    guard let name = label($0["model"]?.text, limit: 160), let tokens = $0["tokens"]?.number,
-                          let micros = $0["micros"]?.number, tokens >= 0, micros >= 0 else { return nil }
-                    return .init(name: name, tokens: tokens, micros: micros)
+                    guard let fields = $0.items, fields.count == 3, let name = label(fields[0].text, limit: 160),
+                          let count = fields[1].number, (0...tokens).contains(count),
+                          let amount = fields[2].number, (0...micros).contains(amount) else { return nil }
+                    return .init(name: name, tokens: count, micros: amount)
                 }
                 let row = Row(tokens: tokens, micros: micros, models: models)
                 let key = Key(tool: tool, day: day)
@@ -395,7 +404,7 @@ public enum SyncViewerPayloads {
         for key in Set(plain.keys).union(accounts.keys).union(ledgerTokens.keys) {
             var perDevice: [String: Row] = [:]
             let known = accounts[key] ?? [:]
-            let knownMicros = known.values.reduce(Int64(0)) { $0 + $1.row.micros }
+            let knownMicros = known.values.reduce(Int64(0)) { sum($0, $1.row.micros) }
             if !known.isEmpty {
                 // One aggregate row stands for every account on that device.
                 let aggregate = (plain[key] ?? [:]).max { ($0.value.micros, $1.key) < ($1.value.micros, $0.key) }
@@ -403,9 +412,11 @@ public enum SyncViewerPayloads {
                     perDevice[aggregate.key] = aggregate.value
                 } else {
                     for entry in known.values {
-                        perDevice[entry.device, default: Row()].tokens += entry.row.tokens
-                        perDevice[entry.device, default: Row()].micros += entry.row.micros
-                        perDevice[entry.device, default: Row()].models += entry.row.models
+                        var row = perDevice[entry.device] ?? Row()
+                        row.tokens = sum(row.tokens, entry.row.tokens)
+                        row.micros = sum(row.micros, entry.row.micros)
+                        row.models += entry.row.models
+                        perDevice[entry.device] = row
                     }
                 }
             } else {
@@ -415,12 +426,12 @@ public enum SyncViewerPayloads {
             var models: [String: (Int64, Int64)] = [:]
             for row in perDevice.values {
                 for model in row.models {
-                    models[model.name, default: (0, 0)].0 += model.tokens
-                    models[model.name, default: (0, 0)].1 += model.micros
+                    let total = models[model.name] ?? (0, 0)
+                    models[model.name] = (sum(total.0, model.tokens), sum(total.1, model.micros))
                 }
             }
-            let tokens = perDevice.values.reduce(Int64(0)) { $0 + $1.tokens }
-            let micros = perDevice.values.reduce(Int64(0)) { $0 + $1.micros }
+            let tokens = perDevice.values.reduce(Int64(0)) { sum($0, $1.tokens) }
+            let micros = perDevice.values.reduce(Int64(0)) { sum($0, $1.micros) }
             guard tokens > 0 || micros > 0 else { continue }
             days.append(SyncViewUsageDay(
                 tool: key.tool, day: key.day, tokens: tokens, micros: micros,
