@@ -620,6 +620,17 @@ struct BoundedSessionAdapter: SessionProviderAdapter {
 
     private static let metadataHeadByteLimit = 256 * 1024
 
+    /// A Codex rollout's metadata head. Agent-session-kit reads past the
+    /// ten-line header for the fallback title when the header holds no
+    /// prompt, but only inside this budget; a current rollout's first user
+    /// prompt sits 200–400 KiB in (its `session_meta` carries the base
+    /// instructions), so at `metadataHeadByteLimit` a session without a
+    /// `thread_name` was indexed untitled for good. 512 KiB is the kit's
+    /// own limit for an unbudgeted read (`promptHeadByteLimit`). The review
+    /// link repair still reads only `metadataHeadByteLimit`: it needs the
+    /// header, not the prompt.
+    static let codexMetadataHeadByteLimit = 512 * 1024
+
     var provider: SessionProvider { inner.provider }
 
     func roots(homeDirectory: String) -> [URL] {
@@ -652,11 +663,17 @@ struct BoundedSessionAdapter: SessionProviderAdapter {
         else { return nil }
 
         let headLimit = Self.metadataHeadByteLimit
+        // The two head windows the plan pays for: the adapter's metadata
+        // read, and a second header read (Codex review repair, Cowork
+        // project inference).
+        var metadataHead = headLimit
         let extractMetadata: @Sendable () throws -> SessionSummary
         switch inner {
         case let adapter as CodexSessionAdapter:
+            let codexHead = Self.codexMetadataHeadByteLimit
+            metadataHead = codexHead
             extractMetadata = {
-                let summary = try adapter.extractMetadata(fileURL: fileURL, headByteLimit: headLimit)
+                let summary = try adapter.extractMetadata(fileURL: fileURL, headByteLimit: codexHead)
                 return CodexReviewLinkRepair.repaired(summary, fileURL: fileURL, headerLimit: headLimit)
             }
         case let adapter as ClaudeSessionAdapter:
@@ -673,19 +690,22 @@ struct BoundedSessionAdapter: SessionProviderAdapter {
             // Decoded windows, independent of the compressed file size.
             let body = indexBodies ? policy.headParseByteLimit + 1 : 0
             return SessionIndexReadPlan(
-                estimatedBytes: body + 2 * Int64(headLimit),
+                estimatedBytes: body + Int64(metadataHead) + Int64(headLimit),
                 requiresFullRefresh: true,
                 extractMetadata: extractMetadata
             )
         }
 
         // Two head windows cover Codex review repair or Cowork project
-        // inference. Tail and small-file line count have fixed bounds.
-        let head = min(sourceBytes, Int64(headLimit))
+        // inference. Tail and small-file line count have fixed bounds. With
+        // bodies at the 8 MiB policy limit this stays under the 9 MiB per-file
+        // cap of the budgeted passes (`SharedSessionIndex`): 8 MiB + 512 KiB
+        // + 256 KiB + two 16 KiB windows for Codex.
+        let head = min(sourceBytes, Int64(metadataHead)) + min(sourceBytes, Int64(headLimit))
         let tail = min(sourceBytes, JSONLHeadTail.wholeFileThreshold + 1)
         let count = sourceBytes <= JSONLHeadTail.wholeFileThreshold ? sourceBytes : 0
         let body = indexBodies ? min(sourceBytes, policy.headParseByteLimit) : 0
-        return SessionIndexReadPlan(estimatedBytes: body + 2 * head + tail + count, extractMetadata: extractMetadata)
+        return SessionIndexReadPlan(estimatedBytes: body + head + tail + count, extractMetadata: extractMetadata)
     }
 
     /// Forwarded, not defaulted: an adapter whose sessions are not one file

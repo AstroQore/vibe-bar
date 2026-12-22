@@ -1,4 +1,5 @@
 import XCTest
+import SQLite3
 @testable import VibeBarCore
 
 final class SessionIndexingBoundsTests: XCTestCase {
@@ -59,6 +60,113 @@ final class SessionIndexingBoundsTests: XCTestCase {
         )
         let trimmed = SessionIndexingBounds.trimmed(document, policy: .standard, headTruncated: false, provider: .claude)
         XCTAssertEqual(trimmed, document)
+    }
+
+    // MARK: - Codex fallback title past 256 KiB
+
+    /// A current rollout: a ~200 KiB `session_meta` (base instructions),
+    /// settings records, ~100 KiB of reasoning before the first user prompt
+    /// (which so lands between 256 and 512 KiB), then a long session. No
+    /// `thread_name` anywhere. A budgeted pass — what the app runs — must
+    /// still title it from that prompt, and stay inside the per-file cap.
+    @discardableResult
+    private func writeRolloutWithLatePrompt(id: String = "019c0000-0000-7000-8000-00000000abcd") throws -> URL {
+        let stamp = "2026-12-01T10:00:00.000Z"
+        func json(_ object: [String: Any]) throws -> String {
+            String(decoding: try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]), as: UTF8.self)
+        }
+        var lines = [try json(["type": "session_meta", "timestamp": stamp, "payload": [
+            "id": id, "timestamp": stamp, "cwd": "/Users/example/Code/demo", "originator": "codex_cli_rs",
+            "base_instructions": ["text": String(repeating: "i", count: 200 * 1024)]
+        ]])]
+        for _ in 0..<9 {
+            lines.append(try json(["type": "turn_context", "timestamp": stamp, "payload": ["model": "gpt-5"]]))
+        }
+        for _ in 0..<2 {
+            lines.append(try json(["type": "event_msg", "timestamp": stamp,
+                                   "payload": ["type": "agent_reasoning", "text": String(repeating: "r", count: 50 * 1024)]]))
+        }
+        let promptOffset = lines.joined(separator: "\n").utf8.count
+        lines.append(try json(["type": "response_item", "timestamp": stamp, "payload": [
+            "type": "message", "role": "user",
+            "content": [["type": "input_text", "text": "Untangle the quokka build graph"]]
+        ]]))
+        for index in 0..<40 {
+            lines.append(try json(["type": "response_item", "timestamp": stamp, "payload": [
+                "type": "message", "role": "assistant",
+                "content": [["type": "output_text", "text": "step \(index) " + String(repeating: "a", count: 32 * 1024)]]
+            ]]))
+        }
+        XCTAssertGreaterThan(promptOffset, 256 * 1024)
+        XCTAssertLessThan(promptOffset, 480 * 1024)
+        let folder = directory.appendingPathComponent(".codex/sessions/2026/12/01", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let url = folder.appendingPathComponent("rollout-2026-12-01T10-00-00-\(id).jsonl")
+        try (lines.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
+        return url
+    }
+
+    func testBudgetedIndexTitlesACodexRolloutWhosePromptIsPast256KiB() async throws {
+        let url = try writeRolloutWithLatePrompt()
+        let store = try SessionIndexStore(url: directory.appendingPathComponent("index.sqlite3"))
+        let registry = SessionIndexingBounds.boundedRegistry(
+            SessionProviderRegistry(adapters: [CodexSessionAdapter(homeDirectory: directory.path)]),
+            scratchDirectory: scratchURL
+        )
+        let index = SessionIndexService(homeDirectory: directory.path, store: store, registry: registry,
+                                        bodyIndexing: { true })
+        let result = await index.refreshIndexBatch(budget: SessionIndexRefreshBudget(
+            maxFiles: 32, maxBytes: 16 * 1024 * 1024, maxFileBytes: 9 * 1024 * 1024
+        ))
+        XCTAssertEqual(result.written, 1)
+        XCTAssertEqual(result.deferred, 0)
+        let rows = try await store.allSummaries()
+        let row = try XCTUnwrap(rows.first)
+        XCTAssertEqual(row.title, "Untangle the quokka build graph")
+
+        // The plan for the largest rollout a body-indexing pass reads still
+        // fits the 9 MiB per-file cap.
+        let bounded = BoundedSessionAdapter(inner: CodexSessionAdapter(homeDirectory: directory.path),
+                                            policy: .standard, scratchDirectory: scratchURL)
+        let plan = try XCTUnwrap(bounded.boundedIndexReadPlan(fileURL: url, sourceBytes: 1 << 30, indexBodies: true))
+        XCTAssertLessThanOrEqual(plan.estimatedBytes, 9 * 1024 * 1024)
+    }
+
+    /// Reparse v3: an untitled Codex row — what a 256 KiB head left — has
+    /// its cursor dropped and is titled by the next pass; a titled row is
+    /// left alone.
+    func testReparseV3RereadsOnlyUntitledCodexRows() async throws {
+        try writeRolloutWithLatePrompt()
+        try writeRolloutWithLatePrompt(id: "019c0000-0000-7000-8000-00000000beef")
+        let databaseURL = directory.appendingPathComponent("index.sqlite3")
+        let stampURL = directory.appendingPathComponent("reparse.json")
+        let store = try SessionIndexStore(url: databaseURL)
+        let registry = SessionIndexingBounds.boundedRegistry(
+            SessionProviderRegistry(adapters: [CodexSessionAdapter(homeDirectory: directory.path)]),
+            scratchDirectory: scratchURL
+        )
+        let index = SessionIndexService(homeDirectory: directory.path, store: store, registry: registry,
+                                        bodyIndexing: { true })
+        await index.refreshIndex()
+        // As an earlier build stored it.
+        var handle: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(databaseURL.path, &handle, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+        let database = try XCTUnwrap(handle)
+        XCTAssertEqual(sqlite3_exec(database,
+            "UPDATE sessions SET title = NULL WHERE session_id = '019c0000-0000-7000-8000-00000000abcd'",
+            nil, nil, nil), SQLITE_OK)
+        sqlite3_close_v2(database)
+        await index.refreshIndex()
+        var titles = Dictionary(uniqueKeysWithValues: try await store.allSummaries().map { ($0.sessionID, $0.title) })
+        XCTAssertEqual(titles["019c0000-0000-7000-8000-00000000abcd"], .some(nil), "an unchanged file is not read again")
+
+        try Data(#"{"version":2}"#.utf8).write(to: stampURL)
+        let outcome = SessionIndexReparse.runIfNeeded(databaseURL: databaseURL, stampURL: stampURL)
+        XCTAssertEqual(outcome, SessionIndexReparse.Outcome(version: 3, cursorsDropped: 1))
+        await index.refreshIndex()
+        titles = Dictionary(uniqueKeysWithValues: try await store.allSummaries().map { ($0.sessionID, $0.title) })
+        XCTAssertEqual(titles["019c0000-0000-7000-8000-00000000abcd"], "Untangle the quokka build graph")
+        XCTAssertEqual(titles["019c0000-0000-7000-8000-00000000beef"], "Untangle the quokka build graph")
     }
 
     // MARK: - Head-bounded parsing
