@@ -207,6 +207,9 @@ final class AntigravityCostScannerTests: XCTestCase {
             // Simulate a pre-upgrade ledger with only the old source fingerprint.
             var db: OpaquePointer?
             XCTAssertEqual(sqlite3_open(folder.appendingPathComponent("usage_events.sqlite3").path, &db), SQLITE_OK)
+            // The ledger holds its own connection to this file and may be mid-write:
+            // wait for it as the ledger itself does, rather than fail with SQLITE_BUSY.
+            sqlite3_busy_timeout(db, 5_000)
             defer { sqlite3_close(db) }
             XCTAssertEqual(sqlite3_exec(db, """
                 DELETE FROM antigravity_folded;
@@ -335,6 +338,9 @@ final class AntigravityCostScannerTests: XCTestCase {
         let day = await ledger.dayString(for: original)
         var db: OpaquePointer?
         XCTAssertEqual(sqlite3_open(home.appendingPathComponent("usage_events.sqlite3").path, &db), SQLITE_OK)
+        // The ledger holds its own connection to this file and may be mid-write:
+        // wait for it as the ledger itself does, rather than fail with SQLITE_BUSY.
+        sqlite3_busy_timeout(db, 5_000)
         defer { sqlite3_close(db) }
         XCTAssertEqual(sqlite3_exec(db, """
             INSERT INTO antigravity_legacy_files VALUES ('a',1,1,'\(day)'),('b',1,1,'\(day)');
@@ -731,6 +737,9 @@ final class AntigravityCostScannerTests: XCTestCase {
         if failWrite {
             var handle: OpaquePointer?
             XCTAssertEqual(sqlite3_open(home.appendingPathComponent("usage_events.sqlite3").path, &handle), SQLITE_OK)
+            // The ledger holds its own connection to this file and may be mid-write:
+            // wait for it as the ledger itself does, rather than fail with SQLITE_BUSY.
+            sqlite3_busy_timeout(handle, 5_000)
             defer { sqlite3_close(handle) }
             XCTAssertEqual(sqlite3_exec(handle, """
                 CREATE TRIGGER reject_move BEFORE INSERT ON usage_events
