@@ -5,7 +5,7 @@ import Foundation
 ///
 /// `VibeBarSyncKit` does not depend on agent-session-kit, so the catalogue
 /// refers to a harness by `HarnessID` — the session library's raw value,
-/// verbatim — and holds only its own facts about it (maker, ledger
+/// verbatim — and holds only its own facts about it (display company, ledger
 /// classification, mark) plus a projection of its display name.
 /// `ProviderCatalogTests` holds the two lists, and the names, equal.
 extension Harness {

@@ -16,15 +16,17 @@ Two axes, never mixed in one list:
   of one or more adapters (`ToolType`). A reading `(tool, bucket)` resolves to the SubProvider
   whose `only` selector names the bucket, else to the tool's whole-tool source.
 - **Harnesses** are the usage axis: the CLI or app that produced a session. A harness has a
-  *maker* (a company) and a *ledger classification*: the SubProvider whose ledger tool its usage
-  rows are filed under. That is a storage classification, not proof of what a request was billed
-  to, and one usage event is never counted against more than one SubProvider. The catalogue
-  records no billing relation; Gemini CLI (Q9), Grok Bot (Q6) and Claude Cowork (Q10) are where
-  the code's other statements make that visible.
+  *company* — the one Vibe Bar files it under for display, the same meaning a company has
+  everywhere, not a claim about who made it (Q4) — and a *ledger classification*: the ledger tool
+  its usage rows are stored under and the SubProvider that tool is filed under. That is a storage
+  classification, not proof of what a request was billed to, and one usage event is never counted
+  against more than one SubProvider. The catalogue records no billing relation; Gemini CLI (Q9),
+  Grok Bot (Q6) and Claude Cowork (Q10) are where the code's other statements make that visible.
 - A **product** is a brand the code states above several SubProviders — today only ChatGPT. It
   groups SubProviders; it does not replace them in quota lists.
-- **Price families** say which price table a model id falls under. They are not a statement of who
-  built a model.
+- **Price families** are price tables. Their no-quota prefixes and aliases say only which table a
+  no-quota harness's model label is *tried* against — not that the model has a price there, not
+  who built it, and not the complete pricing algorithm.
 - A **shared pool** here is a name and a mark only. Which accounts form a pool is decided at
   runtime by the publishing Mac (`SyncQuotaSharedPool`), never derived from a shared company.
 - **Marks** are named by a stable id; the asset file (`Resources/ProviderIcons/<resource>.svg`) is
@@ -45,25 +47,43 @@ Every cell states a fact or says which of four it is:
   as they are. Harness ids are the session library's `Harness` raw values and price-family ids
   `PricingProviderFamily` raw values, verbatim, because ledger rows and pricing overrides store them.
 - Every other id (company, product, SubProvider, mark, pool) is lowercase ASCII words joined by
-  single hyphens, chosen once: never computed from a display name and never encoding its parent.
+  single hyphens, chosen once and never computed from a display name.
+- An id names the thing, not where it sits: it never encodes a hierarchy that could move. A
+  company's name may still be part of a product's recognisable name (`github-copilot`,
+  `iflytek-spark`, `vercel-token-pass`).
 - A published id is never renamed or reused. Renaming changes a display name only; moving an
-  entity changes its reference (`companyID`, `productID`), not its id.
+  entity changes its reference (`companyID`, `productID`), not its id. A later entity whose natural
+  name collides with a published id disambiguates itself.
 - Each kind has its own identifier type in Swift (`CompanyID`, `ProductID`, `SubProviderID`,
   `HarnessID`, `PriceFamilyID`, `BrandMarkID`, `PoolID`), and every lookup names its dimension.
 
+## Evolution
+
+- Adding an entity (a company, a harness, a mark …) or a confirmed relation is a data change:
+  `schemaVersion` does not move.
+- Adding an optional field or a new entity kind is a structural minor change (`1.1.0`).
+- Removing a field, changing what a field means, or reusing an id is breaking: a new schema
+  (`provider-catalog-v2`).
+- Consumers ignore optional fields they do not know, and keep or safely skip ids they do not know.
+- A consumer identifies the data it built against by the contract file's SHA-256 or the source
+  revision it was generated from. There is no hand-maintained revision counter.
+
 ## Companies
 
-A company is the subject Vibe Bar shows a provider under: a display identity, not a legal entity.
+A company is the subject Vibe Bar shows a provider — or files a harness — under: a display
+identity, not a legal entity and not a statement of who made anything. *Quota placement* and the
+*quota representative tool* are where the reference client (this Mac app) puts the company's
+quota; another client may lay companies out however its surfaces need.
 
-| Company | id | Tier | Representative tool | Mark |
+| Company | id | Quota placement | Quota representative tool | Mark |
 | --- | --- | --- | --- | --- |
-| OpenAI | `openai` | core | `codex` | `chatgpt` (borrowed, Q2) |
-| Anthropic | `anthropic` | core | `claude` | `anthropic` |
-| Google AI | `google-ai` | core | `gemini` | `google-ai` |
-| SpaceXAI | `spacexai` | core | `grok` | `spacexai` |
-| Meta AI | `meta-ai` | core | `muse` | `meta-ai` |
-| Cognition | `cognition` | core | `devin` | `cognition` |
-| Mistral AI | `mistral-ai` | core | `mistralVibe` | `mistral-ai` |
+| OpenAI | `openai` | dedicated | `codex` | `chatgpt` (borrowed, Q2) |
+| Anthropic | `anthropic` | dedicated | `claude` | `anthropic` |
+| Google AI | `google-ai` | dedicated | `gemini` | `google-ai` |
+| SpaceXAI | `spacexai` | dedicated | `grok` | `spacexai` |
+| Meta AI | `meta-ai` | dedicated | `muse` | `meta-ai` |
+| Cognition | `cognition` | dedicated | `devin` | `cognition` |
+| Mistral AI | `mistral-ai` | dedicated | `mistralVibe` | `mistral-ai` |
 | Alibaba | `alibaba` | misc | *not applicable* | *not applicable* |
 | GitHub | `github` | misc | *not applicable* | *not applicable* |
 | Zhipu | `zhipu` | misc | *not applicable* | *not applicable* |
@@ -81,7 +101,7 @@ A company is the subject Vibe Bar shows a provider under: a display identity, no
 | Ollama | `ollama` | misc | *not applicable* | *not applicable* |
 | OpenRouter | `openrouter` | misc | *not applicable* | *not applicable* |
 | Warp | `warp` | misc | *not applicable* | *not applicable* |
-| DeepSeek | `deepseek` | harness maker only | *not applicable* | *unknown* (Q12) |
+| DeepSeek | `deepseek` | none (harnesses only) | *not applicable* | *unknown* (Q12) |
 
 ## OpenAI
 
@@ -97,15 +117,15 @@ Mark: `chatgpt`, borrowed (Q2) — ProviderIcon-codex is ChatGPT's mark, which i
 
 | SubProvider (L2) | id | Product | Quota source | Buckets | Tool name | Grouping | Mark |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| ChatGPT Agentic | `chatgpt-agentic` | ChatGPT (`chatgpt`) | `codex` | all | Codex | grouped | `chatgpt` |
-| ChatGPT Chat | `chatgpt-chat` | ChatGPT (`chatgpt`) | `chatgptChat` | all | ChatGPT Chat | grouped | `chatgpt` |
+| ChatGPT Agentic | `chatgpt-agentic` | ChatGPT (`chatgpt`) | `codex` | all | Codex | byNamingRules | `chatgpt` |
+| ChatGPT Chat | `chatgpt-chat` | ChatGPT (`chatgpt`) | `chatgptChat` | all | ChatGPT Chat | byNamingRules | `chatgpt` |
 
-**Harnesses made by OpenAI** (usage axis)
+**Harnesses filed under OpenAI** (usage axis)
 
-| Harness | id | Ledger classification | Ledger tool | Ledger default | Mark |
+| Harness | id | Ledger tool | Ledger SubProvider | Default for tool | Mark |
 | --- | --- | --- | --- | --- | --- |
-| Codex | `codex` | ChatGPT Agentic (`chatgpt-agentic`) | `codex` | yes | `codex` |
-| ChatGPT Work | `chatgptWork` | ChatGPT Agentic (`chatgpt-agentic`) | `codex` | no | `chatgpt` |
+| Codex | `codex` | `codex` | ChatGPT Agentic (`chatgpt-agentic`) | yes | `codex` |
+| ChatGPT Work | `chatgptWork` | `codex` | ChatGPT Agentic (`chatgpt-agentic`) | no | `chatgpt` |
 
 ## Anthropic
 
@@ -115,14 +135,14 @@ Mark: `anthropic`.
 
 | SubProvider (L2) | id | Product | Quota source | Buckets | Tool name | Grouping | Mark |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Claude | `claude` | *not applicable* | `claude` | all | Claude Code | grouped | `claude` |
+| Claude | `claude` | *not applicable* | `claude` | all | Claude Code | byNamingRules | `claude` |
 
-**Harnesses made by Anthropic** (usage axis)
+**Harnesses filed under Anthropic** (usage axis)
 
-| Harness | id | Ledger classification | Ledger tool | Ledger default | Mark |
+| Harness | id | Ledger tool | Ledger SubProvider | Default for tool | Mark |
 | --- | --- | --- | --- | --- | --- |
-| Claude Code | `claudeCode` | Claude (`claude`) | `claude` | yes | `claude` |
-| Claude Cowork | `claudeCowork` | Claude (`claude`) | `claude` | no | `claude` |
+| Claude Code | `claudeCode` | `claude` | Claude (`claude`) | yes | `claude` |
+| Claude Cowork | `claudeCowork` | `claude` | Claude (`claude`) | no | `claude` |
 
 ## Google AI
 
@@ -132,15 +152,15 @@ Mark: `google-ai`.
 
 | SubProvider (L2) | id | Product | Quota source | Buckets | Tool name | Grouping | Mark |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Gemini Web | `gemini-web` | *not applicable* | `gemini` | all | Gemini Web | grouped | `gemini` |
-| AntiGravity | `antigravity` | *not applicable* | `antigravity` | all | AntiGravity | grouped | `antigravity` |
+| Gemini Web | `gemini-web` | *not applicable* | `gemini` | all | Gemini Web | byNamingRules | `gemini` |
+| AntiGravity | `antigravity` | *not applicable* | `antigravity` | all | AntiGravity | byNamingRules | `antigravity` |
 
-**Harnesses made by Google AI** (usage axis)
+**Harnesses filed under Google AI** (usage axis)
 
-| Harness | id | Ledger classification | Ledger tool | Ledger default | Mark |
+| Harness | id | Ledger tool | Ledger SubProvider | Default for tool | Mark |
 | --- | --- | --- | --- | --- | --- |
-| Gemini CLI | `geminiCLI` | Gemini Web (`gemini-web`) | `gemini` | yes | `gemini` |
-| AntiGravity | `antigravity` | AntiGravity (`antigravity`) | `antigravity` | yes | `antigravity` |
+| Gemini CLI | `geminiCLI` | `gemini` | Gemini Web (`gemini-web`) | yes | `gemini` |
+| AntiGravity | `antigravity` | `antigravity` | AntiGravity (`antigravity`) | yes | `antigravity` |
 
 ## SpaceXAI
 
@@ -150,17 +170,17 @@ Mark: `spacexai`.
 
 | SubProvider (L2) | id | Product | Quota source | Buckets | Tool name | Grouping | Mark |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Grok | `grok` | *unknown* (Q7) | `grok` | all | Grok | grouped | `grok` |
-| Cursor | `cursor` | *unknown* (Q7) | `cursor` | all except `grok_bot_weekly` | Cursor | grouped | `cursor` |
+| Grok | `grok` | *unknown* (Q7) | `grok` | all | Grok | byNamingRules | `grok` |
+| Cursor | `cursor` | *unknown* (Q7) | `cursor` | all except `grok_bot_weekly` | Cursor | byNamingRules | `cursor` |
 | Grok Bot | `grok-bot` | *unknown* (Q7) | `cursor` | only `grok_bot_weekly` | *not applicable* | ungrouped | `grok-bot` |
 
-**Harnesses made by SpaceXAI** (usage axis)
+**Harnesses filed under SpaceXAI** (usage axis)
 
-| Harness | id | Ledger classification | Ledger tool | Ledger default | Mark |
+| Harness | id | Ledger tool | Ledger SubProvider | Default for tool | Mark |
 | --- | --- | --- | --- | --- | --- |
-| Grok Build | `grokBuild` | Grok (`grok`) | `grok` | yes | `grok` |
-| Cursor | `cursor` | Cursor (`cursor`) | `cursor` | yes | `cursor` |
-| Grok Bot | `grokBot` | Grok Bot (`grok-bot`) | `cursor` | no | `grok-bot` |
+| Grok Build | `grokBuild` | `grok` | Grok (`grok`) | yes | `grok` |
+| Cursor | `cursor` | `cursor` | Cursor (`cursor`) | yes | `cursor` |
+| Grok Bot | `grokBot` | `cursor` | Grok Bot (`grok-bot`) | no | `grok-bot` |
 
 ## Meta AI
 
@@ -170,15 +190,15 @@ Mark: `meta-ai`.
 
 | SubProvider (L2) | id | Product | Quota source | Buckets | Tool name | Grouping | Mark |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Muse Code | `muse-code` | *not applicable* | `muse` | all | Muse Code | grouped | `muse` |
-| Muse | `muse-agent` | *not applicable* | `museAgent` | all | Muse | grouped | `muse-agent` |
+| Muse Code | `muse-code` | *not applicable* | `muse` | all | Muse Code | byNamingRules | `muse` |
+| Muse | `muse-agent` | *not applicable* | `museAgent` | all | Muse | byNamingRules | `muse-agent` |
 
-**Harnesses made by Meta AI** (usage axis)
+**Harnesses filed under Meta AI** (usage axis)
 
-| Harness | id | Ledger classification | Ledger tool | Ledger default | Mark |
+| Harness | id | Ledger tool | Ledger SubProvider | Default for tool | Mark |
 | --- | --- | --- | --- | --- | --- |
-| Muse Code | `museCode` | Muse Code (`muse-code`) | `muse` | yes | `muse` |
-| Muse | `museAgent` | Muse (`muse-agent`) | `museAgent` | yes | `muse-agent` |
+| Muse Code | `museCode` | `muse` | Muse Code (`muse-code`) | yes | `muse` |
+| Muse | `museAgent` | `museAgent` | Muse (`muse-agent`) | yes | `muse-agent` |
 
 ## Cognition
 
@@ -188,13 +208,13 @@ Mark: `cognition`.
 
 | SubProvider (L2) | id | Product | Quota source | Buckets | Tool name | Grouping | Mark |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Devin | `devin` | *not applicable* | `devin` | all | Devin | grouped | `devin` |
+| Devin | `devin` | *not applicable* | `devin` | all | Devin | byNamingRules | `devin` |
 
-**Harnesses made by Cognition** (usage axis)
+**Harnesses filed under Cognition** (usage axis)
 
-| Harness | id | Ledger classification | Ledger tool | Ledger default | Mark |
+| Harness | id | Ledger tool | Ledger SubProvider | Default for tool | Mark |
 | --- | --- | --- | --- | --- | --- |
-| Devin | `devin` | Devin (`devin`) | `devin` | yes | `devin` |
+| Devin | `devin` | `devin` | Devin (`devin`) | yes | `devin` |
 
 ## Mistral AI
 
@@ -204,13 +224,13 @@ Mark: `mistral-ai`.
 
 | SubProvider (L2) | id | Product | Quota source | Buckets | Tool name | Grouping | Mark |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Mistral Vibe | `mistral-vibe` | *not applicable* | `mistralVibe` | all | Mistral Vibe | grouped | `mistral-vibe` |
+| Mistral Vibe | `mistral-vibe` | *not applicable* | `mistralVibe` | all | Mistral Vibe | byNamingRules | `mistral-vibe` |
 
-**Harnesses made by Mistral AI** (usage axis)
+**Harnesses filed under Mistral AI** (usage axis)
 
-| Harness | id | Ledger classification | Ledger tool | Ledger default | Mark |
+| Harness | id | Ledger tool | Ledger SubProvider | Default for tool | Mark |
 | --- | --- | --- | --- | --- | --- |
-| Mistral Vibe | `mistralVibe` | Mistral Vibe (`mistral-vibe`) | `mistralVibe` | yes | `mistral-vibe` |
+| Mistral Vibe | `mistralVibe` | `mistralVibe` | Mistral Vibe (`mistral-vibe`) | yes | `mistral-vibe` |
 
 ## Misc providers
 
@@ -223,19 +243,19 @@ last three columns are other names the code gives the same provider (`ToolType.d
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Alibaba | Bailian | `bailian` | *not applicable* | `alibaba` | Coding Plan | `alibaba` | Alibaba Bailian Coding Plan | Bailian | Alibaba |
 | Alibaba | Bailian | `bailian` | *not applicable* | `alibabaTokenPlan` | Token Plan | `alibaba` | Alibaba Bailian Token Plan | Bailian | Alibaba |
-| GitHub | Copilot | `copilot` | *not applicable* | `copilot` | GitHub Copilot | `copilot` | GitHub - Copilot | Copilot | GitHub |
+| GitHub | Copilot | `github-copilot` | *not applicable* | `copilot` | GitHub Copilot | `copilot` | GitHub - Copilot | Copilot | GitHub |
 | Zhipu | GLM | `glm` | *not applicable* | `zai` | GLM Coding Plan | `zai` | Zhipu GLM Coding Plan | Zhipu GLM | Z.ai |
 | MiniMax | MiniMax | `minimax` | *not applicable* | `minimax` | MiniMax Token Plan | `minimax` | MiniMax Token Plan | MiniMax | MiniMax |
 | Moonshot | Kimi | `kimi` | *not applicable* | `kimi` | Kimi Coding Plan | `kimi` | Kimi Coding Plan | Kimi | Moonshot |
 | Xiaomi | MiMo | `mimo` | *not applicable* | `mimo` | MiMo Token Plan | `mimo` | Xiaomi MiMo Token Plan | Xiaomi MiMo | Xiaomi |
-| iFlytek | Spark | `spark` | *not applicable* | `iflytek` | Spark Coding Plan | `iflytek` | iFlytek Spark Coding Plan | iFlytek Spark | iFlytek |
+| iFlytek | Spark | `iflytek-spark` | *not applicable* | `iflytek` | Spark Coding Plan | `iflytek` | iFlytek Spark Coding Plan | iFlytek Spark | iFlytek |
 | Tencent | Hunyuan | `hunyuan` | *not applicable* | `tencentHunyuan` | Hunyuan Coding Plan | `tencent-hunyuan` | Tencent Hunyuan Coding Plan | Tencent Hunyuan | Tencent Cloud |
 | Tencent | Hunyuan | `hunyuan` | *not applicable* | `tencentTokenPlan` | Hunyuan Token Plan | `tencent-hunyuan` | Tencent Hunyuan Token Plan | Tencent Hunyuan | Tencent Cloud |
 | ByteDance | Doubao | `doubao` | *not applicable* | `volcengine` | Doubao Coding Plan | `volcengine` | Volcengine Coding Plan | Volcengine | Volcengine |
 | ByteDance | Doubao | `doubao` | *not applicable* | `volcengineAgentPlan` | Doubao Agent Plan | `volcengine` | Volcengine Agent Plan | Volcengine | Volcengine |
 | Baidu | Qianfan | `qianfan` | *not applicable* | `baiduQianfan` | Qianfan Coding Plan | `baidu-qianfan` | Baidu Qianfan Coding Plan | Baidu Qianfan | Baidu Qianfan |
 | OpenCode | OpenCode Go | `opencode-go` | *not applicable* | `openCodeGo` | OpenCode Go | `opencode-go` | OpenCode Go | OpenCode Go | OpenCode |
-| Vercel | Token Pass | `token-pass` | *not applicable* | `vercelTokenPass` | Vercel Token Pass | `vercel` | Vercel Token Pass | Vercel Token Pass | Vercel |
+| Vercel | Token Pass | `vercel-token-pass` | *not applicable* | `vercelTokenPass` | Vercel Token Pass | `vercel` | Vercel Token Pass | Vercel Token Pass | Vercel |
 | Kilo | Kilo | `kilo` | *not applicable* | `kilo` | Kilo | `kilo` | Kilo | Kilo | Kilo |
 | Kiro | Kiro | `kiro` | *not applicable* | `kiro` | Kiro | `kiro` | Kiro | Kiro | Kiro |
 | Ollama | Ollama | `ollama` | *not applicable* | `ollama` | Ollama | `ollama` | Ollama | Ollama | Ollama |
@@ -244,16 +264,16 @@ last three columns are other names the code gives the same provider (`ToolType.d
 
 ## Harnesses with no tracked quota
 
-Ledger tool `noQuotaHarness`: no ledger classification, and each request is priced from its model
-label (`<provider>/<model>` or a bare model id). Sharing a company with a SubProvider gives a
-harness no relation to it (Q12).
+Ledger tool `noQuotaHarness`, no SubProvider: each request is priced from its model label
+(`<provider>/<model>` or a bare model id) where a table knows the model. Being filed under the
+same company as a SubProvider gives a harness no relation to it (Q12).
 
-| Harness | id | Maker | Ledger classification | Ledger tool | Ledger default | Mark |
+| Harness | id | Company | Ledger tool | Ledger SubProvider | Default for tool | Mark |
 | --- | --- | --- | --- | --- | --- | --- |
-| DeepSeek Harness | `deepSeekHarness` | DeepSeek | no tracked quota | `noQuotaHarness` | no | *unknown* (Q12) |
-| OpenCode | `openCode` | OpenCode | no tracked quota | `noQuotaHarness` | no | `opencode-go` (borrowed, Q12) |
-| WorkBuddy | `workBuddy` | Tencent | no tracked quota | `noQuotaHarness` | no | *unknown* |
-| CodeBuddy Code | `codeBuddy` | Tencent | no tracked quota | `noQuotaHarness` | no | *unknown* |
+| DeepSeek Harness | `deepSeekHarness` | DeepSeek | `noQuotaHarness` | no tracked quota | no | *unknown* (Q12) |
+| OpenCode | `openCode` | OpenCode | `noQuotaHarness` | no tracked quota | no | `opencode-go` (borrowed, Q12) |
+| WorkBuddy | `workBuddy` | Tencent | `noQuotaHarness` | no tracked quota | no | *unknown* |
+| CodeBuddy Code | `codeBuddy` | Tencent | `noQuotaHarness` | no tracked quota | no | *unknown* |
 
 ## Shared quota pools
 
@@ -265,11 +285,20 @@ Whether the X Subscription is also a product or SubProvider is Q7.
 
 ## Price families
 
-Which price table a model id falls under. A harness's ledger rows are repriced from the family
-whose *prices rows of* tool is its ledger tool; a harness with no tracked quota is priced per request
-from its model label through the prefixes and aliases below. Who built a model is not recorded.
+The price tables. A harness's ledger rows are priced from the family whose *pricing tool* is its
+ledger tool. A harness with no tracked quota is priced per request from its model label, and the
+two no-quota columns say only which table that label is **tried** against
+(`CostUsagePricing.noQuotaPriceCandidate`): the label is trimmed and lowercased; a leading
+`<provider>/` that is an alias selects its table, ahead of any model-id prefix (`openai/claude-x`
+is tried in Codex's table);
+a provider listed below as unpriced stops there; any other leading component (a gateway such as
+`openrouter`, a proxy) is peeled off, at most four hops; a bare model id selects by a plain prefix
+test, so `gpt-oss-…` is tried in Codex's table and `grok-bot-…` in Grok's, while `o1-…` and
+`cursor-…` select none. The model id is then normalised and looked up, and may still have no
+price. These lists are not a complete model-to-table mapping (the LiteLLM import classifies keys
+by its own rules, Q15), and who built a model is not recorded.
 
-| Price family | Prices rows of | Model-id prefixes | Provider aliases | Model maker |
+| Price family | Pricing tool | No-quota model-id prefixes | No-quota provider aliases | Model maker |
 | --- | --- | --- | --- | --- |
 | `codex` | `codex` (ChatGPT Agentic) | `gpt`, `o3`, `o4`, `codex` | `openai` | *unknown* (Q15) |
 | `claude` | `claude` (Claude) | `claude` | `anthropic`, `claude` | *unknown* (Q15) |
@@ -280,7 +309,7 @@ from its model label through the prefixes and aliases below. Who built a model i
 | `mistral` | `mistralVibe` (Mistral Vibe) | `mistral`, `devstral`, `codestral`, `magistral`, `ministral` | `mistral`, `mistralai` | *unknown* (Q15) |
 | `cognition` | `devin` (Devin) | *not applicable* | *not applicable* | *unknown* (Q15) |
 
-A label naming one of these providers stays unpriced rather than borrowing another table's rates: `deepseek`, `minimax`, `moonshot`, `moonshotai`, `kimi`, `zhipu`, `zhipuai`, `zai`, `z-ai`, `qwen`, `alibaba`, `dashscope`, `bailian`, `xiaomi`, `mimo`, `tencent`, `hunyuan`, `volcengine`, `doubao`, `bytedance`, `baidu`, `qianfan`, `iflytek`.
+A no-quota label naming one of these providers stays unpriced rather than borrowing another table's rates: `deepseek`, `minimax`, `moonshot`, `moonshotai`, `kimi`, `zhipu`, `zhipuai`, `zai`, `z-ai`, `qwen`, `alibaba`, `dashscope`, `bailian`, `xiaomi`, `mimo`, `tencent`, `hunyuan`, `volcengine`, `doubao`, `bytedance`, `baidu`, `qianfan`, `iflytek`.
 
 AntiGravity's and Devin's tables are reached only through their own rows. A request Devin ran on
 another family's model is priced from that family's table at scan time
@@ -357,10 +386,11 @@ The Codex harness wears `codex` (`ProviderIcon-codex-session`), but the Skills p
 
 **Q4. Company spellings.** Status: *conflicting*.
 
-The quota axis says SpaceXAI and Google AI; the price tables call themselves "xAI Grok" and "Google Gemini" in the bundled `pricing.json` but "xAI" and "Google" in the importers' defaults (so the catalogue records no table label); agent-session-kit's `Harness.swift` doc table says xAI for Grok Build and Grok Bot, Anysphere for Cursor and Anomaly for OpenCode.
+The quota axis says SpaceXAI and Google AI; the price tables call themselves "xAI Grok" and "Google Gemini" in the bundled `pricing.json` but "xAI" and "Google" in the importers' defaults (so the catalogue records no table label); agent-session-kit's `Harness.swift` doc table names makers — xAI for Grok Build and Grok Bot, Anysphere for Cursor, Anomaly for OpenCode. The catalogue records no maker: a harness's `companyID` is the company Vibe Bar files it under for display (SpaceXAI for Cursor, OpenCode for OpenCode), which the code does state.
 
 - Use the quota-axis spelling everywhere and change the kit's doc table and the price-table labels.
 - Add a legal-entity field beside the display name.
+- Add a separate, optional maker relation for harnesses once the code can state it.
 
 **Q5. Cursor and Bugbot.** Status: *conflicting*.
 
@@ -370,12 +400,12 @@ Cursor is its own SpaceXAI SubProvider and its own harness. The Bugbot share lab
 - Bugbot's mark: Cursor's, Grok's, or a new one.
 - The Cursor harness: keep it separate, or fold it into Grok Build.
 
-**Q6. Does Grok Bot have usage?** Status: *conflicting*.
+**Q6. Grok Bot's usage.** Status: *unknown*.
 
-The naming spec says Grok Bot never carries a model, tokens or cost, but Cursor dashboard events with `clientType` "grok-bot" are stamped harness `grokBot` (`CursorCostUsageFetcher`), whose ledger classification is Grok Bot on Cursor's ledger tool.
+Grok Bot's local cache gives sessions only, with no model, tokens or cost. Cursor's dashboard ledger does carry its requests: an event whose `clientType` is "grok-bot", or whose model name starts with "grok-bot", is stamped harness `grokBot` (`CursorCostUsageFetcher.isGrokBot`) and stored on Cursor's ledger tool with the dashboard's model, tokens and cost — Grok Bot's ledger classification. The naming spec (`vibebar://naming-spec`) says the same. What is open is whether that attribution should stay.
 
-- (a) Record "no local usage, dashboard usage only".
-- (b) Stop attributing those events to Grok Bot.
+- (a) Keep it: local sessions without usage, dashboard usage under Grok Bot (today).
+- (b) Stop attributing those events to Grok Bot and leave them under Cursor.
 
 **Q7. What is the X Subscription?** Status: *unknown*.
 
@@ -396,7 +426,7 @@ The SubProvider and its tool name are both "Grok", the harness is "Grok Build", 
 The catalogue records Gemini Web because `Harness.quotaTool` files Gemini CLI's rows under `gemini`, while the naming spec says Gemini Web has no local usage.
 
 - (a) Keep it.
-- (b) Gemini CLI has no tracked quota (maker Google AI only).
+- (b) Gemini CLI has no tracked quota (filed under Google AI only).
 
 **Q10. Claude's SubProviders and groups.** Status: *unknown*.
 
@@ -414,7 +444,7 @@ Codex's share labels (Desktop app, CLI, Exec, IDE extensions, Web, Mobile, ChatG
 
 **Q12. Harnesses with no tracked quota.** Status: *unknown*.
 
-OpenCode only borrows OpenCode Go's mark; WorkBuddy and CodeBuddy Code only share Tencent as maker; DeepSeek has no ToolType and no mark. The catalogue records a maker and no ledger classification for each.
+OpenCode only borrows OpenCode Go's mark; WorkBuddy and CodeBuddy Code are only filed under Tencent; DeepSeek has no ToolType and no mark. The catalogue records a company and the ledger tool `noQuotaHarness`, with no SubProvider, for each.
 
 - For each: "same company, no billing relation" (today), or a relation to a named SubProvider.
 - Give DeepSeek a company mark, or keep the harness placeholder.
@@ -435,10 +465,10 @@ Copilot, Kiro, Warp and Kilo are agents or IDEs with no harness in agent-session
 
 **Q15. Model-id prefixes and model makers.** Status: *conflicting*.
 
-The no-quota path assigns `gpt`/`o3`/`o4`/`codex` and the Mistral family names; the LiteLLM import classifies only `gpt-`, `claude-`, `gemini-`, `grok-` and `xai/`, `meta/`, `cognition/`, `mistral/`. `o1`, `gpt-oss`, `cursor-*` and `grok-bot*` belong to no family. The catalogue records which table a model id falls under, not who built the model, and the unpriced providers name no company.
+Two paths pick a table from a model id, by different rules. The no-quota path (`CostUsagePricing.noQuotaPriceCandidate`) uses the catalogue's prefixes as a plain prefix test — `gpt`, `o3`, `o4`, `codex`, `claude`, `gemini`, `grok` and the Mistral names — so `gpt-oss-120b` is tried in Codex's table and `grok-bot-…` in Grok's, while `o1-…` and `cursor-…` select none; a selected table may still have no row for the id. The LiteLLM import classifies keys by its own rules: bare `gpt-`, `claude-`, `gemini-`, `grok-`, and the prefixed `xai/grok-`, `meta/muse-`, `cognition/` and `mistral/`. The catalogue records only the no-quota candidate lists, not who built a model, and the unpriced providers name no company.
 
 - One prefix list per family, read by both paths, plus a model-maker relation with a priced / unpriced flag.
-- Keep the two paths separate and the model layer as price families only.
+- Keep the two paths separate and the model layer as price families only (today).
 
 **Q16. Price-table labels.** Status: *unknown*.
 

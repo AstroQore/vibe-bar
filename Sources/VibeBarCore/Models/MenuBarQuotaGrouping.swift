@@ -122,7 +122,8 @@ public extension MenuBarFieldCatalog {
     }
 
     /// The L3 group a field belongs to on the quota axis, or nil for a bucket
-    /// that sits directly under its SubProvider (Grok Bot's single Weekly).
+    /// that sits directly under its SubProvider (Grok Bot's single Weekly,
+    /// whose resolved grouping is `ungrouped`).
     /// Shared by the settings tree, every mini layout, and the menu bar's
     /// group merge, so a bucket is grouped identically wherever it appears.
     ///
@@ -130,8 +131,12 @@ public extension MenuBarFieldCatalog {
     /// the `<tool>.all-models` catch-all, which is why merging them yields one
     /// `Claude 5%/100%` piece rather than two.
     static func namingGroupKey(for option: MenuBarFieldOption) -> String? {
+        // A bucket the catalogue resolves to an `ungrouped` SubProvider (Grok
+        // Bot's on Cursor) has no L3 group at all.
+        if ProviderCatalog.quotaGrouping(tool: option.tool, bucketID: option.bucketId) == .ungrouped {
+            return nil
+        }
         if option.tool == .cursor {
-            if option.bucketId == "grok_bot_weekly" { return nil }
             return quotaGroupKey(tool: .cursor, bucketId: option.bucketId)
         }
         if isBranchStyleField(option) {

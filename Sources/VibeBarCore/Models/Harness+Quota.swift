@@ -67,7 +67,7 @@ extension Harness {
     }
 
     /// L1 company name, e.g. "OpenAI" / "Google AI". A harness without a quota
-    /// still names its maker, spelled the way `ProviderHierarchyCatalog`
+    /// still names the company it is filed under, spelled the way `ProviderHierarchyCatalog`
     /// spells the same company where it has a quota entry (Tencent, OpenCode).
     public var companyName: String {
         if let company { return company.vendorName }

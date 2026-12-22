@@ -18,10 +18,32 @@ import Foundation
 /// still Core's, so the reader can see where they drift.
 public enum ProviderCatalogDocument {
     public static let schema = "provider-catalog-v1"
-    /// Semantic version of the file's structure. A new optional field or a
-    /// new entity is a minor bump; removing or retyping a field, changing
-    /// what one means, or reusing an id is a new schema (`provider-catalog-v2`).
+    /// Semantic version of the file's **structure**, not of its data.
+    ///
+    /// - Adding an entity (a company, a harness, a mark …) or a confirmed
+    ///   relation is a data change: the version does not move.
+    /// - Adding an optional field or a new entity kind is a structural minor
+    ///   bump (`1.1.0`).
+    /// - Removing a field, changing what a field means, or reusing an id is
+    ///   breaking: a new schema (`provider-catalog-v2`).
+    ///
+    /// Consumers ignore optional fields they do not know and keep, or safely
+    /// skip, ids they do not know. A consumer identifies the data it built
+    /// against by the contract file's SHA-256 or the source revision it was
+    /// generated from — there is deliberately no hand-maintained revision
+    /// counter.
     public static let schemaVersion = "1.0.0"
+
+    /// The evolution rules above, as the contract's note and the document
+    /// state them.
+    static let evolutionRules = """
+        Evolution: adding an entity or a confirmed relation is a data change and leaves schemaVersion \
+        alone; adding an optional field or an entity kind is a structural minor bump; removing a field, \
+        changing a field's meaning or reusing an id is breaking and needs a new schema. Consumers must \
+        ignore optional fields they do not know and keep or safely skip ids they do not know. A consumer \
+        identifies the data it built against by this file's SHA-256 or the source revision it was \
+        generated from; there is no hand-maintained revision counter.
+        """
 
     // MARK: - JSON
 
@@ -63,17 +85,29 @@ public enum ProviderCatalogDocument {
                 conflicting. Identifiers: `tool` is a ToolType raw value and bucket ids are the adapters' \
                 own (storage and sync contracts, as they are); harness ids are the session library's Harness \
                 raw values and price-family ids PricingProviderFamily raw values, verbatim; every other id \
-                is lowercase ASCII with hyphens, chosen once, never derived from a display name, never \
-                encoding its parent, never renamed or reused. A quota reading (tool, bucket) resolves to the \
-                SubProvider whose `only` selector names the bucket, else to the tool's single whole-tool \
-                source (`all` / `allExcept`); a null bucket resolves to the whole-tool source. \
-                `ledgerClassification` is where the ledger files a harness's usage rows (one tool per row), \
-                not proof of what a request was billed to; one usage event is never counted against more \
-                than one SubProvider. Price families say which table a model id falls under, not who built \
-                the model. A pool here is a name and a mark only: which accounts form it is decided at \
-                runtime by the publishing Mac. Marks are named, not drawn: `resourceName` is the asset name \
-                without extension, and markAssets lists the SHA-256 of each file under \
-                Resources/ProviderIcons so a client can tell whether its copy matches.
+                is lowercase ASCII with hyphens, chosen once and never derived from a display name. An id \
+                names the thing, never a hierarchy that could move (a company's name may be part of a \
+                product's recognisable name); a published id is never renamed or reused, and a later \
+                arrival disambiguates itself. A company is the subject Vibe Bar shows a provider or files a \
+                harness under, for display: a harness's `companyID` is not a claim about who made it. \
+                `quotaPlacement` (dedicated / misc / none) and `quotaRepresentativeTool` describe the \
+                reference client's layout, not an obligation on other clients. A quota reading (tool, \
+                bucket) resolves to the SubProvider whose `only` selector names the bucket, else to the \
+                tool's single whole-tool source (`all` / `allExcept`); a null bucket resolves to the \
+                whole-tool source. `grouping` is `byNamingRules` (each bucket goes through \
+                quota-naming-v1.json's L3 rules, which may give it no group) or `ungrouped` (no L3 group). \
+                `ledgerClassification` is where the ledger files a harness's usage rows: `tool` is the one \
+                ledger tool per row, `subProviderID` the SubProvider it is filed under (absent exactly for \
+                noQuotaHarness), and `defaultForTool` marks the at most one harness a row of that tool \
+                falls back to; it is not proof of what a request was billed to, and one usage event is \
+                never counted against more than one SubProvider. A price family's \
+                `noQuotaModelIDPrefixes` and `noQuotaProviderAliases` say only which table a no-quota \
+                harness's model label is tried against: not that the model has a price there, not who built \
+                it, and not the complete pricing algorithm. A pool here is a name and a mark only: which \
+                accounts form it is decided at runtime by the publishing Mac. Marks are named, not drawn: \
+                `resourceName` is the asset name without extension, and markAssets lists the SHA-256 of \
+                each file under Resources/ProviderIcons so a client can tell whether its copy matches. \
+                \(ProviderCatalogDocument.evolutionRules)
                 """,
                 companies: ProviderCatalog.companies.map(CompanyRow.init),
                 products: ProviderCatalog.products.map(ProductRow.init),
@@ -100,15 +134,15 @@ public enum ProviderCatalogDocument {
     struct CompanyRow: Encodable {
         let id: String
         let name: String
-        let tier: String
-        let representativeTool: String?
+        let quotaPlacement: String
+        let quotaRepresentativeTool: String?
         let markID: String?
 
         init(_ company: ProviderCompany) {
             id = company.id.rawValue
             name = company.name
-            tier = company.tier.rawValue
-            representativeTool = company.representativeTool?.rawValue
+            quotaPlacement = company.quotaPlacement.rawValue
+            quotaRepresentativeTool = company.quotaRepresentativeTool?.rawValue
             markID = company.markID?.rawValue
         }
     }
@@ -175,40 +209,42 @@ public enum ProviderCatalogDocument {
     struct LedgerClassificationRow: Encodable {
         let tool: String
         let subProviderID: String?
+        let defaultForTool: Bool
+
+        init(_ classification: LedgerClassification) {
+            tool = classification.tool.rawValue
+            subProviderID = classification.subProviderID?.rawValue
+            defaultForTool = classification.defaultForTool
+        }
     }
 
     struct HarnessRow: Encodable {
         let id: String
         let name: String
-        let makerID: String
+        let companyID: String
         let ledgerClassification: LedgerClassificationRow
-        let ledgerDefault: Bool
         let markID: String?
 
         init(_ harness: UsageHarness) {
             id = harness.id.rawValue
             name = harness.displayName
-            makerID = harness.makerID.rawValue
-            ledgerClassification = LedgerClassificationRow(
-                tool: harness.ledgerTool.rawValue,
-                subProviderID: harness.ledgerClassification?.rawValue
-            )
-            ledgerDefault = harness.isLedgerDefault
+            companyID = harness.companyID.rawValue
+            ledgerClassification = LedgerClassificationRow(harness.ledgerClassification)
             markID = harness.markID?.rawValue
         }
     }
 
     struct PriceFamilyRow: Encodable {
         let id: String
-        let pricesTool: String
-        let modelIDPrefixes: [String]
-        let providerAliases: [String]
+        let pricingTool: String
+        let noQuotaModelIDPrefixes: [String]
+        let noQuotaProviderAliases: [String]
 
         init(_ family: PriceFamily) {
             id = family.id.rawValue
-            pricesTool = family.pricesTool.rawValue
-            modelIDPrefixes = family.modelIDPrefixes
-            providerAliases = family.providerAliases
+            pricingTool = family.pricingTool.rawValue
+            noQuotaModelIDPrefixes = family.noQuotaModelIDPrefixes
+            noQuotaProviderAliases = family.noQuotaProviderAliases
         }
     }
 
@@ -279,15 +315,17 @@ public enum ProviderCatalogDocument {
         line("  of one or more adapters (`ToolType`). A reading `(tool, bucket)` resolves to the SubProvider")
         line("  whose `only` selector names the bucket, else to the tool's whole-tool source.")
         line("- **Harnesses** are the usage axis: the CLI or app that produced a session. A harness has a")
-        line("  *maker* (a company) and a *ledger classification*: the SubProvider whose ledger tool its usage")
-        line("  rows are filed under. That is a storage classification, not proof of what a request was billed")
-        line("  to, and one usage event is never counted against more than one SubProvider. The catalogue")
-        line("  records no billing relation; Gemini CLI (Q9), Grok Bot (Q6) and Claude Cowork (Q10) are where")
-        line("  the code's other statements make that visible.")
+        line("  *company* — the one Vibe Bar files it under for display, the same meaning a company has")
+        line("  everywhere, not a claim about who made it (Q4) — and a *ledger classification*: the ledger tool")
+        line("  its usage rows are stored under and the SubProvider that tool is filed under. That is a storage")
+        line("  classification, not proof of what a request was billed to, and one usage event is never counted")
+        line("  against more than one SubProvider. The catalogue records no billing relation; Gemini CLI (Q9),")
+        line("  Grok Bot (Q6) and Claude Cowork (Q10) are where the code's other statements make that visible.")
         line("- A **product** is a brand the code states above several SubProviders — today only ChatGPT. It")
         line("  groups SubProviders; it does not replace them in quota lists.")
-        line("- **Price families** say which price table a model id falls under. They are not a statement of who")
-        line("  built a model.")
+        line("- **Price families** are price tables. Their no-quota prefixes and aliases say only which table a")
+        line("  no-quota harness's model label is *tried* against — not that the model has a price there, not")
+        line("  who built it, and not the complete pricing algorithm.")
         line("- A **shared pool** here is a name and a mark only. Which accounts form a pool is decided at")
         line("  runtime by the publishing Mac (`SyncQuotaSharedPool`), never derived from a shared company.")
         line("- **Marks** are named by a stable id; the asset file (`Resources/ProviderIcons/<resource>.svg`) is")
@@ -308,27 +346,45 @@ public enum ProviderCatalogDocument {
         line("  as they are. Harness ids are the session library's `Harness` raw values and price-family ids")
         line("  `PricingProviderFamily` raw values, verbatim, because ledger rows and pricing overrides store them.")
         line("- Every other id (company, product, SubProvider, mark, pool) is lowercase ASCII words joined by")
-        line("  single hyphens, chosen once: never computed from a display name and never encoding its parent.")
+        line("  single hyphens, chosen once and never computed from a display name.")
+        line("- An id names the thing, not where it sits: it never encodes a hierarchy that could move. A")
+        line("  company's name may still be part of a product's recognisable name (`github-copilot`,")
+        line("  `iflytek-spark`, `vercel-token-pass`).")
         line("- A published id is never renamed or reused. Renaming changes a display name only; moving an")
-        line("  entity changes its reference (`companyID`, `productID`), not its id.")
+        line("  entity changes its reference (`companyID`, `productID`), not its id. A later entity whose natural")
+        line("  name collides with a published id disambiguates itself.")
         line("- Each kind has its own identifier type in Swift (`CompanyID`, `ProductID`, `SubProviderID`,")
         line("  `HarnessID`, `PriceFamilyID`, `BrandMarkID`, `PoolID`), and every lookup names its dimension.")
+        line()
+        line("## Evolution")
+        line()
+        line("- Adding an entity (a company, a harness, a mark …) or a confirmed relation is a data change:")
+        line("  `schemaVersion` does not move.")
+        line("- Adding an optional field or a new entity kind is a structural minor change (`1.1.0`).")
+        line("- Removing a field, changing what a field means, or reusing an id is breaking: a new schema")
+        line("  (`provider-catalog-v2`).")
+        line("- Consumers ignore optional fields they do not know, and keep or safely skip ids they do not know.")
+        line("- A consumer identifies the data it built against by the contract file's SHA-256 or the source")
+        line("  revision it was generated from. There is no hand-maintained revision counter.")
 
         line()
         line("## Companies")
         line()
-        line("A company is the subject Vibe Bar shows a provider under: a display identity, not a legal entity.")
+        line("A company is the subject Vibe Bar shows a provider — or files a harness — under: a display")
+        line("identity, not a legal entity and not a statement of who made anything. *Quota placement* and the")
+        line("*quota representative tool* are where the reference client (this Mac app) puts the company's")
+        line("quota; another client may lay companies out however its surfaces need.")
         line()
-        line("| Company | id | Tier | Representative tool | Mark |")
+        line("| Company | id | Quota placement | Quota representative tool | Mark |")
         line("| --- | --- | --- | --- | --- |")
         for company in ProviderCatalog.companies {
-            let representative = company.representativeTool.map { "`\($0.rawValue)`" }
+            let representative = company.quotaRepresentativeTool.map { "`\($0.rawValue)`" }
                 ?? missing(.notApplicable)
-            line("| \(company.name) | `\(company.id.rawValue)` | \(tierText(company.tier)) | \(representative) | "
-                + "\(companyMarkCell(company)) |")
+            line("| \(company.name) | `\(company.id.rawValue)` | \(placementText(company.quotaPlacement)) | "
+                + "\(representative) | \(companyMarkCell(company)) |")
         }
 
-        for company in ProviderCatalog.companies where company.tier == .core {
+        for company in ProviderCatalog.companies where company.quotaPlacement == .dedicated {
             line()
             line("## \(company.name)")
             line()
@@ -357,10 +413,10 @@ public enum ProviderCatalogDocument {
                         + "\(source.grouping.rawValue) | `\(subProvider.markID.rawValue)` |")
                 }
             }
-            let harnesses = ProviderCatalog.harnesses(madeBy: company.id)
+            let harnesses = ProviderCatalog.harnesses(ofCompany: company.id)
             if !harnesses.isEmpty {
                 line()
-                line("**Harnesses made by \(company.name)** (usage axis)")
+                line("**Harnesses filed under \(company.name)** (usage axis)")
                 line()
                 harnessTable(harnesses, into: &out)
             }
@@ -376,7 +432,7 @@ public enum ProviderCatalogDocument {
         line()
         line("| Company | SubProvider (L2) | id | Product | Quota source | Tool name | Mark | Long name | Menu title | Status-page name |")
         line("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
-        for company in ProviderCatalog.companies where company.tier == .misc {
+        for company in ProviderCatalog.companies where company.quotaPlacement == .misc {
             for subProvider in ProviderCatalog.subProviders(ofCompany: company.id) {
                 for source in subProvider.quotaSources {
                     let tool = source.tool
@@ -391,11 +447,11 @@ public enum ProviderCatalogDocument {
         line()
         line("## Harnesses with no tracked quota")
         line()
-        line("Ledger tool `noQuotaHarness`: no ledger classification, and each request is priced from its model")
-        line("label (`<provider>/<model>` or a bare model id). Sharing a company with a SubProvider gives a")
-        line("harness no relation to it (Q12).")
+        line("Ledger tool `noQuotaHarness`, no SubProvider: each request is priced from its model label")
+        line("(`<provider>/<model>` or a bare model id) where a table knows the model. Being filed under the")
+        line("same company as a SubProvider gives a harness no relation to it (Q12).")
         line()
-        harnessTable(ProviderCatalog.harnesses.filter { $0.ledgerClassification == nil }, showMaker: true, into: &out)
+        harnessTable(ProviderCatalog.harnesses.filter { $0.ledgerClassification.subProviderID == nil }, showCompany: true, into: &out)
 
         line()
         line("## Shared quota pools")
@@ -412,20 +468,29 @@ public enum ProviderCatalogDocument {
         line()
         line("## Price families")
         line()
-        line("Which price table a model id falls under. A harness's ledger rows are repriced from the family")
-        line("whose *prices rows of* tool is its ledger tool; a harness with no tracked quota is priced per request")
-        line("from its model label through the prefixes and aliases below. Who built a model is not recorded.")
+        line("The price tables. A harness's ledger rows are priced from the family whose *pricing tool* is its")
+        line("ledger tool. A harness with no tracked quota is priced per request from its model label, and the")
+        line("two no-quota columns say only which table that label is **tried** against")
+        line("(`CostUsagePricing.noQuotaPriceCandidate`): the label is trimmed and lowercased; a leading")
+        line("`<provider>/` that is an alias selects its table, ahead of any model-id prefix (`openai/claude-x`")
+        line("is tried in Codex's table);")
+        line("a provider listed below as unpriced stops there; any other leading component (a gateway such as")
+        line("`openrouter`, a proxy) is peeled off, at most four hops; a bare model id selects by a plain prefix")
+        line("test, so `gpt-oss-…` is tried in Codex's table and `grok-bot-…` in Grok's, while `o1-…` and")
+        line("`cursor-…` select none. The model id is then normalised and looked up, and may still have no")
+        line("price. These lists are not a complete model-to-table mapping (the LiteLLM import classifies keys")
+        line("by its own rules, Q15), and who built a model is not recorded.")
         line()
-        line("| Price family | Prices rows of | Model-id prefixes | Provider aliases | Model maker |")
+        line("| Price family | Pricing tool | No-quota model-id prefixes | No-quota provider aliases | Model maker |")
         line("| --- | --- | --- | --- | --- |")
         for family in ProviderCatalog.priceFamilies {
-            line("| `\(family.id.rawValue)` | `\(family.pricesTool.rawValue)` (\(familyToolName(family))) | "
-                + "\(labelCell(family.modelIDPrefixes, family)) | \(labelCell(family.providerAliases, family)) | "
-                + "\(missing(.unknown, question: 15)) |")
+            line("| `\(family.id.rawValue)` | `\(family.pricingTool.rawValue)` (\(familyToolName(family))) | "
+                + "\(labelCell(family.noQuotaModelIDPrefixes, family)) | "
+                + "\(labelCell(family.noQuotaProviderAliases, family)) | \(missing(.unknown, question: 15)) |")
         }
         line()
-        line("A label naming one of these providers stays unpriced rather than borrowing another table's rates: "
-            + ProviderCatalog.unpricedModelProviders.map { "`\($0)`" }.joined(separator: ", ") + ".")
+        line("A no-quota label naming one of these providers stays unpriced rather than borrowing another "
+            + "table's rates: " + ProviderCatalog.unpricedModelProviders.map { "`\($0)`" }.joined(separator: ", ") + ".")
         line()
         line("AntiGravity's and Devin's tables are reached only through their own rows. A request Devin ran on")
         line("another family's model is priced from that family's table at scan time")
@@ -463,11 +528,11 @@ public enum ProviderCatalogDocument {
 
     // MARK: Cells
 
-    private static func tierText(_ tier: ProviderCompany.Tier) -> String {
-        switch tier {
-        case .core: return "core"
+    private static func placementText(_ placement: ProviderCompany.QuotaPlacement) -> String {
+        switch placement {
+        case .dedicated: return "dedicated"
         case .misc: return "misc"
-        case .usageOnly: return "harness maker only"
+        case .noQuota: return "none (harnesses only)"
         }
     }
 
@@ -477,7 +542,7 @@ public enum ProviderCatalogDocument {
         }
         // A usage-only company is drawn on no surface yet; whether it gets a
         // mark is open. A misc company is never drawn as a company.
-        return company.tier == .usageOnly ? missing(.unknown, question: 12) : missing(.notApplicable)
+        return company.quotaPlacement == .noQuota ? missing(.unknown, question: 12) : missing(.notApplicable)
     }
 
     private static func companyMarkLine(_ company: ProviderCompany) -> String {
@@ -501,23 +566,24 @@ public enum ProviderCatalogDocument {
         source.toolName ?? missing(.notApplicable)
     }
 
-    private static func harnessTable(_ harnesses: [UsageHarness], showMaker: Bool = false, into out: inout [String]) {
-        if showMaker {
-            out.append("| Harness | id | Maker | Ledger classification | Ledger tool | Ledger default | Mark |")
+    private static func harnessTable(_ harnesses: [UsageHarness], showCompany: Bool = false, into out: inout [String]) {
+        if showCompany {
+            out.append("| Harness | id | Company | Ledger tool | Ledger SubProvider | Default for tool | Mark |")
             out.append("| --- | --- | --- | --- | --- | --- | --- |")
         } else {
-            out.append("| Harness | id | Ledger classification | Ledger tool | Ledger default | Mark |")
+            out.append("| Harness | id | Ledger tool | Ledger SubProvider | Default for tool | Mark |")
             out.append("| --- | --- | --- | --- | --- | --- |")
         }
         for harness in harnesses {
+            let classification = harness.ledgerClassification
             let ledger = harness.ledgerSubProvider.map { "\($0.name) (`\($0.id.rawValue)`)" } ?? "no tracked quota"
-            let maker = ProviderCatalog.company(harness.makerID)?.name ?? harness.makerID.rawValue
+            let company = ProviderCatalog.company(harness.companyID)?.name ?? harness.companyID.rawValue
             var cells = ["\(harness.displayName)", "`\(harness.id.rawValue)`"]
-            if showMaker { cells.append(maker) }
+            if showCompany { cells.append(company) }
             cells += [
+                "`\(classification.tool.rawValue)`",
                 ledger,
-                "`\(harness.ledgerTool.rawValue)`",
-                harness.isLedgerDefault ? "yes" : "no",
+                classification.defaultForTool ? "yes" : "no",
                 harnessMarkCell(harness),
             ]
             out.append("| " + cells.joined(separator: " | ") + " |")
@@ -526,19 +592,19 @@ public enum ProviderCatalogDocument {
 
     private static func harnessMarkCell(_ harness: UsageHarness) -> String {
         if let markID = harness.markID {
-            let borrowed = harness.brandTool != nil && harness.ledgerClassification == nil
+            let borrowed = harness.brandTool != nil && harness.ledgerClassification.subProviderID == nil
             return "`\(markID.rawValue)`" + (borrowed ? " (borrowed, Q12)" : "")
         }
         // No asset in this build; DeepSeek's is part of Q12.
-        return harness.makerID == .deepSeek ? missing(.unknown, question: 12) : missing(.unknown)
+        return harness.companyID == .deepSeek ? missing(.unknown, question: 12) : missing(.unknown)
     }
 
     private static func familyToolName(_ family: PriceFamily) -> String {
-        ProviderCatalog.quotaIdentity(tool: family.pricesTool, bucketID: nil)?.subProviderName ?? family.id.rawValue
+        ProviderCatalog.quotaIdentity(tool: family.pricingTool, bucketID: nil)?.subProviderName ?? family.id.rawValue
     }
 
     private static func labelCell(_ items: [String], _ family: PriceFamily) -> String {
-        guard family.isReachableByModelLabel else { return missing(.notApplicable) }
+        guard family.isNoQuotaLabelCandidate else { return missing(.notApplicable) }
         return items.isEmpty ? "none" : items.map { "`\($0)`" }.joined(separator: ", ")
     }
 
@@ -606,10 +672,11 @@ public enum ProviderCatalogDocument {
         OpenQuestion(
             title: "Company spellings.",
             status: .conflicting,
-            state: "The quota axis says SpaceXAI and Google AI; the price tables call themselves \"xAI Grok\" and \"Google Gemini\" in the bundled `pricing.json` but \"xAI\" and \"Google\" in the importers' defaults (so the catalogue records no table label); agent-session-kit's `Harness.swift` doc table says xAI for Grok Build and Grok Bot, Anysphere for Cursor and Anomaly for OpenCode.",
+            state: "The quota axis says SpaceXAI and Google AI; the price tables call themselves \"xAI Grok\" and \"Google Gemini\" in the bundled `pricing.json` but \"xAI\" and \"Google\" in the importers' defaults (so the catalogue records no table label); agent-session-kit's `Harness.swift` doc table names makers — xAI for Grok Build and Grok Bot, Anysphere for Cursor, Anomaly for OpenCode. The catalogue records no maker: a harness's `companyID` is the company Vibe Bar files it under for display (SpaceXAI for Cursor, OpenCode for OpenCode), which the code does state.",
             candidates: [
                 "Use the quota-axis spelling everywhere and change the kit's doc table and the price-table labels.",
                 "Add a legal-entity field beside the display name.",
+                "Add a separate, optional maker relation for harnesses once the code can state it.",
             ]
         ),
         OpenQuestion(
@@ -623,12 +690,12 @@ public enum ProviderCatalogDocument {
             ]
         ),
         OpenQuestion(
-            title: "Does Grok Bot have usage?",
-            status: .conflicting,
-            state: "The naming spec says Grok Bot never carries a model, tokens or cost, but Cursor dashboard events with `clientType` \"grok-bot\" are stamped harness `grokBot` (`CursorCostUsageFetcher`), whose ledger classification is Grok Bot on Cursor's ledger tool.",
+            title: "Grok Bot's usage.",
+            status: .unknown,
+            state: "Grok Bot's local cache gives sessions only, with no model, tokens or cost. Cursor's dashboard ledger does carry its requests: an event whose `clientType` is \"grok-bot\", or whose model name starts with \"grok-bot\", is stamped harness `grokBot` (`CursorCostUsageFetcher.isGrokBot`) and stored on Cursor's ledger tool with the dashboard's model, tokens and cost — Grok Bot's ledger classification. The naming spec (`vibebar://naming-spec`) says the same. What is open is whether that attribution should stay.",
             candidates: [
-                "(a) Record \"no local usage, dashboard usage only\".",
-                "(b) Stop attributing those events to Grok Bot.",
+                "(a) Keep it: local sessions without usage, dashboard usage under Grok Bot (today).",
+                "(b) Stop attributing those events to Grok Bot and leave them under Cursor.",
             ]
         ),
         OpenQuestion(
@@ -650,7 +717,7 @@ public enum ProviderCatalogDocument {
             title: "Gemini CLI's ledger classification.",
             status: .conflicting,
             state: "The catalogue records Gemini Web because `Harness.quotaTool` files Gemini CLI's rows under `gemini`, while the naming spec says Gemini Web has no local usage.",
-            candidates: ["(a) Keep it.", "(b) Gemini CLI has no tracked quota (maker Google AI only)."]
+            candidates: ["(a) Keep it.", "(b) Gemini CLI has no tracked quota (filed under Google AI only)."]
         ),
         OpenQuestion(
             title: "Claude's SubProviders and groups.",
@@ -673,7 +740,7 @@ public enum ProviderCatalogDocument {
         OpenQuestion(
             title: "Harnesses with no tracked quota.",
             status: .unknown,
-            state: "OpenCode only borrows OpenCode Go's mark; WorkBuddy and CodeBuddy Code only share Tencent as maker; DeepSeek has no ToolType and no mark. The catalogue records a maker and no ledger classification for each.",
+            state: "OpenCode only borrows OpenCode Go's mark; WorkBuddy and CodeBuddy Code are only filed under Tencent; DeepSeek has no ToolType and no mark. The catalogue records a company and the ledger tool `noQuotaHarness`, with no SubProvider, for each.",
             candidates: [
                 "For each: \"same company, no billing relation\" (today), or a relation to a named SubProvider.",
                 "Give DeepSeek a company mark, or keep the harness placeholder.",
@@ -697,10 +764,10 @@ public enum ProviderCatalogDocument {
         OpenQuestion(
             title: "Model-id prefixes and model makers.",
             status: .conflicting,
-            state: "The no-quota path assigns `gpt`/`o3`/`o4`/`codex` and the Mistral family names; the LiteLLM import classifies only `gpt-`, `claude-`, `gemini-`, `grok-` and `xai/`, `meta/`, `cognition/`, `mistral/`. `o1`, `gpt-oss`, `cursor-*` and `grok-bot*` belong to no family. The catalogue records which table a model id falls under, not who built the model, and the unpriced providers name no company.",
+            state: "Two paths pick a table from a model id, by different rules. The no-quota path (`CostUsagePricing.noQuotaPriceCandidate`) uses the catalogue's prefixes as a plain prefix test — `gpt`, `o3`, `o4`, `codex`, `claude`, `gemini`, `grok` and the Mistral names — so `gpt-oss-120b` is tried in Codex's table and `grok-bot-…` in Grok's, while `o1-…` and `cursor-…` select none; a selected table may still have no row for the id. The LiteLLM import classifies keys by its own rules: bare `gpt-`, `claude-`, `gemini-`, `grok-`, and the prefixed `xai/grok-`, `meta/muse-`, `cognition/` and `mistral/`. The catalogue records only the no-quota candidate lists, not who built a model, and the unpriced providers name no company.",
             candidates: [
                 "One prefix list per family, read by both paths, plus a model-maker relation with a priced / unpriced flag.",
-                "Keep the two paths separate and the model layer as price families only.",
+                "Keep the two paths separate and the model layer as price families only (today).",
             ]
         ),
         OpenQuestion(

@@ -95,13 +95,29 @@ final class ProviderCatalogContractTests: XCTestCase {
         }
         for harness in harnesses {
             XCTAssertNil(harness["quotaSources"], "a harness has no quota sources: it is not a SubProvider")
-            XCTAssertTrue(companies.contains(harness["makerID"] as? String ?? ""))
+            XCTAssertTrue(companies.contains(harness["companyID"] as? String ?? ""))
+            XCTAssertNil(harness["makerID"], "the catalogue states no maker")
             let ledger = try XCTUnwrap(harness["ledgerClassification"] as? [String: Any])
-            XCTAssertNotNil(ToolType(rawValue: ledger["tool"] as? String ?? ""), "the ledger tool is one ToolType")
+            let tool = ledger["tool"] as? String ?? ""
+            XCTAssertNotNil(ToolType(rawValue: tool), "the ledger tool is one ToolType")
+            XCTAssertNotNil(ledger["defaultForTool"] as? Bool, "defaultForTool sits inside the classification")
             if let subProvider = ledger["subProviderID"] as? String {
                 XCTAssertTrue(subProviderIDs.contains(subProvider))
+                let row = try XCTUnwrap(subProviders.first { $0["id"] as? String == subProvider })
+                let tools = (row["quotaSources"] as? [[String: Any]] ?? []).compactMap { $0["tool"] as? String }
+                XCTAssertTrue(tools.contains(tool), "\(subProvider) has no \(tool) source")
+            } else {
+                XCTAssertEqual(tool, ToolType.noQuotaHarness.rawValue)
             }
             if let mark = harness["markID"] as? String { XCTAssertTrue(markIDs.contains(mark)) }
+        }
+        for company in try rows("companies") {
+            XCTAssertTrue(["dedicated", "misc", "none"].contains(company["quotaPlacement"] as? String ?? ""))
+        }
+        for family in try rows("priceFamilies") {
+            XCTAssertNotNil(family["noQuotaModelIDPrefixes"] as? [String])
+            XCTAssertNotNil(family["noQuotaProviderAliases"] as? [String])
+            XCTAssertNotNil(ToolType(rawValue: family["pricingTool"] as? String ?? ""))
         }
         for pool in try rows("pools") {
             XCTAssertNil(pool["members"], "pool membership is a runtime decision")

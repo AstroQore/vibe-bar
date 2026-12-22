@@ -22,13 +22,21 @@ import Foundation
 //   overrides store it).
 // - **New identifiers** — `CompanyID`, `ProductID`, `SubProviderID`,
 //   `BrandMarkID`, `PoolID` — are lowercase ASCII words joined by single
-//   hyphens (`google-ai`, `chatgpt-agentic`). Each is chosen once, by hand:
-//   never computed from a display name, and never encoding its parent (a
-//   SubProvider's id does not carry its company's).
-// - A published identifier is never renamed and never reused. Renaming an
-//   entity changes its display name only; moving it to another parent
+//   hyphens (`google-ai`, `chatgpt-agentic`). Each is chosen once, by hand,
+//   never computed from a display name.
+// - **An id names the thing, not where it sits.** It must not encode a
+//   hierarchy that could move: a SubProvider's id is not a path through its
+//   company, and it stays the same if the SubProvider moves to another
+//   company or product. A company's name may still be part of a product's
+//   recognisable name (`github-copilot`, `iflytek-spark`,
+//   `vercel-token-pass`), because that is what tells two same-named
+//   products apart, not a claim about who owns them.
+// - **A published identifier is never renamed and never reused.** Renaming
+//   an entity changes its display name only; moving it to another parent
 //   changes the reference (`companyID`, `productID`), not its own id; a
-//   retired id stays retired.
+//   retired id stays retired. When a later entity's natural name collides
+//   with a published id, the later one disambiguates itself; the published
+//   id keeps its meaning.
 //
 // `ProviderCatalogTests` enforces the spelling and uniqueness rules.
 
@@ -54,9 +62,9 @@ extension CatalogIdentifier {
     }
 }
 
-/// An L1 company on the quota axis, and the maker of a harness. A company is
-/// the subject Vibe Bar shows a provider under — a display identity, not a
-/// statement about legal entities or contracts.
+/// An L1 company: the subject Vibe Bar shows a provider — or files a
+/// harness — under. A display identity, not a statement about legal
+/// entities, contracts or who made anything.
 public struct CompanyID: CatalogIdentifier {
     public let rawValue: String
     public init(rawValue: String) { self.rawValue = rawValue }
@@ -84,7 +92,7 @@ public struct HarnessID: CatalogIdentifier {
 }
 
 /// A model price table: `PricingProviderFamily`'s raw value, verbatim. It
-/// names which table a model id falls under, not who built the model.
+/// names a table, not who built any model priced from it.
 public struct PriceFamilyID: CatalogIdentifier {
     public let rawValue: String
     public init(rawValue: String) { self.rawValue = rawValue }
@@ -148,7 +156,7 @@ extension SubProviderID {
     public static let geminiWeb = SubProviderID(rawValue: "gemini-web")
     public static let antigravity = SubProviderID(rawValue: "antigravity")
     public static let grok = SubProviderID(rawValue: "grok")
-    public static let copilot = SubProviderID(rawValue: "copilot")
+    public static let githubCopilot = SubProviderID(rawValue: "github-copilot")
     public static let glm = SubProviderID(rawValue: "glm")
     public static let minimax = SubProviderID(rawValue: "minimax")
     public static let kimi = SubProviderID(rawValue: "kimi")
@@ -159,12 +167,12 @@ extension SubProviderID {
     public static let devin = SubProviderID(rawValue: "devin")
     public static let mistralVibe = SubProviderID(rawValue: "mistral-vibe")
     public static let mimo = SubProviderID(rawValue: "mimo")
-    public static let spark = SubProviderID(rawValue: "spark")
+    public static let iflytekSpark = SubProviderID(rawValue: "iflytek-spark")
     public static let hunyuan = SubProviderID(rawValue: "hunyuan")
     public static let doubao = SubProviderID(rawValue: "doubao")
     public static let qianfan = SubProviderID(rawValue: "qianfan")
     public static let openCodeGo = SubProviderID(rawValue: "opencode-go")
-    public static let tokenPass = SubProviderID(rawValue: "token-pass")
+    public static let vercelTokenPass = SubProviderID(rawValue: "vercel-token-pass")
     public static let kilo = SubProviderID(rawValue: "kilo")
     public static let kiro = SubProviderID(rawValue: "kiro")
     public static let ollama = SubProviderID(rawValue: "ollama")

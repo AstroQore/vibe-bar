@@ -42,10 +42,10 @@ extension ToolType {
     /// AntiGravity maps back to the same provider so one visibility switch
     /// controls the combined card. Muse Code represents Meta AI (Muse, the
     /// personal agent, maps back to it); Cognition and Mistral AI each have
-    /// one SubProvider, which represents its company. Read from the core
-    /// companies in `ProviderCatalog`, in their order.
+    /// one SubProvider, which represents its company. Read from the
+    /// dedicated companies in `ProviderCatalog`, in their order.
     public static let coreProviderRepresentatives: [ToolType] =
-        ProviderCatalog.companies.compactMap(\.representativeTool)
+        ProviderCatalog.companies.compactMap(\.quotaRepresentativeTool)
 
     public var coreProviderRepresentative: ToolType? {
         switch self {

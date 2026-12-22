@@ -4,321 +4,321 @@
       "id" : "openai",
       "markID" : "chatgpt",
       "name" : "OpenAI",
-      "representativeTool" : "codex",
-      "tier" : "core"
+      "quotaPlacement" : "dedicated",
+      "quotaRepresentativeTool" : "codex"
     },
     {
       "id" : "anthropic",
       "markID" : "anthropic",
       "name" : "Anthropic",
-      "representativeTool" : "claude",
-      "tier" : "core"
+      "quotaPlacement" : "dedicated",
+      "quotaRepresentativeTool" : "claude"
     },
     {
       "id" : "google-ai",
       "markID" : "google-ai",
       "name" : "Google AI",
-      "representativeTool" : "gemini",
-      "tier" : "core"
+      "quotaPlacement" : "dedicated",
+      "quotaRepresentativeTool" : "gemini"
     },
     {
       "id" : "spacexai",
       "markID" : "spacexai",
       "name" : "SpaceXAI",
-      "representativeTool" : "grok",
-      "tier" : "core"
+      "quotaPlacement" : "dedicated",
+      "quotaRepresentativeTool" : "grok"
     },
     {
       "id" : "meta-ai",
       "markID" : "meta-ai",
       "name" : "Meta AI",
-      "representativeTool" : "muse",
-      "tier" : "core"
+      "quotaPlacement" : "dedicated",
+      "quotaRepresentativeTool" : "muse"
     },
     {
       "id" : "cognition",
       "markID" : "cognition",
       "name" : "Cognition",
-      "representativeTool" : "devin",
-      "tier" : "core"
+      "quotaPlacement" : "dedicated",
+      "quotaRepresentativeTool" : "devin"
     },
     {
       "id" : "mistral-ai",
       "markID" : "mistral-ai",
       "name" : "Mistral AI",
-      "representativeTool" : "mistralVibe",
-      "tier" : "core"
+      "quotaPlacement" : "dedicated",
+      "quotaRepresentativeTool" : "mistralVibe"
     },
     {
       "id" : "alibaba",
       "name" : "Alibaba",
-      "tier" : "misc"
+      "quotaPlacement" : "misc"
     },
     {
       "id" : "github",
       "name" : "GitHub",
-      "tier" : "misc"
+      "quotaPlacement" : "misc"
     },
     {
       "id" : "zhipu",
       "name" : "Zhipu",
-      "tier" : "misc"
+      "quotaPlacement" : "misc"
     },
     {
       "id" : "minimax",
       "name" : "MiniMax",
-      "tier" : "misc"
+      "quotaPlacement" : "misc"
     },
     {
       "id" : "moonshot",
       "name" : "Moonshot",
-      "tier" : "misc"
+      "quotaPlacement" : "misc"
     },
     {
       "id" : "xiaomi",
       "name" : "Xiaomi",
-      "tier" : "misc"
+      "quotaPlacement" : "misc"
     },
     {
       "id" : "iflytek",
       "name" : "iFlytek",
-      "tier" : "misc"
+      "quotaPlacement" : "misc"
     },
     {
       "id" : "tencent",
       "name" : "Tencent",
-      "tier" : "misc"
+      "quotaPlacement" : "misc"
     },
     {
       "id" : "bytedance",
       "name" : "ByteDance",
-      "tier" : "misc"
+      "quotaPlacement" : "misc"
     },
     {
       "id" : "baidu",
       "name" : "Baidu",
-      "tier" : "misc"
+      "quotaPlacement" : "misc"
     },
     {
       "id" : "opencode",
       "name" : "OpenCode",
-      "tier" : "misc"
+      "quotaPlacement" : "misc"
     },
     {
       "id" : "vercel",
       "name" : "Vercel",
-      "tier" : "misc"
+      "quotaPlacement" : "misc"
     },
     {
       "id" : "kilo",
       "name" : "Kilo",
-      "tier" : "misc"
+      "quotaPlacement" : "misc"
     },
     {
       "id" : "kiro",
       "name" : "Kiro",
-      "tier" : "misc"
+      "quotaPlacement" : "misc"
     },
     {
       "id" : "ollama",
       "name" : "Ollama",
-      "tier" : "misc"
+      "quotaPlacement" : "misc"
     },
     {
       "id" : "openrouter",
       "name" : "OpenRouter",
-      "tier" : "misc"
+      "quotaPlacement" : "misc"
     },
     {
       "id" : "warp",
       "name" : "Warp",
-      "tier" : "misc"
+      "quotaPlacement" : "misc"
     },
     {
       "id" : "deepseek",
       "name" : "DeepSeek",
-      "tier" : "usageOnly"
+      "quotaPlacement" : "none"
     }
   ],
   "harnesses" : [
     {
+      "companyID" : "openai",
       "id" : "codex",
       "ledgerClassification" : {
+        "defaultForTool" : true,
         "subProviderID" : "chatgpt-agentic",
         "tool" : "codex"
       },
-      "ledgerDefault" : true,
-      "makerID" : "openai",
       "markID" : "codex",
       "name" : "Codex"
     },
     {
+      "companyID" : "openai",
       "id" : "chatgptWork",
       "ledgerClassification" : {
+        "defaultForTool" : false,
         "subProviderID" : "chatgpt-agentic",
         "tool" : "codex"
       },
-      "ledgerDefault" : false,
-      "makerID" : "openai",
       "markID" : "chatgpt",
       "name" : "ChatGPT Work"
     },
     {
+      "companyID" : "anthropic",
       "id" : "claudeCode",
       "ledgerClassification" : {
+        "defaultForTool" : true,
         "subProviderID" : "claude",
         "tool" : "claude"
       },
-      "ledgerDefault" : true,
-      "makerID" : "anthropic",
       "markID" : "claude",
       "name" : "Claude Code"
     },
     {
+      "companyID" : "anthropic",
       "id" : "claudeCowork",
       "ledgerClassification" : {
+        "defaultForTool" : false,
         "subProviderID" : "claude",
         "tool" : "claude"
       },
-      "ledgerDefault" : false,
-      "makerID" : "anthropic",
       "markID" : "claude",
       "name" : "Claude Cowork"
     },
     {
+      "companyID" : "google-ai",
       "id" : "geminiCLI",
       "ledgerClassification" : {
+        "defaultForTool" : true,
         "subProviderID" : "gemini-web",
         "tool" : "gemini"
       },
-      "ledgerDefault" : true,
-      "makerID" : "google-ai",
       "markID" : "gemini",
       "name" : "Gemini CLI"
     },
     {
+      "companyID" : "google-ai",
       "id" : "antigravity",
       "ledgerClassification" : {
+        "defaultForTool" : true,
         "subProviderID" : "antigravity",
         "tool" : "antigravity"
       },
-      "ledgerDefault" : true,
-      "makerID" : "google-ai",
       "markID" : "antigravity",
       "name" : "AntiGravity"
     },
     {
+      "companyID" : "spacexai",
       "id" : "grokBuild",
       "ledgerClassification" : {
+        "defaultForTool" : true,
         "subProviderID" : "grok",
         "tool" : "grok"
       },
-      "ledgerDefault" : true,
-      "makerID" : "spacexai",
       "markID" : "grok",
       "name" : "Grok Build"
     },
     {
+      "companyID" : "spacexai",
       "id" : "cursor",
       "ledgerClassification" : {
+        "defaultForTool" : true,
         "subProviderID" : "cursor",
         "tool" : "cursor"
       },
-      "ledgerDefault" : true,
-      "makerID" : "spacexai",
       "markID" : "cursor",
       "name" : "Cursor"
     },
     {
+      "companyID" : "spacexai",
       "id" : "grokBot",
       "ledgerClassification" : {
+        "defaultForTool" : false,
         "subProviderID" : "grok-bot",
         "tool" : "cursor"
       },
-      "ledgerDefault" : false,
-      "makerID" : "spacexai",
       "markID" : "grok-bot",
       "name" : "Grok Bot"
     },
     {
+      "companyID" : "meta-ai",
       "id" : "museCode",
       "ledgerClassification" : {
+        "defaultForTool" : true,
         "subProviderID" : "muse-code",
         "tool" : "muse"
       },
-      "ledgerDefault" : true,
-      "makerID" : "meta-ai",
       "markID" : "muse",
       "name" : "Muse Code"
     },
     {
+      "companyID" : "meta-ai",
       "id" : "museAgent",
       "ledgerClassification" : {
+        "defaultForTool" : true,
         "subProviderID" : "muse-agent",
         "tool" : "museAgent"
       },
-      "ledgerDefault" : true,
-      "makerID" : "meta-ai",
       "markID" : "muse-agent",
       "name" : "Muse"
     },
     {
+      "companyID" : "cognition",
       "id" : "devin",
       "ledgerClassification" : {
+        "defaultForTool" : true,
         "subProviderID" : "devin",
         "tool" : "devin"
       },
-      "ledgerDefault" : true,
-      "makerID" : "cognition",
       "markID" : "devin",
       "name" : "Devin"
     },
     {
+      "companyID" : "mistral-ai",
       "id" : "mistralVibe",
       "ledgerClassification" : {
+        "defaultForTool" : true,
         "subProviderID" : "mistral-vibe",
         "tool" : "mistralVibe"
       },
-      "ledgerDefault" : true,
-      "makerID" : "mistral-ai",
       "markID" : "mistral-vibe",
       "name" : "Mistral Vibe"
     },
     {
+      "companyID" : "deepseek",
       "id" : "deepSeekHarness",
       "ledgerClassification" : {
+        "defaultForTool" : false,
         "tool" : "noQuotaHarness"
       },
-      "ledgerDefault" : false,
-      "makerID" : "deepseek",
       "name" : "DeepSeek Harness"
     },
     {
+      "companyID" : "opencode",
       "id" : "openCode",
       "ledgerClassification" : {
+        "defaultForTool" : false,
         "tool" : "noQuotaHarness"
       },
-      "ledgerDefault" : false,
-      "makerID" : "opencode",
       "markID" : "opencode-go",
       "name" : "OpenCode"
     },
     {
+      "companyID" : "tencent",
       "id" : "workBuddy",
       "ledgerClassification" : {
+        "defaultForTool" : false,
         "tool" : "noQuotaHarness"
       },
-      "ledgerDefault" : false,
-      "makerID" : "tencent",
       "name" : "WorkBuddy"
     },
     {
+      "companyID" : "tencent",
       "id" : "codeBuddy",
       "ledgerClassification" : {
+        "defaultForTool" : false,
         "tool" : "noQuotaHarness"
       },
-      "ledgerDefault" : false,
-      "makerID" : "tencent",
       "name" : "CodeBuddy Code"
     }
   ],
@@ -614,7 +614,7 @@
       "resourceName" : "ProviderIcon-warp"
     }
   ],
-  "note" : "Vibe Bar's provider catalogue: companies, products, SubProviders (quota axis), harnesses (usage axis), price families, shared-pool definitions and brand marks, rendered from ProviderCatalog (VibeBarSyncKit) by ProviderCatalogContractTests. Every list is in catalogue order. Only confirmed facts appear; an absent optional field means the catalogue states no fact, and docs/provider-catalog.md says whether that is unknown, not applicable or conflicting. Identifiers: `tool` is a ToolType raw value and bucket ids are the adapters' own (storage and sync contracts, as they are); harness ids are the session library's Harness raw values and price-family ids PricingProviderFamily raw values, verbatim; every other id is lowercase ASCII with hyphens, chosen once, never derived from a display name, never encoding its parent, never renamed or reused. A quota reading (tool, bucket) resolves to the SubProvider whose `only` selector names the bucket, else to the tool's single whole-tool source (`all` / `allExcept`); a null bucket resolves to the whole-tool source. `ledgerClassification` is where the ledger files a harness's usage rows (one tool per row), not proof of what a request was billed to; one usage event is never counted against more than one SubProvider. Price families say which table a model id falls under, not who built the model. A pool here is a name and a mark only: which accounts form it is decided at runtime by the publishing Mac. Marks are named, not drawn: `resourceName` is the asset name without extension, and markAssets lists the SHA-256 of each file under Resources/ProviderIcons so a client can tell whether its copy matches.",
+  "note" : "Vibe Bar's provider catalogue: companies, products, SubProviders (quota axis), harnesses (usage axis), price families, shared-pool definitions and brand marks, rendered from ProviderCatalog (VibeBarSyncKit) by ProviderCatalogContractTests. Every list is in catalogue order. Only confirmed facts appear; an absent optional field means the catalogue states no fact, and docs/provider-catalog.md says whether that is unknown, not applicable or conflicting. Identifiers: `tool` is a ToolType raw value and bucket ids are the adapters' own (storage and sync contracts, as they are); harness ids are the session library's Harness raw values and price-family ids PricingProviderFamily raw values, verbatim; every other id is lowercase ASCII with hyphens, chosen once and never derived from a display name. An id names the thing, never a hierarchy that could move (a company's name may be part of a product's recognisable name); a published id is never renamed or reused, and a later arrival disambiguates itself. A company is the subject Vibe Bar shows a provider or files a harness under, for display: a harness's `companyID` is not a claim about who made it. `quotaPlacement` (dedicated / misc / none) and `quotaRepresentativeTool` describe the reference client's layout, not an obligation on other clients. A quota reading (tool, bucket) resolves to the SubProvider whose `only` selector names the bucket, else to the tool's single whole-tool source (`all` / `allExcept`); a null bucket resolves to the whole-tool source. `grouping` is `byNamingRules` (each bucket goes through quota-naming-v1.json's L3 rules, which may give it no group) or `ungrouped` (no L3 group). `ledgerClassification` is where the ledger files a harness's usage rows: `tool` is the one ledger tool per row, `subProviderID` the SubProvider it is filed under (absent exactly for noQuotaHarness), and `defaultForTool` marks the at most one harness a row of that tool falls back to; it is not proof of what a request was billed to, and one usage event is never counted against more than one SubProvider. A price family's `noQuotaModelIDPrefixes` and `noQuotaProviderAliases` say only which table a no-quota harness's model label is tried against: not that the model has a price there, not who built it, and not the complete pricing algorithm. A pool here is a name and a mark only: which accounts form it is decided at runtime by the publishing Mac. Marks are named, not drawn: `resourceName` is the asset name without extension, and markAssets lists the SHA-256 of each file under Resources/ProviderIcons so a client can tell whether its copy matches. Evolution: adding an entity or a confirmed relation is a data change and leaves schemaVersion alone; adding an optional field or an entity kind is a structural minor bump; removing a field, changing a field's meaning or reusing an id is breaking and needs a new schema. Consumers must ignore optional fields they do not know and keep or safely skip ids they do not know. A consumer identifies the data it built against by this file's SHA-256 or the source revision it was generated from; there is no hand-maintained revision counter.",
   "pools" : [
     {
       "id" : "x-subscription",
@@ -625,100 +625,100 @@
   "priceFamilies" : [
     {
       "id" : "codex",
-      "modelIDPrefixes" : [
+      "noQuotaModelIDPrefixes" : [
         "gpt",
         "o3",
         "o4",
         "codex"
       ],
-      "pricesTool" : "codex",
-      "providerAliases" : [
+      "noQuotaProviderAliases" : [
         "openai"
-      ]
+      ],
+      "pricingTool" : "codex"
     },
     {
       "id" : "claude",
-      "modelIDPrefixes" : [
+      "noQuotaModelIDPrefixes" : [
         "claude"
       ],
-      "pricesTool" : "claude",
-      "providerAliases" : [
+      "noQuotaProviderAliases" : [
         "anthropic",
         "claude"
-      ]
+      ],
+      "pricingTool" : "claude"
     },
     {
       "id" : "gemini",
-      "modelIDPrefixes" : [
+      "noQuotaModelIDPrefixes" : [
         "gemini"
       ],
-      "pricesTool" : "gemini",
-      "providerAliases" : [
+      "noQuotaProviderAliases" : [
         "google",
         "gemini",
         "google-vertex",
         "vertex",
         "vertexai",
         "google-ai-studio"
-      ]
+      ],
+      "pricingTool" : "gemini"
     },
     {
       "id" : "antigravity",
-      "modelIDPrefixes" : [
+      "noQuotaModelIDPrefixes" : [
 
       ],
-      "pricesTool" : "antigravity",
-      "providerAliases" : [
+      "noQuotaProviderAliases" : [
 
-      ]
+      ],
+      "pricingTool" : "antigravity"
     },
     {
       "id" : "grok",
-      "modelIDPrefixes" : [
+      "noQuotaModelIDPrefixes" : [
         "grok"
       ],
-      "pricesTool" : "grok",
-      "providerAliases" : [
+      "noQuotaProviderAliases" : [
         "xai",
         "x-ai",
         "grok"
-      ]
+      ],
+      "pricingTool" : "grok"
     },
     {
       "id" : "muse",
-      "modelIDPrefixes" : [
+      "noQuotaModelIDPrefixes" : [
 
       ],
-      "pricesTool" : "muse",
-      "providerAliases" : [
+      "noQuotaProviderAliases" : [
         "meta",
         "meta-llama"
-      ]
+      ],
+      "pricingTool" : "muse"
     },
     {
       "id" : "mistral",
-      "modelIDPrefixes" : [
+      "noQuotaModelIDPrefixes" : [
         "mistral",
         "devstral",
         "codestral",
         "magistral",
         "ministral"
       ],
-      "pricesTool" : "mistralVibe",
-      "providerAliases" : [
+      "noQuotaProviderAliases" : [
         "mistral",
         "mistralai"
-      ]
+      ],
+      "pricingTool" : "mistralVibe"
     },
     {
       "id" : "cognition",
-      "modelIDPrefixes" : [
+      "noQuotaModelIDPrefixes" : [
 
       ],
-      "pricesTool" : "devin",
-      "providerAliases" : [
+      "noQuotaProviderAliases" : [
 
-      ]
+      ],
+      "pricingTool" : "devin"
     }
   ],
   "products" : [
@@ -743,7 +743,7 @@
           "buckets" : {
             "kind" : "all"
           },
-          "grouping" : "grouped",
+          "grouping" : "byNamingRules",
           "tool" : "codex",
           "toolName" : "Codex"
         }
@@ -760,7 +760,7 @@
           "buckets" : {
             "kind" : "all"
           },
-          "grouping" : "grouped",
+          "grouping" : "byNamingRules",
           "tool" : "chatgptChat",
           "toolName" : "ChatGPT Chat"
         }
@@ -776,7 +776,7 @@
           "buckets" : {
             "kind" : "all"
           },
-          "grouping" : "grouped",
+          "grouping" : "byNamingRules",
           "tool" : "claude",
           "toolName" : "Claude Code"
         }
@@ -792,7 +792,7 @@
           "buckets" : {
             "kind" : "all"
           },
-          "grouping" : "grouped",
+          "grouping" : "byNamingRules",
           "tool" : "alibaba",
           "toolName" : "Coding Plan"
         },
@@ -800,7 +800,7 @@
           "buckets" : {
             "kind" : "all"
           },
-          "grouping" : "grouped",
+          "grouping" : "byNamingRules",
           "tool" : "alibabaTokenPlan",
           "toolName" : "Token Plan"
         }
@@ -816,7 +816,7 @@
           "buckets" : {
             "kind" : "all"
           },
-          "grouping" : "grouped",
+          "grouping" : "byNamingRules",
           "tool" : "gemini",
           "toolName" : "Gemini Web"
         }
@@ -832,7 +832,7 @@
           "buckets" : {
             "kind" : "all"
           },
-          "grouping" : "grouped",
+          "grouping" : "byNamingRules",
           "tool" : "antigravity",
           "toolName" : "AntiGravity"
         }
@@ -848,7 +848,7 @@
           "buckets" : {
             "kind" : "all"
           },
-          "grouping" : "grouped",
+          "grouping" : "byNamingRules",
           "tool" : "grok",
           "toolName" : "Grok"
         }
@@ -856,7 +856,7 @@
     },
     {
       "companyID" : "github",
-      "id" : "copilot",
+      "id" : "github-copilot",
       "markID" : "copilot",
       "name" : "Copilot",
       "quotaSources" : [
@@ -864,7 +864,7 @@
           "buckets" : {
             "kind" : "all"
           },
-          "grouping" : "grouped",
+          "grouping" : "byNamingRules",
           "tool" : "copilot",
           "toolName" : "GitHub Copilot"
         }
@@ -880,7 +880,7 @@
           "buckets" : {
             "kind" : "all"
           },
-          "grouping" : "grouped",
+          "grouping" : "byNamingRules",
           "tool" : "zai",
           "toolName" : "GLM Coding Plan"
         }
@@ -896,7 +896,7 @@
           "buckets" : {
             "kind" : "all"
           },
-          "grouping" : "grouped",
+          "grouping" : "byNamingRules",
           "tool" : "minimax",
           "toolName" : "MiniMax Token Plan"
         }
@@ -912,7 +912,7 @@
           "buckets" : {
             "kind" : "all"
           },
-          "grouping" : "grouped",
+          "grouping" : "byNamingRules",
           "tool" : "kimi",
           "toolName" : "Kimi Coding Plan"
         }
@@ -931,7 +931,7 @@
             ],
             "kind" : "allExcept"
           },
-          "grouping" : "grouped",
+          "grouping" : "byNamingRules",
           "tool" : "cursor",
           "toolName" : "Cursor"
         }
@@ -965,7 +965,7 @@
           "buckets" : {
             "kind" : "all"
           },
-          "grouping" : "grouped",
+          "grouping" : "byNamingRules",
           "tool" : "muse",
           "toolName" : "Muse Code"
         }
@@ -981,7 +981,7 @@
           "buckets" : {
             "kind" : "all"
           },
-          "grouping" : "grouped",
+          "grouping" : "byNamingRules",
           "tool" : "museAgent",
           "toolName" : "Muse"
         }
@@ -997,7 +997,7 @@
           "buckets" : {
             "kind" : "all"
           },
-          "grouping" : "grouped",
+          "grouping" : "byNamingRules",
           "tool" : "devin",
           "toolName" : "Devin"
         }
@@ -1013,7 +1013,7 @@
           "buckets" : {
             "kind" : "all"
           },
-          "grouping" : "grouped",
+          "grouping" : "byNamingRules",
           "tool" : "mistralVibe",
           "toolName" : "Mistral Vibe"
         }
@@ -1029,7 +1029,7 @@
           "buckets" : {
             "kind" : "all"
           },
-          "grouping" : "grouped",
+          "grouping" : "byNamingRules",
           "tool" : "mimo",
           "toolName" : "MiMo Token Plan"
         }
@@ -1037,7 +1037,7 @@
     },
     {
       "companyID" : "iflytek",
-      "id" : "spark",
+      "id" : "iflytek-spark",
       "markID" : "iflytek",
       "name" : "Spark",
       "quotaSources" : [
@@ -1045,7 +1045,7 @@
           "buckets" : {
             "kind" : "all"
           },
-          "grouping" : "grouped",
+          "grouping" : "byNamingRules",
           "tool" : "iflytek",
           "toolName" : "Spark Coding Plan"
         }
@@ -1061,7 +1061,7 @@
           "buckets" : {
             "kind" : "all"
           },
-          "grouping" : "grouped",
+          "grouping" : "byNamingRules",
           "tool" : "tencentHunyuan",
           "toolName" : "Hunyuan Coding Plan"
         },
@@ -1069,7 +1069,7 @@
           "buckets" : {
             "kind" : "all"
           },
-          "grouping" : "grouped",
+          "grouping" : "byNamingRules",
           "tool" : "tencentTokenPlan",
           "toolName" : "Hunyuan Token Plan"
         }
@@ -1085,7 +1085,7 @@
           "buckets" : {
             "kind" : "all"
           },
-          "grouping" : "grouped",
+          "grouping" : "byNamingRules",
           "tool" : "volcengine",
           "toolName" : "Doubao Coding Plan"
         },
@@ -1093,7 +1093,7 @@
           "buckets" : {
             "kind" : "all"
           },
-          "grouping" : "grouped",
+          "grouping" : "byNamingRules",
           "tool" : "volcengineAgentPlan",
           "toolName" : "Doubao Agent Plan"
         }
@@ -1109,7 +1109,7 @@
           "buckets" : {
             "kind" : "all"
           },
-          "grouping" : "grouped",
+          "grouping" : "byNamingRules",
           "tool" : "baiduQianfan",
           "toolName" : "Qianfan Coding Plan"
         }
@@ -1125,7 +1125,7 @@
           "buckets" : {
             "kind" : "all"
           },
-          "grouping" : "grouped",
+          "grouping" : "byNamingRules",
           "tool" : "openCodeGo",
           "toolName" : "OpenCode Go"
         }
@@ -1133,7 +1133,7 @@
     },
     {
       "companyID" : "vercel",
-      "id" : "token-pass",
+      "id" : "vercel-token-pass",
       "markID" : "vercel",
       "name" : "Token Pass",
       "quotaSources" : [
@@ -1141,7 +1141,7 @@
           "buckets" : {
             "kind" : "all"
           },
-          "grouping" : "grouped",
+          "grouping" : "byNamingRules",
           "tool" : "vercelTokenPass",
           "toolName" : "Vercel Token Pass"
         }
@@ -1157,7 +1157,7 @@
           "buckets" : {
             "kind" : "all"
           },
-          "grouping" : "grouped",
+          "grouping" : "byNamingRules",
           "tool" : "kilo",
           "toolName" : "Kilo"
         }
@@ -1173,7 +1173,7 @@
           "buckets" : {
             "kind" : "all"
           },
-          "grouping" : "grouped",
+          "grouping" : "byNamingRules",
           "tool" : "kiro",
           "toolName" : "Kiro"
         }
@@ -1189,7 +1189,7 @@
           "buckets" : {
             "kind" : "all"
           },
-          "grouping" : "grouped",
+          "grouping" : "byNamingRules",
           "tool" : "ollama",
           "toolName" : "Ollama"
         }
@@ -1205,7 +1205,7 @@
           "buckets" : {
             "kind" : "all"
           },
-          "grouping" : "grouped",
+          "grouping" : "byNamingRules",
           "tool" : "openRouter",
           "toolName" : "OpenRouter"
         }
@@ -1221,7 +1221,7 @@
           "buckets" : {
             "kind" : "all"
           },
-          "grouping" : "grouped",
+          "grouping" : "byNamingRules",
           "tool" : "warp",
           "toolName" : "Warp"
         }

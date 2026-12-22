@@ -72,9 +72,9 @@ final class ProviderCatalogTests: XCTestCase {
                 XCTFail("no catalogue entry for \(harness.rawValue)"); continue
             }
             XCTAssertEqual(entry.displayName, harness.displayName, "HarnessCatalog spells it differently")
-            XCTAssertEqual(entry.ledgerTool, harness.ledgerTool, harness.rawValue)
-            XCTAssertEqual(entry.ledgerClassification != nil, harness.hasQuota, harness.rawValue)
-            XCTAssertEqual(ProviderCatalog.company(entry.makerID)?.name, harness.companyName, harness.rawValue)
+            // The company a harness is filed under for display — what
+            // `Harness.companyName` shows — not who made it.
+            XCTAssertEqual(ProviderCatalog.company(entry.companyID)?.name, harness.companyName, harness.rawValue)
         }
     }
 
@@ -83,6 +83,19 @@ final class ProviderCatalogTests: XCTestCase {
             XCTAssertEqual(ProviderCatalog.ledgerDefaultHarness(for: tool)?.id.rawValue,
                            Harness.defaultHarness(for: tool)?.rawValue, tool.rawValue)
         }
+    }
+
+    /// Every flagged harness is counted, not just the first one found, so a
+    /// second default for a tool cannot hide behind the lookup.
+    func testAtMostOneLedgerDefaultHarnessPerTool() {
+        var defaults: [ToolType: [HarnessID]] = [:]
+        for harness in ProviderCatalog.harnesses where harness.ledgerClassification.defaultForTool {
+            defaults[harness.ledgerClassification.tool, default: []].append(harness.id)
+        }
+        for (tool, harnesses) in defaults {
+            XCTAssertEqual(harnesses.count, 1, "\(tool.rawValue) has several default harnesses: \(harnesses)")
+        }
+        XCTAssertNil(defaults[.noQuotaHarness], "a no-quota row always carries its harness")
     }
 
     // MARK: - Quota sources and the resolver
@@ -98,6 +111,30 @@ final class ProviderCatalogTests: XCTestCase {
                        "one whole-tool source per quota tool, in ToolType declaration order")
         XCTAssertNil(ProviderCatalog.quotaIdentity(tool: .noQuotaHarness, bucketID: nil),
                      "the no-quota ledger identity is not on the quota axis")
+    }
+
+    /// The reverse of the test below: every bucket an `allExcept` source gives
+    /// up is claimed by exactly one `only` source of the same tool, so no
+    /// bucket falls into a gap between selectors.
+    func testEveryExcludedBucketIsClaimedByExactlyOneOnlySource() {
+        let sources = ProviderCatalog.subProviders.flatMap { subProvider in
+            subProvider.quotaSources.map { (subProvider: subProvider.id, source: $0) }
+        }
+        var checked = 0
+        for (_, source) in sources {
+            guard case .allExcept(let excluded) = source.buckets else { continue }
+            for bucket in excluded {
+                let claimants = sources.filter { candidate in
+                    guard candidate.source.tool == source.tool, case .only(let ids) = candidate.source.buckets else {
+                        return false
+                    }
+                    return ids.contains(bucket)
+                }
+                XCTAssertEqual(claimants.count, 1, "\(source.tool.rawValue)'s \(bucket) is claimed by \(claimants.count)")
+                checked += 1
+            }
+        }
+        XCTAssertGreaterThan(checked, 0, "Cursor's grok_bot_weekly is an excluded bucket")
     }
 
     func testBucketScopedSourcesClaimBucketsTheirToolGivesUp() {
@@ -132,11 +169,14 @@ final class ProviderCatalogTests: XCTestCase {
             }
             let whole = ProviderCatalog.quotaIdentity(tool: tool, bucketID: nil)
             XCTAssertEqual(whole?.toolName, tool.toolName, tool.rawValue)
-            XCTAssertEqual(whole?.grouping, .grouped, tool.rawValue)
+            XCTAssertEqual(whole?.grouping, .byNamingRules, tool.rawValue)
+            XCTAssertEqual(ProviderCatalog.quotaGrouping(tool: tool, bucketID: nil), whole?.grouping, tool.rawValue)
         }
         let grokBot = ProviderCatalog.quotaIdentity(tool: .cursor, bucketID: ProviderCatalog.grokBotBucketID)
         XCTAssertEqual(grokBot?.subProvider.id, .grokBot)
         XCTAssertEqual(grokBot?.grouping, .ungrouped)
+        XCTAssertEqual(ProviderCatalog.quotaGrouping(tool: .cursor, bucketID: ProviderCatalog.grokBotBucketID), .ungrouped)
+        XCTAssertNil(ProviderCatalog.quotaGrouping(tool: .noQuotaHarness, bucketID: nil))
         XCTAssertEqual(grokBot?.markID, .grokBot)
     }
 
@@ -166,20 +206,97 @@ final class ProviderCatalogTests: XCTestCase {
 
     // MARK: - Harnesses
 
-    func testLedgerClassificationsPointAtSingleSourceSubProviders() {
+    func testALedgerClassificationsToolBelongsToItsSubProvider() {
         for harness in ProviderCatalog.harnesses {
-            guard let id = harness.ledgerClassification else {
-                XCTAssertEqual(harness.ledgerTool, .noQuotaHarness, harness.id.rawValue)
-                continue
-            }
+            let classification = harness.ledgerClassification
+            guard let id = classification.subProviderID else { continue }
             guard let subProvider = ProviderCatalog.subProvider(id) else {
                 XCTFail("\(harness.id.rawValue) is classified under an unknown SubProvider"); continue
             }
-            XCTAssertEqual(subProvider.quotaSources.count, 1,
-                           "the ledger stores one tool per row, so a classification names one source")
-            XCTAssertEqual(subProvider.companyID, harness.makerID,
-                           "\(harness.id.rawValue) is made by one company and filed under another's SubProvider")
+            XCTAssertNotEqual(classification.tool, .noQuotaHarness, harness.id.rawValue)
+            XCTAssertTrue(subProvider.quotaSources.map(\.tool).contains(classification.tool),
+                          "\(harness.id.rawValue)'s ledger tool is not one of \(id.rawValue)'s sources")
+            XCTAssertTrue(classification.isConsistent(with: subProvider), harness.id.rawValue)
+            XCTAssertEqual(harness.ledgerSubProvider?.id, id)
         }
+    }
+
+    func testTheNoQuotaLedgerToolHasNoSubProvider() {
+        for harness in ProviderCatalog.harnesses {
+            let classification = harness.ledgerClassification
+            XCTAssertEqual(classification.subProviderID == nil, classification.tool == .noQuotaHarness,
+                           "\(harness.id.rawValue): a SubProvider exactly when a quota tool")
+        }
+    }
+
+    /// The catalogue's classification is the session library bridge's
+    /// answer, harness for harness.
+    func testLedgerClassificationsEqualTheHarnessLedgerTool() {
+        for harness in Harness.allCases {
+            guard let entry = ProviderCatalog.harness(for: harness) else {
+                XCTFail("no catalogue entry for \(harness.rawValue)"); continue
+            }
+            XCTAssertEqual(entry.ledgerClassification.tool, harness.ledgerTool, harness.rawValue)
+            XCTAssertEqual(entry.ledgerTool, harness.ledgerTool, harness.rawValue)
+            XCTAssertEqual(entry.ledgerClassification.subProviderID == nil ? nil : entry.ledgerClassification.tool,
+                           harness.quotaTool, harness.rawValue)
+            XCTAssertEqual(entry.ledgerClassification.subProviderID != nil, harness.hasQuota, harness.rawValue)
+        }
+    }
+
+    /// The ledger tool is held, not read from the SubProvider's sources, so
+    /// their order is irrelevant — and a SubProvider read from two adapters
+    /// can be referenced at all.
+    func testReorderingASubProvidersSourcesChangesNoClassification() throws {
+        for harness in ProviderCatalog.harnesses {
+            guard let subProvider = harness.ledgerSubProvider else { continue }
+            let classification = harness.ledgerClassification
+            XCTAssertTrue(classification.isConsistent(withSubProvider: subProvider.id,
+                                                      sources: subProvider.quotaSources.reversed()),
+                          harness.id.rawValue)
+            XCTAssertEqual(harness.ledgerTool, classification.tool, harness.id.rawValue)
+        }
+        let hunyuan = try XCTUnwrap(ProviderCatalog.subProvider(.hunyuan))
+        XCTAssertEqual(hunyuan.quotaSources.count, 2)
+        for source in hunyuan.quotaSources {
+            let classification = LedgerClassification(tool: source.tool, subProviderID: .hunyuan, defaultForTool: false)
+            XCTAssertTrue(classification.isConsistent(with: hunyuan), source.tool.rawValue)
+            XCTAssertTrue(classification.isConsistent(withSubProvider: .hunyuan, sources: hunyuan.quotaSources.reversed()),
+                          source.tool.rawValue)
+        }
+        XCTAssertFalse(LedgerClassification(tool: .claude, subProviderID: .hunyuan, defaultForTool: false)
+            .isConsistent(with: hunyuan))
+    }
+
+    // MARK: - Relation indexes
+
+    /// The indexed relations answer exactly what a scan of the tables does.
+    func testRelationLookupsEqualAScanOfTheTables() {
+        for company in ProviderCatalog.companies {
+            XCTAssertEqual(ProviderCatalog.products(ofCompany: company.id),
+                           ProviderCatalog.products.filter { $0.companyID == company.id })
+            XCTAssertEqual(ProviderCatalog.subProviders(ofCompany: company.id),
+                           ProviderCatalog.subProviders.filter { $0.companyID == company.id })
+            XCTAssertEqual(ProviderCatalog.harnesses(ofCompany: company.id),
+                           ProviderCatalog.harnesses.filter { $0.companyID == company.id })
+        }
+        for product in ProviderCatalog.products {
+            XCTAssertEqual(ProviderCatalog.subProviders(ofProduct: product.id),
+                           ProviderCatalog.subProviders.filter { $0.productID == product.id })
+        }
+        for subProvider in ProviderCatalog.subProviders {
+            XCTAssertEqual(ProviderCatalog.harnesses(ledgerClassifiedUnder: subProvider.id),
+                           ProviderCatalog.harnesses.filter { $0.ledgerClassification.subProviderID == subProvider.id })
+        }
+        for tool in ToolType.allCases {
+            XCTAssertEqual(ProviderCatalog.ledgerDefaultHarness(for: tool),
+                           ProviderCatalog.harnesses.first {
+                               $0.ledgerClassification.defaultForTool && $0.ledgerClassification.tool == tool
+                           })
+        }
+        XCTAssertEqual(ProviderCatalog.labelPricedFamilies, ProviderCatalog.priceFamilies.filter(\.isNoQuotaLabelCandidate))
+        XCTAssertEqual(ProviderCatalog.products(ofCompany: CompanyID(rawValue: "not-a-company")), [])
+        XCTAssertEqual(ProviderCatalog.harnesses(ledgerClassifiedUnder: SubProviderID(rawValue: "not-one")), [])
     }
 
     // MARK: - Companies
@@ -188,8 +305,8 @@ final class ProviderCatalogTests: XCTestCase {
         for tool in ToolType.quotaProviderCases {
             let company = ProviderCatalog.quotaIdentity(tool: tool, bucketID: nil)?.company
             XCTAssertEqual(company?.name, tool.vendorName, tool.rawValue)
-            if company?.tier == .core {
-                XCTAssertEqual(company?.representativeTool, tool.coreProviderRepresentative, tool.rawValue)
+            if company?.quotaPlacement == .dedicated {
+                XCTAssertEqual(company?.quotaRepresentativeTool, tool.coreProviderRepresentative, tool.rawValue)
             } else {
                 XCTAssertNil(tool.coreProviderRepresentative, tool.rawValue)
             }
@@ -213,12 +330,12 @@ final class ProviderCatalogTests: XCTestCase {
             let id = ProviderCatalog.quotaIdentity(tool: tool, bucketID: nil)!.company.id
             if !seen.contains(id) { seen.append(id) }
         }
-        XCTAssertEqual(ProviderCatalog.companies.filter { $0.tier == .misc }.map(\.id), seen)
+        XCTAssertEqual(ProviderCatalog.companies.filter { $0.quotaPlacement == .misc }.map(\.id), seen)
     }
 
     func testEveryCoreCompanyHasAMarkOrSaysWhyItBorrowsOne() {
-        for company in ProviderCatalog.companies where company.tier == .core {
-            XCTAssertNotNil(company.representativeTool, company.name)
+        for company in ProviderCatalog.companies where company.quotaPlacement == .dedicated {
+            XCTAssertNotNil(company.quotaRepresentativeTool, company.name)
             XCTAssertNotNil(company.markID, company.name)
             XCTAssertTrue(
                 (company.brandMark == nil) != (company.borrowedMarkReason == nil),
@@ -249,6 +366,43 @@ final class ProviderCatalogTests: XCTestCase {
         }
     }
 
+    /// An iPhone screen draws every kind of subject from the entity itself,
+    /// and any id from the lookup, without reaching through a child.
+    func testEveryEntityAndEveryMarkIDGivesTheFullAppleMark() {
+        for mark in ProviderCatalog.marks {
+            guard let resolved = ProviderCatalog.providerMark(mark.id) else {
+                XCTFail("\(mark.id.rawValue) has no ProviderMark"); continue
+            }
+            XCTAssertEqual(resolved.markID, mark.id)
+            XCTAssertEqual(resolved.resourceName, mark.resourceName)
+        }
+        XCTAssertNil(ProviderCatalog.providerMark(BrandMarkID(rawValue: "not-a-mark")))
+        for mark in BrandMark.allCases {
+            XCTAssertEqual(ProviderCatalog.providerMark(mark.id), .brand(mark))
+        }
+        XCTAssertEqual(ProviderCatalog.providerMark(.chatGPT), .tool(.codex), "the first tool that wears it")
+
+        for company in ProviderCatalog.companies {
+            XCTAssertEqual(company.mark?.markID, company.markID, company.name)
+        }
+        for product in ProviderCatalog.products {
+            XCTAssertEqual(product.mark.markID, product.markID, product.name)
+        }
+        for subProvider in ProviderCatalog.subProviders {
+            XCTAssertEqual(subProvider.mark.markID, subProvider.markID, subProvider.name)
+            if let brandMark = subProvider.brandMark { XCTAssertEqual(subProvider.mark, .brand(brandMark)) }
+        }
+        for harness in ProviderCatalog.harnesses {
+            XCTAssertEqual(harness.mark.markID, harness.markID, harness.displayName)
+        }
+        for pool in ProviderCatalog.pools {
+            XCTAssertEqual(pool.mark, .brand(pool.brandMark))
+            XCTAssertEqual(pool.mark.markID, pool.markID)
+        }
+        XCTAssertEqual(ProviderCatalog.product(.chatGPT)?.mark.resourceName, "ProviderIcon-codex")
+        XCTAssertEqual(ProviderCatalog.subProvider(.grokBot)?.mark, .brand(.grokBot))
+    }
+
     // MARK: - Pools
 
     func testPoolsAreNamesTheSyncVocabularyAllows() {
@@ -264,40 +418,89 @@ final class ProviderCatalogTests: XCTestCase {
     func testPriceFamiliesAreThePriceTables() {
         for family in PricingProviderFamily.allCases {
             let entry = ProviderCatalog.priceFamily(PriceFamilyID(rawValue: family.rawValue))
-            XCTAssertEqual(entry?.pricesTool, family.tool, family.rawValue)
+            XCTAssertEqual(entry?.pricingTool, family.tool, family.rawValue)
         }
     }
 
-    /// The no-quota path reads the catalogue; these labels pin that it still
-    /// sends each one to the same table it always did.
-    func testNoQuotaHarnessLabelsStillFindTheirTables() {
-        let cases: [(String, String?)] = [
-            ("anthropic/claude-sonnet-4-5", "claude"),
-            ("claude-sonnet-4-5", "claude"),
-            ("openai/gpt-5", "codex"),
-            ("gpt-5", "codex"),
-            ("google/gemini-2.5-pro", "gemini"),
-            ("xai/grok-4", "grok"),
-            ("deepseek/deepseek-chat", nil),
-            ("moonshotai/kimi-k2", nil),
+    /// The tables a no-quota label can select are exactly the catalogue's
+    /// label-candidate families: a family the pricer cannot name, or the
+    /// reverse, would silently drop labels.
+    func testNoQuotaCandidateTablesAreTheLabelCandidateFamilies() {
+        XCTAssertEqual(Set(ProviderCatalog.labelPricedFamilies.map(\.id.rawValue)),
+                       Set(CostUsagePricing.NoQuotaPriceTable.allCases.map(\.rawValue)))
+    }
+
+    /// Candidate-table selection, tested directly: every positive case must
+    /// select its table and model id, so a broken selector cannot pass by
+    /// returning `nil`. Whether the table then has a price is the price
+    /// data's business, not this one's.
+    func testNoQuotaLabelsSelectTheirCandidateTable() {
+        let cases: [(label: String, table: String?, model: String?)] = [
+            // Provider aliases.
+            ("anthropic/claude-sonnet-4-5", "claude", "claude-sonnet-4-5"),
+            ("openai/gpt-5", "codex", "gpt-5"),
+            ("google/gemini-2.5-pro", "gemini", "gemini-2.5-pro"),
+            ("vertexai/gemini-2.5-flash", "gemini", "gemini-2.5-flash"),
+            ("xai/grok-4", "grok", "grok-4"),
+            ("x-ai/grok-4", "grok", "grok-4"),
+            ("meta/muse-spark", "muse", "muse-spark"),
+            ("meta-llama/llama-4-maverick", "muse", "llama-4-maverick"),
+            ("mistralai/mistral-medium-3", "mistral", "mistral-medium-3"),
+            ("mistral/devstral-medium", "mistral", "devstral-medium"),
+            // Bare model ids, by a plain prefix test.
+            ("claude-sonnet-4-5", "claude", "claude-sonnet-4-5"),
+            ("gpt-5", "codex", "gpt-5"),
+            ("gpt-oss-120b", "codex", "gpt-oss-120b"),
+            ("o3-mini", "codex", "o3-mini"),
+            ("o4-mini", "codex", "o4-mini"),
+            ("codex-mini-latest", "codex", "codex-mini-latest"),
+            ("gemini-2.5-pro", "gemini", "gemini-2.5-pro"),
+            ("grok-4", "grok", "grok-4"),
+            ("grok-bot-1", "grok", "grok-bot-1"),
+            ("mistral-large-latest", "mistral", "mistral-large-latest"),
+            ("devstral-small-2505", "mistral", "devstral-small-2505"),
+            ("codestral-latest", "mistral", "codestral-latest"),
+            ("magistral-medium", "mistral", "magistral-medium"),
+            ("ministral-8b", "mistral", "ministral-8b"),
+            // An alias wins over the model id's own prefix.
+            ("openai/claude-sonnet-4-5", "codex", "claude-sonnet-4-5"),
+            ("anthropic/gpt-5", "claude", "gpt-5"),
+            // Gateways are peeled off, at most four hops.
+            ("openrouter/anthropic/claude-sonnet-4-5", "claude", "claude-sonnet-4-5"),
+            ("openrouter/gpt-5", "codex", "gpt-5"),
+            ("my-proxy/openrouter/xai/grok-4", "grok", "grok-4"),
+            ("a/b/c/claude-sonnet-4-5", "claude", "claude-sonnet-4-5"),
+            ("a/b/c/d/claude-sonnet-4-5", nil, nil),
+            // Normalised input.
+            ("  Anthropic/Claude-Sonnet-4-5 ", "claude", "claude-sonnet-4-5"),
+            // Unpriced providers stop, even behind a gateway.
+            ("deepseek/deepseek-chat", nil, nil),
+            ("moonshotai/kimi-k2", nil, nil),
+            ("openrouter/deepseek/deepseek-chat", nil, nil),
+            // No candidate.
+            ("o1-preview", nil, nil),
+            ("cursor-small", nil, nil),
+            ("ollama/llama3", nil, nil),
+            ("muse-spark", nil, nil),
+            ("anthropic/", nil, nil),
+            ("", nil, nil),
         ]
-        for (label, family) in cases {
-            let resolved = CostUsagePricing.noQuotaHarnessPricing(for: label, dataSet: PricingResolver.builtIn)
-            let name: String?
-            switch resolved {
-            case .claude?: name = "claude"
-            case .codex?: name = "codex"
-            case .gemini?: name = "gemini"
-            case .grok?: name = "grok"
-            case nil: name = nil
-            }
-            if family == nil {
-                XCTAssertNil(name, label)
-            } else if name != nil {
-                // A model the built-in table does not list resolves to nil; only
-                // a resolved answer can name the wrong table.
-                XCTAssertEqual(name, family, label)
-            }
+        for (label, table, model) in cases {
+            let candidate = CostUsagePricing.noQuotaPriceCandidate(for: label)
+            XCTAssertEqual(candidate?.table.rawValue, table, "table for \(label)")
+            XCTAssertEqual(candidate?.modelID, model, "model id for \(label)")
         }
+    }
+
+    /// The pricer prices exactly from the candidate table: a label whose
+    /// candidate the built-in data lists resolves to that table's case.
+    func testNoQuotaHarnessPricingFollowsItsCandidate() {
+        let data = PricingResolver.builtIn
+        let claude = CostUsagePricing.noQuotaHarnessPricing(for: "anthropic/claude-sonnet-4-5", dataSet: data)
+        let codex = CostUsagePricing.noQuotaHarnessPricing(for: "openai/gpt-5", dataSet: data)
+        guard case .claude? = claude else { return XCTFail("claude-sonnet-4-5 did not price from Claude's table") }
+        guard case .codex? = codex else { return XCTFail("gpt-5 did not price from Codex's table") }
+        XCTAssertNil(CostUsagePricing.noQuotaHarnessPricing(for: "deepseek/deepseek-chat", dataSet: data))
+        XCTAssertNil(CostUsagePricing.noQuotaHarnessPricing(for: "cursor-small", dataSet: data))
     }
 }

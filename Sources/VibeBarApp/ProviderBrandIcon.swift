@@ -701,20 +701,24 @@ struct QuotaBrandIconView: View {
 /// the one harness with no tool of its own — its quota rides in on Cursor's
 /// `grok_bot_weekly` bucket — so it is resolved to its own `BrandMark`
 /// instead of borrowing the account holder's mark or Grok Build's.
+///
+/// Which of those applies is the catalogue's one resolved answer
+/// (`UsageHarness.mark`); this view only draws it.
 struct HarnessBrandIconView: View {
     let harness: Harness
     var size: CGFloat = 16
     var brandColored: Bool = false
 
     var body: some View {
-        if let mark = harness.brandMark {
+        switch harness.catalogMark {
+        case .brand(let mark):
             BrandMarkIconView(mark: mark, size: size, brandColored: brandColored)
-        } else if let tool = harness.quotaTool ?? harness.brandTool {
+        case .tool(let tool):
             ToolBrandIconView(tool: tool, size: size, brandColored: brandColored)
-        } else {
+        case .symbol(let name):
             // A session-only harness this build has no mark for: the same
             // SF Symbol placeholder a misc provider without an SVG gets.
-            Image(systemName: harness.placeholderSystemImage)
+            Image(systemName: name)
                 .resizable()
                 .scaledToFit()
                 .frame(width: size, height: size)
@@ -754,6 +758,11 @@ extension Harness {
 
     /// The placeholder for a session-only harness with no mark in this build.
     var placeholderSystemImage: String { catalogEntry?.placeholderSymbol ?? "terminal" }
+
+    /// What a session or usage row from this harness draws, resolved once by
+    /// the catalogue: its own mark, its ledger or brand tool's, or a
+    /// placeholder symbol.
+    var catalogMark: ProviderMark { catalogEntry?.mark ?? .symbol(placeholderSystemImage) }
 }
 
 extension ToolType {

@@ -2481,13 +2481,18 @@ one entry point, `ProviderCatalog.quotaIdentity(tool:bucketID:)` —
 company, product if any, SubProvider, names, mark and grouping in one
 answer, so Grok Bot's bucket rule lives in one place; `ToolType.hierarchy`,
 `quotaSubProviderName`, `chatGPTQuotaTitle`, `BrandMark.company` /
-`.subProvider` forward to it. A harness records its maker and its
-**ledger classification** (the SubProvider whose ledger tool its rows are
-filed under — storage, not billing; one event is never counted against
-two SubProviders). Price families say which table a model id falls under,
-not who built it. The kit names marks by `BrandMarkID` and each client
-draws them; draw scale, SF Symbol fallbacks and accents are Apple-only and
-stay out of the contract. The kit does not depend on agent-session-kit:
+`.subProvider` forward to it. A harness records the company it is filed
+under for display (`companyID` — not who made it) and its **ledger
+classification** (the ledger tool its rows are stored under, explicitly,
+plus that tool's SubProvider and whether it is the tool's default
+harness — storage, not billing; one event is never counted against two
+SubProviders). A price family's no-quota prefixes and aliases say only
+which table a no-quota harness's model label is tried against — not that
+it has a price there, nor who built the model. The kit names marks by
+`BrandMarkID` and each client draws them (every entity, and
+`ProviderCatalog.providerMark(_:)` for an id, gives Apple clients the full
+`ProviderMark`); draw scale, SF Symbol fallbacks and accents are
+Apple-only and stay out of the contract. The kit does not depend on agent-session-kit:
 Core owns the `Harness` ↔ `HarnessID` bridge (`Harness+Catalog.swift`),
 and `ProviderCatalogTests` holds the lists and display names equal, as it
 does the remaining switches (`Harness.quotaTool`, `companyName`,
