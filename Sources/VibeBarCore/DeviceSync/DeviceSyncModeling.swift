@@ -114,8 +114,40 @@ public enum DeviceSyncOfficialRestart: Sendable, Equatable {
     case anotherGroup
 }
 
+/// A group this Mac created whose credential and signed first roster are
+/// stored but which the relay has not accepted yet. The running engine
+/// finishes it with the keys and the recovery key it was made with.
+public struct DeviceSyncFinishingGroup: Sendable, Equatable {
+    public let group: String
+    public let relay: String
+
+    public init(group: String, relay: String) {
+        self.group = group
+        self.relay = relay
+    }
+
+    public init(_ unfinished: SyncUnfinishedBootstrap) {
+        self.init(group: unfinished.workspace, relay: unfinished.origin.url.absoluteString)
+    }
+}
+
+/// What opening Set Up the First Mac, or a creation that failed, leads to.
+public enum DeviceSyncFirstMacStart: Sendable, Equatable {
+    /// Nothing is stored: new keys and a new recovery key.
+    case prepare
+    /// A creation is stored but unfinished. No new keys, no second request,
+    /// no other recovery key: the engine's loop publishes the stored roster.
+    case finish(DeviceSyncFinishingGroup)
+
+    public init(unfinished: SyncUnfinishedBootstrap?) {
+        self = unfinished.map { .finish(DeviceSyncFinishingGroup($0)) } ?? .prepare
+    }
+}
+
 public struct DeviceSyncPresentation: Sendable, Equatable {
     public var status: SyncDeviceSnapshot
+    /// A creation this Mac stored and is still finishing.
+    public var finishing: DeviceSyncFinishingGroup?
     public var usage: [String: DeviceUsageTotals]
     public var quota: DeviceSyncQuotaSelection
     public var library: DeviceSyncLibraryStatus

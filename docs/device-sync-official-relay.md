@@ -67,7 +67,34 @@ involved in joining, and syncing never uses the sign-in.
    with the suspension back-off, and the sheet ends on "The service has paused
    this group". The group finishes by itself once it is resumed, without
    another press; pressing Create Group again in the meantime waits on the
-   same back-off, and once the roster is out it simply succeeds.
+   same back-off, and once the roster is out it simply succeeds. An ordinary
+   failure at that point (the relay cannot be reached) is handled the same
+   way: see [An unfinished creation](#an-unfinished-creation).
+
+## An unfinished creation
+
+Once the relay credential and the signed roster version 1 are stored, the
+group needs nothing more from the person or the control plane: no new keys,
+no second request and no other recovery key. Whenever Vibe Bar finds such a
+stored creation — right after a creation that failed to publish the roster,
+at launch, and when Set Up the First Mac is opened — it starts syncing, and
+the running loop publishes the stored roster by itself as soon as the relay
+answers (`DeviceSyncEngine.unfinishedBootstrap`, then `start`). Until then:
+
+- Settings › Device Sync shows the group, with this Mac waiting, offline or
+  paused and the relay's state, and **Leave** — not the set-up card.
+- The first-Mac sheet makes no keys and offers no second creation: it shows
+  "Creating the group…" (or the relay's state) with the group id and the
+  relay address, and **Done**. When the roster goes out while it is open, it
+  ends on "The group is ready".
+- The recovery key confirmed before the creation is the one the stored roster
+  carries; nothing asks to save another.
+
+This holds for the Vibe Bar relay and for your own relay alike. **Leave** is
+the way to abandon a stored creation: it removes the stored keys and
+credential, and the next Set Up the First Mac starts from new keys. On the
+Vibe Bar relay the creation's request id stays kept after leaving, so that
+creation is re-issued under the same id rather than made again.
 
 ## Retries and answers
 
@@ -96,9 +123,10 @@ retry is automatic or yours, however long it is; only a `Retry-After` over a
 day is read as a day, a sanity ceiling against a broken header. Vibe Bar
 retries by itself only when the wait is at most a minute.
 
-A credential the control plane issued is kept in memory until the group is
-created, so a failure while publishing the roster retries with that
-credential rather than asking for a new one. It belongs to the sign-in that
+A credential the control plane issued is kept in memory until the engine has
+stored it with the signed roster; from then on a failure while publishing the
+roster is the engine's to retry (see above), so it never asks for a new one.
+It belongs to the sign-in that
 asked for it: signing out, or signing in as another account or at another
 control plane, forgets it. If the control plane is asked
 again anyway — after a sign-out and sign-in, say — it re-issues the
@@ -108,8 +136,9 @@ it publishes the roster (`DeviceSyncEngine.bootstrap`).
 
 The unfinished attempt — its request id, whether it asked for another group,
 the region the server bound the id to, the time the server's last
-`Retry-After` ends (as a wall-clock time), and whose sign-in it is (the
-control plane's address and the account id) — is kept inside that control
+`Retry-After` ends (as a wall-clock time), whose sign-in it is (the
+control plane's address and the account id) and, once the credential is
+issued, the group id it was issued for — is kept inside that control
 plane's Keychain entry, beside the sign-in token. None of it is a secret, and
 no new file appears. It is written before the first request with that id is
 sent, and if it cannot be written nothing is sent: a Keychain that refuses
@@ -122,7 +151,10 @@ the same account at the same control plane resumes it: the same id, sent with
 the reopened sheet's newly made public keys, which the control plane accepts
 for the same id until the roster is published, and not before the stored
 `Retry-After` time — a time already past means no wait, and one more than a
-day away (a clock that was changed) is read as a day. It is removed when the roster is published, when
+day away (a clock that was changed) is read as a day. It is removed when the roster is published — by
+the sheet that created the group, or, for a creation the engine finished
+later (after a closed sheet, a relaunch or a pause), once this Mac is a
+member of the group the attempt names — when
 you choose **Start a New Attempt** or **Create Another Group** (the new
 attempt replaces it), and on **Sign Out** with the token. Another account or
 another control plane never uses it, and signing in again as the same
@@ -135,12 +167,12 @@ account keeps it.
   sign-in can no longer resume uses a new id; for **Create Another Group**
   whose answer was lost, that leaves the first group behind as an empty group
   the owner can delete.
-- A group the relay's operator paused before its roster went out keeps its
-  attempt when the sheet closes, so a group left before it resumes is
-  re-issued under the same id rather than made again. Once the running sync
-  publishes that roster, the attempt is not removed until the next new
-  attempt or sign-out; sending it again gets `409 workspace_exists`, the same
-  answer a new id would get.
+- A creation the engine finishes later keeps its attempt until the roster
+  goes out, so a group left before then is re-issued under the same id
+  rather than made again. An attempt written by an earlier build, without
+  the group id, is not removed when that roster goes out, only on the next
+  new attempt or sign-out; sending it again gets `409 workspace_exists`, the
+  same answer a new id would get.
 - The control plane names the relay. Vibe Bar uses the `relay_url` the
   bootstrap answer carries, after checking that it is an `https` origin,
   without comparing it with the region that was listed.
@@ -199,7 +231,10 @@ stored `Retry-After` time waited out, a past one ignored, a far one cut to a
 day; an older record without it still read), an id the Keychain refused to
 keep never sent, and
 the old token deleted before it is revoked, and `DeviceSyncRoleTests` the roster roles and their
-device-list tags; both need no environment.
+device-list tags; `DeviceSyncFinishingDecisionTests` covers the choice
+between finishing a stored creation and making new keys, Settings showing a
+stored creation as the group, and the group id kept with the attempt (an
+older record without it still read). None of them needs an environment.
 
 The others start real processes and skip unless their variables are set:
 
@@ -207,6 +242,7 @@ The others start real processes and skip unless their variables are set:
 | --- | --- |
 | `OfficialRelayIntegrationTests` | `VIBEBAR_RELAY_SOURCE`: a `vibebar-relay` checkout. Signs in, lists regions, bootstraps with a lost first answer and syncs a second device against a loopback stand-in for the control plane and the real loopback relay; and publishes the roster with a re-issued credential after the first publish failed. |
 | `DeviceSyncSuspensionTests` | `VIBEBAR_RELAY_SOURCE`, pointing at a relay source that has the suspend route. Suspends and resumes a workspace through the relay's administration API: a group in use (relaunched while suspended), and a first Mac suspended between being issued its credential and publishing its roster. |
+| `DeviceSyncUnfinishedBootstrapTests` | `VIBEBAR_RELAY_SOURCE`. Stops the relay after the first Mac stored its credential and roster, relaunches the engine over the same store and keychain, brings the relay back and sees the group finish without new keys or another `bootstrap`; and leaves a stored creation. |
 | `DeviceSyncProbeWriterTests` | `VIBEBAR_PROBE_SOURCE` (a `vibebar-probe` checkout with the `join` command) and `VIBEBAR_RELAY_SOURCE`; also `VIBEBAR_PROBE_PYTHON` (a Python 3.10+ interpreter with `cryptography`) unless the probe checkout has `.venv/bin/python`. |
 
 The loopback relay runs with `<VIBEBAR_RELAY_SOURCE>/.venv/bin/python`

@@ -27,6 +27,14 @@ public enum SyncBootstrapOutcome: Sendable, Equatable {
     case suspended
 }
 
+/// A first device whose credential and signed genesis roster are stored but
+/// whose roster the relay has not accepted yet. It needs no new keys and no
+/// new credential: the running loop publishes the stored roster.
+public struct SyncUnfinishedBootstrap: Sendable, Equatable {
+    public let workspace: String
+    public let origin: SyncRelayOrigin
+}
+
 public struct SyncRecoverySession: Sendable {
     public let activeDevices: [String: SyncDeviceKind]
     package let recovery: SyncRecoveryKey
@@ -48,6 +56,18 @@ extension DeviceSyncEngine {
         case .joining: guard try await store.metadata("accept") == nil else { return }
         }
         _ = try await forgetMembership()
+    }
+
+    /// The group this Mac signed and stored but the relay has not accepted
+    /// yet, if any. `start()` finishes it with the stored keys and roster;
+    /// `prepareBootstrap()` refuses while it exists, and leaving abandons it.
+    /// Reads nothing over the network and creates no store.
+    public func unfinishedBootstrap() async throws -> SyncUnfinishedBootstrap? {
+        guard await hasStoredState() else { return nil }
+        return try await exclusive(reportFailures: false) {
+            guard let current = try await restore(), current.configuration.phase == .bootstrap else { return nil }
+            return SyncUnfinishedBootstrap(workspace: current.workspace, origin: current.configuration.origin)
+        }
     }
 
     public func prepareBootstrap() async throws -> SyncBootstrapDraft {

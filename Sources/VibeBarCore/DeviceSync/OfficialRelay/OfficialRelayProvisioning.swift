@@ -248,7 +248,9 @@ public struct OfficialRelayBootstrapAttempt: Sendable, Equatable {
 /// written before the first request with the id goes out — when it cannot
 /// be written, that request is not sent
 /// (`OfficialRelayProvisioner.provision(keeping:in:…)`) — and removed when
-/// the roster is published,
+/// the roster is published — by the sheet that created the group or, for a
+/// creation the engine finished later (a relaunch, a closed sheet, a resumed
+/// group), once this Mac is a member of the group the record names —
 /// when the person starts a new attempt (replaced by the new one) and with
 /// the token on sign-out. The server re-issues the first credential for the
 /// same id, with whatever public keys it is sent, until the roster is
@@ -264,33 +266,42 @@ public struct OfficialRelayPendingCreation: Codable, Sendable, Equatable {
     /// `OfficialRelayCreation.Owner`: the control-plane origin and account.
     public let origin: String
     public let account: String
+    /// The group the server issued the first credential for, once it has:
+    /// what ties the record to a creation the engine finishes later. Absent
+    /// before then and from a record written before it existed.
+    public let workspace: String?
 
-    public init(_ attempt: OfficialRelayBootstrapAttempt, owner: OfficialRelayCreation.Owner) {
-        self.init(attempt, origin: owner.origin.text, account: owner.account)
+    public init(_ attempt: OfficialRelayBootstrapAttempt, owner: OfficialRelayCreation.Owner, workspace: String? = nil) {
+        self.init(attempt, origin: owner.origin.text, account: owner.account, workspace: workspace)
     }
 
-    private init(_ attempt: OfficialRelayBootstrapAttempt, origin: String, account: String) {
+    private init(_ attempt: OfficialRelayBootstrapAttempt, origin: String, account: String, workspace: String?) {
         requestID = attempt.requestID
         createNew = attempt.createNew
         boundRegion = attempt.boundRegion
         notBefore = attempt.notBeforeDate.map { Int64($0.timeIntervalSince1970.rounded(.up)) }
         self.origin = origin
         self.account = account
+        self.workspace = workspace
     }
 
     /// The same owner's record for `attempt` as it stands now: a deadline
     /// the server moved, a bound node.
     public func updated(from attempt: OfficialRelayBootstrapAttempt) -> Self {
-        Self(attempt, origin: origin, account: account)
+        Self(attempt, origin: origin, account: account, workspace: workspace)
     }
 
     public func belongs(to owner: OfficialRelayCreation.Owner) -> Bool {
         origin == owner.origin.text && account == owner.account
     }
 
+    /// Whether this record's id produced `group`, so this Mac's membership
+    /// of it means the roster is published and the id has done its work.
+    public func created(group: String) -> Bool { workspace == group }
+
     private enum CodingKeys: String, CodingKey {
         case requestID = "request_id", createNew = "new", boundRegion = "bound_region", notBefore = "not_before",
-             origin, account
+             origin, account, workspace
     }
 }
 
@@ -333,7 +344,7 @@ public struct OfficialRelayCreation: Sendable {
 
     /// What to keep in the vault for this creation; nil before it is bound.
     public var pending: OfficialRelayPendingCreation? {
-        owner.map { OfficialRelayPendingCreation(attempt, owner: $0) }
+        owner.map { OfficialRelayPendingCreation(attempt, owner: $0, workspace: issued?.credential.workspace) }
     }
 
     /// Sign-out, a closed sheet, a created group.

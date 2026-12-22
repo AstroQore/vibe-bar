@@ -604,7 +604,16 @@ private struct FirstMacSheet: View {
         customControlPlane ? try? ControlPlaneOrigin(controlPlaneText) : .default
     }
 
+    /// A creation this Mac stored and the engine is still finishing; the
+    /// sheet shows it instead of making new keys.
+    private var finishing: DeviceSyncFinishingGroup? { created == nil ? presentation.finishing : nil }
+
     private var progress: String? {
+        // Only while it is actually trying: an issue the relay reported is
+        // said in the sheet instead.
+        if finishing != nil {
+            return DeviceSyncIssue(presentation.status.local) == nil ? L10n.Settings.DeviceSync.First.creating : nil
+        }
         if presentation.operation == .creatingWorkspace, let until = official.waitingUntil {
             return L10n.Settings.DeviceSync.Official.waiting(time: AppLocale.string(until, dateStyle: .none, timeStyle: .short))
         }
@@ -632,7 +641,7 @@ private struct FirstMacSheet: View {
             subtitle: subtitle,
             progress: progress,
             error: errorText,
-            height: step == .relay && created == nil ? 600 : 410
+            height: step == .relay && created == nil && finishing == nil ? 600 : 410
         ) {
             content
         } buttons: {
@@ -654,12 +663,20 @@ private struct FirstMacSheet: View {
             // The keys go once the relay has accepted them, whatever the
             // first sync after that did.
             if old == .creatingWorkspace, presentation.bootstrap == nil {
-                created = official.created.map { Created(group: $0.group, relay: $0.relay, paused: $0.paused) } ?? creating
+                // A creation stored before it failed is being finished, not
+                // created: the sheet says so until the engine is done.
+                created = official.created.map { Created(group: $0.group, relay: $0.relay, paused: $0.paused) }
+                    ?? (presentation.finishing == nil ? creating : nil)
                 credential = ""
             } else {
                 prepare()
                 loadRegionsIfSignedIn()
             }
+        }
+        .onChange(of: presentation.finishing) { old, new in
+            // The engine published the stored roster while the sheet was open.
+            guard let old, new == nil, presentation.isMember else { return }
+            created = Created(group: old.group, relay: old.relay)
         }
         .onChange(of: official.account) { _, _ in loadRegionsIfSignedIn() }
         .onChange(of: step) { _, _ in loadRegionsIfSignedIn() }
@@ -679,7 +696,7 @@ private struct FirstMacSheet: View {
     }
 
     private var subtitle: String? {
-        guard created == nil else { return nil }
+        guard created == nil, finishing == nil else { return nil }
         return step == .key ? L10n.Settings.DeviceSync.First.keySubtitle : L10n.Settings.DeviceSync.First.relaySubtitle
     }
 
@@ -700,6 +717,8 @@ private struct FirstMacSheet: View {
                 }
                 .padding(.top, 6)
             }
+        } else if let finishing {
+            finishingView(finishing)
         } else if let keys = presentation.bootstrap {
             switch step {
             case .key: recoveryKey(keys.recoveryCode)
@@ -727,6 +746,26 @@ private struct FirstMacSheet: View {
             }
         } else if presentation.error == nil {
             SheetProgress(text: L10n.Settings.DeviceSync.First.making)
+        }
+    }
+
+    /// The group is stored with this Mac's keys and the recovery key already
+    /// saved; the engine publishes it by itself, so there is nothing to
+    /// create and nothing to confirm again.
+    private func finishingView(_ group: DeviceSyncFinishingGroup) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let issue = DeviceSyncIssue(presentation.status.local) {
+                DeviceSyncNotice(
+                    systemImage: issue == .suspended ? "pause.circle" : "exclamationmark.triangle.fill",
+                    tint: issue.needsAttention ? .orange : .secondary,
+                    title: issue.title,
+                    // The unreachable relay's detail speaks of an earlier
+                    // sync, which a new group never had.
+                    detail: issue == .relayUnreachable ? nil : issue.detail
+                ) { EmptyView() }
+            }
+            savedRow(L10n.Settings.DeviceSync.groupID, group.group)
+            savedRow(L10n.Settings.DeviceSync.relayAddress, group.relay)
         }
     }
 
@@ -842,7 +881,7 @@ private struct FirstMacSheet: View {
 
     @ViewBuilder
     private var buttons: some View {
-        if created != nil {
+        if created != nil || finishing != nil {
             Button(L10n.Common.done) { dismiss() }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
@@ -892,7 +931,7 @@ private struct FirstMacSheet: View {
     }
 
     private func prepare() {
-        guard created == nil, presentation.operation == nil, presentation.error == nil,
+        guard created == nil, finishing == nil, presentation.operation == nil, presentation.error == nil,
               presentation.bootstrap == nil else { return }
         model.perform(.prepareWorkspace)
     }
@@ -911,7 +950,8 @@ private struct FirstMacSheet: View {
     /// A sign-in kept from before counts as having chosen the hosted relay;
     /// without one, nothing is asked of the control plane until Sign In.
     private func loadRegionsIfSignedIn() {
-        guard step == .relay, mode == .official, created == nil, official.account != nil, official.regions.isEmpty,
+        guard step == .relay, mode == .official, created == nil, finishing == nil, official.account != nil,
+              official.regions.isEmpty,
               official.failure == nil, presentation.operation == nil, let controlPlane else { return }
         model.perform(.officialRegions(controlPlane: controlPlane))
     }

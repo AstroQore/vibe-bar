@@ -22,7 +22,9 @@ public enum DeviceSyncStage: Sendable, Equatable {
             self = .member
         } else if presentation.verification != nil {
             self = .joining
-        } else if DeviceSyncIssue(status.local) != nil {
+        } else if DeviceSyncIssue(status.local) != nil || presentation.finishing != nil {
+            // A creation still being finished is the group, waiting: its
+            // way out is leaving, and it offers no second creation.
             self = .member
         } else if status.local == .unknown {
             self = .recovering

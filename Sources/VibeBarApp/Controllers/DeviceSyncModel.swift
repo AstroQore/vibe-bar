@@ -242,12 +242,20 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             defer { self?.startup = nil }
             guard await engine.hasStoredState(), !Task.isCancelled, let self else { return }
             do {
+                // A creation stored before the last launch ended, or before
+                // its sheet closed, is finished by the loop started here
+                // with the keys it was made with. A vault that cannot be
+                // read now is `start()`'s to report, not this question's.
+                if case let .finish(group) = DeviceSyncFirstMacStart(unfinished: (try? await engine.unfinishedBootstrap()) ?? nil) {
+                    presentation.finishing = group
+                }
                 _ = try await engine.start()
                 try Task.checkCancellation()
                 let state = await engine.snapshot
-                if state.local == .notConfigured { await engine.stop(); return }
+                if state.local == .notConfigured, presentation.finishing == nil { await engine.stop(); return }
                 presentation.verification = try? await engine.pendingJoinVerification()
                 activate(engine)
+                await settleFinishing(engine)
             } catch {
                 if !Task.isCancelled {
                     presentation.status = await engine.snapshot
@@ -447,6 +455,12 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     private func run(_ action: DeviceSyncAction, engine: DeviceSyncEngine) async throws {
         switch action {
         case .prepareWorkspace:
+            // A creation already stored is finished, never made again: no
+            // new keys, no second request, no other recovery key to save.
+            if case let .finish(group) = DeviceSyncFirstMacStart(unfinished: try await engine.unfinishedBootstrap()) {
+                beginFinishing(group)
+                return
+            }
             let draft = try await engine.prepareBootstrap()
             try Task.checkCancellation()
             bootstrapDraft = draft
@@ -455,8 +469,13 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                 agreementPublicKey: draft.agreementPublicKey, recoveryCode: draft.recoveryCode)
         case let .createWorkspace(credential, origin, confirmed):
             guard let bootstrapDraft else { throw DeviceSyncFailure.invalidInput }
-            try await engine.bootstrap(bootstrapDraft, credential: credential, origin: origin, recoverySaved: confirmed,
-                                       collections: DeviceSyncEngine.currentCollections.union(["device", "usage"]))
+            do {
+                try await engine.bootstrap(bootstrapDraft, credential: credential, origin: origin, recoverySaved: confirmed,
+                                           collections: DeviceSyncEngine.currentCollections.union(["device", "usage"]))
+            } catch {
+                if await finishStoredCreation(engine) { return }
+                throw error
+            }
             self.bootstrapDraft = nil
             presentation.bootstrap = nil
             try await startMember(engine)
@@ -731,6 +750,10 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             switch outcome {
             case let .provisioned(value):
                 officialCreation.issued = value
+                // The group goes into the record beside its id, so a
+                // creation the engine finishes later (after a relaunch or a
+                // closed sheet) still clears the id once it is a member.
+                await recordOfficialCreation(officialCreation.pending, stored: &stored, account: account, token: session.token)
             case .needsSignIn:
                 await Task.detached { account.forget() }.value
                 presentation.official.account = nil
@@ -762,14 +785,26 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         // A group the relay's operator paused before its roster went out is
         // not an error: the credential and the roster stay stored, and the
         // engine finishes it by itself once the group is resumed.
-        let result = try await engine.bootstrapAndStart(
-            bootstrapDraft, credential: issued.credential, origin: issued.relay, recoverySaved: recoverySaved,
-            collections: DeviceSyncEngine.currentCollections.union(["device", "usage"]))
+        let result: SyncBootstrapOutcome
+        do {
+            result = try await engine.bootstrapAndStart(
+                bootstrapDraft, credential: issued.credential, origin: issued.relay, recoverySaved: recoverySaved,
+                collections: DeviceSyncEngine.currentCollections.union(["device", "usage"]))
+        } catch {
+            // Stored, then the roster could not go out (an ordinary network
+            // failure): the engine finishes it, so nothing asks again.
+            if await finishStoredCreation(engine) { return }
+            throw error
+        }
         // The roster is published: the id has done its work. A paused group
         // keeps it until its roster goes out, so a group left before then
-        // is re-issued under the same id rather than made again.
+        // is re-issued under the same id rather than made again; it is
+        // cleared once this Mac is a member (`settleFinishing`).
         if result == .created {
             await recordOfficialCreation(nil, stored: &stored, account: account, token: session.token)
+        } else {
+            presentation.finishing = DeviceSyncFinishingGroup(group: issued.credential.workspace,
+                                                              relay: issued.relay.url.absoluteString)
         }
         officialCreation.forget()
         self.bootstrapDraft = nil
@@ -793,6 +828,50 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         throw DeviceSyncFailure.invitationExpired
     }
 
+    /// After a creation failed: when its credential and signed roster were
+    /// stored before it did, the sheet shows the group being finished and
+    /// the engine's loop publishes the roster by itself. Asked outside the
+    /// operation's cancellation, so a sheet closing at that moment cannot
+    /// leave the stored creation idle. Returns whether it took over.
+    private func finishStoredCreation(_ engine: DeviceSyncEngine) async -> Bool {
+        let unfinished = await Task { (try? await engine.unfinishedBootstrap()) ?? nil }.value
+        guard case let .finish(group) = DeviceSyncFirstMacStart(unfinished: unfinished) else { return false }
+        beginFinishing(group)
+        return true
+    }
+
+    /// Nothing of the sheet's own draft is needed any more: the engine holds
+    /// the keys, the credential and the signed roster. Its loop runs outside
+    /// any sheet operation (`startWhenConfigured`), so closing the sheet does
+    /// not stop it.
+    private func beginFinishing(_ group: DeviceSyncFinishingGroup) {
+        presentation.finishing = group
+        bootstrapDraft = nil
+        presentation.bootstrap = nil
+        officialCreation.forget()
+        startWhenConfigured()
+    }
+
+    /// The engine published the stored roster: this Mac is a member of the
+    /// group it was finishing. The request id a hosted-relay creation kept
+    /// for that group has done its work and is cleared, off the main actor.
+    private func settleFinishing(_ engine: DeviceSyncEngine) async {
+        guard let group = presentation.finishing, await engine.membership() != nil else { return }
+        let state = await engine.snapshot
+        guard state.details.contains(where: \.isLocal), presentation.finishing == group else { return }
+        presentation.status = state
+        presentation.finishing = nil
+        let store = controlPlaneStore
+        let account = officialAccount(presentation.preferences.controlPlaneOrigin)
+        let origin = account.client.origin
+        await Task.detached {
+            guard let session = try? store.read(origin), session.pendingCreation?.created(group: group.group) == true else {
+                return
+            }
+            _ = try? account.recordPendingCreation(nil, token: session.token)
+        }.value
+    }
+
     private func startMember(_ engine: DeviceSyncEngine) async throws {
         _ = try await engine.start()
         activate(engine)
@@ -808,6 +887,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                     presentation.status = state
                     requestRefresh()
                 }
+                if presentation.finishing != nil { await settleFinishing(engine) }
             }
         }
         refreshLoop = Task { [weak self] in

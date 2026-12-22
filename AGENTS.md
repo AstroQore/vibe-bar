@@ -2095,7 +2095,9 @@ capture against § 8 before committing it — a screenshot is source content.
     at another control plane, forgets both. The unfinished attempt — request
     id, `new`, the node the server bound it to, the server's retry deadline
     as wall-clock Unix seconds (`not_before`, optional so older records still
-    decode), and its owner (control-plane origin and account id), no secret —
+    decode), its owner (control-plane origin and account id) and, once the
+    credential is issued, the group it was issued for (`workspace`, optional
+    likewise), no secret —
     also outlives a closed sheet as `OfficialRelayPendingCreation` inside that
     control plane's existing vault entry (`ControlPlaneSession.pendingCreation`,
     written off the main actor only while the same sign-in is stored, before
@@ -2108,7 +2110,10 @@ capture against § 8 before committing it — a screenshot is source content.
     that is no longer this token sends nothing and asks to sign in. A
     reopened sheet of the same owner resends that id with its new keys, not
     before the restored deadline (a past one is no wait, one beyond
-    `maximumRetryAfter` from now is clamped to it). It is removed when the roster is published, replaced by a new
+    `maximumRetryAfter` from now is clamped to it). It is removed when the roster is published — by the
+    sheet that created the group, or by `DeviceSyncModel.settleFinishing`
+    once this Mac is a member of the group the record names, for a creation
+    the engine finished later — replaced by a new
     attempt the person chose, and deleted with the token on sign-out or a
     `401`; another account or control plane never resumes it. A credential
     the control plane re-issued before genesis replaces the stored relay
@@ -2133,6 +2138,14 @@ capture against § 8 before committing it — a screenshot is source content.
     `device-sync-v2` identity through `DeviceSyncEngine.bootstrapAndStart`,
     which treats `403 workspace_suspended` while publishing roster version 1
     as the ordinary suspended state and finishes the group once it resumes.
+    Any other failure after the credential and the signed roster were stored
+    (an unreachable relay, say) is no reason to ask again either: the model
+    finds the stored creation (`DeviceSyncEngine.unfinishedBootstrap`,
+    decided by `DeviceSyncFirstMacStart`) after that failure, at launch and
+    when the first-Mac sheet opens, starts the engine so its loop publishes
+    the stored roster, and the sheet shows the group being finished instead
+    of making new keys or another recovery key — for the self-hosted path
+    too. Leaving abandons a stored creation.
   - *Nothing new on disk.* `settings.json` gains only
     `deviceSync.controlPlane`, written after a sign-in at a non-default
     control plane succeeded. No request or response body is written or

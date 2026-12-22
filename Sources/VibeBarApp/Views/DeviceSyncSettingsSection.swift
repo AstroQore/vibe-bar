@@ -488,8 +488,10 @@ struct DeviceSyncSettingsSection: View {
         }
     }
 
+    /// A group still being finished has no other device yet either.
     private var isLastDevice: Bool {
-        model.devices.contains(where: \.isLocal) && !model.devices.contains { !$0.isLocal && $0.status != .removed }
+        if presentation.finishing != nil { return true }
+        return model.devices.contains(where: \.isLocal) && !model.devices.contains { !$0.isLocal && $0.status != .removed }
     }
 
     @ViewBuilder
