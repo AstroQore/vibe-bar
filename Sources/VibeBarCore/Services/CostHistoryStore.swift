@@ -179,7 +179,13 @@ public actor CostHistoryStore {
     /// stored days hold the sum of both). Their recent days are
     /// replaced by the first complete scan, as v3 did for Codex.
     /// v7: move reopened AntiGravity desktop requests to their model-step days.
-    private static let currentHistoryCorrectionVersion = 7
+    /// v8: Codex auto-review responses. Rollouts the previous parser read
+    /// counted some reviews twice (the ledger's `codex_guardian_copy_v1`
+    /// re-read removed those rows), and a scan that met the parent thread's
+    /// copy of a review before the guardian's priced it at the parent's tier
+    /// — both only ever high, so max-merge kept them. The first complete
+    /// Codex scan replaces its recent days, as v3 did.
+    private static let currentHistoryCorrectionVersion = 8
 
     /// How far back a pending recent-day replacement reaches, counting
     /// today: the request ledger's detail window, so the cost cards and the
@@ -860,6 +866,12 @@ public actor CostHistoryStore {
             if storage.pendingStepDateRepair == true {
                 recent.append(ToolType.antigravity.rawValue)
             }
+            storage.pendingRecentDayReplacements = recent
+        }
+        // v8: Codex days holding a review twice, or at its parent's tier.
+        if applied < 8 {
+            var recent = storage.pendingRecentDayReplacements ?? []
+            if !recent.contains(ToolType.codex.rawValue) { recent.append(ToolType.codex.rawValue) }
             storage.pendingRecentDayReplacements = recent
         }
         storage.historyCorrectionVersion = Self.currentHistoryCorrectionVersion

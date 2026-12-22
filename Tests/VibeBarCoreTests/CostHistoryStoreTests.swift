@@ -771,6 +771,32 @@ final class CostHistoryStoreTests: XCTestCase {
         return scanned
     }
 
+    /// v8: a file every earlier correction already reached still queues
+    /// Codex once more — its recent days may hold an auto-review twice, or
+    /// at the parent thread's tier — and only Codex.
+    func testCorrectionEightReplacesRecentCodexDaysOnly() async throws {
+        let fixture = try codexCorrectionFixture("CodexReviewCorrection", correctionVersion: 7, entries: [
+            ("codex", 3, 2.09, 900_000),
+            ("claude", 3, 12, 120_000)
+        ])
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let today = fixture.today
+        let store = CostHistoryStore(fileURL: fixture.url)
+        let unlimited = CostDataSettings.unlimitedRetentionDays
+
+        _ = await store.mergeAndAugment(codexScan([
+            DailyCostPoint(date: day(today, 3), costUSD: 2, totalTokens: 890_000)
+        ]), retentionDays: unlimited)
+        await store.flushPendingWrites()
+        let codex = await store.history(for: .codex, days: nil, retentionDays: unlimited).days
+        XCTAssertEqual(codex.map(\.costUSD), [2], "the complete scan lowers the pinned day")
+        let raw = try String(contentsOf: fixture.url, encoding: .utf8)
+        XCTAssertTrue(raw.contains(#""historyCorrectionVersion":8"#), raw)
+        XCTAssertFalse(raw.contains("pendingRecentDayReplacements"), "applied once: \(raw)")
+        let claude = await store.history(for: .claude, days: nil, retentionDays: unlimited).days
+        XCTAssertEqual(claude.map(\.costUSD), [12])
+    }
+
     /// The first complete Codex scan after the correction lowers the recent
     /// days the old parser inflated — max-merge never could — and leaves
     /// days outside the window, days the scan read no file for, and every
@@ -900,7 +926,7 @@ final class CostHistoryStoreTests: XCTestCase {
     /// A file already past the correction — or a fresh one — never
     /// replaces anything.
     func testCorrectedOrFreshHistoryOnlyMaxMerges() async throws {
-        let fixture = try codexCorrectionFixture("CodexCorrectionDone", correctionVersion: 6, entries: [
+        let fixture = try codexCorrectionFixture("CodexCorrectionDone", correctionVersion: 8, entries: [
             ("codex", 2, 900, 9_000_000)
         ])
         defer { try? FileManager.default.removeItem(at: fixture.directory) }
