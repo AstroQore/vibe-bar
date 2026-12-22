@@ -201,7 +201,7 @@ public enum CostUsageScanner {
                         if eventSink != nil {
                             priced.append(PricedUsageEvent(event: event, costUSD: optionalCost))
                         }
-                        count(event, costUSD: cost, source: cacheKey)
+                        count(event, costUSD: cost, source: CostUsageScanCache.entryKey(for: cacheKey))
                     }
                     return priced
                 }
@@ -259,7 +259,7 @@ public enum CostUsageScanner {
                     if eventSink != nil {
                         priced.append(PricedUsageEvent(event: parsedEvent, costUSD: optionalCost))
                     }
-                    count(parsedEvent, costUSD: cost, source: cacheKey)
+                    count(parsedEvent, costUSD: cost, source: CostUsageScanCache.entryKey(for: cacheKey))
                 }
                 // Only a file we actually read describes its own contents.
                 // Caching `[]` against a live fingerprint after a failed read
@@ -285,7 +285,7 @@ public enum CostUsageScanner {
                     // The same rules as a replay: one copy per request.
                     autoreleasepool {
                         for event in entry.events where isRetained(event.date, cutoff: cutoff) {
-                            count(event, costUSD: costUSD(tool: .codex, event: event, pricing: pricing), source: cacheKey)
+                            count(event, costUSD: costUSD(tool: .codex, event: event, pricing: pricing), source: CostUsageScanCache.entryKey(for: cacheKey))
                         }
                     }
                 }
@@ -312,7 +312,7 @@ public enum CostUsageScanner {
     struct CodexGuardianCopy {
         let event: CostUsageScanCache.ParsedEvent
         let costUSD: Double
-        /// The rollout's canonical path — the ledger's `source_key`.
+        /// The ledger's `source_key` for the rollout (the hashed canonical path), so ties break the same way.
         let source: String
 
         /// The ledger's `r:` rule: the guardian rollout's own copy beats its
