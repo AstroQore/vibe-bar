@@ -283,18 +283,54 @@ public struct SyncQuotaLayout: Sendable, Equatable {
     /// The accounts with each Mac's shared-pool decision applied, in rank
     /// order: the stand-in account keeps the pool's row alone (with the
     /// finer percentage when the Mac draws one), and the members — rows, or
-    /// whole accounts — are not drawn. A decision is skipped when its row is
-    /// not among `accounts`, or when an account it names was already claimed
-    /// by a decision ranked before it. Applied before duplicates fold, so a
+    /// whole accounts — are not drawn. Applied before duplicates fold, so a
     /// hidden member is never counted as another account's copy.
+    ///
+    /// A decision bound to a device (`SyncQuotaSharedPool.publisher`) only
+    /// ever touches readings that device published, so one Mac's older
+    /// decision can never hide or re-percent another Mac's newer reading:
+    /// - when the reading chosen for any member or `percentFrom` account came
+    ///   from another device, the decision is skipped;
+    /// - when the reading chosen for its row came from another device, the
+    ///   decision hides its own members only, and only when that other
+    ///   device's decision already drew the same row (two Macs reading one
+    ///   portable Grok account, each beside its own device-local Cursor);
+    ///   otherwise it is skipped.
+    ///
+    /// A decision is also skipped when its row is not among `accounts`, or
+    /// when an account it names was already claimed by a decision ranked
+    /// before it.
     static func pooled(_ accounts: [SyncViewQuotaAccount],
                        _ pools: [SyncQuotaSharedPool]) -> ([SyncViewQuotaAccount], [String: PoolRole]) {
-        var byID = Dictionary(accounts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let original = Dictionary(accounts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var byID = original
         var removed: Set<String> = []
         var claimed: Set<String> = []
         var roles: [String: PoolRole] = [:]
+        // The rows drawn for a pool: stand-in account id → its bucket and the
+        // device whose decision drew it.
+        var drawn: [String: (bucket: String, publisher: String?)] = [:]
+
+        func isOwn(_ accountID: String, _ pool: SyncQuotaSharedPool) -> Bool {
+            guard let publisher = pool.publisher, let account = original[accountID] else { return true }
+            return account.device == publisher
+        }
+        func hideMembers(of pool: SyncQuotaSharedPool) {
+            for member in pool.members {
+                guard let account = byID[member.accountID] else { continue }
+                guard let id = member.bucket else { removed.insert(account.id); continue }
+                let rest = account.buckets.filter { $0.id != id }
+                if rest.isEmpty { removed.insert(account.id) } else { byID[account.id] = account.with(buckets: rest) }
+            }
+        }
+
+        var membersOnly: [SyncQuotaSharedPool] = []
         for pool in pools {
-            let named = Set([pool.row.accountID] + pool.members.map(\.accountID) + [pool.percentFrom?.accountID].compactMap { $0 })
+            let others = Set(pool.members.map(\.accountID) + [pool.percentFrom?.accountID].compactMap { $0 })
+                .subtracting([pool.row.accountID])
+            guard others.allSatisfy({ isOwn($0, pool) }) else { continue }
+            guard isOwn(pool.row.accountID, pool) else { membersOnly.append(pool); continue }
+            let named = others.union([pool.row.accountID])
             guard claimed.isDisjoint(with: named), let stand = byID[pool.row.accountID],
                   var bucket = stand.buckets.first(where: { $0.id == pool.row.bucket }) else { continue }
             claimed.formUnion(named)
@@ -308,14 +344,20 @@ public struct SyncQuotaLayout: Sendable, Equatable {
                                                  hasRollingReset: bucket.hasRollingReset, shares: bucket.shares)
                 }
             }
-            for member in pool.members {
-                guard let account = byID[member.accountID] else { continue }
-                guard let id = member.bucket else { removed.insert(account.id); continue }
-                let rest = account.buckets.filter { $0.id != id }
-                if rest.isEmpty { removed.insert(account.id) } else { byID[account.id] = account.with(buckets: rest) }
-            }
+            hideMembers(of: pool)
             byID[stand.id] = stand.with(buckets: [bucket])
             roles[stand.id] = PoolRole(name: pool.name, planFallback: fallback)
+            drawn[stand.id] = (bucket.id, pool.publisher)
+        }
+        // Decisions whose row another device's reading stands for: each hides
+        // its own members once that device's decision drew the same row.
+        for pool in membersOnly {
+            guard let stand = original[pool.row.accountID], let row = drawn[stand.id],
+                  row.bucket == pool.row.bucket, row.publisher == stand.device else { continue }
+            let members = Set(pool.members.map(\.accountID))
+            guard claimed.isDisjoint(with: members) else { continue }
+            claimed.formUnion(members)
+            hideMembers(of: pool)
         }
         return (accounts.compactMap { removed.contains($0.id) ? nil : byID[$0.id] }, roles)
     }
@@ -347,9 +389,11 @@ public struct SyncQuotaLayout: Sendable, Equatable {
     ///   contributing device holds exactly one candidate in it (two
     ///   look-alike accounts on one device are distinct local accounts, and
     ///   which of them another device's copy matches cannot be known);
-    /// - the readings must corroborate: every bucket id whose reset time any
-    ///   candidate carries must carry one on every candidate, all within
-    ///   `resetAgreement` of each other.
+    /// - the readings must corroborate: at least one bucket id must carry a
+    ///   reset time on every candidate, and every bucket id whose reset time
+    ///   any candidate carries must carry one on every candidate, all within
+    ///   `resetAgreement` of each other. With no comparable reset time the
+    ///   group does not fold.
     ///
     /// The newest reading of a folded group stays (the lower device id breaks
     /// a tie) and counts the others in `copies`.
@@ -381,19 +425,24 @@ public struct SyncQuotaLayout: Sendable, Equatable {
     public static let resetAgreement: TimeInterval = 60
 
     /// Whether every shared bucket with a reset time resets at the same
-    /// moment, within `resetAgreement`, on every candidate.
+    /// moment, within `resetAgreement`, on every candidate — and at least one
+    /// bucket does. Readings that carry no reset time at all prove nothing:
+    /// two independent accounts on one plan look exactly alike, so they stay
+    /// separate.
     private static func corroborate(_ group: [SyncViewQuotaAccount]) -> Bool {
         var resets: [String: [Date?]] = [:]
         for account in group {
             for bucket in account.buckets { resets[bucket.id, default: []].append(bucket.resetAt) }
         }
+        var compared = false
         for values in resets.values where values.contains(where: { $0 != nil }) {
             let dates = values.compactMap { $0 }
             guard dates.count == values.count, values.count == group.count,
                   let earliest = dates.min(), let latest = dates.max(),
                   latest.timeIntervalSince(earliest) <= resetAgreement else { return false }
+            compared = true
         }
-        return true
+        return compared
     }
 }
 

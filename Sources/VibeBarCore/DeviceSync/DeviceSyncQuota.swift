@@ -291,11 +291,14 @@ enum SyncQuota {
         /// The payload to publish within `limit`: the full record when it
         /// fits, else the record without product splits (shares are the
         /// first thing to go), else that without the presentation, the shared
-        /// pool and the other optional per-account additions, else nil. The last form
-        /// still carries an empty `presentation` object and each account's
-        /// `device_local` flag (`Additions.marker`), so a viewer keeps
-        /// knowing which tags are per device and this writer reads the same
-        /// shape back after a restart.
+        /// pool and the other optional per-account additions, else the
+        /// documented shape alone, else nil. The third form still carries an
+        /// empty `presentation` object and each account's `device_local` flag
+        /// (`Additions.marker`), so a viewer keeps knowing which tags are per
+        /// device and this writer reads the same shape back after a restart.
+        /// The plain base form is the last resort: a viewer then folds none of
+        /// this writer's accounts (it only folds flagged ones), which is
+        /// recoverable, whereas refusing would withhold every reading.
         func fittedWire(limit: Int = SyncQuota.limit) throws -> SyncJSON? {
             guard entries.count <= maximumAccounts else { return nil }
             let full = wire
@@ -304,7 +307,9 @@ enum SyncQuota {
             let unshared = bare.wire
             if try unshared.encoded().count <= limit { return unshared }
             let minimal = bare.wire(additions: .marker)
-            return try minimal.encoded().count <= limit ? minimal : nil
+            if try minimal.encoded().count <= limit { return minimal }
+            let plain = bare.wire(additions: .none)
+            return try plain.encoded().count <= limit ? plain : nil
         }
 
         init?(_ wire: SyncJSON, now: Int64) {
@@ -319,9 +324,9 @@ enum SyncQuota {
                 guard let entry = SyncQuota.decodeEntry($0, now: now), seen.insert(entry.key).inserted else { return nil }
                 return entry
             }
-            sharedPool = SyncQuotaSharedPool(wire: wire["shared_pool"], accounts: Set(entries.map {
-                $0.tool.rawValue + "/" + $0.accountHash
-            }))
+            sharedPool = SyncQuotaSharedPool(wire: wire["shared_pool"], accounts: Dictionary(entries.map {
+                ($0.tool.rawValue + "/" + $0.accountHash, Set($0.buckets.map(\.id)))
+            }, uniquingKeysWith: { $0.union($1) }))
         }
     }
 

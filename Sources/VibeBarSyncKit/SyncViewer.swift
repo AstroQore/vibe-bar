@@ -62,6 +62,11 @@ public actor SyncViewer {
     /// half of an owner's old records and half of its new ones. Nil, with
     /// nothing more read, once `mark` or `scan` answers nil (the host turned
     /// the engine off).
+    ///
+    /// When the mark still moves after the last rescan, the last scan is
+    /// returned anyway, possibly mixing two versions of an owner's records.
+    /// It holds only verified records — every page reads the visible phase —
+    /// and the next reload replaces it.
     package static func consistent<Mark: Equatable, Result>(
         rescans: Int = SyncViewer.rescans, mark: () async throws -> Mark?, scan: () async throws -> Result?
     ) async throws -> Result? {

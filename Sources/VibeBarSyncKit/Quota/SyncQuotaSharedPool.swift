@@ -10,7 +10,9 @@ import Foundation
 /// record already carries, and by bucket id — nothing more identifying.
 ///
 /// The whole object is one decision: a malformed or oversized value, or one
-/// that names an account its own record does not carry, is ignored entirely.
+/// that names an account — or a bucket of an account — its own record does
+/// not carry, is ignored entirely. A viewer applies it only to readings that
+/// device published (`publisher`, see `SyncQuotaLayout.pooled`).
 public struct SyncQuotaSharedPool: Sendable, Equatable {
     /// One published row, or a whole account when `bucket` is nil.
     public struct Row: Sendable, Hashable {
@@ -41,6 +43,10 @@ public struct SyncQuotaSharedPool: Sendable, Equatable {
     public let percentFrom: Row?
     /// Rows — or whole accounts — that are the same pool and are not drawn.
     public let members: [Row]
+    /// The device whose record carried the decision, set by a viewer when it
+    /// reads one (`published(by:)`); never on the wire. Nil means the
+    /// decision is not bound to any device's readings.
+    public private(set) var publisher: String?
 
     public static let xSubscriptionName = "X Subscription"
     /// The names a `name` may take.
@@ -58,6 +64,14 @@ public struct SyncQuotaSharedPool: Sendable, Equatable {
         self.row = row
         self.percentFrom = percentFrom
         self.members = members
+        self.publisher = nil
+    }
+
+    /// The same decision, bound to the readings of the device that published it.
+    public func published(by device: String) -> SyncQuotaSharedPool {
+        var copy = self
+        copy.publisher = device
+        return copy
     }
 
     // MARK: Wire
@@ -72,10 +86,12 @@ public struct SyncQuotaSharedPool: Sendable, Equatable {
             .setting("percent_from", percentFrom.map(encode))
     }
 
-    /// Reads a published `shared_pool`. `accounts` are the account ids
-    /// (`tool/hash`) the same record carries; a hint naming any other is
-    /// ignored, as is anything over the bounds or outside the vocabulary.
-    public init?(wire: SyncJSON?, accounts: Set<String>) {
+    /// Reads a published `shared_pool`. `accounts` maps each account id
+    /// (`tool/hash`) the same record carries to the bucket ids it carries; a
+    /// hint naming any other account, or a bucket its account does not carry,
+    /// is ignored whole, as is anything over the bounds or outside the
+    /// vocabulary.
+    public init?(wire: SyncJSON?, accounts: [String: Set<String>]) {
         guard let wire, case .object = wire, let bytes = try? wire.encoded().count, bytes <= Self.maximumBytes,
               let items = wire["members"]?.items, items.count <= Self.maximumMembers else { return nil }
         func decode(_ value: SyncJSON?) -> Row?? {
@@ -91,7 +107,8 @@ public struct SyncQuotaSharedPool: Sendable, Equatable {
                 bucket = label
             }
             let row = Row(tool: tool, account: hash, bucket: bucket)
-            return accounts.contains(row.accountID) ? .some(row) : nil
+            guard let carried = accounts[row.accountID], bucket.map(carried.contains) ?? true else { return nil }
+            return .some(row)
         }
         guard case .some(.some(let row)) = decode(wire["row"]), case .some(let percentFrom) = decode(wire["percent_from"])
         else { return nil }

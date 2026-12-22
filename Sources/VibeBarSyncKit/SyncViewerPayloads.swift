@@ -128,7 +128,9 @@ public struct SyncViewQuota: Sendable, Equatable {
     public let annotatingDevices: Set<String>
     /// Each Mac's shared-pool decision (`SyncQuotaSharedPool`), most
     /// authoritative first: ranked like `presentation`, by the snapshot's
-    /// newest reading, then `published_at`, then the lower device id.
+    /// newest reading, then `published_at`, then the lower device id. Each
+    /// carries its `publisher`, so `SyncQuotaLayout` applies it only to
+    /// readings that device published.
     public let sharedPools: [SyncQuotaSharedPool]
 
     public init(accounts: [SyncViewQuotaAccount], presentation: SyncQuotaPresentation? = nil,
@@ -319,10 +321,10 @@ public enum SyncViewerPayloads {
                   let published = payload["published_at"]?.number, (1...max(1, now + 300)).contains(published),
                   let accounts = payload["accounts"]?.items, accounts.count <= 256 else { continue }
             var newest = Date.distantPast
-            var carried: Set<String> = []
+            var carried: [String: Set<String>] = [:]
             for wire in accounts {
                 guard let account = quotaAccount(wire, device: device, now: now), account.fetchedAt <= wall else { continue }
-                carried.insert(account.id)
+                carried[account.id, default: []].formUnion(account.buckets.map(\.id))
                 newest = max(newest, account.fetchedAt)
                 if let current = selected[account.id], current.fetchedAt >= account.fetchedAt { continue }
                 selected[account.id] = account
@@ -335,7 +337,7 @@ public enum SyncViewerPayloads {
                 arrangement = (presentation, (newest, published), device)
             }
             if let pool = SyncQuotaSharedPool(wire: payload["shared_pool"], accounts: carried) {
-                pools.append((pool, (newest, published), device))
+                pools.append((pool.published(by: device), (newest, published), device))
             }
         }
         // Devices were visited in ascending id order: a stable sort keeps the

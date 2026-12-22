@@ -300,11 +300,11 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
                                             row("models", "Monthly", short: "Models")]),
             view(.devin, tag: 7, buckets: [row("daily", "Daily", short: "Day")]),
             // A misc provider read months ago, published by two Macs under
-            // two per-device tags.
+            // two per-device tags, both reporting the same reset.
             view(.zai, tag: 8, device: mac, fetched: now - 120 * 86_400, plan: "Pro", deviceLocal: true,
-                 buckets: [row("five_hour", "5 Hours", short: "5h")]),
+                 buckets: [row("five_hour", "5 Hours", short: "5h", reset: now - 99 * 86_400)]),
             view(.zai, tag: 9, device: server, fetched: now - 100 * 86_400, plan: "Pro", deviceLocal: true,
-                 buckets: [row("five_hour", "5 Hours", short: "5h")]),
+                 buckets: [row("five_hour", "5 Hours", short: "5h", reset: now - 99 * 86_400)]),
             view(.kimi, tag: 10, buckets: [row("weekly", "Weekly", short: "wk")]),
             view(.noQuotaHarness, tag: 11, buckets: [row("x", "X", short: "X")])
         ]
@@ -556,6 +556,17 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         XCTAssertEqual(same.first?.copies, 1)
     }
 
+    func testDeviceLocalLookAlikesWithNoResetTimesStayTwo() {
+        // Two independent accounts on one plan, neither reporting a reset:
+        // nothing corroborates that they are one subscription.
+        let buckets = [row("five_hour", "5 Hours", short: "5h"), row("weekly", "Weekly", short: "wk")]
+        let accounts = [view(.zai, tag: 1, device: mac, fetched: now - 50, plan: "Pro", deviceLocal: true, buckets: buckets),
+                        view(.zai, tag: 2, device: server, fetched: now - 10, plan: "Pro", deviceLocal: true, buckets: buckets)]
+        let folded = SyncQuotaLayout.collapsed(accounts)
+        XCTAssertEqual(folded.map(\.account.id), accounts.map(\.id))
+        XCTAssertEqual(folded.map(\.copies), [0, 0])
+    }
+
     // MARK: Review — plan_label carries no path
 
     func testPlanLabelCarriesNoPathOrSecondLine() throws {
@@ -699,8 +710,19 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         XCTAssertEqual(viewed.accounts.first?.isDeviceLocal, true)
         XCTAssertNil(viewed.presentation)
         XCTAssertEqual(SyncQuota.Record(minimal, now: now)?.entries.first?.extras.deviceLocal, true)
+        // 4. Then the documented shape alone, rather than nothing.
+        let plainSize = try record.withoutShares.wire(additions: .none).encoded().count
+        XCTAssertLessThan(plainSize, marker)
+        let plain = try XCTUnwrap(record.fittedWire(limit: marker - 1), "the base form fits, so it is published")
+        XCTAssertNil(plain["presentation"])
+        XCTAssertNil(plain["shared_pool"])
+        XCTAssertNil(plain["accounts"]?.items?.first?["device_local"])
+        let plainView = SyncViewerPayloads.quotaSnapshot([mac: [plain]], now: now)
+        XCTAssertEqual(plainView.accounts.count, 1, "every reading still reaches a viewer")
+        XCTAssertEqual(plainView.accounts.first?.isDeviceLocal, false, "never folded without the flag")
+        XCTAssertEqual(plainView.annotatingDevices, [])
         // Past that, refused.
-        XCTAssertNil(try record.fittedWire(limit: marker - 1))
+        XCTAssertNil(try record.fittedWire(limit: plainSize - 1))
 
         // Only an object marks a writer.
         let buckets = [bucket("five_hour", "5 Hours", short: "5h")]
@@ -822,7 +844,7 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         XCTAssertEqual(SyncQuota.Record(wire, now: now)?.sharedPool, pool, "the writer reads its decision back")
 
         let quota = SyncViewerPayloads.quotaSnapshot([mac: [wire]], now: now)
-        XCTAssertEqual(quota.sharedPools, [pool])
+        XCTAssertEqual(quota.sharedPools, [pool.published(by: mac)])
         let layout = SyncQuotaLayout.make(quota, now: Date(timeIntervalSince1970: Double(now)))
         let spaceX = try XCTUnwrap(layout.primary.first { $0.representative == .grok })
         XCTAssertEqual(spaceX.members.count, 1, "one pool, not Grok, Cursor and Grok Bot")
@@ -839,7 +861,7 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
 
         // A hint naming an account its record does not carry, or a name
         // outside the vocabulary, is ignored whole.
-        let accounts = Set(quota.accounts.map(\.id))
+        let accounts = Dictionary(uniqueKeysWithValues: quota.accounts.map { ($0.id, Set($0.buckets.map(\.id))) })
         var foreign = pool.wire
         foreign = foreign.setting("members", .array([.object([
             "provider": .string("cursor"), "account": .string(SyncCrypto.b64(Data(repeating: 7, count: 32)))
@@ -847,6 +869,115 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         XCTAssertNil(SyncQuotaSharedPool(wire: foreign, accounts: accounts))
         XCTAssertNil(SyncQuotaSharedPool(wire: pool.wire.setting("name", .string("/Users/example")), accounts: accounts))
         XCTAssertNotNil(SyncQuotaSharedPool(wire: pool.wire, accounts: accounts))
+    }
+
+    // MARK: Review — shared-pool hints touch only their own record's readings
+
+    private func hash(_ tag: UInt8) -> String { SyncCrypto.b64(Data(repeating: tag, count: 32)) }
+
+    func testASharedPoolHintNamingABucketItsRecordLacksIsIgnoredWhole() throws {
+        let grok = SyncQuotaSharedPool.Row(tool: .grok, account: hash(4), bucket: "weekly")
+        let accounts: [String: Set<String>] = [grok.accountID: ["weekly"], "cursor/" + hash(5): ["grok_bot_weekly"]]
+        let good = try XCTUnwrap(SyncQuotaSharedPool(name: nil, row: grok,
+                                                     members: [.init(tool: .cursor, account: hash(5), bucket: "grok_bot_weekly")]))
+        XCTAssertEqual(SyncQuotaSharedPool(wire: good.wire, accounts: accounts), good)
+        // A member bucket the Cursor account does not carry.
+        let badMember = try XCTUnwrap(SyncQuotaSharedPool(name: nil, row: grok,
+                                                          members: [.init(tool: .cursor, account: hash(5), bucket: "models")]))
+        XCTAssertNil(SyncQuotaSharedPool(wire: badMember.wire, accounts: accounts))
+        // A representative row the Grok account does not carry.
+        let badRow = try XCTUnwrap(SyncQuotaSharedPool(name: nil, row: .init(tool: .grok, account: hash(4), bucket: "monthly"),
+                                                       members: [.init(tool: .cursor, account: hash(5))]))
+        XCTAssertNil(SyncQuotaSharedPool(wire: badRow.wire, accounts: accounts))
+        // A percentage source the Cursor account does not carry.
+        let badSource = try XCTUnwrap(SyncQuotaSharedPool(name: nil, row: grok,
+                                                          percentFrom: .init(tool: .cursor, account: hash(5), bucket: "models"),
+                                                          members: [.init(tool: .cursor, account: hash(5))]))
+        XCTAssertNil(SyncQuotaSharedPool(wire: badSource.wire, accounts: accounts))
+
+        // End to end: the record's Cursor carries no `models`, so the hint is dropped.
+        let record = snapshot([
+            account("grok", tag: 4, fetched: now - 60, buckets: [bucket("weekly", "Weekly", short: "wk", ppm: 400_000)]),
+            account("cursor", tag: 5, fetched: now - 60, buckets: [bucket("grok_bot_weekly", "Weekly", short: "Bot wk",
+                                                                          group: "Grok Bot")])
+        ]).setting("shared_pool", badMember.wire)
+        XCTAssertEqual(SyncViewerPayloads.quotaSnapshot([mac: [record]], now: now).sharedPools, [])
+    }
+
+    func testAnOlderMacsSharedPoolHintNeverHidesOrRePercentsAnotherMacsNewerReading() throws {
+        let clock = Date(timeIntervalSince1970: Double(now))
+        let pool = try XCTUnwrap(SyncQuotaSharedPool(
+            name: SyncQuotaSharedPool.xSubscriptionName, row: .init(tool: .grok, account: hash(4), bucket: "weekly"),
+            percentFrom: .init(tool: .cursor, account: hash(5), bucket: "grok_bot_weekly"),
+            members: [.init(tool: .cursor, account: hash(5))]))
+        func macRecord(cursorFetched: Int64) -> SyncJSON {
+            snapshot([
+                account("grok", tag: 4, fetched: now - 60, buckets: [bucket("weekly", "Weekly", short: "wk", ppm: 400_000)]),
+                account("cursor", tag: 5, fetched: cursorFetched,
+                        buckets: [bucket("grok_bot_weekly", "Weekly", short: "Bot wk", group: "Grok Bot", ppm: 425_000)])
+            ]).setting("shared_pool", pool.wire)
+        }
+        // The same portable Cursor account, read by the server with its own `models` row.
+        func serverRecord(cursorFetched: Int64) -> SyncJSON {
+            snapshot([account("cursor", tag: 5, fetched: cursorFetched, buckets: [
+                bucket("grok_bot_weekly", "Weekly", short: "Bot wk", group: "Grok Bot", ppm: 425_000),
+                bucket("models", "Monthly", short: "Models", ppm: 50_000)
+            ])])
+        }
+
+        // The server's Cursor reading is newer: the Mac's hint is skipped whole.
+        let newer = SyncViewerPayloads.quotaSnapshot([mac: [macRecord(cursorFetched: now - 60)],
+                                                      server: [serverRecord(cursorFetched: now - 10)]], now: now)
+        XCTAssertEqual(newer.sharedPools.map(\.publisher), [mac])
+        let layout = SyncQuotaLayout.make(newer, now: clock)
+        let spaceX = try XCTUnwrap(layout.primary.first { $0.representative == .grok })
+        let rows = spaceX.members.flatMap(\.rows)
+        XCTAssertTrue(rows.contains { $0.tool == .cursor && $0.bucket.id == "models" }, "the server's Cursor stays drawn")
+        let grokRow = try XCTUnwrap(rows.first { $0.tool == .grok })
+        XCTAssertEqual(grokRow.bucket.usedPercent, 40, "not re-percented from the server's reading")
+        XCTAssertFalse(spaceX.members.contains { $0.subProvider == SyncQuotaSharedPool.xSubscriptionName })
+
+        // The Mac's own Cursor reading is the newest: its hint applies.
+        let own = SyncViewerPayloads.quotaSnapshot([mac: [macRecord(cursorFetched: now - 5)],
+                                                    server: [serverRecord(cursorFetched: now - 10)]], now: now)
+        let pooled = try XCTUnwrap(SyncQuotaLayout.make(own, now: clock).primary.first { $0.representative == .grok })
+        XCTAssertEqual(pooled.members.count, 1)
+        XCTAssertEqual(pooled.members.first?.subProvider, SyncQuotaSharedPool.xSubscriptionName)
+        XCTAssertEqual(pooled.members.first?.rows.first?.bucket.usedPercent, 42.5)
+    }
+
+    func testTwoMacsHintsOnOnePortableGrokRowBothHideTheirOwnCursor() throws {
+        let clock = Date(timeIntervalSince1970: Double(now))
+        let grok = SyncQuotaSharedPool.Row(tool: .grok, account: hash(4), bucket: "weekly")
+        // Each Mac's Cursor carries its own tag; Grok's is portable.
+        let macPool = try XCTUnwrap(SyncQuotaSharedPool(name: nil, row: grok,
+                                                        members: [.init(tool: .cursor, account: hash(6), bucket: "grok_bot_weekly")]))
+        let serverPool = try XCTUnwrap(SyncQuotaSharedPool(name: nil, row: grok,
+                                                           members: [.init(tool: .cursor, account: hash(7), bucket: "grok_bot_weekly")]))
+        func record(cursor tag: UInt8, fetched: Int64, pool: SyncQuotaSharedPool?) -> SyncJSON {
+            snapshot([
+                account("grok", tag: 4, fetched: fetched, buckets: [bucket("weekly", "Weekly", short: "wk", ppm: 400_000)]),
+                account("cursor", tag: tag, fetched: fetched, buckets: [
+                    bucket("grok_bot_weekly", "Weekly", short: "Bot wk", group: "Grok Bot", ppm: 400_000),
+                    bucket("models", "Monthly", short: "Models", ppm: 50_000)
+                ])
+            ]).setting("shared_pool", pool?.wire)
+        }
+        let quota = SyncViewerPayloads.quotaSnapshot([mac: [record(cursor: 6, fetched: now - 60, pool: macPool)],
+                                                      server: [record(cursor: 7, fetched: now - 10, pool: serverPool)]], now: now)
+        XCTAssertEqual(quota.sharedPools.count, 2)
+        let spaceX = try XCTUnwrap(SyncQuotaLayout.make(quota, now: clock).primary.first { $0.representative == .grok })
+        let rows = spaceX.members.flatMap(\.rows)
+        XCTAssertEqual(rows.filter { $0.bucket.id == "grok_bot_weekly" }.count, 0, "neither Mac's Grok Bot row is drawn")
+        XCTAssertEqual(rows.filter { $0.tool == .grok }.count, 1, "Grok's pool row once, from the newer reading")
+        XCTAssertEqual(rows.filter { $0.bucket.id == "models" }.count, 2, "each Cursor's own rows stay")
+
+        // The device whose Grok reading is chosen published no hint: the
+        // other Mac's hint may not trim it, and is skipped.
+        let unpaired = SyncViewerPayloads.quotaSnapshot([mac: [record(cursor: 6, fetched: now - 60, pool: macPool)],
+                                                         server: [record(cursor: 7, fetched: now - 10, pool: nil)]], now: now)
+        let plain = try XCTUnwrap(SyncQuotaLayout.make(unpaired, now: clock).primary.first { $0.representative == .grok })
+        XCTAssertEqual(plain.members.flatMap(\.rows).filter { $0.bucket.id == "grok_bot_weekly" }.count, 2)
     }
 
     // MARK: Review — the quota publisher commits only what a viewer can read
