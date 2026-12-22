@@ -13,6 +13,13 @@ public struct DeviceSyncPreferences: Codable, Equatable, Sendable {
     public var prepushTranscripts: Bool
     public var library: DeviceSyncLibraryPreferences
     public var additionalRanges: [String: Bool]
+    /// A self-hosted control plane for the hosted-relay sign-in; nil is
+    /// `ControlPlaneOrigin.default`. Kept only after a sign-in there worked.
+    public var controlPlane: String?
+
+    public var controlPlaneOrigin: ControlPlaneOrigin {
+        controlPlane.flatMap { try? ControlPlaneOrigin($0) } ?? .default
+    }
 
     public init(excludedDirectories: [String] = [], excludedCostDevices: Set<String> = [], syncQuota: Bool = true, syncSessions: Bool = true,
                 shareTranscripts: Bool = false, prepushTranscripts: Bool = false,
@@ -31,7 +38,7 @@ public struct DeviceSyncPreferences: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case excludedDirectories, excludedCostDevices, syncUsage, syncQuota, syncSessions, shareTranscripts, prepushTranscripts
-        case additionalRanges, library, excludedLegacyDevices
+        case additionalRanges, library, excludedLegacyDevices, controlPlane
     }
 
     public init(from decoder: Decoder) throws {
@@ -46,6 +53,7 @@ public struct DeviceSyncPreferences: Codable, Equatable, Sendable {
         syncQuota = try values.decodeIfPresent(Bool.self, forKey: .syncQuota) ?? true
         excludedCostDevices = Set(try values.decodeIfPresent([String].self, forKey: .excludedCostDevices) ?? [])
         excludedLegacyDevices = Set(try values.decodeIfPresent([String].self, forKey: .excludedLegacyDevices) ?? [])
+        controlPlane = try values.decodeIfPresent(String.self, forKey: .controlPlane)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -60,6 +68,7 @@ public struct DeviceSyncPreferences: Codable, Equatable, Sendable {
         try values.encode(syncSessions, forKey: .syncSessions)
         try values.encode(shareTranscripts, forKey: .shareTranscripts)
         try values.encode(prepushTranscripts, forKey: .prepushTranscripts)
+        try values.encodeIfPresent(controlPlane, forKey: .controlPlane)
     }
 
     public func isEnabled(_ range: DeviceSyncRange) -> Bool {

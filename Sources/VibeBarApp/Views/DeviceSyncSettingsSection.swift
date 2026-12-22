@@ -123,16 +123,47 @@ struct DeviceSyncSettingsSection: View {
                         .id("activity")
                 }
                 foldersCard
+                if let account = presentation.official.account { officialAccountCard(account) }
                 leaveCard
             }
             PreviousRemoteSection(density: density, service: environment.remoteProbeService)
         }
+        .onAppear { model.refreshOfficialAccount() }
         .sheet(item: $sheet) { flow in
             DeviceSyncSheet(flow: flow, density: density, model: model)
                 .vibeBarNoInitialFocus()
                 .vibeBarSystemControlFocus()
         }
         .onAppear { sheet = sheet ?? DeviceSyncDemo.takeSheet() }
+    }
+
+    // MARK: - Hosted relay account
+
+    private func officialAccountCard(_ account: String) -> some View {
+        SettingsSectionCard(title: L10n.Settings.DeviceSync.First.Official.title, density: density) {
+            officialAccountRow(account)
+        }
+    }
+
+    /// The sign-in kept for creating groups on the hosted relay. Syncing
+    /// never uses it, so signing out changes nothing about the group.
+    private func officialAccountRow(_ account: String) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(L10n.Settings.DeviceSync.Official.account(account: account))
+                    .font(.callout)
+                    .lineLimit(1)
+                Text(L10n.Settings.DeviceSync.Official.accountDetail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            Button(L10n.Settings.DeviceSync.Official.signOut) {
+                model.perform(.officialSignOut(controlPlane: presentation.preferences.controlPlaneOrigin))
+            }
+            .disabled(presentation.operation != nil)
+        }
     }
 
     // MARK: - Not set up
@@ -161,6 +192,10 @@ struct DeviceSyncSettingsSection: View {
                     Button(L10n.Settings.DeviceSync.firstButton) { sheet = .first }
                     Button(L10n.Settings.DeviceSync.recoverButton) { sheet = .recover }
                         .buttonStyle(.link)
+                }
+                if let account = presentation.official.account {
+                    Divider()
+                    officialAccountRow(account)
                 }
             }
         }

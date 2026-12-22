@@ -3,6 +3,8 @@ import Foundation
 public enum DeviceSyncOperation: String, Sendable, Equatable {
     case preparingWorkspace, creatingWorkspace, inviting, awaitingJoiner, approving
     case joining, awaitingApproval, removing, leaving, preparingRecovery, recovering, syncing
+    /// The hosted relay: the GitHub web sheet is open, regions are being listed.
+    case signingIn, loadingRegions, signingOut
 }
 
 public enum DeviceSyncFailure: String, Error, Sendable, Equatable {
@@ -74,6 +76,13 @@ public enum DeviceSyncAction: Sendable {
     case prepareRecovery(code: String, workspace: String, origin: SyncRelayOrigin)
     case recover(keeping: Set<String>)
     case syncNow
+    /// The hosted relay. Nothing reaches the control plane before the person
+    /// chose it and pressed Sign In.
+    case officialSignIn(controlPlane: ControlPlaneOrigin)
+    case officialSignOut(controlPlane: ControlPlaneOrigin)
+    case officialRegions(controlPlane: ControlPlaneOrigin)
+    case officialCreate(controlPlane: ControlPlaneOrigin, region: String?, recoverySaved: Bool,
+                        restart: DeviceSyncOfficialRestart?)
 
     public var operation: DeviceSyncOperation {
         switch self {
@@ -89,8 +98,20 @@ public enum DeviceSyncAction: Sendable {
         case .prepareRecovery: return .preparingRecovery
         case .recover: return .recovering
         case .syncNow: return .syncing
+        case .officialSignIn: return .signingIn
+        case .officialSignOut: return .signingOut
+        case .officialRegions: return .loadingRegions
+        case .officialCreate: return .creatingWorkspace
         }
     }
+}
+
+/// How a hosted-relay creation starts over after the server asked.
+public enum DeviceSyncOfficialRestart: Sendable, Equatable {
+    /// After `503 pending_reconciliation`, with the person's go-ahead.
+    case newAttempt
+    /// After `409 workspace_exists`: a separate group all the same.
+    case anotherGroup
 }
 
 public struct DeviceSyncPresentation: Sendable, Equatable {
@@ -108,6 +129,7 @@ public struct DeviceSyncPresentation: Sendable, Equatable {
     public var verification: String?
     public var recoveryDevices: [String: SyncDeviceKind]?
     public var keyRemovalDeferred = false
+    public var official = DeviceSyncOfficialState()
     /// When a sync the user asked for last finished.
     public var lastManualSync: Date?
 

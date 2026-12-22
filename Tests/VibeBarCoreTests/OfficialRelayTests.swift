@@ -1,0 +1,406 @@
+import Foundation
+import XCTest
+@testable import VibeBarCore
+
+/// Records every request and answers from a script.
+final class ControlPlaneTransportStub: @unchecked Sendable {
+    private let lock = NSLock()
+    private var answers: [Result<ControlPlaneClient.Response, Error>]
+    private(set) var requests: [URLRequest] = []
+
+    init(_ answers: [Result<ControlPlaneClient.Response, Error>]) { self.answers = answers }
+
+    var transport: ControlPlaneClient.Transport {
+        { [self] request in
+            try lock.withLock {
+                requests.append(request)
+                guard !answers.isEmpty else { throw URLError(.cannotConnectToHost) }
+                return try answers.removeFirst().get()
+            }
+        }
+    }
+
+    var bodies: [[String: Any]] {
+        lock.withLock {
+            requests.compactMap { $0.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } }
+        }
+    }
+
+    static func json(_ status: Int, _ object: Any, retryAfter: String? = nil) -> Result<ControlPlaneClient.Response, Error> {
+        .success(.init(status: status, body: try! JSONSerialization.data(withJSONObject: object), retryAfter: retryAfter))
+    }
+}
+
+final class ControlPlaneMemoryStore: ControlPlaneCredentialStoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private var sessions: [String: ControlPlaneSession] = [:]
+
+    func read(_ origin: ControlPlaneOrigin) throws -> ControlPlaneSession? { lock.withLock { sessions[origin.text] } }
+    func write(_ session: ControlPlaneSession, for origin: ControlPlaneOrigin) throws { lock.withLock { sessions[origin.text] = session } }
+    func delete(_ origin: ControlPlaneOrigin) throws { lock.withLock { sessions[origin.text] = nil } }
+}
+
+private struct ScriptedAuthenticator: ControlPlaneWebAuthenticating {
+    let answer: @Sendable (URL) throws -> URL
+    func authenticate(_ url: URL, callbackScheme: String) async throws -> URL {
+        XCTAssertEqual(callbackScheme, "vibebar")
+        return try answer(url)
+    }
+}
+
+final class OfficialRelayTests: XCTestCase {
+    private let code = String(repeating: "A", count: 42) + "z"
+    private let relayToken = String(repeating: "B", count: 42) + "A"
+
+    // MARK: PKCE
+
+    func testPKCEChallengeMatchesRFC7636Vector() throws {
+        let pkce = try ControlPlanePKCE(verifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+        XCTAssertEqual(pkce.challenge, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+    }
+
+    func testGeneratedVerifierIsFreshAndWellFormed() throws {
+        let first = ControlPlanePKCE()
+        let second = ControlPlanePKCE()
+        XCTAssertNotEqual(first.verifier, second.verifier)
+        XCTAssertNotNil(first.verifier.range(of: #"\A[A-Za-z0-9_-]{43}\z"#, options: .regularExpression))
+        XCTAssertNotNil(first.challenge.range(of: #"\A[A-Za-z0-9_-]{43}\z"#, options: .regularExpression))
+        XCTAssertThrowsError(try ControlPlanePKCE(verifier: "short"))
+        XCTAssertThrowsError(try ControlPlanePKCE(verifier: String(repeating: "a", count: 42) + "+"))
+    }
+
+    // MARK: Callback
+
+    func testCallbackAcceptsOneCodeOrOneError() throws {
+        XCTAssertEqual(try ControlPlaneCallback(URL(string: "vibebar://auth/callback?code=\(code)")!), .code(code))
+        XCTAssertEqual(try ControlPlaneCallback(URL(string: "VIBEBAR://auth/callback?code=\(code)")!), .code(code))
+        XCTAssertEqual(try ControlPlaneCallback(URL(string: "vibebar://auth/callback?error=access_denied")!),
+                       .failure(.accessDenied))
+        XCTAssertEqual(try ControlPlaneCallback(URL(string: "vibebar://auth/callback?error=state_mismatch")!),
+                       .failure(.stateMismatch))
+        XCTAssertEqual(try ControlPlaneCallback(URL(string: "vibebar://auth/callback?error=%3Cscript%3E")!),
+                       .failure(.unknown))
+    }
+
+    func testCallbackRefusesForgedShapes() {
+        let forged = [
+            "https://auth/callback?code=\(code)",                       // wrong scheme
+            "vibebar://evil/callback?code=\(code)",                     // wrong host
+            "vibebar://auth/other?code=\(code)",                        // wrong path
+            "vibebar://auth/callback?code=\(code)&state=abc",           // a second parameter
+            "vibebar://auth/callback?state=abc",                        // a state instead of a code
+            "vibebar://auth/callback?code=\(code)&code=\(code)",        // the code twice
+            "vibebar://auth/callback?code=\(code)&error=access_denied", // both
+            "vibebar://auth/callback?code=\(code.dropLast())",          // 42 characters
+            "vibebar://auth/callback?code=\(code.dropLast())%2B",       // a character outside Base64URL
+            "vibebar://auth/callback?code=\(code)#fragment",
+            "vibebar://user@auth/callback?code=\(code)",
+            "vibebar://auth:8080/callback?code=\(code)",
+            "vibebar://auth/callback",
+            "vibebar://auth/callback?code",
+        ]
+        for text in forged {
+            XCTAssertThrowsError(try ControlPlaneCallback(URL(string: text)!), text) {
+                XCTAssertEqual($0 as? ControlPlaneError, .invalidCallback, text)
+            }
+        }
+    }
+
+    // MARK: Control-plane address
+
+    func testControlPlaneAddressRules() throws {
+        XCTAssertEqual(ControlPlaneOrigin.default.text, "https://vibebar.aqor.io")
+        XCTAssertEqual(try ControlPlaneOrigin(" HTTPS://Control.Example.com/ ").text, "https://control.example.com")
+        XCTAssertEqual(try ControlPlaneOrigin("control.example.com:8443").text, "https://control.example.com:8443")
+        for refused in ["", "http://control.example.com", "https://control.example.com/app", "https://user@control.example.com",
+                        "https://user:pw@control.example.com", "https://control.example.com?x=1",
+                        "https://control.example.com#top", "ftp://control.example.com", "http://127.0.0.1:4000",
+                        "https://control.example.com:0"] {
+            XCTAssertThrowsError(try ControlPlaneOrigin(refused), refused)
+        }
+        XCTAssertEqual(try ControlPlaneOrigin("http://127.0.0.1:4000", allowLoopback: true).text, "http://127.0.0.1:4000")
+        XCTAssertThrowsError(try ControlPlaneOrigin("http://localhost:4000", allowLoopback: true))
+        XCTAssertThrowsError(try ControlPlaneOrigin("http://127.0.0.1", allowLoopback: true))
+    }
+
+    // MARK: Client
+
+    private func client(_ stub: ControlPlaneTransportStub) -> ControlPlaneClient {
+        ControlPlaneClient(origin: try! ControlPlaneOrigin("https://control.example.com"), transport: stub.transport)
+    }
+
+    func testSignInAddressCarriesOnlyTheChallenge() throws {
+        let url = client(.init([])).signInURL(challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+        let components = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
+        XCTAssertEqual(components.host, "control.example.com")
+        XCTAssertEqual(components.path, "/api/v1/auth/github/start")
+        XCTAssertEqual(components.queryItems?.map(\.name), ["client", "code_challenge", "code_challenge_method"])
+        XCTAssertEqual(components.queryItems?.first?.value, "native")
+        XCTAssertEqual(components.queryItems?.last?.value, "S256")
+    }
+
+    func testErrorAnswersMapToTheirMeaning() async throws {
+        let cases: [(Result<ControlPlaneClient.Response, Error>, ControlPlaneError)] = [
+            (ControlPlaneTransportStub.json(401, ["error": "unauthorized"]), .unauthorized),
+            (ControlPlaneTransportStub.json(400, ["error": "invalid_grant"]), .invalidGrant),
+            (ControlPlaneTransportStub.json(400, ["error": "unknown_region"]), .unknownRegion),
+            (ControlPlaneTransportStub.json(403, ["error": "workspace_limit"]), .workspaceLimit),
+            (ControlPlaneTransportStub.json(403, ["error": "workspace_suspended"]), .workspaceSuspended),
+            (ControlPlaneTransportStub.json(403, ["error": "forbidden"]), .forbidden),
+            (ControlPlaneTransportStub.json(409, ["error": "region_mismatch", "region": "eu-west"]), .regionMismatch("eu-west")),
+            (ControlPlaneTransportStub.json(409, ["error": "token_conflict"]), .tokenConflict),
+            (ControlPlaneTransportStub.json(429, ["error": "rate_limited"]), .rateLimited),
+            (ControlPlaneTransportStub.json(503, ["error": "pending_reconciliation"]), .pendingReconciliation),
+            (ControlPlaneTransportStub.json(503, ["error": "unavailable"], retryAfter: "1"), .unavailable(retryAfter: .seconds(1))),
+            (ControlPlaneTransportStub.json(503, ["error": "unavailable"]), .unavailable(retryAfter: nil)),
+            (.failure(URLError(.networkConnectionLost)), .network),
+            (.success(.init(status: 201, body: Data("not json".utf8))), .invalidResponse),
+        ]
+        for (answer, expected) in cases {
+            let stub = ControlPlaneTransportStub([answer])
+            do {
+                _ = try await client(stub).bootstrap(token: "platform", request: .init(
+                    signing: "s", agreement: "a", region: nil, requestID: UUID(), createNew: false))
+                XCTFail("expected \(expected)")
+            } catch {
+                XCTAssertEqual(error as? ControlPlaneError, expected)
+            }
+        }
+        let exists = ControlPlaneTransportStub([ControlPlaneTransportStub.json(409, ["error": "workspace_exists", "workspaces": [
+            ["id": "00000000-0000-4000-8000-000000000001", "name": "Vibe Bar", "role": "owner", "region": "default"]
+        ]])])
+        do {
+            _ = try await client(exists).bootstrap(token: "platform", request: .init(
+                signing: "s", agreement: "a", region: nil, requestID: UUID(), createNew: false))
+            XCTFail("expected workspace_exists")
+        } catch let ControlPlaneError.workspaceExists(list) {
+            XCTAssertEqual(list.map(\.role), ["owner"])
+        }
+    }
+
+    func testBootstrapSendsKeysRegionAndRequestIDOnly() async throws {
+        let workspace = "00000000-0000-4000-8000-000000000001"
+        let device = "00000000-0000-4000-8000-000000000002"
+        let stub = ControlPlaneTransportStub([
+            ControlPlaneTransportStub.json(201, ["workspace": workspace, "device": device, "token": relayToken,
+                                                 "relay_url": "https://relay.example.com"]),
+            ControlPlaneTransportStub.json(201, ["workspace": workspace, "device": device, "token": relayToken,
+                                                 "relay_url": "http://127.0.0.1:9"]),
+        ])
+        let id = UUID()
+        let first = try await client(stub).bootstrap(token: "platform", request: .init(
+            signing: "S", agreement: "A", region: "eu-west", requestID: id, createNew: false))
+        XCTAssertEqual(first.credential.workspace, workspace)
+        XCTAssertEqual(first.relay.url.absoluteString, "https://relay.example.com")
+        XCTAssertEqual(stub.requests.first?.value(forHTTPHeaderField: "Authorization"), "Bearer platform")
+        XCTAssertEqual(stub.requests.first?.value(forHTTPHeaderField: "User-Agent"), "VibeBar")
+        XCTAssertEqual(stub.bodies.first.map { Set($0.keys) }, ["signing", "agreement", "region", "request_id"])
+        XCTAssertEqual(stub.bodies.first?["request_id"] as? String, id.uuidString.lowercased())
+        // A relay the control plane names must still be https.
+        do {
+            _ = try await client(stub).bootstrap(token: "platform", request: .init(
+                signing: "S", agreement: "A", region: nil, requestID: id, createNew: true))
+            XCTFail("http relay accepted")
+        } catch { XCTAssertEqual(error as? ControlPlaneError, .invalidResponse) }
+        XCTAssertEqual(stub.bodies.last?["new"] as? Bool, true)
+        XCTAssertNil(stub.bodies.last?["region"])
+    }
+
+    func testRegionsDropUnusableRelays() async throws {
+        let stub = ControlPlaneTransportStub([ControlPlaneTransportStub.json(200, [
+            ["id": "default", "region": "ap-east", "name": "East Asia", "relay_url": "https://relay-ap.example.com", "default": true],
+            ["id": "plain", "region": "x", "name": "Plain", "relay_url": "http://relay.example.com", "default": false],
+            ["id": "Bad Id", "region": "x", "name": "Bad", "relay_url": "https://relay.example.com", "default": false],
+            ["id": "eu-west", "region": "eu-west", "name": "Western Europe", "relay_url": "https://relay-eu.example.com"],
+        ])])
+        let regions = try await client(stub).regions()
+        XCTAssertEqual(regions.map(\.id), ["default", "eu-west"])
+        XCTAssertEqual(regions.map(\.isDefault), [true, false])
+        XCTAssertNil(stub.requests.first?.value(forHTTPHeaderField: "Authorization"))
+    }
+
+    // MARK: Sign-in, token, sign-out
+
+    func testSignInExchangesTheCodeWithTheVerifierAndStoresTheToken() async throws {
+        let stub = ControlPlaneTransportStub([
+            ControlPlaneTransportStub.json(200, ["token": "platform-token-0000000000000000000000000000",
+                                                 "expires_at": "2026-01-01T00:00:00.000Z",
+                                                 "user": ["id": "1", "handle": "octocat", "displayName": "Octo"]]),
+            .success(.init(status: 204, body: Data())),
+        ])
+        let store = ControlPlaneMemoryStore()
+        let account = ControlPlaneAccount(client: client(stub), store: store)
+        let challenge = ControlPlaneBox<String?>(nil)
+        let session = try await account.signIn(using: ScriptedAuthenticator { url in
+            challenge.value = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                .queryItems?.first { $0.name == "code_challenge" }?.value
+            return URL(string: "vibebar://auth/callback?code=\(self.code)")!
+        })
+        XCTAssertEqual(session.handle, "octocat")
+        XCTAssertNotNil(session.expiresAt)
+        XCTAssertEqual(try account.session(), session)
+        let exchange = try XCTUnwrap(stub.bodies.first)
+        XCTAssertEqual(exchange["code"] as? String, code)
+        let verifier = try XCTUnwrap(exchange["code_verifier"] as? String)
+        XCTAssertEqual(ControlPlanePKCE.challenge(for: verifier), challenge.value)
+        // Another control plane never sees this token.
+        XCTAssertNil(try store.read(ControlPlaneOrigin.default))
+
+        await account.signOut()
+        XCTAssertNil(try account.session())
+        XCTAssertEqual(stub.requests.last?.url?.path, "/api/v1/auth/logout")
+        XCTAssertEqual(stub.requests.last?.value(forHTTPHeaderField: "Authorization"), "Bearer " + session.token)
+    }
+
+    func testSignInFailuresAndRejectedCodesStoreNothing() async throws {
+        let store = ControlPlaneMemoryStore()
+        let denied = ControlPlaneAccount(client: client(.init([])), store: store)
+        do {
+            try await denied.signIn(using: ScriptedAuthenticator { _ in URL(string: "vibebar://auth/callback?error=access_denied")! })
+            XCTFail("signed in")
+        } catch { XCTAssertEqual(error as? ControlPlaneError, .signInFailed(.accessDenied)) }
+        do {
+            try await denied.signIn(using: ScriptedAuthenticator { _ in URL(string: "vibebar://auth/callback?code=x&state=y")! })
+            XCTFail("signed in")
+        } catch { XCTAssertEqual(error as? ControlPlaneError, .invalidCallback) }
+        let replayed = ControlPlaneAccount(client: client(.init([ControlPlaneTransportStub.json(400, ["error": "invalid_grant"])])),
+                                           store: store)
+        do {
+            try await replayed.signIn(using: ScriptedAuthenticator { _ in URL(string: "vibebar://auth/callback?code=\(self.code)")! })
+            XCTFail("signed in")
+        } catch { XCTAssertEqual(error as? ControlPlaneError, .invalidGrant) }
+        XCTAssertNil(try store.read(try ControlPlaneOrigin("https://control.example.com")))
+    }
+
+    func testExpiredTokenAsksToSignInAgain() async throws {
+        let stub = ControlPlaneTransportStub([ControlPlaneTransportStub.json(401, ["error": "unauthorized"])])
+        var attempt = OfficialRelayBootstrapAttempt()
+        let outcome = try await OfficialRelayProvisioner(client: client(stub), sleep: { _ in }).provision(
+            token: "expired", signing: "S", agreement: "A", region: nil, attempt: &attempt)
+        guard case .needsSignIn = outcome else { return XCTFail("\(outcome)") }
+        let store = ControlPlaneMemoryStore()
+        let origin = try ControlPlaneOrigin("https://control.example.com")
+        try store.write(.init(token: "expired", handle: "octocat", expiresAt: nil), for: origin)
+        ControlPlaneAccount(client: client(stub), store: store).forget()
+        XCTAssertNil(try store.read(origin))
+    }
+
+    // MARK: Latency
+
+    private func region(_ id: String, default isDefault: Bool = false) -> ControlPlaneRegion {
+        ControlPlaneRegion(id: id, region: id, name: id.uppercased(),
+                           relay: try! SyncRelayOrigin("https://\(id).example.com"), isDefault: isDefault)
+    }
+
+    func testFastestRegionWinsAndSilentOnesGoLast() async {
+        let regions = [region("slow"), region("down", default: true), region("fast"), region("hangs")]
+        let calls = ControlPlaneBox<[String: Int]>([:])
+        let timings = await RelayRegionLatency.measure(regions, samples: 3, timeout: .milliseconds(200)) { origin in
+            let host = origin.url.host!.components(separatedBy: ".")[0]
+            let call = calls.mutate { $0[host, default: 0] += 1; return $0[host]! }
+            switch host {
+            case "slow": return .milliseconds(180 - call)
+            case "fast": return call == 1 ? .milliseconds(400) : .milliseconds(20 + call)
+            case "hangs":
+                try? await Task.sleep(for: .seconds(30))
+                return .milliseconds(1)
+            default: return nil
+            }
+        }
+        XCTAssertEqual(timings.map(\.region.id), ["fast", "slow", "down", "hangs"])
+        XCTAssertEqual(timings.first?.milliseconds, 22)
+        XCTAssertEqual(timings[1].milliseconds, 177)
+        XCTAssertNil(timings[2].latency)
+        XCTAssertEqual(calls.value["slow"], 3)
+        XCTAssertEqual(RelayRegionLatency.preferred(timings)?.id, "fast")
+    }
+
+    func testWhenNoRegionAnswersTheDefaultComesFirst() {
+        let timings = [RelayRegionTiming(region: region("b"), latency: nil),
+                       RelayRegionTiming(region: region("z", default: true), latency: nil),
+                       RelayRegionTiming(region: region("a"), latency: nil)]
+        XCTAssertEqual(RelayRegionLatency.ordered(timings).map(\.region.id), ["z", "a", "b"])
+    }
+
+    // MARK: Bootstrap retries
+
+    func testUnavailableAndLostAnswersRetryWithTheSameRequestID() {
+        var attempt = OfficialRelayBootstrapAttempt()
+        let id = attempt.requestID
+        XCTAssertEqual(attempt.step(after: .network), .retry(after: .milliseconds(500)))
+        XCTAssertEqual(attempt.step(after: .unavailable(retryAfter: .seconds(5))), .retry(after: .seconds(5)))
+        XCTAssertEqual(attempt.step(after: .unavailable(retryAfter: nil)), .retry(after: .seconds(2)))
+        XCTAssertEqual(attempt.step(after: .unavailable(retryAfter: .seconds(600))), .retry(after: .seconds(60)))
+        XCTAssertEqual(attempt.step(after: .network), .failed(.network))
+        XCTAssertEqual(attempt.requestID, id)
+        attempt.resumeManually()
+        XCTAssertEqual(attempt.step(after: .network), .retry(after: .milliseconds(500)))
+        XCTAssertEqual(attempt.requestID, id)
+    }
+
+    func testEveryOtherAnswerHasItsOwnStep() {
+        var attempt = OfficialRelayBootstrapAttempt()
+        let id = attempt.requestID
+        XCTAssertEqual(attempt.step(after: .pendingReconciliation), .confirmNewAttempt)
+        XCTAssertEqual(attempt.step(after: .workspaceExists([])), .workspaceExists([]))
+        XCTAssertEqual(attempt.step(after: .unauthorized), .signIn)
+        for error: ControlPlaneError in [.workspaceLimit, .regionMismatch("eu-west"), .rateLimited, .unknownRegion,
+                                         .workspaceSuspended, .tokenConflict, .forbidden, .invalidResponse] {
+            XCTAssertEqual(attempt.step(after: error), .failed(error))
+        }
+        XCTAssertEqual(attempt.requestID, id, "no answer changes the id by itself")
+        attempt.startNewAttempt()
+        XCTAssertNotEqual(attempt.requestID, id)
+        XCTAssertFalse(attempt.createNew)
+        let second = attempt.requestID
+        attempt.startNewAttempt(createNew: true)
+        XCTAssertNotEqual(attempt.requestID, second)
+        XCTAssertTrue(attempt.createNew)
+    }
+
+    func testProvisionerRetriesThenReturnsTheNewestCredential() async throws {
+        let workspace = "00000000-0000-4000-8000-000000000001"
+        let stub = ControlPlaneTransportStub([
+            .failure(URLError(.networkConnectionLost)),
+            ControlPlaneTransportStub.json(503, ["error": "unavailable"], retryAfter: "3"),
+            ControlPlaneTransportStub.json(201, ["workspace": workspace, "device": "00000000-0000-4000-8000-000000000002",
+                                                 "token": relayToken, "relay_url": "https://relay.example.com"]),
+        ])
+        let slept = ControlPlaneBox<[Duration]>([])
+        var attempt = OfficialRelayBootstrapAttempt()
+        let outcome = try await OfficialRelayProvisioner(client: client(stub), sleep: { delay in slept.mutate { $0.append(delay) } },
+                                                         jitter: { 1 })
+            .provision(token: "platform", signing: "S", agreement: "A", region: "default", attempt: &attempt)
+        guard case let .provisioned(first) = outcome else { return XCTFail("\(outcome)") }
+        XCTAssertEqual(first.credential.workspace, workspace)
+        XCTAssertEqual(slept.value, [.milliseconds(500), .seconds(3)])
+        XCTAssertEqual(Set(stub.bodies.compactMap { $0["request_id"] as? String }), [attempt.requestID.uuidString.lowercased()])
+        XCTAssertEqual(stub.requests.count, 3)
+    }
+
+    func testProvisionerStopsForADecision() async throws {
+        for (answer, expected) in [(ControlPlaneTransportStub.json(503, ["error": "pending_reconciliation"]), "confirm"),
+                                   (ControlPlaneTransportStub.json(409, ["error": "workspace_exists", "workspaces": []]), "exists"),
+                                   (ControlPlaneTransportStub.json(403, ["error": "workspace_limit"]), "failed")] {
+            var attempt = OfficialRelayBootstrapAttempt()
+            let outcome = try await OfficialRelayProvisioner(client: client(.init([answer])), sleep: { _ in })
+                .provision(token: "platform", signing: "S", agreement: "A", region: nil, attempt: &attempt)
+            switch (outcome, expected) {
+            case (.confirmNewAttempt, "confirm"), (.workspaceExists, "exists"), (.failed(.workspaceLimit), "failed"): break
+            default: XCTFail("\(outcome) for \(expected)")
+            }
+        }
+    }
+}
+
+final class ControlPlaneBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Value
+    init(_ value: Value) { stored = value }
+    var value: Value {
+        get { lock.withLock { stored } }
+        set { lock.withLock { stored = newValue } }
+    }
+    @discardableResult
+    func mutate<T>(_ body: (inout Value) -> T) -> T { lock.withLock { body(&stored) } }
+}

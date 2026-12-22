@@ -569,6 +569,8 @@ private struct FirstMacSheet: View {
     @ObservedObject var model: DeviceSyncModel
 
     private enum Step { case key, relay }
+    /// The hosted relay first: it is the default.
+    private enum RelayMode: Hashable { case official, selfHosted }
 
     private struct Created: Equatable {
         let group: String
@@ -584,27 +586,62 @@ private struct FirstMacSheet: View {
     @State private var creating: Created?
     @State private var created: Created?
     @State private var isDiscarding = false
+    @State private var mode: RelayMode = .official
+    @State private var customControlPlane = false
+    @State private var controlPlaneText = ""
 
     private var presentation: DeviceSyncPresentation { model.presentation }
 
     private var isCreating: Bool { presentation.operation == .creatingWorkspace }
+
+    private var official: DeviceSyncOfficialState { presentation.official }
+
+    /// The control plane this sheet talks to; nil while the typed one is not
+    /// an acceptable address.
+    private var controlPlane: ControlPlaneOrigin? {
+        customControlPlane ? try? ControlPlaneOrigin(controlPlaneText) : .default
+    }
+
+    private var progress: String? {
+        switch presentation.operation {
+        case .creatingWorkspace: L10n.Settings.DeviceSync.First.creating
+        case .signingIn: L10n.Settings.DeviceSync.First.Official.signingIn
+        case .loadingRegions: L10n.Settings.DeviceSync.First.Official.measuring
+        default: nil
+        }
+    }
+
+    private var errorText: String? {
+        guard created == nil else { return nil }
+        if mode == .official, let failure = official.failure {
+            let text = failure.message(regions: official.regions)
+            return text.isEmpty ? nil : text
+        }
+        return presentation.error?.message(during: .first)
+    }
 
     var body: some View {
         SheetFrame(
             density: density,
             title: L10n.Settings.DeviceSync.firstButton,
             subtitle: subtitle,
-            progress: isCreating ? L10n.Settings.DeviceSync.First.creating : nil,
-            error: created == nil ? presentation.error?.message(during: .first) : nil,
-            height: step == .relay && created == nil ? 540 : 410
+            progress: progress,
+            error: errorText,
+            height: step == .relay && created == nil ? 600 : 410
         ) {
             content
         } buttons: {
             buttons
         }
-        .interactiveDismissDisabled(presentation.bootstrap != nil || isCreating)
+        .interactiveDismissDisabled(presentation.bootstrap != nil || presentation.operation != nil)
         .onAppear {
             model.closeFlow()
+            let saved = presentation.preferences.controlPlaneOrigin
+            if saved != .default {
+                customControlPlane = true
+                controlPlaneText = saved.text
+            }
+            model.refreshOfficialAccount()
             prepare()
         }
         .onChange(of: presentation.operation) { old, new in
@@ -612,12 +649,16 @@ private struct FirstMacSheet: View {
             // The keys go once the relay has accepted them, whatever the
             // first sync after that did.
             if old == .creatingWorkspace, presentation.bootstrap == nil {
-                created = creating
+                created = official.created.map { Created(group: $0.group, relay: $0.relay) } ?? creating
                 credential = ""
             } else {
                 prepare()
+                loadRegionsIfSignedIn()
             }
         }
+        .onChange(of: official.account) { _, _ in loadRegionsIfSignedIn() }
+        .onChange(of: step) { _, _ in loadRegionsIfSignedIn() }
+        .onChange(of: mode) { _, _ in loadRegionsIfSignedIn() }
         .confirmationDialog(
             L10n.Settings.DeviceSync.First.discardTitle, isPresented: $isDiscarding, titleVisibility: .visible
         ) {
@@ -654,7 +695,27 @@ private struct FirstMacSheet: View {
         } else if let keys = presentation.bootstrap {
             switch step {
             case .key: recoveryKey(keys.recoveryCode)
-            case .relay: relayForm(keys)
+            case .relay:
+                VStack(alignment: .leading, spacing: 14) {
+                    Picker(selection: $mode) {
+                        Text(L10n.Settings.DeviceSync.First.Official.title).tag(RelayMode.official)
+                        Text(L10n.Settings.DeviceSync.First.SelfHosted.title).tag(RelayMode.selfHosted)
+                    } label: {
+                        EmptyView()
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .disabled(presentation.operation != nil)
+                    switch mode {
+                    case .official: officialForm
+                    case .selfHosted:
+                        Text(L10n.Settings.DeviceSync.First.SelfHosted.detail)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        relayForm(keys)
+                    }
+                }
             }
         } else if presentation.error == nil {
             SheetProgress(text: L10n.Settings.DeviceSync.First.making)
@@ -794,11 +855,20 @@ private struct FirstMacSheet: View {
                     .disabled(!hasSavedKey || presentation.bootstrap == nil)
             case .relay:
                 Button(L10n.Onboarding.back) { step = .key }
-                    .disabled(isCreating)
-                Button(L10n.Settings.DeviceSync.First.create, action: create)
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(!canCreate)
+                    .disabled(presentation.operation != nil)
+                if mode == .official, let decision = official.decision {
+                    Button(decision == .workspaceExists ? L10n.Settings.DeviceSync.Official.createAnother
+                                                        : L10n.Settings.DeviceSync.Official.startOver) {
+                        createOnOfficialRelay(restart: decision == .workspaceExists ? .anotherGroup : .newAttempt)
+                    }
+                    .disabled(!canCreateOnOfficialRelay)
+                }
+                Button(L10n.Settings.DeviceSync.First.create) {
+                    if mode == .official { createOnOfficialRelay(restart: nil) } else { create() }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(mode == .official ? !canCreateOnOfficialRelay : !canCreate)
             }
         }
     }
@@ -814,6 +884,100 @@ private struct FirstMacSheet: View {
         guard created == nil, presentation.operation == nil, presentation.error == nil,
               presentation.bootstrap == nil else { return }
         model.perform(.prepareWorkspace)
+    }
+
+    private var canCreateOnOfficialRelay: Bool {
+        presentation.operation == nil && presentation.bootstrap != nil && hasSavedKey && controlPlane != nil
+            && official.account != nil && !official.regions.isEmpty
+    }
+
+    private func createOnOfficialRelay(restart: DeviceSyncOfficialRestart?) {
+        guard canCreateOnOfficialRelay, let controlPlane else { return }
+        model.perform(.officialCreate(controlPlane: controlPlane, region: official.region?.region.id,
+                                      recoverySaved: hasSavedKey, restart: restart))
+    }
+
+    /// A sign-in kept from before counts as having chosen the hosted relay;
+    /// without one, nothing is asked of the control plane until Sign In.
+    private func loadRegionsIfSignedIn() {
+        guard step == .relay, mode == .official, created == nil, official.account != nil, official.regions.isEmpty,
+              official.failure == nil, presentation.operation == nil, let controlPlane else { return }
+        model.perform(.officialRegions(controlPlane: controlPlane))
+    }
+
+    private var officialForm: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(L10n.Settings.DeviceSync.First.Official.detail)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if let account = official.account {
+                HStack(spacing: 8) {
+                    Label(L10n.Settings.DeviceSync.First.Official.signedIn(account: account),
+                          systemImage: "person.crop.circle.badge.checkmark")
+                        .font(.callout)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    Button(L10n.Settings.DeviceSync.Official.signOut) {
+                        if let controlPlane { model.perform(.officialSignOut(controlPlane: controlPlane)) }
+                    }
+                    .buttonStyle(.link)
+                    .disabled(presentation.operation != nil || controlPlane == nil)
+                }
+                regionRow
+            } else {
+                Button {
+                    if let controlPlane { model.perform(.officialSignIn(controlPlane: controlPlane)) }
+                } label: {
+                    Label(L10n.Settings.DeviceSync.First.Official.signIn, systemImage: "person.badge.key")
+                }
+                .controlSize(.large)
+                .disabled(presentation.operation != nil || controlPlane == nil || presentation.bootstrap == nil)
+            }
+            Text(L10n.Settings.DeviceSync.First.Official.privacy)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Toggle(L10n.Settings.Remote.differentControlCenter, isOn: $customControlPlane)
+                .toggleStyle(.checkbox)
+                .font(.caption)
+                .disabled(presentation.operation != nil || official.account != nil)
+            if customControlPlane {
+                SheetField(
+                    label: L10n.Settings.DeviceSync.First.Official.controlAddress,
+                    problem: !controlPlaneText.isEmpty && controlPlane == nil
+                        ? L10n.Settings.DeviceSync.First.Official.controlAddressInvalid : nil
+                ) {
+                    TextField(ControlPlaneOrigin.default.text, text: $controlPlaneText)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                        .disabled(presentation.operation != nil || official.account != nil)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var regionRow: some View {
+        if official.showsRegionChoice {
+            VStack(alignment: .leading, spacing: 4) {
+                Picker(L10n.Settings.Misc.region, selection: Binding(
+                    get: { official.region?.region.id ?? "" },
+                    set: { model.selectOfficialRegion($0) }
+                )) {
+                    ForEach(official.regions) { timing in
+                        Text(timing.label).tag(timing.region.id)
+                    }
+                }
+                .disabled(presentation.operation != nil)
+                Text(L10n.Settings.DeviceSync.First.Official.regionNote)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } else if official.regions.isEmpty, official.failure != nil, presentation.operation == nil, let controlPlane {
+            Button(L10n.Common.retry) { model.perform(.officialRegions(controlPlane: controlPlane)) }
+        }
     }
 
     private func create() {

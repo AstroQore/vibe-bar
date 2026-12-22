@@ -136,6 +136,13 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     private var lastReportedCost: DeviceSyncCostContribution = .empty
     private var rangeErrors: [DeviceSyncRange: DeviceSyncFailure] = [:]
     private var bootstrapDraft: SyncBootstrapDraft?
+    /// The hosted relay. One creation's request id lives from the sheet's
+    /// start to its end, and a credential the control plane issued is kept
+    /// until the group exists, so a retry never asks for a second one.
+    private let controlPlaneStore: any ControlPlaneCredentialStoring
+    private let webAuthenticator: any ControlPlaneWebAuthenticating
+    private var officialAttempt: OfficialRelayBootstrapAttempt?
+    private var officialIssued: ControlPlaneFirstDevice?
     private var recovery: SyncRecoverySession?
     private var operationTask: Task<Void, Never>?
     private var startup: Task<Void, Never>?
@@ -168,8 +175,12 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
          selectedProbes: @escaping () -> Set<String> = { [] },
          writePreferences: @escaping (DeviceSyncPreferences) -> Void = { _ in },
          usageChanged: @escaping () -> Void = {},
-         forecastActivityChanged: @escaping ([ToolType: QuotaActivityContext]) -> Void = { _ in }) {
+         forecastActivityChanged: @escaping ([ToolType: QuotaActivityContext]) -> Void = { _ in },
+         controlPlaneStore: any ControlPlaneCredentialStoring = ControlPlaneCredentialStore(),
+         webAuthenticator: any ControlPlaneWebAuthenticating = ControlPlaneWebAuthenticator()) {
         self.engine = engine
+        self.controlPlaneStore = controlPlaneStore
+        self.webAuthenticator = webAuthenticator
         self.usage = usage
         self.quota = quota
         self.sessions = sessions
@@ -285,6 +296,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         guard operationTask == nil, !isLeaving else { return }
         presentation.operation = action.operation
         presentation.error = nil
+        presentation.official.failure = nil
         refreshFailed = false
         operationTask = Task { [weak self] in
             guard let self else { return }
@@ -294,6 +306,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             }
             do { try await run(action, engine: engine) }
             catch is CancellationError {}
+            catch ControlPlaneError.signInCancelled {}
+            catch let error as ControlPlaneError { if !Task.isCancelled { presentation.official.failure = error } }
             catch { if !Task.isCancelled { presentation.error = DeviceSyncFailure(error) } }
         }
     }
@@ -305,8 +319,11 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         operationTask?.cancel()
         bootstrapDraft = nil
         recovery = nil
+        officialAttempt = nil
+        officialIssued = nil
         var next = presentation
         next.bootstrap = nil
+        next.official = DeviceSyncOfficialState(account: next.official.account)
         next.invitation = nil
         next.joinRequest = nil
         // A pending join also displays its check number on the Settings
@@ -412,6 +429,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             let draft = try await engine.prepareBootstrap()
             try Task.checkCancellation()
             bootstrapDraft = draft
+            officialAttempt = OfficialRelayBootstrapAttempt()
+            officialIssued = nil
             presentation.bootstrap = DeviceSyncBootstrapInfo(signingPublicKey: draft.signingPublicKey,
                 agreementPublicKey: draft.agreementPublicKey, recoveryCode: draft.recoveryCode)
         case let .createWorkspace(credential, origin, confirmed):
@@ -493,7 +512,121 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             try await engine.pull()
             try await refresh()
             presentation.lastManualSync = Date()
+        case let .officialSignIn(controlPlane):
+            let account = officialAccount(controlPlane)
+            let session = try await account.signIn(using: webAuthenticator)
+            try Task.checkCancellation()
+            presentation.official.account = session.handle
+            if controlPlane != presentation.preferences.controlPlaneOrigin {
+                var next = presentation.preferences
+                next.controlPlane = controlPlane == .default ? nil : controlPlane.text
+                setPreferences(next)
+            }
+            try await loadRegions(account.client)
+        case let .officialSignOut(controlPlane):
+            await officialAccount(controlPlane).signOut()
+            presentation.official = DeviceSyncOfficialState()
+        case let .officialRegions(controlPlane):
+            try await loadRegions(officialAccount(controlPlane).client)
+        case let .officialCreate(controlPlane, region, saved, restart):
+            try await createOnOfficialRelay(controlPlane, region: region, recoverySaved: saved, restart: restart, engine: engine)
         }
+    }
+
+    func selectOfficialRegion(_ id: String) {
+        guard presentation.official.regions.contains(where: { $0.region.id == id }),
+              presentation.official.selectedRegion != id else { return }
+        presentation.official.selectedRegion = id
+    }
+
+    private func officialAccount(_ origin: ControlPlaneOrigin) -> ControlPlaneAccount {
+        ControlPlaneAccount(client: ControlPlaneClient(origin: origin), store: controlPlaneStore)
+    }
+
+    /// Reads which account is signed in, off the main actor; the vault is
+    /// local, nothing goes over the network.
+    func refreshOfficialAccount() {
+        guard !DemoMode.isEnabled else { return }
+        let store = controlPlaneStore
+        let origin = presentation.preferences.controlPlaneOrigin
+        Task { [weak self] in
+            let handle = await Task.detached { try? store.read(origin)?.handle }.value
+            guard let self, presentation.official.account != handle else { return }
+            presentation.official.account = handle
+        }
+    }
+
+    /// Lists the regions, then times each relay in parallel off the main
+    /// actor, keeping a region the person already picked.
+    private func loadRegions(_ client: ControlPlaneClient) async throws {
+        let regions = try await client.regions()
+        try Task.checkCancellation()
+        guard !regions.isEmpty else { throw ControlPlaneError.noRegions }
+        presentation.official.regions = regions.map { RelayRegionTiming(region: $0, latency: nil) }
+        presentation.official.measuring = true
+        defer { presentation.official.measuring = false }
+        let timings = await RelayRegionLatency.measure(regions)
+        try Task.checkCancellation()
+        presentation.official.regions = timings
+        if presentation.official.selectedRegion.map({ id in !timings.contains { $0.region.id == id } }) ?? true {
+            presentation.official.selectedRegion = RelayRegionLatency.preferred(timings)?.id
+        }
+    }
+
+    private func createOnOfficialRelay(_ controlPlane: ControlPlaneOrigin, region: String?, recoverySaved: Bool,
+                                       restart: DeviceSyncOfficialRestart?, engine: DeviceSyncEngine) async throws {
+        guard let bootstrapDraft else { throw DeviceSyncFailure.invalidInput }
+        // The recovery key is confirmed before anything is created anywhere.
+        guard recoverySaved else { throw DeviceSyncFailure.recoveryNotConfirmed }
+        presentation.official.decision = nil
+        var issued = officialIssued
+        if issued == nil {
+            let account = officialAccount(controlPlane)
+            let store = controlPlaneStore
+            guard let session = await Task.detached(operation: { try? store.read(controlPlane) }).value else {
+                presentation.official.account = nil
+                throw ControlPlaneError.unauthorized
+            }
+            var attempt = officialAttempt ?? OfficialRelayBootstrapAttempt()
+            switch restart {
+            case .newAttempt: attempt.startNewAttempt()
+            case .anotherGroup: attempt.startNewAttempt(createNew: true)
+            case nil: attempt.resumeManually()
+            }
+            let outcome = try await OfficialRelayProvisioner(client: account.client).provision(
+                token: session.token, signing: bootstrapDraft.signingPublicKey, agreement: bootstrapDraft.agreementPublicKey,
+                region: region, attempt: &attempt)
+            officialAttempt = attempt
+            try Task.checkCancellation()
+            switch outcome {
+            case let .provisioned(value):
+                issued = value
+                officialIssued = value
+            case .needsSignIn:
+                account.forget()
+                presentation.official.account = nil
+                throw ControlPlaneError.unauthorized
+            case .confirmNewAttempt:
+                presentation.official.decision = .newAttempt
+                throw ControlPlaneError.pendingReconciliation
+            case let .workspaceExists(list):
+                presentation.official.decision = .workspaceExists
+                throw ControlPlaneError.workspaceExists(list)
+            case let .failed(error):
+                throw error
+            }
+        }
+        guard let issued else { return }
+        try await engine.bootstrap(bootstrapDraft, credential: issued.credential, origin: issued.relay,
+                                   recoverySaved: recoverySaved,
+                                   collections: DeviceSyncEngine.currentCollections.union(["device", "usage"]))
+        officialIssued = nil
+        officialAttempt = nil
+        self.bootstrapDraft = nil
+        presentation.official.created = DeviceSyncCreatedGroup(group: issued.credential.workspace,
+                                                               relay: issued.relay.url.absoluteString)
+        presentation.bootstrap = nil
+        try await startMember(engine)
     }
 
     private func awaitingRelay<Value>(_ operation: () async throws -> Value) async throws -> Value {
