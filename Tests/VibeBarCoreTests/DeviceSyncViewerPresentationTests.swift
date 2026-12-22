@@ -980,6 +980,75 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         XCTAssertEqual(plain.members.flatMap(\.rows).filter { $0.bucket.id == "grok_bot_weekly" }.count, 2)
     }
 
+    func testFoldedDeviceLocalCursorCopiesComposeWithEachMacsPoolHint() throws {
+        let clock = Date(timeIntervalSince1970: Double(now))
+        let grok = SyncQuotaSharedPool.Row(tool: .grok, account: hash(4), bucket: "weekly")
+        // The same Cursor subscription, read on each Mac under its own
+        // device-local tag; Grok's tag is portable.
+        func hint(cursor tag: UInt8) throws -> SyncQuotaSharedPool {
+            try XCTUnwrap(SyncQuotaSharedPool(name: SyncQuotaSharedPool.xSubscriptionName, row: grok,
+                                              members: [.init(tool: .cursor, account: hash(tag), bucket: "grok_bot_weekly")]))
+        }
+        func record(cursor tag: UInt8, grokFetched: Int64, cursorFetched: Int64, pool: SyncQuotaSharedPool?) -> SyncJSON {
+            snapshot([
+                account("grok", tag: 4, fetched: grokFetched, buckets: [bucket("weekly", "Weekly", short: "wk", ppm: 400_000)]),
+                account("cursor", tag: tag, fetched: cursorFetched, plan: "pro", buckets: [
+                    bucket("grok_bot_weekly", "Weekly", short: "Bot wk", group: "Grok Bot", ppm: 400_000),
+                    bucket("models", "Monthly", short: "Models", ppm: 50_000)
+                ], extra: ["device_local": .bool(true)])
+            ]).setting("shared_pool", pool?.wire)
+        }
+
+        // Both Macs publish a hint; the server's readings are newer.
+        let both = SyncViewerPayloads.quotaSnapshot([
+            mac: [record(cursor: 6, grokFetched: now - 60, cursorFetched: now - 60, pool: try hint(cursor: 6))],
+            server: [record(cursor: 7, grokFetched: now - 10, cursorFetched: now - 10, pool: try hint(cursor: 7))]
+        ], now: now)
+        XCTAssertEqual(both.sharedPools.count, 2)
+        let spaceX = try XCTUnwrap(SyncQuotaLayout.make(both, now: clock).primary.first { $0.representative == .grok })
+        let rows = spaceX.members.flatMap(\.rows)
+        XCTAssertEqual(spaceX.members.filter { $0.subProvider == SyncQuotaSharedPool.xSubscriptionName }.count, 1,
+                       "Grok's pool drawn once")
+        XCTAssertEqual(rows.filter { $0.tool == .grok }.count, 1)
+        XCTAssertEqual(rows.filter { $0.bucket.id == "grok_bot_weekly" }.count, 0, "no stray Grok Bot row")
+        let cursorRows = rows.filter { $0.tool == .cursor }
+        XCTAssertEqual(cursorRows.map(\.bucket.id), ["models"], "one Cursor")
+        XCTAssertEqual(spaceX.members.first { $0.account.tool == .cursor }?.collapsedCopies, 1)
+        XCTAssertEqual(spaceX.members.first { $0.account.tool == .cursor }?.account.device, server)
+
+        // Both publish a hint, but the Mac's Grok reading and the server's
+        // Cursor copy are the newer: the Mac draws the pool on its own Grok
+        // reading, and the server's hint hides its own surviving Cursor row.
+        let crossed = SyncViewerPayloads.quotaSnapshot([
+            mac: [record(cursor: 6, grokFetched: now - 5, cursorFetched: now - 60, pool: try hint(cursor: 6))],
+            server: [record(cursor: 7, grokFetched: now - 30, cursorFetched: now - 10, pool: try hint(cursor: 7))]
+        ], now: now)
+        let mixed = try XCTUnwrap(SyncQuotaLayout.make(crossed, now: clock).primary.first { $0.representative == .grok })
+        let mixedRows = mixed.members.flatMap(\.rows)
+        XCTAssertEqual(mixed.members.filter { $0.subProvider == SyncQuotaSharedPool.xSubscriptionName }.count, 1)
+        XCTAssertEqual(mixed.members.first { $0.subProvider == SyncQuotaSharedPool.xSubscriptionName }?.account.device, mac)
+        XCTAssertEqual(mixedRows.filter { $0.bucket.id == "grok_bot_weekly" }.count, 0, "no stray Grok Bot row")
+        XCTAssertEqual(mixedRows.filter { $0.tool == .cursor }.map(\.bucket.id), ["models"], "one Cursor")
+        XCTAssertEqual(mixed.members.first { $0.account.tool == .cursor }?.account.device, server)
+
+        // The newer Cursor copy comes from the server, which published no
+        // hint; the Mac's hint (whose Grok reading is chosen) may not trim
+        // or re-percent the server's reading, so it is skipped and the
+        // copies still fold into one Cursor.
+        let unpaired = SyncViewerPayloads.quotaSnapshot([
+            mac: [record(cursor: 6, grokFetched: now - 5, cursorFetched: now - 60, pool: try hint(cursor: 6))],
+            server: [record(cursor: 7, grokFetched: now - 30, cursorFetched: now - 10, pool: nil)]
+        ], now: now)
+        let plain = try XCTUnwrap(SyncQuotaLayout.make(unpaired, now: clock).primary.first { $0.representative == .grok })
+        let plainRows = plain.members.flatMap(\.rows)
+        XCTAssertFalse(plain.members.contains { $0.subProvider == SyncQuotaSharedPool.xSubscriptionName })
+        XCTAssertEqual(plainRows.filter { $0.tool == .grok }.count, 1)
+        XCTAssertEqual(plainRows.filter { $0.tool == .grok }.first?.bucket.usedPercent, 40)
+        XCTAssertEqual(plainRows.filter { $0.bucket.id == "models" }.count, 1, "one Cursor")
+        XCTAssertEqual(plainRows.filter { $0.bucket.id == "grok_bot_weekly" }.count, 1, "the server's reading stays whole")
+        XCTAssertTrue(plainRows.filter { $0.tool == .cursor }.allSatisfy { $0.id.hasPrefix("cursor/" + hash(7)) })
+    }
+
     // MARK: Review — the quota publisher commits only what a viewer can read
 
     func testQuotaPublisherCommitsOnlyWhatAViewerCanRead() async throws {

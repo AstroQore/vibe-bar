@@ -247,7 +247,7 @@ public actor SyncViewer {
     /// The answer `target` published to the request `nonce`, rescanned when
     /// the collection changed during the read (see `consistent`).
     /// `.some(nil)` when no answer is there yet; nil when the host turned
-    /// the engine off.
+    /// the engine off (`transcript(for:)` then throws `SyncStoreError.disabled`).
     private func answer(target: String, nonce: String, recipient: String,
                         now: Int64) async throws -> SyncTranscriptRequestStatus?? {
         let engine = engine
@@ -298,8 +298,10 @@ public actor SyncViewer {
         guard let local = await engine.membership()?.device else { throw SyncProtocolError("not_configured") }
         let now = wallSeconds()
         if let pending = requests[session.id], pending.expires > now {
+            // Turned off while the answer was read: the same error the
+            // stored-copy read gives, not a request still waiting.
             guard let answer = try await answer(target: pending.target, nonce: pending.nonce, recipient: local, now: now)
-            else { return .requested }
+            else { throw SyncStoreError.disabled }
             switch answer {
             case .sharingDisabled: return .sharingDisabled
             case .notFound: return .notFound
