@@ -545,14 +545,19 @@ struct SessionRow: View, Equatable {
             }
             if let tokens = row.listing?.displayTokens {
                 let figure = UsageFormatting.compactTokens(Int64(tokens))
-                Text(figure)
+                // A fold that stopped at its budget: a lower bound, marked
+                // like the Usage hero's.
+                Text(row.listing?.isIncomplete == true ? figure + "+" : figure)
                     .monospacedDigit()
                     .lineLimit(1)
                     .fixedSize()
             }
             if let cost = row.listing?.stats.estimatedCostUSD, cost > 0 {
                 let figure = UsageFormatting.compactUSD(Int64((cost * 1_000_000).rounded()))
-                Text(figure)
+                // A lower bound reads as the conversation header shows it.
+                Text(row.listing?.stats.hasUnpricedUsage == true
+                    ? L10n.Workbench.Sessions.Meta.costLowerBound(cost: figure)
+                    : figure)
                     .monospacedDigit()
                     .lineLimit(1)
                     .fixedSize()

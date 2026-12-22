@@ -277,6 +277,35 @@ public enum CostUsagePricing {
         return normalized.isEmpty ? nil : normalized
     }
 
+    /// Models a thread can call for auxiliary requests while the thread
+    /// itself runs Ultrafast.
+    static let codexUltrafastAuxiliaryModels: Set<String> = [
+        "gpt-6-luna", "gpt-6.3-astra", "codex-auto-review", "gpt-6.1-terra"
+    ]
+
+    /// The tier one Codex request is billed at: the tier the request named
+    /// itself (`explicit`), else the tier its thread ran on (`inherited`,
+    /// from `turn_context` / `thread_settings_applied`). A thread can be
+    /// Ultrafast while its auxiliary requests use a model without that
+    /// mode; those stay undetermined (`nil`, standard estimate) instead of
+    /// getting an invented Ultrafast multiplier. The ledger scanner
+    /// (`CostUsageScanner.codexBillingTier`) and the session structure
+    /// parser both call this, so both paths bill a request alike.
+    static func codexBillingTier(
+        explicit: String?,
+        inherited: String?,
+        model: String?,
+        models: [String: PricingDataSet.CodexEntry]
+    ) -> String? {
+        if let explicit { return explicit }
+        if inherited == "ultrafast", let model,
+           codexUltrafastAuxiliaryModels.contains(model),
+           models[model]?.ultrafast == nil {
+            return nil
+        }
+        return inherited
+    }
+
     private static func codexRates(_ entry: PricingDataSet.CodexEntry) -> PricingDataSet.CodexRates {
         .init(input: entry.input, output: entry.output, cacheRead: entry.cacheRead,
               cacheCreation: entry.cacheCreation, thresholdTokens: entry.thresholdTokens,

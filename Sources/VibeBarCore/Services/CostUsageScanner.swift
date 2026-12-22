@@ -129,7 +129,10 @@ public enum CostUsageScanner {
         // The ledger retains source evidence; totals count each native ID once.
         func firstObservation(_ event: CostUsageScanCache.ParsedEvent) -> Bool {
             guard let identity = event.nativeIdentity else { return true }
-            return seen.insert([event.harness?.rawValue ?? Harness.codex.rawValue, identity.kind] + identity.ids).inserted
+            // An auto-review response logged by its parent and by its own
+            // rollout is one request, whichever harness each file names.
+            let namespace = event.pathRole == nil ? (event.harness?.rawValue ?? Harness.codex.rawValue) : "guardian"
+            return seen.insert([namespace, identity.kind] + identity.ids).inserted
         }
         var coverage = ScanCoverageRecorder(now: now)
 
@@ -215,6 +218,7 @@ public enum CostUsageScanner {
                         input: max(0, delta.input - delta.cached),
                         output: delta.output,
                         cache: delta.cached,
+                        pathRole: event.guardianCopy,
                         serviceTier: serviceTier,
                         harness: harness,
                         projectPath: rollout.projectPath,
@@ -402,19 +406,22 @@ public enum CostUsageScanner {
     /// v3 gives a usage record the tier its paired `token_count` named
     /// itself, where the record alone only knew the thread's current tier.
     /// v4 honors response-level evidence before inherited thread settings.
-    static let codexParserVersion = 4
+    /// v5 counts the auto-review requests a parent thread logged as
+    /// `raw_response_completed` (`codexGuardianCopy`) — about one in six
+    /// was in no guardian rollout — keyed with the guardian rollout's copy
+    /// so each is counted once, and drops the inherited snapshot a
+    /// compacted rollout without usage records opens with.
+    static let codexParserVersion = 5
 
+    /// The rule lives in `CostUsagePricing.codexBillingTier`, which the
+    /// session structure parser applies too, so both bill a request alike.
     private static func codexBillingTier(_ event: CodexEvent, pricing: CostPricingContext) -> String? {
-        if let explicit = event.explicitServiceTier { return explicit }
-        // A parent thread can be Ultrafast while its auxiliary requests
-        // use a model without that mode. Keep those requests undetermined
-        // (standard estimate), never invent an Ultrafast multiplier.
-        if event.serviceTier == "ultrafast",
-           ["gpt-6-luna", "gpt-6.3-astra", "codex-auto-review", "gpt-6.1-terra"].contains(event.model),
-           pricing.dataSet.providers.codex.models[event.model]?.ultrafast == nil {
-            return nil
-        }
-        return event.serviceTier
+        CostUsagePricing.codexBillingTier(
+            explicit: event.explicitServiceTier,
+            inherited: event.serviceTier,
+            model: event.model,
+            models: pricing.dataSet.providers.codex.models
+        )
     }
 
     typealias CodexTotals = CodexEvent.Totals
@@ -532,6 +539,12 @@ public enum CostUsageScanner {
         /// A `token_count` written before any turn started in its file.
         var beforeFirstTurn = false
         var nativeIdentity: UsageNativeIdentity? = nil
+        /// Set only on an auto-review (guardian) response, which can be
+        /// logged twice: `.subagent` in the guardian's own rollout, `.parent`
+        /// as the `raw_response_completed` its parent thread wrote. The
+        /// ledger keys both by response id (`UsageEventLedger.dedupeKey`) so
+        /// they meet on one row, and the guardian's own copy wins.
+        var guardianCopy: CostUsageScanCache.PathRole? = nil
     }
 
     private struct CodexRolloutUsage {
@@ -540,6 +553,38 @@ public enum CostUsageScanner {
         let projectPath: String?
         let nativeSessionId: String?
         let didRead: Bool
+    }
+
+    /// One auto-review request as the parent thread logged it: an
+    /// `event_msg` `raw_response_completed` with a `guardian` block and its
+    /// own `token_usage`. `nil` for anything else, for a review that ended
+    /// in error, for one without a response id (it could not be matched
+    /// with the guardian rollout's copy) and for one without tokens.
+    static func codexGuardianCopy(
+        _ obj: [String: Any], currentTier: String?, fallbackDate: () -> Date
+    ) -> CodexEvent? {
+        guard obj["type"] as? String == "event_msg",
+              let payload = obj["payload"] as? [String: Any],
+              payload["type"] as? String == "raw_response_completed",
+              let guardian = payload["guardian"] as? [String: Any],
+              let usage = payload["token_usage"] as? [String: Any],
+              anyBool(guardian["incomplete_error"]) != true,
+              let responseID = normalizedNonEmpty(payload["response_id"] as? String)
+        else { return nil }
+        let totals = CodexEvent.Totals(
+            input: max(0, anyInt(usage["input_tokens"])),
+            cached: max(0, anyInt(usage["cached_input_tokens"] ?? usage["cache_read_input_tokens"])),
+            output: max(0, anyInt(usage["output_tokens"]))
+        )
+        guard !totals.isEmpty else { return nil }
+        let model = normalizedNonEmpty(guardian["model"] as? String) ?? "codex-auto-review"
+        let date = (obj["timestamp"] as? String).flatMap(parseISO) ?? fallbackDate()
+        // The parent's tier, through `codexBillingTier` like the guardian
+        // rollout's own records (which inherit the parent's settings).
+        var event = CodexEvent(date: date, model: model, delta: totals, serviceTier: currentTier)
+        event.nativeIdentity = UsageNativeIdentity("response", responseID)
+        event.guardianCopy = .parent
+        return event
     }
 
     /// The header and usage records come from the same pass.
@@ -571,6 +616,13 @@ public enum CostUsageScanner {
         var records: [CodexEvent] = []
         var recordIDs: Set<String> = []
         var recordTiming = CodexRequestTimingTracker()
+        // A guardian rollout's records are the auto-review responses its
+        // parent may also have logged (`codexGuardianCopy`).
+        var isGuardian = false
+        // Auto-review requests the parent thread logged. They are not this
+        // thread's requests, so they never pair with its `token_count`s.
+        var guardianCopies: [CodexEvent] = []
+        var guardianCopyIDs: Set<String> = []
         let didRead = forEachJSONLLine(in: file) { lineData in
             // Every line allocates a `JSONSerialization` object graph of
             // autoreleased Foundation values. Without a pool per line they
@@ -589,6 +641,7 @@ public enum CostUsageScanner {
                 if !sawTurn, lineData.contains(asciiSequence: "\"task_started\"") { sawTurn = true }
                 guard lineData.contains(asciiSequence: "token_count") ||
                         lineData.contains(asciiSequence: "token_usage_record") ||
+                        lineData.contains(asciiSequence: "raw_response_completed") ||
                         lineData.contains(asciiSequence: "session_meta") ||
                         lineData.contains(asciiSequence: "model") ||
                         lineData.contains(asciiSequence: "service_tier") ||
@@ -603,6 +656,7 @@ public enum CostUsageScanner {
                     nativeSessionId = payload["id"] as? String
                     projectPath = UsageProjectIdentity.normalizedPath(payload["cwd"] as? String)
                     inheritedBelowOrdinal = codexInheritedHistoryCut(meta: payload)
+                    isGuardian = codexIsGuardian(meta: payload)
                 }
                 if let payload = obj["payload"] as? [String: Any] {
                     if obj["type"] as? String == "turn_context",
@@ -654,6 +708,19 @@ public enum CostUsageScanner {
                     event.completedAt = closed.completed
                     event.nativeIdentity = UsageNativeIdentity("response", payload["response_id"] as? String)
                     records.append(event)
+                    return
+                }
+
+                if let copy = codexGuardianCopy(
+                    obj, currentTier: currentTier, fallbackDate: { fileMTime(file) ?? Date() }
+                ) {
+                    if let cut = inheritedBelowOrdinal,
+                       let ordinal = codexOrdinal(obj["ordinal"]), ordinal < cut {
+                        return
+                    }
+                    if let id = copy.nativeIdentity?.ids.first, guardianCopyIDs.insert(id).inserted {
+                        guardianCopies.append(copy)
+                    }
                     return
                 }
 
@@ -710,7 +777,30 @@ public enum CostUsageScanner {
                 events.append(event)
             }
         }
-        let counted = codexMergeUsage(records: records, snapshots: events)
+        // Known boundary: only a guardian request recorded with a response
+        // id is marked as the guardian's copy and meets the parent's
+        // `raw_response_completed` copy on one `r:` row. A request this
+        // rollout counts from a `token_count` alone (a guardian rollout with
+        // no `token_usage_record`, or an unpaired snapshot) has no id to meet
+        // it by, so if the parent also wrote a copy both would count. On real
+        // data (30 days: 400 guardian rollouts, 8,543 parent copies, 2,433 of
+        // them without a guardian record) no such request matched a parent
+        // copy by input / cached / output at any time distance, so no
+        // heuristic pairing by tokens and time is attempted here.
+        if isGuardian {
+            for index in records.indices where records[index].nativeIdentity != nil {
+                records[index].guardianCopy = .subagent
+            }
+        }
+        var counted = codexMergeUsage(records: records, snapshots: events, fileStartedTurn: sawTurn)
+        // A copy of a response this file records itself is that record.
+        guardianCopies.removeAll { $0.nativeIdentity.flatMap(\.ids.first).map(recordIDs.contains) ?? false }
+        // Appended after the thread's own requests, not merged by date: a
+        // Codex row without a response key is keyed by its position in the
+        // batch (`UsageEventLedger.dedupeKey`), and a copy sorted in among
+        // them would move every later one's key and row id. The copies are
+        // keyed by response id, so their own position never matters.
+        counted += guardianCopies
         return CodexRolloutUsage(
             events: didRead ? counted : [], originator: originator, projectPath: projectPath,
             nativeSessionId: nativeSessionId, didRead: didRead
@@ -732,8 +822,19 @@ public enum CostUsageScanner {
     /// A record carries only the thread's current tier. When the
     /// `token_count` it pairs with named the response's tier itself, that
     /// tier is the response's and moves to the record.
-    static func codexMergeUsage(records: [CodexEvent], snapshots: [CodexEvent]) -> [CodexEvent] {
-        guard !records.isEmpty else { return snapshots }
+    ///
+    /// A rollout without records is counted from its `token_count`s. Where
+    /// a turn did start in it (`fileStartedTurn`), a snapshot written before
+    /// that turn is the carried-in state as above — a compacted guardian
+    /// reviewer opens with its previous thread's last request — and is
+    /// dropped too. A rollout in which no turn ever started keeps them all:
+    /// that is the oldest format, which has nothing to tell them apart by.
+    static func codexMergeUsage(
+        records: [CodexEvent], snapshots: [CodexEvent], fileStartedTurn: Bool = false
+    ) -> [CodexEvent] {
+        guard !records.isEmpty else {
+            return fileStartedTurn ? snapshots.filter { !$0.beforeFirstTurn } : snapshots
+        }
         struct Key: Hashable { let input: Int; let cached: Int; let output: Int }
         // Each key's records not yet paired, oldest first.
         var unmatched: [Key: [Int]] = [:]
@@ -767,11 +868,16 @@ public enum CostUsageScanner {
     /// or `nil` when nothing in it is inherited. Mirrors
     /// `CodexSessionStructureParser`: guardian reviewers are never cut.
     static func codexInheritedHistoryCut(meta: [String: Any]) -> Int? {
-        let subagent = (meta["source"] as? [String: Any])?["subagent"] as? [String: Any]
-        let isGuardian = (subagent?["other"] as? String)?.lowercased() == "guardian"
-            || (meta["thread_source"] as? String)?.lowercased() == "guardian_review"
-        guard !isGuardian else { return nil }
+        guard !codexIsGuardian(meta: meta) else { return nil }
         return codexOrdinal(meta["subagent_history_start_ordinal"])
+    }
+
+    /// Whether a rollout's `session_meta` is an auto-review (guardian)
+    /// reviewer's.
+    static func codexIsGuardian(meta: [String: Any]) -> Bool {
+        let subagent = (meta["source"] as? [String: Any])?["subagent"] as? [String: Any]
+        return (subagent?["other"] as? String)?.lowercased() == "guardian"
+            || (meta["thread_source"] as? String)?.lowercased() == "guardian_review"
     }
 
     private static func codexOrdinal(_ value: Any?) -> Int? {
@@ -803,8 +909,10 @@ public enum CostUsageScanner {
         // transcripts this pass then never reads: the pass is incomplete,
         // as for every scanner whose history a correction replaces.
         var discovery = DiscoveryOutcome()
-        let files = collectJSONL(under: projectsRoot, includingCompressed: false, discovery: &discovery)
-            + collectJSONL(under: altRoot, includingCompressed: false, discovery: &discovery)
+        let files = collectJSONL(under: projectsRoot, includingCompressed: false, discovery: &discovery,
+                                 alsoIncluding: isClaudeModelCallsRecord)
+            + collectJSONL(under: altRoot, includingCompressed: false, discovery: &discovery,
+                           alsoIncluding: isClaudeModelCallsRecord)
             + collectClaudeCoworkJSONL(under: coworkRoot)
         var aggregator = CostAggregator(tool: .claude, now: now)
         var cache = CostUsageScanCacheStore.shared.checkout(
@@ -837,8 +945,14 @@ public enum CostUsageScanner {
                 // logs there are; none is re-read for this.
                 if (entry.usageParserVersion ?? 1) < projection.version {
                     cache.store(
+                        // Only an event without one: a model call already
+                        // has its own (request id alone), which a
+                        // message-request identity cannot express — it
+                        // would come back `nil` and turn the call's `r:`
+                        // row into a second, positional one.
                         entry.events.map {
-                            $0.withNativeIdentity(UsageNativeIdentity("message-request", $0.messageId, $0.requestId))
+                            $0.nativeIdentity != nil ? $0
+                                : $0.withNativeIdentity(UsageNativeIdentity("message-request", $0.messageId, $0.requestId))
                         },
                         for: file.path, mtime: mtime, size: size, usageParserVersion: projection.version
                     )
@@ -859,6 +973,14 @@ public enum CostUsageScanner {
             }
 
             let outcome: (parsed: [CostUsageScanCache.ParsedEvent], didRead: Bool) = autoreleasepool {
+                if isClaudeModelCallsRecord(file) {
+                    let calls = parseClaudeModelCalls(file: file, cutoff: cutoff)
+                    guard calls.didRead else { return ([], false) }
+                    coverage.record(eventDates: calls.events.map(\.date), lastWrite: mtime)
+                    cache.store(calls.events, for: file.path, mtime: mtime, size: size, usageParserVersion: projection.version)
+                    allEvents.append(contentsOf: calls.events)
+                    return (calls.events, true)
+                }
                 let sourceKey = CostUsageScanCache.entryKey(for: file.path)
                 let pathRole = claudePathRole(file: file)
                 let harness = claudeHarness(file: file)
@@ -1022,6 +1144,95 @@ public enum CostUsageScanner {
     /// priced above a five-minute write, and records refused requests
     /// (`isApiErrorMessage`) as failed.
     static let claudeParserVersion = 1
+
+    /// `UsageNativeIdentity.kind` of a Claude Code model call: one request
+    /// id, no message id (`UsageEventLedger.sharedResponseKey`).
+    static let claudeModelCallIdentityKind = "model-call"
+
+    /// Claude Code logs the requests it makes outside the conversation —
+    /// the summary a compaction asks for — to
+    /// `<project>/<session>/subagents/model-calls/calls.jsonl.record`, and
+    /// to no transcript. Only that one file name is read; any other
+    /// `.record` file is not a usage log.
+    static func isClaudeModelCallsRecord(_ url: URL) -> Bool {
+        let folder = url.deletingLastPathComponent()
+        return url.lastPathComponent == "calls.jsonl.record"
+            && folder.lastPathComponent == "model-calls"
+            && folder.deletingLastPathComponent().lastPathComponent == "subagents"
+    }
+
+    /// The model calls of one `calls.jsonl.record`. Each call is an
+    /// `attachment` line of type `model_call` with the request (`sent`,
+    /// which names the model), then a line with the response (`came`,
+    /// with `requestId` and `usage`). A call that was aborted, or that came
+    /// back without usage or a request id, cost nothing on record and is
+    /// left out. `sessionId` is the conversation's; the row is a sidechain
+    /// under `/subagents/`, like a subagent transcript's.
+    static func parseClaudeModelCalls(
+        file: URL, cutoff: Date?
+    ) -> (events: [CostUsageScanCache.ParsedEvent], didRead: Bool) {
+        let sourceKey = CostUsageScanCache.entryKey(for: file.path)
+        let harness = claudeHarness(file: file)
+        let pathRole = claudePathRole(file: file)
+        var events: [CostUsageScanCache.ParsedEvent] = []
+        var seen: Set<String> = []
+        var pending: (model: String?, at: Date?)?
+        let didRead = forEachJSONLLine(in: file) { lineData in
+            autoreleasepool {
+                guard !lineData.isEmpty, lineData.contains(asciiSequence: "model_call"),
+                      let obj = (try? JSONSerialization.jsonObject(with: lineData)) as? [String: Any],
+                      obj["type"] as? String == "attachment",
+                      let attachment = obj["attachment"] as? [String: Any],
+                      attachment["type"] as? String == "model_call"
+                else { return }
+                let lineDate = (obj["timestamp"] as? String).flatMap(parseISO)
+                if let request = attachment["sent"] as? [String: Any] {
+                    pending = (normalizedNonEmpty(request["model"] as? String), lineDate)
+                    return
+                }
+                guard let response = attachment["came"] as? [String: Any] else { return }
+                let request = pending
+                pending = nil
+                guard !anyBool(response["isAborted"]),
+                      let usage = response["usage"] as? [String: Any],
+                      let requestId = normalizedNonEmpty(response["requestId"] as? String),
+                      seen.insert(requestId).inserted
+                else { return }
+                let input = anyInt(usage["input_tokens"])
+                let cacheRead = anyInt(usage["cache_read_input_tokens"])
+                let cacheCreation = anyInt(usage["cache_creation_input_tokens"])
+                let output = anyInt(usage["output_tokens"])
+                guard input > 0 || cacheRead > 0 || cacheCreation > 0 || output > 0 else { return }
+                let oneHourWrites = (usage["cache_creation"] as? [String: Any])
+                    .map { min(cacheCreation, max(0, anyInt($0["ephemeral_1h_input_tokens"]))) }
+                let date = lineDate ?? fileMTime(file) ?? Date()
+                let event = CostUsageScanCache.ParsedEvent(
+                    date: date,
+                    model: request?.model ?? "claude-sonnet-4-5",
+                    input: input,
+                    output: output,
+                    cache: cacheRead + cacheCreation,
+                    cacheCreation: cacheCreation,
+                    sessionId: obj["sessionId"] as? String,
+                    requestId: requestId,
+                    isSidechain: anyBool(obj["isSidechain"]),
+                    pathRole: pathRole,
+                    sourceKey: sourceKey,
+                    serviceTier: (usage["speed"] as? String) ?? (usage["service_tier"] as? String),
+                    harness: harness,
+                    projectPath: UsageProjectIdentity.normalizedPath(obj["cwd"] as? String),
+                    requestStartedAt: request?.at,
+                    completedAt: lineDate,
+                    cacheCreation1h: (oneHourWrites ?? 0) > 0 ? oneHourWrites : nil,
+                    requestStatus: .succeeded,
+                    nativeIdentity: UsageNativeIdentity(claudeModelCallIdentityKind, requestId)
+                )
+                guard isRetained(event.date, cutoff: cutoff) else { return }
+                events.append(event)
+            }
+        }
+        return (didRead ? events : [], didRead)
+    }
 
     // MARK: - Gemini CLI (OpenTelemetry log file)
     //
@@ -4503,7 +4714,8 @@ public enum CostUsageScanner {
     /// walk could not list. A missing `root` is not a failure: the harness
     /// is simply not installed.
     private static func collectJSONL(
-        under root: URL, includingCompressed: Bool, discovery: inout DiscoveryOutcome
+        under root: URL, includingCompressed: Bool, discovery: inout DiscoveryOutcome,
+        alsoIncluding extra: (URL) -> Bool = { _ in false }
     ) -> [URL] {
         guard FileManager.default.fileExists(atPath: root.path) else { return [] }
         let failures = DiscoveryOutcome.Recorder()
@@ -4522,7 +4734,8 @@ public enum CostUsageScanner {
         defer { discovery.merge(failures) }
         var out: [URL] = []
         for case let url as URL in enumerator
-        where includingCompressed ? CodexRolloutFile.isJSONL(url) : url.pathExtension == CodexRolloutFile.plainExtension {
+        where (includingCompressed ? CodexRolloutFile.isJSONL(url) : url.pathExtension == CodexRolloutFile.plainExtension)
+            || extra(url) {
             // Skip symlinks. They could resolve outside `~/.claude` /
             // `~/.codex` (e.g. an attacker with the user's UID seeding a link
             // to a different cache directory) and we don't want the scanner

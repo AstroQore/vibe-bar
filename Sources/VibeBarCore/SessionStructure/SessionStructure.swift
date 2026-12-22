@@ -38,7 +38,28 @@ public struct SessionStructure: Codable, Sendable, Hashable {
     /// already counted from an earlier turn's records.
     /// v10: a Codex rollout's first `token_count` only sets the baseline (a
     /// resumed thread's inherited counter is not its first turn's usage).
-    public static let parserVersion = 10
+    /// v11: Codex requests are billed at the thread's tier from
+    /// `thread_settings_applied` as well as `turn_context` (a turn naming
+    /// none keeps it; a request's own tier wins for that request), with
+    /// the cost scanner's model reading and auxiliary-model rule. Claude
+    /// one-hour cache writes are priced as such; Workflow agents
+    /// (`subagents/workflows/wf_*/agent-*.jsonl`) are subagents; and a
+    /// Claude session's stats fold in its agent transcripts and model calls
+    /// (`ClaudeSubagentUsage`). A Codex rollout's `token_count` written
+    /// before its first `task_started` — the state a resumed, forked or
+    /// compacted thread carried in — is dropped when a turn starts in the
+    /// file or it records usage per response, as the cost scanner drops it
+    /// (`codexMergeUsage`). One exception to the ledger's basis stays:
+    /// auto-review (guardian) requests the ledger bills to the parent
+    /// thread are not in the parent's structure totals (a guardian with its
+    /// own rollout is a thread of its own; one known only from the parent's
+    /// `raw_response_completed` copy is in no structure total).
+    /// v12: a Claude fold keeps one copy of a response its main log's
+    /// inline sidechain and an agent file both carry (the main log's, as
+    /// the ledger keeps), an agent transcript that cannot be read leaves
+    /// the fold incomplete, and a Codex record re-priced from its paired
+    /// `token_count` no longer stays marked unpriced.
+    public static let parserVersion = 12
 
     /// How much of each turn was materialized.
     public enum Detail: String, Codable, Sendable, Hashable {
@@ -663,8 +684,9 @@ public struct SessionStats: Codable, Sendable, Hashable {
     public var agentRole: String?
     public var guardianAllowCount: Int
     public var guardianDenyCount: Int
-    /// Claude only: usage that came from inline sidechain lines (already
-    /// included in `totalUsage`).
+    /// Claude only: usage spent off the main thread — inline sidechain
+    /// lines, and for a main log its agent transcripts and model calls
+    /// (`ClaudeSubagentUsage`). Already included in `totalUsage`.
     public var sidechainUsage: SessionStructure.TokenUsage
     /// `true` when the prompt and tool counts were not read — an
     /// AntiGravity conversation whose database could not be opened while
@@ -673,8 +695,23 @@ public struct SessionStats: Codable, Sendable, Hashable {
     /// shown. Optional so a sidecar row written before it decodes as known.
     public var stepCountsUnavailable: Bool?
 
+    /// Claude main log only: what its agent transcripts and model-calls
+    /// record looked like when they were folded into these stats
+    /// (`ClaudeSubagentUsage.signature`), so a row can be judged stale when
+    /// agents keep writing while the main log is idle. `0` when it has none,
+    /// `ClaudeSubagentUsage.incompleteSignature` when the fold stopped at
+    /// its byte budget (the totals are then a lower bound), `nil` for every
+    /// other row and for one written before it existed.
+    public var subagentFoldSignature: Int64?
+
     /// Whether `promptCount` / `toolCallCount` are measured values.
     public var hasStepCounts: Bool { stepCountsUnavailable != true }
+
+    /// Whether the folded agent usage stopped short of every transcript
+    /// (see `subagentFoldSignature`); later refreshes complete it.
+    public var isIncompleteSubagentFold: Bool {
+        subagentFoldSignature == ClaudeSubagentUsage.incompleteSignature
+    }
 
     public init(
         promptCount: Int = 0,

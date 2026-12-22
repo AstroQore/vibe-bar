@@ -8,6 +8,10 @@ public struct SessionStructureParseOptions: Sendable, Hashable {
     public var byteRange: SessionStructure.ByteRange?
     /// Lines longer than this are inspected by their head only.
     public var maxLineBytes: Int
+    /// Claude response keys (message id + NUL + request id) whose usage is
+    /// left out: a fold of an agent transcript passes the ones its main log
+    /// already counted, the cross-file rule the cost scanner applies.
+    var excludedUsageKeys: Set<String> = []
 
     public init(
         detail: SessionStructure.Detail = .full,
