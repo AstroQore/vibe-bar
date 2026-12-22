@@ -186,6 +186,14 @@ final class SessionsPageController {
         manager.select(first.row)
     }
 
+    /// The page left the screen (another Workbench page was chosen): the
+    /// manager ends its observations and the list stops its periodic
+    /// re-ask. `activate()` starts both again.
+    func deactivate() {
+        manager.deactivate()
+        list.pause()
+    }
+
     func activate() {
         manager.activate()
         list.resume()
@@ -527,6 +535,8 @@ final class SessionListModel {
     /// does — recent Claude sessions whose agents keep writing, partial
     /// folds — every minute while the page is shown.
     @ObservationIgnored private let recheck = SessionListingRecheck()
+    /// True while the Sessions page is not the page shown.
+    @ObservationIgnored private var isPaused = false
     /// `stop()` was called and `resume()` has not been since.
     @ObservationIgnored private var isStopped = false
 
@@ -571,8 +581,17 @@ final class SessionListModel {
         requests.cancel()
     }
 
+    /// The page is hidden but the window stays: no periodic re-ask until
+    /// `resume()`. Rows still arriving from the manager are kept, and do
+    /// not restart it.
+    func pause() {
+        isPaused = true
+        recheck.stop()
+    }
+
     func resume() {
         isStopped = false
+        isPaused = false
         guard !source.isEmpty else { return }
         rebuild()
         enqueue(source.filter { !$0.isRemote }.map(\.summary), atFront: true)
@@ -583,7 +602,7 @@ final class SessionListModel {
     /// already held, handed to the request queue; the service judges each
     /// row off the main actor and only changed answers redraw.
     private func startRecheck() {
-        guard !isStopped, !recheck.isRunning else { return }
+        guard !isStopped, !isPaused, !recheck.isRunning else { return }
         recheck.start(candidates: { [weak self] in
             guard let self, !self.isStopped else { return [] }
             let local = self.source.lazy.filter { !$0.isRemote }.map(\.summary)

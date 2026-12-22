@@ -279,7 +279,7 @@ struct WorkbenchRootView: View {
             let controller = workbench.sessionsPage
             SessionPageColumns(density: density, controller: controller, header: header)
                 .task(id: navigation.presentationRevision) { controller.activate() }
-                .onDisappear { controller.manager.deactivate() }
+                .onDisappear { controller.deactivate() }
         case .settings:
             HStack(spacing: 0) {
                 SettingsSidebarView(selection: $settingsDestination)
