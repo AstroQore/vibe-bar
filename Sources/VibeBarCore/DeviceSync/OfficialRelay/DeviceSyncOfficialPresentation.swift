@@ -79,6 +79,7 @@ public extension ControlPlaneError {
         case .workspaceExists: L10n.Settings.DeviceSync.Official.Error.workspaceExists
         case .pendingReconciliation: L10n.Settings.DeviceSync.Official.Error.pending
         case .workspaceLimit: L10n.Settings.DeviceSync.Official.Error.limit
+        case .accessClosed: L10n.Settings.DeviceSync.Official.Error.accessClosed
         case let .regionMismatch(id):
             if let name = regions.first(where: { $0.region.id == id })?.region.name {
                 L10n.Settings.DeviceSync.Official.Error.regionMismatch(region: name)

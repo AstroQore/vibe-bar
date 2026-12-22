@@ -83,6 +83,7 @@ group:
 | `503 pending_reconciliation` | Says the server has not finished an earlier attempt. **Start a New Attempt** makes a new id. |
 | `409 workspace_exists` | Says the account already has a group and to pair from a Mac in it. **Create Another Group** sends `new: true` with a new id. |
 | `403 workspace_limit` | Says the account has its five groups. |
+| `403 access_closed` | Says the Vibe Bar relay is not open to this account yet (early access) and to use your own relay. Nothing was created; it is not retried and **Retry** is not offered. |
 | `409 region_mismatch` | Names the region the id was first used in. When that region is in the list it selects it, and **Create Group** sends the same id there. When it is not, the menu is locked and **Create Group** sends the same id without a region, which keeps the node the server saved for it. A new id would get the same answer, so none is made. |
 | `400 unknown_region` | Says the region is no longer offered and reads the region list again. |
 | `409 token_conflict` | Says something went wrong; **Retry** sends the same id, which returns the newest credential. |

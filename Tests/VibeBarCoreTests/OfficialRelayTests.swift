@@ -152,6 +152,7 @@ final class OfficialRelayTests: XCTestCase {
             (ControlPlaneTransportStub.json(400, ["error": "invalid_grant"]), .invalidGrant),
             (ControlPlaneTransportStub.json(400, ["error": "unknown_region"]), .unknownRegion),
             (ControlPlaneTransportStub.json(403, ["error": "workspace_limit"]), .workspaceLimit),
+            (ControlPlaneTransportStub.json(403, ["error": "access_closed"]), .accessClosed),
             (ControlPlaneTransportStub.json(403, ["error": "workspace_suspended"]), .workspaceSuspended),
             (ControlPlaneTransportStub.json(403, ["error": "forbidden"]), .forbidden),
             (ControlPlaneTransportStub.json(409, ["error": "region_mismatch", "region": "eu-west"]), .regionMismatch("eu-west")),
@@ -247,7 +248,7 @@ final class OfficialRelayTests: XCTestCase {
         // Two issuances crossed: the same id again gets the newest one.
         state.failure = .tokenConflict
         XCTAssertTrue(state.offersRetry)
-        for failure: ControlPlaneError? in [nil, .regionMismatch("a"), .workspaceLimit, .rateLimited, .keychain] {
+        for failure: ControlPlaneError? in [nil, .regionMismatch("a"), .workspaceLimit, .accessClosed, .rateLimited, .keychain] {
             state.failure = failure
             XCTAssertFalse(state.offersRetry, "\(String(describing: failure))")
         }
@@ -752,7 +753,7 @@ final class OfficialRelayTests: XCTestCase {
         XCTAssertEqual(attempt.step(after: .pendingReconciliation), .confirmNewAttempt)
         XCTAssertEqual(attempt.step(after: .workspaceExists([])), .workspaceExists([]))
         XCTAssertEqual(attempt.step(after: .unauthorized), .signIn)
-        for error: ControlPlaneError in [.workspaceLimit, .regionMismatch("eu-west"), .rateLimited, .unknownRegion,
+        for error: ControlPlaneError in [.workspaceLimit, .accessClosed, .regionMismatch("eu-west"), .rateLimited, .unknownRegion,
                                          .workspaceSuspended, .tokenConflict, .forbidden, .invalidResponse] {
             XCTAssertEqual(attempt.step(after: error), .failed(error))
         }
@@ -784,6 +785,33 @@ final class OfficialRelayTests: XCTestCase {
         XCTAssertEqual(slept.value, [.milliseconds(500), .seconds(3)])
         XCTAssertEqual(Set(stub.bodies.compactMap { $0["request_id"] as? String }), [attempt.requestID.uuidString.lowercased()])
         XCTAssertEqual(stub.requests.count, 3)
+    }
+
+    func testAccessClosedIsAFinalFailureWithItsOwnMessage() async throws {
+        // The relay is not open to this account yet: one request, no retry,
+        // no decision, the same id kept, and the early-access sentence.
+        let stub = ControlPlaneTransportStub([ControlPlaneTransportStub.json(403, ["error": "access_closed"])])
+        var attempt = OfficialRelayBootstrapAttempt()
+        let id = attempt.requestID
+        let slept = ControlPlaneBox<[Duration]>([])
+        let outcome = try await OfficialRelayProvisioner(client: client(stub), sleep: { delay in slept.mutate { $0.append(delay) } })
+            .provision(token: "platform", signing: "S", agreement: "A", region: nil, attempt: &attempt)
+        guard case .failed(.accessClosed) = outcome else { return XCTFail("\(outcome)") }
+        XCTAssertEqual(stub.requests.count, 1)
+        XCTAssertEqual(slept.value, [])
+        XCTAssertEqual(attempt.automaticRetries, 0)
+        XCTAssertEqual(attempt.requestID, id)
+
+        XCTAssertEqual(ControlPlaneError.accessClosed.message(),
+                       L10n.Settings.DeviceSync.Official.Error.accessClosed)
+        XCTAssertNotEqual(ControlPlaneError.accessClosed.message(),
+                          L10n.Settings.DeviceSync.Official.Error.unavailable)
+
+        var state = DeviceSyncOfficialState(account: "octocat")
+        state.regions = [RelayRegionTiming(region: region("a"), latency: nil)]
+        state.failure = .accessClosed
+        XCTAssertFalse(state.offersRetry)
+        XCTAssertNil(state.decision)
     }
 
     func testProvisionerStopsForADecision() async throws {

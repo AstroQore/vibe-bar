@@ -155,6 +155,7 @@ public struct ControlPlaneClient: Sendable {
         case (400, _): return .invalidRequest
         case (401, _): return .unauthorized
         case (403, "workspace_limit"): return .workspaceLimit
+        case (403, "access_closed"): return .accessClosed
         case (403, "workspace_suspended"): return .workspaceSuspended
         case (403, _): return .forbidden
         case (404, _): return .notFound

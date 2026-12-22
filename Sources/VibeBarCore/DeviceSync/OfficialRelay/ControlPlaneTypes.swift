@@ -212,6 +212,10 @@ public enum ControlPlaneError: Error, Sendable, Equatable {
     case unauthorized, invalidGrant, invalidRequest, rateLimited
     case workspaceExists([ControlPlaneWorkspaceSummary])
     case workspaceLimit
+    /// `403 access_closed`: the hosted relay is not open to this account
+    /// yet (early access). Final: nothing was created, and asking again
+    /// changes nothing until the account is let in.
+    case accessClosed
     /// The node id the request is already bound to.
     case regionMismatch(String)
     case unknownRegion, workspaceSuspended, pendingReconciliation, tokenConflict, forbidden, notFound
