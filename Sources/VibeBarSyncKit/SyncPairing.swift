@@ -1,11 +1,11 @@
 import CryptoKit
 import Foundation
 
-enum SyncCrockford {
+public enum SyncCrockford {
     private static let alphabet = Array("0123456789ABCDEFGHJKMNPQRSTVWXYZ".utf8)
     private static let indices = Dictionary(uniqueKeysWithValues: alphabet.enumerated().map { ($0.element, UInt32($0.offset)) })
 
-    static func encode(_ bytes: Data) -> String {
+    public static func encode(_ bytes: Data) -> String {
         var output: [UInt8] = []
         var buffer: UInt32 = 0
         var bits = 0
@@ -21,7 +21,7 @@ enum SyncCrockford {
         return String(decoding: output, as: UTF8.self)
     }
 
-    static func decode(_ text: String, reason: String) throws -> Data {
+    public static func decode(_ text: String, reason: String) throws -> Data {
         var raw = Data()
         var symbols: [UInt8] = []
         var buffer: UInt32 = 0
@@ -48,15 +48,15 @@ enum SyncCrockford {
     }
 }
 
-struct SyncRecoveryKey: Sendable {
-    let seed: Data
+public struct SyncRecoveryKey: Sendable {
+    public let seed: Data
 
-    init(seed: Data) throws {
+    public init(seed: Data) throws {
         try syncRequire(seed.count == 32, "seed_length")
         self.seed = seed
     }
 
-    init(text: String) throws {
+    public init(text: String) throws {
         let decoded = try SyncCrockford.decode(text, reason: "recovery_text")
         try syncRequire(decoded.count == 35, "recovery_text")
         let seed = Data(decoded.prefix(32))
@@ -64,33 +64,33 @@ struct SyncRecoveryKey: Sendable {
         self.seed = seed
     }
 
-    var text: String {
+    public var text: String {
         let symbols = Array(SyncCrockford.encode(seed + SyncCrypto.sha(seed).prefix(3)))
         return stride(from: 0, to: symbols.count, by: 4).map {
             String(symbols[$0..<min($0 + 4, symbols.count)])
         }.joined(separator: "-")
     }
 
-    var signing: P256.Signing.PrivateKey {
+    public var signing: P256.Signing.PrivateKey {
         get throws {
             try .init(rawRepresentation: SyncCrypto.recoveryScalar(seed: seed, purpose: "recovery-signing"))
         }
     }
 
-    var agreement: P256.KeyAgreement.PrivateKey {
+    public var agreement: P256.KeyAgreement.PrivateKey {
         get throws {
             try .init(rawRepresentation: SyncCrypto.recoveryScalar(seed: seed, purpose: "recovery-agreement"))
         }
     }
 
-    var points: SyncJSON {
+    public var points: SyncJSON {
         get throws {
             .object(["signing": .string(try SyncCrypto.b64(signing.publicKey.x963Representation)),
                      "agreement": .string(try SyncCrypto.b64(agreement.publicKey.x963Representation))])
         }
     }
 
-    func history(_ chain: [SyncJSON], workspace: String, minimum: Int64 = 1,
+    public func history(_ chain: [SyncJSON], workspace: String, minimum: Int64 = 1,
                  expectedTip: String? = nil) throws -> SyncRosterPin {
         guard let first = chain.first else { throw SyncProtocolError("truncated_chain") }
         let roster = try SyncRoster(first)
@@ -103,9 +103,9 @@ struct SyncRecoveryKey: Sendable {
         return pin
     }
 
-    static let authLabel = SyncCrypto.label + "recovery-auth"
+    public static let authLabel = SyncCrypto.label + "recovery-auth"
 
-    static func verifyAuth(_ object: SyncJSON, signing: SyncJSON?, workspace: String, challenge: Data) throws {
+    public static func verifyAuth(_ object: SyncJSON, signing: SyncJSON?, workspace: String, challenge: Data) throws {
         try object.shape(["workspace", "challenge", "device", "signing", "agreement", "token", "signature"])
         _ = try object["workspace"]!.uuid()
         _ = try object["device"]!.uuid()
@@ -119,7 +119,7 @@ struct SyncRecoveryKey: Sendable {
         try SyncCrypto.verify(signing, label: authLabel, object: object, signature: object["signature"])
     }
 
-    static func verifyTakeover(_ candidate: SyncRoster, previous: SyncRoster, kept: Set<String>,
+    public static func verifyTakeover(_ candidate: SyncRoster, previous: SyncRoster, kept: Set<String>,
                                heads: [String: [String: SyncCheckpoint]]? = nil) throws {
         try candidate.verify(after: previous, currentHeads: heads)
         try syncRequire(candidate.signer == "recovery", "recovery_signer")
@@ -144,7 +144,7 @@ public struct SyncRelayOrigin: Sendable, Equatable {
         try self.init(value, allowLoopback: false)
     }
 
-    init(_ value: String, allowLoopback: Bool) throws {
+    public init(_ value: String, allowLoopback: Bool) throws {
         let pattern = allowLoopback
             ? #"\A(?:https://[a-z0-9.-]+(?::[0-9]{1,5})?|http://127\.0\.0\.1:[0-9]{1,5})\z"#
             : #"\Ahttps://[a-z0-9.-]+(?::[0-9]{1,5})?\z"#
@@ -156,14 +156,14 @@ public struct SyncRelayOrigin: Sendable, Equatable {
     }
 }
 
-struct SyncInvitation: Sendable {
-    let workspace: String
-    let pairingID: Data
-    let secret: Data
-    let genesis: String
-    let origin: SyncRelayOrigin
+public struct SyncInvitation: Sendable {
+    public let workspace: String
+    public let pairingID: Data
+    public let secret: Data
+    public let genesis: String
+    public let origin: SyncRelayOrigin
 
-    init(workspace: String, pairingID: Data, secret: Data, genesis: String, origin: SyncRelayOrigin) {
+    public init(workspace: String, pairingID: Data, secret: Data, genesis: String, origin: SyncRelayOrigin) {
         self.workspace = workspace
         self.pairingID = pairingID
         self.secret = secret
@@ -171,7 +171,7 @@ struct SyncInvitation: Sendable {
         self.origin = origin
     }
 
-    init(text: String, allowLoopback: Bool = false) throws {
+    public init(text: String, allowLoopback: Bool = false) throws {
         try syncRequire(text.hasPrefix("VB2-"), "invite_prefix")
         let raw = try SyncCrockford.decode(String(text.dropFirst(4)), reason: "invite_text")
         try syncRequire(raw.count >= 85, "invite_length")
@@ -191,7 +191,7 @@ struct SyncInvitation: Sendable {
         origin = try SyncRelayOrigin(address, allowLoopback: allowLoopback)
     }
 
-    func bytes() throws -> Data {
+    public func bytes() throws -> Data {
         let valid = try SyncJSON.string(workspace).uuid()
         let uuid = UUID(uuidString: valid)!.uuid
         try syncRequire(pairingID.count == 16 && secret.count == 16, "pairing_length")
@@ -205,13 +205,13 @@ struct SyncInvitation: Sendable {
         return body
     }
 
-    func text() throws -> String { "VB2-" + SyncCrockford.encode(try bytes()) }
+    public func text() throws -> String { "VB2-" + SyncCrockford.encode(try bytes()) }
 }
 
-enum SyncPairing {
-    enum Slot: String, Sendable { case join, accept }
+public enum SyncPairing {
+    public enum Slot: String, Sendable { case join, accept }
 
-    static func validate(_ object: SyncJSON, slot: Slot) throws {
+    public static func validate(_ object: SyncJSON, slot: Slot) throws {
         switch slot {
         case .join:
             try object.shape(["name", "kind", "signing", "agreement", "token"])
@@ -229,7 +229,7 @@ enum SyncPairing {
         }
     }
 
-    static func floors(_ wire: SyncJSON) throws -> [String: [String: SyncCheckpoint]] {
+    public static func floors(_ wire: SyncJSON) throws -> [String: [String: SyncCheckpoint]] {
         var result: [String: [String: SyncCheckpoint]] = [:]
         for (key, checkpoints) in try wire.map() {
             result[try SyncJSON.string(key.text).uuid()] = try SyncCheckpoint.decode(checkpoints)
@@ -243,19 +243,19 @@ enum SyncPairing {
             info: SyncCrypto.fields(.text(SyncCrypto.label + "pairing"), .bytes(invitation.pairingID), .text(slot.rawValue)))
     }
 
-    static func seal(_ object: SyncJSON, slot: Slot, invitation: SyncInvitation, nonce: Data? = nil) throws -> SyncJSON {
+    public static func seal(_ object: SyncJSON, slot: Slot, invitation: SyncInvitation, nonce: Data? = nil) throws -> SyncJSON {
         try validate(object, slot: slot)
         return try SyncCrypto.encrypt(key(invitation, slot), nonce: nonce, aad: Data(), plaintext: object.encoded())
     }
 
-    static func open(_ sealed: SyncJSON, slot: Slot, invitation: SyncInvitation) throws -> SyncJSON {
+    public static func open(_ sealed: SyncJSON, slot: Slot, invitation: SyncInvitation) throws -> SyncJSON {
         try sealed.shape(["nonce", "ciphertext"])
         let object = try SyncJSON.parse(SyncCrypto.decrypt(key(invitation, slot), aad: Data(), sealed: sealed))
         try validate(object, slot: slot)
         return object
     }
 
-    static func check(_ join: SyncJSON) throws -> String {
+    public static func check(_ join: SyncJSON) throws -> String {
         try validate(join, slot: .join)
         let hash = try SyncCrypto.hash(SyncCrypto.label + "check", join)
         let value = hash.prefix(8).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) } % 1_000_000
@@ -263,7 +263,7 @@ enum SyncPairing {
         return String(repeating: "0", count: 6 - digits.count) + digits
     }
 
-    static func history(_ chain: [SyncJSON], genesis: String, workspace: String) throws -> SyncRosterPin {
+    public static func history(_ chain: [SyncJSON], genesis: String, workspace: String) throws -> SyncRosterPin {
         var pin = try SyncRosterPin(genesis: genesis)
         for (index, wire) in chain.enumerated() {
             let roster = try SyncRoster(wire)
@@ -274,7 +274,7 @@ enum SyncPairing {
         return pin
     }
 
-    static func verifyAcceptance(_ accept: SyncJSON, join: SyncJSON, pin: SyncRosterPin) throws {
+    public static func verifyAcceptance(_ accept: SyncJSON, join: SyncJSON, pin: SyncRosterPin) throws {
         try validate(accept, slot: .accept)
         try validate(join, slot: .join)
         let id = accept["device"]!.text!
@@ -290,13 +290,19 @@ enum SyncPairing {
 }
 
 /// Models the challenge lifetime in Relay time for protocol conformance.
-struct SyncRecoveryChallenge: Sendable {
-    let workspace: String
-    let challenge: Data
-    let issuedAt: Int64
-    private(set) var used = false
+public struct SyncRecoveryChallenge: Sendable {
+    public let workspace: String
+    public let challenge: Data
+    public let issuedAt: Int64
+    public private(set) var used = false
 
-    mutating func authenticate(_ proof: SyncJSON, signing: SyncJSON?, now: Int64) throws {
+    public init(workspace: String, challenge: Data, issuedAt: Int64) {
+        self.workspace = workspace
+        self.challenge = challenge
+        self.issuedAt = issuedAt
+    }
+
+    public mutating func authenticate(_ proof: SyncJSON, signing: SyncJSON?, now: Int64) throws {
         try syncRequire(!used, "challenge_used")
         try syncRequire(now >= issuedAt && now < issuedAt + 300, "challenge_expired")
         try SyncRecoveryKey.verifyAuth(proof, signing: signing, workspace: workspace, challenge: challenge)

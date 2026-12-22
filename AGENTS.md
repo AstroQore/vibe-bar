@@ -56,6 +56,7 @@ Single SwiftPM package, two product targets and one test target:
 .
 ├── Package.swift                  # SwiftPM manifest, macOS 26 + Swift 6.2
 ├── Sources/
+│   ├── VibeBarSyncKit/            # Device sync wire layer, shared with the iPhone client (macOS + iOS)
 │   ├── VibeBarApp/                # AppKit/SwiftUI menu-bar UI (executable)
 │   │   ├── AppDelegate.swift
 │   │   ├── AppEnvironment.swift
@@ -121,6 +122,14 @@ Targets:
   app binary that goes inside `.build/Vibe Bar.app/Contents/MacOS/VibeBar`.
 - **`VibeBarCore`** — library, built from `Sources/VibeBarCore`.
   Testable, pure Swift, no AppKit/SwiftUI imports.
+- **`VibeBarSyncKit`** — library, built from `Sources/VibeBarSyncKit`.
+  The device sync v2 wire layer, also consumed by the iPhone client
+  (`AstroQore/vibe-bar-ios`), so it is the one target that builds for
+  iOS. Foundation, CryptoKit, SQLite and zlib only: no AppKit, no
+  home-directory or Keychain access, no dependency on `VibeBarCore`.
+  `VibeBarCore` re-exports it (`Compat/VibeBarSyncKitReexport.swift`).
+  Its `public` declarations are another repository's API: renaming or
+  removing one is a change to coordinate with that client.
 - **`VibeBarCoreTests`** — `swift test` target.
 
 Boundary rule: heavy logic lives in `VibeBarCore`; UI glue lives in
@@ -620,9 +629,16 @@ temp-directory snapshot it deletes again.
 
 ### Device sync v2 Core
 
-`Sources/VibeBarCore/DeviceSync/` implements the v2 client. `SyncJSON`,
-`SyncCrypto`, `SyncRoster`, `SyncKeyPacket`, `SyncRecords`, `SyncPairing`,
-and `SyncUsage` hold the deterministic wire and verification rules.
+`Sources/VibeBarCore/DeviceSync/` implements the v2 client on top of
+`Sources/VibeBarSyncKit/`. The kit's `SyncJSON`, `SyncCrypto`,
+`SyncRoster`, `SyncKeyPacket`, `SyncRecords`, `SyncPairing` and
+`SyncUsage` hold the deterministic wire and verification rules, with
+`SyncIdentity`, `SyncRelayClient`, `SyncDatabase`, the `usage_token_day`
+and `usage_cost_day` validators, `SyncCollection`'s shared names and
+payload bounds, and the `ToolType` cases those rules name. Storage, the
+identity vault, the engine and every collection service stay in Core.
+After a change to the kit, also build it for iOS:
+`xcodebuild -scheme VibeBarSyncKit -destination 'generic/platform=iOS' build`.
 `SyncStore` writes under `VibeBarLocalStore` in `sync/sync.sqlite3`.
 Stage feed pages and advance their opaque cursor in one transaction.
 Advance visible records only after a drained page verifies the head and

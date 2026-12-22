@@ -1,56 +1,6 @@
 import Foundation
 
-/// The local request ledger's civil-day token total, independent of cost snapshots.
-struct SyncLedgerTokenDay: Sendable {
-    let tool: ToolType
-    let day: String
-    let tokens: Int64
-    var previousUTC: Int64 = 0
-    var nextUTC: Int64 = 0
-}
-
-enum SyncTokenAuthority {
-    static let kind = "usage_token_day"
-    static let coverageKind = "usage_token_coverage"
-    static let coverageID = "coverage/tokens"
-    static let prefix = "tokens/"
-    static let coverage = SyncMutation(identifier: coverageID, payload: .object([
-        "schema": .int(1), "kind": .string(coverageKind), "id": .string(coverageID)
-    ]))
-
-    static func record(_ day: SyncLedgerTokenDay, early: Bool) -> SyncMutation {
-        let id = "\(prefix)\(day.tool.rawValue)/\(day.day)"
-        var payload: [SyncJSONKey: SyncJSON] = [
-            "schema": .int(1), "kind": .string(kind), "id": .string(id), "tool": .string(day.tool.rawValue),
-            "day": .string(day.day), "tokens": .int(day.tokens), "early": .bool(early)
-        ]
-        // Cursor requests are intentionally never synced. The two counts
-        // are sufficient for UTC overlap without exporting request details.
-        if day.tool == .cursor {
-            if day.previousUTC > 0 { payload["previous_utc"] = .int(day.previousUTC) }
-            if day.nextUTC > 0 { payload["next_utc"] = .int(day.nextUTC) }
-        }
-        return .init(identifier: id, payload: .object(payload))
-    }
-
-    static func validate(_ value: SyncJSON) -> SyncJSON? {
-        guard value["schema"] == .int(1) else { return nil }
-        if value["kind"] == .string(coverageKind) {
-            return value["id"] == .string(coverageID) ? coverage.payload : nil
-        }
-        guard value["kind"] == .string(kind),
-              let tool = value["tool"]?.text.flatMap(ToolType.init(rawValue:)),
-              let day = value["day"]?.text, SyncUsage.validDay(day),
-              let tokens = value["tokens"]?.number, (0...10_000_000_000_000).contains(tokens),
-              value["early"]?.boolean != nil,
-              value["id"] == .string("\(prefix)\(tool.rawValue)/\(day)") else { return nil }
-        let previous = value["previous_utc"]?.number ?? 0
-        let next = value["next_utc"]?.number ?? 0
-        guard (0...tokens).contains(previous), (0...(tokens - previous)).contains(next) else { return nil }
-        return record(.init(tool: tool, day: day, tokens: tokens, previousUTC: previous, nextUTC: next),
-                      early: value["early"]?.boolean == true).payload
-    }
-
+extension SyncTokenAuthority {
     static let schema = """
         CREATE TABLE IF NOT EXISTS usage_token_coverage (
             device TEXT PRIMARY KEY, record_key BLOB NOT NULL

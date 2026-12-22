@@ -8,11 +8,16 @@ let package = Package(
     // one `L10n` falls back to when a key is missing from a translation.
     defaultLocalization: "en",
     platforms: [
-        .macOS(.v26)
+        .macOS(.v26),
+        // Only `VibeBarSyncKit` builds for iOS: it is the sync protocol
+        // layer the iPhone client (`AstroQore/vibe-bar-ios`) shares with
+        // this app. Every other target is macOS-only.
+        .iOS(.v26)
     ],
     products: [
         .executable(name: "VibeBar", targets: ["VibeBarApp"]),
-        .library(name: "VibeBarCore", targets: ["VibeBarCore"])
+        .library(name: "VibeBarCore", targets: ["VibeBarCore"]),
+        .library(name: "VibeBarSyncKit", targets: ["VibeBarSyncKit"])
     ],
     dependencies: [
         // agent-session-kit owns the session stores the coding agents leave
@@ -57,9 +62,19 @@ let package = Package(
                 ])
             ]
         ),
+        // The device sync v2 wire layer: deterministic JSON, crypto, rosters,
+        // key packets, records, pairing, the Relay client and usage
+        // identity. Foundation, CryptoKit, SQLite and zlib only, so it
+        // builds for iOS as well. No AppKit, no home-directory access, no
+        // dependency on the rest of the app.
+        .target(
+            name: "VibeBarSyncKit",
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
         .target(
             name: "VibeBarCore",
             dependencies: [
+                "VibeBarSyncKit",
                 .product(name: "AgentSessionKit", package: "agent-session-kit"),
                 .product(name: "SweetCookieKit", package: "SweetCookieKit"),
                 .product(name: "VibeBarLocalization", package: "vibe-bar-i18n")

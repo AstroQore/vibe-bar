@@ -16,7 +16,7 @@ public struct DeviceSyncQuotaEvidence: Equatable, Sendable {
 /// A bounded forecast lane. The wire carries the inputs the estimator reads
 /// and omits local account IDs, titles, credit receipts and reset metadata.
 enum SyncQuotaForecast {
-    static let collection = "quota-forecast"
+    static let collection = SyncCollection.quotaForecast
     static let maximumLanes = 256
     static let maximumPoints = 577
     static let maximumCycles = 64

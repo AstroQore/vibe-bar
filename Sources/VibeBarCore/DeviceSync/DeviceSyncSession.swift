@@ -88,7 +88,7 @@ enum SyncSession {
     static let collection = "session"
     static let retainedSeconds: Int64 = 90 * 86_400
     static let maximumRows = 64
-    static let maximumBlockBytes = 512 * 1024
+    static let maximumBlockBytes = SyncCollection.sessionBlockLimit
 
     struct Entry: Equatable, Sendable {
         let provider: SessionProvider

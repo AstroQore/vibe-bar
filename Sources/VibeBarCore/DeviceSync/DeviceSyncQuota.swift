@@ -149,7 +149,7 @@ public struct DeviceSyncLocalQuota: Equatable, Sendable {
 enum SyncQuota {
     static let collection = "quota"
     static let identifier = "quota"
-    static let limit = 400 * 1024
+    static let limit = SyncCollection.quotaPayloadLimit
     static let maximumAccounts = 256
     static let maximumBuckets = 128
     static let minimumInterval: Int64 = 60

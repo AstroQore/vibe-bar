@@ -1,19 +1,25 @@
 import CryptoKit
 import Foundation
 
-struct SyncKeyPacket: Sendable {
-    struct Index: Hashable, Sendable {
-        let collection: String
-        let generation: Int64
-        let recipient: String
+public struct SyncKeyPacket: Sendable {
+    public struct Index: Hashable, Sendable {
+        public let collection: String
+        public let generation: Int64
+        public let recipient: String
+
+        public init(collection: String, generation: Int64, recipient: String) {
+            self.collection = collection
+            self.generation = generation
+            self.recipient = recipient
+        }
     }
 
     private static let fields: [SyncJSONKey] = ["v", "workspace", "collection", "generation", "recipient"]
-    let wire: SyncJSON
-    let workspace: String
-    let index: Index
+    public let wire: SyncJSON
+    public let workspace: String
+    public let index: Index
 
-    init(_ wire: SyncJSON) throws {
+    public init(_ wire: SyncJSON) throws {
         try wire.shape(Self.fields + ["sealed"])
         try wire.checkVersion()
         workspace = try wire["workspace"]!.uuid()
@@ -31,7 +37,7 @@ struct SyncKeyPacket: Sendable {
                           .number(UInt64(index.generation)), .text(index.recipient))
     }
 
-    static func make(workspace: String, index: Index, recipient: SyncJSON?, scalar: Data,
+    public static func make(workspace: String, index: Index, recipient: SyncJSON?, scalar: Data,
                      ephemeral: P256.KeyAgreement.PrivateKey = .init(), nonce: Data? = nil) throws -> Self {
         _ = try P256.KeyAgreement.PrivateKey(rawRepresentation: scalar)
         _ = try SyncJSON.string(workspace).uuid()
@@ -45,7 +51,7 @@ struct SyncKeyPacket: Sendable {
         return try Self(header.setting("sealed", sealed))
     }
 
-    func open(_ key: P256.KeyAgreement.PrivateKey, roster: SyncRoster) throws -> Data {
+    public func open(_ key: P256.KeyAgreement.PrivateKey, roster: SyncRoster) throws -> Data {
         try syncRequire(workspace == roster.workspace, "wrong_workspace")
         try checkEligibility(in: roster)
         let expected = index.recipient == "recovery" ? roster.wire["recovery"]?["agreement"] :
@@ -68,7 +74,7 @@ struct SyncKeyPacket: Sendable {
         }
     }
 
-    static func required(previous: SyncRoster?, candidate: SyncRoster) -> Set<Index> {
+    public static func required(previous: SyncRoster?, candidate: SyncRoster) -> Set<Index> {
         var required: Set<Index> = []
         for (collection, generations) in candidate.collections {
             let oldCount = previous?.collections[collection]?.count ?? 0
@@ -85,7 +91,7 @@ struct SyncKeyPacket: Sendable {
         return required
     }
 
-    static func verifyPublication(previous: SyncRoster?, candidate: SyncRoster, packets: [SyncJSON],
+    public static func verifyPublication(previous: SyncRoster?, candidate: SyncRoster, packets: [SyncJSON],
                                   heads: [String: [String: SyncCheckpoint]]? = nil) throws {
         try candidate.verify(after: previous, currentHeads: heads)
         var seen: Set<Index> = []

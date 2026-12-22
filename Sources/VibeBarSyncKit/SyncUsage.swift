@@ -6,19 +6,19 @@ public enum SyncUsage {
     private static let optionalEventFields: [SyncJSONKey] = ["cost", "tier", "status", "project", "est", "source_day", "basis"]
     private static let hourFields: [SyncJSONKey] = ["schema", "kind", "id", "harness", "hour", "parser", "via", "events"]
     private static let legacyFields: [SyncJSONKey] = ["schema", "kind", "id", "harness", "day", "totals"]
-    static let maximumCost: Int64 = 10_000_000_000
-    static let legacyMetrics: [SyncJSONKey] = ["requests", "in", "out", "cr", "cw", "cw1h", "cost", "unpriced", "failed"]
-    static let coverageID = "coverage/usage"
-    static let coverage = SyncMutation(identifier: coverageID, payload: .object([
+    public static let maximumCost: Int64 = 10_000_000_000
+    public static let legacyMetrics: [SyncJSONKey] = ["requests", "in", "out", "cr", "cw", "cw1h", "cost", "unpriced", "failed"]
+    public static let coverageID = "coverage/usage"
+    public static let coverage = SyncMutation(identifier: coverageID, payload: .object([
         "schema": .int(1), "kind": .string("usage_coverage"), "id": .string(coverageID)
     ]))
 
-    static func validDay(_ value: String) -> Bool {
+    public static func validDay(_ value: String) -> Bool {
         guard let time = try? calendarTime(value, isHour: false) else { return false }
         return (0...253_402_214_399).contains(time)
     }
 
-    static func validModel(_ text: String) -> Bool {
+    public static func validModel(_ text: String) -> Bool {
         !text.isEmpty && text.utf8.count <= 256 && !text.hasPrefix("/") && !text.contains("\\")
             && text.unicodeScalars.contains(where: CharacterSet.alphanumerics.contains)
             && !text.unicodeScalars.contains(where: {
@@ -26,12 +26,12 @@ public enum SyncUsage {
             })
     }
 
-    static func estimate(_ cost: Int64?, revision: String) -> SyncJSON {
+    public static func estimate(_ cost: Int64?, revision: String) -> SyncJSON {
         .object(["micros": cost.flatMap { (0...maximumCost).contains($0) ? .int($0) : nil } ?? .null,
                  "revision": .string(revision)])
     }
 
-    static func estimateCost(_ estimate: SyncJSON?) -> Int64? {
+    public static func estimateCost(_ estimate: SyncJSON?) -> Int64? {
         guard let revision = estimate?["revision"]?.text, !revision.isEmpty, revision.utf8.count <= 128,
               revision.utf8.allSatisfy({ $0 == 45 || $0 == 95 || (48...57).contains($0)
                   || (65...90).contains($0) || (97...122).contains($0) }),
@@ -39,7 +39,7 @@ public enum SyncUsage {
         return cost
     }
 
-    static func legacyMutation(id: String, harness: String, day: String, models: [String: [Int64]], toolTotal: Bool) -> SyncMutation {
+    public static func legacyMutation(id: String, harness: String, day: String, models: [String: [Int64]], toolTotal: Bool) -> SyncMutation {
         var total = Array(repeating: Int64(0), count: legacyMetrics.count)
         let rows = models.keys.sorted().map { model -> SyncJSON in
             let metrics = models[model]!
@@ -57,26 +57,27 @@ public enum SyncUsage {
     private static let deviceFields: [SyncJSONKey] = ["name", "platform", "app_version", "time_zone", "sources",
                                                        "roster", "sleep", "interval", "heads"]
 
-    /// The native tuples currently preserved by the Swift scanners.
-    public static let nativeIdentityKinds: [Harness: String] = [
-        .codex: "response",
-        .chatgptWork: "response",
-        .claudeCode: "message-request",
-        .claudeCowork: "message-request",
-        .grokBuild: "event-model",
-        .museCode: "stream-record",
-        .devin: "session-request",
-        .openCode: "session-reply",
-        .workBuddy: "session-reply",
-        .codeBuddy: "session-reply"
+    /// The native tuples currently preserved by the Swift scanners, keyed
+    /// by the harness's wire name.
+    public static let nativeIdentityKinds: [String: String] = [
+        "codex": "response",
+        "chatgptWork": "response",
+        "claudeCode": "message-request",
+        "claudeCowork": "message-request",
+        "grokBuild": "event-model",
+        "museCode": "stream-record",
+        "devin": "session-request",
+        "openCode": "session-reply",
+        "workBuddy": "session-reply",
+        "codeBuddy": "session-reply"
     ]
 
-    public static func id(harness: Harness, native: UsageNativeIdentity?) -> String? {
+    public static func id(harness: String, native: UsageNativeIdentity?) -> String? {
         guard let native, nativeIdentityKinds[harness] == native.kind,
               native.ids.count == (native.kind == "response" ? 1 : 2),
               native.ids.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 4096 })
         else { return nil }
-        let fields = [harness.rawValue, native.kind] + native.ids
+        let fields = [harness, native.kind] + native.ids
         return SyncCrypto.b64(SyncCrypto.sha(Data((SyncCrypto.label + "usage-id\0").utf8) +
             SyncCrypto.fields(fields.map(SyncCrypto.Field.text))))
     }
@@ -119,7 +120,7 @@ public enum SyncUsage {
         if let cost = object["cost"], cost != .null { _ = try cost.integer() }
     }
 
-    static func validatePayload(_ object: SyncJSON) throws -> SyncJSON? {
+    public static func validatePayload(_ object: SyncJSON) throws -> SyncJSON? {
         try object.shape(["kind"], open: true)
         let kind = try object["kind"]!.nonempty()
         if kind == SyncTokenAuthority.kind || kind == SyncTokenAuthority.coverageKind {
@@ -173,7 +174,7 @@ public enum SyncUsage {
         return pick(object, hourFields).setting("events", .array(events))
     }
 
-    static func validateDevice(_ object: SyncJSON) throws -> SyncJSON {
+    public static func validateDevice(_ object: SyncJSON) throws -> SyncJSON {
         try object.shape(deviceFields, open: true)
         for key in ["name", "platform", "app_version", "time_zone"] {
             let text = try object[key]!.nonempty()
@@ -209,12 +210,12 @@ public enum SyncUsage {
     }
 
     private struct Rank: Equatable {
-        let source: Int
-        let parser: Int64
-        let device: String
-        let record: Data
+        public let source: Int
+        public let parser: Int64
+        public let device: String
+        public let record: Data
 
-        func beats(_ other: Self) -> Bool {
+        public func beats(_ other: Self) -> Bool {
             if source != other.source { return source < other.source }
             if parser != other.parser { return parser > other.parser }
             if device != other.device { return device < other.device }

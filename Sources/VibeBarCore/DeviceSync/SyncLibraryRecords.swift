@@ -133,7 +133,7 @@ struct SyncLibraryValue: Equatable, Sendable {
 }
 
 struct SyncLibraryRecords {
-    static let collection = "library"
+    static let collection = SyncCollection.library
     static let chunkSize = 384 << 10
     static let instructionLimit = 256 << 10
     static let maximumChunks = (SyncLibraryArchive.limit + chunkSize - 1) / chunkSize

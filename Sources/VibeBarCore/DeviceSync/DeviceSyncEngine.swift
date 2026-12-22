@@ -21,22 +21,6 @@ public struct SyncDeviceSnapshot: Sendable, Equatable {
     }
 }
 
-public struct SyncMutation: Sendable {
-    public let identifier: String
-    public let payload: SyncJSON?
-    let originalProjects: SyncJSON?
-
-    public init(identifier: String, payload: SyncJSON?) {
-        self.init(identifier: identifier, payload: payload, originalProjects: nil)
-    }
-
-    init(identifier: String, payload: SyncJSON?, originalProjects: SyncJSON?) {
-        self.identifier = identifier
-        self.payload = payload
-        self.originalProjects = originalProjects
-    }
-}
-
 public actor DeviceSyncEngine: DeviceSyncControlling {
     struct Configuration: Sendable {
         enum Phase: String, Sendable { case bootstrap, joining, member, recovering }

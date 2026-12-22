@@ -49,7 +49,7 @@ enum SyncTranscript {
     static let requestCollection = "request"
     static let maxMessages = 200
     static let maxTextBytes = 96 * 1024
-    static let maxPayloadBytes = 640 * 1024
+    static let maxPayloadBytes = SyncCollection.transcriptPayloadLimit
     static let maxMessageBytes = 8 * 1024
     static let maxToolBytes = 1024
     static let requestLifetime: Int64 = 600

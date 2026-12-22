@@ -1,14 +1,6 @@
 import CryptoKit
 import Foundation
 
-public struct SyncBootstrapDraft: Sendable {
-    public let signingPublicKey: String
-    public let agreementPublicKey: String
-    public let recoveryCode: String
-    let identity: SyncIdentity
-    let recovery: SyncRecoveryKey
-}
-
 public struct SyncPairingRequest: Sendable, Equatable {
     public let name: String
     public let kind: SyncDeviceKind
