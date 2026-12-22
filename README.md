@@ -246,8 +246,8 @@ audit metadata only. Derived state stays under:
   sends that token, this Mac's two public keys, the region you chose and a
   random request id. No usage, private key or recovery key goes to the
   control plane; your devices then talk to the relay with end-to-end
-  encryption as above. Choosing a region times a `/health` request to each
-  offered relay. **Sign Out** revokes the token and deletes it.
+  encryption as above. Choosing a region times three `/health` requests to
+  each offered relay. **Sign Out** revokes the token and deletes it.
 - The other things Vibe Bar sends out are narrow and each is yours to start:
   a Skills search sends your query to `skills.sh`; Check Updates (or the
   opt-in, off-by-default daily check) asks `api.github.com` and `github.com`

@@ -94,12 +94,12 @@ ignored. The full reasoning and grep recipes live in `AGENTS.md`.
    `~/.vibebar/agent_library/` first, never through a link, and changing
    or removing only what its ownership receipts say it wrote — a hook
    only through a plan the user confirmed (`applyHookPlan`);
-   the E-ink displays feature, one of the two paths that write *off*
+   the E-ink displays feature, one of the three paths that send *off*
    this Mac — `EInkSyncService` through `DotDeviceClient` and nothing
    else reaches a panel, the API key stays in the vault behind
    `EInkCredentialStore`, and the only new file is
-   `~/.vibebar/eink_state.json`; the optional model layer, the
-   other path off this Mac — `ModelGateway` through
+   `~/.vibebar/eink_state.json`; the optional model layer, another
+   path off this Mac — `ModelGateway` through
    `URLSessionModelTransport` and nothing else sends to a model
    endpoint, only to the base URL the user configured (`https`, or
    `http` to loopback only), off by default and gated per data class,
@@ -118,7 +118,14 @@ ignored. The full reasoning and grep recipes live in `AGENTS.md`.
    inside the resolved vault root, never through a symlink or into a
    dot-folder, never deleting or moving a note; its cache lives in
    `~/.vibebar/memory/`. See `AGENTS.md` § 7 for the full terms of
-   all seven. Separately, an OAuth refresh may write the renewed tokens
+   all seven. The third path off this Mac writes no new file, so it is
+   not one of the seven: creating a group on the Vibe Bar relay talks to
+   its control plane only through `ControlPlaneClient` (plus
+   `RelayRegionLatency`'s `GET /health` to each listed relay), only after
+   the person chose that path and pressed Sign In, with the platform token
+   in the vault behind `ControlPlaneCredentialStore` and only
+   `deviceSync.controlPlane` added to `settings.json`
+   (`AGENTS.md` § 7). Separately, an OAuth refresh may write the renewed tokens
    back to the CLI's own credential file
    (`~/.codex/auth.json`, `~/.grok/auth.json`) — only through
    `CodexCredentialReader.saveOAuth` / `GrokCredentialsStore.writeRefreshed`

@@ -219,7 +219,41 @@ final class OfficialRelayTests: XCTestCase {
         XCTAssertNil(stub.requests.first?.value(forHTTPHeaderField: "Authorization"))
     }
 
+    func testRegionsAreCappedAtThirtyTwo() async throws {
+        let list = (0..<40).map { index in
+            ["id": "node-\(index)", "region": "r", "name": "Node \(index)", "relay_url": "https://relay-\(index).example.com"]
+        }
+        let regions = try await client(.init([ControlPlaneTransportStub.json(200, list)])).regions()
+        XCTAssertEqual(regions.count, ControlPlaneClient.maximumRegions)
+        XCTAssertEqual(regions.first?.id, "node-0")
+        XCTAssertEqual(regions.last?.id, "node-31")
+    }
+
+    func testRetryIsOfferedOnlyForABusyOrUnreachableServer() {
+        var state = DeviceSyncOfficialState(account: "octocat")
+        state.failure = .unavailable(retryAfter: .seconds(120))
+        XCTAssertFalse(state.offersRetry, "no regions loaded, nothing to resend")
+        state.regions = [RelayRegionTiming(region: region("a"), latency: nil)]
+        XCTAssertTrue(state.offersRetry)
+        state.failure = .network
+        XCTAssertTrue(state.offersRetry)
+        for failure: ControlPlaneError? in [nil, .regionMismatch("a"), .workspaceLimit, .rateLimited] {
+            state.failure = failure
+            XCTAssertFalse(state.offersRetry, "\(String(describing: failure))")
+        }
+    }
+
     // MARK: Sign-in, token, sign-out
+
+    func testSignOutWithoutRevokingStillForgetsTheToken() async throws {
+        let stub = ControlPlaneTransportStub([])
+        let store = ControlPlaneMemoryStore()
+        let origin = try ControlPlaneOrigin("https://control.example.com")
+        try store.write(.init(token: "platform-token-0000000000000000", handle: "octocat", expiresAt: nil), for: origin)
+        await ControlPlaneAccount(client: client(stub), store: store).signOut(revoke: false)
+        XCTAssertNil(try store.read(origin))
+        XCTAssertTrue(stub.requests.isEmpty, "Privacy Mode sends nothing to the control plane")
+    }
 
     func testSignInExchangesTheCodeWithTheVerifierAndStoresTheToken() async throws {
         let stub = ControlPlaneTransportStub([
@@ -330,12 +364,44 @@ final class OfficialRelayTests: XCTestCase {
         XCTAssertEqual(attempt.step(after: .network), .retry(after: .milliseconds(500)))
         XCTAssertEqual(attempt.step(after: .unavailable(retryAfter: .seconds(5))), .retry(after: .seconds(5)))
         XCTAssertEqual(attempt.step(after: .unavailable(retryAfter: nil)), .retry(after: .seconds(2)))
-        XCTAssertEqual(attempt.step(after: .unavailable(retryAfter: .seconds(600))), .retry(after: .seconds(60)))
+        XCTAssertEqual(attempt.step(after: .unavailable(retryAfter: .seconds(60))), .retry(after: .seconds(60)))
         XCTAssertEqual(attempt.step(after: .network), .failed(.network))
         XCTAssertEqual(attempt.requestID, id)
         attempt.resumeManually()
         XCTAssertEqual(attempt.step(after: .network), .retry(after: .milliseconds(500)))
         XCTAssertEqual(attempt.requestID, id)
+    }
+
+    func testRetryAfterIsNeverCutShort() {
+        var attempt = OfficialRelayBootstrapAttempt()
+        let id = attempt.requestID
+        // Backoff longer than the server's wait: the longer one wins.
+        XCTAssertEqual(attempt.step(after: .unavailable(retryAfter: .seconds(1)), jitter: 1), .retry(after: .seconds(1)))
+        XCTAssertEqual(attempt.step(after: .unavailable(retryAfter: .zero), jitter: 1), .retry(after: .seconds(1)))
+        // Longer than a minute: no automatic retry at all, and the person's
+        // Try Again keeps the id.
+        for wait in [Duration.seconds(61), .seconds(120), .seconds(300)] {
+            XCTAssertEqual(attempt.step(after: .unavailable(retryAfter: wait)), .failed(.unavailable(retryAfter: wait)))
+        }
+        XCTAssertEqual(attempt.automaticRetries, 2)
+        attempt.resumeManually()
+        XCTAssertEqual(attempt.requestID, id)
+    }
+
+    func testRetryAfterHeaderForms() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertEqual(ControlPlaneClient.retryDelay("30", now: now), .seconds(30))
+        XCTAssertEqual(ControlPlaneClient.retryDelay(" 7 ", now: now), .seconds(7))
+        XCTAssertEqual(ControlPlaneClient.retryDelay("100000", now: now), .seconds(300))
+        XCTAssertNil(ControlPlaneClient.retryDelay("-1", now: now))
+        XCTAssertNil(ControlPlaneClient.retryDelay("soon", now: now))
+        XCTAssertNil(ControlPlaneClient.retryDelay(nil, now: now))
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "GMT")
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        XCTAssertEqual(ControlPlaneClient.retryDelay(formatter.string(from: now.addingTimeInterval(90)), now: now), .seconds(90))
+        XCTAssertEqual(ControlPlaneClient.retryDelay(formatter.string(from: now.addingTimeInterval(-90)), now: now), .zero)
     }
 
     func testEveryOtherAnswerHasItsOwnStep() {

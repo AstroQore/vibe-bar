@@ -292,6 +292,9 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     func perform(_ action: DeviceSyncAction) {
         // A demo shows the states it was given; it starts nothing.
         guard !DemoMode.isEnabled else { return }
+        // Signing out needs no engine and is never refused: the token is
+        // always forgotten here, even when syncing is paused or stopped.
+        if case let .officialSignOut(controlPlane) = action { signOutOfficial(controlPlane); return }
         guard let engine, !privacyMode, !stopped else { presentation.error = .disabled; return }
         guard operationTask == nil, !isLeaving else { return }
         presentation.operation = action.operation
@@ -517,15 +520,21 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             let session = try await account.signIn(using: webAuthenticator)
             try Task.checkCancellation()
             presentation.official.account = session.handle
-            if controlPlane != presentation.preferences.controlPlaneOrigin {
+            // The web sheet is closed; what is left is listing and timing.
+            presentation.operation = .loadingRegions
+            let previous = presentation.preferences.controlPlaneOrigin
+            if controlPlane != previous {
                 var next = presentation.preferences
                 next.controlPlane = controlPlane == .default ? nil : controlPlane.text
                 setPreferences(next)
+                // Nothing reads the previous control plane's token any more.
+                let store = controlPlaneStore
+                await Task.detached { try? store.delete(previous) }.value
             }
             try await loadRegions(account.client)
-        case let .officialSignOut(controlPlane):
-            await officialAccount(controlPlane).signOut()
-            presentation.official = DeviceSyncOfficialState()
+        case .officialSignOut:
+            // Handled before the engine guard in `perform`.
+            break
         case let .officialRegions(controlPlane):
             try await loadRegions(officialAccount(controlPlane).client)
         case let .officialCreate(controlPlane, region, saved, restart):
@@ -541,6 +550,23 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
 
     private func officialAccount(_ origin: ControlPlaneOrigin) -> ControlPlaneAccount {
         ControlPlaneAccount(client: ControlPlaneClient(origin: origin), store: controlPlaneStore)
+    }
+
+    /// Always deletes the vault entry; revokes it on the control plane only
+    /// outside Privacy Mode. The Keychain calls run off the main actor.
+    private func signOutOfficial(_ controlPlane: ControlPlaneOrigin) {
+        guard operationTask == nil, !isLeaving else { return }
+        presentation.operation = .signingOut
+        presentation.official.failure = nil
+        let account = officialAccount(controlPlane)
+        let revoke = !privacyMode
+        operationTask = Task { [weak self] in
+            await Task.detached { await account.signOut(revoke: revoke) }.value
+            guard let self else { return }
+            presentation.official = DeviceSyncOfficialState()
+            presentation.operation = nil
+            operationTask = nil
+        }
     }
 
     /// Reads which account is signed in, off the main actor; the vault is
@@ -603,7 +629,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                 issued = value
                 officialIssued = value
             case .needsSignIn:
-                account.forget()
+                await Task.detached { account.forget() }.value
                 presentation.official.account = nil
                 throw ControlPlaneError.unauthorized
             case .confirmNewAttempt:
@@ -613,6 +639,11 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                 presentation.official.decision = .workspaceExists
                 throw ControlPlaneError.workspaceExists(list)
             case let .failed(error):
+                // The id is bound to the region the server names: choose it,
+                // and Create Group sends the same id there.
+                if case let .regionMismatch(id) = error, presentation.official.regions.contains(where: { $0.region.id == id }) {
+                    presentation.official.selectedRegion = id
+                }
                 throw error
             }
         }

@@ -208,7 +208,7 @@ final class DeviceSyncProbeWriterTests: XCTestCase {
         XCTAssertEqual(devices.first { $0.id == bridgeID }?.role, .full)
         let snapshot = await mac.snapshot
         let presented = try XCTUnwrap(DeviceSyncDevice.list(snapshot).first { $0.id == writerID })
-        XCTAssertNotNil(presented.roleLabel)
+        XCTAssertEqual(presented.roleLabel, L10n.Settings.DeviceSync.Role.writer)
 
         // 2. A migrating probe hands its v1 bridge over at a fixed hour.
         try writeCodexLog(home: migratingHome, [

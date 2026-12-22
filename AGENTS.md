@@ -2062,19 +2062,24 @@ capture against § 8 before committing it — a screenshot is source content.
     which is confirmed saved before the request. A relay address the control
     plane returns must still pass `SyncRelayOrigin`. No redirect is followed,
     no cookie is stored or sent, nothing is cached, answers are cut off at
-    `ControlPlaneClient.maximumBody`, and the `User-Agent` is the bare
-    `VibeBar`. Retries keep one request id per creation
-    (`OfficialRelayBootstrapAttempt`): lost answers, 503 with or without
-    `Retry-After` and dropped connections retry with it; only an explicit
-    choice after `503 pending_reconciliation` or `409 workspace_exists` makes
-    a new one.
+    `ControlPlaneClient.maximumBody`, at most
+    `ControlPlaneClient.maximumRegions` regions are read, and the
+    `User-Agent` is the bare `VibeBar`. One shared `URLSession` serves every
+    control-plane request and another every `/health` timing. Retries keep
+    one request id per creation (`OfficialRelayBootstrapAttempt`): lost
+    answers, 503 with or without `Retry-After` and dropped connections retry
+    with it, never sooner than `Retry-After` asked and automatically only
+    when that is at most a minute; only an explicit choice after
+    `503 pending_reconciliation` or `409 workspace_exists` makes a new one.
   - *Keys.* The platform token lives in the credential vault behind
     `ControlPlaneCredentialStore` (service `com.astroqore.VibeBar.control-plane`,
     account = the control-plane origin, so one control plane's token is never
     offered to another). It is read for each request, never copied into
     `AppSettings`, written under `~/.vibebar/`, logged, put in a URL or
-    carried by an error. A `401` deletes it; **Sign Out** posts
-    `/api/v1/auth/logout` and deletes it whatever the answer. The relay
+    carried by an error, and every vault read or delete runs off the main
+    actor. A `401` deletes it; **Sign Out** deletes it whatever the state of
+    syncing and, outside Privacy Mode, first posts `/api/v1/auth/logout`;
+    a sign-in at another control plane deletes the previous one's. The relay
     bearer the bootstrap returns goes straight into the existing
     `device-sync-v2` identity through `DeviceSyncEngine.bootstrap`.
   - *Nothing new on disk.* `settings.json` gains only

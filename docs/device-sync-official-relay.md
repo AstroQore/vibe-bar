@@ -44,9 +44,11 @@ involved in joining, and syncing never uses the sign-in.
    browser. You type your GitHub password once per group, and in return the
    sheet never silently picks whichever GitHub account your browser happens
    to be signed in to and leaves no control-plane cookie behind.
-3. **Region.** `GET /api/v2/regions` lists the relay nodes. Vibe Bar times a
-   few `GET /health` requests to each node's relay in parallel, with a short
-   timeout, and preselects the fastest; nodes that do not answer go last.
+3. **Region.** `GET /api/v2/regions` lists the relay nodes (Vibe Bar reads
+   at most 32). Vibe Bar times three `GET /health` requests to each node's
+   relay in parallel, with a short timeout, and preselects the fastest; nodes
+   that do not answer go last. Until the timing finishes the menu shows the
+   region names only.
    With one node there is nothing to choose. To change the region after the
    group exists, create a new group and pair every device again.
 4. **Create.** `POST /api/v2/bootstrap` sends
@@ -65,12 +67,13 @@ closes, so a retry never makes a second group:
 | Answer | What Vibe Bar does |
 | --- | --- |
 | No answer (connection lost, timeout) | Retries with the same id, with backoff. |
-| `503` with `Retry-After` | Waits that long (at most a minute), retries with the same id. |
-| `503` without `Retry-After` | Retries with the same id, with backoff. After a few tries it stops and **Create Group** tries again, still with the same id. |
+| `503` with `Retry-After` of at most a minute | Waits at least that long, retries with the same id. |
+| `503` with a longer `Retry-After` | Stops without retrying and shows the error; **Retry** sends the same id again. |
+| `503` without `Retry-After` | Retries with the same id, with backoff. After a few tries it stops and **Retry** tries again, still with the same id. |
 | `503 pending_reconciliation` | Says the server has not finished an earlier attempt. **Start a New Attempt** makes a new id. |
 | `409 workspace_exists` | Says the account already has a group and to pair from a Mac in it. **Create Another Group** sends `new: true` with a new id. |
 | `403 workspace_limit` | Says the account has its five groups. |
-| `409 region_mismatch` | Names the region the id was first used in. |
+| `409 region_mismatch` | Names the region the id was first used in and, when that region is in the list, selects it; **Create Group** then sends the same id there. A new id would get the same answer, so none is made. |
 | `429` | Asks to wait a minute. |
 | `401` | Forgets the token and asks you to sign in again. |
 
@@ -84,7 +87,8 @@ credential rather than asking for a new one.
 must be a bare `https` origin: no user name, password, path, query or
 fragment. Redirects are never followed. The sign-in token is stored per
 control plane, so one is never sent to another. Once a sign-in there works,
-`deviceSync.controlPlane` in `settings.json` remembers it.
+`deviceSync.controlPlane` in `settings.json` remembers it, and the token
+kept for the control plane it replaces is deleted from the Keychain.
 
 ## Privacy
 
@@ -95,7 +99,9 @@ request id. It never receives usage, session data, a private key or the
 recovery key. The relay stores only end-to-end encrypted records, as on
 any other relay. **Sign Out** (in the sheet, or in Settings › Device Sync)
 revokes the token on the control plane and deletes it from the Keychain;
-the group keeps syncing.
+the group keeps syncing. It deletes the token even while syncing is paused
+or stopped, and in Privacy Mode it only deletes it, without contacting the
+control plane.
 
 ## When the service pauses a group
 
@@ -117,11 +123,18 @@ devices and view-only devices.
 
 `OfficialRelayTests` covers PKCE (the RFC 7636 vector), callback parsing,
 control-plane address rules, answer mapping, latency ordering and every
-branch of the retry rules. With `VIBEBAR_RELAY_SOURCE` set,
-`OfficialRelayIntegrationTests` signs in, lists regions, bootstraps with a
-lost first answer and syncs a second device against a loopback stand-in for
-the control plane and the real loopback relay, and
-`DeviceSyncSuspensionTests` suspends and resumes a workspace through the
-relay's administration API; it needs a relay source that has the suspend
-route. `DeviceSyncProbeWriterTests` runs only with `VIBEBAR_PROBE_SOURCE`
-pointing at a probe source that has the `join` command.
+branch of the retry rules, and `DeviceSyncRoleTests` the roster roles and
+their device-list tags; both need no environment.
+
+The others start real processes and skip unless their variables are set:
+
+| Test | Needs |
+| --- | --- |
+| `OfficialRelayIntegrationTests` | `VIBEBAR_RELAY_SOURCE`: a `vibebar-relay` checkout. Signs in, lists regions, bootstraps with a lost first answer and syncs a second device against a loopback stand-in for the control plane and the real loopback relay. |
+| `DeviceSyncSuspensionTests` | `VIBEBAR_RELAY_SOURCE`, pointing at a relay source that has the suspend route. Suspends and resumes a workspace through the relay's administration API. |
+| `DeviceSyncProbeWriterTests` | `VIBEBAR_PROBE_SOURCE` (a `vibebar-probe` checkout with the `join` command) and `VIBEBAR_RELAY_SOURCE`; also `VIBEBAR_PROBE_PYTHON` (a Python 3.10+ interpreter with `cryptography`) unless the probe checkout has `.venv/bin/python`. |
+
+The loopback relay runs with `<VIBEBAR_RELAY_SOURCE>/.venv/bin/python`
+unless `VIBEBAR_RELAY_PYTHON` names another interpreter with
+`cryptography`; with the source set and neither interpreter present, the
+relay tests fail rather than skip.

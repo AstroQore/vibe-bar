@@ -11,6 +11,8 @@ import Foundation
 /// `VibeBar` user agent, and stops reading an answer past `maximumBody`.
 public struct ControlPlaneClient: Sendable {
     public static let maximumBody = 1 << 20
+    /// The most regions a control plane may offer; the rest are ignored.
+    public static let maximumRegions = 32
 
     public struct Response: Sendable {
         public let status: Int
@@ -36,10 +38,13 @@ public struct ControlPlaneClient: Sendable {
         if let transport {
             self.transport = transport
         } else {
-            let session = Self.makeSession()
-            self.transport = { try await Self.receive($0, session: session) }
+            self.transport = { try await Self.receive($0, session: Self.liveSession) }
         }
     }
+
+    /// One session for every live client: a client is made per action, and a
+    /// session per client would never be invalidated.
+    private static let liveSession = makeSession()
 
     public static func makeSession() -> URLSession {
         let config = URLSessionConfiguration.ephemeral
@@ -80,12 +85,13 @@ public struct ControlPlaneClient: Sendable {
         _ = try await send("/api/v1/auth/logout", method: "POST", token: token, expect: 204)
     }
 
-    /// The nodes a group can be created on. Entries whose relay address is
-    /// not an acceptable origin are dropped rather than offered.
+    /// The nodes a group can be created on, at most `maximumRegions`.
+    /// Entries whose relay address is not an acceptable origin are dropped
+    /// rather than offered.
     public func regions() async throws -> [ControlPlaneRegion] {
         let object = try await send("/api/v2/regions", method: "GET", expect: 200)
         guard let list = object as? [[String: Any]] else { throw ControlPlaneError.invalidResponse }
-        return list.compactMap { entry in
+        return list.prefix(Self.maximumRegions).compactMap { entry in
             guard let id = entry["id"] as? String, id.range(of: #"\A[a-z0-9]+(?:-[a-z0-9]+)*\z"#, options: .regularExpression) != nil,
                   let address = entry["relay_url"] as? String,
                   let relay = try? SyncRelayOrigin(address, allowLoopback: allowLoopback) else { return nil }
@@ -166,9 +172,21 @@ public struct ControlPlaneClient: Sendable {
         }
     }
 
-    static func retryDelay(_ header: String?) -> Duration? {
-        guard let header, let seconds = Int64(header.trimmingCharacters(in: .whitespaces)), seconds >= 0 else { return nil }
-        return .seconds(min(seconds, 300))
+    /// `Retry-After` as delay seconds or an HTTP date, capped at five
+    /// minutes. Anything longer than a minute is not retried automatically
+    /// (`OfficialRelayBootstrapAttempt`), so the cap never shortens a wait.
+    static func retryDelay(_ header: String?, now: Date = Date()) -> Duration? {
+        guard let text = header?.trimmingCharacters(in: .whitespaces), !text.isEmpty else { return nil }
+        if let seconds = Int64(text) {
+            return seconds >= 0 ? .seconds(min(seconds, 300)) : nil
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "GMT")
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        guard let date = formatter.date(from: text) else { return nil }
+        let seconds = max(0, date.timeIntervalSince(now).rounded(.up))
+        return .seconds(Int64(min(seconds, 300)))
     }
 
     private static func json(_ fields: [String: Any]) throws -> Data {
@@ -269,10 +287,11 @@ public struct ControlPlaneAccount: Sendable {
         }
     }
 
-    /// Revokes the token on the server when it can, and forgets it here
-    /// whatever the server said.
-    public func signOut() async {
-        if let session = try? store.read(client.origin) {
+    /// Revokes the token on the server when it can and `revoke` allows, and
+    /// forgets it here whatever the server said. Callers on the main actor
+    /// run it detached: the vault read and delete are Keychain calls.
+    public func signOut(revoke: Bool = true) async {
+        if revoke, let session = try? store.read(client.origin) {
             try? await client.logout(token: session.token)
         }
         try? store.delete(client.origin)

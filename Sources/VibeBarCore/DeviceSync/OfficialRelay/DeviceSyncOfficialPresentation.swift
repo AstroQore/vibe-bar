@@ -29,6 +29,16 @@ public struct DeviceSyncOfficialState: Sendable, Equatable {
     public var region: RelayRegionTiming? {
         regions.first { $0.region.id == selectedRegion } ?? regions.first
     }
+
+    /// The last creation stopped on a busy or unreachable server: pressing
+    /// the button again resends the same request id.
+    public var offersRetry: Bool {
+        guard !regions.isEmpty else { return false }
+        switch failure {
+        case .unavailable, .network: return true
+        default: return false
+        }
+    }
 }
 
 public struct DeviceSyncCreatedGroup: Sendable, Equatable {

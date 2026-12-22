@@ -140,7 +140,7 @@ struct DeviceSyncSettingsSection: View {
     // MARK: - Hosted relay account
 
     private func officialAccountCard(_ account: String) -> some View {
-        SettingsSectionCard(title: L10n.Settings.DeviceSync.First.Official.title, density: density) {
+        SettingsSectionCard(title: L10n.Settings.DeviceSync.Official.accountTitle, density: density) {
             officialAccountRow(account)
         }
     }

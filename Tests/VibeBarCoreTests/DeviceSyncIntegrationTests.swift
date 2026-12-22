@@ -96,7 +96,9 @@ final class LocalDeviceSyncRelay {
         self.exited = exited
         var readiness = Data()
         let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: .seconds(5))
+        // A cold interpreter start (first import, no bytecode) can take
+        // several seconds on a loaded machine.
+        let deadline = clock.now.advanced(by: .seconds(15))
         while readiness.count < 128, !readiness.contains(0x0a), clock.now < deadline {
             var descriptor = pollfd(fd: pipe.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0)
             let ready = Darwin.poll(&descriptor, 1, 100)

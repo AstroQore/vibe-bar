@@ -28,9 +28,13 @@ struct ControlPlaneWebAuthenticator: ControlPlaneWebAuthenticating {
     }
 }
 
+/// Resumes its continuation exactly once: from the session's completion
+/// handler, from a failed start, or from `cancel()` itself — which does not
+/// count on the session calling its handler after `cancel()`.
 @MainActor
 private final class SessionBox: NSObject, ASWebAuthenticationPresentationContextProviding {
     private var session: ASWebAuthenticationSession?
+    private var continuation: CheckedContinuation<URL, Error>?
     private var cancelled = false
 
     func start(url: URL, scheme: String, continuation: CheckedContinuation<URL, Error>) {
@@ -38,28 +42,38 @@ private final class SessionBox: NSObject, ASWebAuthenticationPresentationContext
             continuation.resume(throwing: CancellationError())
             return
         }
+        self.continuation = continuation
         let session = ASWebAuthenticationSession(url: url, callback: .customScheme(scheme)) { [weak self] returned, error in
-            self?.session = nil
+            let result: Result<URL, Error>
             if let returned {
-                continuation.resume(returning: returned)
+                result = .success(returned)
             } else if let error = error as? ASWebAuthenticationSessionError, error.code == .canceledLogin {
-                continuation.resume(throwing: ControlPlaneError.signInCancelled)
+                result = .failure(ControlPlaneError.signInCancelled)
             } else {
-                continuation.resume(throwing: ControlPlaneError.signInFailed(.unknown))
+                result = .failure(ControlPlaneError.signInFailed(.unknown))
             }
+            Task { @MainActor in self?.finish(result) }
         }
         session.prefersEphemeralWebBrowserSession = true
         session.presentationContextProvider = self
         self.session = session
         if !session.start() {
-            self.session = nil
-            continuation.resume(throwing: ControlPlaneError.signInFailed(.unknown))
+            finish(.failure(ControlPlaneError.signInFailed(.unknown)))
         }
     }
 
     func cancel() {
         cancelled = true
+        let session = self.session
+        finish(.failure(CancellationError()))
         session?.cancel()
+    }
+
+    private func finish(_ result: Result<URL, Error>) {
+        session = nil
+        guard let continuation else { return }
+        self.continuation = nil
+        continuation.resume(with: result)
     }
 
     nonisolated func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {

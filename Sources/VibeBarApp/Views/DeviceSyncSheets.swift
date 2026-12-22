@@ -863,7 +863,7 @@ private struct FirstMacSheet: View {
                     }
                     .disabled(!canCreateOnOfficialRelay)
                 }
-                Button(L10n.Settings.DeviceSync.First.create) {
+                Button(mode == .official && official.offersRetry ? L10n.Common.retry : L10n.Settings.DeviceSync.First.create) {
                     if mode == .official { createOnOfficialRelay(restart: nil) } else { create() }
                 }
                 .buttonStyle(.borderedProminent)
@@ -966,7 +966,8 @@ private struct FirstMacSheet: View {
                     set: { model.selectOfficialRegion($0) }
                 )) {
                     ForEach(official.regions) { timing in
-                        Text(timing.label).tag(timing.region.id)
+                        // Not timed yet is not "not reachable".
+                        Text(official.measuring ? timing.region.name : timing.label).tag(timing.region.id)
                     }
                 }
                 .disabled(presentation.operation != nil)

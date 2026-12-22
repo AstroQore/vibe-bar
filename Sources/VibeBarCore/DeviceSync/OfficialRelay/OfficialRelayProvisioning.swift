@@ -80,18 +80,12 @@ public enum RelayRegionLatency {
 
     /// `GET <relay>/health`, no cookies, no cache, no redirects; 200 only.
     public static func healthProbe(timeout: TimeInterval = 3) -> Probe {
-        let config = URLSessionConfiguration.ephemeral
-        config.httpCookieStorage = nil
-        config.httpShouldSetCookies = false
-        config.urlCache = nil
-        config.urlCredentialStorage = nil
-        config.timeoutIntervalForRequest = timeout
-        config.timeoutIntervalForResource = timeout
-        let session = URLSession(configuration: config, delegate: RemoteNoRedirectDelegate(), delegateQueue: nil)
-        return { origin in
+        { origin in
             var request = URLRequest(url: origin.url.appendingPathComponent("health"))
             request.setValue("VibeBar", forHTTPHeaderField: "User-Agent")
             request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.timeoutInterval = timeout
+            let session = healthSession
             let clock = ContinuousClock()
             let start = clock.now
             guard let (_, response) = try? await session.data(for: request),
@@ -99,6 +93,19 @@ public enum RelayRegionLatency {
             return start.duration(to: clock.now)
         }
     }
+
+    /// One session for every timing, made once and kept: a session per
+    /// measurement would never be invalidated.
+    private static let healthSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.urlCache = nil
+        config.urlCredentialStorage = nil
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 10
+        return URLSession(configuration: config, delegate: RemoteNoRedirectDelegate(), delegateQueue: nil)
+    }()
 }
 
 /// One logical "create the group" operation against `POST /api/v2/bootstrap`.
@@ -106,11 +113,15 @@ public enum RelayRegionLatency {
 /// The request id is made when the flow starts and kept until it ends: a
 /// lost answer, a `503` (with or without `Retry-After`) and a dropped
 /// connection are all retried with the same id, so the server hands back the
-/// same group instead of making a second one. Only two things make a new
+/// same group instead of making a second one. A retry never comes earlier
+/// than `Retry-After` asked, and a wait longer than `maximumAutomaticWait`
+/// is left to the person's Try Again, still with the same id. Only two
+/// things make a new
 /// id: the person confirming after `503 pending_reconciliation`, and the
 /// person choosing "create another" after `409 workspace_exists`.
 public struct OfficialRelayBootstrapAttempt: Sendable, Equatable {
     public static let maximumAutomaticRetries = 4
+    public static let maximumAutomaticWait = Duration.seconds(60)
 
     public private(set) var requestID: UUID
     public private(set) var createNew = false
@@ -134,9 +145,10 @@ public struct OfficialRelayBootstrapAttempt: Sendable, Equatable {
         switch error {
         case .unavailable, .network:
             guard automaticRetries < Self.maximumAutomaticRetries else { return .failed(error) }
+            if case let .unavailable(retryAfter?) = error, retryAfter > Self.maximumAutomaticWait { return .failed(error) }
             let backoff = Duration.seconds(min(8, 0.5 * pow(2, Double(automaticRetries))) * jitter)
             automaticRetries += 1
-            if case let .unavailable(retryAfter?) = error { return .retry(after: max(backoff, min(retryAfter, .seconds(60)))) }
+            if case let .unavailable(retryAfter?) = error { return .retry(after: max(backoff, retryAfter)) }
             return .retry(after: backoff)
         case .pendingReconciliation: return .confirmNewAttempt
         case let .workspaceExists(list): return .workspaceExists(list)
