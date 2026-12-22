@@ -458,10 +458,18 @@ private struct AddDeviceSheet: View {
                 Text(L10n.Settings.DeviceSync.Add.request(device: request.name))
                     .font(.title3.weight(.semibold))
                     .lineLimit(2)
-                Label(
-                    request.kind == .full ? L10n.Settings.DeviceSync.Kind.mac : L10n.Settings.DeviceSync.Kind.server,
-                    systemImage: request.kind == .full ? "desktopcomputer" : "server.rack"
-                )
+                Group {
+                    if request.role == .viewer {
+                        // A read-only device: the icon stands for the kind
+                        // until the shared catalogue names it.
+                        Image(systemName: "iphone")
+                    } else {
+                        Label(
+                            request.kind == .full ? L10n.Settings.DeviceSync.Kind.mac : L10n.Settings.DeviceSync.Kind.server,
+                            systemImage: request.kind == .full ? "desktopcomputer" : "server.rack"
+                        )
+                    }
+                }
                 .font(.caption)
                 .foregroundStyle(.secondary)
             }

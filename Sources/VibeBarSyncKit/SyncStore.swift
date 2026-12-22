@@ -5,31 +5,59 @@ import SQLite3
 public actor SyncStore {
     private typealias Value = SyncDatabase.Value
 
-    enum Phase: Int64 { case staged, visible, writer }
+    package enum Phase: Int64 { case staged, visible, writer }
 
-    struct Pending: Sendable {
-        let collection: String
-        let body: Data
-        let plaintext: Data
+    package struct Pending: Sendable {
+        package let collection: String
+        package let body: Data
+        package let plaintext: Data
+
+        package init(collection: String, body: Data, plaintext: Data) {
+            self.collection = collection
+            self.body = body
+            self.plaintext = plaintext
+        }
     }
 
     private let directory: URL
-    var databaseURL: URL { directory.appendingPathComponent("sync.sqlite3") }
+    package var databaseURL: URL { directory.appendingPathComponent("sync.sqlite3") }
     private var database: SyncDatabase?
     private var lock: SyncIdentityLock?
     private static let version: Int32 = 1
 
-    public init(homeDirectory: String = RealHomeDirectory.path) {
-        directory = VibeBarLocalStore.baseDirectory(homeDirectory: homeDirectory)
-            .appendingPathComponent("sync", isDirectory: true)
+    /// Tables a host keeps beside the protocol's own. They live in the same
+    /// database so a feed page and the indexes over it commit together.
+    public struct Extras: Sendable {
+        package let prepare: @Sendable (SyncDatabase) throws -> Void
+        package let leave: String
+        /// Collection name to the index table whose row for an owner is
+        /// dropped when records an older build could not read are decoded.
+        package let rereadIndexes: [String: String]
+
+        public init(prepare: @escaping @Sendable (SyncDatabase) throws -> Void = { _ in }, leave: String = "",
+                    rereadIndexes: [String: String] = [:]) {
+            self.prepare = prepare
+            self.leave = leave
+            self.rereadIndexes = rereadIndexes
+        }
     }
 
-    func exists() -> Bool {
+    private let disabled: @Sendable () -> Bool
+    private let extras: Extras
+
+    /// `directory` holds `sync.sqlite3` and its lock; it is created owner-only.
+    public init(directory: URL, extras: Extras = Extras(), disabled: @escaping @Sendable () -> Bool = { false }) {
+        self.directory = directory
+        self.extras = extras
+        self.disabled = disabled
+    }
+
+    package func exists() -> Bool {
         FileManager.default.fileExists(atPath: directory.appendingPathComponent("sync.sqlite3").path)
     }
 
-    func open() throws {
-        guard !DemoMode.isEnabled else { throw SyncStoreError.disabled }
+    package func open() throws {
+        guard !disabled() else { throw SyncStoreError.disabled }
         guard database == nil else { return }
         let url = directory.appendingPathComponent("sync.sqlite3")
         let fm = FileManager.default
@@ -62,10 +90,8 @@ public actor SyncStore {
         }
         // SQLite inherits the database mode when it creates WAL sidecars.
         try db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA secure_delete=ON")
-        try Self.prepareUsageIndex(db)
-        try db.exec(Self.sessionIndexSchema)
-        try db.exec(Self.transcriptIndexSchema)
         try db.exec(Self.rangeTimeSchema)
+        try extras.prepare(db)
         try db.exec("""
             CREATE TABLE IF NOT EXISTS usage_published (
               id TEXT PRIMARY KEY, digest BLOB NOT NULL, acknowledged_at INTEGER NOT NULL
@@ -91,12 +117,12 @@ public actor SyncStore {
         guard fchmod(descriptor, mode) == 0 else { throw SyncStoreError.sqlite(errno) }
     }
 
-    func close() {
+    package func close() {
         database = nil
         lock = nil
     }
 
-    func db() throws -> SyncDatabase {
+    package func db() throws -> SyncDatabase {
         try open()
         guard let database else { throw SyncStoreError.disabled }
         return database
@@ -132,15 +158,15 @@ public actor SyncStore {
         CREATE TABLE outbox (collection TEXT PRIMARY KEY, body BLOB NOT NULL, plaintext BLOB NOT NULL) WITHOUT ROWID;
         """
 
-    func metadata(_ key: String) throws -> SyncJSON? {
+    package func metadata(_ key: String) throws -> SyncJSON? {
         try Self.metadata(db(), key)
     }
 
-    func setMetadata(_ key: String, _ value: SyncJSON?) throws {
+    package func setMetadata(_ key: String, _ value: SyncJSON?) throws {
         try Self.setMetadata(db(), key, value)
     }
 
-    func setMetadata(_ values: [(String, SyncJSON?)]) throws {
+    package func setMetadata(_ values: [(String, SyncJSON?)]) throws {
         let db = try db()
         try db.transaction {
             for (key, value) in values { try Self.setMetadata(db, key, value) }
@@ -171,11 +197,11 @@ public actor SyncStore {
         try setMetadata(db, retiredKey, value)
     }
 
-    func retiredAccounts() throws -> Set<String> { try Self.retiredAccounts(db()) }
+    package func retiredAccounts() throws -> Set<String> { try Self.retiredAccounts(db()) }
 
     /// Mark a newly allocated account for cleanup before touching the vault.
     /// The marker is removed in the same transaction that installs its configuration.
-    func stageNewAccount(_ account: String) throws {
+    package func stageNewAccount(_ account: String) throws {
         let db = try db()
         try db.transaction {
             var retired = try Self.retiredAccounts(db)
@@ -184,7 +210,7 @@ public actor SyncStore {
         }
     }
 
-    func activateAccount(_ account: String, metadata: [(String, SyncJSON?)]) throws {
+    package func activateAccount(_ account: String, metadata: [(String, SyncJSON?)]) throws {
         let db = try db()
         try db.transaction {
             for (key, value) in metadata { try Self.setMetadata(db, key, value) }
@@ -196,7 +222,7 @@ public actor SyncStore {
 
     /// The old account is unreachable from this store after a single
     /// transaction, even if the vault is locked or the process exits.
-    func leaveWorkspace() throws {
+    package func leaveWorkspace() throws {
         let db = try db()
         try db.transaction {
             var retired = try Self.retiredAccounts(db)
@@ -215,33 +241,19 @@ public actor SyncStore {
                 DELETE FROM outbox;
                 DELETE FROM usage_published;
                 DELETE FROM usage_published_projects;
-                DELETE FROM usage_index_heads;
-                DELETE FROM remote_session_heads;
-                DELETE FROM remote_sessions;
-                DELETE FROM remote_transcript_heads;
-                DELETE FROM remote_transcripts;
                 DELETE FROM sync_range_times;
-                DELETE FROM usage_remote_events;
-                DELETE FROM usage_remote_slots;
-                DELETE FROM usage_legacy;
-                DELETE FROM usage_coverage;
-                DELETE FROM usage_cost_days;
-                DELETE FROM usage_cost_coverage;
-                DELETE FROM usage_token_days;
-                DELETE FROM usage_token_coverage;
-                DELETE FROM usage_local_ids;
-                DELETE FROM usage_replacements;
                 """)
+            if !extras.leave.isEmpty { try db.exec(extras.leave) }
             try Self.setRetiredAccounts(retired, in: db)
         }
     }
 
-    func purgeRetiredWAL() throws {
+    package func purgeRetiredWAL() throws {
         let row = try db().all("PRAGMA wal_checkpoint(TRUNCATE)").first
         guard row?.first?.int == 0 else { throw SyncStoreError.sqlite(SQLITE_BUSY) }
     }
 
-    func didRemoveRetiredAccount(_ account: String) throws {
+    package func didRemoveRetiredAccount(_ account: String) throws {
         let db = try db()
         try db.transaction {
             var retired = try Self.retiredAccounts(db)
@@ -250,7 +262,7 @@ public actor SyncStore {
         }
     }
 
-    func pin(genesis: String) throws -> SyncRosterPin {
+    package func pin(genesis: String) throws -> SyncRosterPin {
         let db = try db()
         var pin = try SyncRosterPin(genesis: genesis)
         for row in try db.all("SELECT body FROM rosters ORDER BY version") {
@@ -260,7 +272,7 @@ public actor SyncStore {
         return pin
     }
 
-    func install(_ pin: SyncRosterPin, metadata: [(String, SyncJSON?)]) throws {
+    package func install(_ pin: SyncRosterPin, metadata: [(String, SyncJSON?)]) throws {
         let db = try db()
         try db.transaction {
             for roster in pin.history.values {
@@ -270,23 +282,23 @@ public actor SyncStore {
         }
     }
 
-    func persist(_ roster: SyncRoster) throws {
+    package func persist(_ roster: SyncRoster) throws {
         let db = try db()
         try db.run("INSERT OR IGNORE INTO rosters VALUES (?,?)", [.int(roster.version), .bytes(roster.wire.encoded())])
     }
 
-    func packets(recipient: String) throws -> [SyncKeyPacket] {
+    package func packets(recipient: String) throws -> [SyncKeyPacket] {
         try db().all("SELECT body FROM packets WHERE recipient=?", [.text(recipient)]).map {
             try SyncKeyPacket(SyncJSON.parse($0[0].bytes!))
         }
     }
 
-    func cursor() throws -> String { try metadata("cursor")?.text ?? "0" }
+    package func cursor() throws -> String { try metadata("cursor")?.text ?? "0" }
 
     /// Bump when this build starts reading a payload an earlier build stored
     /// as unreadable.
-    static let payloadReaderFormat = 2
-    static var payloadReader: String {
+    package static let payloadReaderFormat = 2
+    package static var payloadReader: String {
         "\(payloadReaderFormat)/\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "")"
     }
 
@@ -294,14 +306,14 @@ public actor SyncStore {
     /// records are decoded. After an upgrade, the records an older build could
     /// not read would stay unread for good, so decode them once per build and
     /// have their indexes read the owner again.
-    func rereadUnreadable(reader: String = SyncStore.payloadReader, local: String,
+    package func rereadUnreadable(reader: String = SyncStore.payloadReader, local: String,
                           decode: @Sendable (SyncRecord) throws -> SyncJSON?) throws -> Set<String> {
         let db = try db()
         guard try Self.metadata(db, "payload_reader") != .string(reader) else { return [] }
         var changed = Set<String>()
         do {
             try db.transaction {
-                for collection in ["usage", SyncSession.collection] {
+                for collection in ["usage", SyncCollection.session] {
                     let rows = try db.all("""
                         SELECT owner,bucket,key,head,body FROM records
                         WHERE phase=? AND collection=? AND owner<>? AND payload IS NULL
@@ -328,7 +340,7 @@ public actor SyncStore {
                         owners.insert(owner)
                     }
                     for owner in owners {
-                        let table = collection == "usage" ? "usage_index_heads" : "remote_session_heads"
+                        guard let table = extras.rereadIndexes[collection] else { continue }
                         try db.run("DELETE FROM \(table) WHERE owner=?", [.text(owner)])
                     }
                     if !owners.isEmpty { changed.insert(collection) }
@@ -341,7 +353,7 @@ public actor SyncStore {
         return changed
     }
 
-    func apply(_ page: SyncFeedPage, workspace: String, device: String, pin suppliedPin: SyncRosterPin,
+    package func apply(_ page: SyncFeedPage, workspace: String, device: String, pin suppliedPin: SyncRosterPin,
                floors: [String: [String: SyncCheckpoint]], canRead: Bool = true, receivedAt: Int64 = 0,
                decode: @Sendable (SyncRecord) throws -> SyncJSON?) throws -> SyncRosterPin {
         let db = try db()
@@ -556,7 +568,7 @@ public actor SyncStore {
         }
     }
 
-    func head(_ scope: SyncScope, phase: Phase) throws -> SyncHead? {
+    package func head(_ scope: SyncScope, phase: Phase) throws -> SyncHead? {
         let db = try db()
         let data: Data?
         if phase == .writer {
@@ -568,13 +580,13 @@ public actor SyncStore {
         return try data.map { try SyncHead(SyncJSON.parse($0)) }
     }
 
-    func candidateHeads() throws -> [SyncHead] {
+    package func candidateHeads() throws -> [SyncHead] {
         try db().all("SELECT candidate FROM streams WHERE candidate IS NOT NULL").map {
             try SyncHead(SyncJSON.parse($0[0].bytes!))
         }
     }
 
-    func checkpoints(candidate: Bool = false) throws -> [String: [String: SyncCheckpoint]] {
+    package func checkpoints(candidate: Bool = false) throws -> [String: [String: SyncCheckpoint]] {
         let column = candidate ? "candidate" : "verified"
         let db = try db()
         var result: [String: [String: SyncCheckpoint]] = [:]
@@ -585,7 +597,7 @@ public actor SyncStore {
         return result
     }
 
-    func streamStates() throws -> [String: [String: String]] {
+    package func streamStates() throws -> [String: [String: String]] {
         var states: [String: [String: String]] = [:]
         for row in try db().all("SELECT collection,owner,state FROM streams WHERE state IS NOT NULL") {
             states[row[1].text!, default: [:]][row[0].text!] = row[2].text!
@@ -593,7 +605,7 @@ public actor SyncStore {
         return states
     }
 
-    func writerHeads() throws -> [String: Int64] {
+    package func writerHeads() throws -> [String: Int64] {
         var heads: [String: Int64] = [:]
         for row in try db().all("SELECT collection,head FROM writers") {
             heads[row[0].text!] = try SyncHead(SyncJSON.parse(row[1].bytes!)).number
@@ -601,49 +613,56 @@ public actor SyncStore {
         return heads
     }
 
-    func visible(owner: String, collection: String, limit: Int = -1, maximumPayloadBytes: Int = Int.max) throws -> [SyncJSON] {
-        try db().all("SELECT payload FROM records WHERE phase=? AND collection=? AND owner=? AND payload IS NOT NULL AND LENGTH(payload)<=? LIMIT ?",
-                     [.int(Phase.visible.rawValue), .text(collection), .text(owner),
-                      .int(Int64(maximumPayloadBytes)), .int(Int64(limit))]).compactMap {
+    /// `containing` narrows the scan to payloads holding those bytes, so one
+    /// record can be found without decoding every body in the collection.
+    package func visible(owner: String, collection: String, limit: Int = -1, maximumPayloadBytes: Int = Int.max,
+                         containing: Data? = nil) throws -> [SyncJSON] {
+        var sql = "SELECT payload FROM records WHERE phase=? AND collection=? AND owner=? AND payload IS NOT NULL AND LENGTH(payload)<=?"
+        var values: [Value] = [.int(Phase.visible.rawValue), .text(collection), .text(owner), .int(Int64(maximumPayloadBytes))]
+        if let containing {
+            sql += " AND instr(payload, ?)>0"
+            values.append(.bytes(containing))
+        }
+        return try db().all(sql + " LIMIT ?", values + [.int(Int64(limit))]).compactMap {
             guard let data = $0[0].bytes else { return nil }
             let value = try SyncJSON.parse(data)
             return value == .object([:]) ? nil : value
         }
     }
 
-    func libraryState(_ key: String) throws -> Data? {
+    package func libraryState(_ key: String) throws -> Data? {
         try db().all("SELECT bytes FROM library_state WHERE key=?", [.text(key)]).first?.first?.bytes
     }
 
-    func writeLibraryState(_ bytes: Data, key: String) throws {
+    package func writeLibraryState(_ bytes: Data, key: String) throws {
         try db().run("INSERT OR REPLACE INTO library_state VALUES (?,?)", [.text(key), .bytes(bytes)])
     }
 
-    func libraryVisibleRows(owner: String) throws -> [(Data?, Data)] {
+    package func libraryVisibleRows(owner: String) throws -> [(Data?, Data)] {
         try db().all("""
             SELECT payload, CASE WHEN payload IS NULL THEN body ELSE X'' END
             FROM records WHERE phase=? AND collection=? AND owner=?
-            """, [.int(Phase.visible.rawValue), .text(SyncLibraryRecords.collection), .text(owner)]).compactMap {
+            """, [.int(Phase.visible.rawValue), .text(SyncCollection.library), .text(owner)]).compactMap {
             guard let body = $0[1].bytes else { return nil }
             return ($0[0].bytes, body)
         }
     }
 
-    func libraryWriterBodies(owner: String) throws -> [SyncRecord] {
+    package func libraryWriterBodies(owner: String) throws -> [SyncRecord] {
         try db().all("SELECT body FROM records WHERE phase=? AND collection=? AND owner=?",
-                     [.int(Phase.writer.rawValue), .text(SyncLibraryRecords.collection), .text(owner)]).compactMap {
+                     [.int(Phase.writer.rawValue), .text(SyncCollection.library), .text(owner)]).compactMap {
             guard let data = $0[0].bytes else { return nil }
             let record = try SyncRecord(SyncJSON.parse(data))
             return record.deleted ? nil : record
         }
     }
 
-    func proposedDigest(scope: SyncScope, records: [SyncRecord], reset: Bool) throws -> SyncBucketDigest {
+    package func proposedDigest(scope: SyncScope, records: [SyncRecord], reset: Bool) throws -> SyncBucketDigest {
         try Self.digest(db(), phase: .writer, scope: scope, dirty: Set(records.map(\.bucket)),
                         replacing: records, reset: reset, save: false)
     }
 
-    func pending(_ collection: String? = nil) throws -> [Pending] {
+    package func pending(_ collection: String? = nil) throws -> [Pending] {
         let db = try db()
         let rows = try collection.map {
             try db.all("SELECT collection,body,plaintext FROM outbox WHERE collection=?", [.text($0)])
@@ -651,12 +670,12 @@ public actor SyncStore {
         return rows.map { Pending(collection: $0[0].text!, body: $0[1].bytes!, plaintext: $0[2].bytes!) }
     }
 
-    func save(_ pending: Pending) throws {
+    package func save(_ pending: Pending) throws {
         try db().run("INSERT OR REPLACE INTO outbox VALUES (?,?,?)",
                      [.text(pending.collection), .bytes(pending.body), .bytes(pending.plaintext)])
     }
 
-    func publishedUsage(now: Int64) throws -> [String: SyncUsageReceipt] {
+    package func publishedUsage(now: Int64) throws -> [String: SyncUsageReceipt] {
         let db = try db()
         try db.run("DELETE FROM usage_published WHERE length(digest)=0 AND acknowledged_at<=?", [.int(now - 300)])
         return try Dictionary(uniqueKeysWithValues: db.all(
@@ -669,7 +688,7 @@ public actor SyncStore {
         })
     }
 
-    func usageArchivePart(id: String, key: Data, owner: String) throws -> (SyncRecord, SyncJSON)? {
+    package func usageArchivePart(id: String, key: Data, owner: String) throws -> (SyncRecord, SyncJSON)? {
         let db = try db()
         guard let bytes = try db.all("""
                   SELECT body FROM records WHERE phase=? AND collection='usage' AND owner=? AND bucket=? AND key=?
@@ -679,7 +698,7 @@ public actor SyncStore {
         return try (SyncRecord(SyncJSON.parse(bytes)), projects.map(SyncJSON.parse) ?? .object([:]))
     }
 
-    func updateLocalUsageProjects(_ changes: [SyncMutation], rules: String?) throws {
+    package func updateLocalUsageProjects(_ changes: [SyncMutation], rules: String?) throws {
         let db = try db()
         try db.transaction {
             for change in changes {
@@ -700,7 +719,7 @@ public actor SyncStore {
         }
     }
 
-    func acknowledge(_ pending: Pending, head: SyncHead, records: [SyncRecord], at: Int64 = 0) throws {
+    package func acknowledge(_ pending: Pending, head: SyncHead, records: [SyncRecord], at: Int64 = 0) throws {
         let db = try db()
         try db.transaction {
             let prefix: [Value] = [.int(Phase.writer.rawValue)] + Self.scope(head.scope)
@@ -737,4 +756,31 @@ public actor SyncStore {
             try Self.recordPublication(db, collection: pending.collection, at: at)
         }
     }
+
+    package static let rangeTimeSchema = """
+        CREATE TABLE IF NOT EXISTS sync_range_times (
+          collection TEXT PRIMARY KEY, published INTEGER, received INTEGER
+        ) WITHOUT ROWID;
+        """
+
+    package static func recordArrival(_ db: SyncDatabase, collection: String, at: Int64) throws {
+        guard SyncRecord.known(collection), at > 0 else { return }
+        try db.run("""
+            INSERT INTO sync_range_times(collection,received) VALUES (?,?)
+            ON CONFLICT(collection) DO UPDATE SET received=excluded.received
+            """, [.text(collection), .int(at)])
+    }
+
+    package static func recordPublication(_ db: SyncDatabase, collection: String, at: Int64) throws {
+        guard at > 0 else { return }
+        try db.run("""
+            INSERT INTO sync_range_times(collection,published) VALUES (?,?)
+            ON CONFLICT(collection) DO UPDATE SET published=excluded.published
+            """, [.text(collection), .int(at)])
+    }
+}
+
+package struct SyncUsageReceipt: Sendable {
+    package let digest: Data
+    package let acknowledgedAt: Int64
 }

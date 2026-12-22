@@ -504,6 +504,7 @@ struct DeviceSyncIcon: View {
         switch platform {
         case .linux, .other: "server.rack"
         case .windows: "pc"
+        case .phone: "iphone"
         case .mac, nil: "desktopcomputer"
         }
     }

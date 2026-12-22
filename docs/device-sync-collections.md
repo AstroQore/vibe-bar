@@ -12,6 +12,25 @@ packets for those readers and recovery. On conflict, read the verified
 chain and add only the names still missing. Leave the source grants and
 revoked entries unchanged.
 
+## Viewer devices
+
+A phone joins as a viewer. Its sealed pairing request carries
+`kind: "viewer"`; the approving full device writes a roster entry of kind
+`source` with these grants, limited to the collections that exist:
+`device` and `request` `rw`; `quota`, `quota-forecast`, `usage`, `session`
+and `transcript` `r`. The roster wire and Relay know only `full` and
+`source`, so neither changes. A full device older than this role rejects
+the request as `device_kind`. A viewer is recognized afterwards as a
+source entry that reads `device` and does not write `usage`; a full
+device that adds one of the collections above grants it to viewers in the
+same roster version. A viewer writes its presence (`platform: "ios"`, no
+sources) and transcript requests, holds no provider credential and
+publishes no quota, usage, session or library records.
+
+A viewer's daily usage totals come from `usage_cost_day` and
+`usage_token_day` alone. It keeps no request index, so requests that two
+devices both logged are not deducted there as they are on a Mac.
+
 ## `quota`
 
 One logical identifier, `quota`, per device. Kind `quota_snapshot`:

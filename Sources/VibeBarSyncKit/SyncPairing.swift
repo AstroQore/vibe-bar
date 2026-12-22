@@ -216,7 +216,7 @@ public enum SyncPairing {
         case .join:
             try object.shape(["name", "kind", "signing", "agreement", "token"])
             _ = try object["name"]!.nonempty()
-            try syncRequire(SyncDeviceKind(rawValue: object["kind"]!.text ?? "") != nil, "device_kind")
+            try syncRequire(SyncJoinRole(rawValue: object["kind"]!.text ?? "") != nil, "device_kind")
             _ = try SyncCrypto.point(object["signing"])
             _ = try SyncCrypto.point(object["agreement"])
             _ = try SyncCrypto.binary(object["token"], 32)
@@ -284,7 +284,10 @@ public enum SyncPairing {
         try syncRequire(accept["roster_hash"] == .string(admission.hash), "wrong_roster")
         for roster in [admission, latest] {
             guard let device = roster.devices[id], device.active else { throw SyncProtocolError("wrong_device") }
-            try syncRequire(["kind", "signing", "agreement"].allSatisfy { device.wire[$0] == join[$0] }, "wrong_device")
+            // The roster records a viewer as a source entry.
+            let requested = SyncJoinRole(rawValue: join["kind"]?.text ?? "")?.deviceKind
+            try syncRequire(device.kind == requested, "wrong_device")
+            try syncRequire(["signing", "agreement"].allSatisfy { device.wire[$0] == join[$0] }, "wrong_device")
         }
     }
 }

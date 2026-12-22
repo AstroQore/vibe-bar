@@ -35,11 +35,19 @@ extension DeviceSyncEngine: DeviceSyncLibraryCollectionEnsuring {
                 let grants = SyncJSON.object(Dictionary(uniqueKeysWithValues: missing.map {
                     (SyncJSONKey($0), .string(SyncGrant.readWrite.rawValue))
                 }))
+                let viewerGrants = SyncJSON.object(Dictionary(uniqueKeysWithValues: missing.compactMap { name in
+                    SyncJoinRole.viewerGrants[name].map { (SyncJSONKey(name), .string($0.rawValue)) }
+                }))
                 let devices = old.wire["devices"]!.items!.map { device in
-                    guard device["status"] == .string("active"), device["kind"] == .string("full") else {
-                        return device
+                    guard device["status"] == .string("active") else { return device }
+                    if device["kind"] == .string("full") {
+                        return device.setting("grants", device["grants"]!.merging(grants))
                     }
-                    return device.setting("grants", device["grants"]!.merging(grants))
+                    // A viewer follows the collections people look at.
+                    if let id = device["id"]?.text, old.devices[id]?.isViewer == true {
+                        return device.setting("grants", device["grants"]!.merging(viewerGrants))
+                    }
+                    return device
                 }
                 let unsigned = Self.successor(old, signer: current.device)
                     .setting("devices", .array(devices)).setting("collections", .array(rings))

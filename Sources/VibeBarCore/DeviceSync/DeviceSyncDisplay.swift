@@ -136,7 +136,7 @@ public struct DeviceSyncDevice: Sendable, Equatable, Identifiable {
     }
 
     public enum Platform: Sendable, Equatable {
-        case mac, linux, windows
+        case mac, linux, windows, phone
         case other(String)
 
         init?(_ wire: String?) {
@@ -145,6 +145,7 @@ public struct DeviceSyncDevice: Sendable, Equatable, Identifiable {
             case "macos", "darwin": self = .mac
             case "linux": self = .linux
             case "windows": self = .windows
+            case "ios", "ipados": self = .phone
             default: self = .other(wire)
             }
         }
@@ -154,6 +155,7 @@ public struct DeviceSyncDevice: Sendable, Equatable, Identifiable {
             case .mac: "macOS"
             case .linux: "Linux"
             case .windows: "Windows"
+            case .phone: "iOS"
             case let .other(name): name
             }
         }
