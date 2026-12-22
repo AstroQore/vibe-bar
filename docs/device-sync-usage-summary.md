@@ -250,7 +250,7 @@ cap, session and transcript sharing from Linux.
 | group view | The whole group's final result for a tool and day, `scope: "group"`. Read directly; never re-derived by adding device views. |
 | device view | One subject viewed alone, before cross-device deduction (§ 6 step 11), `scope: "device"`. Device views are independent figures: two device views of one shared Cursor account each carry the account's full amount, so device views do not sum to the group view and are never drawn as shares of it. |
 | custom selection | Any other set of devices, or a Mac whose own preferences exclude a device or early history. Computed on that Mac from its index (§ 7.1); viewers do not offer it in V1. |
-| final day | A day label at least two days before the UTC date of the index retention instant (§ 6 step 12). Its request detail may already be gone. |
+| final day | A day label frozen by the projector two days before the earliest instant it can denote in any time zone reaches the index retention instant (§ 6 step 12). It is frozen while its request detail is still complete; the detail expires afterwards. |
 
 For an ordinary Mac publisher, origin and subject are the same device. For
 forwarded history they differ: the importer publishes, the v1 producer is the
@@ -364,16 +364,17 @@ makes at most one claim per epoch.
 | `epoch` | integer, 1 … 2^53 − 1 | 1 for a group's first claim; otherwise exactly the parent's epoch + 1 |
 | `publisher` | lower-case UUID | Must equal the record owner |
 | `previous_claim` | 43-char digest or `null` | `null` exactly when `epoch` is 1; otherwise the parent's claim digest |
-| `predecessor_manifest` | 43-char digest or `null` | Manifest digest of the last manifest the claimant accepted from the parent's publisher under the parent claim; `null` if it accepted none |
+| `predecessor_manifest` | 43-char digest or `null` | `takeover`: manifest digest of the last manifest the claimant accepted from the parent's publisher under the parent claim. `restart`: the last manifest the claimant accepted from any authority. `null` if it accepted none, and always for `initial` |
 | `roster_version` | integer ≥ 1 | A roster version the claimant verified in which it is `full` and `active` |
-| `reason` | `"initial"` or `"takeover"` | `"initial"` only with epoch 1 |
+| `reason` | `"initial"`, `"restart"` or `"takeover"` | `"initial"` and `"restart"` only with epoch 1; `"takeover"` only above it. `restart` is an epoch-1 claim made after earlier statistics were lost with an unavailable owner (A3) |
 | `created_at` | integer | The claimant's clock; display only, never compared |
 
 Validation: owner equals `publisher`; the publisher's entry is `full` in the
 reader's roster and `active` in `roster_version`; `roster_version` is not
 above the reader's newest verified version; the parent rule above holds; a
-`takeover` claim has a valid `usage_summary_checkpoint` at `checkpoint/<epoch>`
-from the same owner (§ 4.10). A claim from a device revoked since then stays
+`takeover` claim, and a `restart` claim whose `predecessor_manifest` is not
+`null`, has a valid `usage_summary_checkpoint` at `checkpoint/<epoch>` from
+the same owner (§ 4.10). A claim from a device revoked since then stays
 valid (§ 5, A6), unless its owner is unavailable in `usage-summary`.
 
 ```json
@@ -409,7 +410,7 @@ projector again; the checkpoint (§ 4.10) keeps what a later check needs.
 | `inputs[].head_hash` | 43-char digest | `H` of that head (V2 § 6) |
 | `inputs[].observed_through` | integer or `null` | The watermark, in Unix seconds, up to which the source itself confirmed it had scanned or imported; distinct from the source's newest event time, and never derived from event times. No V1 record states such a watermark, so V1 writes `null` for every input; a later source-published watermark fills it without a schema change. Freshness is judged from heads and roster state (§ 7.4), not from this field |
 | `handoff_digest` | 43-char digest | § 4.1, over the handoff records applied (§ 9.2); `{"applied": []}` when none |
-| `time_zones` | object, at most 96 entries | Subject id → IANA time-zone identifier used to bucket that subject's writer or legacy facts, copied from its selected subject revision |
+| `time_zones` | object, at most 96 entries | Subject id → IANA time-zone identifier used to bucket that subject's writer or legacy facts: its selected subject revision's `time_zone`, with one exception. A writer with an effective `bind` (§ 9.2) that is counted under its own UUID because its legacy subject's selected revision has `sharing: false` is listed with the legacy subject's `time_zone`, not its own writer-subject zone, so its day labels never move again (§ 6 step 11, § 9.2) |
 | `scope_digest` | 43-char digest | § 4.1, over the group scope (§ 6 step 11) with each subject's selected revision |
 | `summary_digest` | 43-char digest | § 4.1, over every day and state record of this result |
 | `day_count` | integer ≥ 0 | Number of `usage_summary_day` records in this result |
@@ -443,9 +444,10 @@ bound. These are estimates: the bound is enforced on the real canonical
 encoding. The projector never publishes a manifest whose canonical encoding
 exceeds 32 KiB or whose `inputs` or `time_zones` would exceed 96 entries: it
 keeps the previous result, stops publishing and reports "Group too large for
-shared statistics" on that Mac. Readers then see the result go stale
-(§ 7.4). The same check runs before it happens, on a new client: turning
-unified statistics on, approving a new device and taking over each compute
+shared statistics" on that Mac. No record carries that condition, so other
+readers see the catching-up hint once their inputs move ahead (§ 7.4). The
+same check runs before it happens, on a new client: turning unified
+statistics on, approving a new device and taking over each compute
 the canonical size of the next manifest and checkpoint with the would-be
 inputs and refuse with that message when a bound would be exceeded. A
 protocol vector covers a manifest at exactly 96 + 96 entries with
@@ -749,15 +751,15 @@ Identifier `v1cov/<via>`.
 | `subject`, `via` | as above | |
 | `state` | `"backfilling"`, `"catching_up"`, `"complete"`, `"gap"`, `"withdrawn"` | § 8.7 |
 | `first_sequence` | integer ≥ 1 or `null` | Lowest v1 batch sequence in the importer's ledger (`remote_imported_batches`); above 1 means earlier history is not held |
-| `snapshot_sequence` | integer or `null` | The ledger's `last_sequence` when the first backfill began |
+| `snapshot_sequence` | integer or `null` | The ledger's `last_sequence` when the current backfill began (the first one, or the one after a restore, § 8.8) |
 | `imported_through` | integer or `null` | The `last_sequence` whose facts are all forwarded or excluded |
-| `forwarded_through` | UTC hour or `null` | During `backfilling`: every due ledger fact with `t` before this hour is forwarded or counted as excluded; facts at or after it may not be forwarded yet. Backfill runs in hour order, so this advances with each commit. `null` before the first commit. Once `catching_up` or later it is the hour after the newest forwarded `t` |
+| `forwarded_through` | UTC hour or `null` | Defined from the ledger scan, not from forwarded facts. During `backfilling`: every due ledger fact with `t` before this hour is forwarded or counted as excluded; facts at or after it may not be forwarded yet. Backfill runs in hour order, so this advances with each commit, whether the hours examined held eligible facts, only `out_of_bounds` facts or none. `null` before the first commit. When the backfill finishes it is the hour after the newest due ledger fact examined (forwarded or excluded), or the hour after the forwarder's clock at that moment if the ledger held no due fact for this producer; afterwards it only moves forward, to the hour after the newest due fact forwarded or excluded |
 | `pending` | array of at most 16 `{"from", "to"}` | Hour ranges (Unix seconds, `from` inclusive, `to` exclusive) in which the ledger holds new or corrected facts not yet forwarded, below `forwarded_through`. Adjacent ranges merge; past 16 entries the last widens to cover the rest. Empty when none |
 | `first_t`, `last_t` | integers or `null` | Earliest and latest forwarded `t` |
 | `fact_count` | integer ≥ 0 | Facts currently forwarded for this producer, `context_size` facts included and `out_of_bounds` facts not (they are never forwarded). `fact_count + excluded.out_of_bounds` = the ledger's due facts for this producer. V1 never deletes forwarded facts because of a handoff (§ 9.5), so no handoff term enters this identity |
 | `facts_digest` | 43-char digest | § 4.1, over exactly the `fact_count` forwarded facts |
 | `excluded` | `{"out_of_bounds": n}` | Ledger facts not forwarded. Classes decided from the facts themselves (`context_size`) or from a contract (`after_handoff`) are not counted here; the difference report computes them (§ 8.6) |
-| `gaps` | array of at most 16 `{"from", "to", "reason"}` | Known missing ranges. `from` and `to` are Unix seconds, `from` inclusive and `to` exclusive; `from` is `null` only for `before_first_sequence` (start unknown), `to` is `null` only for an open-ended gap (`storage_limit`, `v1_stuck` while ongoing). Reasons `before_first_sequence`, `out_of_bounds` (the hour of each excluded fact; adjacent hours merge, and past 16 entries the last entry widens to cover the rest), `v1_stuck`, `storage_limit` (§ 8.5) |
+| `gaps` | array of at most 16 `{"from", "to", "reason"}` | Known missing ranges. `from` and `to` are Unix seconds, `from` inclusive and `to` exclusive; `from` is `null` only for `before_first_sequence` (start unknown), `to` is `null` only for an open-ended gap (`storage_limit` while forwarding is paused, § 8.5; `v1_stuck` while ongoing). Reasons `before_first_sequence`, `out_of_bounds` (the hour of each excluded fact; adjacent hours merge, and past 16 entries the last entry widens to cover the rest), `v1_stuck`, `storage_limit` (§ 8.5) |
 | `updated_at` | integer | Display only |
 
 ```json
@@ -789,13 +791,15 @@ An immutable copy of what a takeover was checked against, because the
 predecessor's `manifest` is one overwritable record per publisher and does
 not survive that Mac becoming projector again (A then B then A). Identifier
 `checkpoint/<epoch>`, written by the claimant in the same `complete: true`
-commit as its `takeover` claim at that epoch, never overwritten or deleted.
-An `initial` claim has none.
+commit as its `takeover` claim at that epoch, or as its `restart` claim when
+that claim names a `predecessor_manifest` (then `predecessor_claim` is the
+`authority_claim` of that manifest), never overwritten or deleted. An
+`initial` claim has none.
 
 | Field | Type and bounds | Meaning |
 | --- | --- | --- |
 | `authority_claim` | 43-char digest | Claim digest of the claimant's own claim at this epoch |
-| `predecessor_claim` | 43-char digest | The parent claim's digest; equals the claim's `previous_claim` |
+| `predecessor_claim` | 43-char digest | The parent claim's digest; equals the claim's `previous_claim` (for a `restart`, see above) |
 | `predecessor_manifest` | 43-char digest or `null` | Equals the claim's `predecessor_manifest` |
 | `projection_version`, `pricing_revision`, `pricing_digest` | as in § 4.4, or `null` | Copied from that manifest; `null` when it is `null` |
 | `inputs` | array, at most 96, of `{"owner", "head", "head_hash"}` | That manifest's inputs without `observed_through`, sorted by `owner`; empty when it is `null` |
@@ -846,13 +850,18 @@ Per-subject status, so that every reader, viewers included, can say what a
 figure does not contain without reading legacy kinds. Identifier
 `state/<subject>`, one per legacy subject and per writer in the roster
 (bound, unbound, held or waiting), written by the projector with each
-publication and covered by `summary_digest` and `state_count`. Full devices
-have none; their health comes from device state (V2 § 9).
+publication and covered by `summary_digest` and `state_count`. A legacy
+subject here is any subject with a selected revision, and also any subject
+id that a readable coverage record names when no readable revision exists
+for it (§ 6 step 2). Full devices have none; their health comes from device
+state (V2 § 9).
 
 | Field | Type and bounds | Meaning |
 | --- | --- | --- |
 | `subject` | subject id or writer UUID | Matches the identifier |
 | `history` | `null` or one of `"complete"`, `"importing"`, `"gap"`, `"unknown"`, `"check_failed"`, `"withdrawn"` | Legacy subjects only (§ 8.7); `null` for a writer |
+| `history_reason` | `null` or one of `"importer_unavailable"`, `"subject_unavailable"`, `"coverage_missing"`, `"not_started"` (for `unknown`), `"storage_limit"` (for a paused `importing`), `"importer_revoked"`, `"v1_stuck"`, `"out_of_bounds"` (for `gap`) | Why `history` is `unknown`, paused `importing` or `gap`, the first that applies in this order; `null` otherwise. § 8.7 defines each. Readers show it without reading coverage or the roster |
+| `earlier_missing` | boolean | True when the coverage has a `before_first_sequence` gap: history before the importer's first v1 sequence is not held and no day can be marked for it (§ 8.7) |
 | `link` | one of `"none"`, `"own"`, `"waiting"`, `"bound"`, `"rejected"`, `"conflict"`, `"needs_recovery"` | § 9.2: `none` no marker; `own` a writer counted as its own subject; `waiting` a marker awaiting a decision; the rest as named |
 | `writers` | array of at most 8 UUIDs | The writers involved in `link` (the bound writer, or the competing ones) |
 | `partial_from` | day label or `null` | First day, in the subject's zone, from which its contribution is unknown through the projector's current day; `null` if none |
@@ -867,6 +876,8 @@ have none; their health comes from device state (V2 § 9).
   "id": "state/s-SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS",
   "subject": "s-SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS",
   "history": "importing",
+  "history_reason": null,
+  "earlier_missing": false,
   "link": "bound",
   "writers": ["0c000000-0000-4000-8000-00000000000c"],
   "partial_from": "2026-11-02",
@@ -902,7 +913,13 @@ revoked; every device holds the roster history, § 1.7); then the claim with
 the lowest publisher UUID is selected. The reader walks from the selected root
 through selected children; the last claim on that path is the current
 authority. A claim whose parent is not on the selected path is an orphan:
-ignored and reported as a conflict.
+ignored and reported as a conflict. A claim becomes an orphan for every
+reader when its parent's owner becomes unavailable in `usage-summary` (A6).
+The Mac that owns such a claim sees this, stops publishing under it and offers
+to claim again: on the user's confirmation it takes over from the current tip
+by A4, which makes the new claim a sibling of the lost parent, or writes a
+`restart` (A3) when no valid claim is left, and keeps the orphaned claim as a
+record. Until then cold-start devices wait (A9).
 *Prevents:* readers disagreeing about the projector given the same records,
 and a revoked projector's claim winning over the takeover that replaced it.
 
@@ -916,8 +933,30 @@ never read as permission while such a head exists. If that owner never
 completes (an offline Mac), the user can revoke it, which makes it
 unavailable, and then turn statistics on. If a v1 probe is selected for totals
 on some Mac, the app suggests that importer as the first projector.
-*Prevents:* two Macs silently publishing competing first results, and a cold
-device restarting statistics over a history it cannot see yet.
+
+Earlier statistics. Setting unavailable owners aside can hide a group's whole
+claim history: a projector that held the only claims and was revoked
+mid-publication takes them with it. The Mac therefore decides whether the
+group already had statistics from signed data every drained device holds:
+some owner that is unavailable in `usage-summary` has a roster `last` naming
+a `usage-summary` head numbered 1 or higher (it wrote there), or this Mac has
+itself adopted a result (`usage_summary_adopted`, § 7.1). If neither holds,
+it writes an `initial` claim. If either holds, it does not create epoch 1
+silently: it shows "Previous shared statistics were lost with a removed Mac"
+and writes a `restart` claim at epoch 1 only after the user confirms. The
+restart names the last manifest this Mac accepted, if any, in
+`predecessor_manifest` and carries a checkpoint built from this Mac's local
+copy of that manifest (§ 11.2), so its first result must dominate those
+inputs for every reader, new iPhones included (A8). It must also dominate,
+by A4 (d), every input this Mac can see. *Residual:* a restarting Mac that
+never accepted a result has no predecessor to name; then only A7 protects
+readers that accepted the lost result, and a new device accepts the
+restart's first result with nothing to compare it to. An unavailable owner
+that wrote only subject revisions also counts as earlier statistics; the
+cost is one extra confirmation.
+*Prevents:* two Macs silently publishing competing first results, a cold
+device restarting statistics over a history it cannot see yet, and a lost
+claim history being replaced by a fresh epoch 1 without anyone noticing.
 
 **A4. Takeover.** Only an explicit user action on a full Mac writes a
 successor claim. Before writing it the Mac (a) is `active` and `full`, (b)
@@ -970,8 +1009,21 @@ signed head and its `complete` flag (`streams.verified`, `SyncStore.swift:545`).
 Consequences: an unavailable owner's `usage-summary` claims, checkpoints,
 subject revisions, handoff records and results are absent everywhere; its
 `usage` is not an input (§ 4.4) and readers drop its contribution, including
-old readers that hold it; a legacy subject whose importer is unavailable has
-no visible coverage and reads as history unknown (§ 8.7). Readers that had
+old readers that hold it. Unavailability is decided per collection, and a
+legacy subject depends on two: its coverage and facts in the importer's
+`usage`, and its revision 1 in the importer's `usage-summary`. Either loss
+makes the subject history unknown, never absent: an importer unavailable in
+`usage` leaves no visible coverage (`importer_unavailable`); an importer
+unavailable only in `usage-summary`, typically a projector-importer revoked
+mid-publication, leaves readable coverage and facts whose subject has no
+readable revision (`subject_unavailable`). In the second case the subject
+stays in the group scope with a state record, its legacy facts are not
+counted (no readable revision gives the consent or the time zone), and every
+reader labels the group total as not including that history (§ 6 step 2,
+§ 7.3). The importer is revoked in both cases, so nobody can rewrite its
+revision 1 in V1; the subject waits for P2's change of importer, or for the
+user to clear it. Handoff records lost with an unavailable projector are
+handled by § 9.2. Readers that had
 accepted that owner's result keep showing it as stopped until a successor's
 manifest passes A7 and A8; a device with no accepted result shows "Waiting for
 shared statistics" (A9), never zero.
@@ -1003,7 +1055,8 @@ manifest is not accepted, and the previous result stays on screen, marked
 stale, until a corrected publication. Macs also recompute `handoff_digest`,
 `scope_digest` and `time_zones` from the records they hold and report a
 mismatch as a diagnostic; it does not block display. A manifest under a
-`takeover` claim must also dominate, by A7's rule, the inputs of that claim's
+`takeover` claim, or under a `restart` claim that has a checkpoint (A3), must
+also dominate, by A7's rule, the inputs of that claim's
 checkpoint (§ 4.10), which every reader can read from the claimant itself.
 This lets a reader with no accepted result (A9) enforce the rule that a new
 publisher's statistics take effect only when its inputs are not behind the
@@ -1023,16 +1076,30 @@ takes over from an orphan nor creates epoch 1 (A3).
 history as a real zero.
 
 **A10. Deposed publisher.** A Mac that is no longer the authority keeps its
-claims and checkpoints. Once a successor's manifest passes A8 on that Mac, it
-deletes its own day and state records with ordinary tombstones; it may keep
-its `manifest` for diagnostics, but nothing relies on it (the checkpoint does,
-§ 4.10). It never resets `usage-summary`, because a reset deletes everything
-below the base, claims included (V2 § 6). A Mac that has seen a successor to
-its claim never publishes under its old claim again, even if that successor
-later becomes unavailable and its own claim is the chain's tip once more; it
-offers Take Over instead.
-*Prevents:* storage growth from old results, loss of the claim history, and a
-deposed Mac silently resuming.
+claims and checkpoints. As soon as it sees a successor claim to its own claim
+in a complete visible head, on any branch, it deletes its `manifest` in one
+`complete: true` commit, so nothing of its old result can be accepted if
+that successor later becomes unavailable and its own claim is the tip again
+(a new device then waits instead of accepting a superseded result). Once a
+successor's manifest passes A8 on that Mac, it deletes its own day and state
+records with ordinary tombstones. Every commit of this clean-up, and every
+`usage-summary` commit that carries no new result (a claim, a checkpoint, a
+subject revision, a handoff record, a run closed after `507`, § 6 step 14), is
+`complete: true`, however many commits the deletion takes: readers take
+results only from the authority, so a partly deleted old result is harmless,
+and an open `complete: false` run would put this Mac's claims at risk of
+becoming unavailable with it (A6). It never resets `usage-summary`, because a
+reset deletes everything below the base, claims included (V2 § 6). A Mac that
+has seen a successor to its claim never publishes under its old claim again,
+even if that successor later becomes unavailable and its own claim is the
+chain's tip once more; it offers Take Over instead. *Residual:* a deposed Mac
+that was offline for the whole life of a successor that then became
+unavailable never saw it; it is the legitimate tip for every reader, and its
+next manifest is judged by A7 against what readers accepted from the lost
+successor.
+*Prevents:* storage growth from old results, loss of the claim history, a
+deposed Mac silently resuming, and a superseded result being accepted as
+current by a new device.
 
 **A11. Old clients.** Only a client that implements this page can claim or
 take over. A 1.12.x Mac that revokes the projector leaves the authority
@@ -1068,14 +1135,39 @@ receives as an input.
    usage still counts; the subject keeps its last trusted set and that set's
    coverage, so its history is treated as `catching_up` from the trusted
    coverage's `forwarded_through` and its state reads `check_failed`; no new
-   `complete` state appears until a head verifies again. With no trusted set
-   ever, the history is unknown (§ 8.7). The diagnostic names the owner, the
-   kind and the counts, never fact contents.
+   `complete` state appears until a head verifies again. The diagnostic names
+   the owner, the kind and the counts, never fact contents.
+
+   The trusted set cannot be read back from the index or the sync store once
+   a newer head is indexed: the index is rebuilt per owner and record key, and
+   the store keeps only an owner's newest visible state. The projector
+   therefore keeps it in its own table, `usage_legacy_trusted(importer,
+   subject, head, head_hash, coverage, facts)`, in its sync database beside
+   `usage_summary_frozen` (step 12), not in the derived index. Each match
+   replaces the row with the facts as decoded (the forwarded objects, which
+   step 3 onwards need for H, bucketing and pricing) and the coverage payload.
+   The table survives a deletion and rebuild of the derived index (§ 12.3) and
+   is lost only with the sync database itself (leaving the group, a reset of
+   this Mac's sync state). A projector that has no row for a subject whose
+   current coverage does not verify (the row was lost, or a taking-over Mac
+   never had one) has no trusted set: the subject's history is unknown with
+   reason `coverage_missing` (§ 8.7) until a head verifies, and no day is
+   marked.
 2. **Validate and select.** Records that fail § 4 are ignored. Each subject's
    selected revision is found by § 4.6. Legacy facts count only from the
    device in the `importer` field of that revision; no other Mac's copy fills
    in for it in V1. Legacy facts of a subject whose selected revision has
-   `sharing: false`, or with no subject record, are ignored. Withdrawal drops
+   `sharing: false` are ignored. A readable coverage record whose subject has
+   no selected revision at all is not counted either, but it is never dropped
+   silently: the subject id it names joins the group scope as history unknown,
+   with a state record, and the group total is labelled as missing that
+   history (§ 7.3). The reason is `subject_unavailable` when the coverage
+   owner is unavailable in `usage-summary` (A6), so its revision 1 is gone for
+   every reader, and `not_started` otherwise (its revision 1 is not visible
+   yet, for example still in an open run; the importer writes revision 1
+   before its first forwarding commit, § 8.1). Coverage from a Mac that is not
+   the selected revision's `importer` (a losing concurrent revision 1, § 4.6)
+   is ignored as before. Withdrawal drops
    only the legacy facts: a writer bound to that subject keeps counting its
    events from `start`, under the writer's own subject (step 11).
 3. **Handoff bounds.** Classify every writer by § 9.2. A legacy fact of `via`
@@ -1211,8 +1303,12 @@ receives as an input.
 
     The group scope is every subject: every full device and every writer the
     roster lists that is not bound by an effective contract, revoked ones
-    included and unavailable ones excluded, and every legacy subject whose
-    selected revision has `sharing: true`, with full history. Writers bound by
+    included and unavailable ones excluded, every legacy subject whose
+    selected revision has `sharing: true`, with full history, and every
+    subject known only from a coverage record (step 2), with no contribution
+    and history unknown; such a subject has no revision, so it enters
+    `scope_digest` with revision 0 and `null` and has no `time_zones` entry.
+    Writers bound by
     a contract are not separate subjects in the group scope, `scope_digest`
     or `time_zones`; their counted events enter once, through the legacy
     subject. When the legacy subject's selected revision has
@@ -1220,8 +1316,14 @@ receives as an input.
     writer's events from `start` count under the writer's own subject (its
     roster UUID, with its writer-subject revision in `scope_digest` or
     revision 0 when it has none, bucketed in the legacy
-    subject's `time_zone` and listed under its UUID in `time_zones`): they
-    are v2 usage, not the history the user withdrew. Local preferences
+    subject's `time_zone` and listed under its UUID in `time_zones`, § 4.4):
+    they are v2 usage, not the history the user withdrew. The legacy zone is
+    used rather than the writer's own revision-1 zone, so labels already
+    published under the binding do not move. On final days (step 12) the
+    legacy subject's frozen expiring part, which is exactly the bound
+    writer's contribution, carries over to the writer's device record, so
+    that record does not shrink to zero; the group record is unchanged apart
+    from the withdrawn legacy facts. Local preferences
     (`excludedCostDevices`, `excludedLegacyDevices`,
     `DeviceSyncPreferences.swift:7–8`) do not change the group scope.
 
@@ -1230,44 +1332,83 @@ receives as an input.
     writes a device record and a group record for each such day, with zero
     amounts when nothing else is known and `partial: true`.
 12. **Final days.** Let R be the index retention instant, the start of the
-    current UTC hour minus 400 days (`SyncUsageIndex.swift:194`). A day label
-    is final when it is at least two days before the UTC date of R, so it lies
-    before R in every time zone. Request detail and duplicate evidence for a
-    final day may already be gone (§ 1.7), so recomputing it would shrink
-    writer contributions and re-add duplicates the projector already
-    deducted. Each day value is split into a non-expiring part (full-device
-    day rows as published, and counted legacy facts) and an expiring part
-    (writer contributions and the step-6 deductions, per model). The
-    projector keeps the expiring part of every record it publishes in a local
-    table (`usage_summary_frozen`, in its sync database); once a day is final
-    it stops recomputing that part and uses the stored one, recomputes the
-    non-expiring part as usual, clamps each field and model at zero, and adds
-    `archived_day` to `sources`. The same inputs therefore give the same
-    total for a final day on any later date. A taking-over Mac has no such
-    table: for each predecessor day record that carries `archived_day` and
-    verifies against the checkpoint's `summary_digest` (§ 4.10), it seeds the
-    expiring part as that record minus its own non-expiring part; where a
-    field would go negative, or the predecessor's records cannot be verified,
-    it marks the day partial instead of shrinking it or re-adding
-    duplicates. Custom selections have no frozen part and mark final days
-    "detail expired". Complete sealing of history is later work.
+    current UTC hour minus 400 days (`SyncUsageIndex.swift:194`); the index
+    deletes request detail with `ts < R` (`:248–257`). The earliest instant a
+    day label D can denote is D 00:00 in UTC+14, which is 10:00 UTC on the day
+    before D. A day label is final once R is within two days of that instant
+    (R ≥ that instant − 48 h). Freezing therefore happens while all of the
+    day's detail, in every zone, is still in the index: the earliest event
+    that can carry label D expires only when R passes that instant, two days
+    later. Each day value is split into a non-expiring part (full-device day
+    rows as published, and counted legacy facts) and an expiring part (writer
+    contributions and the step-6 deductions, per model). The projector keeps
+    the expiring part of every record it publishes in a local table
+    (`usage_summary_frozen`, in its sync database). On the run in which a day
+    becomes final it recomputes that part from complete detail one last time,
+    stores it and stops recomputing it. If that run comes so late that R has
+    already passed the label's earliest instant (the Mac was off for more than
+    two days), detail may be gone, not through this Mac's index (below) but
+    because publishers delete their own `usage_hour` parts at the same age (§
+    1.7); the projector then freezes the part it stored at its last
+    publication instead of recomputing, and marks the day partial if it stored
+    none. Afterwards it uses the stored part, recomputes the non-expiring part
+    as usual, clamps each field and model at zero, and adds `archived_day` to
+    `sources`. The same inputs therefore give the same total for a final day
+    on any later date, and no expiring value is ever computed from detail that
+    has started to expire.
+
+    The two-day margin covers a projector that runs late and the clock
+    difference between it and the publishers. Its own index must never expire
+    detail first, because the index runs on the same Mac and may run before
+    the projector: on the projector Mac the index's retention instant is the
+    earlier of R and the earliest instant of the oldest day label that is not
+    yet final in `usage_summary_frozen`, so detail stays until the projector
+    has frozen every label it can fall in (a few days longer than today).
+    Other Macs keep today's retention.
+
+    A taking-over Mac has no such table. It seeds it from the predecessor's
+    result: preferably from its own locally stored copy of the result it
+    accepted (§ 11.2), when that copy's manifest digest equals the
+    checkpoint's `predecessor_manifest`; otherwise from the predecessor's day
+    records that verify against the checkpoint's `summary_digest` (§ 4.10).
+    For each final day in that result it seeds the expiring part as that
+    record minus its own non-expiring part; where a field would go negative,
+    or no verified copy exists, it marks the day partial instead of shrinking
+    it or re-adding duplicates. Custom selections have no frozen part and
+    mark every final day "detail expired", from the same threshold. Complete
+    sealing of history is later work.
 13. **States.** For every legacy subject and every writer the projector
     writes a `usage_summary_state` (§ 4.11) from steps 1–3 and § 8.7.
 14. **Publish.** Compare each record with what the projector last published
     and send only changes and deletions, with the manifest last. If the
     changes fit one commit (the publisher's 2 MiB batch budget,
     `SyncUsagePublisher.swift:14`) they go in one `complete: true` commit.
-    Otherwise every commit but the last is `complete: false`; readers keep
-    the previous state on screen until the final complete head (V2 § 6,
+    Otherwise every commit but the last is `complete: false`; readers keep the
+    previous state on screen until the final complete head (V2 § 6,
     `SyncStore.swift:545–547`). The manifest's `summary_digest` covers the
     exact day and state set, so a reader detects any leftover or missing
-    record. If the Relay refuses a commit with `507` (§ 8.5), the projector
-    never completes the head with a partial set: the stream stays at its last
-    head (an unfinished `complete: false` run stays invisible), readers keep
-    the last complete result, the Mac reports "Shared statistics could not be
-    saved: shared storage is full", and the next run republishes from the
-    acknowledged state once space is available. Deleting a deposed result
-    (A10) never grows stored bytes and is always accepted (V2 § 8).
+    record. If the Relay refuses a commit with a definite `507` (§ 8.5), the
+    projector never completes the run with the new result, and it does not
+    leave the run open either: while its `usage-summary` head is `complete:
+    false`, none of its claims, subject revisions or handoff records written
+    later become visible, other Macs see an incomplete head (A3), and a
+    revocation in that window would make every control record it owns
+    unavailable (A6). When acknowledged commits of the run left the head
+    `complete: false`, it closes the run at once with one `complete: true`
+    commit that only deletes: the day and state records this run newly added,
+    and nothing else. A commit that only deletes never grows stored bytes and
+    is always accepted (V2 § 8). If the run had only added records, the old
+    result is whole again and stays valid. If it had also replaced or deleted
+    records, those changes stay, the old manifest's `summary_digest` no longer
+    matches the visible set and A8 fails closed: readers that accepted the
+    previous result keep it, marked stale; new devices wait. The Mac reports
+    "Shared statistics could not be saved: shared storage is full" (on this
+    Mac only, § 7.4), writes no further result until space is available, and
+    then republishes from the acknowledged state. Control records written
+    while the result is refused go in their own `complete: true` commits and
+    are tiny; if one is refused too, the user action that wanted it reports
+    the same message. Deleting a deposed result (A10) is likewise always
+    accepted.
 
 The reference reconciler (§ 12.1) implements steps 2–13 independently.
 
@@ -1314,7 +1455,11 @@ Switch-over:
    group result "Awaiting republication after sharing was turned off" instead
    of showing the old Linux numbers as current. It cannot fix the group total
    by subtracting the device view, because the two are deduplicated
-   differently.
+   differently. The reverse after a restore (§ 8.8): when the selected
+   revision has `sharing: true` but the accepted state record says
+   `withdrawn`, the subject shows "Importing history" and the group result
+   "Awaiting republication after sharing was turned on" until a manifest
+   carries the subject again.
 
 ### 7.2 iPhone
 
@@ -1355,23 +1500,28 @@ that sum to 100 %.
 | Before adoption, a v1 machine bound to a writer | Today's figures, which hold that machine's usage only before H: the v1 copy is cut at H (§ 9.5) and the writer is not yet counted (§ 1.1). The machine shows "Moved to v2: usage from <H> appears with shared statistics" | Today's figures (no Linux history before adoption) |
 | Accepted, current | Unified figures, "Updated <time>" | Same |
 | Catching up | Unified figures, "Updated <time>", "Catching up with newer device data" | Same |
-| Stale | Last accepted figures, "Not updated since <time>" and why: statistics Mac offline, revoked, storage full, group too large, waiting for inputs, or newer format | Same text; takeover only on a Mac |
-| History importing | The subject shows "Importing history through <forwarded_through>"; its unknown days are partial | Same, from the state record |
-| History gap | `partial` days marked; the subject shows "History incomplete" with the gap ranges | Same, from the state record |
-| History unknown | The subject shows "History not available yet" with the reason (first import not started, importer revoked, coverage missing); no day is marked because the range is unknown, and its figures are never presented as complete | Same |
+| Stale | Last accepted figures, "Not updated since <time>" and why, from what this device can read: statistics Mac offline or revoked (roster and device state), a newer manifest rejected (A7, A8: waiting for inputs, or newer format). Only on the statistics Mac itself also "storage full" or "group too large", which no record carries | Same text, without the two reasons only the statistics Mac knows; takeover only on a Mac |
+| History importing | The subject shows "Importing history through <forwarded_through>"; its unknown days are partial. With `history_reason` `storage_limit`: "History sharing paused: shared storage is full" | Same, from the state record |
+| History gap | `partial` days marked; the subject shows "History incomplete" with the gap ranges and the reason (`importer_revoked`, `v1_stuck`, `out_of_bounds`) | Same, from the state record |
+| Earlier history missing | `earlier_missing`: "History before <first import> is not held by the importing Mac"; no day is marked | Same, from the state record |
+| History unknown | The subject shows "History not available yet" with `history_reason`: first import not started (`not_started`), coverage missing (`coverage_missing`), importing Mac removed mid-update (`importer_unavailable`), or sharing record lost with a removed Mac (`subject_unavailable`); no day is marked because the range is unknown, and its figures are never presented as complete. The group total is labelled "Does not include all history of <name>" while any subject is in this state | Same, from the state records |
 | History check failed | The subject shows "History could not be verified"; last trusted history kept, days after it partial | Same |
 | Awaiting republication | § 7.1 item 6 | Same |
 | Waiting to be linked | The writer's usage is held; the subject shows "<writer> says it replaced <machine> from <H>: confirm on the statistics Mac"; on that Mac, Confirm and Reject | "Link waiting: confirm on a Mac" |
 | Move conflict | The subject shows the competing writers or hours and, on the statistics Mac, a Resolve action | "Move conflict: resolve on a Mac" |
 | Needs recovery | A new writer names a machine whose bound writer was revoked; its usage is held (§ 9.4) | Subject marked |
-| Group too large | "Group too large for shared statistics" on the projector; last accepted figures marked stale (§ 4.4) | Stale, as above |
+| Group too large | "Group too large for shared statistics" on the projector, and on any new client that runs the size check before an action (§ 4.4); elsewhere the last accepted figures go stale or show the catching-up hint | Catching-up hint or stale, as above |
 | Authority conflict | Banner with the competing Macs and a Resolve action (a takeover from the chosen Mac) | "Statistics conflict: resolve on a Mac" |
 
 ### 7.4 Freshness
 
 A result is stale when the authority is revoked or not `current` (V2 § 9),
-when the reader has rejected a newer manifest (A7, A8), or when the projector
-reports storage full or group too large. Catching up is a separate hint: for
+or when the reader has rejected a newer manifest (A7, A8). On the projector
+Mac itself it is also stale when that Mac reports storage full or group too
+large; no record carries those two conditions (the projector cannot publish
+while they hold), so other devices see only their effect: the authority stays
+`current` while its inputs move ahead, which the catching-up hint below
+reports. Catching up is a separate hint: for
 an input owner, a timer starts when the reader first verifies a `usage` head
 newer than the one the accepted manifest names, and runs only while the reader
 is connected. The hint shows once any timer passes 1,200 seconds (twice the
@@ -1420,7 +1570,12 @@ early return (`:133`) gain:
 - whether a backfill or catch-up is unfinished (coverage `backfilling` or
   `catching_up`, non-empty `pending`, or unconfirmed journal rows, § 8.4);
 - the storage recovery state (forwarding paused by `507`, and whether the
-  user asked to resume, § 8.5).
+  user asked to resume, § 8.5);
+- the next due time: the earliest `t` among ledger facts of a shared
+  producer that are not due yet (§ 8.3). It is not compared for equality like
+  the other terms; a run whose `now` has reached it never returns early, so a
+  fact dated ahead of the forwarder's clock is forwarded on the first run
+  after it becomes due, even when nothing else changed.
 
 An importer with no local usage of its own therefore still publishes when
 Linux data arrives.
@@ -1437,8 +1592,12 @@ request id, and putting it there would break V2 § 12's identity rule.
 
 A fact is due once its `t` is not after the forwarder's clock, the rule the
 ledger's own totals use (`RemoteUsageLedger.swift:552`); a fact in the future
-waits as a dirty hour until it is due. Every due ledger fact is either
-eligible (inside the forwarding bounds, § 4.8) or `out_of_bounds`.
+waits as a dirty hour until it is due, and the wake-up's next due time (§ 8.1)
+brings the publisher back for it. Coverage may say `complete` while such a
+fact waits, because `complete` is defined over due facts; keeping it
+`catching_up` instead would hold a producer with one skewed timestamp years
+ahead in `catching_up`, and its days partial, for years. Every due ledger fact
+is either eligible (inside the forwarding bounds, § 4.8) or `out_of_bounds`.
 
 - The forwarder rebuilds the whole part set of a `(via, tool, hour)` from the
   ledger whenever anything in that hour changes, so parts are idempotent by
@@ -1519,15 +1678,33 @@ forwarding:
    split across commits (§ 8.4) was left unfinished, the replanned commit
    also deletes that hour's new parts; a deletion never grows stored bytes
    and is always accepted (V2 § 8).
-2. Pauses forwarding and tries one small commit that moves the coverage
-   record to `gap` with an open-ended `storage_limit` gap from
-   `forwarded_through`. That commit can be refused too: then the pause and
-   the reason are kept locally only, the Mac reports "History sharing paused:
-   shared storage is full", and the projector keeps treating the subject by
-   its last visible coverage (whose state is then not `complete` for the
-   newer data, so the unknown days stay partial).
+2. Pauses forwarding and tries one small commit that marks the pause in the
+   coverage record. The state stays what the pass is: `backfilling` stays
+   `backfilling`, `catching_up` stays `catching_up`, and a `complete` record
+   becomes `catching_up` with its unforwarded hours below
+   `forwarded_through` in `pending` (later hours are partial by the
+   `catching_up` rule from `forwarded_through` on);
+   `snapshot_sequence`, `forwarded_through`, `imported_through` and the fact
+   fields are unchanged, and an open-ended `storage_limit` gap is added from
+   the earliest hour not yet forwarded. The pause is never written as
+   `gap`, which means the pass finished (§ 8.7); readers see "importing,
+   paused" (`history_reason` `storage_limit`, § 4.11), and the unknown days
+   stay partial by the `backfilling` or `catching_up` rule. That commit can
+   be refused too: then the pause and the reason are kept locally only, the
+   Mac reports "History sharing paused: shared storage is full", and the
+   projector keeps treating the subject by its last visible coverage (whose
+   state is then not `complete` for the newer data, so the unknown days stay
+   partial).
 3. Resumes only on a user action after space is available (deleting old
-   results or other data, or a larger limit).
+   results or other data, or a larger limit). Resuming continues the same
+   pass: the state, `snapshot_sequence` and `forwarded_through` are those of
+   the paused record, and the `storage_limit` gap is removed in the first
+   accepted forwarding commit. Nothing accumulated during the pause is lost:
+   the journal rows of the dropped commit never got a receipt, so § 8.4
+   step 2 already made their hours dirty; ledger changes during the pause
+   raised the ledger revision and dirtied their hours; `imported_through`
+   did not advance, because no import after it was forwarded; and `pending`
+   is recomputed from the dirty hours with that first commit.
 
 If the importer's own records are refused too, the publisher's existing retry
 applies (`retryAt`, `SyncUsagePublisher.swift:133`); forwarding stays paused.
@@ -1566,22 +1743,36 @@ loss.
 | State | Meaning |
 | --- | --- |
 | no record | Sharing not enabled, or enabled but the first commit has not arrived |
-| `backfilling` | First pass running; every visible batch is whole, days from `forwarded_through` on are unknown |
-| `catching_up` | First pass done; imports after `snapshot_sequence` or corrections (`pending`) being forwarded |
+| `backfilling` | First pass running (or paused, with an open `storage_limit` gap); every visible batch is whole, days from `forwarded_through` on are unknown |
+| `catching_up` | First pass done; imports after `snapshot_sequence` or corrections (`pending`) being forwarded, possibly paused as above |
 | `complete` | Every due fact in the ledger through `imported_through` is forwarded or excluded, and `pending` is empty |
-| `gap` | Complete as far as the ledger goes, with known missing ranges in `gaps`: the ledger starts after sequence 1, facts out of bounds, the probe reported v1 `stuck`, or forwarding paused at the storage limit |
+| `gap` | The pass finished; complete as far as the ledger goes, with known missing ranges in `gaps`: the ledger starts after sequence 1, facts out of bounds, or the probe reported v1 `stuck`. A storage pause never produces this state (§ 8.5) |
 | `withdrawn` | The importer withdrew sharing; facts are deleted |
 
 The projector derives each legacy subject's history state (§ 4.11) from the
 selected importer's trusted coverage (§ 6 step 1):
 
-- History unknown: sharing is on, but the importer has no visible coverage
-  record for the producer (the first commit has not arrived, the importer
-  cleared its whole `usage` collection with `disable()`,
-  `SyncUsagePublisher.swift:101–112`, or the importer is unavailable, A6), or
-  the coverage has both `first_t` and `forwarded_through` `null`. Its figures
+- History unknown, with `history_reason` (§ 4.11), first that applies:
+  - `importer_unavailable`: the selected revision's importer is unavailable
+    in `usage` (A6), so none of its coverage or facts can be read;
+  - `subject_unavailable`: a readable coverage record names a subject that
+    has no selected revision because the coverage owner is unavailable in
+    `usage-summary` (§ 6 step 2, A6);
+  - `coverage_missing`: sharing is on but the importer has no visible
+    coverage record for the producer (it cleared its whole `usage`
+    collection with `disable()`, `SyncUsagePublisher.swift:101–112`), or its
+    coverage does not verify and the projector holds no trusted set for it
+    (§ 6 step 1);
+  - `not_started`: the first forwarding commit has not arrived, the coverage
+    is `backfilling` with both `first_t` and `forwarded_through` `null`, or
+    coverage is visible but revision 1 not yet (§ 6 step 2).
+
+  The both-`null` test applies only while the state is `backfilling`: a
+  finished pass always has a `forwarded_through` (§ 4.9), even for a producer
+  whose ledger held no due fact or only `out_of_bounds` facts. Its figures
   are never presented as complete or as zero; no day is marked, because the
-  unknown range is not known.
+  unknown range is not known, and the group total is labelled as missing
+  that history (§ 7.3).
 - Importing (`backfilling`): every day, in the subject's `time_zone`, from the
   day containing `forwarded_through` through the projector's current day is
   partial.
@@ -1590,12 +1781,15 @@ selected importer's trusted coverage (§ 6 step 1):
 - Gap: every day a gap range `[from, to)` with both ends known touches is
   partial. An open-ended gap (`to` null) runs through the projector's current
   day. A gap with `from` null (`before_first_sequence`) marks no day; it is
-  shown on the subject only, because its start is unknown.
+  shown on the subject only, because its start is unknown, through the state
+  record's `earlier_missing` (§ 4.11), whatever the subject's `history`.
 - Importer revoked: a coverage record whose owner is revoked (with a complete
   `last`) while its state is `backfilling` or `catching_up` is treated as
-  `gap` from `forwarded_through` (reason `importer_revoked`, derived by
-  readers, not written), because nothing will ever advance it. Changing the
-  importer to clear it is P2 work.
+  `gap` from `forwarded_through` (reason `importer_revoked`, derived from the
+  roster and written only in the state record's `history_reason`, never in
+  the coverage), because nothing will ever advance it. An importer revoked
+  with a `complete: false` `last` is unavailable instead: history unknown
+  (`importer_unavailable`). Changing the importer to clear it is P2 work.
 - Check failed: § 6 step 1.
 
 V1 promises only that forwarded history equals what the importer's ledger
@@ -1621,7 +1815,13 @@ tombstones when it sees the revision and sets its coverage to `withdrawn`;
 another Mac cannot delete them for it. A bound writer's v2 usage is not
 withdrawn (§ 6 step 11). Copies a device already stored cannot be recalled
 from that device, and old clients keep what they cached. Only the importer can
-restore sharing, by a revision whose parent is the withdrawal.
+restore sharing, by a revision whose parent is the withdrawal. A restore
+starts a fresh backfill: the importer moves its coverage from `withdrawn` to
+`backfilling` with a new `snapshot_sequence` (the ledger's `last_sequence` at
+the restore), `forwarded_through` `null`, no facts, and forwards the history
+again from the start in hour order (§ 8.3, § 8.4). Readers show the subject
+as importing and the group result as awaiting republication until a manifest
+carries the subject again (§ 7.1 item 6).
 
 ### 8.9 Retention
 
@@ -1634,10 +1834,12 @@ than 400 days at the first backfill is forwarded like any other, so a
 long-running probe's history does not start partially expired.
 
 Writer events and cross-device duplicate evidence do expire at 400 days in
-the index (§ 1.7). V1 promises a rolling 400 days of request detail; older
-days keep the values the projector already published, carried forward and
-marked `archived_day` (§ 6 step 12), and days a projector cannot carry
-forward are marked partial. Complete sealing of history is later work.
+the index (§ 1.7). V1 promises a rolling 400 days of request detail. The
+projector freezes a day's expiring part two days before any of that day's
+detail can expire, and on the projector Mac the index keeps detail until the
+projector has frozen it (§ 6 step 12); older days then keep the frozen
+values, marked `archived_day`, and days a projector cannot carry forward are
+marked partial. Complete sealing of history is later work.
 
 ## 9. Handoff contract
 
@@ -1662,8 +1864,9 @@ conflict. A `via` is in conflict when one of its pairs is, or when more than
 one writer has an effective `bind` for it.
 
 Each valid marker (writer `w`, `via` `v`, hour `h`) is then classified; the
-same rules run on the projector, in the Mac index and in the reference
-reconciler, from the same records, so the result does not depend on arrival
+same rules run on the projector, in the Mac index, for custom selections and
+in the reference reconciler, from the same records and, for a conflicted
+`via`, the same applied set (§ 9.3), so the result does not depend on arrival
 order:
 
 | Case | `link` state | What counts |
@@ -1676,6 +1879,24 @@ order:
 | The bound writer of `v` is revoked and `w` is a different writer naming `v` | `needs_recovery` | `w` is held (§ 9.4) |
 | `v` in conflict | `conflict` | § 9.3 |
 
+Records lost with an unavailable owner (A6). Handoff records live in the
+projector's `usage-summary`, and a legacy subject's revision 1 in the
+importer's; a projector-importer revoked mid-publication takes both. The
+table above then never falls back silently:
+
+- Handoff records gone, legacy subject still selected (a different importer):
+  the writer is `waiting`, so it is held and its days are partial; it does
+  not become `own`. When the checkpoint of a takeover (§ 4.10) names handoff
+  digests that no longer resolve to a readable record, the statistics Mac
+  shows "A confirmed link was lost with a removed Mac: confirm again" for
+  that writer. Confirming writes a new `decision` 1 record with H = `h`,
+  the same hour, because the marker is unchanged.
+- Legacy subject gone too (`subject_unavailable`, § 8.7): its legacy facts
+  are not counted at all (§ 6 step 2), so counting the writer as `own` from
+  `h` cannot count any hour twice, and holding it would hide v2 usage that is
+  fully verifiable. The writer is `own`; the subject's state says history
+  unknown, and the group total is labelled as missing that history (§ 7.3).
+
 Decisions. In V1 every binding is confirmed by the user, because no writer
 has pairing-time approval until P2. The projector writes a `bind` or `reject`
 record with `decision` 1 only when the user confirms or rejects the link on
@@ -1685,9 +1906,28 @@ names (the writer was `own` until then), the writer becomes `waiting` and the
 app asks for the decision at once: on the importer if it is the statistics
 Mac, otherwise on the statistics Mac. Once bound, the writer moves under the
 legacy subject with the same H, its marker hour, so nothing it counted from H
-is counted twice and nothing before H is taken from the legacy history. Its
-writer-subject record stays, unused; its later events are bucketed in the
-legacy subject's time zone.
+is counted twice and nothing before H is taken from the legacy history.
+
+Waiting retracts. While the writer is `waiting`, its usage, which the group
+total already counted under its writer subject, is held: it leaves the group
+total and the writer's device view until the user decides, and every day from
+`h` through the current day is published `partial` for the legacy subject and
+the group. The app says so when the user enables sharing ("<writer>'s usage
+from <h> is held until you confirm the link") rather than letting the total
+drop silently. Final days keep their frozen values (§ 6 step 12).
+
+Bucketing after binding. Every event of the writer from H on is bucketed in
+the legacy subject's `time_zone`, not only events after the binding: the
+binding time is not part of any record, so a rule based on it could not give
+the same labels on every projector. Its writer-subject record stays, unused.
+Days that are not final are recomputed under the legacy labels, so where the
+two zones differ, published day labels move. Final days (§ 6 step 12) are
+not recomputed: the group record keeps its frozen values and labels, the
+writer's own device records for final days stay as published, marked
+`archived_day` (the only device records of a subject outside the group
+scope), and the legacy subject's device records for those days do not gain
+them. After a withdrawal the writer keeps the legacy zone (§ 4.4,
+§ 6 step 11).
 
 The contract is the binding. No subject revision is written for it; the
 legacy subject's `writer` field stays `null` (§ 4.6). A fixed H is never
@@ -1702,14 +1942,31 @@ that later loses is still valid (§ 4.7), so a late branch that brings a
 different decision freezes the subject instead of silently replacing a fixed
 H.
 
-While `v` is in conflict, the projector keeps applying the decision it
-applied in its last published manifest, or, after a takeover, the one in its
-checkpoint's `handoffs`; with none, it applies none, counts `v`'s legacy facts
-for `t` before the earliest `hour` among the conflicting `bind` records and
-holds every writer involved. Every day from the earliest conflicting hour
-through the current day is partial for the subject and the group, and the
-subject shows "Move conflict" with the writers and hours involved. Nothing is
-deleted (§ 9.5), so the resolution loses no data.
+One rule decides a conflicted `via` everywhere: on the projector, in the Mac
+index, for custom selections and in the reference reconciler. It is a pure
+function of the records plus one explicit input, the applied set: the handoff
+records applied by a reference manifest. For the projector the reference is
+its own last published manifest, or after a takeover its checkpoint's
+`handoffs` (§ 4.10), or nothing. For a Mac reader, its index and its custom
+selections, it is the manifest this Mac accepted, whose applied set it
+recovers as the candidate set that reproduces that manifest's
+`handoff_digest` (as § 4.10 recovers a checkpoint's), or nothing before
+adoption. The rule, while `v` is in conflict:
+
+- if the applied set contains a still-valid record for `v` that is among the
+  conflicting ones, that record's decision is applied, unchanged;
+- otherwise no decision is applied: `v`'s legacy facts count for `t` before
+  the earliest `hour` among the conflicting `bind` records, and every writer
+  involved is held.
+
+Either way, every day from the earliest conflicting hour through the current
+day is partial for the subject and the group, and the subject shows "Move
+conflict" with the writers and hours involved. Two paths with the same
+records and the same applied set give the same result whatever the arrival
+order (§ 12.2); a Mac's custom view and the group record differ only when
+their applied sets differ, which happens only before that Mac accepts the
+manifest that applied the decision. Nothing is deleted (§ 9.5), so the
+resolution loses no data.
 
 The user resolves on the statistics Mac by choosing one decision; the
 projector writes it with `decision` one higher than the highest it holds for
@@ -1740,7 +1997,7 @@ probe's replay floor plus a check that the replayed range is covered.
 | Probe, v1 upload | Keeps uploading during grace, including late facts before H (P2 behaviour of the probe, already implemented) |
 | Importer, v1 import | Imports everything idempotently, unchanged |
 | Importer, forwarding | Forwards every eligible fact regardless of H. It never deletes forwarded facts because of a contract in V1, so a wrong or contested H loses nothing; the difference report counts facts at or after H as `after_handoff` (§ 8.6). Deleting them is P2 clean-up after end-to-end evidence |
-| Mac index | Applies § 9.2 from the records it holds: `via` records and legacy facts only `t < H` of an effective contract, a bound writer only `t ≥ start`, an `own` or `rejected` writer from its marker hour, `waiting`, `conflict` and `needs_recovery` writers held, and v1 unbounded where no contract applies. The result does not depend on arrival order. This replaces the `min()` at `SyncUsageIndex.swift:211` and adds the writer lower bound beside `eligible` (`:185–187`) |
+| Mac index | Applies § 9.2 from the records it holds: `via` records and legacy facts only `t < H` of an effective contract, a bound writer only `t ≥ start`, an `own` or `rejected` writer from its marker hour, `waiting` and `needs_recovery` writers held, a conflicted `via` by § 9.3's rule with this Mac's applied set, and v1 unbounded where no contract applies. The result does not depend on arrival order. This replaces the `min()` at `SyncUsageIndex.swift:211` and adds the writer lower bound beside `eligible` (`:185–187`) |
 | Mac old path | `costContribution` returns replacements from effective contracts on both branches, so `RemoteUsageLedger.costSnapshots` cuts at H (`:551–552`) before adoption too. Replacements are read from the index independently of cost authority. Writer events still reach no total on this path (§ 1.1), so before adoption a bound machine's usage from H is in no total; § 7.3 and § 10.2 state this, and the cut ships with the projector (§ 11.7), not before it |
 | Projector | Re-checks every bound in § 6 step 3 regardless of what publishers did |
 | Viewer | Applies nothing itself; it accepts only results whose manifest passes A8, and `handoff_digest` names the contracts applied |
@@ -1889,7 +2146,9 @@ the release in § 11.7 turns it on.
   malformed day failing closed), `pricing_digest` over a sample table, a
   manifest and a checkpoint at their bounds, subject revision selection
   (withdrawal wins, concurrent revision 1), handoff effective decision,
-  conflict and resolution.
+  conflict and resolution with and without an applied set, a `restart` claim
+  with and without a checkpoint, and a coverage-only subject
+  (`subject_unavailable`) in `scope_digest`.
 
 ### 11.2 Sync kernel (`Sources/VibeBarSyncKit`)
 
@@ -1935,9 +2194,13 @@ the release in § 11.7 turns it on.
    into a shared function returning `nil` when unpriced), per-axis winners and
    scope-parameterised deduction views, the Grok remainder with writer and
    legacy coverage, group and device output reusing `SyncCostAuthority` and
-   `SyncTokenAuthority`, final days and the frozen table, states, publisher
-   (with § 6 step 14's `507` rule), authority manager (claim, checkpoint,
-   takeover, cleanup), handoff decisions.
+   `SyncTokenAuthority`, final days and the frozen table (with the index's
+   retention deferral on the projector Mac), the trusted legacy sets
+   (`usage_legacy_trusted`), states with `history_reason` and
+   `earlier_missing`, publisher (with § 6 step 14's `507` closing commit),
+   authority manager (claim, restart, checkpoint, takeover, re-claim after an
+   orphaned parent, deposed clean-up in `complete: true` commits), handoff
+   decisions with the applied set of § 9.3.
 5. Forwarder inside `SyncUsagePublisher.publish`: the `Input` additions of
    § 8.1, the ledger revision counter, journal and recovery, parts, coverage
    with `pending`, the commit plan of § 8.4, the `507` replanning of § 8.5,
@@ -2019,29 +2282,31 @@ device cards on existing data) is the fallback; it needs a
 
 ### 12.1 Reference reconciler
 
-A deliberately naive implementation, in the Mac test target and behind a
-debug menu entry. It loads every input into memory and decides each event
-and fact on its own: per-axis winners by V2 § 12's ranking, coverage tests,
-the coverage check, handoff classification, exclusion classes, pricing,
-bucketing, account rules including the Grok remainder, final-day carry
-forward and states. Its inputs are the raw full `usage_cost_day`,
-`usage_token_day` and `usage_hour` records, writer `usage_hour`,
-`usage_legacy_hour`, `usage_legacy_coverage`, subject and handoff records, the
-group scope, the decisions the manifest applied, the frozen parts, `now` and a
-fixed price table. It may reuse wire DTOs, day formatting and the per-model
-price functions (themselves checked against hand-computed amounts); it must
-not reuse the index's winner columns, the `usage_*_adjusted` views,
+A deliberately naive implementation, in the Mac test target and behind a debug
+menu entry. It loads every input into memory and decides each event and fact
+on its own: per-axis winners by V2 § 12's ranking, coverage tests, the
+coverage check, handoff classification, exclusion classes, pricing, bucketing,
+account rules including the Grok remainder, final-day carry forward and
+states. Its inputs are the raw full `usage_cost_day`, `usage_token_day` and
+`usage_hour` records, writer `usage_hour`, `usage_legacy_hour`,
+`usage_legacy_coverage`, subject and handoff records, the group scope, the
+applied set of previously applied handoff decisions (§ 9.3), the frozen parts
+(§ 6 step 12), the trusted legacy sets (`usage_legacy_trusted`, § 6 step 1),
+`now` and a fixed price table. It may reuse wire DTOs, day formatting and the
+per-model price functions (themselves checked against hand-computed amounts);
+it must not reuse the index's winner columns, the `usage_*_adjusted` views,
 `SyncCostAuthority.table` or the projector's aggregation. It compares its
-expected group, device and state records with the published ones per day,
-tool and model, in integer micros and tokens. The debug entry asks for a
-closed day window on large groups and reports how many records it loaded.
+expected group, device and state records with the published ones per day, tool
+and model, in integer micros and tokens. The debug entry asks for a closed day
+window on large groups and reports how many records it loaded.
 
 ### 12.2 Fixtures
 
 Each fixture is a fixed set of synthetic records with a hand-written expected
 result. Each runs with arrival order, commit splitting and page boundaries
-shuffled; for the same final roster, inputs, claim chain, decisions, `now`
-and rules, the published result must be identical.
+shuffled; for the same final roster, inputs, claim chain, decisions,
+previously applied decisions (the applied set, § 9.3), frozen parts, trusted
+legacy sets, `now` and rules, the published result must be identical.
 
 | Fixture | Expectation |
 | --- | --- |
@@ -2095,12 +2360,23 @@ and rules, the published result must be identical.
 | One malformed `usage_legacy_hour` in a head | That record ignored; the rest of the head visible; stream `current`; coverage check fails for that subject |
 | One malformed `usage_summary_day` in a head | Stream `current`; the manifest fails A8 (counts or digest differ) and the previous result stays on screen, stale |
 | Backfill half done | Each batch visible as it lands; the importer's own usage keeps updating; days from `forwarded_through` to today `partial` |
-| Sharing on, coverage not yet visible (or both times `null`) | History unknown; no figure presented as complete or zero |
+| Sharing on, coverage not yet visible (or both times `null` while `backfilling`) | History unknown (`not_started`); no figure presented as complete or zero; group total labelled |
 | A correction to an old hour during catch-up | `pending` covers it; those days partial until forwarded |
 | An active device resets its `usage` collection to zero records | It stays in `inputs` |
 | A revoked device with no contribution | Left out of `inputs`; accepted by A7 |
-| A day becomes final | Its record keeps the same values and gains `archived_day` |
-| Takeover after some days became final | Seeded from the predecessor's verified records; where not possible, those days partial, never shrunk |
+| A day becomes final | Frozen while all its detail is in the index (R two days before the label's earliest instant); its record keeps the same values and gains `archived_day`; the index then expires its detail and nothing changes |
+| A day label whose detail the projector Mac's index would expire before the projector ran (Mac off for a week) | The index keeps the detail until the label is frozen; publisher-deleted parts make the projector freeze its last stored part, or mark the day partial if it has none |
+| Takeover after some days became final | Seeded from this Mac's own accepted copy when it matches the checkpoint's `predecessor_manifest`, else from the predecessor's verified records; where neither works, those days partial, never shrunk |
+| A writer `own` with events, then sharing enabled for its producer | Writer `waiting`: its usage leaves the group total, days from `h` partial; after confirmation counted again under the legacy subject with the same H |
+| Same, writer subject and legacy subject in different time zones, one of the writer's days already final | Non-final days relabelled in the legacy zone; the final day keeps its frozen group values and labels, and the writer's archived device record stays |
+| Legacy subject withdrawn after a contract, the writer having earlier had its own zone | Writer counted under its UUID, bucketed and listed in `time_zones` with the legacy zone; final days' writer part carried over to its device record |
+| Restore after a withdrawal | Coverage `backfilling` with a new `snapshot_sequence`; readers show importing and awaiting republication until the next manifest carries the subject |
+| A producer whose ledger holds no due facts, or only `out_of_bounds` ones | Backfill finishes with `forwarded_through` set; history `complete` or `gap`, never unknown |
+| A ledger fact dated two hours ahead of the forwarder's clock, nothing else changing | Forwarded on the first publisher run after it becomes due |
+| A forwarding `507` during backfill, then resume | Coverage stays `backfilling` with a `storage_limit` gap (`history_reason` `storage_limit`), never `gap`; after resume the same `snapshot_sequence` and `forwarded_through`, the gap removed in the first accepted commit, no fact skipped |
+| Projector-importer revoked with a `complete: false` `usage-summary` `last` and a complete `usage` `last` | Coverage readable, revision 1 absent: subject in scope as history unknown (`subject_unavailable`), state record written, group total labelled; the bound writer `own` |
+| Projector (not the importer) revoked mid-publication after confirming a link | Legacy subject still selected; the writer `waiting`, not `own`; the new statistics Mac offers to confirm again with the same H |
+| A conflicted `via` with an applied set naming one of the conflicting records, versus an empty applied set | With it: that decision applied; without: legacy facts before the earliest conflicting hour, writers held; identical on projector, Mac index and reconciler for the same applied set |
 
 ### 12.3 Fault injection
 
@@ -2121,6 +2397,26 @@ and rules, the published result must be identical.
   earlier term's inputs.
 - A cold-start Mac while another owner's `usage-summary` head is
   `complete: false`: it waits and writes no epoch 1.
+- The only claimant is revoked mid-publication: a Mac that accepted its
+  result offers a `restart` with a checkpoint, and a new iPhone rejects a
+  restart result behind that checkpoint; a Mac that accepted nothing still
+  asks for confirmation before its `restart`.
+- A successor claims while the projector is mid-publication, then the
+  projector is revoked: the successor's claim is an orphan, it offers to
+  claim again from the new tip, and cold devices wait meanwhile.
+- A deposed Mac sees a successor claim and deletes its `manifest` at once;
+  the successor then becomes unavailable: a new iPhone waits instead of
+  accepting the deposed result. A deposed Mac revoked mid-way through
+  deleting its old result keeps its claims readable (every clean-up commit
+  is `complete: true`).
+- A projector `507` after earlier commits of the run were acknowledged: the
+  run is closed by a delete-only `complete: true` commit; readers keep the
+  last accepted result, stale if the old manifest no longer matches; a
+  revocation right after leaves its claims readable.
+- The derived index is deleted and rebuilt while a subject is
+  `check_failed`: the trusted set survives in `usage_legacy_trusted`, and the
+  result is unchanged; with the sync database reset too, history unknown
+  (`coverage_missing`) until a head verifies.
 - A takeover whose first manifest is behind the predecessor's inputs: every
   existing reader rejects it (A7) and a new iPhone joining after the takeover
   rejects it too (A8 checkpoint check).
@@ -2169,7 +2465,8 @@ Invariants asserted after each run:
 10. Claim, checkpoint and handoff records are never overwritten or deleted.
 11. Forwarded history is never deleted because of a handoff.
 12. For the same non-expiring inputs, a final day's record is the same on
-    every later date.
+    every later date, and its frozen expiring part was computed before any
+    of its detail expired (or is the last part stored before then).
 13. Old and new readers decide the same way about every revoked owner.
 
 ### 12.4 Mixed-version end-to-end run
@@ -2239,10 +2536,12 @@ Each was an open question; V1 implements the answer.
 ### 13.2 Still open
 
 1. **Control records in their own collection.** If recovering claims,
-   checkpoints and decisions from an unavailable projector proves too lossy
-   in practice, move them into a small separate collection so a
-   mid-publication revocation does not take them with the results. V1 keeps
-   one collection.
+   checkpoints, subject revisions and handoff decisions from an unavailable
+   projector or importer proves too lossy in practice (A3's restart, § 9.2's
+   re-confirmation, a `subject_unavailable` subject that waits for P2), move
+   them into a small separate collection so a mid-publication revocation does
+   not take them with the results. V1 keeps one collection, and closes every
+   open run promptly (§ 6 step 14, A10) to keep that window short.
 2. **Revoked inputs past the cap.** Whether to compress revoked devices'
    contributions so the lifetime cap of 96 contributing devices (§ 4.4) can be
    lifted, and in which phase.
