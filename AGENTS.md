@@ -2439,7 +2439,7 @@ one axis and stays on it; never mix levels of the two in one list.
 
 **Quota axis** — what an account is billed against. L1 company → L2
 SubProvider → L3 quota / model group. Source of truth:
-`Sources/VibeBarCore/Models/ProviderHierarchy.swift` plus
+`Sources/VibeBarSyncKit/ProviderHierarchy.swift` plus
 `ToolType.hierarchy` / `ToolType.quotaSubProviderName`.
 
 | L1 company | L2 SubProvider        | L3 quota / model groups                  |
