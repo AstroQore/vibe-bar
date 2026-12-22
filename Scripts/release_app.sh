@@ -135,6 +135,16 @@ if [[ ! -f "$CORE_BUNDLE/pricing.json" && ! -f "$CORE_BUNDLE/Contents/Resources/
     exit 1
 fi
 
+echo "==> verifying bundled app icon"
+# build_app.sh compiles Resources/AppIcon.icon with actool; a release without
+# the compiled catalog would fall back to the flat .icns in every appearance.
+if [[ ! -s "$APP_DIR/Contents/Resources/Assets.car" \
+    || ! -s "$APP_DIR/Contents/Resources/AppIcon.icns" ]] \
+    || [[ "$(plutil -extract CFBundleIconName raw -o - "$APP_DIR/Contents/Info.plist" 2>/dev/null)" != "AppIcon" ]]; then
+    echo "Refusing to release an app without its compiled icon (Assets.car, AppIcon.icns, CFBundleIconName)." >&2
+    exit 1
+fi
+
 echo "==> verifying bundle signature"
 codesign --verify --deep --strict "$APP_DIR"
 ENTITLEMENTS="$(codesign -d --entitlements - "$APP_DIR" 2>&1)"

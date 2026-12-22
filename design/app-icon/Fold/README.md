@@ -4,6 +4,4 @@
 
 [Icon Composer 源包](Fold.icon/) · [前景 SVG](Fold.icon/Assets/) · [背景](background.svg) · [菜单 16](Menu16Template.svg) · [菜单 18](Menu18Template.svg)
 
-![默认](128.png) ![32](32.png) ![16](16.png)
-
-[默认](Default.png) · [深色](Dark.png) · [透明浅色](ClearLight.png) · [着色深色](TintedDark.png) · [iOS](iOS.png)
+外观样张见上级目录的 [总览](../overview.png)。各尺寸与外观的 PNG 不入库，需要时运行上级目录的 build.py 重新导出。

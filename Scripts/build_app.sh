@@ -128,9 +128,77 @@ cp "$ROOT/THIRD_PARTY_NOTICES.md" \
     "$APP_DIR/Contents/Resources/THIRD_PARTY_NOTICES.md"
 cp -R "$ROOT/Resources/ThirdPartyLicenses" \
     "$APP_DIR/Contents/Resources/ThirdPartyLicenses"
-if [[ -f "$ROOT/Resources/AppIcon.icns" ]]; then
-    cp "$ROOT/Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
+
+# The app icon. `Resources/AppIcon.icon` is the Icon Composer package — the
+# layered Liquid Glass source macOS 26 renders in every appearance (default,
+# dark, clear, tinted). A bundle built without an Xcode project has to compile
+# it itself: `actool` turns it into `Assets.car`, and the partial Info.plist it
+# emits names the icon (`CFBundleIconName`) so the system looks there first.
+# Copying the package into the bundle would do nothing.
+#
+# `Resources/AppIcon.icns` is the flat fallback, rendered from the same
+# package by `Scripts/render_app_icon.sh`, for anything that still resolves
+# `CFBundleIconFile`. actool writes its own reduced `.icns` (two sizes for a
+# 26.0 target) into the compile directory; that directory is scratch, so the
+# committed full-size fallback is the one that ships and nothing is copied
+# over `Assets.car` afterwards. A missing compiler or an empty result fails
+# the build: shipping a bundle with no icon is worse than not shipping.
+echo "==> compiling app icon"
+ICON_SOURCE="$ROOT/Resources/AppIcon.icon"
+ICON_FALLBACK="$ROOT/Resources/AppIcon.icns"
+MIN_SYSTEM_VERSION="$(plutil -extract LSMinimumSystemVersion raw -o - "$APP_DIR/Contents/Info.plist")"
+if [[ ! -f "$ICON_SOURCE/icon.json" ]]; then
+    echo "Layered app icon not found at $ICON_SOURCE" >&2
+    exit 1
 fi
+if [[ ! -f "$ICON_FALLBACK" ]]; then
+    echo "Fallback app icon not found at $ICON_FALLBACK (run ./Scripts/render_app_icon.sh)." >&2
+    exit 1
+fi
+if ! ACTOOL="$(xcrun --find actool 2>/dev/null)" || [[ ! -x "$ACTOOL" ]]; then
+    echo "actool not found. The app icon is compiled with Xcode's actool;" >&2
+    echo "install Xcode 26 or newer and point xcode-select at it." >&2
+    exit 1
+fi
+icon_work="$(mktemp -d)"
+mkdir -p "$icon_work/compiled"
+if ! "$ACTOOL" "$ICON_SOURCE" \
+        --compile "$icon_work/compiled" \
+        --app-icon AppIcon \
+        --platform macosx \
+        --target-device mac \
+        --minimum-deployment-target "$MIN_SYSTEM_VERSION" \
+        --output-partial-info-plist "$icon_work/partial.plist" \
+        --output-format human-readable-text \
+        --errors --warnings > "$icon_work/actool.log" 2>&1; then
+    echo "actool failed to compile $ICON_SOURCE:" >&2
+    cat "$icon_work/actool.log" >&2
+    rm -rf "$icon_work"
+    exit 1
+fi
+if [[ ! -s "$icon_work/compiled/Assets.car" ]] ||
+   ! plutil -extract CFBundleIconName raw -o - "$icon_work/partial.plist" >/dev/null 2>&1; then
+    echo "actool produced no Assets.car or no CFBundleIconName:" >&2
+    cat "$icon_work/actool.log" >&2
+    rm -rf "$icon_work"
+    exit 1
+fi
+cp "$icon_work/compiled/Assets.car" "$APP_DIR/Contents/Resources/Assets.car"
+cp "$ICON_FALLBACK" "$APP_DIR/Contents/Resources/AppIcon.icns"
+# Merge every key actool emitted (CFBundleIconName, CFBundleIconFile) into the
+# bundle's Info.plist, replacing any value of the same name.
+python3 - "$APP_DIR/Contents/Info.plist" "$icon_work/partial.plist" <<'PYICON'
+import plistlib, sys
+info_path, partial_path = sys.argv[1], sys.argv[2]
+with open(info_path, "rb") as file:
+    info = plistlib.load(file)
+with open(partial_path, "rb") as file:
+    info.update(plistlib.load(file))
+with open(info_path, "wb") as file:
+    plistlib.dump(info, file)
+PYICON
+rm -rf "$icon_work"
+
 if [[ -d "$ROOT/Resources/ProviderIcons" ]]; then
     cp -R "$ROOT/Resources/ProviderIcons" "$APP_DIR/Contents/Resources/ProviderIcons"
 fi

@@ -115,12 +115,18 @@ What the script does (so you can recognize each phase in its output):
    location before falling back to `Bundle.module`.
 6. Copies and preserves SwiftPM's versioned
    `Sparkle.framework` symlinks under `Contents/Frameworks`.
-7. Copies `Resources/Info.plist` and `Resources/AppIcon.icns` into the
-   bundle.
-8. Writes `Contents/PkgInfo`.
-9. Signs Sparkle's helper components from the inside out, then signs the
+7. Copies `Resources/Info.plist` into the bundle.
+8. Compiles the layered app icon `Resources/AppIcon.icon` with
+   `xcrun actool` (`--app-icon AppIcon`, `--platform macosx`, the
+   bundle's `LSMinimumSystemVersion`) into `Contents/Resources/Assets.car`,
+   copies the flat fallback `Resources/AppIcon.icns` beside it, and merges
+   the keys actool emits (`CFBundleIconName`, `CFBundleIconFile`) into the
+   built `Info.plist`. A missing `actool` or an empty result fails the
+   build. See `docs/DESIGN.md` § 7.1.
+9. Writes `Contents/PkgInfo`.
+10. Signs Sparkle's helper components from the inside out, then signs the
    outer app with `Resources/VibeBar.entitlements`.
-10. Runs strict deep signature verification on the completed bundle.
+11. Runs strict deep signature verification on the completed bundle.
 
 The output bundle is `.build/Vibe Bar.app` (the bundle name has a literal
 space).

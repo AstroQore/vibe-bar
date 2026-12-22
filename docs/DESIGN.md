@@ -251,6 +251,43 @@ change and a hover cheap:
 - **Tooltips are opaque** (`UsageTooltip` → `workbenchOverlaySurface`), as
   § 2 asks of anything that sits over content.
 
+## 7.1 App icon and menu bar mark
+
+The mark is **Cadence**: five rounded bars of uneven height — two short
+outer bars, two long bars offset up and down, a short bar between them —
+on a low-saturation warm paper ground. It reads as session activity over
+time, and it is the same rhythm at every size.
+
+- **Sources.** The study and its alternatives live in
+  `design/app-icon/` (Cadence was chosen; Pace, Orbit and Fold stay as
+  studies). The shipped copy is `Resources/AppIcon.icon`, an Icon
+  Composer package: a solid extended-sRGB ground and three layer groups
+  (`Echo`, `Beat`, `Interval`) with individual lighting, specular and
+  light translucency, so macOS 26 renders the default, dark, clear and
+  tinted appearances itself. Never bake highlights or shadows into the
+  layer SVGs.
+- **How the icon is built.** `Scripts/build_app.sh` compiles the package
+  with `xcrun actool --app-icon AppIcon --platform macosx` and the
+  bundle's `LSMinimumSystemVersion` into `Contents/Resources/Assets.car`,
+  merges the keys actool emits (`CFBundleIconName`, `CFBundleIconFile`)
+  into the built `Info.plist`, and only then signs. It fails without
+  actool or without an `Assets.car`. `Resources/AppIcon.icns` (the flat
+  fallback for `CFBundleIconFile` lookups) and `Resources/AppIcon.png` (the
+  READMEs' image) are rendered from the same package by
+  `Scripts/render_app_icon.sh`; rerun it and commit all three together
+  whenever the package changes.
+- **Menu bar mark.** The app's own glyph — the default icon-only status
+  item, the composer's *App icon* block, and the Layout Studio preview of
+  both — is `VibeBarMenuGlyph` (Core) drawn by `ProviderBrandIcon` as
+  vector paths. Its numbers are `design/app-icon/Cadence/Menu16Template.svg`
+  and `Menu18Template.svg`; `VibeBarMenuGlyphTests` fails if they drift.
+  Every straight edge sits on a whole point, so the 16 pt drawing (the
+  status item) and the 18 pt drawing land on the pixel grid at 1x and 2x;
+  other sizes scale the nearer drawing. Untinted it is a template image,
+  so the menu bar paints it for light, dark and pressed states; inside a
+  composed strip it takes the strip's colour role like any other glyph.
+  Provider marks are separate and unchanged.
+
 ## 8. Review checklist
 
 - `grep -rln "glassEffect\|regularMaterial\|ultraThinMaterial" Sources/`
