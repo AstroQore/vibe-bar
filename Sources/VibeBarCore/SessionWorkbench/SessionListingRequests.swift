@@ -10,8 +10,11 @@ import Foundation
 /// and background agents write beside the main log while that log stays the
 /// same size, and the service judges whether their usage moved on
 /// (`SessionStructureService.listings`). A row whose agent usage is only
-/// partly folded in is forgotten once answered (`forget`), so the next pass
-/// asks for it again. What has not been answered yet — still queued, or in the batch
+/// partly folded in, or that its agents moved past, is forgotten once
+/// answered (`forget`), so the next pass asks for it again. Nothing about
+/// such a row changes in the list's own data while its agents write, so
+/// the pass is driven by a timer (`SessionListingRecheck`) that offers
+/// `recheckCandidates` to `enqueue`. What has not been answered yet — still queued, or in the batch
 /// being read — is forgotten by `cancel()`, so the list asks for it again
 /// when it next comes up; a batch taken off the queue and then cut short
 /// would otherwise count as asked for the rest of the process and its rows
@@ -90,8 +93,26 @@ public struct SessionListingRequests: Sendable {
         inFlight.removeAll()
     }
 
+    /// The rows the list's timer offers `enqueue` again although nothing
+    /// about them changed in the list: recently active Claude sessions
+    /// (`isRecentClaude` — their agents may have written; `enqueue` lets
+    /// one through once per `recentReaskInterval`), and rows whose last
+    /// answer was a lower bound (`SessionStructureListing.isIncomplete`).
+    /// A filter over what the list already holds: no file is read.
+    public static func recheckCandidates(
+        _ summaries: [SessionSummary],
+        listings: [String: SessionStructureListing],
+        now: Date = Date()
+    ) -> [SessionSummary] {
+        summaries.filter { summary in
+            guard SessionStructureService.supports(summary.provider) else { return false }
+            return isRecentClaude(summary, now: now) || listings[summary.sourcePath]?.isIncomplete == true
+        }
+    }
+
     /// Ask about these again next time: they were answered with a partial
-    /// result (`SessionStructureListing.isIncomplete`).
+    /// result, or one the agents moved past
+    /// (`SessionStructureListing.wantsRefresh`).
     public mutating func forget(_ paths: [String]) {
         for path in paths {
             requested.removeValue(forKey: path)
@@ -105,5 +126,48 @@ public struct SessionListingRequests: Sendable {
         forget((queue + inFlight).map(\.sourcePath))
         queue.removeAll()
         inFlight.removeAll()
+    }
+}
+
+/// The Sessions list's periodic re-ask (`SessionListingRequests`): while
+/// the page is shown, every `interval` it offers the rows
+/// `candidates` names to `enqueue` — the existing request queue, which
+/// decides what is actually asked. A tick with no candidates does nothing
+/// else; the tick itself reads no file and redraws nothing (the service
+/// does the reading off the main actor, and only rows whose answer changed
+/// are updated). `stop()` cancels it; `start` again resumes it.
+@MainActor
+public final class SessionListingRecheck {
+    /// The cadence: the same as `SessionListingRequests.recentReaskInterval`,
+    /// the most often a recent Claude row is let through again.
+    public nonisolated static let defaultInterval: Duration = .seconds(SessionListingRequests.recentReaskInterval)
+
+    private var task: Task<Void, Never>?
+
+    public init() {}
+
+    public var isRunning: Bool { task != nil }
+
+    /// Start ticking (a no-op while already running).
+    public func start(
+        every interval: Duration = SessionListingRecheck.defaultInterval,
+        candidates: @escaping @MainActor () -> [SessionSummary],
+        enqueue: @escaping @MainActor ([SessionSummary]) -> Void
+    ) {
+        guard task == nil else { return }
+        task = Task { @MainActor in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: interval)
+                guard !Task.isCancelled else { return }
+                let due = candidates()
+                guard !due.isEmpty else { continue }
+                enqueue(due)
+            }
+        }
+    }
+
+    public func stop() {
+        task?.cancel()
+        task = nil
     }
 }

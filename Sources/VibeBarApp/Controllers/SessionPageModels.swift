@@ -523,6 +523,12 @@ final class SessionListModel {
     @ObservationIgnored private var rebuildTask: Task<Void, Never>?
     @ObservationIgnored private var coalesceTask: Task<Void, Never>?
     @ObservationIgnored private var parentByID: [String: SessionSummary] = [:]
+    /// Re-asks about rows whose numbers can move while nothing in the list
+    /// does — recent Claude sessions whose agents keep writing, partial
+    /// folds — every minute while the page is shown.
+    @ObservationIgnored private let recheck = SessionListingRecheck()
+    /// `stop()` was called and `resume()` has not been since.
+    @ObservationIgnored private var isStopped = false
 
     /// Rows looked up in the sidecar per query, and rows parsed per refresh.
     private static let lookupBatch = 200
@@ -537,6 +543,7 @@ final class SessionListModel {
         rebuild()
         // A row from another device has no file here to read stats from.
         enqueue(rows.filter { !$0.isRemote }.map(\.summary), atFront: true)
+        startRecheck()
     }
 
     func setGrouped(_ grouped: Bool) {
@@ -552,6 +559,8 @@ final class SessionListModel {
     }
 
     func stop() {
+        isStopped = true
+        recheck.stop()
         worker?.cancel()
         worker = nil
         rebuildTask?.cancel()
@@ -563,9 +572,26 @@ final class SessionListModel {
     }
 
     func resume() {
+        isStopped = false
         guard !source.isEmpty else { return }
         rebuild()
         enqueue(source.filter { !$0.isRemote }.map(\.summary), atFront: true)
+        startRecheck()
+    }
+
+    /// The periodic re-ask (`SessionListingRecheck`): a filter over the rows
+    /// already held, handed to the request queue; the service judges each
+    /// row off the main actor and only changed answers redraw.
+    private func startRecheck() {
+        guard !isStopped, !recheck.isRunning else { return }
+        recheck.start(candidates: { [weak self] in
+            guard let self, !self.isStopped else { return [] }
+            let local = self.source.lazy.filter { !$0.isRemote }.map(\.summary)
+            let children = self.claudeChildren.values.joined()
+            return SessionListingRequests.recheckCandidates(Array(local) + children, listings: self.listings)
+        }, enqueue: { [weak self] due in
+            self?.enqueue(due, atFront: false)
+        })
     }
 
     func listing(for summary: SessionSummary) -> SessionStructureListing? {
@@ -637,8 +663,9 @@ final class SessionListModel {
             let cached = await structure.listings(for: batch)
             guard !Task.isCancelled else { return }
             merge(cached)
-            // A partly folded row is shown (a lower bound) and refreshed.
-            let misses = batch.filter { cached[$0.sourcePath]?.isIncomplete ?? true }
+            // A partly folded row, or one its agents moved past, is shown
+            // (what was last folded) and refreshed.
+            let misses = batch.filter { cached[$0.sourcePath]?.wantsRefresh ?? true }
             var start = 0
             while start < misses.count {
                 guard !Task.isCancelled else { return }
@@ -648,8 +675,9 @@ final class SessionListModel {
                 guard !Task.isCancelled else { return }
                 let answered = await structure.listings(for: chunk)
                 merge(answered)
-                // Still partial: the next pass asks again and folds in more.
-                requests.forget(answered.filter(\.value.isIncomplete).map(\.key))
+                // Still partial or behind: the next pass asks again and folds
+                // in more.
+                requests.forget(answered.filter(\.value.wantsRefresh).map(\.key))
                 // A fresher page asked for its rows first; serve it.
                 if let next = requests.queue.first, !batch.contains(where: { $0.sourcePath == next.sourcePath }) {
                     requests.requeue(Array(misses[start...]))
@@ -662,7 +690,12 @@ final class SessionListModel {
 
     private func merge(_ found: [String: SessionStructureListing]) {
         var changed = false
-        for (path, listing) in found where listings[path] != listing {
+        for (path, answer) in found {
+            // Whether to ask again is the worker's business; the row draws
+            // the same numbers either way.
+            var listing = answer
+            listing.needsRefresh = false
+            guard listings[path] != listing else { continue }
             listings[path] = listing
             changed = true
         }

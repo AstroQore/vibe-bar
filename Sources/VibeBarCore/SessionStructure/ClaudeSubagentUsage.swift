@@ -115,12 +115,10 @@ enum ClaudeSubagentUsage {
     /// `path` is a main log (nil folder for an agent transcript itself).
     static func files(parentLog path: String) -> (transcripts: [URL], modelCalls: URL?) {
         guard let directory = ClaudeSubagentFiles.directory(forParentLog: path) else { return ([], nil) }
+        // One set of rules for both: real directories level by level, no
+        // link followed, regular files only.
         let transcripts = ClaudeSubagentFiles.transcripts(in: directory).prefix(maxFiles).map(\.url)
-        let calls = directory
-            .appendingPathComponent("model-calls", isDirectory: true)
-            .appendingPathComponent("calls.jsonl.record")
-        let callsIsFile = (try? FileManager.default.attributesOfItem(atPath: calls.path))?[.type] as? FileAttributeType == .typeRegular
-        return (Array(transcripts), callsIsFile ? calls : nil)
+        return (Array(transcripts), ClaudeSubagentFiles.modelCallsRecord(in: directory))
     }
 
     static func part(_ stats: SessionStats) -> Part {

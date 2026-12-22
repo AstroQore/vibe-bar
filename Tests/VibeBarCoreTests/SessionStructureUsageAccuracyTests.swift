@@ -380,14 +380,16 @@ final class SessionStructureUsageAccuracyTests: XCTestCase {
             )
             stats = structure.stats
             passes += 1
-            if passes < 3 {
-                // One new transcript per pass: the rest wait, and say so.
+            if passes < 4 {
+                // One new transcript per pass, then the model-calls record
+                // on a pass of its own (it spends the same budget): the
+                // rest wait, and say so.
                 XCTAssertTrue(stats.isIncompleteSubagentFold, "pass \(passes)")
                 XCTAssertTrue(stats.hasUnpricedUsage, "pass \(passes)")
                 XCTAssertLessThan(try XCTUnwrap(stats.estimatedCostUSD), fullBill)
             }
         } while stats.isIncompleteSubagentFold && passes < 10
-        XCTAssertEqual(passes, 3)
+        XCTAssertEqual(passes, 4)
         XCTAssertFalse(stats.hasUnpricedUsage)
         XCTAssertEqual(try XCTUnwrap(stats.estimatedCostUSD), fullBill, accuracy: 1e-12)
         XCTAssertEqual(stats.subagentFoldSignature, ClaudeSubagentUsage.snapshot(parentLog: mainLog.path)?.signature)
@@ -438,7 +440,10 @@ final class SessionStructureUsageAccuracyTests: XCTestCase {
         XCTAssertEqual(SessionFileFingerprint.of(path: mainLog.path), mainBefore)
 
         let stale = await service.listings(for: [mainSummary])
-        XCTAssertNil(stale[mainLog.path], "a row the agents moved past is asked for again")
+        // A row the agents moved past still shows what was folded, and is
+        // asked for again.
+        XCTAssertEqual(stale[mainLog.path]?.needsRefresh, true)
+        XCTAssertEqual(try XCTUnwrap(stale[mainLog.path]?.stats.estimatedCostUSD), fullBill, accuracy: 1e-12)
         let report = await service.refresh(summaries: [mainSummary])
         XCTAssertEqual(report.parsed, 1)
         let updatedListings = await service.listings(for: [mainSummary])
@@ -468,5 +473,198 @@ final class SessionStructureUsageAccuracyTests: XCTestCase {
 
     func testParserVersionInvalidatesOlderRows() {
         XCTAssertGreaterThanOrEqual(SessionStructure.parserVersion, 11)
+    }
+}
+
+// MARK: - Review fixes
+
+extension SessionStructureUsageAccuracyTests {
+    // MARK: R2: a fold the agents moved past keeps answering
+
+    /// Agents keep writing between every refresh and the list's next look —
+    /// what an active Workflow session does. The row keeps its last folded
+    /// total each time (never vanishes), and settles on the exact total
+    /// once the agents stop.
+    func testListingKeepsTheLastTotalWhileAgentsWriteAndConverges() async throws {
+        try writeSessionWithAgents()
+        let service = SessionStructureService(store: makeStore())
+        var expected = fullBill
+        var lastShown = 0.0
+        for round in 0..<3 {
+            _ = await service.refresh(summaries: [mainSummary])
+            // An agent writes after the fold took its snapshot.
+            let run = subagentsDir.appendingPathComponent("workflows/wf_00000000-1\(round)0")
+            try writeAgent(run, id: "a00000000000001\(round)0", meta: ["agentType": "workflow-subagent"],
+                           second: 40 + round * 4, message: "msg_r\(round)",
+                           usage: oneHourUsage(1, read: 0, write: 0, oneHour: 0, output: 10))
+            let listed = await service.listings(for: [mainSummary])
+            let shown = try XCTUnwrap(listed[mainLog.path], "round \(round): the row keeps its total")
+            let cost = try XCTUnwrap(shown.stats.estimatedCostUSD)
+            XCTAssertEqual(cost, expected, accuracy: 1e-12, "round \(round): the last fold's total")
+            XCTAssertGreaterThanOrEqual(cost, lastShown)
+            XCTAssertTrue(shown.wantsRefresh, "round \(round): asked for again")
+            lastShown = cost
+            expected += claudeCost(1, read: 0, write: 0, oneHour: 0, output: 10)
+        }
+        _ = await service.refresh(summaries: [mainSummary])
+        let settled = await service.listings(for: [mainSummary])
+        let final = try XCTUnwrap(settled[mainLog.path])
+        XCTAssertFalse(final.wantsRefresh)
+        XCTAssertEqual(try XCTUnwrap(final.stats.estimatedCostUSD), expected, accuracy: 1e-12)
+    }
+
+    /// The detail view's reads answer at once with what is on hand and fold
+    /// the agents' newer writes in behind it, for the sidecar row and for a
+    /// full structure kept in memory alike.
+    func testDetailReadsPickUpAgentWritesBehindAFreshMainLog() async throws {
+        try writeSessionWithAgents()
+        let service = SessionStructureService(store: makeStore())
+        let first = await service.structure(for: mainSummary, detail: .full)
+        XCTAssertEqual(try XCTUnwrap(first?.stats.estimatedCostUSD), fullBill, accuracy: 1e-12)
+        let firstOutline = await service.outline(for: mainSummary)
+        XCTAssertEqual(try XCTUnwrap(firstOutline?.stats.estimatedCostUSD), fullBill, accuracy: 1e-12)
+        await service.waitForScheduledRefolds()
+
+        try writeAgent(subagentsDir.appendingPathComponent("workflows/wf_00000000-002"), id: "a0000000000000004",
+                       meta: ["agentType": "workflow-subagent"], second: 30, message: "msg_w3",
+                       usage: oneHourUsage(11, read: 0, write: 0, oneHour: 0, output: 70))
+        let updatedBill = fullBill + claudeCost(11, read: 0, write: 0, oneHour: 0, output: 70)
+
+        // Answered right away from memory; the refold runs behind it.
+        let cached = await service.structure(for: mainSummary, detail: .full)
+        XCTAssertNotNil(cached?.stats.estimatedCostUSD)
+        await service.waitForScheduledRefolds()
+        let full = await service.structure(for: mainSummary, detail: .full)
+        XCTAssertEqual(try XCTUnwrap(full?.stats.estimatedCostUSD), updatedBill, accuracy: 1e-12)
+        XCTAssertEqual(full?.turns.count, first?.turns.count, "the fold never changes the main log's turns")
+        let outline = await service.outline(for: mainSummary)
+        XCTAssertEqual(try XCTUnwrap(outline?.stats.estimatedCostUSD), updatedBill, accuracy: 1e-12)
+
+        // A second service (nothing in memory) reads the refolded row.
+        let fresh = await SessionStructureService(store: makeStore()).outline(for: mainSummary)
+        XCTAssertEqual(try XCTUnwrap(fresh?.stats.estimatedCostUSD), updatedBill, accuracy: 1e-12)
+    }
+
+    // MARK: R4: no link is followed on the way down
+
+    private var callsBill: Double { claudeCost(3, read: 0, write: 0, oneHour: 0, output: 300) }
+    private var workflowBill: Double {
+        claudeCost(7, read: 300, write: 0, oneHour: 0, output: 30, fast: true)
+            + claudeCost(9, read: 0, write: 200, oneHour: 100, output: 40)
+    }
+
+    /// Move `subagents/<name>` out of the session and link it back.
+    private func relinkOutside(_ name: String) throws {
+        let inside = subagentsDir.appendingPathComponent(name)
+        let outside = home.appendingPathComponent("elsewhere/\(name)")
+        try FileManager.default.createDirectory(at: outside.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.moveItem(at: inside, to: outside)
+        try FileManager.default.createSymbolicLink(at: inside, withDestinationURL: outside)
+    }
+
+    func testLinkedWorkflowsFolderIsNeitherListedNorCounted() async throws {
+        try writeSessionWithAgents()
+        try relinkOutside("workflows")
+        XCTAssertEqual(ClaudeSubagentFiles.list(parentLog: mainLog.path).map(\.agentID), ["a0000000000000001"])
+        XCTAssertEqual(ClaudeSubagentUsage.files(parentLog: mainLog.path).transcripts.count, 1)
+        XCTAssertNil(ClaudeSubagentFiles.path(agentID: "a0000000000000002", parentLog: mainLog.path))
+        let fetched = await SessionStructureService(store: makeStore()).stats(for: mainSummary)
+        let cost = try XCTUnwrap(fetched?.estimatedCostUSD)
+        XCTAssertEqual(cost, fullBill - workflowBill, accuracy: 1e-12)
+        // The ledger's walk does not descend through the link either.
+        let scanned = await CostUsageScanner.scan(tool: .claude, homeDirectory: home.path, now: now)
+        XCTAssertEqual(try XCTUnwrap(scanned?.allTimeCostUSD), cost, accuracy: 1e-12)
+    }
+
+    func testLinkedModelCallsFolderIsNotCounted() async throws {
+        try writeSessionWithAgents()
+        try relinkOutside("model-calls")
+        XCTAssertNil(ClaudeSubagentUsage.files(parentLog: mainLog.path).modelCalls)
+        let fetched = await SessionStructureService(store: makeStore()).stats(for: mainSummary)
+        let cost = try XCTUnwrap(fetched?.estimatedCostUSD)
+        XCTAssertEqual(cost, fullBill - callsBill, accuracy: 1e-12)
+        let scanned = await CostUsageScanner.scan(tool: .claude, homeDirectory: home.path, now: now)
+        XCTAssertEqual(try XCTUnwrap(scanned?.allTimeCostUSD), cost, accuracy: 1e-12)
+    }
+
+    func testLinkedSubagentFolderIsNotWalked() throws {
+        try writeSessionWithAgents()
+        let sessionFolder = subagentsDir.deletingLastPathComponent()
+        let outside = home.appendingPathComponent("elsewhere/session")
+        try FileManager.default.createDirectory(at: outside.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.moveItem(at: sessionFolder, to: outside)
+        try FileManager.default.createSymbolicLink(at: sessionFolder, withDestinationURL: outside)
+        XCTAssertTrue(ClaudeSubagentFiles.list(parentLog: mainLog.path).isEmpty)
+        let files = ClaudeSubagentUsage.files(parentLog: mainLog.path)
+        XCTAssertTrue(files.transcripts.isEmpty)
+        XCTAssertNil(files.modelCalls)
+        XCTAssertNil(ClaudeSubagentFiles.path(agentID: "a0000000000000001", parentLog: mainLog.path))
+    }
+
+    // MARK: R3: a Codex rollout's carried-in snapshot
+
+    private func codexLine(_ second: Int, _ type: String, _ payload: [String: Any]) -> String {
+        line(second, type, payload)
+    }
+
+    private func tokenCount(_ second: Int, total: (Int, Int, Int), last: (Int, Int, Int)) -> String {
+        line(second, "event_msg", ["type": "token_count", "info": [
+            "total_token_usage": usage(total.0, total.1, total.2),
+            "last_token_usage": usage(last.0, last.1, last.2)
+        ]])
+    }
+
+    /// A resumed / compacted thread: its first `token_count` — written
+    /// before the first `task_started` — carries the previous thread's last
+    /// request. With `records`, the file's own request also has a
+    /// `token_usage_record`; the carried-in snapshot has none.
+    private func inheritedSnapshotRollout(records: Bool, taskEvents: Bool = true) -> [String] {
+        let thread = SessionStructureFixtures.codexThreadID
+        var lines = [
+            codexLine(0, "session_meta", ["id": thread, "cwd": "/Users/example/project", "originator": "codex_cli_rs"]),
+            codexLine(1, "turn_context", ["turn_id": "turn-0", "model": "gpt-6-astra"]),
+            // The carried-in state: a big counter, and its last request.
+            tokenCount(2, total: (50_000, 10_000, 2_000), last: (8_000, 1_000, 500))
+        ]
+        if taskEvents { lines.append(codexLine(3, "event_msg", ["type": "task_started", "turn_id": "turn-1"])) }
+        lines.append(codexLine(4, "turn_context", ["turn_id": "turn-1", "model": "gpt-6-astra"]))
+        if records {
+            lines.append(codexLine(5, "token_usage_record", ["thread_id": thread, "response_id": "resp-1",
+                                                             "model": "gpt-6-astra", "usage": usage(1_000, 200, 60)]))
+        }
+        lines.append(tokenCount(6, total: (51_000, 10_200, 2_060), last: (1_000, 200, 60)))
+        if taskEvents { lines.append(codexLine(7, "event_msg", ["type": "task_complete", "turn_id": "turn-1"])) }
+        return lines
+    }
+
+    private func reconcileCodex(_ lines: [String], expected: Double, file: StaticString = #filePath, line: UInt = #line) async throws {
+        let url = try SessionStructureFixtures.write(
+            lines, to: home.appendingPathComponent(".codex/sessions/2026/05/01/rollout-2026-05-01T10-00-00-\(SessionStructureFixtures.codexThreadID).jsonl")
+        )
+        let structure = try XCTUnwrap(CodexSessionStructureParser.parse(fileURL: url))
+        let scanned = await CostUsageScanner.scan(tool: .codex, homeDirectory: home.path, now: now)
+        let scannerCost = try XCTUnwrap(scanned?.allTimeCostUSD)
+        XCTAssertEqual(scannerCost, expected, accuracy: 1e-12, "the ledger", file: file, line: line)
+        XCTAssertEqual(try XCTUnwrap(structure.stats.estimatedCostUSD), scannerCost, accuracy: 1e-12,
+                       "the session structure", file: file, line: line)
+    }
+
+    func testCarriedInSnapshotIsLeftOutLikeTheLedgerWithoutRecords() async throws {
+        try await reconcileCodex(inheritedSnapshotRollout(records: false),
+                                 expected: codexCost("gpt-6-astra", 1_000, 200, 60, tier: "default"))
+    }
+
+    func testCarriedInSnapshotIsLeftOutLikeTheLedgerWithRecords() async throws {
+        try await reconcileCodex(inheritedSnapshotRollout(records: true),
+                                 expected: codexCost("gpt-6-astra", 1_000, 200, 60, tier: "default"))
+    }
+
+    /// The oldest format — no turn ever starts, nothing is recorded per
+    /// response — has nothing to tell a carried-in snapshot apart by: both
+    /// readings count it.
+    func testRolloutWithoutTurnsOrRecordsStillCountsItsFirstSnapshot() async throws {
+        try await reconcileCodex(inheritedSnapshotRollout(records: false, taskEvents: false),
+                                 expected: codexCost("gpt-6-astra", 8_000, 1_000, 500, tier: "default")
+                                    + codexCost("gpt-6-astra", 1_000, 200, 60, tier: "default"))
     }
 }

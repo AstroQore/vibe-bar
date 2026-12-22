@@ -45,7 +45,15 @@ public struct SessionStructure: Codable, Sendable, Hashable {
     /// one-hour cache writes are priced as such; Workflow agents
     /// (`subagents/workflows/wf_*/agent-*.jsonl`) are subagents; and a
     /// Claude session's stats fold in its agent transcripts and model calls
-    /// (`ClaudeSubagentUsage`).
+    /// (`ClaudeSubagentUsage`). A Codex rollout's `token_count` written
+    /// before its first `task_started` — the state a resumed, forked or
+    /// compacted thread carried in — is dropped when a turn starts in the
+    /// file or it records usage per response, as the cost scanner drops it
+    /// (`codexMergeUsage`). One exception to the ledger's basis stays:
+    /// auto-review (guardian) requests the ledger bills to the parent
+    /// thread are not in the parent's structure totals (a guardian with its
+    /// own rollout is a thread of its own; one known only from the parent's
+    /// `raw_response_completed` copy is in no structure total).
     public static let parserVersion = 11
 
     /// How much of each turn was materialized.

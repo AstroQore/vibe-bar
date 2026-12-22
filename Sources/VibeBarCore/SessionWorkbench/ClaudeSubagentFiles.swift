@@ -59,13 +59,17 @@ public enum ClaudeSubagentFiles {
     /// `subagents/workflows/wf_*` folders, real directories only, at most
     /// `maxWorkflowRuns`.
     static func workflowRunFolders(in directory: URL) -> [URL] {
+        guard isRealSubagentFolder(directory) else { return [] }
         let workflows = directory.appendingPathComponent("workflows", isDirectory: true)
-        guard let names = try? FileManager.default.contentsOfDirectory(atPath: workflows.path) else { return [] }
+        // `contentsOfDirectory` would list what a linked `workflows` points
+        // at, wherever that is.
+        guard isDirectoryNoFollow(workflows.path),
+              let names = try? FileManager.default.contentsOfDirectory(atPath: workflows.path)
+        else { return [] }
         var folders: [URL] = []
         for name in names.sorted() where name.hasPrefix("wf_") && isSafeSegment(name) {
             let folder = workflows.appendingPathComponent(name, isDirectory: true)
-            let type = (try? FileManager.default.attributesOfItem(atPath: folder.path))?[.type] as? FileAttributeType
-            guard type == .typeDirectory else { continue }
+            guard isDirectoryNoFollow(folder.path) else { continue }
             folders.append(folder)
             if folders.count >= maxWorkflowRuns { break }
         }
@@ -74,12 +78,16 @@ public enum ClaudeSubagentFiles {
 
     /// Every agent transcript of the session whose subagent folder is
     /// `directory`: the direct ones, then each workflow run's, each folder
-    /// in name order. Regular files only — a symbolic link is not followed
-    /// and not listed — and the agent id must be a plain segment. The
-    /// session total (`ClaudeSubagentUsage`) and the thread tree (`list`)
-    /// both read this, so they count the same files.
+    /// in name order. Regular files only, in real directories only, checked
+    /// level by level from the session folder (`<id>/`, `subagents/`,
+    /// `workflows/`, `wf_*/`) — a symbolic link anywhere on the way is not
+    /// followed and nothing behind it is listed — and the agent id must be
+    /// a plain segment. The session total (`ClaudeSubagentUsage`), the
+    /// thread tree (`list`) and `path(agentID:parentLog:)` all go by these
+    /// rules, so they see the same files.
     static func transcripts(in directory: URL) -> [(agentID: String, url: URL, workflowRunID: String?)] {
         var out: [(agentID: String, url: URL, workflowRunID: String?)] = []
+        guard isRealSubagentFolder(directory) else { return out }
         func scan(_ folder: URL, run: String?) {
             guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return }
             for name in names.sorted() where name.hasPrefix("agent-") && name.hasSuffix(".jsonl") {
@@ -103,6 +111,30 @@ public enum ClaudeSubagentFiles {
         return lstat(path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG
     }
 
+    /// `lstat(2)`: a directory, never what a link points at.
+    static func isDirectoryNoFollow(_ path: String) -> Bool {
+        var info = stat()
+        return lstat(path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFDIR
+    }
+
+    /// `directory` (`<…>/<id>/subagents`) and the session folder holding it
+    /// are both real directories.
+    static func isRealSubagentFolder(_ directory: URL) -> Bool {
+        isDirectoryNoFollow(directory.deletingLastPathComponent().path) && isDirectoryNoFollow(directory.path)
+    }
+
+    /// `subagents/model-calls/calls.jsonl.record` of the session whose
+    /// subagent folder is `directory`, when every folder on the way is a
+    /// real directory and the record a regular file (the same rules as
+    /// `transcripts(in:)`).
+    static func modelCallsRecord(in directory: URL) -> URL? {
+        guard isRealSubagentFolder(directory) else { return nil }
+        let folder = directory.appendingPathComponent("model-calls", isDirectory: true)
+        let record = folder.appendingPathComponent("calls.jsonl.record")
+        guard isDirectoryNoFollow(folder.path), isRegularFileNoFollow(record.path) else { return nil }
+        return record
+    }
+
     /// `<dir>/<id>.jsonl` → `<dir>/<id>/subagents`. Nil when the parent is
     /// itself a subagent transcript or not a `.jsonl` log.
     public static func directory(forParentLog path: String) -> URL? {
@@ -121,12 +153,14 @@ public enum ClaudeSubagentFiles {
     /// segment and the file exists.
     public static func path(agentID: String, parentLog path: String) -> String? {
         guard isSafeSegment(agentID), let directory = directory(forParentLog: path) else { return nil }
+        // The rules `transcripts(in:)` lists by: real folders, a regular file.
+        guard isRealSubagentFolder(directory) else { return nil }
         let name = "agent-\(agentID).jsonl"
         let candidate = directory.appendingPathComponent(name).path
-        if FileManager.default.fileExists(atPath: candidate) { return candidate }
+        if isRegularFileNoFollow(candidate) { return candidate }
         for folder in workflowRunFolders(in: directory) {
             let nested = folder.appendingPathComponent(name).path
-            if FileManager.default.fileExists(atPath: nested) { return nested }
+            if isRegularFileNoFollow(nested) { return nested }
         }
         return nil
     }

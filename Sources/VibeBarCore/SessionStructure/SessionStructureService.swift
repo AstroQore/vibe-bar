@@ -58,6 +58,9 @@ public actor SessionStructureService {
     private var cache: [String: (fingerprint: SessionFileFingerprint, structure: SessionStructure)] = [:]
     private var recency: [String] = []
     private var inFlight: [String: Task<SessionStructure?, Never>] = [:]
+    /// Background refolds of Claude main logs `outline` / `structure`
+    /// answered from what was on hand (`scheduleClaudeRefoldIfNeeded`).
+    private var scheduledRefolds: [String: Task<Void, Never>] = [:]
 
     public init(
         store: SessionStructureStore?,
@@ -97,9 +100,11 @@ public actor SessionStructureService {
         else { return nil }
         if let cached = cache[summary.sourcePath], cached.fingerprint == fingerprint {
             touch(summary.sourcePath)
+            scheduleClaudeRefoldIfNeeded(summary, stats: cached.structure.stats, fingerprint: fingerprint)
             return cached.structure.outlineOnly
         }
         if let store, let record = await store.record(forPath: summary.sourcePath, fingerprint: fingerprint) {
+            scheduleClaudeRefoldIfNeeded(summary, stats: record.stats, fingerprint: fingerprint)
             return record.structure
         }
         let detail: SessionStructure.Detail = fingerprint.size <= configuration.fullParseLimitBytes ? .full : .outline
@@ -123,12 +128,54 @@ public actor SessionStructureService {
         else { return nil }
         if let cached = cache[summary.sourcePath], cached.fingerprint == fingerprint {
             touch(summary.sourcePath)
+            scheduleClaudeRefoldIfNeeded(summary, stats: cached.structure.stats, fingerprint: fingerprint)
             return cached.structure
         }
         guard fingerprint.size <= configuration.fullParseLimitBytes else {
             return await outline(for: summary)
         }
         return await parse(summary, fingerprint: fingerprint, detail: .full)
+    }
+
+    // MARK: - Agent writes behind a fresh main log
+
+    /// A Claude main log answered from the sidecar or memory — fresh by its
+    /// own fingerprint — whose fold may be behind its agents: stopped at the
+    /// byte budget, or (written within `ClaudeSubagentUsage.recentWindow`)
+    /// agents that wrote since. The caller gets what is on hand right away,
+    /// exactly as the list does (`listings(for:)`); the check — a folder
+    /// listing — and any refold run in the background, so a detail view
+    /// never waits on them. The refold lands in the sidecar row, and a full
+    /// structure kept in memory takes the new stats (the fold changes the
+    /// stats, never the main log's turns), so the next read has the newer
+    /// totals. One pending check per path.
+    private func scheduleClaudeRefoldIfNeeded(
+        _ summary: SessionSummary, stats: SessionStats, fingerprint: SessionFileFingerprint
+    ) {
+        let path = summary.sourcePath
+        guard summary.provider == .claude, scheduledRefolds[path] == nil,
+              ClaudeSubagentFiles.directory(forParentLog: path) != nil,
+              stats.isIncompleteSubagentFold || ClaudeSubagentUsage.isRecent(fingerprint, now: Date())
+        else { return }
+        scheduledRefolds[path] = Task { [weak self] in
+            await self?.refoldIfNeeded(summary, stats: stats, fingerprint: fingerprint)
+        }
+    }
+
+    private func refoldIfNeeded(_ summary: SessionSummary, stats: SessionStats, fingerprint: SessionFileFingerprint) async {
+        let path = summary.sourcePath
+        defer { scheduledRefolds[path] = nil }
+        guard await !Self.claudeRowsNeedingRefold([(path, stats, fingerprint)]).isEmpty,
+              fingerprint.size <= configuration.batchMaxFileBytes,
+              await parse(summary, fingerprint: fingerprint, detail: .outline) != nil
+        else { return }
+    }
+
+    /// Waits for every background refold `outline` / `structure` started.
+    func waitForScheduledRefolds() async {
+        while let task = scheduledRefolds.values.first {
+            await task.value
+        }
     }
 
     /// One turn in full detail. Small files answer from the full structure;
@@ -236,10 +283,14 @@ public actor SessionStructureService {
         if let store, !pending.isEmpty {
             out.merge(await store.listings(for: pending)) { current, _ in current }
         }
-        // A Claude row whose agents moved on since its fold is not on hand:
-        // the list asks `refresh` for it, which folds it again. A fold that
-        // stopped at its budget is kept — a lower bound is shown — and
-        // `SessionStructureListing.isIncomplete` tells the list to refresh it.
+        // A Claude row whose agents moved on since its fold still answers
+        // with the totals last folded — the page shows them and then the
+        // newer ones — marked `needsRefresh`, so the list asks `refresh` for
+        // it, which folds it again. Dropping it instead would throw away a
+        // fresh total whenever one agent wrote between the fold's snapshot
+        // and this check, which in an active session is every time. A fold
+        // that stopped at its budget is kept the same way (a lower bound,
+        // `SessionStructureListing.isIncomplete`).
         let claude = summaries.compactMap { summary -> (String, SessionStats, SessionFileFingerprint)? in
             guard summary.provider == .claude, let listing = out[summary.sourcePath],
                   !listing.stats.isIncompleteSubagentFold,
@@ -248,11 +299,10 @@ public actor SessionStructureService {
             return (summary.sourcePath, listing.stats, fingerprint)
         }
         for path in await Self.claudeRowsNeedingRefold(claude) {
-            out[path] = nil
-            // The refold lands in the sidecar row; an in-memory parse of the
-            // same main log would otherwise keep answering first.
-            cache[path] = nil
-            recency.removeAll { $0 == path }
+            // A full structure kept in memory stays: the refold that
+            // `refresh` runs hands it the new stats (`parse`), so the open
+            // conversation is not parsed again for it.
+            out[path]?.needsRefresh = true
         }
         return out
     }
@@ -402,6 +452,13 @@ public actor SessionStructureService {
         }
         if result.detail == .full {
             remember(summary.sourcePath, fingerprint: fingerprint, structure: result)
+        } else if provider == .claude, let cached = cache[summary.sourcePath], cached.fingerprint == fingerprint {
+            // An outline refold of a main log whose full structure is kept
+            // in memory: the fold moves the stats only (agent usage), never
+            // the main log's turns, so the kept structure takes them.
+            var structure = cached.structure
+            structure.stats = result.stats
+            cache[summary.sourcePath] = (fingerprint, structure)
         }
         return result
     }
@@ -412,9 +469,9 @@ public actor SessionStructureService {
     /// reads stats only — and written when it was parsed here, so the rows
     /// the list shows for those agents share the work.
     ///
-    /// At most `parseByteBudget` bytes of transcripts without a fresh row
-    /// are parsed; past it the rest wait for a later refresh and the stats
-    /// are marked a lower bound (`hasUnpricedUsage`, and
+    /// At most `parseByteBudget` bytes — transcripts without a fresh row,
+    /// then the model-calls record — are parsed; past it the rest wait for
+    /// a later refresh and the stats are marked a lower bound (`hasUnpricedUsage`, and
     /// `subagentFoldSignature` set to `incompleteSignature`, which keeps the
     /// parent row stale). Otherwise the stats record the agent files'
     /// signature, which `ClaudeSubagentUsage.needsRefold` compares against
@@ -457,8 +514,17 @@ public actor SessionStructureService {
             }
             parts.append(ClaudeSubagentUsage.part(child.stats))
         }
-        if let calls = files.modelCalls, let part = ClaudeSubagentUsage.modelCallsPart(calls.url) {
-            parts.append(part)
+        // The model-calls record has no row of its own and is read whole on
+        // every fold, so it spends the same budget: when it would take this
+        // fold past it, it waits for the next one (which, with every
+        // transcript then on a row, reads it first and so always gets to).
+        if let calls = files.modelCalls {
+            if parsedBytes > 0, parsedBytes + calls.fingerprint.size > parseByteBudget {
+                stoppedAtBudget = true
+            } else {
+                parsedBytes += calls.fingerprint.size
+                if let part = ClaudeSubagentUsage.modelCallsPart(calls.url) { parts.append(part) }
+            }
         }
         if Task.isCancelled { return }
         ClaudeSubagentUsage.fold(parts, into: &structure.stats)

@@ -101,6 +101,19 @@ private final class CodexStructureBuilder {
     var counterCatchUpSeries = UsageSeries()
     var counterResetTurns: Set<Int> = []
     var recordSeries = UsageSeries()
+    /// `token_count` usage read before any `task_started` (counter and
+    /// catch-up parts). In a rollout where a turn does start, or that
+    /// records usage per response, that is the state a resumed, forked or
+    /// compacted thread carried in — the cost scanner's `codexMergeUsage`
+    /// drops it (`beforeFirstTurn`) — so it is dropped here too; only the
+    /// oldest format, with neither, keeps it (`settlePreTurnUsage`).
+    var preTurnCounterSeries = UsageSeries()
+    var preTurnCatchUpSeries = UsageSeries()
+    /// A `token_usage_record` with a per-response `usage` was counted.
+    var sawUsageRecord = false
+    /// Pre-turn usage was dropped, so the last counter value is not this
+    /// session's total either.
+    var droppedPreTurnUsage = false
     /// A counter was read from this session's own lines (not only from
     /// history it inherited).
     var ownCounterSeen = false
@@ -200,6 +213,16 @@ private final class CodexStructureBuilder {
             addNote("compaction", line: line, object: object)
         case "token_usage_record":
             applyUsageRecord(payload, object: object)
+        // Not read, on purpose: an auto-review (guardian) request the parent
+        // logs as `event_msg` `raw_response_completed` with a `guardian`
+        // block. The usage ledger bills it to this parent thread
+        // (`CostUsageScanner.codexGuardianCopy`, once per response id with
+        // the guardian's own rollout), but the session structure's totals
+        // are this thread's own requests only. A guardian with a rollout of
+        // its own is a separate thread with its own structure; one known
+        // only from the parent's copy is in no structure total. So a Codex
+        // parent's structure cost can read below its ledger rows by exactly
+        // its reviews — the one deliberate gap between the two readings.
         default:
             break
         }
@@ -1034,6 +1057,20 @@ private final class CodexStructureBuilder {
             byTurn[turn, default: [:]][key] = entry
         }
 
+        /// Every entry of `other` added in, turn by turn.
+        mutating func merge(_ other: UsageSeries) {
+            for (turn, entries) in other.byTurn {
+                for (key, entry) in entries {
+                    var current = byTurn[turn]?[key] ?? UsageEntry()
+                    current.usage += entry.usage
+                    current.cost += entry.cost
+                    current.priced = current.priced || entry.priced
+                    current.unpriced = current.unpriced || entry.unpriced
+                    byTurn[turn, default: [:]][key] = current
+                }
+            }
+        }
+
         mutating func add(turn: Int, model: String?, usage: SessionStructure.TokenUsage, cost: Double?) {
             let key = model ?? ""
             var entry = byTurn[turn]?[key] ?? UsageEntry()
@@ -1202,12 +1239,18 @@ private final class CodexStructureBuilder {
         )
         let cost = cost(for: delta, model: currentModel, tier: tier)
         let turn = acc.current ?? -1
+        if source == .record, pairable { sawUsageRecord = true }
+        // Read before any turn started (whole-file reads only: a window has
+        // no history before it).
+        let preTurn = source != .record && !hasTaskEvents && (options.byteRange?.lowerBound ?? 0) == 0
         if pairable {
             unpairedRecords[PairKey(delta), default: []].append(recordLog.count)
             recordLog.append((turn, currentModel, delta, explicitTier != nil, cost))
         }
         acc.noteUsage()
         switch source {
+        case .counter where preTurn: preTurnCounterSeries.add(turn: turn, model: currentModel, usage: usage, cost: cost)
+        case .counterCatchUp where preTurn: preTurnCatchUpSeries.add(turn: turn, model: currentModel, usage: usage, cost: cost)
         case .counter: counterSeries.add(turn: turn, model: currentModel, usage: usage, cost: cost)
         case .counterCatchUp: counterCatchUpSeries.add(turn: turn, model: currentModel, usage: usage, cost: cost)
         case .record: recordSeries.add(turn: turn, model: currentModel, usage: usage, cost: cost)
@@ -1226,6 +1269,27 @@ private final class CodexStructureBuilder {
     /// in. Absorption is recognized only as growth beyond the step's own
     /// `last_token_usage` — a counter that never catches up (what local
     /// rollouts show) costs nothing here.
+    /// Keep or drop the `token_count` usage read before any turn started
+    /// — the cost scanner's rule (`CostUsageScanner.codexMergeUsage`): a
+    /// rollout in which a turn started, or that records usage per
+    /// response, drops it (the carried-in state of a resumed, forked or
+    /// compacted thread, such as a guardian reviewer opening with its
+    /// previous thread's last request); the oldest format, with neither,
+    /// counts it like any other snapshot.
+    func settlePreTurnUsage() {
+        defer {
+            preTurnCounterSeries = UsageSeries()
+            preTurnCatchUpSeries = UsageSeries()
+        }
+        guard !preTurnCounterSeries.byTurn.isEmpty || !preTurnCatchUpSeries.byTurn.isEmpty else { return }
+        if hasTaskEvents || sawUsageRecord {
+            droppedPreTurnUsage = true
+            return
+        }
+        counterSeries.merge(preTurnCounterSeries)
+        counterCatchUpSeries.merge(preTurnCatchUpSeries)
+    }
+
     func attributeUsage(to turns: inout [SessionStructure.Turn]) -> Bool {
         var usedRecords = false
         var pending = SessionStructure.TokenUsage.zero
@@ -1272,6 +1336,7 @@ private final class CodexStructureBuilder {
         acc.diagnostics.bytesRead = outcome.bytesRead
         acc.diagnostics.incomplete = !outcome.completed
         var turns = acc.finish(lastLineEnd: lastLineEnd)
+        settlePreTurnUsage()
         let usedRecords = attributeUsage(to: &turns)
         settleHumanInputs(&turns)
         if stats.startedAt == nil {
@@ -1292,7 +1357,7 @@ private final class CodexStructureBuilder {
             stats.usageSource = .responseRecords
         } else if options.byteRange == nil, counterSeen, let lastTotals {
             let cumulative = lastCumulativeTotal ?? lastTotals.total
-            if cutOrdinal != nil || counterResets > 0 || counterStartedWithHistory {
+            if cutOrdinal != nil || counterResets > 0 || counterStartedWithHistory || droppedPreTurnUsage {
                 // The last counter value is not this session's total when the
                 // counter carried on from copied parent history (parent +
                 // child), restarted mid-session (only the latest epoch), or

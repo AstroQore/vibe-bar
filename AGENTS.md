@@ -2515,9 +2515,9 @@ display names). The mapping from a harness onto the quota axis —
 
 | Harness       | L1 company | Local evidence                                      |
 | ------------- | ---------- | --------------------------------------------------- |
-| Codex         | OpenAI     | `~/.codex/sessions` (`rollout-*.jsonl`, or `rollout-*.jsonl.zst` once Codex's `local_thread_store_compression` has compressed a week-idle thread — read through `SessionLogByteReader`, keyed on `CodexRolloutFile.canonicalPath`), every other `originator` (`Codex Desktop`, `codex-tui`, `codex_cli_rs`, `codex_exec`, `codex_vscode`) |
+| Codex         | OpenAI     | `~/.codex/sessions` (`rollout-*.jsonl`, or `rollout-*.jsonl.zst` once Codex's `local_thread_store_compression` has compressed a week-idle thread — read through `SessionLogByteReader`, keyed on `CodexRolloutFile.canonicalPath`), every other `originator` (`Codex Desktop`, `codex-tui`, `codex_cli_rs`, `codex_exec`, `codex_vscode`). The cost scan also bills a parent thread for the auto-review (guardian) requests it logs as `raw_response_completed`, once per response id with the guardian's own rollout (`codexGuardianCopy`); the parent's session structure leaves them out — its one deliberate gap from the ledger |
 | ChatGPT Work  | OpenAI     | same tree, `originator` == "codex_work_desktop"      |
-| Claude Code   | Anthropic  | `~/.claude/projects`, `~/.config/claude/projects`    |
+| Claude Code   | Anthropic  | `~/.claude/projects`, `~/.config/claude/projects`; the cost scan also reads `<session>/subagents/model-calls/calls.jsonl.record` (requests outside any conversation). A session's totals on the Sessions page fold in its agent transcripts under `subagents/` and `subagents/workflows/wf_*/` and that record (`ClaudeSubagentUsage`) — regular files in real directories only, no link followed at any level, bounded per fold |
 | Claude Cowork | Anthropic  | `…/Application Support/Claude/local-agent-mode-sessions/**/.claude/projects` |
 | Gemini CLI    | Google AI  | `~/.gemini/tmp/*/chats/session-*.jsonl`, telemetry log |
 | AntiGravity   | Google AI  | `~/.gemini/antigravity{,-cli,-ide}/conversations`    |
