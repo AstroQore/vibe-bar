@@ -70,8 +70,11 @@ public enum MCPResourceCatalog {
         lines.append("")
         lines.append("Grok Bot is a cloud-only SubProvider that shares Cursor's adapter: it appears")
         lines.append("as the `grok_bot_weekly` bucket under the `cursor` tool. Its conversations")
-        lines.append("are listed as sessions from the app's own local cache, but its runs happen")
-        lines.append("server-side, so they never carry a model, tokens, or cost.")
+        lines.append("are listed as sessions from the app's own local cache, which carries no model,")
+        lines.append("tokens or cost. Cursor's dashboard ledger does record its requests (client type")
+        lines.append("`grok-bot`, or a model named `grok-bot…`): those carry the dashboard's model,")
+        lines.append("tokens and cost under the `grokBot` harness, on Cursor's ledger tool — so they")
+        lines.append("are filed with Cursor's, and a per-tool or per-SubProvider total cannot separate them.")
         lines.append("")
         lines.append("Muse (`museAgent`) is Meta AI's personal agent at muse.ai, a SubProvider")
         lines.append("beside Muse Code with one Weekly bucket. Its local cache records no model")
@@ -93,13 +96,23 @@ public enum MCPResourceCatalog {
         lines.append("")
         lines.append("## Usage / cost axis")
         lines.append("")
-        lines.append("| Harness | L1 company | harness key | Local evidence |")
-        lines.append("| --- | --- | --- | --- |")
+        lines.append("| Harness | L1 company | Ledger classification (L2 SubProvider) | harness key | Local evidence |")
+        lines.append("| --- | --- | --- | --- | --- |")
         for harness in Harness.allCases {
+            // A cross-reference from `ProviderCatalog`, not a list member: the
+            // row is still a harness. It names where the ledger files the
+            // harness's rows, not what a request was billed to.
+            let ledger = ProviderCatalog.harness(for: harness)?.ledgerSubProvider?.name
+                ?? "no tracked quota"
             lines.append(
-                "| \(harness.displayName) | \(harness.companyName) | `\(harness.rawValue)` | \(evidence(for: harness)) |"
+                "| \(harness.displayName) | \(harness.companyName) | \(ledger) | `\(harness.rawValue)` | \(evidence(for: harness)) |"
             )
         }
+        lines.append("")
+        lines.append("The ledger classification is where a harness's usage rows are filed, not proof of what a")
+        lines.append("request was billed to; one usage event is never counted against two SubProviders. The full")
+        lines.append("table — companies, products, SubProviders, harnesses, price families, shared pools and")
+        lines.append("brand marks — is `ProviderCatalog` in the source (`docs/provider-catalog.md`).")
         lines.append("")
         lines.append("DeepSeek Harness, OpenCode, WorkBuddy and CodeBuddy Code draw on **no tracked quota**:")
         lines.append("they run whatever model the user configures. Their tokens and cost are in every")

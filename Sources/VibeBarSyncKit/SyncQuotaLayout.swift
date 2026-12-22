@@ -228,8 +228,10 @@ public struct SyncQuotaLayout: Sendable, Equatable {
 
     // MARK: Members
 
-    /// One member per card row: Cursor's Grok Bot pool is its own row, as on
-    /// the Mac (`grok_bot_weekly`, its group title suppressed). An account
+    /// One member per card row: a bucket the catalogue resolves to another
+    /// SubProvider is that SubProvider's own row, as on the Mac — Cursor's
+    /// `grok_bot_weekly` is Grok Bot's, its group title suppressed because the
+    /// resolved grouping is `ungrouped`. An account
     /// that stands for a shared pool (`pool`) is one member, the pool's row
     /// alone, under the Mac's name for it.
     private static func members(for account: SyncViewQuotaAccount, copies: Int, labelsSource: Bool, showsPlan: Bool,
@@ -261,19 +263,35 @@ public struct SyncQuotaLayout: Sendable, Equatable {
         if pool != nil {
             return [member(account.buckets, subProvider: subProvider, suppressGroups: true, id: account.id)]
         }
-        guard account.tool == .cursor, account.buckets.contains(where: { $0.id == grokBotBucket }) else {
+        // A bucket the catalogue resolves to another SubProvider than the
+        // tool's own (Cursor's `grok_bot_weekly` → Grok Bot) is that
+        // SubProvider's row, named and grouped as the resolved identity says.
+        let own = ProviderCatalog.quotaIdentity(tool: account.tool, bucketID: nil)?.subProvider.id
+        var scoped: [(identity: QuotaIdentity, buckets: [SyncViewQuotaBucket])] = []
+        var rest: [SyncViewQuotaBucket] = []
+        for bucket in account.buckets {
+            guard let identity = ProviderCatalog.quotaIdentity(tool: account.tool, bucketID: bucket.id),
+                  identity.subProvider.id != own else {
+                rest.append(bucket); continue
+            }
+            if let index = scoped.firstIndex(where: { $0.identity.subProvider.id == identity.subProvider.id }) {
+                scoped[index].buckets.append(bucket)
+            } else {
+                scoped.append((identity, [bucket]))
+            }
+        }
+        guard !scoped.isEmpty else {
             return [member(account.buckets, subProvider: subProvider, suppressGroups: false, id: account.id)]
         }
-        let pool = account.buckets.filter { $0.id == grokBotBucket }
-        let rest = account.buckets.filter { $0.id != grokBotBucket }
         var result: [Member] = []
         if !rest.isEmpty { result.append(member(rest, subProvider: subProvider, suppressGroups: false, id: account.id)) }
-        result.append(member(pool, subProvider: account.tool.quotaSubProviderName(bucketID: grokBotBucket),
-                             suppressGroups: true, id: account.id + "/" + grokBotBucket))
+        for (identity, buckets) in scoped {
+            result.append(member(buckets, subProvider: identity.subProviderName,
+                                 suppressGroups: identity.grouping == .ungrouped,
+                                 id: account.id + "/" + buckets[0].id))
+        }
         return result
     }
-
-    private static let grokBotBucket = "grok_bot_weekly"
 
     // MARK: Shared pools
 

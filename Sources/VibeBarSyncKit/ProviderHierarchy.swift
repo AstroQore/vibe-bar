@@ -14,7 +14,9 @@ import Foundation
 /// `ToolType` derives its `vendorName` / `productName` / `toolName`
 /// from a single entry per case in `ProviderHierarchyCatalog`, so
 /// every UI surface — tabs, card titles, mini-window headers,
-/// service-status rows — pulls from the same source of truth.
+/// service-status rows — pulls from the same source of truth. The
+/// strings themselves live in `ProviderCatalog` (companies and SubProviders,
+/// resolved through `ProviderCatalog.quotaIdentity(tool:bucketID:)`).
 public struct ProviderHierarchy: Sendable, Equatable, Hashable {
     public let vendor: String
     public let product: String
@@ -29,9 +31,9 @@ public struct ProviderHierarchy: Sendable, Equatable, Hashable {
 
 /// Canonical lookup table for the dedicated/linked tools and every misc
 /// provider Vibe Bar tracks. Each `ToolType` maps to exactly one
-/// entry; the constants below double as the public spec — adding or
-/// renaming a provider is a single edit here, not a hunt across
-/// five `switch` statements.
+/// entry, read from its whole-tool source in `ProviderCatalog` —
+/// adding or renaming a provider is a single edit there, not a hunt
+/// across five `switch` statements.
 public enum ProviderHierarchyCatalog {
     // MARK: - Dedicated and linked tool hierarchy
     //
@@ -39,17 +41,17 @@ public enum ProviderHierarchyCatalog {
     //   L2 SubProvider : ChatGPT Agentic| Claude      | Gemini Web| AntiGravity | Grok     | Cursor   | Muse Code | Muse    | Devin     | Mistral Vibe
     //   L3 tool        : Codex          | Claude Code | Gemini Web| AntiGravity | Grok     | Cursor   | Muse Code | Muse    | Devin     | Mistral Vibe
 
-    public static let chatgptChat = ProviderHierarchy(vendor: "OpenAI", product: "ChatGPT Chat", tool: "ChatGPT Chat")
-    public static let codex       = ProviderHierarchy(vendor: "OpenAI",    product: "ChatGPT Agentic", tool: "Codex")
-    public static let claude      = ProviderHierarchy(vendor: "Anthropic", product: "Claude",          tool: "Claude Code")
-    public static let gemini      = ProviderHierarchy(vendor: "Google AI", product: "Gemini Web",      tool: "Gemini Web")
-    public static let antigravity = ProviderHierarchy(vendor: "Google AI", product: "AntiGravity",     tool: "AntiGravity")
-    public static let grok        = ProviderHierarchy(vendor: "SpaceXAI",  product: "Grok",    tool: "Grok")
-    public static let cursor      = ProviderHierarchy(vendor: "SpaceXAI",  product: "Cursor",  tool: "Cursor")
-    public static let muse        = ProviderHierarchy(vendor: "Meta AI",   product: "Muse Code", tool: "Muse Code")
-    public static let museAgent   = ProviderHierarchy(vendor: "Meta AI",   product: "Muse",      tool: "Muse")
-    public static let devin       = ProviderHierarchy(vendor: "Cognition", product: "Devin", tool: "Devin")
-    public static let mistralVibe = ProviderHierarchy(vendor: "Mistral AI", product: "Mistral Vibe", tool: "Mistral Vibe")
+    public static let chatgptChat = ProviderCatalog.hierarchy(for: .chatgptChat)
+    public static let codex = ProviderCatalog.hierarchy(for: .codex)
+    public static let claude = ProviderCatalog.hierarchy(for: .claude)
+    public static let gemini = ProviderCatalog.hierarchy(for: .gemini)
+    public static let antigravity = ProviderCatalog.hierarchy(for: .antigravity)
+    public static let grok = ProviderCatalog.hierarchy(for: .grok)
+    public static let cursor = ProviderCatalog.hierarchy(for: .cursor)
+    public static let muse = ProviderCatalog.hierarchy(for: .muse)
+    public static let museAgent = ProviderCatalog.hierarchy(for: .museAgent)
+    public static let devin = ProviderCatalog.hierarchy(for: .devin)
+    public static let mistralVibe = ProviderCatalog.hierarchy(for: .mistralVibe)
 
     // MARK: - Misc providers
     //
@@ -58,26 +60,26 @@ public enum ProviderHierarchyCatalog {
     // one tracked surface. Keep the same shape so callers don't have
     // to special-case the misc tab.
 
-    public static let copilot          = ProviderHierarchy(vendor: "GitHub",     product: "Copilot",     tool: "GitHub Copilot")
-    public static let alibaba          = ProviderHierarchy(vendor: "Alibaba",    product: "Bailian",     tool: "Coding Plan")
-    public static let alibabaTokenPlan = ProviderHierarchy(vendor: "Alibaba",    product: "Bailian",     tool: "Token Plan")
-    public static let zai              = ProviderHierarchy(vendor: "Zhipu",      product: "GLM",         tool: "GLM Coding Plan")
-    public static let minimax          = ProviderHierarchy(vendor: "MiniMax",    product: "MiniMax",     tool: "MiniMax Token Plan")
-    public static let kimi             = ProviderHierarchy(vendor: "Moonshot",   product: "Kimi",        tool: "Kimi Coding Plan")
-    public static let mimo             = ProviderHierarchy(vendor: "Xiaomi",     product: "MiMo",        tool: "MiMo Token Plan")
-    public static let iflytek          = ProviderHierarchy(vendor: "iFlytek",    product: "Spark",       tool: "Spark Coding Plan")
-    public static let tencentHunyuan   = ProviderHierarchy(vendor: "Tencent",    product: "Hunyuan",     tool: "Hunyuan Coding Plan")
-    public static let tencentTokenPlan = ProviderHierarchy(vendor: "Tencent",    product: "Hunyuan",     tool: "Hunyuan Token Plan")
-    public static let volcengine       = ProviderHierarchy(vendor: "ByteDance",  product: "Doubao",      tool: "Doubao Coding Plan")
-    public static let volcengineAgentPlan = ProviderHierarchy(vendor: "ByteDance",  product: "Doubao",   tool: "Doubao Agent Plan")
-    public static let baiduQianfan     = ProviderHierarchy(vendor: "Baidu",      product: "Qianfan",     tool: "Qianfan Coding Plan")
-    public static let vercelTokenPass  = ProviderHierarchy(vendor: "Vercel", product: "Token Pass", tool: "Vercel Token Pass")
-    public static let openCodeGo       = ProviderHierarchy(vendor: "OpenCode",   product: "OpenCode Go", tool: "OpenCode Go")
-    public static let kilo             = ProviderHierarchy(vendor: "Kilo",       product: "Kilo",        tool: "Kilo")
-    public static let kiro             = ProviderHierarchy(vendor: "Kiro",       product: "Kiro",        tool: "Kiro")
-    public static let ollama           = ProviderHierarchy(vendor: "Ollama",     product: "Ollama",      tool: "Ollama")
-    public static let openRouter       = ProviderHierarchy(vendor: "OpenRouter", product: "OpenRouter",  tool: "OpenRouter")
-    public static let warp             = ProviderHierarchy(vendor: "Warp",       product: "Warp",        tool: "Warp")
+    public static let copilot = ProviderCatalog.hierarchy(for: .copilot)
+    public static let alibaba = ProviderCatalog.hierarchy(for: .alibaba)
+    public static let alibabaTokenPlan = ProviderCatalog.hierarchy(for: .alibabaTokenPlan)
+    public static let zai = ProviderCatalog.hierarchy(for: .zai)
+    public static let minimax = ProviderCatalog.hierarchy(for: .minimax)
+    public static let kimi = ProviderCatalog.hierarchy(for: .kimi)
+    public static let mimo = ProviderCatalog.hierarchy(for: .mimo)
+    public static let iflytek = ProviderCatalog.hierarchy(for: .iflytek)
+    public static let tencentHunyuan = ProviderCatalog.hierarchy(for: .tencentHunyuan)
+    public static let tencentTokenPlan = ProviderCatalog.hierarchy(for: .tencentTokenPlan)
+    public static let volcengine = ProviderCatalog.hierarchy(for: .volcengine)
+    public static let volcengineAgentPlan = ProviderCatalog.hierarchy(for: .volcengineAgentPlan)
+    public static let baiduQianfan = ProviderCatalog.hierarchy(for: .baiduQianfan)
+    public static let vercelTokenPass = ProviderCatalog.hierarchy(for: .vercelTokenPass)
+    public static let openCodeGo = ProviderCatalog.hierarchy(for: .openCodeGo)
+    public static let kilo = ProviderCatalog.hierarchy(for: .kilo)
+    public static let kiro = ProviderCatalog.hierarchy(for: .kiro)
+    public static let ollama = ProviderCatalog.hierarchy(for: .ollama)
+    public static let openRouter = ProviderCatalog.hierarchy(for: .openRouter)
+    public static let warp = ProviderCatalog.hierarchy(for: .warp)
     /// `ToolType.noQuotaHarness` is not a provider and never titles a quota
     /// or company surface; usage rows show their harness's name instead.
     public static let noQuotaHarness   = ProviderHierarchy(vendor: "Other harnesses", product: "Other harnesses", tool: "Other harnesses")
