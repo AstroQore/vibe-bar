@@ -902,6 +902,88 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         await other.stop()
     }
 
+    func testViewerForecastMatchesAMacReadingTheSameAccountThroughLoopbackRelay() async throws {
+        let root = try temporaryRoot()
+        let relay = try LocalDeviceSyncRelay(root: root)
+        try relay.start()
+        defer { relay.kill() }
+        let first = engine(root, "first", vault: DeviceSyncTestVault())
+        let second = engine(root, "second", vault: DeviceSyncTestVault())
+        let phone = engine(root, "phone", vault: DeviceSyncTestVault())
+        let draft = try await first.prepareBootstrap()
+        let credential = try await relay.provision(draft)
+        try await first.bootstrap(draft, credential: credential, origin: relay.origin, recoverySaved: true)
+        try await first.ensureCollections([SyncQuota.collection, SyncQuotaForecast.collection])
+        let code = try await first.announcePairing()
+        let check = try await second.join(code: code, name: "Second")
+        _ = try await first.approvePairing(code: code, matchingCheck: check)
+        try await second.completeJoin()
+        let phoneCode = try await first.announcePairing()
+        let phoneCheck = try await phone.join(code: phoneCode, name: "Phone", role: .viewer)
+        _ = try await first.approvePairing(code: phoneCode, matchingCheck: phoneCheck)
+        try await phone.completeJoin()
+
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let reset = now.addingTimeInterval(2 * 86_400)
+        let week = 7 * 86_400
+        let bucket = QuotaBucket(id: "weekly", title: "Weekly", shortLabel: "Weekly", usedPercent: 55,
+                                 resetAt: reset, rawWindowSeconds: week)
+        let samples = [-10, -8, -6, -4, -2, 0].map { offset in
+            let at = now.addingTimeInterval(Double(offset * 3_600 - 60))
+            return FillTimelinePoint(accountId: "first-local", tool: .codex, bucketId: "weekly", slotStart: at,
+                                     usedPercent: 55 + Double(offset) * 0.5, sampledAt: at, resetAt: reset,
+                                     rawWindowSeconds: week)
+        }
+        let cycles = [1, 2].map { ago in
+            let end = reset.addingTimeInterval(Double(-ago * week))
+            let start = end.addingTimeInterval(Double(-week))
+            return SubscriptionWindowSample(accountId: "first-local", tool: .codex, bucketId: "weekly",
+                windowEnd: end.addingTimeInterval(60), windowStart: start, rawWindowSeconds: week,
+                peakUsedPercent: 70, lastUsedPercent: 70, firstSeenAt: start, lastSeenAt: end,
+                completedAt: end.addingTimeInterval(60))
+        }
+        let identity = AccountIdentity(id: "first-local", tool: .codex, accountId: "synthetic-portable-account",
+                                       source: .oauthCLI)
+        let published = DeviceSyncLocalQuota(
+            identity: identity,
+            snapshot: .init(accountId: "first-local", tool: .codex, buckets: [bucket], queriedAt: now.addingTimeInterval(-20)),
+            evidence: ["weekly": .init(observations: samples, cycles: cycles)])
+        let firstQuota = DeviceSyncQuotaService(engine: first)
+        try await firstQuota.publish(local: [published], enabled: true, now: now)
+        try await firstQuota.publishForecast(local: [published], enabled: true, now: now)
+
+        // A second Mac signed in to the same account, with an older reading
+        // and no history of its own, shows the first Mac's snapshot and lane.
+        try await second.pull()
+        var older = bucket
+        older.usedPercent = 40
+        let reading = DeviceSyncLocalQuota(
+            identity: .init(id: "second-local", tool: .codex, accountId: "synthetic-portable-account", source: .oauthCLI),
+            snapshot: .init(accountId: "second-local", tool: .codex, buckets: [older], queriedAt: now.addingTimeInterval(-600)))
+        let selection = try await DeviceSyncQuotaService(engine: second).read(local: [reading], enabled: true, now: now)
+        XCTAssertNotNil(selection.sharedSnapshots["second-local"])
+        let expected = try await MainActor.run { () -> QuotaPaceForecast? in
+            let service = QuotaService(adapters: [:], mockProvider: { false })
+            service.applyDeviceSyncQuota(selection)
+            return service.paceForecast(accountId: "second-local", bucket: older, now: now)
+        }
+
+        try await phone.pull()
+        let viewer = SyncViewer(engine: phone, wallSeconds: { 1_800_000_000 })
+        let accounts = try await viewer.quota()
+        let account = try XCTUnwrap(accounts.first)
+        let shown = try await viewer.quotaForecast(account: account, bucket: try XCTUnwrap(account.buckets.first))
+        XCTAssertNotNil(shown.forecast)
+        XCTAssertEqual(shown.forecast, expected)
+        XCTAssertEqual(shown.evidence.observations.count, 6)
+        XCTAssertEqual(shown.evidence.cycles.count, 2)
+        let lanes = try await viewer.quotaForecastLanes()
+        XCTAssertEqual(lanes.laneCount, 1)
+        await first.stop()
+        await second.stop()
+        await phone.stop()
+    }
+
     func testQuotaLatestAccountPrivacyThrottleAndDisableThroughLoopbackRelay() async throws {
         let root = try temporaryRoot()
         let relay = try LocalDeviceSyncRelay(root: root)

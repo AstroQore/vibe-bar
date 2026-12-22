@@ -1,25 +1,5 @@
 import Foundation
 
-/// Activity inputs used when a quota refresh records its pace forecast.
-///
-/// The heatmap and daily token history live in the cost layer, which Core's
-/// quota path has no handle on. The App injects them through
-/// `QuotaService.activityContextProvider` so the *recorded* forecast matches
-/// the one the popover renders live; with nothing injected the forecast falls
-/// back to a time-only activity profile, which is still a valid — just less
-/// personalised — projection.
-public struct QuotaActivityContext: Equatable, Sendable {
-    public let heatmap: UsageHeatmap?
-    public let dailyActivity: [DailyCostPoint]
-
-    public static let empty = QuotaActivityContext()
-
-    public init(heatmap: UsageHeatmap? = nil, dailyActivity: [DailyCostPoint] = []) {
-        self.heatmap = heatmap
-        self.dailyActivity = dailyActivity
-    }
-}
-
 /// QuotaService routes a request to the right adapter, tracks last-success
 /// quota per account so callers can fall back to cached data on transient
 /// failures, and supports a global mock-mode override.

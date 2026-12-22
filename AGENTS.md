@@ -125,8 +125,14 @@ Targets:
 - **`VibeBarSyncKit`** — library, built from `Sources/VibeBarSyncKit`.
   The device sync v2 protocol, store and engine, also consumed by the
   iPhone client (`AstroQore/vibe-bar-ios`), so it is the one target that
-  builds for iOS. Foundation, CryptoKit, SQLite and zlib only: no AppKit,
-  no home-directory or Keychain access, no dependency on `VibeBarCore`.
+  builds for iOS. It also owns the quota bucket model and the pace
+  forecast a quota bar draws (`Quota/`: `QuotaBucket`, `QuotaPaceForecast`,
+  `QuotaForecastBarProjection`, `FillTimelinePoint`,
+  `SubscriptionWindowSample`, `QuotaActivityContext`, the
+  `quota-forecast` lane codec), so a phone computes the Mac's forecast with
+  the Mac's code. Foundation, CryptoKit, SQLite, zlib and
+  `VibeBarLocalization` only: no AppKit, no home-directory or Keychain
+  access, no dependency on `VibeBarCore`.
   The host supplies the store directory, the key backend, the system
   events and the "disabled" switch. `VibeBarCore` re-exports it
   (`Compat/VibeBarSyncKitReexport.swift`) and extends it through
@@ -646,6 +652,11 @@ events, demo-mode switch (`SyncStoreMac`, `SyncIdentityStoreMac`,
 extensions. `SyncViewer` and `SyncViewerPayloads` are the read side a
 phone shows; they decode the same documented payloads the Mac services
 write, and `DeviceSyncViewerTests` holds the two to one wire form.
+`SyncQuotaForecast` (lane decode, normalisation, `merged`), `QuotaPaceForecast`
+and the bucket model are in the kit as well, so `SyncViewer.quotaForecast`
+computes a synced bucket's forecast by the Mac's rule for an account another
+device last read; `DeviceSyncViewerForecastTests` compares it with
+`QuotaService.paceForecast`.
 A phone joins with `SyncJoinRole.viewer`: the roster records a `source`
 entry with `SyncJoinRole.viewerGrants`, so the roster wire and Relay are
 unchanged. After a change to the kit, also build it for iOS:
@@ -2954,8 +2965,9 @@ AstroQore/vibe-bar-i18n                 ← the only place a string is written
   implementations/swift/                ← VibeBarLocalization: L10n + .lproj, generated, committed
           │  pinned by tag
           ▼
-Package.swift  .package(url: ".../vibe-bar-i18n.git", exact: "0.33.0")
+Package.swift  .package(url: ".../vibe-bar-i18n.git", exact: "0.34.0")
 Sources/VibeBarCore  imports and re-exports VibeBarLocalization (AppLocalization.swift)
+Sources/VibeBarSyncKit  imports it where the forecast and display mode name things
 Scripts/build_app.sh copies vibe-bar-i18n_VibeBarLocalization.bundle into Vibe Bar.app
 ```
 

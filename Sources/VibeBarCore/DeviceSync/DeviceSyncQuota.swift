@@ -287,20 +287,9 @@ enum SyncQuota {
                      grantExpiresAt: expires.map { Date(timeIntervalSince1970: Double($0)) })
     }
 
-    private static let uuid = try! NSRegularExpression(pattern: #"(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"#)
-
     static func safeLabel(_ raw: String?, limit: Int) -> String? {
-        guard let raw, raw.utf8.count <= limit, !raw.contains("@"),
-              !raw.unicodeScalars.contains(where: {
-                  CharacterSet.controlCharacters.contains($0) || $0.properties.generalCategory == .format
-              }),
-              uuid.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)) == nil else { return nil }
-        return VisibleSecretRedactor.dropIfSensitive(raw)
+        SyncQuotaWire.safeLabel(raw, limit: limit)
     }
 
-    static func seconds(_ date: Date) -> Int64? {
-        let seconds = date.timeIntervalSince1970
-        guard (1...32_503_680_000).contains(seconds) else { return nil }
-        return Int64(seconds)
-    }
+    static func seconds(_ date: Date) -> Int64? { SyncQuotaWire.seconds(date) }
 }

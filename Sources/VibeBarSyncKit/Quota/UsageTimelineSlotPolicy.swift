@@ -47,13 +47,4 @@ public enum UsageTimelineSlotPolicy {
             return 16 * 7
         }
     }
-
-    /// Effective retention horizon: the natural horizon, further shortened when
-    /// the user asked for a finite retention window.
-    public static func retentionHorizonDays(windowSeconds: Int?, retentionDays: Int) -> Int {
-        let natural = naturalRetentionDays(windowSeconds: windowSeconds)
-        return CostDataSettings.isUnlimitedRetention(retentionDays)
-            ? natural
-            : min(natural, max(1, retentionDays))
-    }
 }

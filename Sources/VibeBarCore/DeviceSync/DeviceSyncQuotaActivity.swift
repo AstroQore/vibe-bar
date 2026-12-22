@@ -1,14 +1,6 @@
 import Foundation
 
 extension QuotaActivityContext {
-    /// The ledger's detail slots name absolute instants. UTC makes the
-    /// activity model portable across time zones and daylight-saving changes.
-    static let synchronizedCalendar: Calendar = {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
-        return calendar
-    }()
-
     struct UsageAccumulator {
         var cells = Array(repeating: Array(repeating: 0, count: 24), count: 7)
         var days: [Date: Int] = [:]

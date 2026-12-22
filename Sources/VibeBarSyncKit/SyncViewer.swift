@@ -16,6 +16,7 @@ public actor SyncViewer {
     private let wallSeconds: @Sendable () -> Int64
     private var requests: [String: (nonce: String, target: String, expires: Int64)] = [:]
     private var clearedRequests = false
+    private var forecastLanes: (revision: UInt64, devices: [String], lanes: SyncViewQuotaForecastLanes)?
 
     public init(engine: DeviceSyncEngine,
                 wallSeconds: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970) }) {
@@ -35,6 +36,38 @@ public actor SyncViewer {
 
     public func quota() async throws -> [SyncViewQuotaAccount] {
         SyncViewerPayloads.quota(try await records(SyncCollection.quota), now: wallSeconds())
+    }
+
+    /// Every other device's `quota-forecast` lanes, read with the Mac's
+    /// count and size caps. Cached until the collection's verified revision
+    /// or the set of devices changes.
+    public func quotaForecastLanes() async throws -> SyncViewQuotaForecastLanes {
+        let revision = await engine.collectionRevision(SyncQuotaForecast.collection)
+        let devices = await engine.devices().filter { !$0.isLocal && $0.state != .revoked }.map(\.id).sorted()
+        if let cached = forecastLanes, cached.revision == revision, cached.devices == devices { return cached.lanes }
+        var records: [String: [SyncJSON]] = [:]
+        for device in devices {
+            try Task.checkCancellation()
+            // One row over the cap is enough to know the device is ignored.
+            records[device] = try await engine.store.visible(owner: device, collection: SyncQuotaForecast.collection,
+                                                             limit: SyncQuotaForecast.maximumLanes + 1,
+                                                             maximumPayloadBytes: SyncQuotaForecast.maximumBytes)
+        }
+        let lanes = SyncViewerPayloads.quotaForecastLanes(records, now: wallSeconds())
+        forecastLanes = (revision, devices, lanes)
+        return lanes
+    }
+
+    /// The forecast a Mac draws on this bucket's quota bar: the verdict,
+    /// the projected range at reset and the evidence behind it. See
+    /// `SyncViewerPayloads.quotaForecast` for the rule and for `activity`.
+    public func quotaForecast(account: SyncViewQuotaAccount, bucket: SyncViewQuotaBucket,
+                              activity: QuotaActivityContext = .empty,
+                              allowsPostResetGrace: Bool = false) async throws -> SyncViewQuotaForecast {
+        let lanes = try await quotaForecastLanes()
+        return SyncViewerPayloads.quotaForecast(account: account, bucket: bucket, lanes: lanes, activity: activity,
+                                                now: Date(timeIntervalSince1970: Double(wallSeconds())),
+                                                allowsPostResetGrace: allowsPostResetGrace)
     }
 
     public func sessions() async throws -> [SyncViewSession] {

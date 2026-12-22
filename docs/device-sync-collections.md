@@ -109,6 +109,14 @@ days, cached by ledger revision and UTC day. Folded daily rollups lack the
 timestamps needed by that projection. Disabling quota sync restores the
 local snapshot, sampling, cycles, activity and calendar.
 
+The lane codec and the estimator live in `VibeBarSyncKit`, so a viewer runs
+the same code: `SyncViewer.quotaForecast(account:bucket:)` merges every
+non-revoked device's lane for the selected account and bucket, models the
+bucket as a Mac does with no reading of its own, and evaluates at the
+snapshot's fetch time in UTC. A viewer indexes no request detail, so it
+passes no activity profile unless the caller supplies one; the result then
+equals a Mac's with usage sync off.
+
 ## `session`
 
 Kind `session_block`. Identifier is
