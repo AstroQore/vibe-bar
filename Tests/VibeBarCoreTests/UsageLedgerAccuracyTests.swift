@@ -227,6 +227,41 @@ final class UsageLedgerAccuracyTests: XCTestCase {
         )
     }
 
+    /// The parent runs on the priority tier, so its copy of the shared
+    /// review is priced differently from the guardian's own. Whichever
+    /// rollout the pass reads first, the snapshot counts the copy the
+    /// ledger keeps, and the two agree on the bill.
+    func testSnapshotCountsTheLedgersCopyOfASharedReviewInEitherReadOrder() async throws {
+        var costs: [Double] = []
+        for parentFirst in [true, false] {
+            let home = try makeHome("SnapshotOrder")
+            defer { try? FileManager.default.removeItem(at: home) }
+            let (ledger, directory) = try UsageLedgerFixtures.makeLedger("SnapshotOrder")
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let at = now.addingTimeInterval(-3_600)
+            var parent = parentRollout(at)
+            parent.insert(#"{"timestamp":"\#(stamp(at.addingTimeInterval(3)))","type":"turn_context","payload":{"model":"gpt-5","service_tier":"priority"}}"#,
+                          at: 3)
+            let older = now.addingTimeInterval(-600), newer = now.addingTimeInterval(-300)
+            try write(parent, to: sessionsDirectory(home).appendingPathComponent(parentName),
+                      modified: parentFirst ? newer : older)
+            try write(guardianRollout(at), to: sessionsDirectory(home).appendingPathComponent(guardianName),
+                      modified: parentFirst ? older : newer)
+
+            // A cold pass and a replay from the scan cache read the same.
+            for pass in ["cold", "cached"] {
+                let snapshot = await CostUsageScanner.scan(tool: .codex, homeDirectory: home.path, now: now, eventSink: ledger)
+                let cost = try XCTUnwrap(snapshot?.allTimeCostUSD)
+                let micros = try rows(directory, "SELECT SUM(cost_micros) FROM usage_events")
+                let ledgerCost = try XCTUnwrap(Double(try XCTUnwrap(micros.first?.first))) / 1_000_000
+                XCTAssertEqual(cost, ledgerCost, accuracy: 1e-5, "parent first: \(parentFirst), \(pass)")
+                XCTAssertEqual(snapshot?.allTimeTokens, 2_100 + 13_200 + 14_070, "parent first: \(parentFirst), \(pass)")
+                costs.append(cost)
+            }
+        }
+        XCTAssertEqual(Set(costs.map { ($0 * 1e9).rounded() }).count, 1, "one bill in every order: \(costs)")
+    }
+
     /// The ledger rule on its own, below the scanner: the parent's copy
     /// never replaces the guardian's, and the guardian's always replaces
     /// the parent's.
