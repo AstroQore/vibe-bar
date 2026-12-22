@@ -10,22 +10,22 @@ public enum SyncStoreError: Error, Equatable, Sendable {
 }
 
 /// Owned by SyncStore. Statements and connection never cross its executor.
-final class SyncDatabase {
-    enum Value {
+public final class SyncDatabase {
+    public enum Value {
         case null
         case int(Int64)
         case text(String)
         case bytes(Data)
 
-        var text: String? { if case let .text(value) = self { return value }; return nil }
-        var int: Int64? { if case let .int(value) = self { return value }; return nil }
-        var bytes: Data? { if case let .bytes(value) = self { return value }; return nil }
+        public var text: String? { if case let .text(value) = self { return value }; return nil }
+        public var int: Int64? { if case let .int(value) = self { return value }; return nil }
+        public var bytes: Data? { if case let .bytes(value) = self { return value }; return nil }
     }
 
     private let handle: OpaquePointer
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
-    init(url: URL, flags: Int32) throws {
+    public init(url: URL, flags: Int32) throws {
         var handle: OpaquePointer?
         // macOS temporary directories may be reached through /var. Resolve
         // the parent, leaving the database filename for SQLite's no-follow check.
@@ -44,12 +44,12 @@ final class SyncDatabase {
 
     deinit { sqlite3_close_v2(handle) }
 
-    func exec(_ sql: String) throws {
+    public func exec(_ sql: String) throws {
         let status = sqlite3_exec(handle, sql, nil, nil, nil)
         guard status == SQLITE_OK else { throw SyncStoreError.sqlite(status) }
     }
 
-    func transaction<T>(_ body: () throws -> T) throws -> T {
+    public func transaction<T>(_ body: () throws -> T) throws -> T {
         try exec("BEGIN IMMEDIATE")
         do {
             let result = try body()
@@ -61,17 +61,17 @@ final class SyncDatabase {
         }
     }
 
-    func run(_ sql: String, _ values: [Value] = []) throws {
+    public func run(_ sql: String, _ values: [Value] = []) throws {
         try rows(sql, values) { _ in }
     }
 
-    func all(_ sql: String, _ values: [Value] = []) throws -> [[Value]] {
+    public func all(_ sql: String, _ values: [Value] = []) throws -> [[Value]] {
         var result: [[Value]] = []
         try rows(sql, values) { result.append($0) }
         return result
     }
 
-    func rows(_ sql: String, _ values: [Value], receive: ([Value]) throws -> Void) throws {
+    public func rows(_ sql: String, _ values: [Value], receive: ([Value]) throws -> Void) throws {
         var opened: OpaquePointer?
         let status = sqlite3_prepare_v2(handle, sql, -1, &opened, nil)
         guard status == SQLITE_OK, let statement = opened else {
@@ -118,10 +118,10 @@ final class SyncDatabase {
     }
 }
 
-final class SyncIdentityLock {
+public final class SyncIdentityLock {
     private let fd: Int32
 
-    init(_ url: URL) throws {
+    public init(_ url: URL) throws {
         let fd = Darwin.open(url.path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, S_IRUSR | S_IWUSR)
         guard fd >= 0 else { throw SyncStoreError.sqlite(errno) }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {

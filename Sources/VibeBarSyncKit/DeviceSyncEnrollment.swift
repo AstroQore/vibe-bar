@@ -1,33 +1,31 @@
 import CryptoKit
 import Foundation
 
-public struct SyncBootstrapDraft: Sendable {
-    public let signingPublicKey: String
-    public let agreementPublicKey: String
-    public let recoveryCode: String
-    let identity: SyncIdentity
-    let recovery: SyncRecoveryKey
-}
-
 public struct SyncPairingRequest: Sendable, Equatable {
     public let name: String
-    public let kind: SyncDeviceKind
+    public let role: SyncJoinRole
     public let check: String
 
-    public init(name: String, kind: SyncDeviceKind, check: String) {
+    public var kind: SyncDeviceKind { role.deviceKind }
+
+    public init(name: String, role: SyncJoinRole, check: String) {
         self.name = name
-        self.kind = kind
+        self.role = role
         self.check = check
+    }
+
+    public init(name: String, kind: SyncDeviceKind, check: String) {
+        self.init(name: name, role: kind == .full ? .full : .source, check: check)
     }
 }
 
 public struct SyncRecoverySession: Sendable {
     public let activeDevices: [String: SyncDeviceKind]
-    let recovery: SyncRecoveryKey
-    let pin: SyncRosterPin
-    let heads: [String: [String: SyncCheckpoint]]
-    let keys: [SyncCollectionKey: Data]
-    let device: String
+    package let recovery: SyncRecoveryKey
+    package let pin: SyncRosterPin
+    package let heads: [String: [String: SyncCheckpoint]]
+    package let keys: [SyncCollectionKey: Data]
+    package let device: String
 }
 
 extension DeviceSyncEngine {
@@ -88,7 +86,7 @@ extension DeviceSyncEngine {
         }
     }
 
-    func finishBootstrap(_ current: Context) async throws {
+    package func finishBootstrap(_ current: Context) async throws {
         guard let request = try await store.metadata("control"), let wire = request["roster"] else {
             throw SyncProtocolError("missing_publication")
         }
@@ -146,7 +144,14 @@ extension DeviceSyncEngine {
     }
 
     public func join(code: String, name: String, kind: SyncDeviceKind = .full) async throws -> String {
-        try await exclusive {
+        try await join(code: code, name: name, role: kind == .full ? .full : .source)
+    }
+
+    /// A viewer joins as a roster `source`; only the sealed request says it
+    /// wants read grants, so an approver that predates viewers refuses it.
+    public func join(code: String, name: String, role: SyncJoinRole) async throws -> String {
+        let kind = role.deviceKind
+        return try await exclusive {
             let invite = try SyncInvitation(text: code, allowLoopback: allowLoopback)
             try await discardUnfinishedEnrollment { $0.identity.invitations["joining"] == code }
             let current: Context
@@ -163,7 +168,7 @@ extension DeviceSyncEngine {
             } else {
                 var identity = SyncIdentity()
                 identity.invitations["joining"] = code
-                join = try identity.points.merging(.object(["name": .string(name), "kind": .string(kind.rawValue),
+                join = try identity.points.merging(.object(["name": .string(name), "kind": .string(role.rawValue),
                     "token": .string(SyncCrypto.tokenHash(identity.token))]))
                 sealed = try SyncPairing.seal(join, slot: .join, invitation: invite)
                 let config = Configuration(account: Self.newID(), workspace: invite.workspace, device: nil,
@@ -198,7 +203,7 @@ extension DeviceSyncEngine {
         }
     }
 
-    func finishJoin(_ current: Context) async throws -> String {
+    package func finishJoin(_ current: Context) async throws -> String {
         guard let code = current.identity.invitations["joining"],
               let join = try await store.metadata("join")?["join"] else { throw SyncProtocolError("missing_pairing") }
         let invitation = try SyncInvitation(text: code, allowLoopback: allowLoopback)
@@ -231,7 +236,7 @@ extension DeviceSyncEngine {
             let current = try await member(writing: true)
             let (join, _) = try await pendingJoin(code, current: current)
             return try SyncPairingRequest(name: join["name"]!.nonempty(),
-                kind: SyncDeviceKind(rawValue: join["kind"]!.text!)!, check: SyncPairing.check(join))
+                role: SyncJoinRole(rawValue: join["kind"]!.text!)!, check: SyncPairing.check(join))
         }
     }
 
@@ -254,9 +259,12 @@ extension DeviceSyncEngine {
                 try await catchUp()
                 let current = try await member(writing: true)
                 let old = current.pin!.latest!
-                let kind = SyncDeviceKind(rawValue: join["kind"]!.text!)!
+                let role = SyncJoinRole(rawValue: join["kind"]!.text!)!
+                let kind = role.deviceKind
                 let grants: [String: SyncGrant]
-                if kind == .full {
+                if role == .viewer {
+                    grants = SyncJoinRole.viewerGrants.filter { old.collections[$0.key] != nil }
+                } else if kind == .full {
                     grants = Dictionary(uniqueKeysWithValues: old.collections.keys.map { ($0, .readWrite) })
                 } else if let sourceGrants {
                     try syncRequire(sourceGrants.keys.allSatisfy { old.collections[$0] != nil }, "unknown_collection")
@@ -301,7 +309,7 @@ extension DeviceSyncEngine {
         }
     }
 
-    func pruneInvitations(_ current: Context) async throws -> Context {
+    package func pruneInvitations(_ current: Context) async throws -> Context {
         guard !current.identity.invitations.isEmpty else { return current }
         var next = current
         let now = timing.wallSeconds()
@@ -494,7 +502,7 @@ extension DeviceSyncEngine {
         }
     }
 
-    func resumeRecovery(_ current: Context) async throws {
+    package func resumeRecovery(_ current: Context) async throws {
         guard let request = try await store.metadata("control"), let wire = request["roster"], var pin = current.pin else {
             throw SyncProtocolError("missing_publication")
         }
@@ -509,9 +517,9 @@ extension DeviceSyncEngine {
     }
 
     private struct EnrollmentFeed {
-        var chain: [SyncJSON] = []
-        var heads: [SyncJSON] = []
-        var packets: [SyncJSON] = []
+        package var chain: [SyncJSON] = []
+        package var heads: [SyncJSON] = []
+        package var packets: [SyncJSON] = []
     }
 
     private func enrollmentFeed(_ current: Context) async throws -> EnrollmentFeed {
@@ -534,7 +542,7 @@ extension DeviceSyncEngine {
         throw SyncProtocolError("feed_not_drained")
     }
 
-    func publishRoster(_ request: SyncJSON, expected: SyncRoster, current: Context) async throws {
+    package func publishRoster(_ request: SyncJSON, expected: SyncRoster, current: Context) async throws {
         do {
             let receipt = try await current.relay.roster(current.workspace, token: current.identity.token, bytes: request.encoded())
             try Self.receipt(receipt, roster: expected)
@@ -544,7 +552,7 @@ extension DeviceSyncEngine {
         }
     }
 
-    func confirmRoster(_ roster: SyncRoster, current: Context) async throws {
+    package func confirmRoster(_ roster: SyncRoster, current: Context) async throws {
         guard var pin = current.pin else { throw SyncProtocolError("broken_chain") }
         _ = try pin.observe(roster.wire)
         try await store.persist(roster)
@@ -553,7 +561,7 @@ extension DeviceSyncEngine {
         context = next
     }
 
-    func saveIdentityWithNewKeys(_ keys: [SyncCollectionKey: Data]) async throws {
+    package func saveIdentityWithNewKeys(_ keys: [SyncCollectionKey: Data]) async throws {
         guard var current = context else { throw SyncProtocolError("not_configured") }
         current.identity.keys = keys
         try await saveIdentity(current)
@@ -570,7 +578,7 @@ extension DeviceSyncEngine {
         return heads
     }
 
-    static func publication(_ roster: SyncRoster, previous: SyncRoster?, keys: [SyncCollectionKey: Data],
+    package static func publication(_ roster: SyncRoster, previous: SyncRoster?, keys: [SyncCollectionKey: Data],
                                     heads: [String: [String: SyncCheckpoint]]? = nil) throws -> SyncJSON {
         let required = SyncKeyPacket.required(previous: previous, candidate: roster).sorted {
             ($0.collection, $0.generation, $0.recipient) < ($1.collection, $1.generation, $1.recipient)
@@ -587,7 +595,7 @@ extension DeviceSyncEngine {
         return .object(["roster": roster.wire, "key_packets": .array(packets)])
     }
 
-    static func rotatedRings(names: Set<String>, old: SyncRoster?, identity: inout SyncIdentity) throws -> [SyncJSON] {
+    package static func rotatedRings(names: Set<String>, old: SyncRoster?, identity: inout SyncIdentity) throws -> [SyncJSON] {
         var rings: [SyncJSON] = []
         let allNames = names.union(old?.collections.keys.map { $0 } ?? [])
         for name in allNames.sorted() {
@@ -604,7 +612,7 @@ extension DeviceSyncEngine {
         return rings
     }
 
-    static func successor(_ old: SyncRoster, signer: String) -> SyncJSON {
+    package static func successor(_ old: SyncRoster, signer: String) -> SyncJSON {
         old.wire.without(["signature", "recovery_signature"]).merging(.object(["version": .int(old.version + 1),
             "previous": .string(old.hash), "signer": .string(signer)]))
     }
@@ -619,7 +627,7 @@ extension DeviceSyncEngine {
         device.setting("status", .string("revoked")).setting("last", SyncCheckpoint.encode(heads))
     }
 
-    static func requireFull(_ current: Context) throws {
+    package static func requireFull(_ current: Context) throws {
         try syncRequire(current.configuration.kind == .full, "unauthorized_signer")
     }
 

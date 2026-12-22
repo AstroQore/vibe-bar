@@ -1,10 +1,5 @@
 import Foundation
 
-struct SyncUsageReceipt: Sendable {
-    let digest: Data
-    let acknowledgedAt: Int64
-}
-
 struct SyncUsagePublicationState: Sendable {
     let complete: Bool
     let receipts: [String: SyncUsageReceipt]

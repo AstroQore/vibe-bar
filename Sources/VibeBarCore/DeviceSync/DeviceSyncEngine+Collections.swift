@@ -18,14 +18,19 @@ extension DeviceSyncEngine: DeviceSyncLibraryCollectionEnsuring {
                        let roster = loaded.pin!.latest!
                        return roster.devices[loaded.device]?.reads(name) != true
                            || loaded.identity.keys[.generation(name, 1)] != nil
-                   }) { return }
+                   }), Self.viewerGaps(loaded.pin!.latest!, names: names).isEmpty { return }
 
                 // This also recovers a publication accepted before its receipt was lost.
                 try await catchUp()
                 let current = try await member()
                 let old = current.pin!.latest!
                 let missing = names.subtracting(old.collections.keys)
-                guard !missing.isEmpty else { return }
+                // A full device older than viewers adds a collection for
+                // full devices only; give viewers the grant it left out.
+                let gaps = Self.viewerGaps(old, names: names)
+                guard !missing.isEmpty || !gaps.isEmpty else { return }
+                // Only a full device signs rosters; a viewer waits for one.
+                guard !missing.isEmpty || old.devices[current.device]?.kind == .full else { return }
                 _ = try await member(writing: true)
                 try Self.requireFull(current)
                 try syncRequire(old.collections.count + missing.count <= 64, "invalid_collection_count")
@@ -35,11 +40,22 @@ extension DeviceSyncEngine: DeviceSyncLibraryCollectionEnsuring {
                 let grants = SyncJSON.object(Dictionary(uniqueKeysWithValues: missing.map {
                     (SyncJSONKey($0), .string(SyncGrant.readWrite.rawValue))
                 }))
+                let viewerGrants = SyncJSON.object(Dictionary(uniqueKeysWithValues: missing.compactMap { name in
+                    SyncJoinRole.viewerGrants[name].map { (SyncJSONKey(name), .string($0.rawValue)) }
+                }))
                 let devices = old.wire["devices"]!.items!.map { device in
-                    guard device["status"] == .string("active"), device["kind"] == .string("full") else {
-                        return device
+                    guard device["status"] == .string("active") else { return device }
+                    if device["kind"] == .string("full") {
+                        return device.setting("grants", device["grants"]!.merging(grants))
                     }
-                    return device.setting("grants", device["grants"]!.merging(grants))
+                    // A viewer follows the collections people look at.
+                    if let id = device["id"]?.text, old.devices[id]?.isViewer == true {
+                        let owed = SyncJSON.object(Dictionary(uniqueKeysWithValues: (gaps[id] ?? [:]).map {
+                            (SyncJSONKey($0.key), .string($0.value.rawValue))
+                        }))
+                        return device.setting("grants", device["grants"]!.merging(viewerGrants).merging(owed))
+                    }
+                    return device
                 }
                 let unsigned = Self.successor(old, signer: current.device)
                     .setting("devices", .array(devices)).setting("collections", .array(rings))
@@ -58,5 +74,16 @@ extension DeviceSyncEngine: DeviceSyncLibraryCollectionEnsuring {
             let latest = try await member().pin!.latest!
             guard names.isSubset(of: latest.collections.keys) else { throw SyncRelayError.rosterConflict }
         }
+    }
+
+    /// Viewer grants an active viewer lacks for collections that already exist.
+    static func viewerGaps(_ roster: SyncRoster, names: Set<String>) -> [String: [String: SyncGrant]] {
+        var gaps: [String: [String: SyncGrant]] = [:]
+        for device in roster.devices.values where device.isViewer {
+            for name in names where roster.collections[name] != nil && device.grants[name] == nil {
+                if let grant = SyncJoinRole.viewerGrants[name] { gaps[device.id, default: [:]][name] = grant }
+            }
+        }
+        return gaps
     }
 }

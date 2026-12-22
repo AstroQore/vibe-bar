@@ -9,7 +9,7 @@ public enum SyncRelayError: Error, Equatable, Sendable {
     case recordTooLarge, rosterTooLarge, requestTooLarge, storagePressure
     case rateLimited, rateLimitedFor(Duration), unavailable, invalidResponse, httpStatus(Int)
 
-    var rateLimitDelay: Duration? {
+    public var rateLimitDelay: Duration? {
         switch self {
         case .rateLimited: return .zero
         case let .rateLimitedFor(delay): return delay
@@ -18,19 +18,24 @@ public enum SyncRelayError: Error, Equatable, Sendable {
     }
 }
 
-struct SyncFeedPage: Sendable {
-    enum Kind: String, Sendable { case roster, keyPacket = "key_packet", head, record }
+public struct SyncFeedPage: Sendable {
+    public enum Kind: String, Sendable { case roster, keyPacket = "key_packet", head, record }
 
-    struct Change: Sendable {
-        let kind: Kind
-        let object: SyncJSON
+    public struct Change: Sendable {
+        public let kind: Kind
+        public let object: SyncJSON
+
+        public init(kind: Kind, object: SyncJSON) {
+            self.kind = kind
+            self.object = object
+        }
     }
 
-    let changes: [Change]
-    let next: String
-    let drained: Bool
+    public let changes: [Change]
+    public let next: String
+    public let drained: Bool
 
-    init(_ value: SyncJSON) throws {
+    public init(_ value: SyncJSON) throws {
         try value.shape(["changes", "next_after", "drained"])
         next = try value["next_after"]!.nonempty()
         guard let drained = value["drained"]!.boolean else { throw SyncRelayError.invalidResponse }
@@ -51,7 +56,7 @@ struct SyncFeedPage: Sendable {
 public struct SyncFirstDeviceCredential: Sendable {
     public let workspace: String
     public let device: String
-    let token: Data
+    public let token: Data
 
     public init(canonicalJSON: Data) throws {
         let value = try SyncJSON.parse(canonicalJSON)
@@ -61,7 +66,7 @@ public struct SyncFirstDeviceCredential: Sendable {
         token = try SyncCrypto.binary(value["token"], 32)
     }
 
-    init(workspace: String, device: String, token: Data) {
+    public init(workspace: String, device: String, token: Data) {
         self.workspace = workspace
         self.device = device
         self.token = token
@@ -75,27 +80,33 @@ public struct SyncFirstDeviceCredential: Sendable {
     }
 }
 
-struct SyncRelayClient: Sendable {
-    static let maximum = 4 << 20
-    let origin: SyncRelayOrigin
-    struct Response: Sendable {
-        let status: Int
-        let body: Data
-        var retryAfter: String?
+public struct SyncRelayClient: Sendable {
+    public static let maximum = 4 << 20
+    public let origin: SyncRelayOrigin
+    public struct Response: Sendable {
+        public let status: Int
+        public let body: Data
+        public var retryAfter: String?
+
+        public init(status: Int, body: Data, retryAfter: String? = nil) {
+            self.status = status
+            self.body = body
+            self.retryAfter = retryAfter
+        }
     }
 
-    typealias Transport = @Sendable (URLRequest) async throws -> Response
+    public typealias Transport = @Sendable (URLRequest) async throws -> Response
     private let transport: Transport
     private let attempts: Int
 
     private final class NoRedirect: NSObject, URLSessionTaskDelegate, Sendable {
-        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+        public func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                         newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
             completionHandler(nil)
         }
     }
 
-    init(origin: SyncRelayOrigin, attempts: Int = 5, transport: Transport? = nil) {
+    public init(origin: SyncRelayOrigin, attempts: Int = 5, transport: Transport? = nil) {
         self.origin = origin
         self.attempts = max(1, attempts)
         if let transport {
@@ -113,45 +124,45 @@ struct SyncRelayClient: Sendable {
         self.transport = { try await Self.receive($0, session: session) }
     }
 
-    func changes(_ workspace: String, token: Data, after: String, wait: Int = 25, limit: Int = 200) async throws -> SyncFeedPage {
+    public func changes(_ workspace: String, token: Data, after: String, wait: Int = 25, limit: Int = 200) async throws -> SyncFeedPage {
         let query = [URLQueryItem(name: "after", value: after), .init(name: "limit", value: String(limit)),
                      .init(name: "wait", value: String(wait))]
         return try await SyncFeedPage(workspaceRequest(workspace, "changes", method: "GET", token: token, query: query, retry: false))
     }
 
-    func commits(_ workspace: String, token: Data, bytes: Data) async throws -> SyncJSON {
+    public func commits(_ workspace: String, token: Data, bytes: Data) async throws -> SyncJSON {
         try await workspaceRequest(workspace, "commits", token: token, body: bytes)
     }
 
-    func roster(_ workspace: String, token: Data, bytes: Data) async throws -> SyncJSON {
+    public func roster(_ workspace: String, token: Data, bytes: Data) async throws -> SyncJSON {
         try await workspaceRequest(workspace, "roster", token: token, body: bytes)
     }
 
-    func pairings(_ workspace: String, token: Data, id: Data) async throws -> SyncJSON {
+    public func pairings(_ workspace: String, token: Data, id: Data) async throws -> SyncJSON {
         let body = try SyncJSON.object(["pairing": .string(SyncCrypto.b64(id))]).encoded()
         return try await workspaceRequest(workspace, "pairings", token: token, body: body)
     }
 
-    func approvals(_ workspace: String, token: Data, bytes: Data) async throws -> SyncJSON {
+    public func approvals(_ workspace: String, token: Data, bytes: Data) async throws -> SyncJSON {
         try await workspaceRequest(workspace, "approvals", token: token, body: bytes)
     }
 
-    func rotate(_ workspace: String, token: Data, replacement: Data) async throws -> SyncJSON {
+    public func rotate(_ workspace: String, token: Data, replacement: Data) async throws -> SyncJSON {
         let body = try SyncJSON.object(["token": .string(SyncCrypto.tokenHash(replacement))]).encoded()
         return try await workspaceRequest(workspace, "token", token: token, body: body)
     }
 
-    func join(_ id: Data, sealed: SyncJSON) async throws {
+    public func join(_ id: Data, sealed: SyncJSON) async throws {
         let receipt = try await send("/v2/pairings/\(SyncCrypto.b64(id))/join", method: "PUT", body: sealed.encoded(), status: 201)
         try receipt.shape(["accepted"])
         try syncRequire(receipt["accepted"] == .bool(true), "invalid_response")
     }
 
-    func slot(_ id: Data, _ slot: SyncPairing.Slot) async throws -> SyncJSON {
+    public func slot(_ id: Data, _ slot: SyncPairing.Slot) async throws -> SyncJSON {
         try await send("/v2/pairings/\(SyncCrypto.b64(id))/\(slot.rawValue)", method: "GET")
     }
 
-    func challenge(_ workspace: String) async throws -> Data {
+    public func challenge(_ workspace: String) async throws -> Data {
         let result = try await send("/v2/recovery/challenge", body: SyncJSON.object(["workspace": .string(workspace)]).encoded(),
                                     status: 201)
         try result.shape(["challenge", "expires"])
@@ -159,11 +170,11 @@ struct SyncRelayClient: Sendable {
         return try SyncCrypto.binary(result["challenge"], 32)
     }
 
-    func recover(_ proof: SyncJSON) async throws -> SyncJSON {
+    public func recover(_ proof: SyncJSON) async throws -> SyncJSON {
         try await send("/v2/recovery", body: proof.encoded(), status: 201)
     }
 
-    func provisionFirstDevice(workspace: String, draft: SyncBootstrapDraft, adminBearer: String,
+    public func provisionFirstDevice(workspace: String, draft: SyncBootstrapDraft, adminBearer: String,
                               device: String? = nil, sourceMaxBytes: Int64? = nil) async throws -> SyncFirstDeviceCredential {
         try syncRequire(origin.url.host == "127.0.0.1", "admin_requires_loopback")
         _ = try SyncJSON.string(workspace).uuid()

@@ -21,41 +21,25 @@ public struct SyncDeviceSnapshot: Sendable, Equatable {
     }
 }
 
-public struct SyncMutation: Sendable {
-    public let identifier: String
-    public let payload: SyncJSON?
-    let originalProjects: SyncJSON?
-
-    public init(identifier: String, payload: SyncJSON?) {
-        self.init(identifier: identifier, payload: payload, originalProjects: nil)
-    }
-
-    init(identifier: String, payload: SyncJSON?, originalProjects: SyncJSON?) {
-        self.identifier = identifier
-        self.payload = payload
-        self.originalProjects = originalProjects
-    }
-}
-
 public actor DeviceSyncEngine: DeviceSyncControlling {
-    struct Configuration: Sendable {
-        enum Phase: String, Sendable { case bootstrap, joining, member, recovering }
-        let account: String
-        let workspace: String
-        var device: String?
-        let origin: SyncRelayOrigin
-        let kind: SyncDeviceKind
-        var phase: Phase
-        var genesis: String?
+    package struct Configuration: Sendable {
+        package enum Phase: String, Sendable { case bootstrap, joining, member, recovering }
+        package let account: String
+        package let workspace: String
+        package var device: String?
+        package let origin: SyncRelayOrigin
+        package let kind: SyncDeviceKind
+        package var phase: Phase
+        package var genesis: String?
 
-        var wire: SyncJSON {
+        package var wire: SyncJSON {
             .object(["account": .string(account), "workspace": .string(workspace),
                      "device": device.map(SyncJSON.string) ?? .null, "origin": .string(origin.url.absoluteString),
                      "kind": .string(kind.rawValue), "phase": .string(phase.rawValue),
                      "genesis": genesis.map(SyncJSON.string) ?? .null])
         }
 
-        init(account: String, workspace: String, device: String?, origin: SyncRelayOrigin,
+        package init(account: String, workspace: String, device: String?, origin: SyncRelayOrigin,
              kind: SyncDeviceKind, phase: Phase, genesis: String?) {
             self.account = account
             self.workspace = workspace
@@ -66,7 +50,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             self.genesis = genesis
         }
 
-        init(_ value: SyncJSON, allowLoopback: Bool) throws {
+        package init(_ value: SyncJSON, allowLoopback: Bool) throws {
             try value.shape(["account", "workspace", "device", "origin", "kind", "phase", "genesis"])
             account = try value["account"]!.uuid()
             workspace = try value["workspace"]!.uuid()
@@ -82,38 +66,39 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         }
     }
 
-    struct Context: Sendable {
-        var configuration: Configuration
-        var identity: SyncIdentity
-        var pin: SyncRosterPin?
-        let relay: SyncRelayClient
-        var floors: [String: [String: SyncCheckpoint]]
+    package struct Context: Sendable {
+        package var configuration: Configuration
+        package var identity: SyncIdentity
+        package var pin: SyncRosterPin?
+        package let relay: SyncRelayClient
+        package var floors: [String: [String: SyncCheckpoint]]
 
-        var workspace: String { configuration.workspace }
-        var device: String { configuration.device ?? "" }
+        package var workspace: String { configuration.workspace }
+        package var device: String { configuration.device ?? "" }
     }
 
-    let store: SyncStore
-    let vault: SyncIdentityStore
-    let allowLoopback: Bool
+    package let store: SyncStore
+    package let vault: SyncIdentityStore
+    package let allowLoopback: Bool
     private let attempts: Int
     private let transport: SyncRelayClient.Transport?
-    let timing: SyncPollTiming
+    package let timing: SyncPollTiming
+    private let disabled: @Sendable () -> Bool
     private let systemEvents: (@Sendable () -> AsyncStream<SyncSystemEvent>)?
-    var context: Context?
-    private var libraryWriterCache: (owner: String, head: Int64?, records: [String: SyncJSON])?
+    package var context: Context?
+    package var libraryWriterCache: (owner: String, head: Int64?, records: [String: SyncJSON])?
 
     private struct QueuedOperation {
-        let id: UUID
-        let continuation: CheckedContinuation<Void, Error>
+        package let id: UUID
+        package let continuation: CheckedContinuation<Void, Error>
     }
 
     private enum PollPause: Error { case sleeping }
 
     private struct Observation {
-        var head: Int64?
-        var freshAt: Duration?
-        let since: Duration
+        package var head: Int64?
+        package var freshAt: Duration?
+        package let since: Duration
     }
 
     private var operating = false
@@ -139,9 +124,9 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     private var collectionRevisions: [String: UInt64] = [:]
     private var collectionObservers: [UUID: (names: Set<String>, continuation: AsyncStream<Void>.Continuation)] = [:]
 
-    func collectionRevision(_ name: String) -> UInt64 { collectionRevisions[name, default: 0] }
+    public func collectionRevision(_ name: String) -> UInt64 { collectionRevisions[name, default: 0] }
 
-    func collectionChanges(in names: Set<String>) -> AsyncStream<Void> {
+    public func collectionChanges(in names: Set<String>) -> AsyncStream<Void> {
         let id = UUID()
         let (stream, continuation) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
         collectionObservers[id] = (names, continuation)
@@ -153,19 +138,14 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
 
     public private(set) var snapshot = SyncDeviceSnapshot(local: .notConfigured)
 
-    public init(homeDirectory: String = RealHomeDirectory.path) {
-        store = SyncStore(homeDirectory: homeDirectory)
-        vault = SyncIdentityStore()
-        allowLoopback = false
-        attempts = 5
-        transport = nil
-        timing = .live()
-        systemEvents = { SyncSystemEvent.live() }
-    }
-
-    init(store: SyncStore, vault: SyncIdentityStore, allowLoopback: Bool, attempts: Int = 4,
-         transport: SyncRelayClient.Transport? = nil, timing: SyncPollTiming = .live(),
-         systemEvents: (@Sendable () -> AsyncStream<SyncSystemEvent>)? = nil) {
+    /// `systemEvents` reports reachability and sleep; without it the engine
+    /// polls without reacting to either. `disabled` turns every entry point
+    /// into a no-op, for a host showing sample data.
+    public init(store: SyncStore, vault: SyncIdentityStore, allowLoopback: Bool = false, attempts: Int = 4,
+                transport: SyncRelayClient.Transport? = nil, timing: SyncPollTiming = .live(),
+                systemEvents: (@Sendable () -> AsyncStream<SyncSystemEvent>)? = nil,
+                disabled: @escaping @Sendable () -> Bool = { false }) {
+        self.disabled = disabled
         self.store = store
         self.vault = vault
         self.allowLoopback = allowLoopback
@@ -178,7 +158,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     public func devices() -> [SyncDeviceInfo] { snapshot.details }
 
     public func hasStoredState() async -> Bool {
-        guard !DemoMode.isEnabled else { return false }
+        guard !disabled() else { return false }
         return await store.exists()
     }
 
@@ -193,7 +173,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
 
     private func removeObserver(_ id: UUID) { observers[id] = nil }
 
-    func publish(_ state: SyncDeviceState, devices: [String: SyncDeviceState]? = nil,
+    package func publish(_ state: SyncDeviceState, devices: [String: SyncDeviceState]? = nil,
                  details: [SyncDeviceInfo]? = nil) {
         let rows = (details ?? snapshot.details).map { row in
             row.state(row.isLocal ? state : (devices?[row.id] ?? row.state))
@@ -204,12 +184,12 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         for continuation in observers.values { continuation.yield(value) }
     }
 
-    func relay(_ origin: SyncRelayOrigin) -> SyncRelayClient {
+    package func relay(_ origin: SyncRelayOrigin) -> SyncRelayClient {
         .init(origin: origin, attempts: attempts, transport: transport)
     }
 
-    func exclusive<T>(reportFailures: Bool = true, _ body: () async throws -> T) async throws -> T {
-        guard !DemoMode.isEnabled else { throw SyncStoreError.disabled }
+    package func exclusive<T>(reportFailures: Bool = true, _ body: () async throws -> T) async throws -> T {
+        guard !disabled() else { throw SyncStoreError.disabled }
         try await acquireOperation()
         defer { releaseOperation() }
         try Task.checkCancellation()
@@ -287,7 +267,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         }
     }
 
-    func restore() async throws -> Context? {
+    package func restore() async throws -> Context? {
         if let context { return context }
         if !(try await removeRetiredKeys()) { scheduleKeyCleanup() }
         guard let wire = try await store.metadata("configuration") else { return nil }
@@ -307,7 +287,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         return try await pruneInvitations(loaded)
     }
 
-    func configure(_ config: Configuration, identity: SyncIdentity,
+    package func configure(_ config: Configuration, identity: SyncIdentity,
                    metadata: [(String, SyncJSON?)] = []) async throws -> Context {
         let missing = try await store.metadata("configuration") == nil
         try syncRequire(missing, "already_configured")
@@ -321,12 +301,12 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         return context
     }
 
-    func saveIdentity(_ current: Context) async throws {
+    package func saveIdentity(_ current: Context) async throws {
         try await vault.update(current.identity, account: current.configuration.account)
         context = current
     }
 
-    func member(writing: Bool = false) async throws -> Context {
+    package func member(writing: Bool = false) async throws -> Context {
         guard let current = try await restore(), current.configuration.phase == .member,
               current.pin?.latest != nil else { throw SyncProtocolError("not_configured") }
         if let restriction = retry.restriction(at: timing.now()) { throw restriction }
@@ -342,7 +322,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     /// of the result of the first network request.
     @discardableResult
     public func start(automaticPull: Bool = true) async throws -> SyncDeviceState {
-        guard !DemoMode.isEnabled else { return .notConfigured }
+        guard !disabled() else { return .notConfigured }
         return try await exclusive(reportFailures: false) {
             if automaticPull, loop != nil { return snapshot.local }
             do {
@@ -381,7 +361,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     }
 
     public func stop() async {
-        guard !DemoMode.isEnabled else { return }
+        guard !disabled() else { return }
         try? await exclusive {
             endPolling()
             keyCleanup?.task.cancel()
@@ -397,7 +377,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         try await exclusive { try await forgetMembership() }
     }
 
-    func forgetMembership() async throws -> SyncLeaveResult {
+    package func forgetMembership() async throws -> SyncLeaveResult {
         endPolling()
         context = nil
         disconnect()
@@ -653,7 +633,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         return true
     }
 
-    func catchUp() async throws {
+    package func catchUp() async throws {
         for _ in 0..<10_000 {
             guard !sleeping else { throw PollPause.sleeping }
             let current = try await member()
@@ -823,68 +803,16 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         return true
     }
 
-    public func visibleRecords(owner: String, collection: String) async throws -> [SyncJSON] {
-        guard !DemoMode.isEnabled else { return [] }
-        return try await store.visible(owner: owner, collection: collection)
+    public func visibleRecords(owner: String, collection: String, containing: Data? = nil) async throws -> [SyncJSON] {
+        guard !disabled() else { return [] }
+        return try await store.visible(owner: owner, collection: collection, containing: containing)
     }
 
-    func indexedCostContribution(now: Date, calendar: Calendar, scope: SyncUsageAttachment?, excludingMirrorsOf probeIDs: Set<String>) async throws -> DeviceSyncCostContribution {
-        guard context?.configuration.phase == .member else { return .empty }
-        return try await store.costContribution(now: now, calendar: calendar, scope: scope, excludingMirrorsOf: probeIDs)
-    }
-
-    func hasVisibleUsageCoverage() async throws -> Bool {
-        guard let current = context, current.configuration.phase == .member else { return false }
-        let key = try SyncCrypto.binary(.string(SyncCrypto.recordKey(current.identity.recordSecret, SyncUsage.coverageID)), 32)
-        return try await store.hasVisibleUsageCoverage(owner: current.device, key: key)
-    }
-
-    func indexVisibleUsage(identityBatch: [SyncLocalUsageID]?, floors: [ToolType: Date],
-                           now: Date) async throws -> (SyncUsageAttachment?, Bool) {
+    /// This device's id and whether its roster entry is read-only, once it is a member.
+    public func membership() -> (device: String, isViewer: Bool)? {
         guard let current = context, current.configuration.phase == .member,
-              let latest = current.pin?.latest,
-              latest.devices[current.device]?.reads("usage") == true else { return (nil, false) }
-        let devices = latest.devices.mapValues(\.kind)
-        let peers = Set(devices.keys).subtracting([current.device])
-        guard !peers.isEmpty else { return (nil, false) }
-        let changed = try await store.updateUsageIndex(local: current.device, devices: devices, identityBatch: identityBatch,
-                                                      floors: floors, now: now)
-        let published = try await store.usesPublishedUsage(local: current.device)
-        return (SyncUsageAttachment(url: await store.databaseURL, localDevice: current.device,
-                                    devices: peers, published: published, authoritative: try await store.hasCostAuthority(local: current.device)), changed)
-    }
-
-    func usagePublicationState() async throws -> SyncUsagePublicationState {
-        try await exclusive {
-            let current = try await member(writing: true)
-            try await flush("usage")
-            let scope = SyncScope(workspace: current.workspace, collection: "usage", owner: current.device)
-            let complete = try await store.head(scope, phase: .writer)?.complete ?? false
-            return try await SyncUsagePublicationState(complete: complete, receipts: store.publishedUsage(now: timing.wallSeconds()),
-                                                       rulesDigest: store.metadata("usage_project_rules")?.text,
-                                                       archivePricing: store.metadata("usage_archive_pricing")?.text)
-        }
-    }
-
-    func recordUsageArchivePricing(_ revision: String) async throws {
-        try await store.setMetadata("usage_archive_pricing", .string(revision))
-    }
-
-    func usageArchivedPart(_ id: String) async throws -> SyncMutation? {
-        try await exclusive {
-            let current = try await member(writing: true)
-            let key = try SyncCrypto.binary(.string(SyncCrypto.recordKey(current.identity.recordSecret, id)), 32)
-            guard let (record, projects) = try await store.usageArchivePart(id: id, key: key, owner: current.device),
-                  let payload = try current.identity.decrypt(record) else { return nil }
-            return SyncMutation(identifier: id, payload: payload, originalProjects: projects)
-        }
-    }
-
-    func updateLocalUsageProjects(_ unchanged: [SyncMutation], rules: String?) async throws {
-        try await exclusive {
-            _ = try await member(writing: true)
-            try await store.updateLocalUsageProjects(unchanged, rules: rules)
-        }
+              let entry = current.pin?.latest?.devices[current.device] else { return nil }
+        return (current.device, entry.isViewer)
     }
 
     public func submit(collection: String, changes: [SyncMutation], reset: Bool = false,
@@ -899,43 +827,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         }
     }
 
-    func libraryWriterRecords(_ membership: LibraryMembership) async throws -> [String: SyncJSON] {
-        try await exclusive {
-            let current = try await member(writing: true)
-            guard current.workspace == membership.workspace, current.device == membership.owner else {
-                throw DeviceSyncLibraryError.changed
-            }
-            try await flush(SyncLibraryRecords.collection)
-            let scope = SyncScope(workspace: current.workspace, collection: SyncLibraryRecords.collection, owner: current.device)
-            let head = try await store.head(scope, phase: .writer)?.number
-            if let cache = libraryWriterCache, cache.owner == current.device, cache.head == head { return cache.records }
-            let records = try await store.libraryWriterBodies(owner: current.device)
-            var decoded: [String: SyncJSON] = [:]
-            for record in records {
-                if let payload = try current.identity.decrypt(record), let id = payload["id"]?.text {
-                    decoded[id] = payload
-                }
-            }
-            libraryWriterCache = (current.device, head, decoded)
-            return decoded
-        }
-    }
-
-    func submitLibrary(_ changes: [SyncMutation], in membership: LibraryMembership) async throws {
-        try await exclusive {
-            let current = try await member(writing: true)
-            guard current.workspace == membership.workspace, current.device == membership.owner else {
-                throw DeviceSyncLibraryError.changed
-            }
-            let collection = SyncLibraryRecords.collection
-            try await flush(collection)
-            let pending = try await makeCommit(collection, work: Self.plaintext(changes, reset: false, complete: true))
-            try await store.save(pending)
-            try await send(pending)
-        }
-    }
-
-    private static func plaintext(_ changes: [SyncMutation], reset: Bool, complete: Bool) -> SyncJSON {
+    package static func plaintext(_ changes: [SyncMutation], reset: Bool, complete: Bool) -> SyncJSON {
         .object(["reset": .bool(reset), "complete": .bool(complete), "changes": .array(changes.map {
             let change = SyncJSON.object(["id": .string($0.identifier), "deleted": .bool($0.payload == nil),
                                           "payload": $0.payload ?? .object([:])])
@@ -944,7 +836,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         })])
     }
 
-    private func makeCommit(_ collection: String, work: SyncJSON) async throws -> SyncStore.Pending {
+    package func makeCommit(_ collection: String, work: SyncJSON) async throws -> SyncStore.Pending {
         let current = try await member(writing: true)
         let roster = current.pin!.latest!
         _ = try SyncJSON.string(collection).collection()
@@ -968,7 +860,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             }
             let header = scope.fields.merging(.object(["head": .int(number), "generation": .int(Int64(keys.count)),
                 "key": .string(key), "deleted": change["deleted"]!]))
-            let compress = try collection == SyncLibraryRecords.collection || (collection == "transcript" && change["deleted"] != .bool(true)) || payload.encoded().count > 48_000
+            let compress = try collection == SyncCollection.library || (collection == "transcript" && change["deleted"] != .bool(true)) || payload.encoded().count > 48_000
             let record = try SyncRecord.make(header, recipient: recipient, payload: payload, compress: compress)
             serializedRecordBytes += record.bytes.count + 1
             try syncRequire(serializedRecordBytes < SyncRelayClient.maximum, "commit_size")
@@ -986,11 +878,11 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         return try SyncStore.Pending(collection: collection, body: bytes, plaintext: work.encoded())
     }
 
-    func flush(_ collection: String? = nil) async throws {
+    package func flush(_ collection: String? = nil) async throws {
         for pending in try await store.pending(collection) { try await send(pending) }
     }
 
-    private func send(_ initial: SyncStore.Pending) async throws {
+    package func send(_ initial: SyncStore.Pending) async throws {
         var pending = initial
         for _ in 0..<3 {
             let current = try await member(writing: true)

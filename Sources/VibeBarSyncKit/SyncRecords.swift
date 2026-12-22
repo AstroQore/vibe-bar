@@ -2,46 +2,46 @@ import CryptoKit
 import Foundation
 import zlib
 
-struct SyncScope: Hashable, Sendable {
-    let workspace: String
-    let collection: String
-    let owner: String
+public struct SyncScope: Hashable, Sendable {
+    public let workspace: String
+    public let collection: String
+    public let owner: String
 
-    init(workspace: String, collection: String, owner: String) {
+    public init(workspace: String, collection: String, owner: String) {
         self.workspace = workspace
         self.collection = collection
         self.owner = owner
     }
 
-    init(_ wire: SyncJSON) throws {
+    public init(_ wire: SyncJSON) throws {
         try wire.checkVersion()
         workspace = try wire["workspace"]!.uuid()
         collection = try wire["collection"]!.collection()
         owner = try wire["owner"]!.uuid()
     }
 
-    var fields: SyncJSON {
+    public var fields: SyncJSON {
         .object(["v": .int(2), "workspace": .string(workspace), "collection": .string(collection), "owner": .string(owner)])
     }
 }
 
-struct SyncRecord: Sendable {
-    static let limit = 1 << 20
-    static let inflatedLimit = 8 << 20
+public struct SyncRecord: Sendable {
+    public static let limit = 1 << 20
+    public static let inflatedLimit = 8 << 20
     private static let fields: [SyncJSONKey] = ["v", "workspace", "collection", "owner", "generation", "key", "head", "deleted"]
 
-    let scope: SyncScope
-    let key: Data
-    let number: Int64
-    let generation: Int64
-    let deleted: Bool
-    let wire: SyncJSON
-    let bytes: Data
+    public let scope: SyncScope
+    public let key: Data
+    public let number: Int64
+    public let generation: Int64
+    public let deleted: Bool
+    public let wire: SyncJSON
+    public let bytes: Data
 
-    var bucket: Int { Int(key.first!) }
-    var commitment: Data { key + SyncCrypto.bigEndian(UInt64(number)) + SyncCrypto.sha(bytes) }
+    public var bucket: Int { Int(key.first!) }
+    public var commitment: Data { key + SyncCrypto.bigEndian(UInt64(number)) + SyncCrypto.sha(bytes) }
 
-    init(_ wire: SyncJSON) throws {
+    public init(_ wire: SyncJSON) throws {
         try wire.shape(Self.fields + SyncCrypto.sealFields)
         bytes = try wire.encoded()
         try syncRequire(bytes.count <= Self.limit, "record_size")
@@ -60,7 +60,7 @@ struct SyncRecord: Sendable {
                           .number(UInt64(generation)), .text(scope.owner), .text(SyncCrypto.b64(key)), .number(UInt64(number)))
     }
 
-    static func make(_ header: SyncJSON, recipient: SyncJSON?, payload: SyncJSON, compress: Bool = false,
+    public static func make(_ header: SyncJSON, recipient: SyncJSON?, payload: SyncJSON, compress: Bool = false,
                      ephemeral: P256.KeyAgreement.PrivateKey = .init(), nonce: Data? = nil) throws -> Self {
         try header.shape(fields)
         let scope = try SyncScope(header)
@@ -77,7 +77,7 @@ struct SyncRecord: Sendable {
         return try Self(header.merging(sealed))
     }
 
-    func open(_ recipient: P256.KeyAgreement.PrivateKey) throws -> SyncJSON? {
+    public func open(_ recipient: P256.KeyAgreement.PrivateKey) throws -> SyncJSON? {
         guard Self.known(scope.collection) else { return nil }
         let header = wire.without(SyncCrypto.sealFields)
         let plaintext = try SyncCrypto.open(recipient, info: Self.info(scope, generation: generation, key: key, number: number),
@@ -92,7 +92,7 @@ struct SyncRecord: Sendable {
         return try Self.validatePayload(SyncJSON.parse(raw), collection: scope.collection, deleted: deleted)
     }
 
-    static func known(_ collection: String) -> Bool { ["device", "usage", "quota", SyncQuotaForecast.collection, "session", "transcript", "request", SyncLibraryRecords.collection].contains(collection) }
+    public static func known(_ collection: String) -> Bool { ["device", "usage", "quota", SyncCollection.quotaForecast, "session", "transcript", "request", SyncCollection.library].contains(collection) }
 
     private static func validatePayload(_ value: SyncJSON, collection: String, deleted: Bool) throws -> SyncJSON? {
         if deleted {
@@ -103,7 +103,7 @@ struct SyncRecord: Sendable {
         case "device": return try SyncUsage.validateDevice(value)
         case "usage": return try SyncUsage.validatePayload(value)
         case "quota": return value["kind"] == .string("quota_snapshot") && value["schema"] == .int(1) ? value : nil
-        case SyncQuotaForecast.collection:
+        case SyncCollection.quotaForecast:
             return value["kind"] == .string("quota_forecast_lane") && value["schema"] == .int(1) ? value : nil
         case "session": return value["kind"] == .string("session_block") && value["schema"] == .int(1) ? value : nil
         case "transcript":
@@ -111,7 +111,7 @@ struct SyncRecord: Sendable {
         case "request":
             return value["schema"] == .int(1) && ["transcript_request", "transcript_response"].contains(value["kind"]?.text ?? "") ? value : nil
         // Scope-specific validation happens per item, after head verification.
-        case SyncLibraryRecords.collection: return value
+        case SyncCollection.library: return value
         default: return nil
         }
     }
@@ -131,9 +131,9 @@ struct SyncRecord: Sendable {
 
     private static func payloadLimit(_ collection: String) -> Int {
         switch collection {
-        case "quota": SyncQuota.limit
-        case "session": SyncSession.maximumBlockBytes
-        case "transcript": SyncTranscript.maxPayloadBytes
+        case "quota": SyncCollection.quotaPayloadLimit
+        case "session": SyncCollection.sessionBlockLimit
+        case "transcript": SyncCollection.transcriptPayloadLimit
         case "request": 4 * 1024
         default: inflatedLimit
         }
@@ -161,19 +161,19 @@ struct SyncRecord: Sendable {
     }
 }
 
-struct SyncHead: Sendable {
-    static let label = SyncCrypto.label + "head"
-    let wire: SyncJSON
-    let scope: SyncScope
-    let number: Int64
-    let base: Int64
-    let complete: Bool
-    let count: Int64
-    let digest: Data
-    let roster: Int64
-    let checkpoint: SyncCheckpoint
+public struct SyncHead: Sendable {
+    public static let label = SyncCrypto.label + "head"
+    public let wire: SyncJSON
+    public let scope: SyncScope
+    public let number: Int64
+    public let base: Int64
+    public let complete: Bool
+    public let count: Int64
+    public let digest: Data
+    public let roster: Int64
+    public let checkpoint: SyncCheckpoint
 
-    init(_ wire: SyncJSON) throws {
+    public init(_ wire: SyncJSON) throws {
         try wire.shape(["v", "workspace", "collection", "owner", "head", "previous", "base", "complete", "count",
                         "digest", "roster", "roster_hash", "signature"])
         scope = try SyncScope(wire)
@@ -195,7 +195,7 @@ struct SyncHead: Sendable {
         self.wire = wire
     }
 
-    func verify(pin: SyncRosterPin, scope: SyncScope) throws {
+    public func verify(pin: SyncRosterPin, scope: SyncScope) throws {
         try syncRequire(self.scope == scope, "wrong_owner_scope")
         guard let roster = pin.history[roster], wire["roster_hash"] == .string(roster.hash) else {
             throw SyncProtocolError("unknown_roster")
@@ -208,7 +208,7 @@ struct SyncHead: Sendable {
         try SyncCrypto.verify(owner.wire["signing"], label: Self.label, object: wire, signature: wire["signature"])
     }
 
-    func verifyCheckpoint(pin: SyncRosterPin, scope: SyncScope, verified: SyncHead?, floor: SyncCheckpoint?) throws {
+    public func verifyCheckpoint(pin: SyncRosterPin, scope: SyncScope, verified: SyncHead?, floor: SyncCheckpoint?) throws {
         try syncRequire(!pin.forked, "roster_fork")
         try verify(pin: pin, scope: scope)
         if let verified {
@@ -228,30 +228,32 @@ struct SyncHead: Sendable {
     }
 }
 
-struct SyncBucketDigest: Sendable {
-    static let empty = SyncCrypto.sha(Data())
-    private(set) var hashes = [Data](repeating: empty, count: 256)
-    private(set) var counts = [Int](repeating: 0, count: 256)
+public struct SyncBucketDigest: Sendable {
+    public static let empty = SyncCrypto.sha(Data())
+    public private(set) var hashes = [Data](repeating: empty, count: 256)
+    public private(set) var counts = [Int](repeating: 0, count: 256)
 
-    var count: Int { counts.reduce(0, +) }
-    var digest: Data {
+    public init() {}
+
+    public var count: Int { counts.reduce(0, +) }
+    public var digest: Data {
         var bytes = Data(capacity: 8192)
         for hash in hashes { bytes.append(hash) }
         return SyncCrypto.sha(bytes)
     }
 
-    mutating func set(bucket: Int, hash: Data, count: Int) {
+    public mutating func set(bucket: Int, hash: Data, count: Int) {
         hashes[bucket] = hash
         counts[bucket] = count
     }
 
-    mutating func refresh(bucket: Int, entries: [Data]) {
+    public mutating func refresh(bucket: Int, entries: [Data]) {
         var bytes = Data(capacity: entries.count * 72)
         for entry in entries { bytes.append(entry) }
         set(bucket: bucket, hash: SyncCrypto.sha(bytes), count: entries.count)
     }
 
-    func verify(_ head: SyncHead) throws {
+    public func verify(_ head: SyncHead) throws {
         try syncRequire(count == head.count, "count_mismatch")
         try syncRequire(digest == head.digest, "digest_mismatch")
     }
@@ -259,20 +261,22 @@ struct SyncBucketDigest: Sendable {
 
 /// Each mutation copies only the affected bucket when another snapshot
 /// references its rows. Unmodified content shares storage across snapshots.
-struct SyncRecordState: Sendable {
-    private(set) var buckets = [[Data: SyncRecord]](repeating: [:], count: 256)
-    private(set) var digest = SyncBucketDigest()
+public struct SyncRecordState: Sendable {
+    public private(set) var buckets = [[Data: SyncRecord]](repeating: [:], count: 256)
+    public private(set) var digest = SyncBucketDigest()
 
-    var records: [SyncRecord] { buckets.flatMap { $0.values } }
+    public init() {}
 
-    static func digest(_ records: [SyncRecord]) throws -> SyncBucketDigest {
+    public var records: [SyncRecord] { buckets.flatMap { $0.values } }
+
+    public static func digest(_ records: [SyncRecord]) throws -> SyncBucketDigest {
         try syncRequire(Set(records.map(\.key)).count == records.count, "duplicate_record")
         var state = Self()
         state.update(records)
         return state.digest
     }
 
-    mutating func update(_ records: [SyncRecord]) {
+    public mutating func update(_ records: [SyncRecord]) {
         var dirty: Set<Int> = []
         for record in records {
             buckets[record.bucket][record.key] = record
@@ -281,7 +285,7 @@ struct SyncRecordState: Sendable {
         refresh(dirty)
     }
 
-    mutating func drop(before base: Int64) {
+    public mutating func drop(before base: Int64) {
         var dirty: Set<Int> = []
         for i in buckets.indices {
             let kept = buckets[i].filter { $0.value.number >= base }
@@ -301,22 +305,22 @@ struct SyncRecordState: Sendable {
     }
 }
 
-struct SyncReader: Sendable {
-    private(set) var latest: SyncHead?
-    private(set) var verified: SyncHead?
-    private(set) var visibleHead: SyncHead?
-    private(set) var visible = SyncRecordState()
+public struct SyncReader: Sendable {
+    public private(set) var latest: SyncHead?
+    public private(set) var verified: SyncHead?
+    public private(set) var visibleHead: SyncHead?
+    public private(set) var visible = SyncRecordState()
     private var staged = SyncRecordState()
     private var changed: [Data: SyncRecord] = [:]
-    let scope: SyncScope
-    let floor: SyncCheckpoint?
+    public let scope: SyncScope
+    public let floor: SyncCheckpoint?
 
-    init(scope: SyncScope, floor: SyncCheckpoint? = nil) {
+    public init(scope: SyncScope, floor: SyncCheckpoint? = nil) {
         self.scope = scope
         self.floor = floor
     }
 
-    mutating func page(head: SyncJSON?, records: [SyncJSON], pin: SyncRosterPin,
+    public mutating func page(head: SyncJSON?, records: [SyncJSON], pin: SyncRosterPin,
                        drained: Bool) throws -> (state: String, reason: String?) {
         let incoming = try records.map(SyncRecord.init)
         try syncRequire(incoming.allSatisfy { $0.scope == scope }, "wrong_owner_scope")
@@ -352,13 +356,17 @@ struct SyncReader: Sendable {
     }
 }
 
-struct SyncCommitState: Sendable {
-    let scope: SyncScope
-    private(set) var head: SyncHead?
-    private(set) var records = SyncRecordState()
-    private(set) var lastBytes: Data?
+public struct SyncCommitState: Sendable {
+    public let scope: SyncScope
+    public private(set) var head: SyncHead?
+    public private(set) var records = SyncRecordState()
+    public private(set) var lastBytes: Data?
 
-    mutating func apply(_ bytes: Data, pin: SyncRosterPin) throws -> String {
+    public init(scope: SyncScope) {
+        self.scope = scope
+    }
+
+    public mutating func apply(_ bytes: Data, pin: SyncRosterPin) throws -> String {
         if bytes == lastBytes { return "repeated" }
         try syncRequire(bytes.count <= 4 << 20, "commit_size")
         let wire = try SyncJSON.parse(bytes)

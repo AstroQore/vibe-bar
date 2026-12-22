@@ -3,17 +3,17 @@ import Foundation
 public struct SyncProtocolError: Error, Equatable, Sendable {
     public let code: String
 
-    init(_ code: String) { self.code = code }
+    public init(_ code: String) { self.code = code }
 }
 
-func syncRequire(_ condition: @autoclosure () throws -> Bool, _ code: String) throws {
+public func syncRequire(_ condition: @autoclosure () throws -> Bool, _ code: String) throws {
     guard try condition() else { throw SyncProtocolError(code) }
 }
 
 /// Swift String equality folds canonical equivalents. Wire keys and string
 /// values retain their exact UTF-8 spelling.
 public struct SyncJSONKey: Hashable, Sendable, ExpressibleByStringLiteral {
-    let bytes: Data
+    public let bytes: Data
 
     public init(_ value: String) { bytes = Data(value.utf8) }
     public init(stringLiteral value: String) { self.init(value) }
@@ -47,7 +47,7 @@ public indirect enum SyncJSON: Sendable, Equatable {
     public var items: [Self]? { if case let .array(v) = self { return v }; return nil }
     public var dictionary: [SyncJSONKey: Self]? { if case let .object(v) = self { return v }; return nil }
 
-    func shape(_ required: [SyncJSONKey], optional: [SyncJSONKey] = [], open: Bool = false) throws {
+    public func shape(_ required: [SyncJSONKey], optional: [SyncJSONKey] = [], open: Bool = false) throws {
         guard let dictionary else { throw SyncProtocolError("object_required") }
         if !open {
             let allowed = Set(required + optional)
@@ -56,41 +56,41 @@ public indirect enum SyncJSON: Sendable, Equatable {
         try syncRequire(required.allSatisfy { dictionary[$0] != nil }, "missing_field")
     }
 
-    func integer(_ min: Int64 = 0, _ max: Int64 = Self.limit) throws -> Int64 {
+    public func integer(_ min: Int64 = 0, _ max: Int64 = Self.limit) throws -> Int64 {
         guard let number, number >= min, number <= max else { throw SyncProtocolError("integer_range") }
         return number
     }
 
-    func nonempty() throws -> String {
+    public func nonempty() throws -> String {
         guard let text, !text.isEmpty else { throw SyncProtocolError("invalid_text") }
         return text
     }
 
-    func list(_ reason: String) throws -> [Self] {
+    public func list(_ reason: String) throws -> [Self] {
         guard let items else { throw SyncProtocolError(reason) }
         return items
     }
 
-    func map(_ reason: String = "object_required") throws -> [SyncJSONKey: Self] {
+    public func map(_ reason: String = "object_required") throws -> [SyncJSONKey: Self] {
         guard let dictionary else { throw SyncProtocolError(reason) }
         return dictionary
     }
 
-    func without(_ keys: [SyncJSONKey]) -> Self {
+    public func without(_ keys: [SyncJSONKey]) -> Self {
         .object((dictionary ?? [:]).filter { !keys.contains($0.key) })
     }
 
-    func setting(_ key: SyncJSONKey, _ value: Self?) -> Self {
+    public func setting(_ key: SyncJSONKey, _ value: Self?) -> Self {
         var fields = dictionary ?? [:]
         fields[key] = value
         return .object(fields)
     }
 
-    func merging(_ other: Self) -> Self {
+    public func merging(_ other: Self) -> Self {
         .object((dictionary ?? [:]).merging(other.dictionary ?? [:]) { _, new in new })
     }
 
-    static let limit: Int64 = (1 << 53) - 1
+    public static let limit: Int64 = (1 << 53) - 1
 
     public func encoded() throws -> Data {
         var output = Data()
@@ -144,7 +144,7 @@ public indirect enum SyncJSON: Sendable, Equatable {
     }
 
     /// Used for fixture wrappers only. Wire objects always go through parse.
-    static func decode(_ data: Data) throws -> Self {
+    public static func decode(_ data: Data) throws -> Self {
         let utf8 = data.starts(with: [239, 187, 191]) ? Data(data.dropFirst(3)) : data
         guard String(data: utf8, encoding: .utf8) != nil else { throw SyncProtocolError("invalid_unicode") }
         var parser = Parser(bytes: Array(utf8))
@@ -155,30 +155,30 @@ public indirect enum SyncJSON: Sendable, Equatable {
     }
 
     private struct Parser {
-        let bytes: [UInt8]
-        var index = 0
-        var next: UInt8? { index < bytes.count ? bytes[index] : nil }
+        public let bytes: [UInt8]
+        public var index = 0
+        public var next: UInt8? { index < bytes.count ? bytes[index] : nil }
 
-        mutating func take(_ byte: UInt8) -> Bool {
+        public mutating func take(_ byte: UInt8) -> Bool {
             guard next == byte else { return false }
             index += 1
             return true
         }
 
-        mutating func space() {
+        public mutating func space() {
             while let next, [9, 10, 13, 32].contains(next) { index += 1 }
         }
 
-        mutating func expect(_ byte: UInt8) throws {
+        public mutating func expect(_ byte: UInt8) throws {
             guard take(byte) else { throw SyncProtocolError("invalid_json") }
         }
 
-        mutating func literal(_ text: String, _ value: SyncJSON) throws -> SyncJSON {
+        public mutating func literal(_ text: String, _ value: SyncJSON) throws -> SyncJSON {
             for byte in text.utf8 { try expect(byte) }
             return value
         }
 
-        mutating func value(depth: Int) throws -> SyncJSON {
+        public mutating func value(depth: Int) throws -> SyncJSON {
             try syncRequire(depth <= 512, "invalid_json")
             space()
             switch next {
@@ -220,7 +220,7 @@ public indirect enum SyncJSON: Sendable, Equatable {
             }
         }
 
-        mutating func integer() throws -> SyncJSON {
+        public mutating func integer() throws -> SyncJSON {
             let start = index
             if take(45), next == 73 { throw SyncProtocolError("invalid_json_type") }
             if !take(48) {
@@ -234,7 +234,7 @@ public indirect enum SyncJSON: Sendable, Equatable {
             return .int(value)
         }
 
-        mutating func string() throws -> String {
+        public mutating func string() throws -> String {
             try expect(34)
             var result: [UInt8] = []
             while let byte = next {
@@ -270,7 +270,7 @@ public indirect enum SyncJSON: Sendable, Equatable {
             throw SyncProtocolError("invalid_json")
         }
 
-        mutating func hexScalar() throws -> UInt32 {
+        public mutating func hexScalar() throws -> UInt32 {
             var value: UInt32 = 0
             for _ in 0..<4 {
                 guard let byte = next else { throw SyncProtocolError("invalid_json") }

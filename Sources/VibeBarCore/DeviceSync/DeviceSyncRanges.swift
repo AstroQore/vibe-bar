@@ -58,28 +58,6 @@ public struct DeviceSyncCostOverview: Equatable, Sendable {
 }
 
 extension SyncStore {
-    static let rangeTimeSchema = """
-        CREATE TABLE IF NOT EXISTS sync_range_times (
-          collection TEXT PRIMARY KEY, published INTEGER, received INTEGER
-        ) WITHOUT ROWID;
-        """
-
-    static func recordArrival(_ db: SyncDatabase, collection: String, at: Int64) throws {
-        guard SyncRecord.known(collection), at > 0 else { return }
-        try db.run("""
-            INSERT INTO sync_range_times(collection,received) VALUES (?,?)
-            ON CONFLICT(collection) DO UPDATE SET received=excluded.received
-            """, [.text(collection), .int(at)])
-    }
-
-    static func recordPublication(_ db: SyncDatabase, collection: String, at: Int64) throws {
-        guard at > 0 else { return }
-        try db.run("""
-            INSERT INTO sync_range_times(collection,published) VALUES (?,?)
-            ON CONFLICT(collection) DO UPDATE SET published=excluded.published
-            """, [.text(collection), .int(at)])
-    }
-
     func rangeStatus(_ ranges: Set<DeviceSyncRange>, local: String,
                      preferences: DeviceSyncPreferences) throws -> [DeviceSyncRange: DeviceSyncRangeStatus] {
         let db = try db()

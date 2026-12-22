@@ -56,6 +56,7 @@ Single SwiftPM package, two product targets and one test target:
 .
 ├── Package.swift                  # SwiftPM manifest, macOS 26 + Swift 6.2
 ├── Sources/
+│   ├── VibeBarSyncKit/            # Device sync protocol, store and engine, shared with the iPhone client (macOS + iOS)
 │   ├── VibeBarApp/                # AppKit/SwiftUI menu-bar UI (executable)
 │   │   ├── AppDelegate.swift
 │   │   ├── AppEnvironment.swift
@@ -121,6 +122,17 @@ Targets:
   app binary that goes inside `.build/Vibe Bar.app/Contents/MacOS/VibeBar`.
 - **`VibeBarCore`** — library, built from `Sources/VibeBarCore`.
   Testable, pure Swift, no AppKit/SwiftUI imports.
+- **`VibeBarSyncKit`** — library, built from `Sources/VibeBarSyncKit`.
+  The device sync v2 protocol, store and engine, also consumed by the
+  iPhone client (`AstroQore/vibe-bar-ios`), so it is the one target that
+  builds for iOS. Foundation, CryptoKit, SQLite and zlib only: no AppKit,
+  no home-directory or Keychain access, no dependency on `VibeBarCore`.
+  The host supplies the store directory, the key backend, the system
+  events and the "disabled" switch. `VibeBarCore` re-exports it
+  (`Compat/VibeBarSyncKitReexport.swift`) and extends it through
+  `package` access. Its `public` declarations are another repository's
+  API: renaming or removing one is a change to coordinate with that
+  client.
 - **`VibeBarCoreTests`** — `swift test` target.
 
 Boundary rule: heavy logic lives in `VibeBarCore`; UI glue lives in
@@ -620,9 +632,24 @@ temp-directory snapshot it deletes again.
 
 ### Device sync v2 Core
 
-`Sources/VibeBarCore/DeviceSync/` implements the v2 client. `SyncJSON`,
-`SyncCrypto`, `SyncRoster`, `SyncKeyPacket`, `SyncRecords`, `SyncPairing`,
-and `SyncUsage` hold the deterministic wire and verification rules.
+`Sources/VibeBarCore/DeviceSync/` implements the v2 client on top of
+`Sources/VibeBarSyncKit/`. The kit's `SyncJSON`, `SyncCrypto`,
+`SyncRoster`, `SyncKeyPacket`, `SyncRecords`, `SyncPairing` and
+`SyncUsage` hold the deterministic wire and verification rules, with
+`SyncIdentity`, `SyncRelayClient`, `SyncDatabase`, the `usage_token_day`
+and `usage_cost_day` validators, `SyncCollection`'s shared names and
+payload bounds, and the `ToolType` cases those rules name. `SyncStore`,
+`SyncIdentityStore`, `DeviceSyncEngine` and the enrollment flow live in
+the kit too; Core adds the Mac's home directory, credential vault, system
+events, demo-mode switch (`SyncStoreMac`, `SyncIdentityStoreMac`,
+`DeviceSyncEngineMac`) and every index and collection service as
+extensions. `SyncViewer` and `SyncViewerPayloads` are the read side a
+phone shows; they decode the same documented payloads the Mac services
+write, and `DeviceSyncViewerTests` holds the two to one wire form.
+A phone joins with `SyncJoinRole.viewer`: the roster records a `source`
+entry with `SyncJoinRole.viewerGrants`, so the roster wire and Relay are
+unchanged. After a change to the kit, also build it for iOS:
+`xcodebuild -scheme VibeBarSyncKit -destination 'generic/platform=iOS' build`.
 `SyncStore` writes under `VibeBarLocalStore` in `sync/sync.sqlite3`.
 Stage feed pages and advance their opaque cursor in one transaction.
 Advance visible records only after a drained page verifies the head and
@@ -2412,7 +2439,7 @@ one axis and stays on it; never mix levels of the two in one list.
 
 **Quota axis** — what an account is billed against. L1 company → L2
 SubProvider → L3 quota / model group. Source of truth:
-`Sources/VibeBarCore/Models/ProviderHierarchy.swift` plus
+`Sources/VibeBarSyncKit/ProviderHierarchy.swift` plus
 `ToolType.hierarchy` / `ToolType.quotaSubProviderName`.
 
 | L1 company | L2 SubProvider        | L3 quota / model groups                  |

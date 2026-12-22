@@ -813,6 +813,95 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         await second.stop()
     }
 
+    func testViewerJoinsReadOnlyReadsQuotaAndCannotPublishThroughLoopbackRelay() async throws {
+        let root = try temporaryRoot()
+        let relay = try LocalDeviceSyncRelay(root: root)
+        try relay.start()
+        defer { relay.kill() }
+        let first = engine(root, "first", vault: DeviceSyncTestVault())
+        let phone = DeviceSyncEngine(store: SyncStore(directory: root.appendingPathComponent("phone", isDirectory: true)),
+                                     vault: SyncIdentityStore(backend: DeviceSyncTestVault().backend),
+                                     allowLoopback: true, attempts: 1)
+        let draft = try await first.prepareBootstrap()
+        let credential = try await relay.provision(draft)
+        try await first.bootstrap(draft, credential: credential, origin: relay.origin, recoverySaved: true)
+        try await first.ensureCollections(["quota", "session", "transcript", "request"])
+        let code = try await first.announcePairing()
+        let check = try await phone.join(code: code, name: "Phone", role: .viewer)
+        let request = try await first.pairingRequest(code: code)
+        XCTAssertEqual(request.role, .viewer)
+        XCTAssertEqual(request.kind, .source)
+        let phoneID = try await first.approvePairing(code: code, matchingCheck: check)
+        try await phone.completeJoin()
+
+        let joined = await first.context?.pin?.latest
+        let entry = try XCTUnwrap(joined?.devices[phoneID])
+        XCTAssertEqual(entry.kind, .source)
+        XCTAssertTrue(entry.isViewer)
+        XCTAssertEqual(entry.grants, ["device": .readWrite, "request": .readWrite, "quota": .read, "usage": .read,
+                                      "session": .read, "transcript": .read])
+        let membership = await phone.membership()
+        XCTAssertEqual(membership?.device, phoneID)
+        XCTAssertEqual(membership?.isViewer, true)
+
+        // A collection added later reaches the viewer with its read grant and key.
+        try await first.ensureCollections([SyncQuotaForecast.collection, SyncLibraryRecords.collection])
+        let later = await first.context?.pin?.latest
+        let extended = try XCTUnwrap(later?.devices[phoneID])
+        XCTAssertEqual(extended.grants[SyncQuotaForecast.collection], .read)
+        XCTAssertNil(extended.grants[SyncLibraryRecords.collection])
+
+        // A read-only entry that a build older than viewers left without a
+        // collection it should read gets the grant and its key.
+        let other = DeviceSyncEngine(store: SyncStore(directory: root.appendingPathComponent("tablet", isDirectory: true)),
+                                     vault: SyncIdentityStore(backend: DeviceSyncTestVault().backend),
+                                     allowLoopback: true, attempts: 1)
+        let secondCode = try await first.announcePairing()
+        let secondCheck = try await other.join(code: secondCode, name: "Tablet", kind: .source)
+        let otherID = try await first.approvePairing(code: secondCode, matchingCheck: secondCheck,
+                                                     sourceGrants: ["device": .readWrite, "usage": .read])
+        try await other.completeJoin()
+        let before = await first.context?.pin?.latest
+        XCTAssertNil(before?.devices[otherID]?.grants["quota"])
+        try await first.ensureCollections(["quota"])
+        let repaired = await first.context?.pin?.latest
+        XCTAssertEqual(repaired?.devices[otherID]?.grants["quota"], .read)
+        XCTAssertEqual(repaired?.devices[otherID]?.grants["usage"], .read)
+        try await other.pull()
+        let otherKey = await other.collectionKey("quota")
+        XCTAssertNotNil(otherKey)
+
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let identity = AccountIdentity(id: "local", tool: .codex, accountId: "stable-example", source: .oauthCLI)
+        let snapshot = AccountQuota(accountId: "local", tool: .codex, buckets: [
+            .init(id: "five_hour", title: "5 Hours", shortLabel: "5 Hours", usedPercent: 37.5)
+        ], plan: "Pro", queriedAt: now.addingTimeInterval(-20))
+        try await DeviceSyncQuotaService(engine: first)
+            .publish(local: [.init(identity: identity, snapshot: snapshot)], enabled: true, now: now)
+        try await phone.pull()
+        let viewer = SyncViewer(engine: phone, wallSeconds: { 1_800_000_000 })
+        let accounts = try await viewer.quota()
+        XCTAssertEqual(accounts.map(\.tool), [.codex])
+        XCTAssertEqual(accounts.first?.buckets.map(\.usedPercent), [37.5])
+        XCTAssertEqual(accounts.first?.plan, "Pro")
+        XCTAssertEqual(accounts.first?.fetchedAt, now.addingTimeInterval(-20))
+
+        do {
+            try await phone.submit(collection: "quota", changes: [.init(identifier: "quota", payload: .object([:]))])
+            XCTFail("a viewer published quota")
+        } catch let error as SyncProtocolError {
+            XCTAssertEqual(error.code, "write_grant")
+        }
+        try await viewer.announce(name: "Phone", appVersion: "1")
+        try await first.pull()
+        let listed = await first.devices().first { $0.id == phoneID }
+        XCTAssertEqual(listed?.platform, "ios")
+        XCTAssertEqual(listed?.name, "Phone")
+        await first.stop()
+        await phone.stop()
+        await other.stop()
+    }
+
     func testQuotaLatestAccountPrivacyThrottleAndDisableThroughLoopbackRelay() async throws {
         let root = try temporaryRoot()
         let relay = try LocalDeviceSyncRelay(root: root)

@@ -33,7 +33,7 @@ def hierarchy() -> dict:
     catalog holds the strings. `ToolType: String` takes its raw value from the
     case name, so the case name is also the wire key both clients use.
     """
-    catalog_source = read("Sources/VibeBarCore/Models/ProviderHierarchy.swift")
+    catalog_source = read("Sources/VibeBarSyncKit/ProviderHierarchy.swift")
     catalog = {
         name: {"company": vendor, "subProvider": product}
         for name, vendor, product, _tool in re.findall(
@@ -46,7 +46,7 @@ def hierarchy() -> dict:
         raise SystemExit("ProviderHierarchyCatalog entries not found")
 
     table = slice_between(
-        read("Sources/VibeBarCore/Models/ToolType.swift"),
+        read("Sources/VibeBarSyncKit/ToolTypeNames.swift"),
         "public var hierarchy: ProviderHierarchy",
         "\n    }",
     )

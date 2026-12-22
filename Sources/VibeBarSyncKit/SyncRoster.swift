@@ -7,25 +7,25 @@ public enum SyncGrant: String, Sendable {
     case read = "r", write = "w", readWrite = "rw"
 }
 
-struct SyncCheckpoint: Equatable, Sendable {
-    let number: Int64
-    let hash: String
+public struct SyncCheckpoint: Equatable, Sendable {
+    public let number: Int64
+    public let hash: String
 
-    init(number: Int64, hash: String) {
+    public init(number: Int64, hash: String) {
         self.number = number
         self.hash = hash
     }
 
-    init(_ wire: SyncJSON) throws {
+    public init(_ wire: SyncJSON) throws {
         try wire.shape(["head", "hash"])
         number = try wire["head"]!.integer(1)
         _ = try SyncCrypto.binary(wire["hash"], 32)
         hash = wire["hash"]!.text!
     }
 
-    var wire: SyncJSON { .object(["head": .int(number), "hash": .string(hash)]) }
+    public var wire: SyncJSON { .object(["head": .int(number), "hash": .string(hash)]) }
 
-    static func decode(_ wire: SyncJSON) throws -> [String: Self] {
+    public static func decode(_ wire: SyncJSON) throws -> [String: Self] {
         var values: [String: Self] = [:]
         for (key, value) in try wire.map() {
             values[try SyncJSON.string(key.text).collection()] = try Self(value)
@@ -33,23 +33,23 @@ struct SyncCheckpoint: Equatable, Sendable {
         return values
     }
 
-    static func encode(_ values: [String: Self]) -> SyncJSON {
+    public static func encode(_ values: [String: Self]) -> SyncJSON {
         .object(Dictionary(uniqueKeysWithValues: values.map { (SyncJSONKey($0.key), $0.value.wire) }))
     }
 }
 
-struct SyncRoster: Equatable, Sendable {
-    static let label = SyncCrypto.label + "roster"
+public struct SyncRoster: Equatable, Sendable {
+    public static let label = SyncCrypto.label + "roster"
 
-    struct Device: Equatable, Sendable {
-        let wire: SyncJSON
-        let id: String
-        let kind: SyncDeviceKind
-        let active: Bool
-        let grants: [String: SyncGrant]
-        let last: [String: SyncCheckpoint]?
+    public struct Device: Equatable, Sendable {
+        public let wire: SyncJSON
+        public let id: String
+        public let kind: SyncDeviceKind
+        public let active: Bool
+        public let grants: [String: SyncGrant]
+        public let last: [String: SyncCheckpoint]?
 
-        init(_ wire: SyncJSON, collections: Set<String>) throws {
+        public init(_ wire: SyncJSON, collections: Set<String>) throws {
             try wire.shape(["id", "kind", "status", "signing", "agreement", "grants"], optional: ["last"])
             self.wire = wire
             id = try wire["id"]!.uuid()
@@ -81,24 +81,24 @@ struct SyncRoster: Equatable, Sendable {
             self.grants = grants
         }
 
-        func reads(_ collection: String) -> Bool {
+        public func reads(_ collection: String) -> Bool {
             active && (grants[collection] == .read || grants[collection] == .readWrite)
         }
 
-        func writes(_ collection: String) -> Bool {
+        public func writes(_ collection: String) -> Bool {
             active && (grants[collection] == .write || grants[collection] == .readWrite)
         }
     }
 
-    let wire: SyncJSON
-    let workspace: String
-    let version: Int64
-    let signer: String
-    let hash: String
-    let devices: [String: Device]
-    let collections: [String: [SyncJSON]]
+    public let wire: SyncJSON
+    public let workspace: String
+    public let version: Int64
+    public let signer: String
+    public let hash: String
+    public let devices: [String: Device]
+    public let collections: [String: [SyncJSON]]
 
-    init(_ wire: SyncJSON) throws {
+    public init(_ wire: SyncJSON) throws {
         try wire.shape(["v", "workspace", "version", "previous", "recovery", "devices",
                         "collections", "signer", "signature"], optional: ["recovery_signature"])
         try wire.checkVersion()
@@ -153,7 +153,7 @@ struct SyncRoster: Equatable, Sendable {
         hash = try SyncCrypto.b64(SyncCrypto.hash(Self.label, wire))
     }
 
-    func verify(after previous: Self? = nil, currentHeads: [String: [String: SyncCheckpoint]]? = nil,
+    public func verify(after previous: Self? = nil, currentHeads: [String: [String: SyncCheckpoint]]? = nil,
                 recoverySigning: SyncJSON? = nil) throws {
         let recovery = wire["recovery"]!
         guard let previous else {
@@ -217,7 +217,7 @@ struct SyncRoster: Equatable, Sendable {
         }
     }
 
-    static func signed(_ body: SyncJSON, by signing: P256.Signing.PrivateKey,
+    public static func signed(_ body: SyncJSON, by signing: P256.Signing.PrivateKey,
                        recovery: P256.Signing.PrivateKey? = nil) throws -> Self {
         var signed = try body.setting("signature", SyncCrypto.sign(signing, label: label, object: body))
         if let recovery {
@@ -227,21 +227,21 @@ struct SyncRoster: Equatable, Sendable {
     }
 }
 
-struct SyncRosterPin: Sendable {
-    enum Observation: String { case ignored, pinned, unconfirmed }
+public struct SyncRosterPin: Sendable {
+    public enum Observation: String { case ignored, pinned, unconfirmed }
 
-    let genesis: String
-    private(set) var history: [Int64: SyncRoster] = [:]
-    private(set) var forked = false
+    public let genesis: String
+    public private(set) var history: [Int64: SyncRoster] = [:]
+    public private(set) var forked = false
 
-    var latest: SyncRoster? { history[Int64(history.count)] }
+    public var latest: SyncRoster? { history[Int64(history.count)] }
 
-    init(genesis: String) throws {
+    public init(genesis: String) throws {
         _ = try SyncCrypto.binary(.string(genesis), 32)
         self.genesis = genesis
     }
 
-    mutating func observe(_ wire: SyncJSON, confirmed: Bool = true) throws -> Observation {
+    public mutating func observe(_ wire: SyncJSON, confirmed: Bool = true) throws -> Observation {
         guard confirmed else { return .unconfirmed }
         _ = try wire.map()
         let number = try (wire["version"] ?? .null).integer(1)
