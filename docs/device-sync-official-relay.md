@@ -70,8 +70,9 @@ involved in joining, and syncing never uses the sign-in.
 
 ## Retries and answers
 
-One creation keeps one `request_id` from the moment the sheet opens until it
-closes, so a retry never makes a second group:
+One creation keeps one `request_id` until its roster is published, across a
+closed and reopened sheet too (see below), so a retry never makes a second
+group:
 
 | Answer | What Vibe Bar does |
 | --- | --- |
@@ -89,21 +90,47 @@ closes, so a retry never makes a second group:
 | `401` | Forgets the token and asks you to sign in again. |
 
 No request is ever sent before the last `Retry-After` has passed, whether the
-retry is automatic or yours; a `Retry-After` over an hour is read as an hour.
+retry is automatic or yours, however long it is; only a `Retry-After` over a
+day is read as a day, a sanity ceiling against a broken header. Vibe Bar
+retries by itself only when the wait is at most a minute.
 
 A credential the control plane issued is kept in memory until the group is
 created, so a failure while publishing the roster retries with that
-credential rather than asking for a new one. That credential and the request
-id belong to the sign-in that asked for them: signing out, or signing in as
-another account or at another control plane, forgets both, and the next
-**Create Group** asks the control plane afresh.
+credential rather than asking for a new one. It belongs to the sign-in that
+asked for it: signing out, or signing in as another account or at another
+control plane, forgets it. If the control plane is asked
+again anyway — after a sign-out and sign-in, say — it re-issues the
+credential for the same device with a new relay token and the old one stops
+working; Vibe Bar then replaces the token it stored with the new one before
+it publishes the roster (`DeviceSyncEngine.bootstrap`).
+
+The unfinished attempt — its request id, whether it asked for another group,
+the region the server bound the id to, and whose sign-in it is (the control
+plane's address and the account id) — is kept inside that control plane's
+Keychain entry, beside the sign-in token. None of it is a secret, and no
+new file appears. It is written before the first request with that id is
+sent, and a reopened first-Mac sheet signed in as the same account at the
+same control plane resumes it: the same id, sent with the reopened sheet's
+newly made public keys, which the control plane accepts for the same id until
+the roster is published. It is removed when the roster is published, when
+you choose **Start a New Attempt** or **Create Another Group** (the new
+attempt replaces it), and on **Sign Out** with the token. Another account or
+another control plane never uses it, and signing in again as the same
+account keeps it.
 
 ### Known limits
 
-- The request id lives as long as one open sheet. If the answer to a
-  **Create Another Group** request is lost and the sheet is then closed, the
-  next attempt uses a new id, and the first group stays behind as an empty
-  group the owner can delete.
+- The unfinished attempt goes with the token whenever the token goes: on
+  **Sign Out**, and on a `401`, which deletes the token. An attempt the next
+  sign-in can no longer resume uses a new id; for **Create Another Group**
+  whose answer was lost, that leaves the first group behind as an empty group
+  the owner can delete.
+- A group the relay's operator paused before its roster went out keeps its
+  attempt when the sheet closes, so a group left before it resumes is
+  re-issued under the same id rather than made again. Once the running sync
+  publishes that roster, the attempt is not removed until the next new
+  attempt or sign-out; sending it again gets `409 workspace_exists`, the same
+  answer a new id would get.
 - The control plane names the relay. Vibe Bar uses the `relay_url` the
   bootstrap answer carries, after checking that it is an `https` origin,
   without comparing it with the region that was listed.
@@ -115,8 +142,9 @@ must be a bare `https` origin: no user name, password, path, query or
 fragment. Redirects are never followed. The sign-in token is stored per
 control plane, so one is never sent to another. Once a sign-in there works,
 `deviceSync.controlPlane` in `settings.json` remembers it, and the token
-kept for the control plane it replaces is revoked there (best effort) and
-then deleted from the Keychain.
+kept for the control plane it replaces is deleted from the Keychain first,
+then revoked there (best effort, not in Privacy Mode) with the copy taken
+before the delete, so signing back in there never loses the new token.
 
 ## Privacy
 
@@ -155,14 +183,16 @@ devices and view-only devices.
 control-plane address rules, answer mapping, latency ordering, every branch
 of the retry rules (a Retry pressed before `Retry-After` included), the
 unlisted region mismatch, a creation tied to its sign-in and a sign-out the
-Keychain refused, and `DeviceSyncRoleTests` the roster roles and their
+Keychain refused, an attempt resumed from the Keychain after a closed sheet
+(same id, new keys; removed after completion; never another account's), and
+the old token deleted before it is revoked, and `DeviceSyncRoleTests` the roster roles and their
 device-list tags; both need no environment.
 
 The others start real processes and skip unless their variables are set:
 
 | Test | Needs |
 | --- | --- |
-| `OfficialRelayIntegrationTests` | `VIBEBAR_RELAY_SOURCE`: a `vibebar-relay` checkout. Signs in, lists regions, bootstraps with a lost first answer and syncs a second device against a loopback stand-in for the control plane and the real loopback relay. |
+| `OfficialRelayIntegrationTests` | `VIBEBAR_RELAY_SOURCE`: a `vibebar-relay` checkout. Signs in, lists regions, bootstraps with a lost first answer and syncs a second device against a loopback stand-in for the control plane and the real loopback relay; and publishes the roster with a re-issued credential after the first publish failed. |
 | `DeviceSyncSuspensionTests` | `VIBEBAR_RELAY_SOURCE`, pointing at a relay source that has the suspend route. Suspends and resumes a workspace through the relay's administration API: a group in use (relaunched while suspended), and a first Mac suspended between being issued its credential and publishing its roster. |
 | `DeviceSyncProbeWriterTests` | `VIBEBAR_PROBE_SOURCE` (a `vibebar-probe` checkout with the `join` command) and `VIBEBAR_RELAY_SOURCE`; also `VIBEBAR_PROBE_PYTHON` (a Python 3.10+ interpreter with `cryptography`) unless the probe checkout has `.venv/bin/python`. |
 

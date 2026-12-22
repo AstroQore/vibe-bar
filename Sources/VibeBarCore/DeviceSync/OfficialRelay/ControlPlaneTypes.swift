@@ -129,15 +129,24 @@ public struct ControlPlaneSession: Codable, Sendable, Equatable {
     /// two sign-ins apart (`OfficialRelayCreation.Owner`). Absent from a
     /// session stored by an earlier build.
     public let userID: String?
+    /// The hosted-relay creation this sign-in left unfinished: its request
+    /// id, not a secret, kept beside the token so a closed sheet resumes it
+    /// (`OfficialRelayPendingCreation`). Absent from a session stored by an
+    /// earlier build, and gone with the token on sign-out.
+    public var pendingCreation: OfficialRelayPendingCreation?
 
-    public init(token: String, handle: String, expiresAt: Date?, userID: String? = nil) {
+    public init(token: String, handle: String, expiresAt: Date?, userID: String? = nil,
+                pendingCreation: OfficialRelayPendingCreation? = nil) {
         self.token = token
         self.handle = handle
         self.expiresAt = expiresAt
         self.userID = userID
+        self.pendingCreation = pendingCreation
     }
 
-    private enum CodingKeys: String, CodingKey { case token, handle, expiresAt = "expires_at", userID = "user_id" }
+    private enum CodingKeys: String, CodingKey {
+        case token, handle, expiresAt = "expires_at", userID = "user_id", pendingCreation = "pending_creation"
+    }
 }
 
 /// One relay node the control plane offers.

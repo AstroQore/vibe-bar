@@ -572,18 +572,22 @@ struct DeviceSyncIcon: View {
 
 struct DeviceSyncLocalTag: View {
     var body: some View {
-        Text(L10n.Settings.DeviceSync.thisMac)
-            .font(.system(size: 9.5, weight: .semibold))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 5)
-            .padding(.vertical, 1.5)
-            .background(Capsule(style: .continuous).fill(Color.primary.opacity(0.07)))
-            .fixedSize()
+        DeviceSyncTag(text: L10n.Settings.DeviceSync.thisMac)
     }
 }
 
-/// What a device that is not a full member may do: send usage only, or view only.
+/// What a device that is not a full member may do: send usage only, or view
+/// only. The same chip as "This Mac" beside it.
 struct DeviceSyncRoleTag: View {
+    let text: String
+
+    var body: some View {
+        DeviceSyncTag(text: text)
+    }
+}
+
+/// The one small chip beside a device's name.
+private struct DeviceSyncTag: View {
     let text: String
 
     var body: some View {
@@ -592,7 +596,7 @@ struct DeviceSyncRoleTag: View {
             .foregroundStyle(.secondary)
             .padding(.horizontal, 5)
             .padding(.vertical, 1.5)
-            .overlay(Capsule(style: .continuous).strokeBorder(Color.primary.opacity(0.15)))
+            .background(Capsule(style: .continuous).fill(Color.primary.opacity(0.07)))
             .fixedSize()
     }
 }

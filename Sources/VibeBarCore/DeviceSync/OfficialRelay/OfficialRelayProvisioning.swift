@@ -152,6 +152,14 @@ public struct OfficialRelayBootstrapAttempt: Sendable, Equatable {
         self.requestID = requestID
     }
 
+    /// The attempt a closed sheet left: the same id, `new` and bound node,
+    /// with a fresh retry budget. The server's wait is not kept across it.
+    public init(restoring pending: OfficialRelayPendingCreation) {
+        requestID = pending.requestID
+        createNew = pending.createNew
+        boundRegion = pending.boundRegion
+    }
+
     public mutating func step(after error: ControlPlaneError, jitter: Double = 1,
                               now: ContinuousClock.Instant = .now) -> Step {
         if case let .unavailable(retryAfter?) = error {
@@ -208,6 +216,41 @@ public struct OfficialRelayBootstrapAttempt: Sendable, Equatable {
     }
 }
 
+/// What outlives a closed first-Mac sheet of an unfinished hosted-relay
+/// creation: the request id, whether it asked for another group, the node
+/// the server bound the id to, and whose sign-in it is. None of it is a
+/// secret. It is kept inside that control plane's vault entry, beside the
+/// token (`ControlPlaneSession.pendingCreation`), written before the first
+/// request with the id goes out, and removed when the roster is published,
+/// when the person starts a new attempt (replaced by the new one) and with
+/// the token on sign-out. The server re-issues the first credential for the
+/// same id, with whatever public keys it is sent, until the roster is
+/// published (`API-V2.md`), so a reopened sheet's new keys are fine.
+public struct OfficialRelayPendingCreation: Codable, Sendable, Equatable {
+    public let requestID: UUID
+    public let createNew: Bool
+    public let boundRegion: String?
+    /// `OfficialRelayCreation.Owner`: the control-plane origin and account.
+    public let origin: String
+    public let account: String
+
+    public init(_ attempt: OfficialRelayBootstrapAttempt, owner: OfficialRelayCreation.Owner) {
+        requestID = attempt.requestID
+        createNew = attempt.createNew
+        boundRegion = attempt.boundRegion
+        origin = owner.origin.text
+        account = owner.account
+    }
+
+    public func belongs(to owner: OfficialRelayCreation.Owner) -> Bool {
+        origin == owner.origin.text && account == owner.account
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case requestID = "request_id", createNew = "new", boundRegion = "bound_region", origin, account
+    }
+}
+
 /// The hosted-relay creation of one open first-Mac sheet: its attempt and
 /// the relay credential it was issued, tied to the sign-in that asked for
 /// them. Another account or another control plane never inherits either.
@@ -232,11 +275,19 @@ public struct OfficialRelayCreation: Sendable {
     public init() {}
 
     /// Ties the creation to `owner`. A different sign-in or control plane
-    /// starts from nothing: a new request id, no credential.
-    public mutating func bind(to owner: Owner) {
+    /// starts from nothing: no credential, and a new request id unless
+    /// `stored` is the attempt this same owner left unfinished, which is
+    /// resumed. Already bound to `owner`, the creation in memory is kept.
+    public mutating func bind(to owner: Owner, restoring stored: OfficialRelayPendingCreation? = nil) {
         guard self.owner != owner else { return }
         self = Self()
         self.owner = owner
+        if let stored, stored.belongs(to: owner) { attempt = OfficialRelayBootstrapAttempt(restoring: stored) }
+    }
+
+    /// What to keep in the vault for this creation; nil before it is bound.
+    public var pending: OfficialRelayPendingCreation? {
+        owner.map { OfficialRelayPendingCreation(attempt, owner: $0) }
     }
 
     /// Sign-out, a closed sheet, a created group.

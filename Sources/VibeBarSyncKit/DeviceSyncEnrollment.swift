@@ -67,7 +67,10 @@ extension DeviceSyncEngine {
     /// same credential. Pressing it again is safe: a roster still to be
     /// published waits out the relay's back-off (a suspension included)
     /// instead of asking at once, and one already published means the group
-    /// exists, which is success rather than `already_configured`.
+    /// exists, which is success rather than `already_configured`. While the
+    /// roster is still unpublished, a credential the control plane re-issued
+    /// for the same workspace, device and relay replaces the stored bearer
+    /// before publishing: the re-issue invalidated the old one.
     public func bootstrap(_ draft: SyncBootstrapDraft, credential: SyncFirstDeviceCredential, origin: SyncRelayOrigin,
                           recoverySaved: Bool, collections: Set<String> = ["device", "usage"]) async throws {
         try await exclusive {
@@ -79,6 +82,18 @@ extension DeviceSyncEngine {
                 case .member: return
                 case .bootstrap:
                     if let restriction = relayRestriction() { throw restriction }
+                    var current = current
+                    if current.identity.token != credential.token {
+                        // Re-issued before genesis (a retry asked the control
+                        // plane again): same device, new bearer, and the old
+                        // one no longer works. Adopt it before publishing —
+                        // only for the keys this identity holds, which the
+                        // stored roster is signed with.
+                        try syncRequire(draft.identity.signingRaw == current.identity.signingRaw &&
+                                        draft.identity.agreementRaw == current.identity.agreementRaw, "already_configured")
+                        current.identity.token = credential.token
+                        try await saveIdentity(current)
+                    }
                     try await finishBootstrap(current)
                     try await catchUp()
                     return

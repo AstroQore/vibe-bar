@@ -347,6 +347,150 @@ final class OfficialRelayTests: XCTestCase {
                           OfficialRelayCreation.Owner(origin: origin, session: .init(token: "t", handle: "b", expiresAt: nil)))
     }
 
+    // MARK: An unfinished creation outlives the sheet
+
+    func testUnfinishedCreationSurvivesAClosedSheetAndResendsTheSameID() async throws {
+        let store = ControlPlaneMemoryStore()
+        let origin = try ControlPlaneOrigin("https://control.example.com")
+        let session = ControlPlaneSession(token: "platform-token-0000000000000001", handle: "octocat", expiresAt: nil, userID: "1")
+        try store.write(session, for: origin)
+        let stub = ControlPlaneTransportStub([])
+        let account = ControlPlaneAccount(client: client(stub), store: store)
+        let owner = OfficialRelayCreation.Owner(origin: origin, session: session)
+
+        // First sheet: Create Another Group, kept before it is sent, then
+        // every answer is lost.
+        var open = OfficialRelayCreation()
+        open.bind(to: owner, restoring: try account.session()?.pendingCreation)
+        open.attempt.startNewAttempt(createNew: true)
+        XCTAssertTrue(try account.recordPendingCreation(open.pending, token: session.token))
+        var attempt = open.attempt
+        let lost = try await OfficialRelayProvisioner(client: client(stub), sleep: { _ in }).provision(
+            token: session.token, signing: "S1", agreement: "A1", region: nil, attempt: &attempt)
+        guard case .failed(.network) = lost else { return XCTFail("\(lost)") }
+        let id = attempt.requestID
+
+        // Closed and reopened: a new creation built from the store, with new
+        // keys, resumes the same id and `new`.
+        var reopened = OfficialRelayCreation()
+        reopened.bind(to: owner, restoring: try account.session()?.pendingCreation)
+        XCTAssertEqual(reopened.attempt.requestID, id)
+        XCTAssertTrue(reopened.attempt.createNew)
+        let answered = ControlPlaneTransportStub([ControlPlaneTransportStub.json(201, [
+            "workspace": "00000000-0000-4000-8000-000000000001", "device": "00000000-0000-4000-8000-000000000002",
+            "token": relayToken, "relay_url": "https://relay.example.com"])])
+        var resumed = reopened.attempt
+        let outcome = try await OfficialRelayProvisioner(client: client(answered), sleep: { _ in }).provision(
+            token: session.token, signing: "S2", agreement: "A2", region: nil, attempt: &resumed)
+        guard case .provisioned = outcome else { return XCTFail("\(outcome)") }
+        XCTAssertEqual(stub.bodies.first?["request_id"] as? String, id.uuidString.lowercased())
+        XCTAssertEqual(answered.bodies.first?["request_id"] as? String, id.uuidString.lowercased())
+        XCTAssertEqual(answered.bodies.first?["signing"] as? String, "S2")
+        XCTAssertEqual(answered.bodies.first?["new"] as? Bool, true)
+
+        // Roster published: removed, the sign-in stays.
+        XCTAssertTrue(try account.recordPendingCreation(nil, token: session.token))
+        XCTAssertNil(try account.session()?.pendingCreation)
+        XCTAssertEqual(try account.session()?.token, session.token)
+        var afterwards = OfficialRelayCreation()
+        afterwards.bind(to: owner, restoring: try account.session()?.pendingCreation)
+        XCTAssertNotEqual(afterwards.attempt.requestID, id)
+        XCTAssertFalse(afterwards.attempt.createNew)
+    }
+
+    func testUnfinishedCreationIsNeverAnotherAccountsAndGoesWithTheSignIn() async throws {
+        let store = ControlPlaneMemoryStore()
+        let origin = try ControlPlaneOrigin("https://control.example.com")
+        let octocat = ControlPlaneSession(token: "platform-token-0000000000000001", handle: "octocat", expiresAt: nil, userID: "1")
+        var attempt = OfficialRelayBootstrapAttempt()
+        _ = attempt.step(after: .regionMismatch("eu-west"))
+        let pending = OfficialRelayPendingCreation(attempt, owner: .init(origin: origin, session: octocat))
+        try store.write(octocat, for: origin)
+        let stub = ControlPlaneTransportStub([
+            ControlPlaneTransportStub.json(200, ["token": "platform-token-0000000000000002", "user": ["id": "1", "handle": "octocat"]]),
+            ControlPlaneTransportStub.json(200, ["token": "platform-token-0000000000000003", "user": ["id": "2", "handle": "hubot"]]),
+            .success(.init(status: 204, body: Data())),
+        ])
+        let account = ControlPlaneAccount(client: client(stub), store: store)
+        // Written only under the sign-in it was made for.
+        XCTAssertFalse(try account.recordPendingCreation(pending, token: "platform-token-0000000000000009"))
+        XCTAssertNil(try store.read(origin)?.pendingCreation)
+        XCTAssertTrue(try account.recordPendingCreation(pending, token: octocat.token))
+        XCTAssertEqual(try store.read(origin)?.pendingCreation, pending)
+
+        // The same account signing in again keeps it, with the bound node.
+        let callback = ScriptedAuthenticator { _ in URL(string: "vibebar://auth/callback?code=\(self.code)")! }
+        let again = try await account.signIn(using: callback)
+        XCTAssertEqual(again.pendingCreation, pending)
+        var resumed = OfficialRelayCreation()
+        resumed.bind(to: .init(origin: origin, session: again), restoring: again.pendingCreation)
+        XCTAssertEqual(resumed.attempt.requestID, attempt.requestID)
+        XCTAssertEqual(resumed.attempt.boundRegion, "eu-west")
+
+        // Another account neither inherits it from the store nor resumes it.
+        var other = OfficialRelayCreation()
+        other.bind(to: .init(origin: origin, session: .init(token: "t", handle: "hubot", expiresAt: nil, userID: "2")),
+                   restoring: pending)
+        XCTAssertNotEqual(other.attempt.requestID, attempt.requestID)
+        XCTAssertNil(other.attempt.boundRegion)
+        let hubot = try await account.signIn(using: callback)
+        XCTAssertNil(hubot.pendingCreation)
+        XCTAssertNil(try store.read(origin)?.pendingCreation)
+        // Another control plane, same account id: not its attempt either.
+        XCTAssertFalse(pending.belongs(to: .init(origin: try ControlPlaneOrigin("https://other.example.com"), session: octocat)))
+
+        // Sign-out removes it with the token.
+        try store.write(octocat, for: origin)
+        try account.recordPendingCreation(pending, token: octocat.token)
+        try await account.signOut()
+        XCTAssertNil(try store.read(origin))
+    }
+
+    func testSessionFromAnEarlierBuildStillDecodes() throws {
+        let earlier = Data(#"{"token":"platform-token-0000000000000001","handle":"octocat"}"#.utf8)
+        let session = try JSONDecoder().decode(ControlPlaneSession.self, from: earlier)
+        XCTAssertEqual(session.token, "platform-token-0000000000000001")
+        XCTAssertNil(session.userID)
+        XCTAssertNil(session.pendingCreation)
+        // And a pending attempt round-trips under its own keys.
+        let origin = try ControlPlaneOrigin("https://control.example.com")
+        var attempt = OfficialRelayBootstrapAttempt()
+        attempt.startNewAttempt(createNew: true)
+        var stored = session
+        stored.pendingCreation = OfficialRelayPendingCreation(attempt, owner: .init(origin: origin, session: session))
+        let data = try JSONEncoder().encode(stored)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let pending = try XCTUnwrap(object["pending_creation"] as? [String: Any])
+        XCTAssertEqual(Set(pending.keys), ["request_id", "new", "origin", "account"])
+        XCTAssertEqual(try JSONDecoder().decode(ControlPlaneSession.self, from: data), stored)
+    }
+
+    // MARK: Switching control plane
+
+    func testSwitchingControlPlaneForgetsTheOldTokenBeforeRevokingIt() async throws {
+        let store = ControlPlaneMemoryStore()
+        let origin = try ControlPlaneOrigin("https://control.example.com")
+        let old = ControlPlaneSession(token: "platform-token-0000000000000001", handle: "octocat", expiresAt: nil, userID: "1")
+        try store.write(old, for: origin)
+        let stub = ControlPlaneTransportStub([.success(.init(status: 204, body: Data()))])
+        let account = ControlPlaneAccount(client: client(stub), store: store)
+        let token = try account.forgetLocally()
+        XCTAssertEqual(token, old.token)
+        XCTAssertNil(try store.read(origin), "deleted before anything is sent")
+        XCTAssertTrue(stub.requests.isEmpty)
+        // The person signs back in there while the revocation is on its way:
+        // it must leave the fresh token alone.
+        let fresh = ControlPlaneSession(token: "platform-token-0000000000000002", handle: "octocat", expiresAt: nil, userID: "1")
+        try store.write(fresh, for: origin)
+        await account.revoke(try XCTUnwrap(token))
+        XCTAssertEqual(try store.read(origin), fresh)
+        XCTAssertEqual(stub.requests.last?.url?.path, "/api/v1/auth/logout")
+        XCTAssertEqual(stub.requests.last?.value(forHTTPHeaderField: "Authorization"), "Bearer " + old.token)
+        // A vault that keeps the entry says so, and nothing is revoked.
+        store.refusesDelete = true
+        XCTAssertThrowsError(try account.forgetLocally()) { XCTAssertEqual($0 as? ControlPlaneError, .keychain) }
+    }
+
     // MARK: Sign-in, token, sign-out
 
     func testSignOutWithoutRevokingStillForgetsTheToken() async throws {
@@ -561,7 +705,10 @@ final class OfficialRelayTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         XCTAssertEqual(ControlPlaneClient.retryDelay("30", now: now), .seconds(30))
         XCTAssertEqual(ControlPlaneClient.retryDelay(" 7 ", now: now), .seconds(7))
-        XCTAssertEqual(ControlPlaneClient.retryDelay("100000", now: now), .seconds(3600))
+        // Kept whole up to the one-day sanity ceiling.
+        XCTAssertEqual(ControlPlaneClient.retryDelay("7200", now: now), .seconds(7200))
+        XCTAssertEqual(ControlPlaneClient.retryDelay("86400", now: now), .seconds(86400))
+        XCTAssertEqual(ControlPlaneClient.retryDelay("100000", now: now), .seconds(86400))
         XCTAssertNil(ControlPlaneClient.retryDelay("-1", now: now))
         XCTAssertNil(ControlPlaneClient.retryDelay("soon", now: now))
         XCTAssertNil(ControlPlaneClient.retryDelay(nil, now: now))
@@ -571,6 +718,32 @@ final class OfficialRelayTests: XCTestCase {
         formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
         XCTAssertEqual(ControlPlaneClient.retryDelay(formatter.string(from: now.addingTimeInterval(90)), now: now), .seconds(90))
         XCTAssertEqual(ControlPlaneClient.retryDelay(formatter.string(from: now.addingTimeInterval(-90)), now: now), .zero)
+        XCTAssertEqual(ControlPlaneClient.retryDelay(formatter.string(from: now.addingTimeInterval(7200)), now: now),
+                       .seconds(7200))
+    }
+
+    func testRetryAfterOverAnHourIsWaitedOutWhole() async throws {
+        // `Retry-After: 7200` from the wire: no automatic retry, and the
+        // person's Retry waits the full two hours, not one.
+        let start = ContinuousClock.now
+        let stub = ControlPlaneTransportStub([
+            ControlPlaneTransportStub.json(503, ["error": "unavailable"], retryAfter: "7200"),
+            ControlPlaneTransportStub.json(201, ["workspace": "00000000-0000-4000-8000-000000000001",
+                                                 "device": "00000000-0000-4000-8000-000000000002",
+                                                 "token": relayToken, "relay_url": "https://relay.example.com"]),
+        ])
+        let slept = ControlPlaneBox<[Duration]>([])
+        let provisioner = OfficialRelayProvisioner(client: client(stub), sleep: { delay in slept.mutate { $0.append(delay) } },
+                                                   jitter: { 1 }, now: { start })
+        var attempt = OfficialRelayBootstrapAttempt()
+        let first = try await provisioner.provision(token: "platform", signing: "S", agreement: "A", region: nil, attempt: &attempt)
+        guard case .failed(.unavailable(retryAfter: .seconds(7200))) = first else { return XCTFail("\(first)") }
+        XCTAssertTrue(slept.value.isEmpty)
+        attempt.resumeManually()
+        XCTAssertEqual(attempt.wait(at: start + .seconds(3601)), .seconds(3599))
+        let second = try await provisioner.provision(token: "platform", signing: "S", agreement: "A", region: nil, attempt: &attempt)
+        guard case .provisioned = second else { return XCTFail("\(second)") }
+        XCTAssertEqual(slept.value, [.seconds(7200)])
     }
 
     func testEveryOtherAnswerHasItsOwnStep() {

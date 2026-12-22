@@ -532,8 +532,9 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             let session = try await account.signIn(using: webAuthenticator)
             try Task.checkCancellation()
             presentation.official.account = session.handle
-            // Another account or control plane starts this creation afresh.
-            officialCreation.bind(to: .init(origin: controlPlane, session: session))
+            // Another account or control plane starts this creation afresh;
+            // the same account resumes what it left unfinished there.
+            officialCreation.bind(to: .init(origin: controlPlane, session: session), restoring: session.pendingCreation)
             // The web sheet is closed; what is left is listing and timing.
             presentation.operation = .loadingRegions
             let previous = presentation.preferences.controlPlaneOrigin
@@ -541,20 +542,26 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                 var next = presentation.preferences
                 next.controlPlane = controlPlane == .default ? nil : controlPlane.text
                 setPreferences(next)
-                // Nothing reads the previous control plane's token any more:
-                // revoke it there (best effort, never in Privacy Mode), then
-                // delete it here.
+                // Nothing reads the previous control plane's token any more.
+                // Delete it here first, awaited — local and quick — so a
+                // sign-in made there later never meets a deletion still on
+                // its way; then revoke the token it held there (best effort,
+                // never in Privacy Mode), not awaited, so an unreachable old
+                // control plane cannot hold up the regions of the new one,
+                // and without touching the vault again.
                 let replaced = officialAccount(previous)
-                let revoke = !privacyMode
-                // Not awaited: an unreachable old control plane must not hold up
-                // the regions of the new one.
-                Task.detached { try? await replaced.signOut(revoke: revoke) }
+                let token = await Task.detached { try? replaced.forgetLocally() }.value
+                if !privacyMode, let token { Task.detached { await replaced.revoke(token) } }
             }
             try await loadRegions(account.client)
         case .officialSignOut:
             // Handled before the engine guard in `perform`.
             break
         case let .officialRegions(controlPlane):
+            // A kept sign-in resumes the creation it left unfinished, so the
+            // region lock shows before anything is sent.
+            _ = await bindOfficialCreation(controlPlane)
+            try Task.checkCancellation()
             try await loadRegions(officialAccount(controlPlane).client)
         case let .officialCreate(controlPlane, region, saved, restart):
             try await createOnOfficialRelay(controlPlane, region: region, recoverySaved: saved, restart: restart, engine: engine)
@@ -569,6 +576,26 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
 
     private func officialAccount(_ origin: ControlPlaneOrigin) -> ControlPlaneAccount {
         ControlPlaneAccount(client: ControlPlaneClient(origin: origin), store: controlPlaneStore)
+    }
+
+    /// Reads the sign-in kept for `controlPlane` off the main actor and ties
+    /// the creation to it, resuming the attempt it left unfinished there.
+    private func bindOfficialCreation(_ controlPlane: ControlPlaneOrigin) async -> ControlPlaneSession? {
+        let store = controlPlaneStore
+        guard let session = await Task.detached(operation: { try? store.read(controlPlane) }).value else { return nil }
+        officialCreation.bind(to: .init(origin: controlPlane, session: session), restoring: session.pendingCreation)
+        return session
+    }
+
+    /// Keeps the unfinished attempt in the control plane's vault entry, off
+    /// the main actor, before a request with its id goes out; nil removes
+    /// it. Best effort: a vault that refuses only loses the resumption after
+    /// a closed sheet.
+    private func recordOfficialCreation(_ pending: OfficialRelayPendingCreation?, stored: inout OfficialRelayPendingCreation?,
+                                        account: ControlPlaneAccount, token: String) async {
+        guard pending != stored else { return }
+        let written = await Task.detached { (try? account.recordPendingCreation(pending, token: token)) ?? false }.value
+        if written { stored = pending }
     }
 
     /// Deletes the vault entry; revokes it on the control plane only outside
@@ -620,7 +647,10 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         let timings = await RelayRegionLatency.measure(regions)
         try Task.checkCancellation()
         presentation.official.regions = timings
-        if presentation.official.selectedRegion.map({ id in !timings.contains { $0.region.id == id } }) ?? true {
+        if let bound = officialCreation.attempt.boundRegion, timings.contains(where: { $0.region.id == bound }) {
+            // A resumed id the server bound to a listed node goes there.
+            presentation.official.selectedRegion = bound
+        } else if presentation.official.selectedRegion.map({ id in !timings.contains { $0.region.id == id } }) ?? true {
             presentation.official.selectedRegion = RelayRegionLatency.preferred(timings)?.id
         }
         updateOfficialRegionLock()
@@ -633,14 +663,14 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         guard recoverySaved else { throw DeviceSyncFailure.recoveryNotConfirmed }
         presentation.official.decision = nil
         let account = officialAccount(controlPlane)
-        let store = controlPlaneStore
-        guard let session = await Task.detached(operation: { try? store.read(controlPlane) }).value else {
+        // What an earlier sign-in started is not this one's to continue; the
+        // same sign-in resumes what a closed sheet left.
+        guard let session = await bindOfficialCreation(controlPlane) else {
             presentation.official.account = nil
             throw ControlPlaneError.unauthorized
         }
         try Task.checkCancellation()
-        // What an earlier sign-in started is not this one's to continue.
-        officialCreation.bind(to: .init(origin: controlPlane, session: session))
+        var stored = session.pendingCreation
         if officialCreation.issued == nil {
             var attempt = officialCreation.attempt
             switch restart {
@@ -648,6 +678,11 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             case .anotherGroup: attempt.startNewAttempt(createNew: true)
             case nil: attempt.resumeManually()
             }
+            // The id outlives a closed sheet: kept before it is first sent,
+            // replaced by a new attempt's.
+            officialCreation.attempt = attempt
+            await recordOfficialCreation(officialCreation.pending, stored: &stored, account: account, token: session.token)
+            try Task.checkCancellation()
             let listed = Set(presentation.official.regions.map(\.region.id))
             // A Retry pressed before the server's Retry-After waits for it;
             // the sheet says until when, and Cancel stops the wait.
@@ -673,6 +708,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                 throw error
             }
             officialCreation.attempt = attempt
+            // A node the server bound the id to is kept with it.
+            await recordOfficialCreation(officialCreation.pending, stored: &stored, account: account, token: session.token)
             try Task.checkCancellation()
             switch outcome {
             case let .provisioned(value):
@@ -711,6 +748,12 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         let result = try await engine.bootstrapAndStart(
             bootstrapDraft, credential: issued.credential, origin: issued.relay, recoverySaved: recoverySaved,
             collections: DeviceSyncEngine.currentCollections.union(["device", "usage"]))
+        // The roster is published: the id has done its work. A paused group
+        // keeps it until its roster goes out, so a group left before then
+        // is re-issued under the same id rather than made again.
+        if result == .created {
+            await recordOfficialCreation(nil, stored: &stored, account: account, token: session.token)
+        }
         officialCreation.forget()
         self.bootstrapDraft = nil
         presentation.official.created = DeviceSyncCreatedGroup(group: issued.credential.workspace,

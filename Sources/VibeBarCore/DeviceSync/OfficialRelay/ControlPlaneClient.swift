@@ -174,10 +174,13 @@ public struct ControlPlaneClient: Sendable {
         }
     }
 
-    /// The longest `Retry-After` honoured: a longer one is read as an hour.
-    /// Anything over a minute is never retried automatically, and a Retry
-    /// the person presses waits for it (`OfficialRelayBootstrapAttempt`).
-    static let maximumRetryAfter: Int64 = 3600
+    /// A sanity ceiling, not a policy: a `Retry-After` over a day is read as
+    /// a day, so a broken header cannot park the sheet for months. Every
+    /// shorter wait is kept whole — the person's Retry waits out all of it
+    /// (`OfficialRelayBootstrapAttempt.notBefore`) — and only a wait of at
+    /// most `OfficialRelayBootstrapAttempt.maximumAutomaticWait` is retried
+    /// automatically.
+    static let maximumRetryAfter: Int64 = 86_400
 
     /// `Retry-After` as delay seconds or an HTTP date, capped at
     /// `maximumRetryAfter`.
@@ -287,10 +290,30 @@ public struct ControlPlaneAccount: Sendable {
         case let .failure(reason):
             throw ControlPlaneError.signInFailed(reason)
         case let .code(code):
-            let session = try await client.exchange(code: code, verifier: pkce.verifier)
+            var session = try await client.exchange(code: code, verifier: pkce.verifier)
+            // The same account signing in again keeps the creation it left
+            // unfinished here; anyone else starts without one.
+            if let pending = (try? store.read(client.origin))?.pendingCreation,
+               pending.belongs(to: .init(origin: client.origin, session: session)) {
+                session.pendingCreation = pending
+            }
             try store.write(session, for: client.origin)
             return session
         }
+    }
+
+    /// Keeps `pending` (nil removes it) in this control plane's vault entry,
+    /// but only while the sign-in whose `token` it was made under is still
+    /// the one stored: after a sign-out there is nothing to attach it to,
+    /// and nothing is written. Returns whether it is now stored. A Keychain
+    /// call: callers on the main actor run it detached.
+    @discardableResult
+    public func recordPendingCreation(_ pending: OfficialRelayPendingCreation?, token: String) throws -> Bool {
+        guard var session = try store.read(client.origin), session.token == token else { return false }
+        guard session.pendingCreation != pending else { return true }
+        session.pendingCreation = pending
+        try store.write(session, for: client.origin)
+        return true
     }
 
     /// Revokes the token on the server when it can and `revoke` allows, and
@@ -304,6 +327,23 @@ public struct ControlPlaneAccount: Sendable {
         }
         do { try store.delete(client.origin) }
         catch { throw ControlPlaneError.keychain }
+    }
+
+    /// Deletes the vault entry first and returns the token it held, for
+    /// `revoke(_:)` to send afterwards: the revocation then never touches the
+    /// vault again, so a sign-in made here while it is still on its way keeps
+    /// its own token. Throws `.keychain` when the vault kept the entry. A
+    /// Keychain call: callers on the main actor run it detached.
+    public func forgetLocally() throws -> String? {
+        let token = (try? store.read(client.origin))?.token
+        do { try store.delete(client.origin) }
+        catch { throw ControlPlaneError.keychain }
+        return token
+    }
+
+    /// Revokes a token already forgotten here (best effort).
+    public func revoke(_ token: String) async {
+        try? await client.logout(token: token)
     }
 
     /// The server no longer accepts the token (401).

@@ -978,7 +978,9 @@ private struct FirstMacSheet: View {
                 )) {
                     ForEach(official.regions) { timing in
                         // Not timed yet is not "not reachable".
-                        Text(official.measuring ? timing.region.name : timing.label).tag(timing.region.id)
+                        Text(official.measuring ? timing.region.name : timing.label)
+                            .monospacedDigit()
+                            .tag(timing.region.id)
                     }
                 }
                 // Issued or bound by the server: the choice is made.

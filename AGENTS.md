@@ -2071,14 +2071,27 @@ capture against § 8 before committing it — a screenshot is source content.
     one request id per creation (`OfficialRelayBootstrapAttempt`): lost
     answers, 503 with or without `Retry-After`, dropped connections and
     `409 token_conflict` retry with it, never sooner than `Retry-After` asked
-    (`notBefore`, which the person's Retry waits out too; read as at most an
-    hour) and automatically only when that is at most a minute; only an
-    explicit choice after `503 pending_reconciliation` or
-    `409 workspace_exists` makes a new one. After `409 region_mismatch`
-    naming a node the list does not offer, the same id goes out without a
-    region. The attempt and an issued relay credential belong to the sign-in
-    that asked (`OfficialRelayCreation`): sign-out, or a sign-in as another
-    account or at another control plane, forgets both.
+    (`notBefore`, which the person's Retry waits out too, kept whole up to a
+    one-day sanity ceiling, `ControlPlaneClient.maximumRetryAfter`) and
+    automatically only when that is at most a minute; only an explicit
+    choice after `503 pending_reconciliation` or `409 workspace_exists` makes
+    a new one. After `409 region_mismatch` naming a node the list does not
+    offer, the same id goes out without a region. The attempt and an issued
+    relay credential belong to the sign-in that asked
+    (`OfficialRelayCreation`): sign-out, or a sign-in as another account or
+    at another control plane, forgets both. The unfinished attempt — request
+    id, `new`, the node the server bound it to, and its owner (control-plane
+    origin and account id), no secret — also outlives a closed sheet as
+    `OfficialRelayPendingCreation` inside that control plane's existing vault
+    entry (`ControlPlaneSession.pendingCreation`, written off the main actor
+    only while the same sign-in is stored, before the first request with the
+    id): a reopened sheet of the same owner resends that id with its new
+    keys. It is removed when the roster is published, replaced by a new
+    attempt the person chose, and deleted with the token on sign-out or a
+    `401`; another account or control plane never resumes it. A credential
+    the control plane re-issued before genesis replaces the stored relay
+    bearer for the same workspace, device and relay before the roster is
+    published (`DeviceSyncEngine.bootstrap`).
   - *Keys.* The platform token lives in the credential vault behind
     `ControlPlaneCredentialStore` (service `com.astroqore.VibeBar.control-plane`,
     account = the control-plane origin, so one control plane's token is never
@@ -2089,8 +2102,11 @@ capture against § 8 before committing it — a screenshot is source content.
     syncing (Privacy Mode included, where Settings still shows the account
     row) and, outside Privacy Mode, first posts `/api/v1/auth/logout`; a
     vault that refuses the delete leaves the account on show with the
-    generic failure. A sign-in at another control plane revokes the previous
-    one's token there outside Privacy Mode (best effort), then deletes it.
+    generic failure. A sign-in at another control plane deletes the previous
+    one's vault entry first, awaited (`ControlPlaneAccount.forgetLocally`),
+    then revokes the token it held there outside Privacy Mode, best effort
+    and in the background, without touching the vault again
+    (`ControlPlaneAccount.revoke`).
     The relay bearer the bootstrap returns goes straight into the existing
     `device-sync-v2` identity through `DeviceSyncEngine.bootstrapAndStart`,
     which treats `403 workspace_suspended` while publishing roster version 1

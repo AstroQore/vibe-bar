@@ -123,7 +123,8 @@ ignored. The full reasoning and grep recipes live in `AGENTS.md`.
    its control plane only through `ControlPlaneClient` (plus
    `RelayRegionLatency`'s `GET /health` to each listed relay), only after
    the person chose that path and pressed Sign In, with the platform token
-   in the vault behind `ControlPlaneCredentialStore` and only
+   (and beside it an unfinished creation's request id) in the vault behind
+   `ControlPlaneCredentialStore` and only
    `deviceSync.controlPlane` added to `settings.json`
    (`AGENTS.md` § 7). Separately, an OAuth refresh may write the renewed tokens
    back to the CLI's own credential file

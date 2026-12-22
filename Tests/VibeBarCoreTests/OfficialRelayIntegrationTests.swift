@@ -218,6 +218,61 @@ private struct LoopbackAuthenticator: ControlPlaneWebAuthenticating {
 }
 
 final class OfficialRelayIntegrationTests: XCTestCase {
+    /// The first roster fails to publish on an ordinary network error; a
+    /// later Create asks the control plane again, which re-issues the
+    /// credential for the same device with a new bearer and invalidates the
+    /// stored one. The engine adopts it and publishes.
+    func testReissuedCredentialReplacesTheStoredOneBeforeTheRosterIsPublished() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let relay = try LocalDeviceSyncRelay(root: root)
+        try relay.start()
+        defer { relay.kill() }
+        let control = try LocalControlPlane(relay: relay, root: root)
+        defer { control.kill() }
+
+        let client = ControlPlaneClient(origin: try control.origin, allowLoopback: true)
+        let session = try await ControlPlaneAccount(client: client, store: ControlPlaneMemoryStore())
+            .signIn(using: LoopbackAuthenticator())
+        let engine = DeviceSyncEngine(store: SyncStore(homeDirectory: root.appendingPathComponent("first").path),
+                                      vault: SyncIdentityStore(backend: DeviceSyncTestVault().backend),
+                                      allowLoopback: true, attempts: 1)
+        let draft = try await engine.prepareBootstrap()
+        let provisioner = OfficialRelayProvisioner(client: client, sleep: { _ in })
+        var attempt = OfficialRelayBootstrapAttempt()
+        guard case let .provisioned(first) = try await provisioner.provision(
+            token: session.token, signing: draft.signingPublicKey, agreement: draft.agreementPublicKey,
+            region: "default", attempt: &attempt) else { return XCTFail("not provisioned") }
+
+        // The relay is gone while the roster goes out: the credential and the
+        // roster are stored, phase still bootstrap.
+        relay.kill()
+        do {
+            try await engine.bootstrap(draft, credential: first.credential, origin: first.relay, recoverySaved: true)
+            XCTFail("published without a relay")
+        } catch {}
+        try relay.start()
+
+        // The sheet asks the control plane again. The real one re-issues for
+        // the account's one unpublished group whatever the id; this stand-in
+        // does it for an id it has seen, through the relay's first-device
+        // route with `replace`: same device, new bearer, old one invalid.
+        var again = attempt
+        again.resumeManually()
+        guard case let .provisioned(second) = try await provisioner.provision(
+            token: session.token, signing: draft.signingPublicKey, agreement: draft.agreementPublicKey,
+            region: "default", attempt: &again) else { return XCTFail("not re-issued") }
+        XCTAssertEqual(second.credential.device, first.credential.device)
+        XCTAssertNotEqual(second.credential.token, first.credential.token)
+
+        try await engine.bootstrap(draft, credential: second.credential, origin: second.relay, recoverySaved: true)
+        let membership = await engine.membership()
+        XCTAssertEqual(membership?.device, first.credential.device)
+        // The roster is out: a pairing can be announced, which needs a member.
+        _ = try await engine.announcePairing()
+    }
+
     func testSignInRegionsBootstrapAndSyncAgainstLoopbackControlPlaneAndRelay() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
