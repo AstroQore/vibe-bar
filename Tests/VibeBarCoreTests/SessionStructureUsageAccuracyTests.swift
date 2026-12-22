@@ -489,6 +489,47 @@ final class SessionStructureUsageAccuracyTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(complete.stats.estimatedCostUSD), fullBill, accuracy: 1e-12)
     }
 
+    /// The model-calls record that cannot be read is not an empty record:
+    /// the fold stays a lower bound and is retried.
+    func testUnreadableModelCallsRecordKeepsTheFoldIncomplete() async throws {
+        try writeSessionWithAgents()
+        let calls = subagentsDir.appendingPathComponent("model-calls/calls.jsonl.record")
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: calls.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: calls.path) }
+        try XCTSkipIf(FileManager.default.isReadableFile(atPath: calls.path), "permissions are not enforced here")
+
+        let store = makeStore()
+        var partial = try XCTUnwrap(ClaudeSessionStructureParser.parse(fileURL: mainLog))
+        await SessionStructureService.foldClaudeSubagentUsage(into: &partial, parentLog: mainLog.path, store: store)
+        XCTAssertTrue(partial.stats.isIncompleteSubagentFold)
+        XCTAssertTrue(partial.stats.hasUnpricedUsage)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: calls.path)
+        var complete = try XCTUnwrap(ClaudeSessionStructureParser.parse(fileURL: mainLog))
+        await SessionStructureService.foldClaudeSubagentUsage(into: &complete, parentLog: mainLog.path, store: store)
+        XCTAssertFalse(complete.stats.isIncompleteSubagentFold)
+        XCTAssertEqual(try XCTUnwrap(complete.stats.estimatedCostUSD), fullBill, accuracy: 1e-12)
+    }
+
+    /// Past `maxFiles` transcripts the rest are never read: the total is
+    /// marked a lower bound, and the fold is not retried for it.
+    func testMoreTranscriptsThanTheFoldReadsIsALowerBound() async throws {
+        try writeSessionWithAgents()
+        let present = ClaudeSubagentUsage.files(parentLog: mainLog.path).transcripts.count
+        for index in 0...(ClaudeSubagentUsage.maxFiles - present) {
+            let name = String(format: "agent-b%015d.jsonl", index)
+            FileManager.default.createFile(atPath: subagentsDir.appendingPathComponent(name).path, contents: Data())
+        }
+        let files = ClaudeSubagentUsage.files(parentLog: mainLog.path)
+        XCTAssertTrue(files.truncated)
+        XCTAssertEqual(files.transcripts.count, ClaudeSubagentUsage.maxFiles)
+
+        var folded = try XCTUnwrap(ClaudeSessionStructureParser.parse(fileURL: mainLog))
+        await SessionStructureService.foldClaudeSubagentUsage(into: &folded, parentLog: mainLog.path, store: makeStore())
+        XCTAssertTrue(folded.stats.hasUnpricedUsage)
+        XCTAssertFalse(folded.stats.isIncompleteSubagentFold)
+    }
+
     // MARK: - S7c: one response in the main log and in an agent file
 
     /// Older Claude Code wrote a sidechain inline in the main log and to

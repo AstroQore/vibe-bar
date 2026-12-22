@@ -555,7 +555,9 @@ public actor SessionStructureService {
                 stoppedAtBudget = true
             } else {
                 parsedBytes += calls.fingerprint.size
-                if let part = ClaudeSubagentUsage.modelCallsPart(calls.url) { parts.append(part) }
+                let read = ClaudeSubagentUsage.modelCallsPart(calls.url)
+                if let part = read.part { parts.append(part) }
+                if !read.didRead { unreadable = true }
             }
         }
         if Task.isCancelled { return }
@@ -564,6 +566,9 @@ public actor SessionStructureService {
             structure.stats.hasUnpricedUsage = true
         } else {
             structure.stats.subagentFoldSignature = files.signature
+            // More transcripts than the fold reads: a lower bound that no
+            // later pass completes, so it is marked but not retried.
+            if files.truncated { structure.stats.hasUnpricedUsage = true }
         }
     }
 

@@ -72,7 +72,8 @@ enum ClaudeSubagentUsage {
     static func snapshot(parentLog path: String) -> (
         transcripts: [(url: URL, fingerprint: SessionFileFingerprint)],
         modelCalls: (url: URL, fingerprint: SessionFileFingerprint)?,
-        signature: Int64
+        signature: Int64,
+        truncated: Bool
     )? {
         guard ClaudeSubagentFiles.directory(forParentLog: path) != nil else { return nil }
         let files = files(parentLog: path)
@@ -82,7 +83,7 @@ enum ClaudeSubagentUsage {
         let calls = files.modelCalls.flatMap { url in
             SessionFileFingerprint.of(path: url.path).map { (url: url, fingerprint: $0) }
         }
-        return (transcripts, calls, signature(transcripts: transcripts, modelCalls: calls))
+        return (transcripts, calls, signature(transcripts: transcripts, modelCalls: calls), files.truncated)
     }
 
     /// Whether a fresh row of the main log `path` (fresh by the main log's
@@ -113,12 +114,15 @@ enum ClaudeSubagentUsage {
 
     /// The session's agent transcripts and its model-calls record, when
     /// `path` is a main log (nil folder for an agent transcript itself).
-    static func files(parentLog path: String) -> (transcripts: [URL], modelCalls: URL?) {
-        guard let directory = ClaudeSubagentFiles.directory(forParentLog: path) else { return ([], nil) }
+    /// `truncated` when the session holds more transcripts than `maxFiles`:
+    /// the rest are never read, so its total is a lower bound for good.
+    static func files(parentLog path: String) -> (transcripts: [URL], modelCalls: URL?, truncated: Bool) {
+        guard let directory = ClaudeSubagentFiles.directory(forParentLog: path) else { return ([], nil, false) }
         // One set of rules for both: real directories level by level, no
         // link followed, regular files only.
-        let transcripts = ClaudeSubagentFiles.transcripts(in: directory).prefix(maxFiles).map(\.url)
-        return (Array(transcripts), ClaudeSubagentFiles.modelCallsRecord(in: directory))
+        let all = ClaudeSubagentFiles.transcripts(in: directory)
+        let transcripts = all.prefix(maxFiles).map(\.url)
+        return (Array(transcripts), ClaudeSubagentFiles.modelCallsRecord(in: directory), all.count > maxFiles)
     }
 
     static func part(_ stats: SessionStats) -> Part {
@@ -127,9 +131,12 @@ enum ClaudeSubagentUsage {
 
     /// The model calls of one record file, priced the way the cost scanner
     /// prices them (it reads the file with the same function).
-    static func modelCallsPart(_ url: URL) -> Part? {
-        let events = CostUsageScanner.parseClaudeModelCalls(file: url, cutoff: nil).events
-        guard !events.isEmpty else { return nil }
+    /// `didRead` is false when the file could not be read — not the same as
+    /// a record that holds no billed call.
+    static func modelCallsPart(_ url: URL) -> (part: Part?, didRead: Bool) {
+        let read = CostUsageScanner.parseClaudeModelCalls(file: url, cutoff: nil)
+        let events = read.events
+        guard !events.isEmpty else { return (nil, read.didRead) }
         let pricing = CostPricingContext()
         var ledger = SessionModelLedger()
         var total = SessionStructure.TokenUsage.zero
@@ -156,7 +163,7 @@ enum ClaudeSubagentUsage {
             ledger.add(model: event.model, usage: usage, cost: cost)
             total += usage
         }
-        return Part(usage: total, modelUsage: ledger.modelUsage, hasUnpriced: ledger.hasUnpriced)
+        return (Part(usage: total, modelUsage: ledger.modelUsage, hasUnpriced: ledger.hasUnpriced), read.didRead)
     }
 
     /// `stats` with `parts` folded in (see the type's note).
