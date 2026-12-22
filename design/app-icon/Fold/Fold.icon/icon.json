@@ -1,0 +1,40 @@
+{
+  "fill": {
+    "solid": "extended-srgb:0.18824,0.21961,0.28627,1.00000"
+  },
+  "groups": [
+    {
+      "name": "Fall",
+      "layers": [
+        {
+          "image-name": "Fall.svg",
+          "name": "Fall"
+        }
+      ],
+      "lighting": "individual",
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.18
+      }
+    },
+    {
+      "name": "Rise",
+      "layers": [
+        {
+          "image-name": "Rise.svg",
+          "name": "Rise"
+        }
+      ],
+      "lighting": "individual",
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.18
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": "shared"
+  }
+}

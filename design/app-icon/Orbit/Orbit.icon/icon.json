@@ -1,0 +1,55 @@
+{
+  "fill": {
+    "solid": "extended-srgb:0.09804,0.18431,0.25098,1.00000"
+  },
+  "groups": [
+    {
+      "name": "Pointer",
+      "layers": [
+        {
+          "image-name": "Pointer.svg",
+          "name": "Pointer"
+        }
+      ],
+      "lighting": "individual",
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.18
+      }
+    },
+    {
+      "name": "Elapsed",
+      "layers": [
+        {
+          "image-name": "Elapsed.svg",
+          "name": "Elapsed"
+        }
+      ],
+      "lighting": "individual",
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.18
+      }
+    },
+    {
+      "name": "Reserve",
+      "layers": [
+        {
+          "image-name": "Reserve.svg",
+          "name": "Reserve"
+        }
+      ],
+      "lighting": "individual",
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.18
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": "shared"
+  }
+}
