@@ -66,7 +66,8 @@ Customize the [menu bar](docs/menu-bar-studio.md) for a single number or keep a 
 ## Using more than one machine
 
 - **Macs** — Pair devices in a workspace to share encrypted usage, quota snapshots and recent session metadata. Transcript sharing is optional. Requests without a native usage ID count once per reporting device. See [collections](docs/device-sync-collections.md) and [library sync](docs/device-sync-library.md).
-- **Linux servers** — Install [VibeBar Probe](https://github.com/AstroQore/vibebar-probe) on a systemd host. It forwards encrypted usage through a Relay without an inbound port. Select **Include in totals** for each machine you want counted. [Setup guide](https://vibebar.aqor.io/docs/guide/remote-probes)
+- **Setting up the first Mac** — Choose **Use the Vibe Bar relay**, sign in with GitHub, and Vibe Bar picks the nearest region and creates the group. Every later device (Mac, iPhone, Linux) joins with a pairing code and no account. **Use my own relay** keeps the self-hosted path. See [the Vibe Bar relay](docs/device-sync-official-relay.md).
+- **Linux servers** — Install [VibeBar Probe](https://github.com/AstroQore/vibebar-probe) on a systemd host. It joins a device sync group with a pairing code as a write-only device: it sends its own usage and reads nothing. Older probes forward encrypted usage through the previous remote feature; select **Include in totals** for each of those machines. [Setup guide](https://vibebar.aqor.io/docs/guide/remote-probes)
 
 ![Two offline devices and their inclusion settings](docs/screenshots/popover-machines-light.png)
 
@@ -233,7 +234,20 @@ audit metadata only. Derived state stays under:
   A new skill requires confirmation before installation. The Relay sees transport metadata
   and authenticates the device with its workspace bearer. Usage detail is
   retained for up to 400 days. Requests without a native usage ID count on
-  each reporting device. Privacy Mode and demo mode pause device sync.
+  each reporting device. Privacy Mode and demo mode pause device sync. If the
+  relay's operator pauses the group, everything stays on your devices and
+  syncing continues by itself once it is resumed.
+- Creating the first group on the Vibe Bar relay is opt-in: nothing is sent
+  to the control plane (`vibebar.aqor.io`, or one you enter under
+  **Use a different control center**) until you choose that path and press
+  **Sign In with GitHub**. Then the GitHub sign-in runs in a system web sheet
+  and the control plane hands this Mac its own sign-in token — Vibe Bar never
+  sees your GitHub token — kept in the Keychain Vault. Creating the group
+  sends that token, this Mac's two public keys, the region you chose and a
+  random request id. No usage, private key or recovery key goes to the
+  control plane; your devices then talk to the relay with end-to-end
+  encryption as above. Choosing a region times a `/health` request to each
+  offered relay. **Sign Out** revokes the token and deletes it.
 - The other things Vibe Bar sends out are narrow and each is yours to start:
   a Skills search sends your query to `skills.sh`; Check Updates (or the
   opt-in, off-by-default daily check) asks `api.github.com` and `github.com`

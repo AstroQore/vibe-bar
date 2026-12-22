@@ -16,6 +16,7 @@ Humans are welcome here too. The shorter, human-focused version is
 | [AGENT-DEPLOY.md](AGENT-DEPLOY.md) | AI agents | Focused "clone → build → smoke-test → optional install" walkthrough. |
 | [AGENT-PR.md](AGENT-PR.md) | AI agents | Focused "branch → verify → push → open PR" walkthrough. |
 | [docs/DESIGN.md](docs/DESIGN.md) | Anyone touching UI | The visual language: the one flat card recipe, density profiles, where the tokens live, and the two Liquid Glass exceptions (the mini window, the Layout Studio's chrome), and the paper surfaces the e-ink preview draws. |
+| [docs/device-sync-official-relay.md](docs/device-sync-official-relay.md) | Anyone touching device sync setup | Creating a group on the Vibe Bar relay: sign-in, regions, bootstrap retries, suspension, and what reaches the control plane. |
 | [RELEASING.md](RELEASING.md) | Maintainers | Tag → verified asset → draft GitHub Release, with optional Developer ID notarization. |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Humans | Short version of this file's project rules. |
 | [SECURITY.md](SECURITY.md) | Anyone | Security disclosure policy and what not to paste in reports. |
@@ -697,7 +698,22 @@ sidecars are mode 0600. UI callers use `DeviceSyncControlling` and
 `SyncDeviceInfo`. Device timestamps are display metadata.
 
 Tests use temporary homes, synthetic credentials, injected transport and
-clock, and a loopback Relay when `VIBEBAR_RELAY_SOURCE` is set.
+clock, and a loopback Relay when `VIBEBAR_RELAY_SOURCE` is set. With it,
+`OfficialRelayIntegrationTests` also starts a loopback stand-in for the
+control plane, and with `VIBEBAR_PROBE_SOURCE` (plus `VIBEBAR_PROBE_PYTHON`
+for an interpreter with `cryptography`) `DeviceSyncProbeWriterTests` drives
+the real Linux probe through join, run-once and migrate.
+
+A `403 workspace_suspended` is not a permission failure:
+`SyncRelayError.workspaceSuspended` becomes `SyncDeviceState.suspended`,
+the engine keeps its context, keys and outbox and keeps polling with a
+backoff of at least `SyncRelayError.suspensionRetry` and at most five
+minutes, every other entry point meets the same restriction meanwhile, and
+the first successful request after the resume returns to normal and sends
+what waited. Every other 403 is still `.forbidden`. A roster entry's
+`SyncDeviceRole` is read from its grants (`SyncRoster.Device.role`): a
+`source` that writes usage and reads nothing is a writer (a Linux probe),
+one that reads presence and writes no usage is a viewer.
 
 `SyncUsagePublisher` reads `usageSyncPage` in UTC hours, commits changed
 parts, and retains acknowledged parts for 400 days. Acknowledgement, content
@@ -2012,6 +2028,59 @@ capture against § 8 before committing it — a screenshot is source content.
   Received library changes use the existing Skills manager, Agent Library
   and shared settings write contracts. Library state lives under
   `~/.vibebar/sync/`. Privacy Mode and demo mode pause syncing.
+- **Creating a group on the Vibe Bar relay talks to its control plane.**
+  It is the one device sync path that reaches a server other than the
+  workspace Relay, so its terms are as narrow as the model layer's and none
+  of them is optional (`docs/device-sync-official-relay.md`).
+  - *One code path.* `ControlPlaneClient`
+    (`Sources/VibeBarCore/DeviceSync/OfficialRelay/`) is the only thing that
+    sends a request to a control plane, reached through `ControlPlaneAccount`
+    (sign-in, sign-out) and `OfficialRelayProvisioner` (bootstrap), both
+    driven only by `DeviceSyncModel`'s `.official*` actions from the first-Mac
+    sheet and the Settings sign-out row. `RelayRegionLatency.healthProbe` is
+    the only other new request: `GET /health` at each relay origin the
+    control plane listed. The GitHub page opens in the App's
+    `ControlPlaneWebAuthenticator` (`ASWebAuthenticationSession`,
+    `prefersEphemeralWebBrowserSession`, callback `vibebar://auth/callback`
+    intercepted by the session, no URL scheme registered).
+  - *Off by default.* Nothing is sent until the person picks **Use the Vibe
+    Bar relay** and presses **Sign In with GitHub**; a sign-in kept from an
+    earlier press lets the sheet list and time regions on its own, and
+    nothing else. Demo mode sends nothing and reads no token. Joining with a
+    code, recovery and the self-hosted path never touch a control plane, and
+    syncing never uses the platform token.
+  - *What is sent, and where.* Only to the control plane the person chose:
+    `https://vibebar.aqor.io` by default, or an origin typed under **Use a
+    different control center**, which `ControlPlaneOrigin` accepts only as a
+    bare `https` origin — no user name, password, path, query or fragment
+    (`http://127.0.0.1:<port>` in tests only). Sign-in sends the PKCE
+    challenge, then the one-time code with its verifier; the GitHub token
+    stays with the control plane. Bootstrap sends the platform token, this
+    Mac's signing and agreement public keys, the region id and a random
+    request id, and `new: true` only when the person chose to create another
+    group — never a device name, usage, a private key or the recovery key,
+    which is confirmed saved before the request. A relay address the control
+    plane returns must still pass `SyncRelayOrigin`. No redirect is followed,
+    no cookie is stored or sent, nothing is cached, answers are cut off at
+    `ControlPlaneClient.maximumBody`, and the `User-Agent` is the bare
+    `VibeBar`. Retries keep one request id per creation
+    (`OfficialRelayBootstrapAttempt`): lost answers, 503 with or without
+    `Retry-After` and dropped connections retry with it; only an explicit
+    choice after `503 pending_reconciliation` or `409 workspace_exists` makes
+    a new one.
+  - *Keys.* The platform token lives in the credential vault behind
+    `ControlPlaneCredentialStore` (service `com.astroqore.VibeBar.control-plane`,
+    account = the control-plane origin, so one control plane's token is never
+    offered to another). It is read for each request, never copied into
+    `AppSettings`, written under `~/.vibebar/`, logged, put in a URL or
+    carried by an error. A `401` deletes it; **Sign Out** posts
+    `/api/v1/auth/logout` and deletes it whatever the answer. The relay
+    bearer the bootstrap returns goes straight into the existing
+    `device-sync-v2` identity through `DeviceSyncEngine.bootstrap`.
+  - *Nothing new on disk.* `settings.json` gains only
+    `deviceSync.controlPlane`, written after a sign-in at a non-default
+    control plane succeeded. No request or response body is written or
+    logged.
 - **E-ink displays send opt-in slides off this Mac.** The panel has no
   local API, so every
   slide is posted to `dot.mindreset.tech` with the user's key and

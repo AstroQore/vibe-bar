@@ -66,7 +66,8 @@ Windows 和 Linux 用户请看 [Vibe Bar Desktop](https://github.com/AstroQore/v
 ## 多台设备怎么统计？
 
 - **多台 Mac** 加入同一工作区后，可加密同步用量、额度快照和近期会话元数据。共享会话正文需要单独开启。缺少原生用量 ID 的请求会按上报设备分别计数。详见[同步数据项](docs/device-sync-collections.md)和[资源库同步](docs/device-sync-library.md)。
-- **Linux 服务器** 可在使用 systemd 的主机上安装 [VibeBar Probe](https://github.com/AstroQore/vibebar-probe)，通过 Relay 转发加密用量，无需开放入站端口。在机器列表中逐台开启“计入总量”。[安装指南](https://vibebar.aqor.io/docs/guide/remote-probes)
+- **设置第一台 Mac** 时选择“使用 Vibe Bar 的中转服务器”，用 GitHub 登录，Vibe Bar 会选最近的区域并建好同步组。之后的设备（Mac、iPhone、Linux）都用配对码加入，不需要账号。“使用自建中转服务器”保留原来的自建方式。详见 [Vibe Bar 中转服务器](docs/device-sync-official-relay.md)。
+- **Linux 服务器** 可在使用 systemd 的主机上安装 [VibeBar Probe](https://github.com/AstroQore/vibebar-probe)，用配对码作为只写设备加入同步组：只发送自己的用量，读不到任何内容。旧版探针仍通过之前的远端功能转发加密用量，需要在机器列表中逐台开启“计入总量”。[安装指南](https://vibebar.aqor.io/docs/guide/remote-probes)
 
 ![两台离线设备和计入总量开关](docs/screenshots/popover-machines-light.png)
 
@@ -206,6 +207,14 @@ Vibe Bar 没有遥测管线，也没有托管的明文分析后端。本地与�
   留在本机。技能、全局指令的共享段落和允许同步的显示设置可分别开启，
   新收到的技能须经确认才会安装。Relay 可见传输元数据，并用设备的工作区凭据进行认证。用量明细最多保留
   400 天，缺少原生用量 ID 的请求逐设备计数。隐私模式和演示模式会暂停设备同步。
+  如果中转服务器的运营方暂停了同步组，所有数据都留在你的设备上，恢复后会自动继续同步。
+- 在 Vibe Bar 中转服务器上创建第一个同步组需要你主动选择：在你选择这条路径并点击
+  “用 GitHub 登录”之前，不会向控制台（`vibebar.aqor.io`，或你在“使用其他控制台”里
+  填写的地址）发送任何请求。登录在系统网页面板中完成，控制台会给这台 Mac 发一个它自己的
+  登录 token，存进 Keychain Vault；Vibe Bar 拿不到你的 GitHub token。创建同步组时只发送
+  这个 token、本机的两把公钥、所选区域和一个随机请求 ID，不发送任何用量、私钥或恢复密钥；
+  之后设备和中转服务器之间照常端到端加密。选择区域时会向每个可选中转服务器的 `/health`
+  发一次请求测延迟。“退出登录”会注销并删除这个 token。
 - Vibe Bar 其余的外发都很窄，而且每一项都由你自己发起：Skills 搜索会把你的查询
   发给 `skills.sh`；检查更新（或默认关闭的每日检查）会向 `api.github.com` 和
   `github.com` 询问已安装技能来源仓库所在的 commit，只下载有变化的仓库归档，

@@ -31,6 +31,20 @@ A viewer's daily usage totals come from `usage_cost_day` and
 `usage_token_day` alone. It keeps no request index, so requests that two
 devices both logged are not deducted there as they are on a Mac.
 
+## Writer devices
+
+A Linux probe joins with `kind: "source"`. Without other grants the
+approving full device gives it `device` and `usage` `w`, limited to the
+collections that exist, and nothing to read; the probe refuses any other
+grant set. It is recognized afterwards as a source entry that writes
+`usage` and reads no collection (`SyncDeviceRole.writer`), and the device
+list tags it apart from full and viewer devices. Its `app_version` is the
+probe's version. Its usage hours carry `via: null` and rank below a full
+device's for the same event id. A probe migrating from the previous remote
+feature announces `replaces: {via, hour}` in its `device` record; readers
+then drop that `via`'s records from that UTC hour on, so the handed-off
+usage counts once.
+
 ## `quota`
 
 One logical identifier, `quota`, per device. Kind `quota_snapshot`:
