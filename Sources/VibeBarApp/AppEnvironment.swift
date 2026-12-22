@@ -52,10 +52,13 @@ final class AppEnvironment: ObservableObject {
             },
             localQuota: { [weak self] in
                 guard let self else { return [] }
+                let settings = self.settingsStore.settings
                 return self.accountStore.accounts.map {
-                    self.quotaService.localQuotaForSync($0)
+                    self.quotaService.localQuotaForSync($0, settings: settings)
                 }
             },
+            quotaPresentation: { [weak self] in self?.settingsStore.settings.deviceSyncQuotaPresentation },
+            quotaSharedPool: { [weak self] in self?.deviceSyncQuotaSharedPool() },
             localCost: { [weak self] in self?.costService.deviceSyncLocalCost() },
             selectedProbes: { [weak self] in self?.settingsStore.settings.remoteCostIncludedMachineIDs ?? [] },
             writePreferences: { [weak self] preferences in self?.settingsStore.settings.deviceSync = preferences },

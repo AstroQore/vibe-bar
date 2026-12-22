@@ -273,7 +273,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
 
     public static let `default` = AppSettings(
         displayMode: .remaining,
-        refreshIntervalSeconds: 600,
+        refreshIntervalSeconds: SyncQuotaPresentation.defaultRefreshIntervalSeconds,
         refreshOnPopoverOpen: false,
         popoverOpenRefreshCooldownSeconds: 60,
         launchAtLogin: false,

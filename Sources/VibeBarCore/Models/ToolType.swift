@@ -1,7 +1,9 @@
 import Foundation
 
 // The cases of this enum live in `VibeBarSyncKit` (`ToolTypeCases.swift`), which
-// the iPhone client shares; the checklist for adding a case is there.
+// the iPhone client shares; the checklist for adding a case is there. The
+// company order and membership and the L1/L2/L3 names live beside them in
+// `ToolTypeCompanies.swift`, so a viewer phone arranges providers as the Mac does.
 extension ToolType {
     // MARK: - Tier helpers
 
@@ -15,42 +17,11 @@ extension ToolType {
 
     public var isMisc: Bool { !isPrimary }
 
-    /// True for providers that get a dedicated popover card, a SettingsView
-    /// panel, and multi-source credential fallback. Primary providers are a
-    /// proper subset of this set; partial-primary providers (Gemini,
-    /// Antigravity, Grok, Cursor, Muse Code, Devin, Mistral Vibe) live here
-    /// without dedicated menu-bar item kinds.
-    public var supportsDedicatedCard: Bool {
-        switch self {
-        case .codex, .chatgptChat, .claude, .gemini, .antigravity, .grok, .cursor, .muse, .museAgent, .devin, .mistralVibe: return true
-        case .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .vercelTokenPass, .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
-            return false
-        }
-    }
-
     /// True for dedicated-card providers that do not have their own
     /// `MenuBarItemKind`.
     public var isPartialPrimary: Bool {
         supportsDedicatedCard && !isPrimary
     }
-
-    /// True for providers that show up on the Misc settings tab and in
-    /// `defaultMiscProviderInstances`. Equivalent to "no dedicated card" —
-    /// narrower than `isMisc`, which still reports true for the
-    /// partial-primary tools so legacy `tool.isMisc` callers keep working.
-    public var isMiscPageProvider: Bool {
-        !supportsDedicatedCard && isQuotaProvider
-    }
-
-    /// False only for `.noQuotaHarness`, the ledger identity of the harnesses
-    /// that draw on no tracked quota. Every quota, company, provider and
-    /// status list leaves it out; only usage surfaces (which name harnesses,
-    /// not providers) show its rows.
-    public var isQuotaProvider: Bool { self != .noQuotaHarness }
-
-    /// `allCases` without `.noQuotaHarness`: the tools a quota, settings or
-    /// provider surface may list.
-    public static let quotaProviderCases: [ToolType] = allCases.filter(\.isQuotaProvider)
 
     public static var primaryProviders: [ToolType] {
         allCases.filter { $0.isPrimary }
@@ -92,63 +63,6 @@ extension ToolType {
     public static var combinedStatusPageProviders: [ToolType] {
         coreProviderRepresentatives
     }
-
-    /// One representative tool for each L1 provider shown in Overview and
-    /// Settings. Google AI is represented by Gemini; AntiGravity maps back to
-    /// the same provider so one visibility switch controls the combined card.
-    /// Muse Code represents Meta AI (Muse, the personal agent, maps back to
-    /// it); Cognition and Mistral AI each have one SubProvider, which
-    /// represents its company.
-    public static var coreProviderRepresentatives: [ToolType] {
-        [.codex, .claude, .gemini, .grok, .muse, .devin, .mistralVibe]
-    }
-
-    public var coreProviderRepresentative: ToolType? {
-        switch self {
-        case .codex, .claude, .gemini, .grok, .muse, .devin, .mistralVibe:
-            return self
-        case .chatgptChat:
-            return .codex
-        case .museAgent:
-            return .muse
-        case .antigravity:
-            return .gemini
-        case .cursor:
-            return .grok
-        case .alibaba, .alibabaTokenPlan, .copilot, .zai, .minimax, .kimi,
-             .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan,
-             .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .vercelTokenPass,
-             .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
-            return nil
-        }
-    }
-
-    /// The quota product shown on the native Overview and provider page.
-    public static let chatGPTQuotaTitle = "ChatGPT"
-
-    public var isChatGPTQuotaSource: Bool { self == .codex || self == .chatgptChat }
-
-    /// The adapters remain separate even where their quotas share one card.
-    public static func chatGPTQuotaSources(includeChat: Bool) -> [Self] {
-        includeChat ? [.codex, .chatgptChat] : [.codex]
-    }
-
-    /// Quota sources represented by one L1 company filter / aggregate row.
-    public var coreProviderMembers: [ToolType] {
-        switch coreProviderRepresentative ?? self {
-        case .codex: Self.chatGPTQuotaSources(includeChat: true)
-        case .claude: [.claude]
-        case .muse: [.muse, .museAgent]
-        case .devin: [.devin]
-        case .mistralVibe: [.mistralVibe]
-        case .gemini: [.gemini, .antigravity]
-        case .grok: [.grok, .cursor]
-        default: [self]
-        }
-    }
-
-    public static let miscPageProviders: [ToolType] =
-        allCases.filter { $0.isMiscPageProvider }
 
     /// The two Google AI providers that render side-by-side in the
     /// Overview popover's "Google AI" page.
@@ -202,23 +116,6 @@ extension ToolType {
     // special-case them, but the consistency contract only applies to
     // the dedicated/linked tools (`[.codex, .claude] +
     // ToolType.partialPrimaryProviders`).
-
-    /// Level 1 — the vendor that issues the plan / bills the account.
-    public var vendorName: String { hierarchy.vendor }
-
-    /// Level 2 — the SubProvider inside an enterprise / brand owner.
-    public var productName: String { hierarchy.product }
-
-    /// Level 3 — the specific surface Vibe Bar tracks usage for.
-    public var toolName: String { hierarchy.tool }
-
-    /// L2 SubProvider name used inside an L1 enterprise/brand card. Quota and
-    /// model group names sit one level below this. Grok Bot shares Cursor's
-    /// adapter but is intentionally promoted to its own SubProvider.
-    public func quotaSubProviderName(bucketID: String? = nil) -> String {
-        if self == .cursor, bucketID == "grok_bot_weekly" { return "Grok Bot" }
-        return productName
-    }
 
     /// Card subtitle rendered under the L2 product title. For the
     /// dedicated/linked tools this is the L3 tool name from `hierarchy`

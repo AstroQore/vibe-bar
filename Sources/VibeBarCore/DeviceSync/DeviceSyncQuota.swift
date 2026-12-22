@@ -158,11 +158,22 @@ public struct DeviceSyncLocalQuota: Equatable, Sendable {
     public let identity: AccountIdentity
     public let snapshot: AccountQuota?
     public let evidence: [String: DeviceSyncQuotaEvidence]
+    /// The plan badge this Mac draws for the account, published as
+    /// `plan_label` so a viewer shows the same one.
+    public let planLabel: String?
+    /// The account's refresh state as this Mac's card would describe it.
+    public let state: SyncQuotaAccountState?
+    /// When this Mac last tried to refresh the account.
+    public let lastAttemptAt: Date?
 
-    public init(identity: AccountIdentity, snapshot: AccountQuota?, evidence: [String: DeviceSyncQuotaEvidence] = [:]) {
+    public init(identity: AccountIdentity, snapshot: AccountQuota?, evidence: [String: DeviceSyncQuotaEvidence] = [:],
+                planLabel: String? = nil, state: SyncQuotaAccountState? = nil, lastAttemptAt: Date? = nil) {
         self.identity = identity
         self.snapshot = snapshot
         self.evidence = evidence
+        self.planLabel = planLabel
+        self.state = state
+        self.lastAttemptAt = lastAttemptAt
     }
 }
 
@@ -185,6 +196,9 @@ enum SyncQuota {
         let fetchedAt: Int64
         let plan: String?
         let buckets: [DeviceSyncQuotaBucket]
+        /// Optional additions (plan badge, refresh state, per-device tag);
+        /// omitted from the wire when absent.
+        var extras: SyncQuotaAccountExtras = .none
 
         var key: Key { .init(tool: tool, accountHash: accountHash) }
 
@@ -193,43 +207,109 @@ enum SyncQuota {
                   fetchedAt: Date(timeIntervalSince1970: TimeInterval(fetchedAt)), source: source)
         }
 
-        var wire: SyncJSON {
-            .object(["provider": .string(tool.rawValue), "account": .string(accountHash), "fetched_at": .int(fetchedAt),
-                "plan": plan.map(SyncJSON.string) ?? .null, "buckets": .array(buckets.map(SyncQuota.bucketWire))])
+        var wire: SyncJSON { wire(additions: .all) }
+
+        func wire(includingExtras: Bool) -> SyncJSON { wire(additions: includingExtras ? .all : .none) }
+
+        func wire(additions: Record.Additions) -> SyncJSON {
+            let base = SyncJSON.object(["provider": .string(tool.rawValue), "account": .string(accountHash),
+                "fetched_at": .int(fetchedAt), "plan": plan.map(SyncJSON.string) ?? .null,
+                "buckets": .array(buckets.map(SyncQuota.bucketWire))])
+            switch additions {
+            case .all: return extras.applied(to: base)
+            case .marker: return SyncQuotaAccountExtras(deviceLocal: extras.deviceLocal).applied(to: base)
+            case .none: return base
+            }
+        }
+
+        /// Whether the two differ in anything but `last_attempt_at`. The
+        /// attempt time alone never makes a commit: it moves on every failed
+        /// refresh, and it is written only beside a change worth publishing.
+        func differs(from other: Entry) -> Bool {
+            var left = self, right = other
+            left.extras.lastAttemptAt = nil
+            right.extras.lastAttemptAt = nil
+            return left != right
         }
     }
 
     struct Record: Sendable {
         let publishedAt: Int64
         let entries: [Entry]
+        /// How this Mac arranges its quota surfaces, for viewers.
+        let presentation: SyncQuotaPresentation?
+        /// Which of `entries` this Mac draws as one shared pool, for viewers.
+        let sharedPool: SyncQuotaSharedPool?
 
-        var wire: SyncJSON {
-            .object(["kind": .string("quota_snapshot"), "schema": .int(1), "published_at": .int(publishedAt),
-                     "accounts": .array(entries.map(\.wire))])
+        /// Which optional additions a payload carries beside the documented
+        /// shape.
+        enum Additions {
+            /// The presentation and every per-account addition.
+            case all
+            /// Only what a viewer needs to read the record safely: an empty
+            /// `presentation` object, which marks a writer that flags its
+            /// device-local tags, and each account's `device_local` flag.
+            case marker
+            /// The documented shape alone.
+            case none
         }
 
-        init(publishedAt: Int64, entries: [Entry]) {
+        var wire: SyncJSON { wire(additions: .all) }
+
+        /// `includingAdditions: false` leaves out the optional presentation
+        /// and per-account additions, the documented shape alone.
+        func wire(includingAdditions: Bool) -> SyncJSON { wire(additions: includingAdditions ? .all : .none) }
+
+        func wire(additions: Additions) -> SyncJSON {
+            let base = SyncJSON.object(["kind": .string("quota_snapshot"), "schema": .int(1),
+                "published_at": .int(publishedAt),
+                "accounts": .array(entries.map { $0.wire(additions: additions) })])
+            switch additions {
+            case .all:
+                return base.setting("presentation", presentation?.wire).setting("shared_pool", sharedPool?.wire)
+            case .marker: return base.setting("presentation", .object([:]))
+            case .none: return base
+            }
+        }
+
+        init(publishedAt: Int64, entries: [Entry], presentation: SyncQuotaPresentation? = nil,
+             sharedPool: SyncQuotaSharedPool? = nil) {
             self.publishedAt = publishedAt
             self.entries = entries
+            self.presentation = presentation
+            self.sharedPool = sharedPool
         }
 
         /// The record without any product split.
         var withoutShares: Record {
             .init(publishedAt: publishedAt, entries: entries.map {
                 Entry(tool: $0.tool, accountHash: $0.accountHash, fetchedAt: $0.fetchedAt, plan: $0.plan,
-                      buckets: $0.buckets.map(\.withoutShares))
-            })
+                      buckets: $0.buckets.map(\.withoutShares), extras: $0.extras)
+            }, presentation: presentation, sharedPool: sharedPool)
         }
 
         /// The payload to publish within `limit`: the full record when it
         /// fits, else the record without product splits (shares are the
-        /// first thing to go), else nil.
-        func fittedWire() throws -> SyncJSON? {
+        /// first thing to go), else that without the presentation, the shared
+        /// pool and the other optional per-account additions, else the
+        /// documented shape alone, else nil. The third form still carries an
+        /// empty `presentation` object and each account's `device_local` flag
+        /// (`Additions.marker`), so a viewer keeps knowing which tags are per
+        /// device and this writer reads the same shape back after a restart.
+        /// The plain base form is the last resort: a viewer then folds none of
+        /// this writer's accounts (it only folds flagged ones), which is
+        /// recoverable, whereas refusing would withhold every reading.
+        func fittedWire(limit: Int = SyncQuota.limit) throws -> SyncJSON? {
             guard entries.count <= maximumAccounts else { return nil }
             let full = wire
             if try full.encoded().count <= limit { return full }
-            let bare = withoutShares.wire
-            return try bare.encoded().count <= limit ? bare : nil
+            let bare = withoutShares
+            let unshared = bare.wire
+            if try unshared.encoded().count <= limit { return unshared }
+            let minimal = bare.wire(additions: .marker)
+            if try minimal.encoded().count <= limit { return minimal }
+            let plain = bare.wire(additions: .none)
+            return try plain.encoded().count <= limit ? plain : nil
         }
 
         init?(_ wire: SyncJSON, now: Int64) {
@@ -239,10 +319,14 @@ enum SyncQuota {
                   let bytes = try? wire.encoded().count, bytes <= limit else { return nil }
             var seen: Set<Key> = []
             self.publishedAt = publishedAt
+            presentation = SyncQuotaPresentation(wire: wire["presentation"])
             entries = accounts.compactMap {
                 guard let entry = SyncQuota.decodeEntry($0, now: now), seen.insert(entry.key).inserted else { return nil }
                 return entry
             }
+            sharedPool = SyncQuotaSharedPool(wire: wire["shared_pool"], accounts: Dictionary(entries.map {
+                ($0.tool.rawValue + "/" + $0.accountHash, Set($0.buckets.map(\.id)))
+            }, uniquingKeysWith: { $0.union($1) }))
         }
     }
 
@@ -260,6 +344,26 @@ enum SyncQuota {
         let label: [SyncCrypto.Field] = [.text("vibebar/v2/quota-account"), .text(local.identity.tool.rawValue)]
         let tag = HMAC<SHA256>.authenticationCode(for: SyncCrypto.fields(label + material), using: SymmetricKey(data: scalar))
         return SyncCrypto.b64(Data(tag))
+    }
+
+    /// `decision` in the record's terms: each local account id becomes the
+    /// provider and hash of the entry the record carries for it. Nil when the
+    /// pool's row, or the bucket it names, is not in the record; a
+    /// `percentFrom` or member whose account is not is left out.
+    static func sharedPool(_ decision: DeviceSyncQuotaSharedPool?, local: [DeviceSyncLocalQuota], entries: [Key: Entry],
+                           scalar: Data, device: String) -> SyncQuotaSharedPool? {
+        guard let decision else { return nil }
+        let identities = Dictionary(local.map { ($0.identity.id, $0) }, uniquingKeysWith: { first, _ in first })
+        func row(_ row: DeviceSyncQuotaSharedPool.Row) -> SyncQuotaSharedPool.Row? {
+            guard let account = identities[row.accountID] else { return nil }
+            let key = Key(tool: account.identity.tool, accountHash: accountHash(account, scalar: scalar, device: device))
+            guard let entry = entries[key], row.bucket.map({ id in entry.buckets.contains { $0.id == id } }) ?? true
+            else { return nil }
+            return .init(tool: key.tool, account: key.accountHash, bucket: row.bucket)
+        }
+        guard let stand = row(decision.row) else { return nil }
+        return SyncQuotaSharedPool(name: decision.name, row: stand, percentFrom: decision.percentFrom.flatMap(row),
+                                   members: decision.members.compactMap(row))
     }
 
     static func entry(_ local: DeviceSyncLocalQuota, scalar: Data, device: String, now: Int64) -> Entry? {
@@ -280,7 +384,10 @@ enum SyncQuota {
                          shares: SyncQuotaShares.publishable(bucket.shares, bucketPPM: percent.map(ppm)))
         }
         return Entry(tool: quota.tool, accountHash: accountHash(local, scalar: scalar, device: device),
-                     fetchedAt: fetchedAt, plan: safeLabel(quota.plan ?? local.identity.plan, limit: 96), buckets: buckets)
+                     fetchedAt: fetchedAt, plan: safeLabel(quota.plan ?? local.identity.plan, limit: 96), buckets: buckets,
+                     extras: SyncQuotaAccountExtras(planLabel: local.planLabel, state: local.state,
+                                                    lastAttemptAt: local.lastAttemptAt,
+                                                    deviceLocal: portableAccountFields(local) == nil))
     }
 
     private static func decodeEntry(_ wire: SyncJSON, now: Int64) -> Entry? {
@@ -294,7 +401,7 @@ enum SyncQuota {
                      buckets: buckets.compactMap {
             guard let bucket = decodeBucket($0), seen.insert(bucket.id).inserted else { return nil }
             return bucket
-        })
+        }, extras: SyncQuotaAccountExtras(wire: wire, now: now))
     }
 
     static func ppm(_ percent: Double) -> Int64 { Int64((percent * 10_000).rounded()) }

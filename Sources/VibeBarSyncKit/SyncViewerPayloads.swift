@@ -73,18 +73,77 @@ public struct SyncViewQuotaAccount: Sendable, Equatable, Identifiable {
     public let buckets: [SyncViewQuotaBucket]
     /// The device whose observation was selected.
     public let device: String
+    /// The plan badge the publishing Mac draws, when it sent one (its
+    /// per-provider override, else `plan` in the user's subscription-name
+    /// format). Prefer it to formatting `plan` here.
+    public let planLabel: String?
+    /// What the publishing Mac knew about its last refresh of this account,
+    /// when it sent it.
+    public let state: SyncQuotaAccountState?
+    /// When the publishing Mac last tried to refresh this account.
+    public let lastAttemptAt: Date?
+    /// The account tag is per device: another device's copy of the same
+    /// account carries a different tag (`SyncQuotaLayout.collapsed` folds
+    /// copies it can prove are one subscription).
+    public let isDeviceLocal: Bool
 
     public var id: String { tool.rawValue + "/" + account }
 
     public init(tool: ToolType, account: String, plan: String?, fetchedAt: Date, buckets: [SyncViewQuotaBucket],
-                device: String) {
+                device: String, planLabel: String? = nil, state: SyncQuotaAccountState? = nil,
+                lastAttemptAt: Date? = nil, isDeviceLocal: Bool = false) {
         self.tool = tool
         self.account = account
         self.plan = plan
         self.fetchedAt = fetchedAt
         self.buckets = buckets
         self.device = device
+        self.planLabel = planLabel
+        self.state = state
+        self.lastAttemptAt = lastAttemptAt
+        self.isDeviceLocal = isDeviceLocal
     }
+
+    /// The badge to draw: the Mac's own when published, else `plan` in the
+    /// Mac's default subscription-name format.
+    public var displayPlan: String? {
+        planLabel ?? ProviderPlanDisplay.displayName(for: tool, rawPlan: plan, format: .full)
+    }
+}
+
+/// What the other devices' `quota` records say, with the arrangement a Mac
+/// published beside them.
+public struct SyncViewQuota: Sendable, Equatable {
+    public let accounts: [SyncViewQuotaAccount]
+    /// The presentation of the snapshot whose newest reading is the most
+    /// recent (see `SyncViewerPayloads.quotaSnapshot`); nil when no device
+    /// published one.
+    public let presentation: SyncQuotaPresentation?
+    /// The device that published `presentation`.
+    public let presentationDevice: String?
+    /// Devices whose snapshot carries a `presentation` object (possibly
+    /// empty): writers new enough to flag their per-device account tags
+    /// (`isDeviceLocal`). An account from any other device may be per-device
+    /// without saying so; `SyncQuotaLayout` never folds such an account.
+    public let annotatingDevices: Set<String>
+    /// Each Mac's shared-pool decision (`SyncQuotaSharedPool`), most
+    /// authoritative first: ranked like `presentation`, by the snapshot's
+    /// newest reading, then `published_at`, then the lower device id. Each
+    /// carries its `publisher`, so `SyncQuotaLayout` applies it only to
+    /// readings that device published.
+    public let sharedPools: [SyncQuotaSharedPool]
+
+    public init(accounts: [SyncViewQuotaAccount], presentation: SyncQuotaPresentation? = nil,
+                presentationDevice: String? = nil, annotatingDevices: Set<String> = [],
+                sharedPools: [SyncQuotaSharedPool] = []) {
+        self.accounts = accounts
+        self.presentation = presentation
+        self.presentationDevice = presentationDevice
+        self.annotatingDevices = annotatingDevices
+        self.sharedPools = sharedPools
+    }
+
+    public static let empty = SyncViewQuota(accounts: [])
 }
 
 public struct SyncViewSession: Sendable, Equatable, Identifiable {
@@ -181,17 +240,25 @@ public struct SyncViewUsageDay: Sendable, Equatable, Identifiable {
     public let tokens: Int64
     /// USD in millionths.
     public let micros: Int64
-    /// Per-device share of this day, keyed by device id.
+    /// Per-device share of this day's `micros`, keyed by device id.
     public let byDevice: [String: Int64]
+    /// Per-device share of this day's tokens, keyed by device id, counted the
+    /// way `tokens` counts them (a device's ledger day where it publishes
+    /// one). These add up to `tokens` except when an account dashboard's
+    /// unpriced count (Cursor or Grok `gx-*` rows) is larger than what the
+    /// devices logged: `tokens` is then that count, which belongs to no
+    /// device.
+    public let tokensByDevice: [String: Int64]
     public let models: [Model]
 
     public init(tool: ToolType, day: String, tokens: Int64, micros: Int64, byDevice: [String: Int64] = [:],
-                models: [Model] = []) {
+                tokensByDevice: [String: Int64] = [:], models: [Model] = []) {
         self.tool = tool
         self.day = day
         self.tokens = tokens
         self.micros = micros
         self.byDevice = byDevice
+        self.tokensByDevice = tokensByDevice
         self.models = models
     }
 
@@ -231,20 +298,56 @@ public enum SyncViewerPayloads {
     /// exactly one quota record, and an observation dated after `now` (a
     /// device whose clock runs ahead) never wins.
     public static func quota(_ records: [String: [SyncJSON]], now: Int64) -> [SyncViewQuotaAccount] {
+        quotaSnapshot(records, now: now).accounts
+    }
+
+    /// `quota`, plus the arrangement to show it in.
+    ///
+    /// When several Macs publish a `presentation`, the one used comes from
+    /// the snapshot whose newest account reading (`fetched_at`, never after
+    /// `now`) is the most recent: the Mac that read a provider last is the one
+    /// the person most likely just used, and its order and visibility are the
+    /// current ones. A later `published_at`, then the lower device id, break
+    /// ties. A snapshot without a valid `presentation` does not compete.
+    public static func quotaSnapshot(_ records: [String: [SyncJSON]], now: Int64) -> SyncViewQuota {
         var selected: [String: SyncViewQuotaAccount] = [:]
+        var arrangement: (presentation: SyncQuotaPresentation, rank: (Date, Int64), device: String)?
+        var annotating: Set<String> = []
+        var pools: [(pool: SyncQuotaSharedPool, rank: (Date, Int64), device: String)] = []
         let wall = Date(timeIntervalSince1970: Double(now))
         for (device, payloads) in records.sorted(by: { $0.key < $1.key }) {
             guard payloads.count == 1, let payload = payloads.first,
                   payload["kind"] == .string("quota_snapshot"), payload["schema"] == .int(1),
                   let published = payload["published_at"]?.number, (1...max(1, now + 300)).contains(published),
                   let accounts = payload["accounts"]?.items, accounts.count <= 256 else { continue }
+            var newest = Date.distantPast
+            var carried: [String: Set<String>] = [:]
             for wire in accounts {
                 guard let account = quotaAccount(wire, device: device, now: now), account.fetchedAt <= wall else { continue }
+                carried[account.id, default: []].formUnion(account.buckets.map(\.id))
+                newest = max(newest, account.fetchedAt)
                 if let current = selected[account.id], current.fetchedAt >= account.fetchedAt { continue }
                 selected[account.id] = account
             }
+            // The marker is an object, possibly empty: a writer that had to
+            // shed its arrangement to fit still flags its device-local tags.
+            if case .object = payload["presentation"] { annotating.insert(device) }
+            if let presentation = SyncQuotaPresentation(wire: payload["presentation"]),
+               arrangement.map({ (newest, published) > $0.rank }) ?? true {
+                arrangement = (presentation, (newest, published), device)
+            }
+            if let pool = SyncQuotaSharedPool(wire: payload["shared_pool"], accounts: carried) {
+                pools.append((pool.published(by: device), (newest, published), device))
+            }
         }
-        return selected.values.sorted { $0.id < $1.id }
+        // Devices were visited in ascending id order: a stable sort keeps the
+        // lower id first among equal ranks.
+        let rankedPools = pools.enumerated().sorted { left, right in
+            left.element.rank != right.element.rank ? left.element.rank > right.element.rank : left.offset < right.offset
+        }.map(\.element.pool)
+        return SyncViewQuota(accounts: selected.values.sorted { $0.id < $1.id },
+                             presentation: arrangement?.presentation, presentationDevice: arrangement?.device,
+                             annotatingDevices: annotating, sharedPools: rankedPools)
     }
 
     private static func quotaAccount(_ wire: SyncJSON, device: String, now: Int64) -> SyncViewQuotaAccount? {
@@ -254,13 +357,16 @@ public enum SyncViewerPayloads {
               let fetched = wire["fetched_at"]?.number, (1...max(1, now + 300)).contains(fetched),
               let buckets = wire["buckets"]?.items, buckets.count <= 128 else { return nil }
         var seen: Set<String> = []
+        // Optional additions; each malformed one is dropped alone.
+        let extras = SyncQuotaAccountExtras(wire: wire, now: now)
         return SyncViewQuotaAccount(
             tool: tool, account: hash, plan: label(wire["plan"]?.text, limit: 96),
             fetchedAt: Date(timeIntervalSince1970: Double(fetched)),
             buckets: buckets.compactMap {
                 guard let bucket = quotaBucket($0), seen.insert(bucket.id).inserted else { return nil }
                 return bucket
-            }, device: device)
+            }, device: device, planLabel: extras.planLabel, state: extras.state,
+            lastAttemptAt: extras.lastAttemptAt, isDeviceLocal: extras.deviceLocal)
     }
 
     private static func quotaBucket(_ wire: SyncJSON) -> SyncViewQuotaBucket? {
@@ -286,32 +392,52 @@ public enum SyncViewerPayloads {
     /// Newest activity per provider and session; the lower device id breaks
     /// ties. Sorted most recent first.
     public static func sessions(_ records: [String: [SyncJSON]], now: Int64) -> [SyncViewSession] {
-        var selected: [String: SyncViewSession] = [:]
+        var rows = SessionAccumulator(now: now)
         for (device, payloads) in records.sorted(by: { $0.key < $1.key }) {
-            for payload in payloads {
-                guard payload["kind"] == .string("session_block"), payload["schema"] == .int(1),
-                      let harness = label(payload["harness"]?.text, limit: 64),
-                      let rows = payload["sessions"]?.items, rows.count <= 64 else { continue }
-                for wire in rows {
-                    guard let provider = label(wire["provider"]?.text, limit: 64),
-                          let id = label(wire["session_id"]?.text, limit: 512),
-                          let active = wire["active_at"]?.number,
-                          (now - retainedSeconds...now + 300).contains(active) else { continue }
-                    let messages = wire["messages"]?.number.flatMap { (0...10_000_000).contains($0) ? Int($0) : nil }
-                    let row = SyncViewSession(
-                        provider: provider, sessionID: id, harness: harness,
-                        title: label(wire["title"]?.text, limit: 768), project: label(wire["project"]?.text, limit: 2_048),
-                        model: label(wire["model"]?.text, limit: 160), messages: messages,
-                        tokens: wire["tokens"]?.number.flatMap { $0 >= 0 ? $0 : nil },
-                        createdAt: date(wire["created_at"]), activeAt: Date(timeIntervalSince1970: Double(active)),
-                        hasTranscript: wire["has_transcript"]?.boolean ?? false, device: device)
-                    if let current = selected[row.id], current.activeAt >= row.activeAt { continue }
-                    selected[row.id] = row
-                }
+            for payload in payloads { rows.add(payload, device: device) }
+        }
+        return rows.sessions()
+    }
+
+    /// The record kind `sessions` reads.
+    public static let sessionKinds = ["session_block"]
+
+    /// `sessions` fed one record at a time, so a reader can page through the
+    /// collection. Feed devices in ascending id order, as `sessions` does.
+    public struct SessionAccumulator: Sendable {
+        private let now: Int64
+        private var selected: [String: SyncViewSession] = [:]
+
+        public init(now: Int64) { self.now = now }
+
+        public mutating func add(_ payload: SyncJSON, device: String) {
+            guard payload["kind"] == .string("session_block"), payload["schema"] == .int(1),
+                  let harness = SyncViewerPayloads.label(payload["harness"]?.text, limit: 64),
+                  let rows = payload["sessions"]?.items, rows.count <= 64 else { return }
+            for wire in rows {
+                guard let provider = SyncViewerPayloads.label(wire["provider"]?.text, limit: 64),
+                      let id = SyncViewerPayloads.label(wire["session_id"]?.text, limit: 512),
+                      let active = wire["active_at"]?.number,
+                      (now - SyncViewerPayloads.retainedSeconds...now + 300).contains(active) else { continue }
+                let messages = wire["messages"]?.number.flatMap { (0...10_000_000).contains($0) ? Int($0) : nil }
+                let row = SyncViewSession(
+                    provider: provider, sessionID: id, harness: harness,
+                    title: SyncViewerPayloads.label(wire["title"]?.text, limit: 768),
+                    project: SyncViewerPayloads.label(wire["project"]?.text, limit: 2_048),
+                    model: SyncViewerPayloads.label(wire["model"]?.text, limit: 160), messages: messages,
+                    tokens: wire["tokens"]?.number.flatMap { $0 >= 0 ? $0 : nil },
+                    createdAt: SyncViewerPayloads.date(wire["created_at"]),
+                    activeAt: Date(timeIntervalSince1970: Double(active)),
+                    hasTranscript: wire["has_transcript"]?.boolean ?? false, device: device)
+                if let current = selected[row.id], current.activeAt >= row.activeAt { continue }
+                selected[row.id] = row
             }
         }
-        return selected.values.sorted {
-            $0.activeAt != $1.activeAt ? $0.activeAt > $1.activeAt : $0.id < $1.id
+
+        public func sessions() -> [SyncViewSession] {
+            selected.values.sorted {
+                $0.activeAt != $1.activeAt ? $0.activeAt > $1.activeAt : $0.id < $1.id
+            }
         }
     }
 
@@ -387,111 +513,135 @@ public enum SyncViewerPayloads {
     /// devices both logged are not deducted here: that needs request detail,
     /// which a viewer does not index.
     public static func usageDays(_ records: [String: [SyncJSON]]) -> [SyncViewUsageDay] {
-        struct Key: Hashable { let tool: ToolType; let day: String }
-        struct Row { var tokens: Int64 = 0; var micros: Int64 = 0; var models: [SyncViewUsageDay.Model] = [] }
-        var plain: [Key: [String: Row]] = [:]
-        var accounts: [Key: [String: (device: String, row: Row)]] = [:]
-        var ledgerTokens: [Key: [String: Int64]] = [:]
+        var totals = UsageDayAccumulator()
         for (device, payloads) in records.sorted(by: { $0.key < $1.key }) {
-            for payload in payloads {
-                if payload["kind"] == .string(SyncTokenAuthority.kind), let valid = SyncTokenAuthority.validate(payload),
-                   let tool = valid["tool"]?.text.flatMap(ToolType.init(rawValue:)), let day = valid["day"]?.text,
-                   let tokens = valid["tokens"]?.number {
-                    ledgerTokens[Key(tool: tool, day: day), default: [:]][device] = tokens
-                    continue
-                }
-                guard payload["kind"] == .string(SyncCostAuthority.kind), let valid = SyncCostAuthority.validate(payload),
-                      let tool = valid["tool"]?.text.flatMap(ToolType.init(rawValue:)), let day = valid["day"]?.text,
-                      let tokens = valid["tokens"]?.number, let micros = valid["micros"]?.number else { continue }
-                // Each row is `[model, tokens, micros]`, bounded by its day's totals.
-                let models: [SyncViewUsageDay.Model] = (valid["models"]?.items ?? []).prefix(20).compactMap {
-                    guard let fields = $0.items, fields.count == 3, let name = fields[0].text, SyncUsage.validModel(name),
-                          let count = fields[1].number, (0...tokens).contains(count),
-                          let amount = fields[2].number, (0...micros).contains(amount) else { return nil }
-                    return .init(name: name, tokens: count, micros: amount)
-                }
-                let row = Row(tokens: tokens, micros: micros, models: models)
-                let key = Key(tool: tool, day: day)
-                if let account = valid["account"]?.text, !account.isEmpty {
-                    if let current = accounts[key]?[account],
-                       (current.row.micros, current.row.tokens) >= (row.micros, row.tokens) { continue }
-                    accounts[key, default: [:]][account] = (device, row)
-                } else {
-                    plain[key, default: [:]][device] = row
-                }
+            for payload in payloads { totals.add(payload, device: device) }
+        }
+        return totals.days()
+    }
+
+    /// The record kinds `usageDays` reads; everything else in `usage` (the
+    /// request detail in `usage_hour`, `usage_legacy`, coverage markers) is
+    /// never parsed for it.
+    public static let usageDayKinds = [SyncCostAuthority.kind, SyncTokenAuthority.kind]
+
+    /// `usageDays` fed one record at a time, so a reader can page through a
+    /// collection and hold only the per-day rows. Feed devices in ascending id
+    /// order, as `usageDays` does: the lower device keeps a tie.
+    public struct UsageDayAccumulator: Sendable {
+        private struct Key: Hashable { let tool: ToolType; let day: String }
+        private struct Row: Sendable { var tokens: Int64 = 0; var micros: Int64 = 0; var models: [SyncViewUsageDay.Model] = [] }
+        private var plain: [Key: [String: Row]] = [:]
+        private var accounts: [Key: [String: (device: String, row: Row)]] = [:]
+        private var ledgerTokens: [Key: [String: Int64]] = [:]
+
+        public init() {}
+
+        public mutating func add(_ payload: SyncJSON, device: String) {
+            if payload["kind"] == .string(SyncTokenAuthority.kind), let valid = SyncTokenAuthority.validate(payload),
+               let tool = valid["tool"]?.text.flatMap(ToolType.init(rawValue:)), let day = valid["day"]?.text,
+               let tokens = valid["tokens"]?.number {
+                ledgerTokens[Key(tool: tool, day: day), default: [:]][device] = tokens
+                return
+            }
+            guard payload["kind"] == .string(SyncCostAuthority.kind), let valid = SyncCostAuthority.validate(payload),
+                  let tool = valid["tool"]?.text.flatMap(ToolType.init(rawValue:)), let day = valid["day"]?.text,
+                  let tokens = valid["tokens"]?.number, let micros = valid["micros"]?.number else { return }
+            // Each row is `[model, tokens, micros]`, bounded by its day's totals.
+            let models: [SyncViewUsageDay.Model] = (valid["models"]?.items ?? []).prefix(20).compactMap {
+                guard let fields = $0.items, fields.count == 3, let name = fields[0].text, SyncUsage.validModel(name),
+                      let count = fields[1].number, (0...tokens).contains(count),
+                      let amount = fields[2].number, (0...micros).contains(amount) else { return nil }
+                return .init(name: name, tokens: count, micros: amount)
+            }
+            let row = Row(tokens: tokens, micros: micros, models: models)
+            let key = Key(tool: tool, day: day)
+            if let account = valid["account"]?.text, !account.isEmpty {
+                if let current = accounts[key]?[account],
+                   (current.row.micros, current.row.tokens) >= (row.micros, row.tokens) { return }
+                accounts[key, default: [:]][account] = (device, row)
+            } else {
+                plain[key, default: [:]][device] = row
             }
         }
-        var days: [SyncViewUsageDay] = []
-        for key in Set(plain.keys).union(accounts.keys).union(ledgerTokens.keys) {
-            var perDevice: [String: Row] = [:]
-            // `gx-*` rows are a dashboard's token count for the day, unpriced:
-            // they overlap what devices logged, so they only raise the total.
-            let cloud = (accounts[key] ?? [:]).filter { $0.key.hasPrefix("gx-") }.map(\.value.row)
-            let known = (accounts[key] ?? [:]).filter { !$0.key.hasPrefix("gx-") }
-            let ledger = ledgerTokens[key] ?? [:]
-            let logged = ledger.values.reduce(Int64(0)) { sum($0, $1) }
-            if key.tool == .cursor {
-                // Cursor rows are dashboard reads. Account-less copies are the
-                // same charges, so the largest stands for them, and it competes
-                // as a whole with the identified accounts.
-                let copy = (plain[key] ?? [:]).max {
-                    ($0.value.micros, $0.value.tokens, $1.key) < ($1.value.micros, $1.value.tokens, $0.key)
-                }
-                let named = known.values.reduce((micros: Int64(0), tokens: Int64(0))) {
-                    (sum($0.micros, $1.row.micros), sum($0.tokens, $1.row.tokens))
-                }
-                if let copy, known.isEmpty || (copy.value.micros, copy.value.tokens) > named {
-                    perDevice[copy.key] = copy.value
+
+        public func days() -> [SyncViewUsageDay] {
+            var days: [SyncViewUsageDay] = []
+            for key in Set(plain.keys).union(accounts.keys).union(ledgerTokens.keys) {
+                var perDevice: [String: Row] = [:]
+                // `gx-*` rows are a dashboard's token count for the day, unpriced:
+                // they overlap what devices logged, so they only raise the total.
+                let cloud = (accounts[key] ?? [:]).filter { $0.key.hasPrefix("gx-") }.map(\.value.row)
+                let known = (accounts[key] ?? [:]).filter { !$0.key.hasPrefix("gx-") }
+                let ledger = ledgerTokens[key] ?? [:]
+                let logged = ledger.values.reduce(Int64(0)) { SyncViewerPayloads.sum($0, $1) }
+                if key.tool == .cursor {
+                    // Cursor rows are dashboard reads. Account-less copies are the
+                    // same charges, so the largest stands for them, and it competes
+                    // as a whole with the identified accounts.
+                    let copy = (plain[key] ?? [:]).max {
+                        ($0.value.micros, $0.value.tokens, $1.key) < ($1.value.micros, $1.value.tokens, $0.key)
+                    }
+                    let named = known.values.reduce((micros: Int64(0), tokens: Int64(0))) {
+                        (SyncViewerPayloads.sum($0.micros, $1.row.micros), SyncViewerPayloads.sum($0.tokens, $1.row.tokens))
+                    }
+                    if let copy, known.isEmpty || (copy.value.micros, copy.value.tokens) > named {
+                        perDevice[copy.key] = copy.value
+                    } else {
+                        for entry in known.values {
+                            var row = perDevice[entry.device] ?? Row()
+                            row.tokens = SyncViewerPayloads.sum(row.tokens, entry.row.tokens)
+                            row.micros = SyncViewerPayloads.sum(row.micros, entry.row.micros)
+                            row.models += entry.row.models
+                            perDevice[entry.device] = row
+                        }
+                    }
                 } else {
+                    // Local rows add up per device, at the ledger's token count
+                    // where there is one; an identified account counts once.
+                    perDevice = plain[key] ?? [:]
+                    for (device, tokens) in ledger { perDevice[device, default: Row()].tokens = tokens }
                     for entry in known.values {
                         var row = perDevice[entry.device] ?? Row()
-                        row.tokens = sum(row.tokens, entry.row.tokens)
-                        row.micros = sum(row.micros, entry.row.micros)
+                        if ledger[entry.device] == nil { row.tokens = SyncViewerPayloads.sum(row.tokens, entry.row.tokens) }
+                        row.micros = SyncViewerPayloads.sum(row.micros, entry.row.micros)
                         row.models += entry.row.models
                         perDevice[entry.device] = row
                     }
                 }
-            } else {
-                // Local rows add up per device, at the ledger's token count
-                // where there is one; an identified account counts once.
-                perDevice = plain[key] ?? [:]
-                for (device, tokens) in ledger { perDevice[device, default: Row()].tokens = tokens }
-                for entry in known.values {
-                    var row = perDevice[entry.device] ?? Row()
-                    if ledger[entry.device] == nil { row.tokens = sum(row.tokens, entry.row.tokens) }
-                    row.micros = sum(row.micros, entry.row.micros)
-                    row.models += entry.row.models
-                    perDevice[entry.device] = row
+                let reported = cloud.reduce(Int64(0)) { SyncViewerPayloads.sum($0, $1.tokens) }
+                var models: [String: (Int64, Int64)] = [:]
+                for row in perDevice.values {
+                    for model in row.models {
+                        let total = models[model.name] ?? (0, 0)
+                        models[model.name] = (SyncViewerPayloads.sum(total.0, model.tokens), SyncViewerPayloads.sum(total.1, model.micros))
+                    }
                 }
-            }
-            let reported = cloud.reduce(Int64(0)) { sum($0, $1.tokens) }
-            var models: [String: (Int64, Int64)] = [:]
-            for row in perDevice.values {
-                for model in row.models {
-                    let total = models[model.name] ?? (0, 0)
-                    models[model.name] = (sum(total.0, model.tokens), sum(total.1, model.micros))
+                let counted = perDevice.values.reduce(Int64(0)) { SyncViewerPayloads.sum($0, $1.tokens) }
+                // A device's Cursor ledger day is its corrected count; devices
+                // that publish none keep what their snapshot row says.
+                let uncovered = perDevice.filter { ledger[$0.key] == nil }.values.reduce(Int64(0)) { SyncViewerPayloads.sum($0, $1.tokens) }
+                let local = key.tool == .cursor && !ledger.isEmpty ? SyncViewerPayloads.sum(logged, uncovered) : counted
+                let tokens = max(local, reported)
+                if models.isEmpty, reported > local {
+                    for model in cloud.flatMap(\.models) {
+                        let total = models[model.name] ?? (0, 0)
+                        models[model.name] = (SyncViewerPayloads.sum(total.0, model.tokens), SyncViewerPayloads.sum(total.1, model.micros))
+                    }
                 }
+                let micros = perDevice.values.reduce(Int64(0)) { SyncViewerPayloads.sum($0, $1.micros) }
+                guard tokens > 0 || micros > 0 else { continue }
+                // Each device's part of `local`: a Cursor ledger day replaces
+                // that device's snapshot count, as it does in the total.
+                var tokensByDevice = perDevice.mapValues(\.tokens)
+                if key.tool == .cursor { tokensByDevice.merge(ledger) { _, logged in logged } }
+                days.append(SyncViewUsageDay(
+                    tool: key.tool, day: key.day, tokens: tokens, micros: micros,
+                    byDevice: perDevice.mapValues(\.micros), tokensByDevice: tokensByDevice,
+                    models: models.map { .init(name: $0.key, tokens: $0.value.0, micros: $0.value.1) }
+                        .sorted { ($0.micros, $0.tokens, $1.name) > ($1.micros, $1.tokens, $0.name) }))
             }
-            let counted = perDevice.values.reduce(Int64(0)) { sum($0, $1.tokens) }
-            // A device's Cursor ledger day is its corrected count; devices
-            // that publish none keep what their snapshot row says.
-            let uncovered = perDevice.filter { ledger[$0.key] == nil }.values.reduce(Int64(0)) { sum($0, $1.tokens) }
-            let local = key.tool == .cursor && !ledger.isEmpty ? sum(logged, uncovered) : counted
-            let tokens = max(local, reported)
-            if models.isEmpty, reported > local {
-                for model in cloud.flatMap(\.models) {
-                    let total = models[model.name] ?? (0, 0)
-                    models[model.name] = (sum(total.0, model.tokens), sum(total.1, model.micros))
-                }
-            }
-            let micros = perDevice.values.reduce(Int64(0)) { sum($0, $1.micros) }
-            guard tokens > 0 || micros > 0 else { continue }
-            days.append(SyncViewUsageDay(
-                tool: key.tool, day: key.day, tokens: tokens, micros: micros,
-                byDevice: perDevice.mapValues(\.micros),
-                models: models.map { .init(name: $0.key, tokens: $0.value.0, micros: $0.value.1) }
-                    .sorted { ($0.micros, $0.tokens, $1.name) > ($1.micros, $1.tokens, $0.name) }))
+            return days.sorted { ($0.day, $0.tool.rawValue) > ($1.day, $1.tool.rawValue) }
         }
-        return days.sorted { ($0.day, $0.tool.rawValue) > ($1.day, $1.tool.rawValue) }
     }
 }

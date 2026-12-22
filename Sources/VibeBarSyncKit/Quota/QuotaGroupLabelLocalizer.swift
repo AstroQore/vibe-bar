@@ -1,6 +1,10 @@
 import Foundation
+import VibeBarLocalization
 
 /// The seam between the two naming axes and the translated layer.
+///
+/// It lives in the kit so the Mac and a viewer phone translate a group or
+/// window label with one table.
 ///
 /// `AGENTS.md` § 7.1 makes the quota axis — L1 company, L2 SubProvider,
 /// L3 group — a shared contract: `docs/contracts/quota-naming-v1.json`

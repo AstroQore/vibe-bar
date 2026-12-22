@@ -2652,7 +2652,7 @@ struct ProviderQuotaCard: View {
             lastSuccessAt: quotaService.lastUpdatedByAccount[account.id],
             lastAttemptAt: quotaService.lastAttemptedByAccount[account.id],
             errorMessage: quotaService.lastErrorByAccount[account.id]?.userFacingMessage,
-            staleAfter: TimeInterval(max(300, settingsStore.settings.refreshIntervalSeconds * 2)),
+            staleAfter: TimeInterval(settingsStore.settings.quotaStaleAfterSeconds),
             errorRequiresAction: quotaService.lastErrorByAccount[account.id]?.isCredentialState ?? false,
             now: now
         )
