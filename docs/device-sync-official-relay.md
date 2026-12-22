@@ -4,10 +4,11 @@
 > this build. The parts it depends on are not released yet:
 >
 > - The hosted control plane and relay behind **Use the Vibe Bar relay**
->   are not live. Until they are, signing in or creating a group on that
->   path fails; choose **Use my own relay**.
+>   are in early access: they create groups only for admitted accounts.
+>   Any other account can sign in but gets `403 access_closed` on create;
+>   choose **Use my own relay**.
 > - Suspension (`403 workspace_suspended`) needs a relay version that can
->   suspend a group. Current self-hosted relay releases never send it.
+>   suspend a group. Self-hosted relay releases before that never send it.
 > - A Linux probe can join as a write-only device only from a probe
 >   release with the `join` command; no release has it yet. Current probes
 >   use the previous remote feature.
