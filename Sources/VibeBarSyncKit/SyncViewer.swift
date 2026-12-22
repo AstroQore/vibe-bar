@@ -106,8 +106,9 @@ public actor SyncViewer {
         do {
             try await engine.submit(collection: SyncCollection.request, changes: removals + [request], reset: reset)
         } catch {
+            // The reset stays claimed: another call may have published since,
+            // and what an earlier launch left behind expires on its own.
             if requests[session.id]?.nonce == nonce { requests[session.id] = nil }
-            if reset { clearedRequests = false }
             throw error
         }
         return .requested

@@ -453,8 +453,10 @@ public enum SyncViewerPayloads {
                 }
             }
             let counted = perDevice.values.reduce(Int64(0)) { sum($0, $1.tokens) }
-            // Where a Cursor ledger day exists it is the corrected count.
-            let local = key.tool == .cursor && !ledger.isEmpty ? logged : counted
+            // A device's Cursor ledger day is its corrected count; devices
+            // that publish none keep what their snapshot row says.
+            let uncovered = perDevice.filter { ledger[$0.key] == nil }.values.reduce(Int64(0)) { sum($0, $1.tokens) }
+            let local = key.tool == .cursor && !ledger.isEmpty ? sum(logged, uncovered) : counted
             let tokens = max(local, reported)
             if models.isEmpty, reported > local {
                 for model in cloud.flatMap(\.models) {

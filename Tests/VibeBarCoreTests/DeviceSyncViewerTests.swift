@@ -195,6 +195,11 @@ final class DeviceSyncViewerTests: XCTestCase {
         let days = SyncViewerPayloads.usageDays([mac: [cost("cursor", "2026-12-20", tokens: 1_000, micros: 500), logged]])
         XCTAssertEqual(days.first?.tokens, 100)
         XCTAssertEqual(days.first?.micros, 500)
+        let mixed = SyncViewerPayloads.usageDays([
+            mac: [cost("cursor", "2026-12-20", tokens: 100, micros: 500, account: "acct-one"), logged],
+            server: [cost("cursor", "2026-12-20", tokens: 900, micros: 700, account: "acct-two")]
+        ])
+        XCTAssertEqual(mixed.first?.tokens, 1_000)
     }
 
     func testUsageDaysKeepModelNamesThePublisherAccepts() {
