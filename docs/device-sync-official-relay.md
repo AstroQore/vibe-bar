@@ -1,5 +1,18 @@
 # Device sync on the Vibe Bar relay
 
+> **Status: preview.** This page describes the app side, which ships in
+> this build. The parts it depends on are not released yet:
+>
+> - The hosted control plane and relay behind **Use the Vibe Bar relay**
+>   are not live. Until they are, signing in or creating a group on that
+>   path fails; choose **Use my own relay**.
+> - Suspension (`403 workspace_suspended`) needs a relay version that can
+>   suspend a group. Current self-hosted relay releases never send it.
+> - A Linux probe can join as a write-only device only from a probe
+>   release with the `join` command; no release has it yet. Current probes
+>   use the previous remote feature.
+> - The iPhone app has not been released.
+
 Setting up the first Mac of a device sync group offers two paths:
 
 - **Use the Vibe Bar relay** (the default). Sign in with GitHub; Vibe Bar
@@ -109,4 +122,6 @@ branch of the retry rules. With `VIBEBAR_RELAY_SOURCE` set,
 lost first answer and syncs a second device against a loopback stand-in for
 the control plane and the real loopback relay, and
 `DeviceSyncSuspensionTests` suspends and resumes a workspace through the
-relay's administration API.
+relay's administration API; it needs a relay source that has the suspend
+route. `DeviceSyncProbeWriterTests` runs only with `VIBEBAR_PROBE_SOURCE`
+pointing at a probe source that has the `join` command.

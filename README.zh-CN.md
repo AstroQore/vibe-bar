@@ -66,8 +66,8 @@ Windows 和 Linux 用户请看 [Vibe Bar Desktop](https://github.com/AstroQore/v
 ## 多台设备怎么统计？
 
 - **多台 Mac** 加入同一工作区后，可加密同步用量、额度快照和近期会话元数据。共享会话正文需要单独开启。缺少原生用量 ID 的请求会按上报设备分别计数。详见[同步数据项](docs/device-sync-collections.md)和[资源库同步](docs/device-sync-library.md)。
-- **设置第一台 Mac** 时选择“使用 Vibe Bar 的中转服务器”，用 GitHub 登录，Vibe Bar 会选最近的区域并建好同步组。之后的设备（Mac、iPhone、Linux）都用配对码加入，不需要账号。“使用自建中转服务器”保留原来的自建方式。详见 [Vibe Bar 中转服务器](docs/device-sync-official-relay.md)。
-- **Linux 服务器** 可在使用 systemd 的主机上安装 [VibeBar Probe](https://github.com/AstroQore/vibebar-probe)，用配对码作为只写设备加入同步组：只发送自己的用量，读不到任何内容。旧版探针仍通过之前的远端功能转发加密用量，需要在机器列表中逐台开启“计入总量”。[安装指南](https://vibebar.aqor.io/docs/guide/remote-probes)
+- **设置第一台 Mac** 时选择“使用 Vibe Bar 的中转服务器”，用 GitHub 登录，Vibe Bar 会选最近的区域并建好同步组。之后的设备都用配对码加入，不需要账号。“使用自建中转服务器”保留原来的自建方式。详见 [Vibe Bar 中转服务器](docs/device-sync-official-relay.md)。*预览：*“使用 Vibe Bar 的中转服务器”背后的托管服务尚未上线，目前在那里创建同步组会失败；上线之前请选择“使用自建中转服务器”。iPhone 应用尚未发布。
+- **Linux 服务器** 可在使用 systemd 的主机上安装 [VibeBar Probe](https://github.com/AstroQore/vibebar-probe)，带 `join` 命令的探针版本可以用配对码作为只写设备加入同步组：只发送自己的用量，读不到任何内容。*预览：*目前还没有发布带这个命令的探针版本。旧版探针仍通过之前的远端功能转发加密用量，需要在机器列表中逐台开启“计入总量”。[安装指南](https://vibebar.aqor.io/docs/guide/remote-probes)
 
 ![两台离线设备和计入总量开关](docs/screenshots/popover-machines-light.png)
 
