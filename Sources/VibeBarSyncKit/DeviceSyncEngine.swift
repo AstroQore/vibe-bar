@@ -318,6 +318,37 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         return current
     }
 
+    /// Bring a returning member up from disk alone, without touching the
+    /// network, so a host can show what earlier launches verified before it
+    /// calls `start()`.
+    ///
+    /// The same gates as `start()` apply, in the same order: the host's
+    /// disabled switch wins (`.notConfigured`, nothing opened); the identity
+    /// is read from the vault and the roster pin from the store before
+    /// anything else, and a vault that cannot produce the keys fails closed
+    /// (`.keysUnavailable` is published and the error thrown). Only then are
+    /// the device list and its states computed from verified, visible
+    /// records — the reads `devices()` and `SyncViewer` serve — exactly as
+    /// `start()` does when its first network request cannot connect. Device
+    /// states read `.unknown` until a synchronization observes them.
+    ///
+    /// Safe to call before or after `start()`: once the device list is known
+    /// it is left alone. A device still joining, or one with no stored
+    /// workspace, reports its state and reads nothing.
+    @discardableResult
+    public func restoreFromDisk() async throws -> SyncDeviceState {
+        guard !disabled() else { return .notConfigured }
+        return try await exclusive {
+            guard let current = try await restore() else {
+                publish(.notConfigured, devices: [:], details: [])
+                return .notConfigured
+            }
+            guard current.configuration.phase == .member, current.pin?.latest != nil else { return snapshot.local }
+            if snapshot.details.isEmpty { _ = try await refreshStates(current, revision: pollRevision) }
+            return snapshot.local
+        }
+    }
+
     /// Restore locally, then keep attempting synchronization independently
     /// of the result of the first network request.
     @discardableResult
@@ -815,10 +846,22 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     /// `visibleRecords`: nil, not an empty list, when the host turned it off,
     /// so a caller can tell "nothing published" from "not reading".
     package func visibleRecords(owner: String, collection: String, limit: Int,
-                                maximumPayloadBytes: Int) async throws -> [SyncJSON]? {
+                                maximumPayloadBytes: Int, containing: Data? = nil) async throws -> [SyncJSON]? {
         guard !disabled() else { return nil }
         return try await store.visible(owner: owner, collection: collection, limit: limit,
-                                       maximumPayloadBytes: maximumPayloadBytes)
+                                       maximumPayloadBytes: maximumPayloadBytes, containing: containing)
+    }
+
+    /// One page of an owner's visible records of the given top-level kinds
+    /// (`SyncStore.visiblePage`), behind the same switch: nil when the host
+    /// turned the engine off.
+    package func visibleRecordPage(owner: String, collection: String, kinds: [String], maximumPayloadBytes: Int,
+                                   after: SyncStore.VisibleCursor?, limit: Int,
+                                   containing: Data? = nil) async throws -> SyncStore.VisiblePage? {
+        guard !disabled() else { return nil }
+        return try await store.visiblePage(owner: owner, collection: collection, kinds: kinds,
+                                           maximumPayloadBytes: maximumPayloadBytes, after: after, limit: limit,
+                                           containing: containing)
     }
 
     /// This device's id and whether its roster entry is read-only, once it is a member.

@@ -666,6 +666,16 @@ and the bucket model are in the kit as well, so `SyncViewer.quotaForecast`
 computes a synced bucket's forecast by the Mac's rule for an account another
 device last read; `DeviceSyncViewerForecastTests` compares it with
 `QuotaService.paceForecast`.
+The pure presentation rules both clients draw quota with live in the kit
+too — company order and membership (`ToolTypeCompanies.swift`),
+`QuotaBucketGroups`, `QuotaGroupLabelLocalizer`, `ProviderPlanDisplay` —
+and `SyncQuotaLayout` turns a viewer's synced accounts plus the Mac's
+published `presentation` into the Mac's card structure; change those rules
+there, never in a copy. The viewer reads usage days, session blocks and
+transcripts through `SyncStore.visiblePage` (kind-filtered in SQLite,
+size-bounded, paged): never add a viewer read that loads a whole
+collection. `DeviceSyncEngine.restoreFromDisk()` lets a client show what
+it already verified before `start()` reaches the network.
 A phone joins with `SyncJoinRole.viewer`: the roster records a `source`
 entry with `SyncJoinRole.viewerGrants`, so the roster wire and Relay are
 unchanged. After a change to the kit, also build it for iOS:

@@ -24,28 +24,64 @@ public actor SyncViewer {
         self.wallSeconds = wallSeconds
     }
 
-    /// A removed device no longer reports quota or sessions, but the usage
-    /// it published before it left is still history.
-    private func records(_ collection: String, includingRevoked: Bool = false) async throws -> [String: [SyncJSON]] {
-        var result: [String: [SyncJSON]] = [:]
-        for device in await engine.devices() where !device.isLocal && (includingRevoked || device.state != .revoked) {
-            result[device.id] = try await engine.visibleRecords(owner: device.id, collection: collection)
+    /// Page size for the day totals: small records, so a page stays well
+    /// under a megabyte.
+    static let usageDayPageSize = 256
+    /// Page size for session blocks, each at most `sessionBlockLimit`.
+    static let sessionPageSize = 32
+
+    /// Feeds `consume` every visible record of `kinds` that `owners` hold, a
+    /// page at a time and owners in ascending id order, so the reader keeps
+    /// only what it folds the records into. False, with nothing more read,
+    /// once `fetch` answers nil (the host turned the engine off).
+    package static func readPages(
+        owners: [String], kinds: [String], pageSize: Int,
+        fetch: (_ owner: String, _ after: SyncStore.VisibleCursor?, _ limit: Int) async throws -> SyncStore.VisiblePage?,
+        consume: (_ owner: String, _ payload: SyncJSON) -> Void
+    ) async throws -> Bool {
+        for owner in owners.sorted() {
+            var cursor: SyncStore.VisibleCursor?
+            repeat {
+                try Task.checkCancellation()
+                guard let page = try await fetch(owner, cursor, pageSize) else { return false }
+                for payload in page.payloads { consume(owner, payload) }
+                cursor = page.next
+            } while cursor != nil
         }
-        return result
+        return true
+    }
+
+    /// Reads only the records of `kinds`, each at most `maximumPayloadBytes`,
+    /// from the store; see `SyncStore.visiblePage`.
+    private func readPages(_ collection: String, kinds: [String], maximumPayloadBytes: Int, pageSize: Int,
+                           includingRevoked: Bool, consume: (String, SyncJSON) -> Void) async throws -> Bool {
+        let owners = await engine.devices()
+            .filter { !$0.isLocal && (includingRevoked || $0.state != .revoked) }.map(\.id)
+        let engine = engine
+        return try await Self.readPages(owners: owners, kinds: kinds, pageSize: pageSize, fetch: { owner, after, limit in
+            try await engine.visibleRecordPage(owner: owner, collection: collection, kinds: kinds,
+                                               maximumPayloadBytes: maximumPayloadBytes, after: after, limit: limit)
+        }, consume: consume)
     }
 
     /// Read with the Mac's bounds: two rows are enough to know a device
     /// holding more than its one quota record is ignored.
     public func quota() async throws -> [SyncViewQuotaAccount] {
+        try await quotaSnapshot().accounts
+    }
+
+    /// The accounts `quota()` returns plus the arrangement a Mac published
+    /// for them; feed both to `SyncQuotaLayout.make`.
+    public func quotaSnapshot() async throws -> SyncViewQuota {
         var records: [String: [SyncJSON]] = [:]
         for device in await engine.devices() where !device.isLocal && device.state != .revoked {
             try Task.checkCancellation()
             guard let rows = try await engine.visibleRecords(owner: device.id, collection: SyncCollection.quota, limit: 2,
                                                              maximumPayloadBytes: SyncCollection.quotaPayloadLimit)
-            else { return [] }
+            else { return .empty }
             records[device.id] = rows
         }
-        return SyncViewerPayloads.quota(records, now: wallSeconds())
+        return SyncViewerPayloads.quotaSnapshot(records, now: wallSeconds())
     }
 
     /// Every other device's `quota-forecast` lanes, read with the Mac's
@@ -88,12 +124,34 @@ public actor SyncViewer {
                                                 allowsPostResetGrace: allowsPostResetGrace)
     }
 
+    /// Every session other active devices list, newest first. Reads only
+    /// `session_block` records within `SyncCollection.sessionBlockLimit`, a
+    /// page at a time.
     public func sessions() async throws -> [SyncViewSession] {
-        SyncViewerPayloads.sessions(try await records(SyncCollection.session), now: wallSeconds())
+        var rows = SyncViewerPayloads.SessionAccumulator(now: wallSeconds())
+        guard try await readPages(SyncCollection.session, kinds: SyncViewerPayloads.sessionKinds,
+                                  maximumPayloadBytes: SyncCollection.sessionBlockLimit,
+                                  pageSize: Self.sessionPageSize, includingRevoked: false,
+                                  consume: { rows.add($1, device: $0) }) else { return [] }
+        return rows.sessions()
     }
 
+    /// Daily totals from every other device, a removed device's included:
+    /// the usage it published before it left is still history.
+    ///
+    /// Only the day records are read (`usage_cost_day` and `usage_token_day`,
+    /// each at most `SyncCollection.usageDayPayloadLimit`), a page at a time.
+    /// The collection's request detail — `usage_hour` records, hundreds of
+    /// megabytes on a Mac with a long history — is skipped in SQLite and
+    /// never opened, so the cost of a reload follows the number of days, not
+    /// the size of the history.
     public func usageDays() async throws -> [SyncViewUsageDay] {
-        SyncViewerPayloads.usageDays(try await records(SyncCollection.usage, includingRevoked: true))
+        var totals = SyncViewerPayloads.UsageDayAccumulator()
+        guard try await readPages(SyncCollection.usage, kinds: SyncViewerPayloads.usageDayKinds,
+                                  maximumPayloadBytes: SyncCollection.usageDayPayloadLimit,
+                                  pageSize: Self.usageDayPageSize, includingRevoked: true,
+                                  consume: { totals.add($1, device: $0) }) else { return [] }
+        return totals.days()
     }
 
     /// Presence other devices list. `sources` stays empty: a viewer reads no agent logs.
@@ -108,17 +166,22 @@ public actor SyncViewer {
         let needle = try SyncJSON.string(session.sessionID).encoded()
         let now = wallSeconds()
         var newest: SyncViewTranscript?
-        for device in await engine.devices() where !device.isLocal && device.state != .revoked {
-            for payload in try await engine.visibleRecords(owner: device.id, collection: SyncCollection.transcript,
-                                                           containing: needle) {
-                guard let body = SyncViewerPayloads.transcript(payload, device: device.id, now: now),
-                      body.provider == session.provider, body.sessionID == session.sessionID,
-                      // A copy older than the listed activity misses the newest turns: ask again.
-                      body.activeAt >= session.activeAt,
-                      newest.map({ $0.activeAt < body.activeAt }) ?? true else { continue }
-                newest = body
-            }
-        }
+        let owners = await engine.devices().filter { !$0.isLocal && $0.state != .revoked }.map(\.id)
+        let engine = engine
+        // Transcripts are the largest records a viewer opens: a few per page,
+        // each within the transcript bound, and only the newest one kept.
+        _ = try await Self.readPages(owners: owners, kinds: ["transcript"], pageSize: 4, fetch: { owner, after, limit in
+            try await engine.visibleRecordPage(owner: owner, collection: SyncCollection.transcript, kinds: ["transcript"],
+                                               maximumPayloadBytes: SyncCollection.transcriptPayloadLimit,
+                                               after: after, limit: limit, containing: needle)
+        }, consume: { owner, payload in
+            guard let body = SyncViewerPayloads.transcript(payload, device: owner, now: now),
+                  body.provider == session.provider, body.sessionID == session.sessionID,
+                  // A copy older than the listed activity misses the newest turns: ask again.
+                  body.activeAt >= session.activeAt,
+                  newest.map({ $0.activeAt < body.activeAt }) ?? true else { return }
+            newest = body
+        })
         return newest
     }
 
@@ -134,7 +197,8 @@ public actor SyncViewer {
         let now = wallSeconds()
         if let pending = requests[session.id], pending.expires > now {
             let answers = try await engine.visibleRecords(owner: pending.target, collection: SyncCollection.request,
-                                                          containing: Data(pending.nonce.utf8))
+                                                          limit: 16, maximumPayloadBytes: SyncCollection.requestPayloadLimit,
+                                                          containing: Data(pending.nonce.utf8)) ?? []
             switch SyncViewerPayloads.transcriptResponse(answers, nonce: pending.nonce, recipient: local, now: now) {
             case .sharingDisabled: return .sharingDisabled
             case .notFound: return .notFound

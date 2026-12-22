@@ -130,7 +130,10 @@ public actor DeviceSyncQuotaService {
         return previousSelection
     }
 
-    public func publish(local: [DeviceSyncLocalQuota], enabled: Bool, now: Date = Date()) async throws {
+    /// `presentation` is how this Mac arranges its quota surfaces; it travels
+    /// with the record for viewers, and a change to it is a change to publish.
+    public func publish(local: [DeviceSyncLocalQuota], enabled: Bool, presentation: SyncQuotaPresentation? = nil,
+                        now: Date = Date()) async throws {
         guard !publishing, let group = await group(), let time = SyncQuota.seconds(now), !publishing else { return }
         publishing = true
         defer { publishing = false }
@@ -158,6 +161,9 @@ public actor DeviceSyncQuotaService {
                 changed = true
             }
         }
+        var arrangement = enabled ? presentation : nil
+        // Only a record that will exist carries the arrangement.
+        if !entries.isEmpty, arrangement != publication?.presentation { changed = true }
         pending = changed || removed || entries.count > previous.count
         guard pending else { return }
         var deferred = false
@@ -167,9 +173,10 @@ public actor DeviceSyncQuotaService {
             guard removed else { return }
             deferred = changed || entries.keys.contains { key in !previous.contains(where: { $0.key == key }) }
             entries = Dictionary(uniqueKeysWithValues: previous.filter { entries[$0.key] != nil }.map { ($0.key, $0) })
+            arrangement = publication.presentation
         }
         let sorted = entries.values.sorted { ($0.tool.rawValue, $0.accountHash) < ($1.tool.rawValue, $1.accountHash) }
-        let next = SyncQuota.Record(publishedAt: time, entries: sorted)
+        let next = SyncQuota.Record(publishedAt: time, entries: sorted, presentation: arrangement)
         var payload: SyncJSON?
         if !sorted.isEmpty {
             // Product splits are dropped before the record is refused.

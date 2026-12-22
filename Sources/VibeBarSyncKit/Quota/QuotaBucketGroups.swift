@@ -7,7 +7,8 @@ import Foundation
 /// The group title is what tells Claude's per-model "Weekly" windows apart
 /// (All Models, Sonnet, Opus, …), so every surface that lists a provider's
 /// buckets — the popover card, the Usage page's quota cards and table —
-/// splits them here rather than each keeping its own copy.
+/// splits them here rather than each keeping its own copy. It lives in the
+/// kit so a viewer phone groups a synced account's buckets the same way.
 public enum QuotaBucketGroups {
     public struct Group: Identifiable, Equatable, Sendable {
         /// The group's title as `title` mapped it (the App localizes it).
@@ -28,20 +29,31 @@ public enum QuotaBucketGroups {
         _ buckets: [QuotaBucket],
         title: (String) -> String = { $0 }
     ) -> (primary: [QuotaBucket], groups: [Group]) {
-        var primary: [QuotaBucket] = []
-        var groups: [Group] = []
+        let split = split(buckets, groupTitle: \.groupTitle, title: title)
+        return (split.primary, split.groups.map { Group(title: $0.title, buckets: $0.items) })
+    }
+
+    /// The same rule over any bucket shape — a synced bucket on a viewer
+    /// phone (`SyncViewQuotaBucket`) is split by exactly this code.
+    public static func split<Item>(
+        _ items: [Item],
+        groupTitle: (Item) -> String?,
+        title: (String) -> String = { $0 }
+    ) -> (primary: [Item], groups: [(title: String, items: [Item])]) {
+        var primary: [Item] = []
+        var groups: [(title: String, items: [Item])] = []
         var index: [String: Int] = [:]
-        for bucket in buckets {
-            guard let raw = bucket.groupTitle else {
-                primary.append(bucket)
+        for item in items {
+            guard let raw = groupTitle(item) else {
+                primary.append(item)
                 continue
             }
             let shown = title(raw)
             if let at = index[shown] {
-                groups[at].buckets.append(bucket)
+                groups[at].items.append(item)
             } else {
                 index[shown] = groups.count
-                groups.append(Group(title: shown, buckets: [bucket]))
+                groups.append((shown, [item]))
             }
         }
         return (primary, groups)

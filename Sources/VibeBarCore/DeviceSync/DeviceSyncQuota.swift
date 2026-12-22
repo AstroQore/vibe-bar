@@ -158,11 +158,22 @@ public struct DeviceSyncLocalQuota: Equatable, Sendable {
     public let identity: AccountIdentity
     public let snapshot: AccountQuota?
     public let evidence: [String: DeviceSyncQuotaEvidence]
+    /// The plan badge this Mac draws for the account, published as
+    /// `plan_label` so a viewer shows the same one.
+    public let planLabel: String?
+    /// The account's refresh state as this Mac's card would describe it.
+    public let state: SyncQuotaAccountState?
+    /// When this Mac last tried to refresh the account.
+    public let lastAttemptAt: Date?
 
-    public init(identity: AccountIdentity, snapshot: AccountQuota?, evidence: [String: DeviceSyncQuotaEvidence] = [:]) {
+    public init(identity: AccountIdentity, snapshot: AccountQuota?, evidence: [String: DeviceSyncQuotaEvidence] = [:],
+                planLabel: String? = nil, state: SyncQuotaAccountState? = nil, lastAttemptAt: Date? = nil) {
         self.identity = identity
         self.snapshot = snapshot
         self.evidence = evidence
+        self.planLabel = planLabel
+        self.state = state
+        self.lastAttemptAt = lastAttemptAt
     }
 }
 
@@ -185,6 +196,9 @@ enum SyncQuota {
         let fetchedAt: Int64
         let plan: String?
         let buckets: [DeviceSyncQuotaBucket]
+        /// Optional additions (plan badge, refresh state, per-device tag);
+        /// omitted from the wire when absent.
+        var extras: SyncQuotaAccountExtras = .none
 
         var key: Key { .init(tool: tool, accountHash: accountHash) }
 
@@ -193,43 +207,61 @@ enum SyncQuota {
                   fetchedAt: Date(timeIntervalSince1970: TimeInterval(fetchedAt)), source: source)
         }
 
-        var wire: SyncJSON {
-            .object(["provider": .string(tool.rawValue), "account": .string(accountHash), "fetched_at": .int(fetchedAt),
-                "plan": plan.map(SyncJSON.string) ?? .null, "buckets": .array(buckets.map(SyncQuota.bucketWire))])
+        var wire: SyncJSON { wire(includingExtras: true) }
+
+        func wire(includingExtras: Bool) -> SyncJSON {
+            let base = SyncJSON.object(["provider": .string(tool.rawValue), "account": .string(accountHash),
+                "fetched_at": .int(fetchedAt), "plan": plan.map(SyncJSON.string) ?? .null,
+                "buckets": .array(buckets.map(SyncQuota.bucketWire))])
+            return includingExtras ? extras.applied(to: base) : base
         }
     }
 
     struct Record: Sendable {
         let publishedAt: Int64
         let entries: [Entry]
+        /// How this Mac arranges its quota surfaces, for viewers.
+        let presentation: SyncQuotaPresentation?
 
-        var wire: SyncJSON {
-            .object(["kind": .string("quota_snapshot"), "schema": .int(1), "published_at": .int(publishedAt),
-                     "accounts": .array(entries.map(\.wire))])
+        var wire: SyncJSON { wire(includingAdditions: true) }
+
+        /// `includingAdditions: false` leaves out the optional presentation
+        /// and per-account additions, the documented shape alone.
+        func wire(includingAdditions: Bool) -> SyncJSON {
+            let base = SyncJSON.object(["kind": .string("quota_snapshot"), "schema": .int(1),
+                "published_at": .int(publishedAt),
+                "accounts": .array(entries.map { $0.wire(includingExtras: includingAdditions) })])
+            guard includingAdditions, let presentation = presentation?.wire else { return base }
+            return base.setting("presentation", presentation)
         }
 
-        init(publishedAt: Int64, entries: [Entry]) {
+        init(publishedAt: Int64, entries: [Entry], presentation: SyncQuotaPresentation? = nil) {
             self.publishedAt = publishedAt
             self.entries = entries
+            self.presentation = presentation
         }
 
         /// The record without any product split.
         var withoutShares: Record {
             .init(publishedAt: publishedAt, entries: entries.map {
                 Entry(tool: $0.tool, accountHash: $0.accountHash, fetchedAt: $0.fetchedAt, plan: $0.plan,
-                      buckets: $0.buckets.map(\.withoutShares))
-            })
+                      buckets: $0.buckets.map(\.withoutShares), extras: $0.extras)
+            }, presentation: presentation)
         }
 
         /// The payload to publish within `limit`: the full record when it
         /// fits, else the record without product splits (shares are the
-        /// first thing to go), else nil.
+        /// first thing to go), else that without the optional presentation
+        /// additions, else nil.
         func fittedWire() throws -> SyncJSON? {
             guard entries.count <= maximumAccounts else { return nil }
             let full = wire
             if try full.encoded().count <= limit { return full }
-            let bare = withoutShares.wire
-            return try bare.encoded().count <= limit ? bare : nil
+            let bare = withoutShares
+            let unshared = bare.wire
+            if try unshared.encoded().count <= limit { return unshared }
+            let minimal = bare.wire(includingAdditions: false)
+            return try minimal.encoded().count <= limit ? minimal : nil
         }
 
         init?(_ wire: SyncJSON, now: Int64) {
@@ -239,6 +271,7 @@ enum SyncQuota {
                   let bytes = try? wire.encoded().count, bytes <= limit else { return nil }
             var seen: Set<Key> = []
             self.publishedAt = publishedAt
+            presentation = SyncQuotaPresentation(wire: wire["presentation"])
             entries = accounts.compactMap {
                 guard let entry = SyncQuota.decodeEntry($0, now: now), seen.insert(entry.key).inserted else { return nil }
                 return entry
@@ -280,7 +313,10 @@ enum SyncQuota {
                          shares: SyncQuotaShares.publishable(bucket.shares, bucketPPM: percent.map(ppm)))
         }
         return Entry(tool: quota.tool, accountHash: accountHash(local, scalar: scalar, device: device),
-                     fetchedAt: fetchedAt, plan: safeLabel(quota.plan ?? local.identity.plan, limit: 96), buckets: buckets)
+                     fetchedAt: fetchedAt, plan: safeLabel(quota.plan ?? local.identity.plan, limit: 96), buckets: buckets,
+                     extras: SyncQuotaAccountExtras(planLabel: local.planLabel, state: local.state,
+                                                    lastAttemptAt: local.lastAttemptAt,
+                                                    deviceLocal: portableAccountFields(local) == nil))
     }
 
     private static func decodeEntry(_ wire: SyncJSON, now: Int64) -> Entry? {
@@ -294,7 +330,7 @@ enum SyncQuota {
                      buckets: buckets.compactMap {
             guard let bucket = decodeBucket($0), seen.insert(bucket.id).inserted else { return nil }
             return bucket
-        })
+        }, extras: SyncQuotaAccountExtras(wire: wire, now: now))
     }
 
     static func ppm(_ percent: Double) -> Int64 { Int64((percent * 10_000).rounded()) }
