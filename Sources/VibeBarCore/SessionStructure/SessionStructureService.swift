@@ -430,14 +430,20 @@ public actor SessionStructureService {
         let codexState = self.codexState
         let store = self.store
         let task = Task.detached(priority: .utility) { () -> SessionStructure? in
-            guard var structure = Self.runParser(
-                provider: provider, url: url, options: SessionStructureParseOptions(detail: detail)
-            ) else { return nil }
+            let options = SessionStructureParseOptions(detail: detail)
+            if provider == .claude {
+                guard var parsed = ClaudeSessionStructureParser.parseWithFoldExclusions(
+                    fileURL: url, options: options, isCancelled: { Task.isCancelled }
+                ) else { return nil }
+                await Self.foldClaudeSubagentUsage(
+                    into: &parsed.structure, parentLog: url.path, store: store,
+                    excludingUsageKeys: parsed.foldExclusions
+                )
+                return parsed.structure
+            }
+            guard var structure = Self.runParser(provider: provider, url: url, options: options) else { return nil }
             if provider == .codex, let codexState {
                 Self.applyCodexState(codexState, to: &structure, sessionID: structure.sessionID ?? summary.sessionID)
-            }
-            if provider == .claude {
-                await Self.foldClaudeSubagentUsage(into: &structure, parentLog: url.path, store: store)
             }
             return structure
         }
@@ -477,11 +483,27 @@ public actor SessionStructureService {
     /// signature, which `ClaudeSubagentUsage.needsRefold` compares against
     /// while the session is recent, so agents that keep writing while the
     /// main log is idle are folded in without waiting for its next write.
+    ///
+    /// A transcript that cannot be read — it has a fingerprint but the
+    /// parser returns nothing, or it stops short — leaves the fold a lower
+    /// bound with `incompleteSignature`, so a later check reads it again
+    /// once it can (restoring access moves neither its size nor its mtime).
+    ///
+    /// `excludingUsageKeys` are responses the main log counted already
+    /// (`ClaudeSessionStructureParser.parseWithFoldExclusions`): non-empty
+    /// only for a log that carries inline sidechains, which older Claude
+    /// Code also wrote to agent files. Each transcript is then parsed
+    /// without those responses, so the total keeps one copy as the cost
+    /// scanner does: its own row (which counts them) is neither used nor
+    /// written, and the byte budget does not apply — a pass that stopped at
+    /// it would start over on the next, never converging. Such logs are no
+    /// longer written, so this whole read happens once per main-log write.
     nonisolated static func foldClaudeSubagentUsage(
         into structure: inout SessionStructure,
         parentLog path: String,
         store: SessionStructureStore?,
-        parseByteBudget: Int64 = ClaudeSubagentUsage.foldParseByteBudget
+        parseByteBudget: Int64 = ClaudeSubagentUsage.foldParseByteBudget,
+        excludingUsageKeys exclusions: Set<String> = []
     ) async {
         // Fingerprints first: a file that grows while it is read is newer
         // than the signature recorded, so the next check folds it again.
@@ -492,24 +514,34 @@ public actor SessionStructureService {
             structure.stats.subagentFoldSignature = files.signature
             return
         }
-        let fresh = await store?.listings(for: files.transcripts.map { ($0.url.path, $0.fingerprint) }) ?? [:]
+        let excluding = !exclusions.isEmpty
+        let fresh = excluding
+            ? [:]
+            : await store?.listings(for: files.transcripts.map { ($0.url.path, $0.fingerprint) }) ?? [:]
+        var childOptions = SessionStructureParseOptions(detail: .outline)
+        childOptions.excludedUsageKeys = exclusions
         var parts: [ClaudeSubagentUsage.Part] = []
         var parsedBytes: Int64 = 0
         var stoppedAtBudget = false
+        var unreadable = false
         for (url, fingerprint) in files.transcripts {
             if Task.isCancelled { return }
             if let listing = fresh[url.path] {
                 parts.append(ClaudeSubagentUsage.part(listing.stats))
                 continue
             }
-            if parsedBytes >= parseByteBudget {
+            if !excluding, parsedBytes >= parseByteBudget {
                 stoppedAtBudget = true
                 continue
             }
             parsedBytes += fingerprint.size
-            guard let child = runParser(provider: .claude, url: url, options: SessionStructureParseOptions(detail: .outline))
-            else { continue }
-            if let store, !child.diagnostics.incomplete {
+            guard let child = runParser(provider: .claude, url: url, options: childOptions) else {
+                unreadable = true
+                continue
+            }
+            if child.diagnostics.incomplete {
+                unreadable = true
+            } else if let store, !excluding {
                 await store.upsert(SessionStructureRecord(structure: child, fingerprint: fingerprint))
             }
             parts.append(ClaudeSubagentUsage.part(child.stats))
@@ -519,7 +551,7 @@ public actor SessionStructureService {
         // fold past it, it waits for the next one (which, with every
         // transcript then on a row, reads it first and so always gets to).
         if let calls = files.modelCalls {
-            if parsedBytes > 0, parsedBytes + calls.fingerprint.size > parseByteBudget {
+            if !excluding, parsedBytes > 0, parsedBytes + calls.fingerprint.size > parseByteBudget {
                 stoppedAtBudget = true
             } else {
                 parsedBytes += calls.fingerprint.size
@@ -528,7 +560,7 @@ public actor SessionStructureService {
         }
         if Task.isCancelled { return }
         ClaudeSubagentUsage.fold(parts, into: &structure.stats)
-        if stoppedAtBudget {
+        if stoppedAtBudget || unreadable {
             structure.stats.hasUnpricedUsage = true
         } else {
             structure.stats.subagentFoldSignature = files.signature

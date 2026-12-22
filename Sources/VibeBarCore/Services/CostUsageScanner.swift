@@ -777,6 +777,16 @@ public enum CostUsageScanner {
                 events.append(event)
             }
         }
+        // Known boundary: only a guardian request recorded with a response
+        // id is marked as the guardian's copy and meets the parent's
+        // `raw_response_completed` copy on one `r:` row. A request this
+        // rollout counts from a `token_count` alone (a guardian rollout with
+        // no `token_usage_record`, or an unpaired snapshot) has no id to meet
+        // it by, so if the parent also wrote a copy both would count. On real
+        // data (30 days: 400 guardian rollouts, 8,543 parent copies, 2,433 of
+        // them without a guardian record) no such request matched a parent
+        // copy by input / cached / output at any time distance, so no
+        // heuristic pairing by tokens and time is attempted here.
         if isGuardian {
             for index in records.indices where records[index].nativeIdentity != nil {
                 records[index].guardianCopy = .subagent

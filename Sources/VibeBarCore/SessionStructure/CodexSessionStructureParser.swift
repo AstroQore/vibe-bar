@@ -1014,8 +1014,13 @@ private final class CodexStructureBuilder {
     struct UsageEntry {
         var usage = SessionStructure.TokenUsage.zero
         var cost = 0.0
-        var priced = false
-        var unpriced = false
+        /// Requests in this entry with a price, and without one. Counted, not
+        /// flagged, so a request re-priced later (`reprice`) moves from one
+        /// to the other instead of leaving the entry marked unpriced.
+        var pricedCount = 0
+        var unpricedCount = 0
+        var priced: Bool { pricedCount > 0 }
+        var unpriced: Bool { unpricedCount > 0 }
     }
 
     struct UsageSeries {
@@ -1047,12 +1052,17 @@ private final class CodexStructureBuilder {
         mutating func reprice(turn: Int, model: String?, from old: Double?, to new: Double?) {
             let key = model ?? ""
             guard var entry = byTurn[turn]?[key] else { return }
-            if let old, old.isFinite { entry.cost -= old }
+            if let old, old.isFinite {
+                entry.cost -= old
+                entry.pricedCount = max(0, entry.pricedCount - 1)
+            } else {
+                entry.unpricedCount = max(0, entry.unpricedCount - 1)
+            }
             if let new, new.isFinite {
                 entry.cost += new
-                entry.priced = true
+                entry.pricedCount += 1
             } else {
-                entry.unpriced = true
+                entry.unpricedCount += 1
             }
             byTurn[turn, default: [:]][key] = entry
         }
@@ -1064,8 +1074,8 @@ private final class CodexStructureBuilder {
                     var current = byTurn[turn]?[key] ?? UsageEntry()
                     current.usage += entry.usage
                     current.cost += entry.cost
-                    current.priced = current.priced || entry.priced
-                    current.unpriced = current.unpriced || entry.unpriced
+                    current.pricedCount += entry.pricedCount
+                    current.unpricedCount += entry.unpricedCount
                     byTurn[turn, default: [:]][key] = current
                 }
             }
@@ -1077,9 +1087,9 @@ private final class CodexStructureBuilder {
             entry.usage += usage
             if let cost, cost.isFinite {
                 entry.cost += cost
-                entry.priced = true
+                entry.pricedCount += 1
             } else {
-                entry.unpriced = true
+                entry.unpricedCount += 1
             }
             byTurn[turn, default: [:]][key] = entry
         }

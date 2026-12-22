@@ -130,6 +130,38 @@ final class SessionStructureUsageAccuracyTests: XCTestCase {
         XCTAssertEqual(CostUsagePricing.codexBillingTier(explicit: "fast", inherited: "ultrafast", model: "gpt-6.3-astra", models: models), "fast")
     }
 
+    /// A record first billed at a tier its model has no price for, then
+    /// re-priced at the tier its paired `token_count` names, is a priced
+    /// request: the session reports no unpriced usage.
+    func testRecordRepricedFromItsSnapshotIsNoLongerUnpriced() async throws {
+        XCTAssertNil(PricingHardcoded.fallback.providers.codex.models["gpt-5"]?.ultrafast)
+        let thread = SessionStructureFixtures.codexThreadID
+        let lines = [
+            line(0, "session_meta", ["id": thread, "cwd": "/Users/example/project", "originator": "codex_cli_rs"]),
+            line(1, "event_msg", ["type": "thread_settings_applied", "thread_id": thread,
+                                  "thread_settings": ["model": "gpt-5", "service_tier": "ultrafast"]]),
+            line(2, "event_msg", ["type": "task_started", "turn_id": "turn-1"]),
+            line(3, "turn_context", ["turn_id": "turn-1", "model": "gpt-5"]),
+            line(4, "token_usage_record", ["thread_id": thread, "response_id": "resp-1", "model": "gpt-5",
+                                           "usage": usage(1_000, 200, 50)]),
+            line(5, "event_msg", ["type": "token_count", "info": [
+                "total_token_usage": usage(1_000, 200, 50), "last_token_usage": usage(1_000, 200, 50),
+                "service_tier": "priority"
+            ]]),
+            line(6, "event_msg", ["type": "task_complete", "turn_id": "turn-1"])
+        ]
+        let url = try SessionStructureFixtures.write(
+            lines, to: home.appendingPathComponent(".codex/sessions/2026/05/01/rollout-2026-05-01T10-00-00-\(thread).jsonl")
+        )
+        let structure = try XCTUnwrap(CodexSessionStructureParser.parse(fileURL: url))
+        let expected = codexCost("gpt-5", 1_000, 200, 50, tier: "priority")
+        XCTAssertFalse(structure.stats.hasUnpricedUsage)
+        XCTAssertEqual(try XCTUnwrap(structure.stats.estimatedCostUSD), expected, accuracy: 1e-12)
+        XCTAssertNotNil(structure.stats.modelUsage.first { $0.model == "gpt-5" }?.costUSD)
+        let scanned = await CostUsageScanner.scan(tool: .codex, homeDirectory: home.path, now: now)
+        XCTAssertEqual(try XCTUnwrap(scanned?.allTimeCostUSD), expected, accuracy: 1e-12)
+    }
+
     // MARK: - Claude fixtures
 
     private let sessionID = SessionStructureFixtures.claudeSessionID
@@ -421,6 +453,84 @@ final class SessionStructureUsageAccuracyTests: XCTestCase {
         let after = try XCTUnwrap(afterListings[mainLog.path])
         XCTAssertFalse(after.isIncomplete)
         XCTAssertEqual(try XCTUnwrap(after.stats.estimatedCostUSD), fullBill, accuracy: 1e-12)
+    }
+
+    // MARK: - S7b: an agent transcript that cannot be read yet
+
+    /// A transcript with a fingerprint that the parser cannot read leaves
+    /// the fold a lower bound that later checks retry; restoring access
+    /// (size and mtime unchanged) then completes it.
+    func testUnreadableAgentTranscriptKeepsTheFoldIncompleteUntilItCanBeRead() async throws {
+        try writeSessionWithAgents()
+        let agent = subagentsDir.appendingPathComponent("agent-a0000000000000001.jsonl")
+        let before = try XCTUnwrap(SessionFileFingerprint.of(path: agent.path))
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: agent.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: agent.path) }
+        try XCTSkipIf(FileManager.default.isReadableFile(atPath: agent.path), "permissions are not enforced here")
+
+        let store = makeStore()
+        var partial = try XCTUnwrap(ClaudeSessionStructureParser.parse(fileURL: mainLog))
+        await SessionStructureService.foldClaudeSubagentUsage(into: &partial, parentLog: mainLog.path, store: store)
+        XCTAssertTrue(partial.stats.isIncompleteSubagentFold)
+        XCTAssertTrue(partial.stats.hasUnpricedUsage)
+        XCTAssertLessThan(try XCTUnwrap(partial.stats.estimatedCostUSD), fullBill)
+        let mainFingerprint = try XCTUnwrap(SessionFileFingerprint.of(path: mainLog.path))
+        XCTAssertTrue(ClaudeSubagentUsage.needsRefold(
+            stats: partial.stats, parentLog: mainLog.path, fingerprint: mainFingerprint,
+            now: now.addingTimeInterval(30 * 24 * 3_600)
+        ), "an idle session is still retried")
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: agent.path)
+        XCTAssertEqual(SessionFileFingerprint.of(path: agent.path), before)
+        var complete = try XCTUnwrap(ClaudeSessionStructureParser.parse(fileURL: mainLog))
+        await SessionStructureService.foldClaudeSubagentUsage(into: &complete, parentLog: mainLog.path, store: store)
+        XCTAssertFalse(complete.stats.isIncompleteSubagentFold)
+        XCTAssertFalse(complete.stats.hasUnpricedUsage)
+        XCTAssertEqual(try XCTUnwrap(complete.stats.estimatedCostUSD), fullBill, accuracy: 1e-12)
+    }
+
+    // MARK: - S7c: one response in the main log and in an agent file
+
+    /// Older Claude Code wrote a sidechain inline in the main log and to
+    /// its agent file. The cost scanner keeps the main log's copy of a
+    /// response both carry; the session total keeps the same one.
+    func testResponseInInlineSidechainAndAgentFileCountsOnceLikeTheCostScanner() async throws {
+        let agentID = "a0000000000000001"
+        try SessionStructureFixtures.write([
+            claudePrompt(0, "Audit the tools"),
+            claudeAssistant(1, message: "msg_main", request: "req_main",
+                            usage: oneHourUsage(20, read: 2_000, write: 1_000, oneHour: 600, output: 100)),
+            claudePrompt(2, "Task", sidechain: true, agentID: agentID),
+            claudeAssistant(3, message: "msg_dup", request: "req_dup",
+                            usage: oneHourUsage(5, read: 100, write: 50, oneHour: 50, output: 10),
+                            sidechain: true, agentID: agentID)
+        ], to: mainLog)
+        try SessionStructureFixtures.write([
+            claudePrompt(2, "Task", sidechain: true, agentID: agentID),
+            claudeAssistant(3, message: "msg_dup", request: "req_dup",
+                            usage: oneHourUsage(500, read: 900, write: 0, oneHour: 0, output: 900),
+                            sidechain: true, agentID: agentID),
+            claudeAssistant(4, message: "msg_own", request: "req_own",
+                            usage: oneHourUsage(9, read: 0, write: 200, oneHour: 100, output: 40),
+                            sidechain: true, agentID: agentID)
+        ], to: subagentsDir.appendingPathComponent("agent-\(agentID).jsonl"))
+
+        let store = makeStore()
+        let fetched = await SessionStructureService(store: store).stats(for: mainSummary)
+        let stats = try XCTUnwrap(fetched)
+        let expected = claudeCost(20, read: 2_000, write: 1_000, oneHour: 600, output: 100)
+            + claudeCost(5, read: 100, write: 50, oneHour: 50, output: 10)
+            + claudeCost(9, read: 0, write: 200, oneHour: 100, output: 40)
+        let scanned = await CostUsageScanner.scan(tool: .claude, homeDirectory: home.path, now: now)
+        XCTAssertEqual(try XCTUnwrap(scanned?.allTimeCostUSD), expected, accuracy: 1e-12, "the ledger")
+        XCTAssertEqual(try XCTUnwrap(stats.estimatedCostUSD), expected, accuracy: 1e-12, "the session")
+        XCTAssertEqual(stats.totalTokens, scanned?.allTimeTokens)
+        XCTAssertFalse(stats.isIncompleteSubagentFold)
+
+        // The agent's own row, when listed, still reads its whole file.
+        let agentPath = subagentsDir.appendingPathComponent("agent-\(agentID).jsonl")
+        let child = try XCTUnwrap(ClaudeSessionStructureParser.parse(fileURL: agentPath))
+        XCTAssertEqual(child.stats.totalUsage.output, 900 + 40)
     }
 
     // MARK: - S8: agents writing while the main log is idle

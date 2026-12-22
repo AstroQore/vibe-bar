@@ -54,7 +54,12 @@ public struct SessionStructure: Codable, Sendable, Hashable {
     /// thread are not in the parent's structure totals (a guardian with its
     /// own rollout is a thread of its own; one known only from the parent's
     /// `raw_response_completed` copy is in no structure total).
-    public static let parserVersion = 11
+    /// v12: a Claude fold keeps one copy of a response its main log's
+    /// inline sidechain and an agent file both carry (the main log's, as
+    /// the ledger keeps), an agent transcript that cannot be read leaves
+    /// the fold incomplete, and a Codex record re-priced from its paired
+    /// `token_count` no longer stays marked unpriced.
+    public static let parserVersion = 12
 
     /// How much of each turn was materialized.
     public enum Detail: String, Codable, Sendable, Hashable {

@@ -37,6 +37,35 @@ public enum ClaudeSessionStructureParser {
         return builder.finish(outcome: outcome)
     }
 
+    /// `parse`, plus the response keys (message id + request id) a fold of
+    /// this main log's agent transcripts must leave out
+    /// (`SessionStructureParseOptions.excludedUsageKeys`). The cost scanner
+    /// keeps one copy of a response however many files carry it, and the
+    /// main log's copy wins; only a log that also carries inline sidechains
+    /// (older Claude Code wrote a sidechain to both places) can share a
+    /// response with an agent file, so for any other log the set is empty
+    /// and the fold reads agent rows as they are.
+    static func parseWithFoldExclusions(
+        fileURL: URL,
+        options: SessionStructureParseOptions = SessionStructureParseOptions(),
+        isCancelled: () -> Bool = { false }
+    ) -> (structure: SessionStructure, foldExclusions: Set<String>)? {
+        guard FileManager.default.isReadableFile(atPath: fileURL.path) else { return nil }
+        let builder = ClaudeStructureBuilder(url: fileURL, options: options)
+        let outcome = SessionStructureLineReader.forEachLine(
+            in: fileURL,
+            range: options.byteRange,
+            maxLineBytes: options.maxLineBytes,
+            isCancelled: isCancelled
+        ) { line in
+            autoreleasepool { builder.consume(line) }
+            return true
+        }
+        let structure = builder.finish(outcome: outcome)
+        let hasInlineSidechain = builder.keyedUsage.values.contains { $0.sidechain != nil }
+        return (structure, hasInlineSidechain ? Set(builder.keyedOrder) : [])
+    }
+
     /// `subagents/agent-<id>.jsonl` (or a Workflow run's
     /// `subagents/workflows/wf_<run>/agent-<id>.jsonl`) → `<id>`.
     static func subagentID(forFile url: URL) -> String? {
@@ -524,6 +553,8 @@ private final class ClaudeStructureBuilder {
         )
         if let messageID = message["id"] as? String, let requestID = object["requestId"] as? String {
             let key = messageID + "\u{0}" + requestID
+            // Counted already by the main log this transcript folds into.
+            if options.excludedUsageKeys.contains(key) { return }
             if keyedUsage[key] == nil { keyedOrder.append(key) }
             keyedUsage[key] = record
         } else {
