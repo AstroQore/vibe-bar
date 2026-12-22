@@ -20,29 +20,12 @@ enum QuotaShareColors {
         (Color(red: 0.659, green: 0.624, blue: 0.569), Color(red: 0.561, green: 0.529, blue: 0.482))   // warm gray
     ]
 
-    /// Fixed slots by product name, across providers.
-    private static let slotByLabel: [String: Int] = [
-        "claude code": 0, "grok build": 0,
-        "cowork": 1, "grok bot": 1,
-        "chats": 2, "api": 2,
-        "imagine": 3,
-        "chat": 4,
-        "voice": 5,
-        "cursor": 6, "other": 7
-    ]
-
-    /// One colour per row, in the breakdown's order. A product without a
-    /// fixed slot takes the first slot no other row in this pool uses.
+    /// One colour per row, in the breakdown's order. Which slot a product
+    /// takes is the kit's rule (`QuotaShareBreakdown.colorSlots`), shared
+    /// with the phone; only the palette is the Mac's.
     static func colors(for rows: [QuotaShareBreakdown.Row], scheme: ColorScheme) -> [Color] {
-        var used = Set(rows.compactMap { slotByLabel[$0.label.lowercased()] })
-        return rows.map { row in
-            let slot: Int
-            if let fixed = slotByLabel[row.label.lowercased()] {
-                slot = fixed
-            } else {
-                slot = (0..<slots.count).first { !used.contains($0) } ?? slots.count - 1
-                used.insert(slot)
-            }
+        QuotaShareBreakdown.colorSlots(for: rows).map { slot in
+            let slot = min(max(0, slot), slots.count - 1)
             return scheme == .dark ? slots[slot].dark : slots[slot].light
         }
     }
@@ -64,8 +47,7 @@ struct QuotaProductTrackLayer {
     @ViewBuilder
     func body(width: CGFloat, height: CGFloat, fillWidth: CGFloat, scheme: ColorScheme) -> some View {
         let colors = QuotaShareColors.colors(for: breakdown.rows, scheme: scheme)
-        let raw = width * CGFloat(max(0, min(100, usedPercent))) / 100
-        let span = max(0, min(raw, width - fillWidth))
+        let span = QuotaShareSegments.trackSpan(width: width, usedPercent: usedPercent, fillWidth: fillWidth)
         let reversed = Array(breakdown.rows.enumerated().reversed())
         let layout = QuotaShareSegments.layout(span: span, fractions: reversed.map(\.element.fraction))
         HStack(spacing: layout.spacing) {
@@ -94,8 +76,8 @@ struct QuotaProductStrip: View {
     var body: some View {
         let colors = QuotaShareColors.colors(for: breakdown.rows, scheme: colorScheme)
         GeometryReader { proxy in
-            let raw = proxy.size.width * CGFloat(max(0, min(100, usedPercent))) / 100
-            let span = min(proxy.size.width, max(barHeight, raw))
+            let span = QuotaShareSegments.stripSpan(width: proxy.size.width, usedPercent: usedPercent,
+                                                    minimum: barHeight)
             let layout = QuotaShareSegments.layout(span: span, fractions: breakdown.rows.map(\.fraction))
             HStack(spacing: layout.spacing) {
                 ForEach(Array(breakdown.rows.enumerated()), id: \.element.label) { index, row in

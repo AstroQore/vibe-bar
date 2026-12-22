@@ -1,4 +1,5 @@
 import Foundation
+import VibeBarLocalization
 
 /// Personal quota forecast for one independently resettable bucket.
 ///
@@ -402,9 +403,9 @@ public struct QuotaPaceForecast: Sendable, Equatable {
     /// bounded by that slice: linear in the lane, not in lane × cycles, and
     /// nothing is copied out of the array.
     ///
-    /// Internal rather than private so `QuotaPaceForecastEquivalenceTests` can
+    /// `package` rather than private so `QuotaPaceForecastEquivalenceTests` can
     /// pin it against a verbatim copy of the retired algorithm.
-    static func historicalRemainingUsage(
+    package static func historicalRemainingUsage(
         cycles: [SubscriptionWindowSample],
         lane: ObservationLane,
         currentProgress: Double,
@@ -496,13 +497,13 @@ public struct QuotaPaceForecast: Sendable, Equatable {
     /// Callers address points by *rank* (position in time order) and read
     /// fields through `points[index]`, which borrows the element rather than
     /// copying it out of the array.
-    struct ObservationLane {
-        let points: [FillTimelinePoint]
+    package struct ObservationLane {
+        package let points: [FillTimelinePoint]
         /// Indices into `points` in time order, or `nil` when `points` is
         /// already in that order.
         private let order: [Int]?
 
-        init(_ points: [FillTimelinePoint]) {
+        package init(_ points: [FillTimelinePoint]) {
             self.points = points
             var ascending = true
             var index = 1
@@ -527,16 +528,16 @@ public struct QuotaPaceForecast: Sendable, Equatable {
             }
         }
 
-        var count: Int { points.count }
+        package var count: Int { points.count }
 
         @inline(__always)
-        func index(atRank rank: Int) -> Int { order?[rank] ?? rank }
+        package func index(atRank rank: Int) -> Int { order?[rank] ?? rank }
 
         @inline(__always)
-        func sampledAt(atRank rank: Int) -> Date { points[index(atRank: rank)].sampledAt }
+        package func sampledAt(atRank rank: Int) -> Date { points[index(atRank: rank)].sampledAt }
 
         /// First rank whose `sampledAt` is at or after `date`.
-        func lowerBound(_ date: Date) -> Int {
+        package func lowerBound(_ date: Date) -> Int {
             var low = 0
             var high = count
             while low < high {
@@ -547,7 +548,7 @@ public struct QuotaPaceForecast: Sendable, Equatable {
         }
 
         /// First rank whose `sampledAt` is strictly after `date`.
-        func upperBound(_ date: Date) -> Int {
+        package func upperBound(_ date: Date) -> Int {
             var low = 0
             var high = count
             while low < high {
@@ -609,8 +610,8 @@ public struct QuotaPaceForecast: Sendable, Equatable {
     /// start falls in — at most half an hour of misattribution, twice a year,
     /// on a curve whose entire job is to say "this person tends to work around
     /// this time of week".
-    final class ActivityProfile {
-        let calendar: Calendar
+    package final class ActivityProfile {
+        package let calendar: Calendar
 
         /// Flattened 7×24 weights, or `nil` when the heatmap carries no usable
         /// shape and every hour weighs the same. The uniform case then needs no
@@ -632,7 +633,7 @@ public struct QuotaPaceForecast: Sendable, Equatable {
         /// rather than once per query.
         private static let tablePaddingSeconds: TimeInterval = 2 * 86_400
 
-        init(heatmap: UsageHeatmap?, calendar: Calendar) {
+        package init(heatmap: UsageHeatmap?, calendar: Calendar) {
             self.calendar = calendar
             // Scanned rather than `flatMap { $0 }.max()`: the flatten
             // allocated a 168-element array on a path the forecast runs per
@@ -670,7 +671,7 @@ public struct QuotaPaceForecast: Sendable, Equatable {
         /// table is left to the chunked path in `weight(from:to:)`, which is
         /// what keeps a corrupt stored date from asking for a
         /// hundred-million-entry array.
-        func prepare(from start: Date, to end: Date) {
+        package func prepare(from start: Date, to end: Date) {
             guard cellWeights != nil else { return }
             let lower = start.timeIntervalSince1970
             let upper = end.timeIntervalSince1970
@@ -678,7 +679,7 @@ public struct QuotaPaceForecast: Sendable, Equatable {
             _ = table(covering: lower, upper)
         }
 
-        func weight(from start: Date, to end: Date) -> Double {
+        package func weight(from start: Date, to end: Date) -> Double {
             guard end > start else { return 0 }
             guard cellWeights != nil else {
                 return end.timeIntervalSince(start) / 3_600
@@ -694,7 +695,7 @@ public struct QuotaPaceForecast: Sendable, Equatable {
             return total
         }
 
-        func date(after start: Date, accumulating targetWeight: Double, noLaterThan end: Date) -> Date? {
+        package func date(after start: Date, accumulating targetWeight: Double, noLaterThan end: Date) -> Date? {
             guard targetWeight > 0, end > start else { return nil }
             let step: TimeInterval = end.timeIntervalSince(start) <= 6 * 3_600 ? 5 * 60 : 30 * 60
             var cursor = start
@@ -712,7 +713,7 @@ public struct QuotaPaceForecast: Sendable, Equatable {
             return nil
         }
 
-        func hourWeight(at date: Date) -> Double {
+        package func hourWeight(at date: Date) -> Double {
             guard cellWeights != nil else { return 1 }
             let time = date.timeIntervalSince1970
             return table(covering: time, time).weight(at: time)

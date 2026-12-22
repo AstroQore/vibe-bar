@@ -460,9 +460,7 @@ private struct AddDeviceSheet: View {
                     .lineLimit(2)
                 Group {
                     if request.role == .viewer {
-                        // A read-only device: the icon stands for the kind
-                        // until the shared catalogue names it.
-                        Image(systemName: "iphone")
+                        Label(L10n.Settings.DeviceSync.Kind.phone, systemImage: "iphone")
                     } else {
                         Label(
                             request.kind == .full ? L10n.Settings.DeviceSync.Kind.mac : L10n.Settings.DeviceSync.Kind.server,

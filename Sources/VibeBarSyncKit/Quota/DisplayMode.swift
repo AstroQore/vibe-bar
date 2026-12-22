@@ -1,4 +1,5 @@
 import Foundation
+import VibeBarLocalization
 
 public enum DisplayMode: String, Codable, CaseIterable, Sendable {
     case remaining

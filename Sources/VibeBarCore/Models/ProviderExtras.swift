@@ -57,21 +57,6 @@ public struct OllamaCreditUsage: Codable, Hashable, Sendable {
     }
 }
 
-/// One day in a rolling cost history.
-public struct DailyCostPoint: Sendable, Equatable, Codable, Identifiable {
-    public let date: Date
-    public let costUSD: Double
-    public let totalTokens: Int
-
-    public var id: Date { date }
-
-    public init(date: Date, costUSD: Double, totalTokens: Int) {
-        self.date = date
-        self.costUSD = costUSD
-        self.totalTokens = totalTokens
-    }
-}
-
 /// One hour in today's cost history.
 public struct HourlyCostPoint: Sendable, Equatable, Codable, Identifiable {
     public let date: Date
@@ -96,23 +81,5 @@ public struct CostHistory: Sendable, Equatable {
         self.tool = tool
         self.days = days
         self.updatedAt = updatedAt
-    }
-}
-
-/// Hour-of-day × day-of-week heatmap — "when do I burn through my quota?"
-public struct UsageHeatmap: Sendable, Equatable, Codable {
-    public let tool: ToolType
-    /// 7 × 24 grid: weekday (1 = Sunday) → hour (0–23) → token count for that bucket.
-    public let cells: [[Int]]
-    public let totalTokens: Int
-
-    public init(tool: ToolType, cells: [[Int]], totalTokens: Int) {
-        self.tool = tool
-        self.cells = cells
-        self.totalTokens = totalTokens
-    }
-
-    public static func empty(tool: ToolType) -> UsageHeatmap {
-        UsageHeatmap(tool: tool, cells: Array(repeating: Array(repeating: 0, count: 24), count: 7), totalTokens: 0)
     }
 }

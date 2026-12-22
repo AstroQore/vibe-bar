@@ -16,6 +16,7 @@ public actor SyncViewer {
     private let wallSeconds: @Sendable () -> Int64
     private var requests: [String: (nonce: String, target: String, expires: Int64)] = [:]
     private var clearedRequests = false
+    private var forecastLanes: (revision: UInt64, devices: [String], lanes: SyncViewQuotaForecastLanes)?
 
     public init(engine: DeviceSyncEngine,
                 wallSeconds: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970) }) {
@@ -33,8 +34,58 @@ public actor SyncViewer {
         return result
     }
 
+    /// Read with the Mac's bounds: two rows are enough to know a device
+    /// holding more than its one quota record is ignored.
     public func quota() async throws -> [SyncViewQuotaAccount] {
-        SyncViewerPayloads.quota(try await records(SyncCollection.quota), now: wallSeconds())
+        var records: [String: [SyncJSON]] = [:]
+        for device in await engine.devices() where !device.isLocal && device.state != .revoked {
+            try Task.checkCancellation()
+            guard let rows = try await engine.visibleRecords(owner: device.id, collection: SyncCollection.quota, limit: 2,
+                                                             maximumPayloadBytes: SyncCollection.quotaPayloadLimit)
+            else { return [] }
+            records[device.id] = rows
+        }
+        return SyncViewerPayloads.quota(records, now: wallSeconds())
+    }
+
+    /// Every other device's `quota-forecast` lanes, read with the Mac's
+    /// count and size caps. Cached until the collection's verified revision
+    /// or the set of devices changes. Empty, and the cache left alone, while
+    /// the host has turned the engine off.
+    public func quotaForecastLanes() async throws -> SyncViewQuotaForecastLanes {
+        guard !(await engine.isDisabled()) else { return .empty }
+        let revision = await engine.collectionRevision(SyncQuotaForecast.collection)
+        let devices = await engine.devices().filter { !$0.isLocal && $0.state != .revoked }.map(\.id).sorted()
+        // The switch can flip while the lines above wait on the engine: look
+        // again before trusting the cache and again before filling it.
+        guard !(await engine.isDisabled()) else { return .empty }
+        if let cached = forecastLanes, cached.revision == revision, cached.devices == devices { return cached.lanes }
+        var records: [String: [SyncJSON]] = [:]
+        for device in devices {
+            try Task.checkCancellation()
+            // One row over the cap is enough to know the device is ignored.
+            guard let rows = try await engine.visibleRecords(owner: device, collection: SyncQuotaForecast.collection,
+                                                             limit: SyncQuotaForecast.maximumLanes + 1,
+                                                             maximumPayloadBytes: SyncQuotaForecast.maximumBytes)
+            else { return .empty }
+            records[device] = rows
+        }
+        let lanes = SyncViewerPayloads.quotaForecastLanes(records, now: wallSeconds())
+        guard !(await engine.isDisabled()) else { return .empty }
+        forecastLanes = (revision, devices, lanes)
+        return lanes
+    }
+
+    /// The forecast a Mac draws on this bucket's quota bar: the verdict,
+    /// the projected range at reset and the evidence behind it. See
+    /// `SyncViewerPayloads.quotaForecast` for the rule and for `activity`.
+    public func quotaForecast(account: SyncViewQuotaAccount, bucket: SyncViewQuotaBucket,
+                              activity: QuotaActivityContext = .empty,
+                              allowsPostResetGrace: Bool = false) async throws -> SyncViewQuotaForecast {
+        let lanes = try await quotaForecastLanes()
+        return SyncViewerPayloads.quotaForecast(account: account, bucket: bucket, lanes: lanes, activity: activity,
+                                                now: Date(timeIntervalSince1970: Double(wallSeconds())),
+                                                allowsPostResetGrace: allowsPostResetGrace)
     }
 
     public func sessions() async throws -> [SyncViewSession] {

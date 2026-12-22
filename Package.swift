@@ -41,7 +41,7 @@ let package = Package(
         // `bump-vibe-bar-i18n.yml` opens the pull request that moves the pin.
         // `Package.resolved` is not committed, so the exact pin is what makes
         // two machines build the same strings.
-        .package(url: "https://github.com/AstroQore/vibe-bar-i18n.git", exact: "0.33.0"),
+        .package(url: "https://github.com/AstroQore/vibe-bar-i18n.git", exact: "0.34.0"),
         // Sparkle is the standard update framework for independently
         // distributed macOS applications. Pin the exact reviewed release:
         // update verification and installation are security-sensitive.
@@ -64,11 +64,17 @@ let package = Package(
         ),
         // The device sync v2 wire layer: deterministic JSON, crypto, rosters,
         // key packets, records, pairing, the Relay client and usage
-        // identity. Foundation, CryptoKit, SQLite and zlib only, so it
-        // builds for iOS as well. No AppKit, no home-directory access, no
-        // dependency on the rest of the app.
+        // identity, plus the quota bucket model and the pace forecast a
+        // viewer draws on its quota bars. Foundation, CryptoKit, SQLite,
+        // zlib and the shared string catalogue only, so it builds for iOS as
+        // well. No AppKit, no home-directory access, no dependency on the
+        // rest of the app. The catalogue is here because the forecast's
+        // verdict and reset sentences are part of what both clients show.
         .target(
             name: "VibeBarSyncKit",
+            dependencies: [
+                .product(name: "VibeBarLocalization", package: "vibe-bar-i18n")
+            ],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .target(

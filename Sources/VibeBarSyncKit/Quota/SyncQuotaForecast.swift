@@ -10,59 +10,63 @@ public struct DeviceSyncQuotaEvidence: Equatable, Sendable {
         self.cycles = cycles
     }
 
-    static let empty = Self()
+    package static let empty = Self()
 }
 
 /// A bounded forecast lane. The wire carries the inputs the estimator reads
 /// and omits local account IDs, titles, credit receipts and reset metadata.
-enum SyncQuotaForecast {
-    static let collection = SyncCollection.quotaForecast
-    static let maximumLanes = 256
-    static let maximumPoints = 577
-    static let maximumCycles = 64
-    static let maximumBytes = 48 * 1024
-    static let batchSize = 8
-    static let day: Int64 = 86_400
-    static let maximumWindow: Int64 = 63_072_000
+///
+/// In `VibeBarSyncKit` so the Mac's reader and publisher and a viewer decode,
+/// normalise and merge lanes with one implementation (`package` access: the
+/// Mac's `DeviceSyncQuotaService` is in another module of this package).
+package enum SyncQuotaForecast {
+    package static let collection = SyncCollection.quotaForecast
+    package static let maximumLanes = 256
+    package static let maximumPoints = 577
+    package static let maximumCycles = 64
+    package static let maximumBytes = 48 * 1024
+    package static let batchSize = 8
+    package static let day: Int64 = 86_400
+    package static let maximumWindow: Int64 = 63_072_000
 
-    static func laneID(tool: ToolType, account: String, bucket: String) -> String {
+    package static func laneID(tool: ToolType, account: String, bucket: String) -> String {
         let material = SyncCrypto.fields([.text(tool.rawValue), .text(account), .text(bucket)])
         return SyncCrypto.b64(Data(SHA256.hash(data: material)))
     }
 
-    struct Lane: Equatable, Sendable {
-        let tool: ToolType
-        let account: String
-        let bucket: String
-        let points: [[Int64]]
-        let cycles: [[Int64]]
+    package struct Lane: Equatable, Sendable {
+        package let tool: ToolType
+        package let account: String
+        package let bucket: String
+        package let points: [[Int64]]
+        package let cycles: [[Int64]]
 
-        var id: String { laneID(tool: tool, account: account, bucket: bucket) }
+        package var id: String { laneID(tool: tool, account: account, bucket: bucket) }
 
-        var wire: SyncJSON {
+        package var wire: SyncJSON {
             .object(["kind": .string("quota_forecast_lane"), "schema": .int(1),
                      "provider": .string(tool.rawValue), "account": .string(account), "bucket": .string(bucket),
                      "points": .array(points.map { .array($0.map(SyncJSON.int)) }),
                      "cycles": .array(cycles.map { .array($0.map(SyncJSON.int)) })])
         }
 
-        init(tool: ToolType, account: String, bucket: String, evidence: DeviceSyncQuotaEvidence, now: Int64) {
+        package init(tool: ToolType, account: String, bucket: String, evidence: DeviceSyncQuotaEvidence, now: Int64) {
             self.tool = tool
             self.account = account
             self.bucket = bucket
             let points = evidence.observations.compactMap { point -> [Int64]? in
                 guard point.tool == tool, point.bucketId == bucket,
-                      let sampled = SyncQuota.seconds(point.sampledAt), let used = percent(point.usedPercent) else { return nil }
-                return [sampled, used, point.resetAt.flatMap(SyncQuota.seconds) ?? 0, Int64(point.rawWindowSeconds ?? 0)]
+                      let sampled = SyncQuotaWire.seconds(point.sampledAt), let used = percent(point.usedPercent) else { return nil }
+                return [sampled, used, point.resetAt.flatMap(SyncQuotaWire.seconds) ?? 0, Int64(point.rawWindowSeconds ?? 0)]
             }
             let cycles = evidence.cycles.compactMap { cycle -> [Int64]? in
                 guard cycle.tool == tool, cycle.bucketId == bucket,
-                      let completed = cycle.completedAt.flatMap(SyncQuota.seconds),
-                      let first = SyncQuota.seconds(cycle.firstSeenAt), let last = SyncQuota.seconds(cycle.lastSeenAt),
-                      let end = SyncQuota.seconds(cycle.windowEnd), let peak = percent(cycle.peakUsedPercent) else { return nil }
+                      let completed = cycle.completedAt.flatMap(SyncQuotaWire.seconds),
+                      let first = SyncQuotaWire.seconds(cycle.firstSeenAt), let last = SyncQuotaWire.seconds(cycle.lastSeenAt),
+                      let end = SyncQuotaWire.seconds(cycle.windowEnd), let peak = percent(cycle.peakUsedPercent) else { return nil }
                 let length = Int64(cycle.rawWindowSeconds ?? 0)
-                let start = cycle.windowStart.flatMap(SyncQuota.seconds) ?? 0
-                let scheduled = cycle.resetDetails?.previousResetAt.flatMap(SyncQuota.seconds)
+                let start = cycle.windowStart.flatMap(SyncQuotaWire.seconds) ?? 0
+                let scheduled = cycle.resetDetails?.previousResetAt.flatMap(SyncQuotaWire.seconds)
                     ?? (start > 0 && (1...maximumWindow).contains(length) ? start + length : end)
                 return [end, start, first, last, completed, peak, length, scheduled]
             }
@@ -70,12 +74,12 @@ enum SyncQuotaForecast {
             self.cycles = normalizeCycles(cycles, now: now)
         }
 
-        init?(_ wire: SyncJSON, now: Int64, allowExpired: Bool = false) {
+        package init?(_ wire: SyncJSON, now: Int64, allowExpired: Bool = false) {
             guard wire["kind"] == .string("quota_forecast_lane"), wire["schema"] == .int(1),
                   let tool = wire["provider"]?.text.flatMap(ToolType.init(rawValue:)),
                   let account = wire["account"]?.text, account.utf8.count == 43,
                   (try? SyncCrypto.binary(wire["account"], 32)) != nil,
-                  let bucket = SyncQuota.safeLabel(wire["bucket"]?.text, limit: 160),
+                  let bucket = SyncQuotaWire.safeLabel(wire["bucket"]?.text, limit: 160),
                   let points = wire["points"]?.items, points.count <= maximumPoints,
                   let cycles = wire["cycles"]?.items, cycles.count <= maximumCycles,
                   let size = try? wire.encoded().count, size <= maximumBytes else { return nil }
@@ -87,7 +91,7 @@ enum SyncQuotaForecast {
             guard allowExpired || !self.points.isEmpty || !self.cycles.isEmpty else { return nil }
         }
 
-        static func merged(_ lanes: [Lane], accountID: String, now: Int64) -> DeviceSyncQuotaEvidence {
+        package static func merged(_ lanes: [Lane], accountID: String, now: Int64) -> DeviceSyncQuotaEvidence {
             guard let lane = lanes.first else { return .empty }
             let points = normalizePoints(lanes.flatMap(\.points), now: now).map { values in
                 let sampledAt = date(values[0])

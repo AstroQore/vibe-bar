@@ -33,9 +33,17 @@ public struct SyncViewQuotaBucket: Sendable, Equatable, Identifiable {
     public let windowSeconds: Int?
     public let notStarted: Bool
     public let hasRollingReset: Bool
+    /// The used part split by product, on the bucket's scale (the shares sum
+    /// to about `usedPercent`), from the same reading. Validated and bounded
+    /// like a Mac's read: at most 16 entries, labels only from
+    /// `QuotaShareVocabulary.syncLabels`, anything else summed into "Other".
+    /// Nil when the publisher sent none, the bucket has no percentage, or the
+    /// field was malformed. Draw it with `QuotaShareBreakdown(shares:)`.
+    public let shares: [QuotaBucketShare]?
 
     public init(id: String, title: String, shortLabel: String, groupTitle: String? = nil, usedPercent: Double?,
-                resetAt: Date? = nil, windowSeconds: Int? = nil, notStarted: Bool = false, hasRollingReset: Bool = false) {
+                resetAt: Date? = nil, windowSeconds: Int? = nil, notStarted: Bool = false, hasRollingReset: Bool = false,
+                shares: [QuotaBucketShare]? = nil) {
         self.id = id
         self.title = title
         self.shortLabel = shortLabel
@@ -45,6 +53,14 @@ public struct SyncViewQuotaBucket: Sendable, Equatable, Identifiable {
         self.windowSeconds = windowSeconds
         self.notStarted = notStarted
         self.hasRollingReset = hasRollingReset
+        self.shares = usedPercent == nil ? nil : shares.flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    /// The product split ready to draw (rows, whole points, fractions and
+    /// colour slots), or nil when there is none — what the Mac's quota card
+    /// computes for the same bucket.
+    public var shareBreakdown: QuotaShareBreakdown? {
+        usedPercent == nil ? nil : shares.flatMap(QuotaShareBreakdown.init(shares:))
     }
 }
 
@@ -210,19 +226,22 @@ public enum SyncViewerPayloads {
 
     // MARK: quota
 
-    /// Newest observation per provider and account; the lower device id breaks ties.
+    /// Newest observation per provider and account; the lower device id
+    /// breaks ties. As on a Mac, a device contributes only while it holds
+    /// exactly one quota record, and an observation dated after `now` (a
+    /// device whose clock runs ahead) never wins.
     public static func quota(_ records: [String: [SyncJSON]], now: Int64) -> [SyncViewQuotaAccount] {
         var selected: [String: SyncViewQuotaAccount] = [:]
+        let wall = Date(timeIntervalSince1970: Double(now))
         for (device, payloads) in records.sorted(by: { $0.key < $1.key }) {
-            for payload in payloads {
-                guard payload["kind"] == .string("quota_snapshot"), payload["schema"] == .int(1),
-                      let published = payload["published_at"]?.number, (1...max(1, now + 300)).contains(published),
-                      let accounts = payload["accounts"]?.items, accounts.count <= 256 else { continue }
-                for wire in accounts {
-                    guard let account = quotaAccount(wire, device: device, now: now) else { continue }
-                    if let current = selected[account.id], current.fetchedAt >= account.fetchedAt { continue }
-                    selected[account.id] = account
-                }
+            guard payloads.count == 1, let payload = payloads.first,
+                  payload["kind"] == .string("quota_snapshot"), payload["schema"] == .int(1),
+                  let published = payload["published_at"]?.number, (1...max(1, now + 300)).contains(published),
+                  let accounts = payload["accounts"]?.items, accounts.count <= 256 else { continue }
+            for wire in accounts {
+                guard let account = quotaAccount(wire, device: device, now: now), account.fetchedAt <= wall else { continue }
+                if let current = selected[account.id], current.fetchedAt >= account.fetchedAt { continue }
+                selected[account.id] = account
             }
         }
         return selected.values.sorted { $0.id < $1.id }
@@ -258,7 +277,8 @@ public enum SyncViewerPayloads {
             id: id, title: title, shortLabel: short, groupTitle: label(wire["group_title"]?.text, limit: 160),
             usedPercent: ppm.map { Double($0) / 10_000 }, resetAt: date(wire["reset_at"]),
             windowSeconds: window.map(Int.init), notStarted: notStarted,
-            hasRollingReset: wire["rolling_reset"]?.boolean ?? false)
+            hasRollingReset: wire["rolling_reset"]?.boolean ?? false,
+            shares: SyncQuotaShares.decode(wire["shares"], bucketPPM: ppm))
     }
 
     // MARK: sessions
