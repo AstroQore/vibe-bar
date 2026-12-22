@@ -136,6 +136,27 @@ final class DeviceSyncViewerTests: XCTestCase {
         XCTAssertEqual(cursor?.byDevice, [server: 700_000])
     }
 
+    func testUsageDaysCountAccountlessCursorCopiesOnce() {
+        let days = SyncViewerPayloads.usageDays([
+            mac: [cost("cursor", "2026-12-20", tokens: 40, micros: 900_000)],
+            server: [cost("cursor", "2026-12-20", tokens: 40, micros: 900_000),
+                     cost("cursor", "2026-12-21", tokens: 7, micros: 100_000)]
+        ])
+        XCTAssertEqual(days.map(\.id), ["cursor/2026-12-21", "cursor/2026-12-20"])
+        XCTAssertEqual(days.last?.micros, 900_000)
+        XCTAssertEqual(days.last?.tokens, 40)
+        XCTAssertEqual(days.last?.byDevice, [min(mac, server): 900_000])
+    }
+
+    func testUsageDaysKeepModelNamesThePublisherAccepts() {
+        let name = String(repeating: "m", count: 256)
+        var record = cost("codex", "2026-12-20", tokens: 10, micros: 1_000)
+        guard case .object(var fields) = record else { return XCTFail("record shape") }
+        fields["models"] = .array([.array([.string(name), .int(10), .int(1_000)])])
+        record = .object(fields)
+        XCTAssertEqual(SyncViewerPayloads.usageDays([mac: [record]]).first?.models.map(\.name), [name])
+    }
+
     func testUsageDaysReadWhatTheCostPublisherWrites() throws {
         let date = Date(timeIntervalSince1970: 1_767_225_600)
         var calendar = Calendar(identifier: .gregorian)

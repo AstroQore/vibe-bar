@@ -62,6 +62,8 @@ public actor SyncViewer {
                                                            containing: needle) {
                 guard let body = SyncViewerPayloads.transcript(payload, device: device.id, now: now),
                       body.provider == session.provider, body.sessionID == session.sessionID,
+                      // A copy older than the listed activity misses the newest turns: ask again.
+                      body.activeAt >= session.activeAt,
                       newest.map({ $0.activeAt < body.activeAt }) ?? true else { continue }
                 newest = body
             }

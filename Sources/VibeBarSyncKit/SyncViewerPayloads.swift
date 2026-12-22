@@ -362,7 +362,8 @@ public enum SyncViewerPayloads {
     /// Daily totals from each device's `usage_cost_day` and `usage_token_day`
     /// records. Devices add up. A Cursor or Grok account that several devices
     /// report counts once per day, at its largest row, and competes as a
-    /// whole with an account-less aggregate of that day. Requests that two
+    /// whole with an account-less aggregate of that day; account-less Cursor
+    /// days from several devices count once, at the largest. Requests that two
     /// devices both logged are not deducted here: that needs request detail,
     /// which a viewer does not index.
     public static func usageDays(_ records: [String: [SyncJSON]]) -> [SyncViewUsageDay] {
@@ -384,7 +385,7 @@ public enum SyncViewerPayloads {
                       let tokens = valid["tokens"]?.number, let micros = valid["micros"]?.number else { continue }
                 // Each row is `[model, tokens, micros]`, bounded by its day's totals.
                 let models: [SyncViewUsageDay.Model] = (valid["models"]?.items ?? []).prefix(20).compactMap {
-                    guard let fields = $0.items, fields.count == 3, let name = label(fields[0].text, limit: 160),
+                    guard let fields = $0.items, fields.count == 3, let name = fields[0].text, SyncUsage.validModel(name),
                           let count = fields[1].number, (0...tokens).contains(count),
                           let amount = fields[2].number, (0...micros).contains(amount) else { return nil }
                     return .init(name: name, tokens: count, micros: amount)
@@ -419,6 +420,13 @@ public enum SyncViewerPayloads {
                         perDevice[entry.device] = row
                     }
                 }
+            } else if key.tool == .cursor {
+                // Account-less Cursor days are one dashboard read per device:
+                // several copies are the same charges, so keep the largest.
+                let copy = (plain[key] ?? [:]).max {
+                    ($0.value.micros, $0.value.tokens, $1.key) < ($1.value.micros, $1.value.tokens, $0.key)
+                }
+                if let copy { perDevice[copy.key] = copy.value }
             } else {
                 perDevice = plain[key] ?? [:]
             }
