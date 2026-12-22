@@ -708,7 +708,9 @@ collections keep their roster grants and keys and their payloads are ignored.
 
 A joined device enables usage, quotas and the session index by default.
 Quota snapshots share percentages, reset and fetch times, plan and bucket
-labels, and the flags needed by the estimator. A workspace-keyed HMAC
+labels, the flags needed by the estimator, and an optional per-bucket product
+split (`shares`) whose labels are limited to `QuotaShareVocabulary.syncLabels`
+with everything else summed into `Other` by publisher and reader alike. A workspace-keyed HMAC
 identifies an account. Refresh, alerts and capacity attribution use the
 local cache. The menu bar, popover, mini windows, E-ink assembly and
 `quota.get` share the latest matching display snapshot. Accounts without

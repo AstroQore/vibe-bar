@@ -170,10 +170,11 @@ public actor DeviceSyncQuotaService {
         }
         let sorted = entries.values.sorted { ($0.tool.rawValue, $0.accountHash) < ($1.tool.rawValue, $1.accountHash) }
         let next = SyncQuota.Record(publishedAt: time, entries: sorted)
-        let payload = sorted.isEmpty ? nil : next.wire
-        if let payload {
-            try syncRequire(sorted.count <= SyncQuota.maximumAccounts && (try payload.encoded().count) <= SyncQuota.limit,
-                            "quota_payload_size")
+        var payload: SyncJSON?
+        if !sorted.isEmpty {
+            // Product splits are dropped before the record is refused.
+            payload = try next.fittedWire()
+            try syncRequire(payload != nil, "quota_payload_size")
         }
         do {
             try await engine.submit(collection: SyncQuota.collection, changes: [

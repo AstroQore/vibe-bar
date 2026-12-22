@@ -28,10 +28,14 @@ public struct DeviceSyncQuotaBucket: Equatable, Sendable {
     public let windowSeconds: Int?
     public let notStarted: Bool
     public let hasRollingReset: Bool
+    /// The used part split by product, from the same reading as
+    /// `usedPercent`, in the wire's closed vocabulary (`SyncQuotaShares`).
+    /// Nil when the reading had no split or no percentage.
+    public let shares: [QuotaBucketShare]?
 
     public init(id: String, title: String, shortLabel: String, groupTitle: String? = nil, usedPercent: Double?,
                 resetAt: Date? = nil, windowSeconds: Int? = nil, notStarted: Bool = false, hasRollingReset: Bool = false,
-                grantExpiresAt: Date? = nil) {
+                grantExpiresAt: Date? = nil, shares: [QuotaBucketShare]? = nil) {
         self.id = id
         self.title = title
         self.shortLabel = shortLabel
@@ -42,6 +46,14 @@ public struct DeviceSyncQuotaBucket: Equatable, Sendable {
         self.windowSeconds = windowSeconds
         self.notStarted = notStarted
         self.hasRollingReset = hasRollingReset
+        self.shares = shares.flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    /// The same bucket without its product split.
+    var withoutShares: DeviceSyncQuotaBucket {
+        .init(id: id, title: title, shortLabel: shortLabel, groupTitle: groupTitle, usedPercent: usedPercent,
+              resetAt: resetAt, windowSeconds: windowSeconds, notStarted: notStarted, hasRollingReset: hasRollingReset,
+              grantExpiresAt: grantExpiresAt)
     }
 }
 
@@ -64,6 +76,13 @@ public struct DeviceSyncQuotaSnapshot: Equatable, Sendable {
     }
 
     /// Preserve local account metadata while drawing the selected wire buckets.
+    ///
+    /// A product split always travels with the percentage it splits. When the
+    /// drawn percentage comes from the selected observation and that
+    /// observation is another device's, the bucket shows that observation's
+    /// shares (none if it published none). When this Mac's own measurement is
+    /// kept — the observation had no percentage for the same cycle — the
+    /// bucket keeps this Mac's shares and never takes the peer's.
     public func overlay(on local: AccountQuota?, accountID: String) -> AccountQuota {
         var quota = local ?? AccountQuota(accountId: accountID, tool: tool, buckets: [])
         let localBuckets = Dictionary(quota.buckets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -93,6 +112,7 @@ public struct DeviceSyncQuotaSnapshot: Equatable, Sendable {
                 bucket.shares = nil
                 bucket.quantity = nil
             }
+            if source.isRemote, remote.usedPercent != nil { bucket.shares = remote.shares }
             if remote.usedPercent == nil {
                 bucket.quantity = bucket.quantity.flatMap { $0.usedPercent == nil ? $0 : nil }
                     ?? QuotaQuantity(coverageComplete: false)
@@ -193,6 +213,25 @@ enum SyncQuota {
             self.entries = entries
         }
 
+        /// The record without any product split.
+        var withoutShares: Record {
+            .init(publishedAt: publishedAt, entries: entries.map {
+                Entry(tool: $0.tool, accountHash: $0.accountHash, fetchedAt: $0.fetchedAt, plan: $0.plan,
+                      buckets: $0.buckets.map(\.withoutShares))
+            })
+        }
+
+        /// The payload to publish within `limit`: the full record when it
+        /// fits, else the record without product splits (shares are the
+        /// first thing to go), else nil.
+        func fittedWire() throws -> SyncJSON? {
+            guard entries.count <= maximumAccounts else { return nil }
+            let full = wire
+            if try full.encoded().count <= limit { return full }
+            let bare = withoutShares.wire
+            return try bare.encoded().count <= limit ? bare : nil
+        }
+
         init?(_ wire: SyncJSON, now: Int64) {
             guard wire["kind"] == .string("quota_snapshot"), wire["schema"] == .int(1),
                   let publishedAt = wire["published_at"]?.number, (1...max(1, now + 300)).contains(publishedAt),
@@ -237,7 +276,8 @@ enum SyncQuota {
                          usedPercent: percent, resetAt: bucket.resetAt.flatMap(seconds).map { Date(timeIntervalSince1970: Double($0)) },
                          windowSeconds: bucket.rawWindowSeconds.flatMap { (1...63_072_000).contains($0) ? $0 : nil },
                          notStarted: bucket.notStarted, hasRollingReset: bucket.hasRollingReset,
-                         grantExpiresAt: bucket.grantExpiresAt)
+                         grantExpiresAt: bucket.grantExpiresAt,
+                         shares: SyncQuotaShares.publishable(bucket.shares, bucketPPM: percent.map(ppm)))
         }
         return Entry(tool: quota.tool, accountHash: accountHash(local, scalar: scalar, device: device),
                      fetchedAt: fetchedAt, plan: safeLabel(quota.plan ?? local.identity.plan, limit: 96), buckets: buckets)
@@ -257,13 +297,19 @@ enum SyncQuota {
         })
     }
 
+    static func ppm(_ percent: Double) -> Int64 { Int64((percent * 10_000).rounded()) }
+
     private static func bucketWire(_ bucket: DeviceSyncQuotaBucket) -> SyncJSON {
-        let wire = SyncJSON.object(["id": .string(bucket.id), "title": .string(bucket.title), "short_label": .string(bucket.shortLabel),
+        var wire = SyncJSON.object(["id": .string(bucket.id), "title": .string(bucket.title), "short_label": .string(bucket.shortLabel),
                  "group_title": bucket.groupTitle.map(SyncJSON.string) ?? .null,
-                 "used_ppm": bucket.usedPercent.map { .int(Int64(($0 * 10_000).rounded())) } ?? .null,
+                 "used_ppm": bucket.usedPercent.map { .int(ppm($0)) } ?? .null,
                  "reset_at": bucket.resetAt.flatMap(seconds).map(SyncJSON.int) ?? .null,
                  "window_seconds": bucket.windowSeconds.map { .int(Int64($0)) } ?? .null,
                  "not_started": .bool(bucket.notStarted), "rolling_reset": .bool(bucket.hasRollingReset)])
+        // Optional and omitted when absent: an older reader ignores the key.
+        if bucket.usedPercent != nil, let shares = bucket.shares, !shares.isEmpty {
+            wire = wire.setting("shares", SyncQuotaShares.wire(shares))
+        }
         guard let deadline = bucket.grantExpiresAt.flatMap(seconds) else { return wire }
         return wire.setting("grant_expires_at", .int(deadline))
     }
@@ -284,7 +330,9 @@ enum SyncQuota {
         return .init(id: id, title: title, shortLabel: shortLabel, groupTitle: safeLabel(wire["group_title"]?.text, limit: 160),
                      usedPercent: ppm.map { Double($0) / 10_000 }, resetAt: reset.map { Date(timeIntervalSince1970: Double($0)) },
                      windowSeconds: window.map(Int.init), notStarted: notStarted, hasRollingReset: wire["rolling_reset"]?.boolean ?? false,
-                     grantExpiresAt: expires.map { Date(timeIntervalSince1970: Double($0)) })
+                     grantExpiresAt: expires.map { Date(timeIntervalSince1970: Double($0)) },
+                     // Unlike `grant_expires_at`, malformed shares drop only the shares.
+                     shares: SyncQuotaShares.decode(wire["shares"], bucketPPM: ppm))
     }
 
     static func safeLabel(_ raw: String?, limit: Int) -> String? {

@@ -73,12 +73,13 @@ public struct SharedPoolSummary: Equatable, Sendable {
 
     /// How grok.com's usage page breaks ties when two products used the
     /// same share; anything it does not name follows, in the order reported.
-    static let displayOrder = ["API", "Chat", "Imagine", "Voice", "Grok Build", "Grok Bot", "Cursor"]
+    /// Defined in the kit (`QuotaShareVocabulary`) so a phone sorts alike.
+    static var displayOrder: [String] { QuotaShareVocabulary.displayOrder }
 
     /// Labels an earlier build wrote into the quota cache, read as the
     /// current name so an upgrade does not show them as unknown products
     /// until the next successful refresh.
-    static let legacyLabels = ["Build": "Grok Build"]
+    static var legacyLabels: [String: String] { QuotaShareVocabulary.legacyLabels }
 
     /// One row per product, in grok.com's order, a repeated label folded
     /// into one.

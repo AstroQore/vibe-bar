@@ -70,7 +70,7 @@ public extension SyncViewQuotaBucket {
         // The initialiser clamps a non-finite or out-of-range percentage.
         var bucket = QuotaBucket(id: id, title: title, shortLabel: shortLabel, usedPercent: usedPercent ?? 0,
                                  resetAt: resetAt, rawWindowSeconds: windowSeconds, groupTitle: groupTitle,
-                                 hasRollingReset: hasRollingReset, notStarted: notStarted)
+                                 hasRollingReset: hasRollingReset, shares: shares, notStarted: notStarted)
         if usedPercent == nil { bucket.quantity = QuotaQuantity(coverageComplete: false) }
         return bucket
     }

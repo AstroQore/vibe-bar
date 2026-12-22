@@ -50,6 +50,44 @@ One logical identifier, `quota`, per device. Kind `quota_snapshot`:
 | `buckets[].grant_expires_at` | Optional final Duet grant expiry in Unix seconds, independent of the next reset. No balance is sent. |
 | `buckets[].not_started` | Boolean |
 | `buckets[].rolling_reset` | Optional boolean, defaults to false |
+| `buckets[].shares` | Optional product split of the used part, omitted when there is none or `used_ppm` is null; see below |
+
+`shares` is an array of at most 16 objects `{"label": String, "used_ppm":
+Int}`, from the same observation as the bucket's percentage. Each
+`used_ppm` is points of the bucket's window in parts per million, the
+bucket's own unit (0–1,000,000), not a fraction of what was used: the
+entries sum to about the bucket's `used_ppm`, which keeps the round trip
+from the in-memory `QuotaBucketShare.usedPercent` exact. The sum may exceed
+the bucket's `used_ppm` by at most 20,000 (two points), because providers
+round the headline and the split separately. A label must pass the
+bucket-label rule (no control or format characters, no `@`, no UUID,
+nothing credential-shaped) at 48 UTF-8 bytes.
+
+Labels form a closed vocabulary, `QuotaShareVocabulary.syncLabels` in
+`VibeBarSyncKit`: the Codex surfaces (`Desktop app`, `CLI`, `Exec`,
+`IDE extensions`, `Web`, `Mobile`, `ChatGPT Work`, `GitHub code review`,
+`Integrations`, `SDK`, `Unknown`), the X Subscription products (`API`,
+`Chat`, `Imagine`, `Voice`, `Grok Build`, `Grok Bot`, `Cursor`; the
+legacy `Build` is sent as `Grok Build`), the Claude products (`Claude
+Code`, `Chats`, `Cowork`) and `Other`. Matching is case-insensitive and
+yields the listed spelling. A publisher sums every other label — Claude's
+server-provided names, Grok's pass-through of a product it does not know —
+into one `Other` entry, merges repeats, drops zero entries and, past 16
+entries, folds the smallest into `Other`; no account, mailbox,
+organisation or project name reaches the wire. A reader applies the same
+fold to whatever it receives, so a newer or misbehaving publisher cannot
+make it display arbitrary text.
+
+A malformed `shares` value — not an array, more than 16 entries, a
+non-object entry, a missing, oversized or unsafe label, a `used_ppm` that is
+not an integer in range, a sum above the tolerance, or shares on a bucket
+whose `used_ppm` is null — drops only the shares; the bucket is kept.
+(`grant_expires_at`, by contrast, invalidates its bucket.) Older readers
+ignore the key. When a record would exceed 400 KiB, the publisher drops
+every bucket's `shares` before refusing the record. A Mac drawing another
+device's percentage draws that observation's shares, or none; when it keeps
+its own measurement of the same cycle because the observation carried no
+percentage, it keeps its own split and never attaches the peer's.
 
 The HMAC key is the generation-1 quota scalar. The message uses v2
 length-prefixed fields: `vibebar/v2/quota-account`, provider ID and one of

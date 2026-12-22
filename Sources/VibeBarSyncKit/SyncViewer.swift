@@ -56,6 +56,9 @@ public actor SyncViewer {
         guard !(await engine.isDisabled()) else { return .empty }
         let revision = await engine.collectionRevision(SyncQuotaForecast.collection)
         let devices = await engine.devices().filter { !$0.isLocal && $0.state != .revoked }.map(\.id).sorted()
+        // The switch can flip while the lines above wait on the engine: look
+        // again before trusting the cache and again before filling it.
+        guard !(await engine.isDisabled()) else { return .empty }
         if let cached = forecastLanes, cached.revision == revision, cached.devices == devices { return cached.lanes }
         var records: [String: [SyncJSON]] = [:]
         for device in devices {
@@ -68,6 +71,7 @@ public actor SyncViewer {
             records[device] = rows
         }
         let lanes = SyncViewerPayloads.quotaForecastLanes(records, now: wallSeconds())
+        guard !(await engine.isDisabled()) else { return .empty }
         forecastLanes = (revision, devices, lanes)
         return lanes
     }
