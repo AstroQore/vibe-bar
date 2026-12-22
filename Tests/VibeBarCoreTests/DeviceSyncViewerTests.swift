@@ -157,6 +157,26 @@ final class DeviceSyncViewerTests: XCTestCase {
         XCTAssertEqual(days.first?.micros, 400_000)
     }
 
+    func testUsageDaysAddLocalGrokRowsBesideUnpricedAccountRows() {
+        let days = SyncViewerPayloads.usageDays([
+            mac: [cost("grok", "2026-12-20", tokens: 100, micros: 300_000),
+                  cost("grok", "2026-12-20", tokens: 5_000, micros: 0, account: "gx-one")],
+            server: [cost("grok", "2026-12-20", tokens: 200, micros: 600_000)]
+        ])
+        XCTAssertEqual(days.first?.micros, 900_000)
+        XCTAssertEqual(days.first?.tokens, 5_000)
+        XCTAssertEqual(days.first?.byDevice, [mac: 300_000, server: 600_000])
+    }
+
+    func testUsageDaysBreakEqualCostCursorTiesByTokens() {
+        let days = SyncViewerPayloads.usageDays([
+            mac: [cost("cursor", "2026-12-20", tokens: 100, micros: 500, account: "acct-one")],
+            server: [cost("cursor", "2026-12-20", tokens: 1_000, micros: 500)]
+        ])
+        XCTAssertEqual(days.first?.tokens, 1_000)
+        XCTAssertEqual(days.first?.micros, 500)
+    }
+
     func testUsageDaysKeepModelNamesThePublisherAccepts() {
         let name = String(repeating: "m", count: 256)
         var record = cost("codex", "2026-12-20", tokens: 10, micros: 1_000)

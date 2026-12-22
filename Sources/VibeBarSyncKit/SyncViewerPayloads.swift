@@ -405,12 +405,22 @@ public enum SyncViewerPayloads {
         for key in Set(plain.keys).union(accounts.keys).union(ledgerTokens.keys) {
             var perDevice: [String: Row] = [:]
             let known = accounts[key] ?? [:]
-            let knownMicros = known.values.reduce(Int64(0)) { sum($0, $1.row.micros) }
-            if !known.isEmpty {
-                // One aggregate row stands for every account on that device.
-                let aggregate = (plain[key] ?? [:]).max { ($0.value.micros, $1.key) < ($1.value.micros, $0.key) }
-                if let aggregate, aggregate.value.micros > knownMicros {
-                    perDevice[aggregate.key] = aggregate.value
+            let ledger = ledgerTokens[key] ?? [:]
+            let logged = ledger.values.reduce(Int64(0)) { sum($0, $1) }
+            // What the provider's own dashboard counted, when it is the day's source.
+            var reported: Int64?
+            if key.tool == .cursor {
+                // Cursor rows are dashboard reads. Account-less copies are the
+                // same charges, so the largest stands for them, and it competes
+                // as a whole with the identified accounts.
+                let copy = (plain[key] ?? [:]).max {
+                    ($0.value.micros, $0.value.tokens, $1.key) < ($1.value.micros, $1.value.tokens, $0.key)
+                }
+                let named = known.values.reduce((micros: Int64(0), tokens: Int64(0))) {
+                    (sum($0.micros, $1.row.micros), sum($0.tokens, $1.row.tokens))
+                }
+                if let copy, known.isEmpty || (copy.value.micros, copy.value.tokens) > named {
+                    perDevice[copy.key] = copy.value
                 } else {
                     for entry in known.values {
                         var row = perDevice[entry.device] ?? Row()
@@ -420,22 +430,18 @@ public enum SyncViewerPayloads {
                         perDevice[entry.device] = row
                     }
                 }
-            } else if key.tool == .cursor {
-                // Account-less Cursor days are one dashboard read per device:
-                // several copies are the same charges, so keep the largest.
-                let copy = (plain[key] ?? [:]).max {
-                    ($0.value.micros, $0.value.tokens, $1.key) < ($1.value.micros, $1.value.tokens, $0.key)
-                }
-                if let copy { perDevice[copy.key] = copy.value }
+                reported = perDevice.values.reduce(Int64(0)) { sum($0, $1.tokens) }
             } else {
+                // Local rows add up per device, at the ledger's token count
+                // where there is one. Account rows of other tools carry the
+                // dashboard's tokens without a price: they only raise the total.
                 perDevice = plain[key] ?? [:]
-            }
-            // A dashboard row already counts what its devices logged, so the
-            // ledger only raises that total; a local row is replaced by it.
-            let dashboard = !known.isEmpty || key.tool == .cursor
-            let logged = (ledgerTokens[key] ?? [:]).values.reduce(Int64(0)) { sum($0, $1) }
-            if !dashboard {
-                for (device, tokens) in ledgerTokens[key] ?? [:] { perDevice[device, default: Row()].tokens = tokens }
+                for (device, tokens) in ledger { perDevice[device, default: Row()].tokens = tokens }
+                if !known.isEmpty { reported = known.values.reduce(Int64(0)) { sum($0, $1.row.tokens) } }
+                for entry in known.values where entry.row.micros > 0 {
+                    perDevice[entry.device, default: Row()].micros = sum(perDevice[entry.device]?.micros ?? 0,
+                                                                         entry.row.micros)
+                }
             }
             var models: [String: (Int64, Int64)] = [:]
             for row in perDevice.values {
@@ -445,7 +451,7 @@ public enum SyncViewerPayloads {
                 }
             }
             let counted = perDevice.values.reduce(Int64(0)) { sum($0, $1.tokens) }
-            let tokens = dashboard ? max(counted, logged) : counted
+            let tokens = key.tool == .cursor ? max(counted, logged) : max(counted, reported ?? 0)
             let micros = perDevice.values.reduce(Int64(0)) { sum($0, $1.micros) }
             guard tokens > 0 || micros > 0 else { continue }
             days.append(SyncViewUsageDay(
