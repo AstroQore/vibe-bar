@@ -530,6 +530,115 @@ final class SessionStructureUsageAccuracyTests: XCTestCase {
         XCTAssertFalse(folded.stats.isIncompleteSubagentFold)
     }
 
+    /// A session folded at exactly `maxFiles` transcripts that then gets
+    /// one more: the signature counts every transcript, so the fold is
+    /// redone and the total becomes a lower bound the list marks — and is
+    /// then left alone, because nothing later completes it.
+    func testATranscriptAddedPastTheCutIsNoticedAndMarkedWithoutEndlessRefolds() async throws {
+        try writeSessionWithAgents()
+        let present = ClaudeSubagentUsage.files(parentLog: mainLog.path).transcripts.count
+        func addEmpty(_ index: Int) {
+            let name = String(format: "agent-b%015d.jsonl", index)
+            FileManager.default.createFile(atPath: subagentsDir.appendingPathComponent(name).path, contents: Data())
+        }
+        for index in 0..<(ClaudeSubagentUsage.maxFiles - present) { addEmpty(index) }
+        XCTAssertFalse(ClaudeSubagentUsage.files(parentLog: mainLog.path).truncated)
+
+        let store = makeStore()
+        var exact = try XCTUnwrap(ClaudeSessionStructureParser.parse(fileURL: mainLog))
+        await SessionStructureService.foldClaudeSubagentUsage(into: &exact, parentLog: mainLog.path, store: store)
+        XCTAssertFalse(exact.stats.isIncompleteSubagentFold)
+        XCTAssertNil(exact.stats.subagentFoldTruncated)
+        XCTAssertFalse(SessionStructureListing(structure: exact).isLowerBound)
+
+        let readBefore = ClaudeSubagentUsage.files(parentLog: mainLog.path).transcripts
+        // Listed last (a later workflow run), so every file the fold reads
+        // stays the same.
+        let lateRun = subagentsDir.appendingPathComponent("workflows/wf_99999999-999", isDirectory: true)
+        try FileManager.default.createDirectory(at: lateRun, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: lateRun.appendingPathComponent("agent-c000000000000001.jsonl").path,
+                                       contents: Data())
+        XCTAssertEqual(ClaudeSubagentUsage.files(parentLog: mainLog.path).transcripts, readBefore)
+        XCTAssertTrue(ClaudeSubagentUsage.files(parentLog: mainLog.path).truncated)
+        let mainFingerprint = try XCTUnwrap(SessionFileFingerprint.of(path: mainLog.path))
+        let clock = Date()
+        XCTAssertTrue(ClaudeSubagentUsage.needsRefold(
+            stats: exact.stats, parentLog: mainLog.path, fingerprint: mainFingerprint, now: clock
+        ), "a transcript past the cut changes the signature")
+
+        var refolded = try XCTUnwrap(ClaudeSessionStructureParser.parse(fileURL: mainLog))
+        await SessionStructureService.foldClaudeSubagentUsage(into: &refolded, parentLog: mainLog.path, store: store)
+        XCTAssertEqual(refolded.stats.subagentFoldTruncated, true)
+        XCTAssertTrue(refolded.stats.hasUnpricedUsage)
+        let listing = SessionStructureListing(structure: refolded)
+        XCTAssertTrue(listing.isLowerBound, "the list marks the tokens with +")
+        XCTAssertFalse(listing.isIncomplete)
+        XCTAssertFalse(listing.wantsRefresh)
+        XCTAssertFalse(ClaudeSubagentUsage.needsRefold(
+            stats: refolded.stats, parentLog: mainLog.path, fingerprint: mainFingerprint, now: clock
+        ), "a truncated fold is not redone while nothing changes")
+    }
+
+    /// An agent folder that is there but cannot be listed is not an empty
+    /// one: the fold stays a lower bound and is retried — idle or not —
+    /// until the folder can be read, then completes.
+    func testAnUnlistableAgentFolderKeepsTheFoldIncompleteUntilItCanBeListed() async throws {
+        try writeSessionWithAgents()
+        let run = subagentsDir.appendingPathComponent("workflows/wf_00000000-001")
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: run.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: run.path) }
+        try XCTSkipIf((try? FileManager.default.contentsOfDirectory(atPath: run.path)) != nil,
+                      "permissions are not enforced here")
+
+        let snapshot = try XCTUnwrap(ClaudeSubagentUsage.snapshot(parentLog: mainLog.path))
+        XCTAssertFalse(snapshot.complete)
+        XCTAssertEqual(snapshot.transcripts.count, 1, "the direct agent is still seen")
+
+        let store = makeStore()
+        var partial = try XCTUnwrap(ClaudeSessionStructureParser.parse(fileURL: mainLog))
+        await SessionStructureService.foldClaudeSubagentUsage(into: &partial, parentLog: mainLog.path, store: store)
+        XCTAssertTrue(partial.stats.isIncompleteSubagentFold)
+        XCTAssertTrue(partial.stats.hasUnpricedUsage)
+        XCTAssertLessThan(try XCTUnwrap(partial.stats.estimatedCostUSD), fullBill)
+        let mainFingerprint = try XCTUnwrap(SessionFileFingerprint.of(path: mainLog.path))
+        XCTAssertTrue(ClaudeSubagentUsage.needsRefold(
+            stats: partial.stats, parentLog: mainLog.path, fingerprint: mainFingerprint,
+            now: Date().addingTimeInterval(30 * 24 * 3_600)
+        ), "an idle session is still retried")
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: run.path)
+        var complete = try XCTUnwrap(ClaudeSessionStructureParser.parse(fileURL: mainLog))
+        await SessionStructureService.foldClaudeSubagentUsage(into: &complete, parentLog: mainLog.path, store: store)
+        XCTAssertFalse(complete.stats.isIncompleteSubagentFold)
+        XCTAssertFalse(complete.stats.hasUnpricedUsage)
+        XCTAssertEqual(try XCTUnwrap(complete.stats.estimatedCostUSD), fullBill, accuracy: 1e-12)
+    }
+
+    /// The same for `subagents/` itself when it holds nothing listable, and
+    /// a session with no agent folder at all stays complete and empty.
+    func testAnUnlistableSubagentsFolderIsNotAnEmptyOne() async throws {
+        try SessionStructureFixtures.write([
+            claudePrompt(0, "Audit the tools"),
+            claudeAssistant(1, message: "msg_main", request: "req_main",
+                            usage: oneHourUsage(20, read: 2_000, write: 1_000, oneHour: 600, output: 100))
+        ], to: mainLog)
+        let none = try XCTUnwrap(ClaudeSubagentUsage.snapshot(parentLog: mainLog.path))
+        XCTAssertTrue(none.complete, "no folder: nothing to read, and that is known")
+        var plain = try XCTUnwrap(ClaudeSessionStructureParser.parse(fileURL: mainLog))
+        await SessionStructureService.foldClaudeSubagentUsage(into: &plain, parentLog: mainLog.path, store: makeStore())
+        XCTAssertEqual(plain.stats.subagentFoldSignature, 0)
+
+        try FileManager.default.createDirectory(at: subagentsDir, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: subagentsDir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: subagentsDir.path) }
+        try XCTSkipIf((try? FileManager.default.contentsOfDirectory(atPath: subagentsDir.path)) != nil,
+                      "permissions are not enforced here")
+        var blocked = try XCTUnwrap(ClaudeSessionStructureParser.parse(fileURL: mainLog))
+        await SessionStructureService.foldClaudeSubagentUsage(into: &blocked, parentLog: mainLog.path, store: makeStore())
+        XCTAssertTrue(blocked.stats.isIncompleteSubagentFold)
+        XCTAssertTrue(blocked.stats.hasUnpricedUsage)
+    }
+
     // MARK: - S7c: one response in the main log and in an agent file
 
     /// Older Claude Code wrote a sidechain inline in the main log and to

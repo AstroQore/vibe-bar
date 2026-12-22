@@ -545,9 +545,10 @@ struct SessionRow: View, Equatable {
             }
             if let tokens = row.listing?.displayTokens {
                 let figure = UsageFormatting.compactTokens(Int64(tokens))
-                // A fold that stopped at its budget: a lower bound, marked
-                // like the Usage hero's.
-                Text(row.listing?.isIncomplete == true ? figure + "+" : figure)
+                // A fold that stopped at its budget, or one with more agent
+                // transcripts than it reads: a lower bound, marked like the
+                // Usage hero's.
+                Text(row.listing?.isLowerBound == true ? figure + "+" : figure)
                     .monospacedDigit()
                     .lineLimit(1)
                     .fixedSize()

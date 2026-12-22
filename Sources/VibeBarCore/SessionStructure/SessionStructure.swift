@@ -704,6 +704,14 @@ public struct SessionStats: Codable, Sendable, Hashable {
     /// other row and for one written before it existed.
     public var subagentFoldSignature: Int64?
 
+    /// Claude main log only: `true` when the session holds more agent
+    /// transcripts than a fold reads (`ClaudeSubagentUsage.maxFiles`), so
+    /// the folded totals are a lower bound for good — unlike an incomplete
+    /// fold, nothing later completes it, so it is shown as a lower bound
+    /// without being refreshed again. `nil` otherwise and for a row written
+    /// before it existed.
+    public var subagentFoldTruncated: Bool?
+
     /// Whether `promptCount` / `toolCallCount` are measured values.
     public var hasStepCounts: Bool { stepCountsUnavailable != true }
 

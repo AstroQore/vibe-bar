@@ -59,21 +59,37 @@ public enum ClaudeSubagentFiles {
     /// `subagents/workflows/wf_*` folders, real directories only, at most
     /// `maxWorkflowRuns`.
     static func workflowRunFolders(in directory: URL) -> [URL] {
-        guard isRealSubagentFolder(directory) else { return [] }
+        workflowRunListing(in: directory).folders
+    }
+
+    /// `workflowRunFolders(in:)`, and whether every folder on the way could
+    /// be looked at: `complete` is false when `workflows/` (or a `wf_*`
+    /// entry in it) exists but cannot be listed or examined — not the same
+    /// as a session that never ran a workflow.
+    static func workflowRunListing(in directory: URL) -> (folders: [URL], complete: Bool) {
+        guard isRealSubagentFolder(directory) else { return ([], subagentFolderState(directory) != .inaccessible) }
         let workflows = directory.appendingPathComponent("workflows", isDirectory: true)
         // `contentsOfDirectory` would list what a linked `workflows` points
         // at, wherever that is.
-        guard isDirectoryNoFollow(workflows.path),
-              let names = try? FileManager.default.contentsOfDirectory(atPath: workflows.path)
-        else { return [] }
+        switch entryKind(workflows.path) {
+        case .directory: break
+        case .inaccessible: return ([], false)
+        case .missing, .regularFile, .other: return ([], true)
+        }
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: workflows.path) else { return ([], false) }
         var folders: [URL] = []
+        var complete = true
         for name in names.sorted() where name.hasPrefix("wf_") && isSafeSegment(name) {
             let folder = workflows.appendingPathComponent(name, isDirectory: true)
-            guard isDirectoryNoFollow(folder.path) else { continue }
+            switch entryKind(folder.path) {
+            case .directory: break
+            case .inaccessible: complete = false; continue
+            case .missing, .regularFile, .other: continue
+            }
             folders.append(folder)
             if folders.count >= maxWorkflowRuns { break }
         }
-        return folders
+        return (folders, complete)
     }
 
     /// Every agent transcript of the session whose subagent folder is
@@ -86,23 +102,72 @@ public enum ClaudeSubagentFiles {
     /// thread tree (`list`) and `path(agentID:parentLog:)` all go by these
     /// rules, so they see the same files.
     static func transcripts(in directory: URL) -> [(agentID: String, url: URL, workflowRunID: String?)] {
+        transcriptListing(in: directory).transcripts
+    }
+
+    /// `transcripts(in:)`, and whether the listing is the whole truth:
+    /// `complete` is false when a folder on the way exists but could not be
+    /// listed or examined (permissions, an I/O error) — what it holds is
+    /// then unknown, which the session total must not read as "no agents".
+    /// A folder that does not exist is complete and empty.
+    static func transcriptListing(in directory: URL) -> (
+        transcripts: [(agentID: String, url: URL, workflowRunID: String?)], complete: Bool
+    ) {
         var out: [(agentID: String, url: URL, workflowRunID: String?)] = []
-        guard isRealSubagentFolder(directory) else { return out }
+        guard isRealSubagentFolder(directory) else { return (out, subagentFolderState(directory) != .inaccessible) }
+        var complete = true
         func scan(_ folder: URL, run: String?) {
-            guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return }
+            guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else {
+                complete = false
+                return
+            }
             for name in names.sorted() where name.hasPrefix("agent-") && name.hasSuffix(".jsonl") {
                 let agentID = String(name.dropFirst("agent-".count).dropLast(".jsonl".count))
                 guard isSafeSegment(agentID) else { continue }
                 let file = folder.appendingPathComponent(name)
-                guard isRegularFileNoFollow(file.path) else { continue }
-                out.append((agentID, file, run))
+                switch entryKind(file.path) {
+                case .regularFile: out.append((agentID, file, run))
+                case .inaccessible: complete = false
+                case .missing, .directory, .other: continue
+                }
             }
         }
         scan(directory, run: nil)
-        for folder in workflowRunFolders(in: directory) {
+        let runs = workflowRunListing(in: directory)
+        if !runs.complete { complete = false }
+        for folder in runs.folders {
             scan(folder, run: folder.lastPathComponent)
         }
-        return out
+        return (out, complete)
+    }
+
+    /// What `lstat(2)` says is at a path, never following a link.
+    /// `inaccessible` is a failure other than "no such entry" — a folder on
+    /// the way that cannot be searched, an I/O error — where something may
+    /// well be there.
+    enum EntryKind: Equatable {
+        case missing, directory, regularFile, other, inaccessible
+    }
+
+    static func entryKind(_ path: String) -> EntryKind {
+        var info = stat()
+        guard lstat(path, &info) == 0 else {
+            return errno == ENOENT || errno == ENOTDIR ? .missing : .inaccessible
+        }
+        switch info.st_mode & S_IFMT {
+        case S_IFDIR: return .directory
+        case S_IFREG: return .regularFile
+        default: return .other
+        }
+    }
+
+    /// For a `directory` that is not a real subagent folder: `inaccessible`
+    /// when the session folder or `subagents/` could not be examined, else
+    /// whatever is there (missing, a link, a file — all "no agents").
+    static func subagentFolderState(_ directory: URL) -> EntryKind {
+        let session = entryKind(directory.deletingLastPathComponent().path)
+        guard session == .directory else { return session }
+        return entryKind(directory.path)
     }
 
     /// `lstat(2)`: a regular file, never what a link points at.
@@ -128,11 +193,26 @@ public enum ClaudeSubagentFiles {
     /// real directory and the record a regular file (the same rules as
     /// `transcripts(in:)`).
     static func modelCallsRecord(in directory: URL) -> URL? {
-        guard isRealSubagentFolder(directory) else { return nil }
+        modelCallsListing(in: directory).record
+    }
+
+    /// `modelCallsRecord(in:)`, and whether its absence is known:
+    /// `complete` is false when `model-calls/` or the record could not be
+    /// examined.
+    static func modelCallsListing(in directory: URL) -> (record: URL?, complete: Bool) {
+        guard isRealSubagentFolder(directory) else { return (nil, subagentFolderState(directory) != .inaccessible) }
         let folder = directory.appendingPathComponent("model-calls", isDirectory: true)
         let record = folder.appendingPathComponent("calls.jsonl.record")
-        guard isDirectoryNoFollow(folder.path), isRegularFileNoFollow(record.path) else { return nil }
-        return record
+        switch entryKind(folder.path) {
+        case .directory: break
+        case .inaccessible: return (nil, false)
+        case .missing, .regularFile, .other: return (nil, true)
+        }
+        switch entryKind(record.path) {
+        case .regularFile: return (record, true)
+        case .inaccessible: return (nil, false)
+        case .missing, .directory, .other: return (nil, true)
+        }
     }
 
     /// `<dir>/<id>.jsonl` → `<dir>/<id>/subagents`. Nil when the parent is
