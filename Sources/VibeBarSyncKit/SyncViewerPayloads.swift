@@ -430,7 +430,13 @@ public enum SyncViewerPayloads {
             } else {
                 perDevice = plain[key] ?? [:]
             }
-            for (device, tokens) in ledgerTokens[key] ?? [:] { perDevice[device, default: Row()].tokens = tokens }
+            // A dashboard row already counts what its devices logged, so the
+            // ledger only raises that total; a local row is replaced by it.
+            let dashboard = !known.isEmpty || key.tool == .cursor
+            let logged = (ledgerTokens[key] ?? [:]).values.reduce(Int64(0)) { sum($0, $1) }
+            if !dashboard {
+                for (device, tokens) in ledgerTokens[key] ?? [:] { perDevice[device, default: Row()].tokens = tokens }
+            }
             var models: [String: (Int64, Int64)] = [:]
             for row in perDevice.values {
                 for model in row.models {
@@ -438,7 +444,8 @@ public enum SyncViewerPayloads {
                     models[model.name] = (sum(total.0, model.tokens), sum(total.1, model.micros))
                 }
             }
-            let tokens = perDevice.values.reduce(Int64(0)) { sum($0, $1.tokens) }
+            let counted = perDevice.values.reduce(Int64(0)) { sum($0, $1.tokens) }
+            let tokens = dashboard ? max(counted, logged) : counted
             let micros = perDevice.values.reduce(Int64(0)) { sum($0, $1.micros) }
             guard tokens > 0 || micros > 0 else { continue }
             days.append(SyncViewUsageDay(

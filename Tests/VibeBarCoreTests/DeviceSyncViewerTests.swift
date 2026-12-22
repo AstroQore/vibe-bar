@@ -148,6 +148,15 @@ final class DeviceSyncViewerTests: XCTestCase {
         XCTAssertEqual(days.last?.byDevice, [min(mac, server): 900_000])
     }
 
+    func testUsageDaysKeepDashboardTokensTheLedgerDoesNotCover() {
+        let logged = SyncTokenAuthority.record(.init(tool: .grok, day: "2026-12-20", tokens: 100), early: false).payload!
+        let days = SyncViewerPayloads.usageDays([
+            mac: [cost("grok", "2026-12-20", tokens: 1_000, micros: 400_000, account: "gx-one"), logged]
+        ])
+        XCTAssertEqual(days.first?.tokens, 1_000)
+        XCTAssertEqual(days.first?.micros, 400_000)
+    }
+
     func testUsageDaysKeepModelNamesThePublisherAccepts() {
         let name = String(repeating: "m", count: 256)
         var record = cost("codex", "2026-12-20", tokens: 10, micros: 1_000)
