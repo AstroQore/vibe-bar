@@ -288,7 +288,14 @@ public final class QuotaService: ObservableObject {
         lastSuccessByAccount[accountId]?.removingExpiredGrants(at: Date())
     }
 
-    public func localQuotaForSync(_ identity: AccountIdentity) -> DeviceSyncLocalQuota {
+    /// This Mac's reading of an account for device sync. With `settings`,
+    /// it also carries what a viewer needs to draw the account as this Mac's
+    /// card does: the plan badge (`AppSettings.planBadgeLabel`) and the
+    /// refresh state the card's freshness line describes (needs sign-in or
+    /// failed while an error is current, else stale past
+    /// `max(300, 2 × refresh interval)`, else ok). Error text stays here.
+    public func localQuotaForSync(_ identity: AccountIdentity, settings: AppSettings? = nil,
+                                  now: Date = Date()) -> DeviceSyncLocalQuota {
         let snapshot = localCachedQuota(for: identity.id)
         var evidence: [String: DeviceSyncQuotaEvidence] = [:]
         for bucket in snapshot?.buckets ?? [] {
@@ -296,7 +303,19 @@ public final class QuotaService: ObservableObject {
             evidence[bucket.id] = .init(observations: observationsByAccountBucket[key] ?? [],
                                         cycles: historyByAccountBucket[key] ?? [])
         }
-        return .init(identity: identity, snapshot: snapshot, evidence: evidence)
+        guard let settings, let snapshot else { return .init(identity: identity, snapshot: snapshot, evidence: evidence) }
+        let state: SyncQuotaAccountState
+        if let error = lastErrorByAccount[identity.id] {
+            state = error.isCredentialState ? .needsSignIn : .refreshFailed
+        } else {
+            let success = lastUpdatedByAccount[identity.id] ?? snapshot.queriedAt
+            let staleAfter = TimeInterval(settings.quotaStaleAfterSeconds)
+            state = now.timeIntervalSince(success) >= staleAfter ? .stale : .ok
+        }
+        return .init(identity: identity, snapshot: snapshot, evidence: evidence,
+                     planLabel: settings.planBadgeLabel(for: identity.tool, quotaPlan: snapshot.plan,
+                                                        accountPlan: identity.plan),
+                     state: state, lastAttemptAt: lastAttemptedByAccount[identity.id])
     }
 
     public func applyDeviceSyncQuota(_ selection: DeviceSyncQuotaSelection) {

@@ -35,6 +35,11 @@ public actor DeviceSyncQuotaService {
     private var workspace: String?
     private var didLoadPublication = false
     private var publication: SyncQuota.Record?
+    /// The payload last committed, `published_at` left out: what a viewer
+    /// reads apart from the time. A change test that only sees the decoded
+    /// record cannot tell that a record shed its additions to fit, so the
+    /// bytes decide whether a change reaches the Relay.
+    private var publishedShape: SyncJSON?
 
     public init(engine: DeviceSyncEngine) {
         self.engine = engine
@@ -56,6 +61,7 @@ public actor DeviceSyncQuotaService {
         pending = false
         didLoadPublication = false
         publication = nil
+        publishedShape = nil
     }
 
     public func hasPendingPublication() -> Bool { pending || forecastPending }
@@ -130,13 +136,21 @@ public actor DeviceSyncQuotaService {
         return previousSelection
     }
 
-    public func publish(local: [DeviceSyncLocalQuota], enabled: Bool, now: Date = Date()) async throws {
+    /// `presentation` is how this Mac arranges its quota surfaces and
+    /// `sharedPool` which of its accounts it draws as one pool; both travel
+    /// with the record for viewers, and a change to either is a change to
+    /// publish. The pool is published only when every account it names is in
+    /// the record (a member that is not is left out of it).
+    public func publish(local: [DeviceSyncLocalQuota], enabled: Bool, presentation: SyncQuotaPresentation? = nil,
+                        sharedPool: DeviceSyncQuotaSharedPool? = nil, now: Date = Date()) async throws {
         guard !publishing, let group = await group(), let time = SyncQuota.seconds(now), !publishing else { return }
         publishing = true
         defer { publishing = false }
         if !didLoadPublication {
             let rows = try await engine.publishedRecords(collection: SyncQuota.collection)
-            publication = rows.compactMap { SyncQuota.Record($0, now: time) }.first
+            let stored = rows.first { SyncQuota.Record($0, now: time) != nil }
+            publication = stored.flatMap { SyncQuota.Record($0, now: time) }
+            publishedShape = stored.map(Self.shape)
             didLoadPublication = true
         }
         var entries: [SyncQuota.Key: SyncQuota.Entry] = [:]
@@ -152,12 +166,18 @@ public actor DeviceSyncQuotaService {
         var changed = false
         for old in previous {
             guard let new = entries[old.key] else { removed = true; continue }
-            if old == new || old.fetchedAt > new.fetchedAt {
+            // `last_attempt_at` alone is not a change; see `Entry.differs`.
+            if !new.differs(from: old) || old.fetchedAt > new.fetchedAt {
                 entries[old.key] = old
             } else {
                 changed = true
             }
         }
+        var arrangement = enabled ? presentation : nil
+        var pool = enabled ? SyncQuota.sharedPool(sharedPool, local: local, entries: entries,
+                                                  scalar: group.scalar, device: group.local.id) : nil
+        // Only a record that will exist carries the arrangement.
+        if !entries.isEmpty, arrangement != publication?.presentation || pool != publication?.sharedPool { changed = true }
         pending = changed || removed || entries.count > previous.count
         guard pending else { return }
         var deferred = false
@@ -167,20 +187,40 @@ public actor DeviceSyncQuotaService {
             guard removed else { return }
             deferred = changed || entries.keys.contains { key in !previous.contains(where: { $0.key == key }) }
             entries = Dictionary(uniqueKeysWithValues: previous.filter { entries[$0.key] != nil }.map { ($0.key, $0) })
+            arrangement = publication.presentation
+            // The published decision stays while every account it names does.
+            let kept = Set(entries.keys.map { $0.tool.rawValue + "/" + $0.accountHash })
+            pool = publication.sharedPool.flatMap { pool in
+                ([pool.row, pool.percentFrom].compactMap { $0 } + pool.members).allSatisfy { kept.contains($0.accountID) }
+                    ? pool : nil
+            }
         }
         let sorted = entries.values.sorted { ($0.tool.rawValue, $0.accountHash) < ($1.tool.rawValue, $1.accountHash) }
-        let next = SyncQuota.Record(publishedAt: time, entries: sorted)
+        let next = SyncQuota.Record(publishedAt: time, entries: sorted, presentation: arrangement, sharedPool: pool)
         var payload: SyncJSON?
         if !sorted.isEmpty {
             // Product splits are dropped before the record is refused.
             payload = try next.fittedWire()
             try syncRequire(payload != nil, "quota_payload_size")
         }
+        // A record that sheds its additions to fit reads back without them,
+        // so the change test above sees a difference that the bytes do not
+        // carry (after a restart, or while the shed parts move). Nothing a
+        // viewer can read changed: keep the payload that is there.
+        if let payload, !deferred, Self.shape(payload) == publishedShape {
+            // Nothing was committed now: the throttle still counts from the
+            // payload that is there.
+            publication = SyncQuota.Record(publishedAt: publication?.publishedAt ?? time, entries: sorted,
+                                           presentation: arrangement, sharedPool: pool)
+            pending = false
+            return
+        }
         do {
             try await engine.submit(collection: SyncQuota.collection, changes: [
                 .init(identifier: SyncQuota.identifier, payload: payload)
             ])
             publication = sorted.isEmpty ? nil : next
+            publishedShape = payload.map(Self.shape)
             pending = deferred
         } catch {
             // The Relay may have accepted this commit. Reconcile the outbox
@@ -189,6 +229,8 @@ public actor DeviceSyncQuotaService {
             throw error
         }
     }
+
+    private static func shape(_ payload: SyncJSON) -> SyncJSON { payload.setting("published_at", nil) }
 
     private func readForecastPeers(_ members: [SyncDeviceInfo], now: Int64) async throws {
         let heads = try await engine.store.visibleHeads(collection: SyncQuotaForecast.collection)

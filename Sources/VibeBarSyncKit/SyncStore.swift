@@ -630,6 +630,83 @@ public actor SyncStore {
         }
     }
 
+    /// Where a paged read of visible records resumes: the last row's primary
+    /// key within the owner's collection.
+    /// Each owner's visible head of a collection, as stored: it changes in
+    /// the same transaction as the owner's visible records, so two equal
+    /// reads bracket a scan that saw one version of them.
+    package func visibleHeads(collection: String) throws -> [String: Data] {
+        let rows = try db().all("""
+            SELECT owner,visible FROM streams WHERE collection=? AND visible IS NOT NULL
+            """, [.text(collection)])
+        return Dictionary(uniqueKeysWithValues: rows.compactMap { row in
+            guard let owner = row[0].text, let head = row[1].bytes else { return nil }
+            return (owner, head)
+        })
+    }
+
+    package struct VisibleCursor: Sendable, Equatable {
+        package let bucket: Int64
+        package let key: Data
+    }
+
+    package struct VisiblePage: Sendable {
+        /// Payloads whose top-level `kind` is one of the kinds asked for.
+        package let payloads: [SyncJSON]
+        /// The next page's start, or nil when the scan reached the end.
+        package let next: VisibleCursor?
+    }
+
+    /// One page of an owner's visible records of the given top-level kinds,
+    /// in primary-key order, so a reader keeps memory flat however large the
+    /// collection is.
+    ///
+    /// SQLite narrows the scan before any payload is parsed: a row longer
+    /// than `maximumPayloadBytes` is skipped on its length (which SQLite reads
+    /// from the record header, not the body), and a row is parsed only when
+    /// its canonical bytes contain `"kind":"<kind>"` for one of `kinds`. That
+    /// byte test can also match an object nested inside another record, so
+    /// every parsed payload is checked again for its own top-level `kind`;
+    /// the length bound is what keeps such a false match cheap. `limit` caps
+    /// the rows SQLite returns, before that second check, so a page can come
+    /// back short or empty while `next` still points further on.
+    package func visiblePage(owner: String, collection: String, kinds: [String], maximumPayloadBytes: Int,
+                             after: VisibleCursor?, limit: Int, containing: Data? = nil) throws -> VisiblePage {
+        precondition(!kinds.isEmpty && limit > 0, "a paged read names its kinds and a positive page size")
+        var sql = """
+            SELECT bucket,key,payload FROM records
+            WHERE phase=? AND collection=? AND owner=? AND payload IS NOT NULL AND LENGTH(payload)<=?
+            """
+        var values: [Value] = [.int(Phase.visible.rawValue), .text(collection), .text(owner), .int(Int64(maximumPayloadBytes))]
+        sql += " AND (" + kinds.map { _ in "instr(payload, ?)>0" }.joined(separator: " OR ") + ")"
+        values += try kinds.map { kind in
+            var needle = Data("\"kind\":".utf8)
+            needle.append(try SyncJSON.string(kind).encoded())
+            return .bytes(needle)
+        }
+        if let containing {
+            sql += " AND instr(payload, ?)>0"
+            values.append(.bytes(containing))
+        }
+        if let after {
+            sql += " AND (bucket,key)>(?,?)"
+            values += [.int(after.bucket), .bytes(after.key)]
+        }
+        let rows = try db().all(sql + " ORDER BY bucket,key LIMIT ?", values + [.int(Int64(limit))])
+        var payloads: [SyncJSON] = []
+        for row in rows {
+            guard let data = row[2].bytes else { continue }
+            let value = try SyncJSON.parse(data)
+            guard let kind = value["kind"]?.text, kinds.contains(kind) else { continue }
+            payloads.append(value)
+        }
+        let next = rows.count == limit ? rows.last.flatMap { row -> VisibleCursor? in
+            guard let bucket = row[0].int, let key = row[1].bytes else { return nil }
+            return VisibleCursor(bucket: bucket, key: key)
+        } : nil
+        return VisiblePage(payloads: payloads, next: next)
+    }
+
     package func libraryState(_ key: String) throws -> Data? {
         try db().all("SELECT bytes FROM library_state WHERE key=?", [.text(key)]).first?.first?.bytes
     }

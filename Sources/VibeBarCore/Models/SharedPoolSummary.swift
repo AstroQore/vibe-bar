@@ -12,7 +12,7 @@ import Foundation
 public struct SharedPoolSummary: Equatable, Sendable {
     /// The product row's name when an account is on the bundle; a glossary
     /// term in vibe-bar-i18n, never translated.
-    public static let subProviderName = "X Subscription"
+    public static let subProviderName = SyncQuotaSharedPool.xSubscriptionName
 
     /// Which mark a product row wears.
     public enum Member: String, Sendable {

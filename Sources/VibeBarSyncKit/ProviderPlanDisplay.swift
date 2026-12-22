@@ -1,6 +1,7 @@
 import Foundation
 
 /// Presentation only; the account's raw plan remains the identity used by quota learning.
+/// In the kit so a viewer phone formats a synced plan as the Mac does.
 public enum SubscriptionNameFormat: String, Codable, CaseIterable, Identifiable, Sendable {
     case full
     case name

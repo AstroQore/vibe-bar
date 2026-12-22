@@ -438,7 +438,7 @@ struct QuotaGroupCard: View {
             lastSuccessAt: quotaService.lastUpdatedByAccount[accountId],
             lastAttemptAt: quotaService.lastAttemptedByAccount[accountId],
             errorMessage: quotaService.lastErrorByAccount[accountId]?.userFacingMessage,
-            staleAfter: TimeInterval(max(300, settingsStore.settings.refreshIntervalSeconds * 2)),
+            staleAfter: TimeInterval(settingsStore.settings.quotaStaleAfterSeconds),
             errorRequiresAction: quotaService.lastErrorByAccount[accountId]?.isCredentialState ?? false,
             now: now
         )

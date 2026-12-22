@@ -23,4 +23,18 @@ package enum SyncQuotaWire {
               uuid.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)) == nil else { return nil }
         return VisibleSecretRedactor.dropIfSensitive(raw)
     }
+
+    /// A plan badge safe to publish: `safeLabel`, and nothing a custom
+    /// badge could carry that is not a plan name — no path separator (`/`
+    /// or `\`), no `~`-prefixed path, and a single line. A badge that fails
+    /// is not published; the viewer formats the raw plan instead.
+    package static func safePlanLabel(_ raw: String?, limit: Int) -> String? {
+        guard let label = safeLabel(raw, limit: limit), !label.contains("/"), !label.contains("\\"),
+              !label.trimmingCharacters(in: .whitespaces).hasPrefix("~"),
+              !label.unicodeScalars.contains(where: {
+                  CharacterSet.newlines.contains($0)
+                      || [.lineSeparator, .paragraphSeparator].contains($0.properties.generalCategory)
+              }) else { return nil }
+        return label
+    }
 }
