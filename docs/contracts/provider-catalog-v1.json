@@ -1,0 +1,1256 @@
+{
+  "companies" : [
+    {
+      "id" : "openai",
+      "markID" : "chatgpt",
+      "name" : "OpenAI",
+      "representativeTool" : "codex",
+      "tier" : "core"
+    },
+    {
+      "id" : "anthropic",
+      "markID" : "anthropic",
+      "name" : "Anthropic",
+      "representativeTool" : "claude",
+      "tier" : "core"
+    },
+    {
+      "id" : "google-ai",
+      "markID" : "google-ai",
+      "name" : "Google AI",
+      "representativeTool" : "gemini",
+      "tier" : "core"
+    },
+    {
+      "id" : "spacexai",
+      "markID" : "spacexai",
+      "name" : "SpaceXAI",
+      "representativeTool" : "grok",
+      "tier" : "core"
+    },
+    {
+      "id" : "meta-ai",
+      "markID" : "meta-ai",
+      "name" : "Meta AI",
+      "representativeTool" : "muse",
+      "tier" : "core"
+    },
+    {
+      "id" : "cognition",
+      "markID" : "cognition",
+      "name" : "Cognition",
+      "representativeTool" : "devin",
+      "tier" : "core"
+    },
+    {
+      "id" : "mistral-ai",
+      "markID" : "mistral-ai",
+      "name" : "Mistral AI",
+      "representativeTool" : "mistralVibe",
+      "tier" : "core"
+    },
+    {
+      "id" : "alibaba",
+      "name" : "Alibaba",
+      "tier" : "misc"
+    },
+    {
+      "id" : "github",
+      "name" : "GitHub",
+      "tier" : "misc"
+    },
+    {
+      "id" : "zhipu",
+      "name" : "Zhipu",
+      "tier" : "misc"
+    },
+    {
+      "id" : "minimax",
+      "name" : "MiniMax",
+      "tier" : "misc"
+    },
+    {
+      "id" : "moonshot",
+      "name" : "Moonshot",
+      "tier" : "misc"
+    },
+    {
+      "id" : "xiaomi",
+      "name" : "Xiaomi",
+      "tier" : "misc"
+    },
+    {
+      "id" : "iflytek",
+      "name" : "iFlytek",
+      "tier" : "misc"
+    },
+    {
+      "id" : "tencent",
+      "name" : "Tencent",
+      "tier" : "misc"
+    },
+    {
+      "id" : "bytedance",
+      "name" : "ByteDance",
+      "tier" : "misc"
+    },
+    {
+      "id" : "baidu",
+      "name" : "Baidu",
+      "tier" : "misc"
+    },
+    {
+      "id" : "opencode",
+      "name" : "OpenCode",
+      "tier" : "misc"
+    },
+    {
+      "id" : "vercel",
+      "name" : "Vercel",
+      "tier" : "misc"
+    },
+    {
+      "id" : "kilo",
+      "name" : "Kilo",
+      "tier" : "misc"
+    },
+    {
+      "id" : "kiro",
+      "name" : "Kiro",
+      "tier" : "misc"
+    },
+    {
+      "id" : "ollama",
+      "name" : "Ollama",
+      "tier" : "misc"
+    },
+    {
+      "id" : "openrouter",
+      "name" : "OpenRouter",
+      "tier" : "misc"
+    },
+    {
+      "id" : "warp",
+      "name" : "Warp",
+      "tier" : "misc"
+    },
+    {
+      "id" : "deepseek",
+      "name" : "DeepSeek",
+      "tier" : "usageOnly"
+    }
+  ],
+  "harnesses" : [
+    {
+      "id" : "codex",
+      "ledgerClassification" : {
+        "subProviderID" : "chatgpt-agentic",
+        "tool" : "codex"
+      },
+      "ledgerDefault" : true,
+      "makerID" : "openai",
+      "markID" : "codex",
+      "name" : "Codex"
+    },
+    {
+      "id" : "chatgptWork",
+      "ledgerClassification" : {
+        "subProviderID" : "chatgpt-agentic",
+        "tool" : "codex"
+      },
+      "ledgerDefault" : false,
+      "makerID" : "openai",
+      "markID" : "chatgpt",
+      "name" : "ChatGPT Work"
+    },
+    {
+      "id" : "claudeCode",
+      "ledgerClassification" : {
+        "subProviderID" : "claude",
+        "tool" : "claude"
+      },
+      "ledgerDefault" : true,
+      "makerID" : "anthropic",
+      "markID" : "claude",
+      "name" : "Claude Code"
+    },
+    {
+      "id" : "claudeCowork",
+      "ledgerClassification" : {
+        "subProviderID" : "claude",
+        "tool" : "claude"
+      },
+      "ledgerDefault" : false,
+      "makerID" : "anthropic",
+      "markID" : "claude",
+      "name" : "Claude Cowork"
+    },
+    {
+      "id" : "geminiCLI",
+      "ledgerClassification" : {
+        "subProviderID" : "gemini-web",
+        "tool" : "gemini"
+      },
+      "ledgerDefault" : true,
+      "makerID" : "google-ai",
+      "markID" : "gemini",
+      "name" : "Gemini CLI"
+    },
+    {
+      "id" : "antigravity",
+      "ledgerClassification" : {
+        "subProviderID" : "antigravity",
+        "tool" : "antigravity"
+      },
+      "ledgerDefault" : true,
+      "makerID" : "google-ai",
+      "markID" : "antigravity",
+      "name" : "AntiGravity"
+    },
+    {
+      "id" : "grokBuild",
+      "ledgerClassification" : {
+        "subProviderID" : "grok",
+        "tool" : "grok"
+      },
+      "ledgerDefault" : true,
+      "makerID" : "spacexai",
+      "markID" : "grok",
+      "name" : "Grok Build"
+    },
+    {
+      "id" : "cursor",
+      "ledgerClassification" : {
+        "subProviderID" : "cursor",
+        "tool" : "cursor"
+      },
+      "ledgerDefault" : true,
+      "makerID" : "spacexai",
+      "markID" : "cursor",
+      "name" : "Cursor"
+    },
+    {
+      "id" : "grokBot",
+      "ledgerClassification" : {
+        "subProviderID" : "grok-bot",
+        "tool" : "cursor"
+      },
+      "ledgerDefault" : false,
+      "makerID" : "spacexai",
+      "markID" : "grok-bot",
+      "name" : "Grok Bot"
+    },
+    {
+      "id" : "museCode",
+      "ledgerClassification" : {
+        "subProviderID" : "muse-code",
+        "tool" : "muse"
+      },
+      "ledgerDefault" : true,
+      "makerID" : "meta-ai",
+      "markID" : "muse",
+      "name" : "Muse Code"
+    },
+    {
+      "id" : "museAgent",
+      "ledgerClassification" : {
+        "subProviderID" : "muse-agent",
+        "tool" : "museAgent"
+      },
+      "ledgerDefault" : true,
+      "makerID" : "meta-ai",
+      "markID" : "muse-agent",
+      "name" : "Muse"
+    },
+    {
+      "id" : "devin",
+      "ledgerClassification" : {
+        "subProviderID" : "devin",
+        "tool" : "devin"
+      },
+      "ledgerDefault" : true,
+      "makerID" : "cognition",
+      "markID" : "devin",
+      "name" : "Devin"
+    },
+    {
+      "id" : "mistralVibe",
+      "ledgerClassification" : {
+        "subProviderID" : "mistral-vibe",
+        "tool" : "mistralVibe"
+      },
+      "ledgerDefault" : true,
+      "makerID" : "mistral-ai",
+      "markID" : "mistral-vibe",
+      "name" : "Mistral Vibe"
+    },
+    {
+      "id" : "deepSeekHarness",
+      "ledgerClassification" : {
+        "tool" : "noQuotaHarness"
+      },
+      "ledgerDefault" : false,
+      "makerID" : "deepseek",
+      "name" : "DeepSeek Harness"
+    },
+    {
+      "id" : "openCode",
+      "ledgerClassification" : {
+        "tool" : "noQuotaHarness"
+      },
+      "ledgerDefault" : false,
+      "makerID" : "opencode",
+      "markID" : "opencode-go",
+      "name" : "OpenCode"
+    },
+    {
+      "id" : "workBuddy",
+      "ledgerClassification" : {
+        "tool" : "noQuotaHarness"
+      },
+      "ledgerDefault" : false,
+      "makerID" : "tencent",
+      "name" : "WorkBuddy"
+    },
+    {
+      "id" : "codeBuddy",
+      "ledgerClassification" : {
+        "tool" : "noQuotaHarness"
+      },
+      "ledgerDefault" : false,
+      "makerID" : "tencent",
+      "name" : "CodeBuddy Code"
+    }
+  ],
+  "markAssets" : [
+    {
+      "file" : "ProviderIcon-alibaba.svg",
+      "sha256" : "e52a73b0ba75225967c559f8be1315ede1bd6ef6a80287525f7f6a365735cd79"
+    },
+    {
+      "file" : "ProviderIcon-anthropic.svg",
+      "sha256" : "051b079166be3548e4cfae3f3e5ec7c05ec07a8e8974a8450aa09944757b92b1"
+    },
+    {
+      "file" : "ProviderIcon-antigravity.svg",
+      "sha256" : "eafc2d1d432b369c34c98e1bb0cd36f0bc58872a64ef4ef814860f3dccef5f71"
+    },
+    {
+      "file" : "ProviderIcon-baiduQianfan.svg",
+      "sha256" : "abbcc5bb99c2ac793b9cb7619bbf0974990d8a0483697105a2c3c661b40f9a63"
+    },
+    {
+      "file" : "ProviderIcon-claude.svg",
+      "sha256" : "497a88a780831512317b6dd061285e2ec2608abf09a94a5f24ee9019a4d3ef8b"
+    },
+    {
+      "file" : "ProviderIcon-codex-session.svg",
+      "sha256" : "a6ba764c8bbd10894eff2b57f967e230a310bcbdbe664ea51eb539bffbaaedb8"
+    },
+    {
+      "file" : "ProviderIcon-codex.svg",
+      "sha256" : "5c999792f6d26c9d14a197aa6e6c20f5af3def433473f7b66bd0d8c8a41cd8cf"
+    },
+    {
+      "file" : "ProviderIcon-cognition.svg",
+      "sha256" : "d7b57dd10617fe1ebdd3904d75d00b817c0ebd7f951c9bb7c474157599e7a43a"
+    },
+    {
+      "file" : "ProviderIcon-copilot.svg",
+      "sha256" : "945934ed46f6fb1f8b3fdef5465264051068664c477004195a56a89d03c1d994"
+    },
+    {
+      "file" : "ProviderIcon-cursor.svg",
+      "sha256" : "01bac27782652bb9f607f35fac6359e639d6ade0f1a1a0b34d530a367e23ecd3"
+    },
+    {
+      "file" : "ProviderIcon-devin.svg",
+      "sha256" : "10876f843095be1240d313e9f032156791932f1354bb4c2b3b560ba679d41006"
+    },
+    {
+      "file" : "ProviderIcon-gemini.svg",
+      "sha256" : "c67e54c663041fdebf0ce2f3ff9a8e76e1928cabaee74f7936450a01c1a40aa5"
+    },
+    {
+      "file" : "ProviderIcon-googleai.svg",
+      "sha256" : "6222ae5f66153b55761554f91a89e05fccee777a64d53b0e0f449f4301638365"
+    },
+    {
+      "file" : "ProviderIcon-grok.svg",
+      "sha256" : "41edb24e0b3a31268c6374bad1984e830ead62856e7859b83aa47059a221562f"
+    },
+    {
+      "file" : "ProviderIcon-grokbot.svg",
+      "sha256" : "a073c053e25bc505f7aa09c4226aad815f1287a570f96e70aeaf43f45cb3ae8b"
+    },
+    {
+      "file" : "ProviderIcon-iflytek.svg",
+      "sha256" : "a114e905a20d34162c534685ebb8b9de12cbe314cb25c82a28408e5ceec55a5b"
+    },
+    {
+      "file" : "ProviderIcon-kilo.svg",
+      "sha256" : "52578058aa5da6f2783981162f36a3bd8bbd9b128e2778332ea63e1aac2284f2"
+    },
+    {
+      "file" : "ProviderIcon-kimi.svg",
+      "sha256" : "e9b60edf4d7fc7d15d43c5f9251a9f1c931a3d738f62b2f348833e0d769a1cc6"
+    },
+    {
+      "file" : "ProviderIcon-kiro.svg",
+      "sha256" : "573b22d098743f669364c82180432a82714588b6d25a6686869f2db99fd6e2e5"
+    },
+    {
+      "file" : "ProviderIcon-metaai.svg",
+      "sha256" : "017968dd7b64c7765900052f3261f027360d43f6f86e32cce8f2fa1be1716a57"
+    },
+    {
+      "file" : "ProviderIcon-mimo.svg",
+      "sha256" : "e1cf3c5ae7b3cb20770ee8c6a57225f63b94d2fb5b4fe0b55e727cdceabca3a5"
+    },
+    {
+      "file" : "ProviderIcon-minimax.svg",
+      "sha256" : "07b86f4995e398083daf28d80fd1ddf68b291461e64fb818459e8fa8ee6456a5"
+    },
+    {
+      "file" : "ProviderIcon-mistral-vibe.svg",
+      "sha256" : "45b6ac7e21de2502e581648d1b956f1b4cecd7d254ffeb77eadc40e267340840"
+    },
+    {
+      "file" : "ProviderIcon-mistral.svg",
+      "sha256" : "1c5d6814c05b7307b42b51bdc47b4cf2a3ba8f2972c021ac92463441cbdc043b"
+    },
+    {
+      "file" : "ProviderIcon-muse.svg",
+      "sha256" : "f2b0aea3babe30427c9a44b474b77392ace00f66c040ded104e6ec2c3f210dfc"
+    },
+    {
+      "file" : "ProviderIcon-museagent.svg",
+      "sha256" : "ec34d7dcf5504a81b810672f8838f34008b67507775f0da06ef4f2e17750de72"
+    },
+    {
+      "file" : "ProviderIcon-ollama.svg",
+      "sha256" : "49d74a903070a8fd526a7d3d8ef27fcce7827183b63ab5e03a5d32b9baf8acd2"
+    },
+    {
+      "file" : "ProviderIcon-opencodego.svg",
+      "sha256" : "6c1688e66e63a0415f43f150b6f329074095f76e875cd708878447220606532a"
+    },
+    {
+      "file" : "ProviderIcon-openrouter.svg",
+      "sha256" : "8b65de7e42abd33acbaa4b5016ea7f2383cb5f7cdbbbc059f993a838c18a25e1"
+    },
+    {
+      "file" : "ProviderIcon-spacexai.svg",
+      "sha256" : "c81ad512b9ab681462f1a07d59afea257d5149e71dda3d3754b0e5574475d02c"
+    },
+    {
+      "file" : "ProviderIcon-tencentHunyuan.svg",
+      "sha256" : "c143b405c1b9a2425c803f18ed7ed896fbdd956b14fbdf40a38e28a6d3c2d98b"
+    },
+    {
+      "file" : "ProviderIcon-vercel.svg",
+      "sha256" : "5c158d5673e01e5a0922b375ebc7231d962141293fc1b619a9f0131213b1a452"
+    },
+    {
+      "file" : "ProviderIcon-volcengine.svg",
+      "sha256" : "1f18521c5f3cc24973d0664e739be5f9cac57a623e014ab113d54cecfa811e9c"
+    },
+    {
+      "file" : "ProviderIcon-warp.svg",
+      "sha256" : "fd62dfca5b87dc61cf5c3168096f7becea935730b31c26ed7c37864e077bd0a1"
+    },
+    {
+      "file" : "ProviderIcon-xsubscription.svg",
+      "sha256" : "20648106ab3cca028833cdcd5b08af89f6e6101d2de93942027db3839e52acbf"
+    },
+    {
+      "file" : "ProviderIcon-zai.svg",
+      "sha256" : "586f658fe329a52e5f25e5f9b63e506721b96c2ed64cc5deb0b5087f27780598"
+    }
+  ],
+  "marks" : [
+    {
+      "id" : "chatgpt",
+      "resourceName" : "ProviderIcon-codex"
+    },
+    {
+      "id" : "codex",
+      "resourceName" : "ProviderIcon-codex-session"
+    },
+    {
+      "id" : "claude",
+      "resourceName" : "ProviderIcon-claude"
+    },
+    {
+      "id" : "anthropic",
+      "resourceName" : "ProviderIcon-anthropic"
+    },
+    {
+      "id" : "alibaba",
+      "resourceName" : "ProviderIcon-alibaba"
+    },
+    {
+      "id" : "gemini",
+      "resourceName" : "ProviderIcon-gemini"
+    },
+    {
+      "id" : "google-ai",
+      "resourceName" : "ProviderIcon-googleai"
+    },
+    {
+      "id" : "antigravity",
+      "resourceName" : "ProviderIcon-antigravity"
+    },
+    {
+      "id" : "grok",
+      "resourceName" : "ProviderIcon-grok"
+    },
+    {
+      "id" : "spacexai",
+      "resourceName" : "ProviderIcon-spacexai"
+    },
+    {
+      "id" : "grok-bot",
+      "resourceName" : "ProviderIcon-grokbot"
+    },
+    {
+      "id" : "x-subscription",
+      "resourceName" : "ProviderIcon-xsubscription"
+    },
+    {
+      "id" : "copilot",
+      "resourceName" : "ProviderIcon-copilot"
+    },
+    {
+      "id" : "zai",
+      "resourceName" : "ProviderIcon-zai"
+    },
+    {
+      "id" : "minimax",
+      "resourceName" : "ProviderIcon-minimax"
+    },
+    {
+      "id" : "kimi",
+      "resourceName" : "ProviderIcon-kimi"
+    },
+    {
+      "id" : "cursor",
+      "resourceName" : "ProviderIcon-cursor"
+    },
+    {
+      "id" : "muse",
+      "resourceName" : "ProviderIcon-muse"
+    },
+    {
+      "id" : "muse-agent",
+      "resourceName" : "ProviderIcon-museagent"
+    },
+    {
+      "id" : "meta-ai",
+      "resourceName" : "ProviderIcon-metaai"
+    },
+    {
+      "id" : "devin",
+      "resourceName" : "ProviderIcon-devin"
+    },
+    {
+      "id" : "cognition",
+      "resourceName" : "ProviderIcon-cognition"
+    },
+    {
+      "id" : "mistral-vibe",
+      "resourceName" : "ProviderIcon-mistral-vibe"
+    },
+    {
+      "id" : "mistral-ai",
+      "resourceName" : "ProviderIcon-mistral"
+    },
+    {
+      "id" : "mimo",
+      "resourceName" : "ProviderIcon-mimo"
+    },
+    {
+      "id" : "iflytek",
+      "resourceName" : "ProviderIcon-iflytek"
+    },
+    {
+      "id" : "tencent-hunyuan",
+      "resourceName" : "ProviderIcon-tencentHunyuan"
+    },
+    {
+      "id" : "volcengine",
+      "resourceName" : "ProviderIcon-volcengine"
+    },
+    {
+      "id" : "baidu-qianfan",
+      "resourceName" : "ProviderIcon-baiduQianfan"
+    },
+    {
+      "id" : "opencode-go",
+      "resourceName" : "ProviderIcon-opencodego"
+    },
+    {
+      "id" : "vercel",
+      "resourceName" : "ProviderIcon-vercel"
+    },
+    {
+      "id" : "kilo",
+      "resourceName" : "ProviderIcon-kilo"
+    },
+    {
+      "id" : "kiro",
+      "resourceName" : "ProviderIcon-kiro"
+    },
+    {
+      "id" : "ollama",
+      "resourceName" : "ProviderIcon-ollama"
+    },
+    {
+      "id" : "openrouter",
+      "resourceName" : "ProviderIcon-openrouter"
+    },
+    {
+      "id" : "warp",
+      "resourceName" : "ProviderIcon-warp"
+    }
+  ],
+  "note" : "Vibe Bar's provider catalogue: companies, products, SubProviders (quota axis), harnesses (usage axis), price families, shared-pool definitions and brand marks, rendered from ProviderCatalog (VibeBarSyncKit) by ProviderCatalogContractTests. Every list is in catalogue order. Only confirmed facts appear; an absent optional field means the catalogue states no fact, and docs/provider-catalog.md says whether that is unknown, not applicable or conflicting. Identifiers: `tool` is a ToolType raw value and bucket ids are the adapters' own (storage and sync contracts, as they are); harness ids are the session library's Harness raw values and price-family ids PricingProviderFamily raw values, verbatim; every other id is lowercase ASCII with hyphens, chosen once, never derived from a display name, never encoding its parent, never renamed or reused. A quota reading (tool, bucket) resolves to the SubProvider whose `only` selector names the bucket, else to the tool's single whole-tool source (`all` / `allExcept`); a null bucket resolves to the whole-tool source. `ledgerClassification` is where the ledger files a harness's usage rows (one tool per row), not proof of what a request was billed to; one usage event is never counted against more than one SubProvider. Price families say which table a model id falls under, not who built the model. A pool here is a name and a mark only: which accounts form it is decided at runtime by the publishing Mac. Marks are named, not drawn: `resourceName` is the asset name without extension, and markAssets lists the SHA-256 of each file under Resources/ProviderIcons so a client can tell whether its copy matches.",
+  "pools" : [
+    {
+      "id" : "x-subscription",
+      "markID" : "x-subscription",
+      "name" : "X Subscription"
+    }
+  ],
+  "priceFamilies" : [
+    {
+      "id" : "codex",
+      "modelIDPrefixes" : [
+        "gpt",
+        "o3",
+        "o4",
+        "codex"
+      ],
+      "pricesTool" : "codex",
+      "providerAliases" : [
+        "openai"
+      ]
+    },
+    {
+      "id" : "claude",
+      "modelIDPrefixes" : [
+        "claude"
+      ],
+      "pricesTool" : "claude",
+      "providerAliases" : [
+        "anthropic",
+        "claude"
+      ]
+    },
+    {
+      "id" : "gemini",
+      "modelIDPrefixes" : [
+        "gemini"
+      ],
+      "pricesTool" : "gemini",
+      "providerAliases" : [
+        "google",
+        "gemini",
+        "google-vertex",
+        "vertex",
+        "vertexai",
+        "google-ai-studio"
+      ]
+    },
+    {
+      "id" : "antigravity",
+      "modelIDPrefixes" : [
+
+      ],
+      "pricesTool" : "antigravity",
+      "providerAliases" : [
+
+      ]
+    },
+    {
+      "id" : "grok",
+      "modelIDPrefixes" : [
+        "grok"
+      ],
+      "pricesTool" : "grok",
+      "providerAliases" : [
+        "xai",
+        "x-ai",
+        "grok"
+      ]
+    },
+    {
+      "id" : "muse",
+      "modelIDPrefixes" : [
+
+      ],
+      "pricesTool" : "muse",
+      "providerAliases" : [
+        "meta",
+        "meta-llama"
+      ]
+    },
+    {
+      "id" : "mistral",
+      "modelIDPrefixes" : [
+        "mistral",
+        "devstral",
+        "codestral",
+        "magistral",
+        "ministral"
+      ],
+      "pricesTool" : "mistralVibe",
+      "providerAliases" : [
+        "mistral",
+        "mistralai"
+      ]
+    },
+    {
+      "id" : "cognition",
+      "modelIDPrefixes" : [
+
+      ],
+      "pricesTool" : "devin",
+      "providerAliases" : [
+
+      ]
+    }
+  ],
+  "products" : [
+    {
+      "companyID" : "openai",
+      "id" : "chatgpt",
+      "markID" : "chatgpt",
+      "name" : "ChatGPT"
+    }
+  ],
+  "schema" : "provider-catalog-v1",
+  "schemaVersion" : "1.0.0",
+  "subProviders" : [
+    {
+      "companyID" : "openai",
+      "id" : "chatgpt-agentic",
+      "markID" : "chatgpt",
+      "name" : "ChatGPT Agentic",
+      "productID" : "chatgpt",
+      "quotaSources" : [
+        {
+          "buckets" : {
+            "kind" : "all"
+          },
+          "grouping" : "grouped",
+          "tool" : "codex",
+          "toolName" : "Codex"
+        }
+      ]
+    },
+    {
+      "companyID" : "openai",
+      "id" : "chatgpt-chat",
+      "markID" : "chatgpt",
+      "name" : "ChatGPT Chat",
+      "productID" : "chatgpt",
+      "quotaSources" : [
+        {
+          "buckets" : {
+            "kind" : "all"
+          },
+          "grouping" : "grouped",
+          "tool" : "chatgptChat",
+          "toolName" : "ChatGPT Chat"
+        }
+      ]
+    },
+    {
+      "companyID" : "anthropic",
+      "id" : "claude",
+      "markID" : "claude",
+      "name" : "Claude",
+      "quotaSources" : [
+        {
+          "buckets" : {
+            "kind" : "all"
+          },
+          "grouping" : "grouped",
+          "tool" : "claude",
+          "toolName" : "Claude Code"
+        }
+      ]
+    },
+    {
+      "companyID" : "alibaba",
+      "id" : "bailian",
+      "markID" : "alibaba",
+      "name" : "Bailian",
+      "quotaSources" : [
+        {
+          "buckets" : {
+            "kind" : "all"
+          },
+          "grouping" : "grouped",
+          "tool" : "alibaba",
+          "toolName" : "Coding Plan"
+        },
+        {
+          "buckets" : {
+            "kind" : "all"
+          },
+          "grouping" : "grouped",
+          "tool" : "alibabaTokenPlan",
+          "toolName" : "Token Plan"
+        }
+      ]
+    },
+    {
+      "companyID" : "google-ai",
+      "id" : "gemini-web",
+      "markID" : "gemini",
+      "name" : "Gemini Web",
+      "quotaSources" : [
+        {
+          "buckets" : {
+            "kind" : "all"
+          },
+          "grouping" : "grouped",
+          "tool" : "gemini",
+          "toolName" : "Gemini Web"
+        }
+      ]
+    },
+    {
+      "companyID" : "google-ai",
+      "id" : "antigravity",
+      "markID" : "antigravity",
+      "name" : "AntiGravity",
+      "quotaSources" : [
+        {
+          "buckets" : {
+            "kind" : "all"
+          },
+          "grouping" : "grouped",
+          "tool" : "antigravity",
+          "toolName" : "AntiGravity"
+        }
+      ]
+    },
+    {
+      "companyID" : "spacexai",
+      "id" : "grok",
+      "markID" : "grok",
+      "name" : "Grok",
+      "quotaSources" : [
+        {
+          "buckets" : {
+            "kind" : "all"
+          },
+          "grouping" : "grouped",
+          "tool" : "grok",
+          "toolName" : "Grok"
+        }
+      ]
+    },
+    {
+      "companyID" : "github",
+      "id" : "copilot",
+      "markID" : "copilot",
+      "name" : "Copilot",
+      "quotaSources" : [
+        {
+          "buckets" : {
+            "kind" : "all"
+          },
+          "grouping" : "grouped",
+          "tool" : "copilot",
+          "toolName" : "GitHub Copilot"
+        }
+      ]
+    },
+    {
+      "companyID" : "zhipu",
+      "id" : "glm",
+      "markID" : "zai",
+      "name" : "GLM",
+      "quotaSources" : [
+        {
+          "buckets" : {
+            "kind" : "all"
+          },
+          "grouping" : "grouped",
+          "tool" : "zai",
+          "toolName" : "GLM Coding Plan"
+        }
+      ]
+    },
+    {
+      "companyID" : "minimax",
+      "id" : "minimax",
+      "markID" : "minimax",
+      "name" : "MiniMax",
+      "quotaSources" : [
+        {
+          "buckets" : {
+            "kind" : "all"
+          },
+          "grouping" : "grouped",
+          "tool" : "minimax",
+          "toolName" : "MiniMax Token Plan"
+        }
+      ]
+    },
+    {
+      "companyID" : "moonshot",
+      "id" : "kimi",
+      "markID" : "kimi",
+      "name" : "Kimi",
+      "quotaSources" : [
+        {
+          "buckets" : {
+            "kind" : "all"
+          },
+          "grouping" : "grouped",
+          "tool" : "kimi",
+          "toolName" : "Kimi Coding Plan"
+        }
+      ]
+    },
+    {
+      "companyID" : "spacexai",
+      "id" : "cursor",
+      "markID" : "cursor",
+      "name" : "Cursor",
+      "quotaSources" : [
+        {
+          "buckets" : {
+            "ids" : [
+              "grok_bot_weekly"
+            ],
+            "kind" : "allExcept"
+          },
+          "grouping" : "grouped",
+          "tool" : "cursor",
+          "toolName" : "Cursor"
+        }
+      ]
+    },
+    {
+      "companyID" : "spacexai",
+      "id" : "grok-bot",
+      "markID" : "grok-bot",
+      "name" : "Grok Bot",
+      "quotaSources" : [
+        {
+          "buckets" : {
+            "ids" : [
+              "grok_bot_weekly"
+            ],
+            "kind" : "only"
+          },
+          "grouping" : "ungrouped",
+          "tool" : "cursor"
+        }
+      ]
+    },
+    {
+      "companyID" : "meta-ai",
+      "id" : "muse-code",
+      "markID" : "muse",
+      "name" : "Muse Code",
+      "quotaSources" : [
+        {
+          "buckets" : {
+            "kind" : "all"
+          },
+          "grouping" : "grouped",
+          "tool" : "muse",
+          "toolName" : "Muse Code"
+        }
+      ]
+    },
+    {
+      "companyID" : "meta-ai",
+      "id" : "muse-agent",
+      "markID" : "muse-agent",
+      "name" : "Muse",
+      "quotaSources" : [
+        {
+          "buckets" : {
+            "kind" : "all"
+          },
+          "grouping" : "grouped",
+          "tool" : "museAgent",
+          "toolName" : "Muse"
+        }
+      ]
+    },
+    {
+      "companyID" : "cognition",
+      "id" : "devin",
+      "markID" : "devin",
+      "name" : "Devin",
+      "quotaSources" : [
+        {
+          "buckets" : {
+            "kind" : "all"
+          },
+          "grouping" : "grouped",
+          "tool" : "devin",
+          "toolName" : "Devin"
+        }
+      ]
+    },
+    {
+      "companyID" : "mistral-ai",
+      "id" : "mistral-vibe",
+      "markID" : "mistral-vibe",
+      "name" : "Mistral Vibe",
+      "quotaSources" : [
+        {
+          "buckets" : {
+            "kind" : "all"
+          },
+          "grouping" : "grouped",
+          "tool" : "mistralVibe",
+          "toolName" : "Mistral Vibe"
+        }
+      ]
+    },
+    {
+      "companyID" : "xiaomi",
+      "id" : "mimo",
+      "markID" : "mimo",
+      "name" : "MiMo",
+      "quotaSources" : [
+        {
+          "buckets" : {
+            "kind" : "all"
+          },
+          "grouping" : "grouped",
+          "tool" : "mimo",
+          "toolName" : "MiMo Token Plan"
+        }
+      ]
+    },
+    {
+      "companyID" : "iflytek",
+      "id" : "spark",
+      "markID" : "iflytek",
+      "name" : "Spark",
+      "quotaSources" : [
+        {
+          "buckets" : {
+            "kind" : "all"
+          },
+          "grouping" : "grouped",
+          "tool" : "iflytek",
+          "toolName" : "Spark Coding Plan"
+        }
+      ]
+    },
+    {
+      "companyID" : "tencent",
+      "id" : "hunyuan",
+      "markID" : "tencent-hunyuan",
+      "name" : "Hunyuan",
+      "quotaSources" : [
+        {
+          "buckets" : {
+            "kind" : "all"
+          },
+          "grouping" : "grouped",
+          "tool" : "tencentHunyuan",
+          "toolName" : "Hunyuan Coding Plan"
+        },
+        {
+          "buckets" : {
+            "kind" : "all"
+          },
+          "grouping" : "grouped",
+          "tool" : "tencentTokenPlan",
+          "toolName" : "Hunyuan Token Plan"
+        }
+      ]
+    },
+    {
+      "companyID" : "bytedance",
+      "id" : "doubao",
+      "markID" : "volcengine",
+      "name" : "Doubao",
+      "quotaSources" : [
+        {
+          "buckets" : {
+            "kind" : "all"
+          },
+          "grouping" : "grouped",
+          "tool" : "volcengine",
+          "toolName" : "Doubao Coding Plan"
+        },
+        {
+          "buckets" : {
+            "kind" : "all"
+          },
+          "grouping" : "grouped",
+          "tool" : "volcengineAgentPlan",
+          "toolName" : "Doubao Agent Plan"
+        }
+      ]
+    },
+    {
+      "companyID" : "baidu",
+      "id" : "qianfan",
+      "markID" : "baidu-qianfan",
+      "name" : "Qianfan",
+      "quotaSources" : [
+        {
+          "buckets" : {
+            "kind" : "all"
+          },
+          "grouping" : "grouped",
+          "tool" : "baiduQianfan",
+          "toolName" : "Qianfan Coding Plan"
+        }
+      ]
+    },
+    {
+      "companyID" : "opencode",
+      "id" : "opencode-go",
+      "markID" : "opencode-go",
+      "name" : "OpenCode Go",
+      "quotaSources" : [
+        {
+          "buckets" : {
+            "kind" : "all"
+          },
+          "grouping" : "grouped",
+          "tool" : "openCodeGo",
+          "toolName" : "OpenCode Go"
+        }
+      ]
+    },
+    {
+      "companyID" : "vercel",
+      "id" : "token-pass",
+      "markID" : "vercel",
+      "name" : "Token Pass",
+      "quotaSources" : [
+        {
+          "buckets" : {
+            "kind" : "all"
+          },
+          "grouping" : "grouped",
+          "tool" : "vercelTokenPass",
+          "toolName" : "Vercel Token Pass"
+        }
+      ]
+    },
+    {
+      "companyID" : "kilo",
+      "id" : "kilo",
+      "markID" : "kilo",
+      "name" : "Kilo",
+      "quotaSources" : [
+        {
+          "buckets" : {
+            "kind" : "all"
+          },
+          "grouping" : "grouped",
+          "tool" : "kilo",
+          "toolName" : "Kilo"
+        }
+      ]
+    },
+    {
+      "companyID" : "kiro",
+      "id" : "kiro",
+      "markID" : "kiro",
+      "name" : "Kiro",
+      "quotaSources" : [
+        {
+          "buckets" : {
+            "kind" : "all"
+          },
+          "grouping" : "grouped",
+          "tool" : "kiro",
+          "toolName" : "Kiro"
+        }
+      ]
+    },
+    {
+      "companyID" : "ollama",
+      "id" : "ollama",
+      "markID" : "ollama",
+      "name" : "Ollama",
+      "quotaSources" : [
+        {
+          "buckets" : {
+            "kind" : "all"
+          },
+          "grouping" : "grouped",
+          "tool" : "ollama",
+          "toolName" : "Ollama"
+        }
+      ]
+    },
+    {
+      "companyID" : "openrouter",
+      "id" : "openrouter",
+      "markID" : "openrouter",
+      "name" : "OpenRouter",
+      "quotaSources" : [
+        {
+          "buckets" : {
+            "kind" : "all"
+          },
+          "grouping" : "grouped",
+          "tool" : "openRouter",
+          "toolName" : "OpenRouter"
+        }
+      ]
+    },
+    {
+      "companyID" : "warp",
+      "id" : "warp",
+      "markID" : "warp",
+      "name" : "Warp",
+      "quotaSources" : [
+        {
+          "buckets" : {
+            "kind" : "all"
+          },
+          "grouping" : "grouped",
+          "tool" : "warp",
+          "toolName" : "Warp"
+        }
+      ]
+    }
+  ],
+  "unpricedModelProviders" : [
+    "deepseek",
+    "minimax",
+    "moonshot",
+    "moonshotai",
+    "kimi",
+    "zhipu",
+    "zhipuai",
+    "zai",
+    "z-ai",
+    "qwen",
+    "alibaba",
+    "dashscope",
+    "bailian",
+    "xiaomi",
+    "mimo",
+    "tencent",
+    "hunyuan",
+    "volcengine",
+    "doubao",
+    "bytedance",
+    "baidu",
+    "qianfan",
+    "iflytek"
+  ]
+}

@@ -93,13 +93,23 @@ public enum MCPResourceCatalog {
         lines.append("")
         lines.append("## Usage / cost axis")
         lines.append("")
-        lines.append("| Harness | L1 company | harness key | Local evidence |")
-        lines.append("| --- | --- | --- | --- |")
+        lines.append("| Harness | L1 company | Ledger classification (L2 SubProvider) | harness key | Local evidence |")
+        lines.append("| --- | --- | --- | --- | --- |")
         for harness in Harness.allCases {
+            // A cross-reference from `ProviderCatalog`, not a list member: the
+            // row is still a harness. It names where the ledger files the
+            // harness's rows, not what a request was billed to.
+            let ledger = ProviderCatalog.harness(for: harness)?.ledgerSubProvider?.name
+                ?? "no tracked quota"
             lines.append(
-                "| \(harness.displayName) | \(harness.companyName) | `\(harness.rawValue)` | \(evidence(for: harness)) |"
+                "| \(harness.displayName) | \(harness.companyName) | \(ledger) | `\(harness.rawValue)` | \(evidence(for: harness)) |"
             )
         }
+        lines.append("")
+        lines.append("The ledger classification is where a harness's usage rows are filed, not proof of what a")
+        lines.append("request was billed to; one usage event is never counted against two SubProviders. The full")
+        lines.append("table — companies, products, SubProviders, harnesses, price families, shared pools and")
+        lines.append("brand marks — is `ProviderCatalog` in the source (`docs/provider-catalog.md`).")
         lines.append("")
         lines.append("DeepSeek Harness, OpenCode, WorkBuddy and CodeBuddy Code draw on **no tracked quota**:")
         lines.append("they run whatever model the user configures. Their tokens and cost are in every")

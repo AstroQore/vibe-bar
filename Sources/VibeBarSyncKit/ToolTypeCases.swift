@@ -2,6 +2,10 @@ import Foundation
 
 /// Adding a new case requires updating these switch sites (the compiler
 /// finds the exhaustive ones; the rest fall through a `default:` silently):
+/// - ProviderCatalog/ProviderCatalog.swift (its SubProvider and company), then
+///   regenerate the catalogue contract (`ProviderCatalogContractTests`)
+/// - ProviderCatalog/ProviderMarks.swift: `markID` (and a `MarkDefinition` in
+///   ProviderCatalog.swift for a new asset), draw scale, fallback
 /// - `VibeBarCore`'s Models/ToolType.swift (the computed vars), ProviderHierarchy.swift
 /// - Harness+Quota.swift: `defaultHarness(for:)`
 /// - MenuBarSettings.swift: MenuBarFieldCatalog slices + `allFields`
@@ -17,7 +21,7 @@ import Foundation
 /// - SettingsView.swift / SettingsSidebarView.swift: company section
 /// - MiniQuotaWindowView.swift: providerTitle / primary group key
 /// - Theme.swift: providerAccent (+ docs/contracts/design-tokens-v1.json)
-/// - ProviderBrandIcon.swift: SF symbol + brand SVG mapping, `BrandMark`
+/// - ProviderBrandIcon.swift: inline SVG, if the brand ships no file
 ///
 /// Adding a *partial-primary* case (dedicated card outside the two
 /// historical primary menu-bar items) also requires:

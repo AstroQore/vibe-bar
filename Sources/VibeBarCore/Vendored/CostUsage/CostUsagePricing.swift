@@ -707,36 +707,34 @@ public enum CostUsagePricing {
         }
     }
 
-    private enum PriceFamily { case claude, codex, gemini, grok, mistral, muse }
+    /// The tables a no-quota harness's request can be priced from. The raw
+    /// values are `ProviderCatalog.priceFamilies` ids (`PriceFamilyID`).
+    private enum PriceFamily: String { case claude, codex, gemini, grok, mistral, muse }
 
-    /// First-party providers and the table that prices them.
-    private static let familyByProvider: [String: PriceFamily] = [
-        "anthropic": .claude, "claude": .claude,
-        "openai": .codex,
-        "google": .gemini, "gemini": .gemini, "google-vertex": .gemini, "vertex": .gemini,
-        "vertexai": .gemini, "google-ai-studio": .gemini,
-        "xai": .grok, "x-ai": .grok, "grok": .grok,
-        "mistral": .mistral, "mistralai": .mistral,
-        "meta": .muse, "meta-llama": .muse,
-    ]
+    /// Model providers and the table that prices them — the catalogue's
+    /// `PriceFamily.providerAliases`.
+    private static let familyByProvider: [String: PriceFamily] = {
+        var table: [String: PriceFamily] = [:]
+        for family in ProviderCatalog.priceFamilies {
+            guard let priced = PriceFamily(rawValue: family.id.rawValue) else { continue }
+            for alias in family.providerAliases { table[alias] = priced }
+        }
+        return table
+    }()
 
     /// First-party providers with no price table here. Their models stay
     /// unpriced rather than borrowing another family's rates.
-    private static let unpricedProviders: Set<String> = [
-        "deepseek", "minimax", "moonshot", "moonshotai", "kimi", "zhipu", "zhipuai", "zai", "z-ai",
-        "qwen", "alibaba", "dashscope", "bailian", "xiaomi", "mimo", "tencent", "hunyuan",
-        "volcengine", "doubao", "bytedance", "baidu", "qianfan", "iflytek",
-    ]
+    private static let unpricedProviders = Set(ProviderCatalog.unpricedModelProviders)
+
+    /// A bare model id's table — the catalogue's `PriceFamily.modelIDPrefixes`.
+    private static let familyByModelPrefix: [(prefix: String, family: PriceFamily)] =
+        ProviderCatalog.priceFamilies.flatMap { family -> [(prefix: String, family: PriceFamily)] in
+            guard let priced = PriceFamily(rawValue: family.id.rawValue) else { return [] }
+            return family.modelIDPrefixes.map { (prefix: $0, family: priced) }
+        }
 
     private static func family(forModelID model: String) -> PriceFamily? {
-        if model.hasPrefix("claude") { return .claude }
-        if model.hasPrefix("gpt") || model.hasPrefix("o3") || model.hasPrefix("o4")
-            || model.hasPrefix("codex") { return .codex }
-        if model.hasPrefix("gemini") { return .gemini }
-        if model.hasPrefix("grok") { return .grok }
-        if model.hasPrefix("mistral") || model.hasPrefix("devstral") || model.hasPrefix("codestral")
-            || model.hasPrefix("magistral") || model.hasPrefix("ministral") { return .mistral }
-        return nil
+        familyByModelPrefix.first { model.hasPrefix($0.prefix) }?.family
     }
 
     static func noQuotaHarnessPricing(

@@ -2471,10 +2471,38 @@ repair.
 Vibe Bar names a provider along **two orthogonal axes**. A surface picks
 one axis and stays on it; never mix levels of the two in one list.
 
+**The catalogue.** Companies, products, SubProviders, harnesses, price
+families, shared-pool definitions and brand marks are one set of tables:
+`ProviderCatalog` in `Sources/VibeBarSyncKit/ProviderCatalog/`, with a
+typed identifier per kind (`CompanyID`, `ProductID`, `SubProviderID`,
+`HarnessID`, `PriceFamilyID`, `BrandMarkID`, `PoolID`) whose stability
+rules are in `CatalogIdentifiers.swift`. The quota axis resolves through
+one entry point, `ProviderCatalog.quotaIdentity(tool:bucketID:)` —
+company, product if any, SubProvider, names, mark and grouping in one
+answer, so Grok Bot's bucket rule lives in one place; `ToolType.hierarchy`,
+`quotaSubProviderName`, `chatGPTQuotaTitle`, `BrandMark.company` /
+`.subProvider` forward to it. A harness records its maker and its
+**ledger classification** (the SubProvider whose ledger tool its rows are
+filed under — storage, not billing; one event is never counted against
+two SubProviders). Price families say which table a model id falls under,
+not who built it. The kit names marks by `BrandMarkID` and each client
+draws them; draw scale, SF Symbol fallbacks and accents are Apple-only and
+stay out of the contract. The kit does not depend on agent-session-kit:
+Core owns the `Harness` ↔ `HarnessID` bridge (`Harness+Catalog.swift`),
+and `ProviderCatalogTests` holds the lists and display names equal, as it
+does the remaining switches (`Harness.quotaTool`, `companyName`,
+`defaultHarness(for:)`, `coreProviderRepresentative` / `Members`).
+`docs/provider-catalog.md` (with the open questions the code does not
+answer) and `docs/contracts/provider-catalog-v1.json` are generated from
+it — regenerate with
+`VIBEBAR_WRITE_PROVIDER_CATALOG=1 swift test --filter ProviderCatalogContractTests`,
+then `Scripts/generate_quota_naming_contract.py`. The tables below are a
+reading aid; where they and the catalogue differ, the catalogue wins.
+
 **Quota axis** — what an account is billed against. L1 company → L2
-SubProvider → L3 quota / model group. Source of truth:
-`Sources/VibeBarSyncKit/ProviderHierarchy.swift` plus
-`ToolType.hierarchy` / `ToolType.quotaSubProviderName`.
+SubProvider → L3 quota / model group. Source of truth: the SubProviders
+in `ProviderCatalog`, surfaced through `ProviderHierarchy.swift`,
+`ToolType.hierarchy` and `ToolType.quotaSubProviderName`.
 
 | L1 company | L2 SubProvider        | L3 quota / model groups                  |
 | ---------- | --------------------- | ---------------------------------------- |
@@ -2531,7 +2559,9 @@ the local **harness**: the CLI or app that produced the sessions we
 scanned. It is neither the company nor the quota SubProvider. Source of
 truth: agent-session-kit's `Harness.swift` (`HarnessCatalog` holds the
 display names). The mapping from a harness onto the quota axis —
-`quotaTool`, `company`, the filter chips — is Vibe Bar's and lives in
+`quotaTool`, `company`, the filter chips — is Vibe Bar's: recorded in
+`ProviderCatalog.harnesses` (as a ledger classification) and exposed on
+`Harness` by
 `Sources/VibeBarCore/Models/Harness+Quota.swift`.
 
 | Harness       | L1 company | Local evidence                                      |

@@ -42,10 +42,10 @@ extension ToolType {
     /// AntiGravity maps back to the same provider so one visibility switch
     /// controls the combined card. Muse Code represents Meta AI (Muse, the
     /// personal agent, maps back to it); Cognition and Mistral AI each have
-    /// one SubProvider, which represents its company.
-    public static var coreProviderRepresentatives: [ToolType] {
-        [.codex, .claude, .gemini, .grok, .muse, .devin, .mistralVibe]
-    }
+    /// one SubProvider, which represents its company. Read from the core
+    /// companies in `ProviderCatalog`, in their order.
+    public static let coreProviderRepresentatives: [ToolType] =
+        ProviderCatalog.companies.compactMap(\.representativeTool)
 
     public var coreProviderRepresentative: ToolType? {
         switch self {
@@ -67,10 +67,19 @@ extension ToolType {
         }
     }
 
-    /// The quota product shown on the native Overview and provider page.
-    public static let chatGPTQuotaTitle = "ChatGPT"
+    /// The quota product shown on the native Overview and provider page: the
+    /// catalogue's ChatGPT product, over ChatGPT Agentic and ChatGPT Chat.
+    public static var chatGPTQuotaTitle: String {
+        guard let product = ProviderCatalog.product(.chatGPT) else {
+            preconditionFailure("ProviderCatalog has no ChatGPT product")
+        }
+        return product.name
+    }
 
-    public var isChatGPTQuotaSource: Bool { self == .codex || self == .chatgptChat }
+    /// Whether this tool's quota is one of the ChatGPT product's SubProviders.
+    public var isChatGPTQuotaSource: Bool {
+        ProviderCatalog.quotaIdentity(tool: self, bucketID: nil)?.product?.id == .chatGPT
+    }
 
     /// The adapters remain separate even where their quotas share one card.
     public static func chatGPTQuotaSources(includeChat: Bool) -> [Self] {
@@ -117,9 +126,9 @@ extension ToolType {
 
     /// L2 SubProvider name used inside an L1 enterprise/brand card. Quota and
     /// model group names sit one level below this. Grok Bot shares Cursor's
-    /// adapter but is intentionally promoted to its own SubProvider.
+    /// adapter but is intentionally promoted to its own SubProvider: the
+    /// bucket picks it (`ProviderCatalog.quotaIdentity(tool:bucketID:)`).
     public func quotaSubProviderName(bucketID: String? = nil) -> String {
-        if self == .cursor, bucketID == "grok_bot_weekly" { return "Grok Bot" }
-        return productName
+        ProviderCatalog.quotaIdentity(tool: self, bucketID: bucketID)?.subProviderName ?? productName
     }
 }
