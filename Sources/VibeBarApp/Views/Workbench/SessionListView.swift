@@ -450,7 +450,10 @@ struct SessionRow: View, Equatable {
         if let model = summary.model ?? modelLabel { lines.append(model) }
         if !isThread, let project = summary.projectDir { lines.append(project) }
         if let tokens = row.listing?.displayTokens {
-            lines.append(L10n.Workbench.Sessions.List.tokensHelp(tokens: UsageFormatting.compactTokens(Int64(tokens))))
+            let figure = UsageFormatting.compactTokens(Int64(tokens))
+            lines.append(L10n.Workbench.Sessions.List.tokensHelp(
+                tokens: row.listing?.isLowerBound == true ? figure + "+" : figure
+            ))
         }
         if let cost = row.listing?.stats.estimatedCostUSD, cost > 0 {
             lines.append(L10n.Workbench.Sessions.List.costHelp(cost: UsageFormatting.compactUSD(Int64((cost * 1_000_000).rounded()))))

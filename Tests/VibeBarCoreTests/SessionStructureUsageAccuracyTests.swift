@@ -633,6 +633,12 @@ final class SessionStructureUsageAccuracyTests: XCTestCase {
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: subagentsDir.path) }
         try XCTSkipIf((try? FileManager.default.contentsOfDirectory(atPath: subagentsDir.path)) != nil,
                       "permissions are not enforced here")
+        // The row folded before the folder appeared has the same signature
+        // (nothing listed, then and now): it must still be folded again.
+        let mainFingerprint = try XCTUnwrap(SessionFileFingerprint.of(path: mainLog.path))
+        XCTAssertTrue(ClaudeSubagentUsage.needsRefold(
+            stats: plain.stats, parentLog: mainLog.path, fingerprint: mainFingerprint, now: Date()
+        ))
         var blocked = try XCTUnwrap(ClaudeSessionStructureParser.parse(fileURL: mainLog))
         await SessionStructureService.foldClaudeSubagentUsage(into: &blocked, parentLog: mainLog.path, store: makeStore())
         XCTAssertTrue(blocked.stats.isIncompleteSubagentFold)

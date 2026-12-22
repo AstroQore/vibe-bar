@@ -317,7 +317,11 @@ public actor CostHistoryStore {
         for point in series {
             let key = dateFormatter.string(from: point.date)
             if let cutoffKey, key < cutoffKey { continue }
+            // A day is replaced only where the scan says it covered it: a
+            // point alone (a session that ran past midnight) is not proof
+            // the scan saw the whole day, and falls back to the max-merge.
             if let replacingFrom, key >= replacingFrom, !adjusted.contains(key),
+               replacement?.coveredKeys.contains(key) ?? true,
                point.costUSD > 0 || point.totalTokens > 0,
                let idx = storage.entries.firstIndex(where: { $0.tool == toolKey && $0.date == key }) {
                 storage.entries[idx].costUSD = point.costUSD

@@ -117,9 +117,11 @@ enum ClaudeSubagentUsage {
     ) -> Bool {
         if stats.isIncompleteSubagentFold { return true }
         guard isRecent(fingerprint, now: now),
-              let current = snapshot(parentLog: path)?.signature
+              let current = snapshot(parentLog: path)
         else { return false }
-        return current != (stats.subagentFoldSignature ?? 0)
+        // A folder that cannot be listed now hides files behind an unchanged
+        // signature: fold again, so the total turns into a lower bound.
+        return !current.complete || current.signature != (stats.subagentFoldSignature ?? 0)
     }
 
     static func isRecent(_ fingerprint: SessionFileFingerprint, now: Date) -> Bool {

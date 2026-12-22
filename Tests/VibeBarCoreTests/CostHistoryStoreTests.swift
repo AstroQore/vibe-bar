@@ -797,6 +797,26 @@ final class CostHistoryStoreTests: XCTestCase {
         XCTAssertEqual(claude.map(\.costUSD), [12])
     }
 
+    /// A day the scan has a point for but read no file of (a session that
+    /// ran past midnight) is not replaced downwards: the stored day stays.
+    func testCorrectionDoesNotLowerADayTheScanDidNotCover() async throws {
+        let fixture = try codexCorrectionFixture("CodexUncoveredDay", correctionVersion: 7, entries: [
+            ("codex", 3, 2.09, 900_000)
+        ])
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let today = fixture.today
+        let store = CostHistoryStore(fileURL: fixture.url)
+        let unlimited = CostDataSettings.unlimitedRetentionDays
+
+        _ = await store.mergeAndAugment(codexScan([
+            DailyCostPoint(date: day(today, 3), costUSD: 2, totalTokens: 890_000)
+        ], covering: [day(today, 2)]), retentionDays: unlimited)
+        await store.flushPendingWrites()
+        let codex = await store.history(for: .codex, days: nil, retentionDays: unlimited).days
+        XCTAssertEqual(codex.map(\.totalTokens), [900_000])
+        XCTAssertEqual(codex.map(\.costUSD), [2.09])
+    }
+
     /// The first complete Codex scan after the correction lowers the recent
     /// days the old parser inflated — max-merge never could — and leaves
     /// days outside the window, days the scan read no file for, and every
