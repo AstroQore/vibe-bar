@@ -942,7 +942,6 @@ private struct FirstMacSheet: View {
                 } label: {
                     Label(L10n.Settings.DeviceSync.First.Official.signIn, systemImage: "person.badge.key")
                 }
-                .controlSize(.large)
                 .disabled(presentation.operation != nil || controlPlane == nil || presentation.bootstrap == nil)
             }
             Text(L10n.Settings.DeviceSync.First.Official.privacy)
