@@ -1,0 +1,1687 @@
+[
+  {
+    "name": "quota",
+    "category": "navigation",
+    "zh": "额度",
+    "en": "Quota",
+    "keywords": [
+      "导航",
+      "额度",
+      "quota",
+      "订阅余量"
+    ],
+    "usage": "订阅余量",
+    "file": "navigation/quota.svg"
+  },
+  {
+    "name": "analytics",
+    "category": "navigation",
+    "zh": "用量分析",
+    "en": "Analytics",
+    "keywords": [
+      "导航",
+      "用量分析",
+      "analytics",
+      "查看消耗变化"
+    ],
+    "usage": "查看消耗变化",
+    "file": "navigation/analytics.svg"
+  },
+  {
+    "name": "reports",
+    "category": "navigation",
+    "zh": "报表",
+    "en": "Reports",
+    "keywords": [
+      "导航",
+      "报表",
+      "reports",
+      "浏览统计报告"
+    ],
+    "usage": "浏览统计报告",
+    "file": "navigation/reports.svg"
+  },
+  {
+    "name": "sessions",
+    "category": "navigation",
+    "zh": "会话",
+    "en": "Sessions",
+    "keywords": [
+      "导航",
+      "会话",
+      "sessions",
+      "浏览历史对话"
+    ],
+    "usage": "浏览历史对话",
+    "file": "navigation/sessions.svg"
+  },
+  {
+    "name": "devices",
+    "category": "navigation",
+    "zh": "设备",
+    "en": "Devices",
+    "keywords": [
+      "导航",
+      "设备",
+      "devices",
+      "管理同步终端"
+    ],
+    "usage": "管理同步终端",
+    "file": "navigation/devices.svg"
+  },
+  {
+    "name": "workbench",
+    "category": "navigation",
+    "zh": "工作台",
+    "en": "Workbench",
+    "keywords": [
+      "导航",
+      "工作台",
+      "workbench",
+      "切换工作区域"
+    ],
+    "usage": "切换工作区域",
+    "file": "navigation/workbench.svg"
+  },
+  {
+    "name": "settings",
+    "category": "navigation",
+    "zh": "设置",
+    "en": "Settings",
+    "keywords": [
+      "导航",
+      "设置",
+      "settings",
+      "调整应用选项"
+    ],
+    "usage": "调整应用选项",
+    "file": "navigation/settings.svg"
+  },
+  {
+    "name": "memory",
+    "category": "navigation",
+    "zh": "记忆",
+    "en": "Memory",
+    "keywords": [
+      "导航",
+      "记忆",
+      "memory",
+      "检索知识与笔记"
+    ],
+    "usage": "检索知识与笔记",
+    "file": "navigation/memory.svg"
+  },
+  {
+    "name": "skills",
+    "category": "navigation",
+    "zh": "技能",
+    "en": "Skills",
+    "keywords": [
+      "导航",
+      "技能",
+      "skills",
+      "管理可复用能力"
+    ],
+    "usage": "管理可复用能力",
+    "file": "navigation/skills.svg"
+  },
+  {
+    "name": "agent-library",
+    "category": "navigation",
+    "zh": "Agent库",
+    "en": "Agent library",
+    "keywords": [
+      "导航",
+      "Agent库",
+      "agent",
+      "library",
+      "选择编码代理"
+    ],
+    "usage": "选择编码代理",
+    "file": "navigation/agent-library.svg"
+  },
+  {
+    "name": "e-ink",
+    "category": "navigation",
+    "zh": "墨水屏",
+    "en": "E-ink",
+    "keywords": [
+      "导航",
+      "墨水屏",
+      "e-ink",
+      "配置电子纸显示"
+    ],
+    "usage": "配置电子纸显示",
+    "file": "navigation/e-ink.svg"
+  },
+  {
+    "name": "reset-history",
+    "category": "navigation",
+    "zh": "重置记录",
+    "en": "Reset history",
+    "keywords": [
+      "导航",
+      "重置记录",
+      "reset",
+      "history",
+      "回看周期变动"
+    ],
+    "usage": "回看周期变动",
+    "file": "navigation/reset-history.svg"
+  },
+  {
+    "name": "notifications",
+    "category": "navigation",
+    "zh": "通知",
+    "en": "Notifications",
+    "keywords": [
+      "导航",
+      "通知",
+      "notifications",
+      "查看提醒"
+    ],
+    "usage": "查看提醒",
+    "file": "navigation/notifications.svg"
+  },
+  {
+    "name": "refresh",
+    "category": "actions",
+    "zh": "刷新",
+    "en": "Refresh",
+    "keywords": [
+      "操作",
+      "刷新",
+      "refresh",
+      "重新获取数据"
+    ],
+    "usage": "重新获取数据",
+    "file": "actions/refresh.svg"
+  },
+  {
+    "name": "filter",
+    "category": "actions",
+    "zh": "筛选",
+    "en": "Filter",
+    "keywords": [
+      "操作",
+      "筛选",
+      "filter",
+      "限定结果范围"
+    ],
+    "usage": "限定结果范围",
+    "file": "actions/filter.svg"
+  },
+  {
+    "name": "sort",
+    "category": "actions",
+    "zh": "排序",
+    "en": "Sort",
+    "keywords": [
+      "操作",
+      "排序",
+      "sort",
+      "更改列表顺序"
+    ],
+    "usage": "更改列表顺序",
+    "file": "actions/sort.svg"
+  },
+  {
+    "name": "search",
+    "category": "actions",
+    "zh": "搜索",
+    "en": "Search",
+    "keywords": [
+      "操作",
+      "搜索",
+      "search",
+      "查找匹配项"
+    ],
+    "usage": "查找匹配项",
+    "file": "actions/search.svg"
+  },
+  {
+    "name": "export",
+    "category": "actions",
+    "zh": "导出",
+    "en": "Export",
+    "keywords": [
+      "操作",
+      "导出",
+      "export",
+      "保存到文件"
+    ],
+    "usage": "保存到文件",
+    "file": "actions/export.svg"
+  },
+  {
+    "name": "share",
+    "category": "actions",
+    "zh": "分享",
+    "en": "Share",
+    "keywords": [
+      "操作",
+      "分享",
+      "share",
+      "调用系统分享"
+    ],
+    "usage": "调用系统分享",
+    "file": "actions/share.svg"
+  },
+  {
+    "name": "copy",
+    "category": "actions",
+    "zh": "复制",
+    "en": "Copy",
+    "keywords": [
+      "操作",
+      "复制",
+      "copy",
+      "写入剪贴板"
+    ],
+    "usage": "写入剪贴板",
+    "file": "actions/copy.svg"
+  },
+  {
+    "name": "paste",
+    "category": "actions",
+    "zh": "粘贴",
+    "en": "Paste",
+    "keywords": [
+      "操作",
+      "粘贴",
+      "paste",
+      "读取剪贴板"
+    ],
+    "usage": "读取剪贴板",
+    "file": "actions/paste.svg"
+  },
+  {
+    "name": "add",
+    "category": "actions",
+    "zh": "添加",
+    "en": "Add",
+    "keywords": [
+      "操作",
+      "添加",
+      "add",
+      "新建条目"
+    ],
+    "usage": "新建条目",
+    "file": "actions/add.svg"
+  },
+  {
+    "name": "remove",
+    "category": "actions",
+    "zh": "移除",
+    "en": "Remove",
+    "keywords": [
+      "操作",
+      "移除",
+      "remove",
+      "删除列表项"
+    ],
+    "usage": "删除列表项",
+    "file": "actions/remove.svg"
+  },
+  {
+    "name": "edit",
+    "category": "actions",
+    "zh": "编辑",
+    "en": "Edit",
+    "keywords": [
+      "操作",
+      "编辑",
+      "edit",
+      "修改内容"
+    ],
+    "usage": "修改内容",
+    "file": "actions/edit.svg"
+  },
+  {
+    "name": "pin",
+    "category": "actions",
+    "zh": "固定",
+    "en": "Pin",
+    "keywords": [
+      "操作",
+      "固定",
+      "pin",
+      "置顶常用项"
+    ],
+    "usage": "置顶常用项",
+    "file": "actions/pin.svg"
+  },
+  {
+    "name": "expand",
+    "category": "actions",
+    "zh": "展开",
+    "en": "Expand",
+    "keywords": [
+      "操作",
+      "展开",
+      "expand",
+      "显示子项"
+    ],
+    "usage": "显示子项",
+    "file": "actions/expand.svg"
+  },
+  {
+    "name": "collapse",
+    "category": "actions",
+    "zh": "收起",
+    "en": "Collapse",
+    "keywords": [
+      "操作",
+      "收起",
+      "collapse",
+      "隐藏子项"
+    ],
+    "usage": "隐藏子项",
+    "file": "actions/collapse.svg"
+  },
+  {
+    "name": "open-external",
+    "category": "actions",
+    "zh": "外部打开",
+    "en": "Open external",
+    "keywords": [
+      "操作",
+      "外部打开",
+      "open",
+      "external",
+      "在另一应用查看"
+    ],
+    "usage": "在另一应用查看",
+    "file": "actions/open-external.svg"
+  },
+  {
+    "name": "back",
+    "category": "actions",
+    "zh": "返回",
+    "en": "Back",
+    "keywords": [
+      "操作",
+      "返回",
+      "back",
+      "回到上一级"
+    ],
+    "usage": "回到上一级",
+    "file": "actions/back.svg"
+  },
+  {
+    "name": "more",
+    "category": "actions",
+    "zh": "更多",
+    "en": "More",
+    "keywords": [
+      "操作",
+      "更多",
+      "more",
+      "显示其他操作"
+    ],
+    "usage": "显示其他操作",
+    "file": "actions/more.svg"
+  },
+  {
+    "name": "close",
+    "category": "actions",
+    "zh": "关闭",
+    "en": "Close",
+    "keywords": [
+      "操作",
+      "关闭",
+      "close",
+      "关闭当前视图"
+    ],
+    "usage": "关闭当前视图",
+    "file": "actions/close.svg"
+  },
+  {
+    "name": "confirm",
+    "category": "actions",
+    "zh": "确认",
+    "en": "Confirm",
+    "keywords": [
+      "操作",
+      "确认",
+      "confirm",
+      "应用当前选择"
+    ],
+    "usage": "应用当前选择",
+    "file": "actions/confirm.svg"
+  },
+  {
+    "name": "pair",
+    "category": "actions",
+    "zh": "配对",
+    "en": "Pair",
+    "keywords": [
+      "操作",
+      "配对",
+      "pair",
+      "连接两台设备"
+    ],
+    "usage": "连接两台设备",
+    "file": "actions/pair.svg"
+  },
+  {
+    "name": "add-device",
+    "category": "actions",
+    "zh": "添加设备",
+    "en": "Add device",
+    "keywords": [
+      "操作",
+      "添加设备",
+      "add",
+      "device",
+      "注册新终端"
+    ],
+    "usage": "注册新终端",
+    "file": "actions/add-device.svg"
+  },
+  {
+    "name": "approve",
+    "category": "actions",
+    "zh": "批准",
+    "en": "Approve",
+    "keywords": [
+      "操作",
+      "批准",
+      "approve",
+      "授权配对请求"
+    ],
+    "usage": "授权配对请求",
+    "file": "actions/approve.svg"
+  },
+  {
+    "name": "undo",
+    "category": "actions",
+    "zh": "撤销",
+    "en": "Undo",
+    "keywords": [
+      "操作",
+      "撤销",
+      "undo",
+      "恢复上一步"
+    ],
+    "usage": "恢复上一步",
+    "file": "actions/undo.svg"
+  },
+  {
+    "name": "leave-group",
+    "category": "actions",
+    "zh": "离开同步组",
+    "en": "Leave group",
+    "keywords": [
+      "操作",
+      "离开同步组",
+      "leave",
+      "group",
+      "解除本机同步"
+    ],
+    "usage": "解除本机同步",
+    "file": "actions/leave-group.svg"
+  },
+  {
+    "name": "sign-in",
+    "category": "actions",
+    "zh": "登录",
+    "en": "Sign in",
+    "keywords": [
+      "操作",
+      "登录",
+      "sign",
+      "in",
+      "进入账号"
+    ],
+    "usage": "进入账号",
+    "file": "actions/sign-in.svg"
+  },
+  {
+    "name": "sign-out",
+    "category": "actions",
+    "zh": "退出登录",
+    "en": "Sign out",
+    "keywords": [
+      "操作",
+      "退出登录",
+      "sign",
+      "out",
+      "注销当前账号"
+    ],
+    "usage": "注销当前账号",
+    "file": "actions/sign-out.svg"
+  },
+  {
+    "name": "quit",
+    "category": "actions",
+    "zh": "退出",
+    "en": "Quit",
+    "keywords": [
+      "操作",
+      "退出",
+      "quit",
+      "结束应用"
+    ],
+    "usage": "结束应用",
+    "file": "actions/quit.svg"
+  },
+  {
+    "name": "online",
+    "category": "status",
+    "zh": "在线",
+    "en": "Online",
+    "keywords": [
+      "状态",
+      "在线",
+      "online",
+      "终端可达"
+    ],
+    "usage": "终端可达",
+    "file": "status/online.svg"
+  },
+  {
+    "name": "offline",
+    "category": "status",
+    "zh": "离线",
+    "en": "Offline",
+    "keywords": [
+      "状态",
+      "离线",
+      "offline",
+      "终端断开"
+    ],
+    "usage": "终端断开",
+    "file": "status/offline.svg"
+  },
+  {
+    "name": "syncing",
+    "category": "status",
+    "zh": "同步中",
+    "en": "Syncing",
+    "keywords": [
+      "状态",
+      "同步中",
+      "syncing",
+      "正在交换数据"
+    ],
+    "usage": "正在交换数据",
+    "file": "status/syncing.svg"
+  },
+  {
+    "name": "synced",
+    "category": "status",
+    "zh": "已同步",
+    "en": "Synced",
+    "keywords": [
+      "状态",
+      "已同步",
+      "synced",
+      "数据已对齐"
+    ],
+    "usage": "数据已对齐",
+    "file": "status/synced.svg"
+  },
+  {
+    "name": "stale",
+    "category": "status",
+    "zh": "数据过时",
+    "en": "Stale",
+    "keywords": [
+      "状态",
+      "数据过时",
+      "stale",
+      "提示缓存超时"
+    ],
+    "usage": "提示缓存超时",
+    "file": "status/stale.svg"
+  },
+  {
+    "name": "warning",
+    "category": "status",
+    "zh": "警告",
+    "en": "Warning",
+    "keywords": [
+      "状态",
+      "警告",
+      "warning",
+      "需要关注"
+    ],
+    "usage": "需要关注",
+    "file": "status/warning.svg"
+  },
+  {
+    "name": "error",
+    "category": "status",
+    "zh": "错误",
+    "en": "Error",
+    "keywords": [
+      "状态",
+      "错误",
+      "error",
+      "操作失败"
+    ],
+    "usage": "操作失败",
+    "file": "status/error.svg"
+  },
+  {
+    "name": "ok",
+    "category": "status",
+    "zh": "正常",
+    "en": "OK",
+    "keywords": [
+      "状态",
+      "正常",
+      "ok",
+      "检查通过"
+    ],
+    "usage": "检查通过",
+    "file": "status/ok.svg"
+  },
+  {
+    "name": "paused",
+    "category": "status",
+    "zh": "已暂停",
+    "en": "Paused",
+    "keywords": [
+      "状态",
+      "已暂停",
+      "paused",
+      "任务挂起"
+    ],
+    "usage": "任务挂起",
+    "file": "status/paused.svg"
+  },
+  {
+    "name": "read-only",
+    "category": "status",
+    "zh": "只读",
+    "en": "Read only",
+    "keywords": [
+      "状态",
+      "只读",
+      "read",
+      "only",
+      "仅允许查看"
+    ],
+    "usage": "仅允许查看",
+    "file": "status/read-only.svg"
+  },
+  {
+    "name": "locked",
+    "category": "status",
+    "zh": "已锁定",
+    "en": "Locked",
+    "keywords": [
+      "状态",
+      "已锁定",
+      "locked",
+      "需要解锁"
+    ],
+    "usage": "需要解锁",
+    "file": "status/locked.svg"
+  },
+  {
+    "name": "encrypted",
+    "category": "status",
+    "zh": "加密",
+    "en": "Encrypted",
+    "keywords": [
+      "状态",
+      "加密",
+      "encrypted",
+      "受保护的传输"
+    ],
+    "usage": "受保护的传输",
+    "file": "status/encrypted.svg"
+  },
+  {
+    "name": "learning",
+    "category": "status",
+    "zh": "学习中",
+    "en": "Learning",
+    "keywords": [
+      "状态",
+      "学习中",
+      "learning",
+      "预测样本不足"
+    ],
+    "usage": "预测样本不足",
+    "file": "status/learning.svg"
+  },
+  {
+    "name": "limit",
+    "category": "quota",
+    "zh": "限额",
+    "en": "Limit",
+    "keywords": [
+      "额度概念",
+      "限额",
+      "limit",
+      "显示上限"
+    ],
+    "usage": "显示上限",
+    "file": "quota/limit.svg"
+  },
+  {
+    "name": "five-hour",
+    "category": "quota",
+    "zh": "5小时窗口",
+    "en": "5-hour window",
+    "keywords": [
+      "额度概念",
+      "5小时窗口",
+      "5-hour",
+      "window",
+      "短周期额度"
+    ],
+    "usage": "短周期额度",
+    "file": "quota/five-hour.svg"
+  },
+  {
+    "name": "weekly",
+    "category": "quota",
+    "zh": "每周窗口",
+    "en": "Weekly window",
+    "keywords": [
+      "额度概念",
+      "每周窗口",
+      "weekly",
+      "window",
+      "七天额度周期"
+    ],
+    "usage": "七天额度周期",
+    "file": "quota/weekly.svg"
+  },
+  {
+    "name": "monthly",
+    "category": "quota",
+    "zh": "每月窗口",
+    "en": "Monthly window",
+    "keywords": [
+      "额度概念",
+      "每月窗口",
+      "monthly",
+      "window",
+      "按月刷新额度"
+    ],
+    "usage": "按月刷新额度",
+    "file": "quota/monthly.svg"
+  },
+  {
+    "name": "reset",
+    "category": "quota",
+    "zh": "重置",
+    "en": "Reset",
+    "keywords": [
+      "额度概念",
+      "重置",
+      "reset",
+      "开始新周期"
+    ],
+    "usage": "开始新周期",
+    "file": "quota/reset.svg"
+  },
+  {
+    "name": "reset-pass",
+    "category": "quota",
+    "zh": "重置券",
+    "en": "Reset voucher",
+    "keywords": [
+      "额度概念",
+      "重置券",
+      "reset",
+      "voucher",
+      "使用额外重置次数"
+    ],
+    "usage": "使用额外重置次数",
+    "file": "quota/reset-pass.svg"
+  },
+  {
+    "name": "forecast",
+    "category": "quota",
+    "zh": "预测",
+    "en": "Forecast",
+    "keywords": [
+      "额度概念",
+      "预测",
+      "forecast",
+      "外推未来消耗"
+    ],
+    "usage": "外推未来消耗",
+    "file": "quota/forecast.svg"
+  },
+  {
+    "name": "depletion",
+    "category": "quota",
+    "zh": "预计用完",
+    "en": "Estimated depletion",
+    "keywords": [
+      "额度概念",
+      "预计用完",
+      "estimated",
+      "depletion",
+      "估算耗尽时间"
+    ],
+    "usage": "估算耗尽时间",
+    "file": "quota/depletion.svg"
+  },
+  {
+    "name": "surplus",
+    "category": "quota",
+    "zh": "富余",
+    "en": "Surplus",
+    "keywords": [
+      "额度概念",
+      "富余",
+      "surplus",
+      "余量充足"
+    ],
+    "usage": "余量充足",
+    "file": "quota/surplus.svg"
+  },
+  {
+    "name": "tight",
+    "category": "quota",
+    "zh": "偏紧",
+    "en": "Low headroom",
+    "keywords": [
+      "额度概念",
+      "偏紧",
+      "low",
+      "headroom",
+      "剩余额度偏低"
+    ],
+    "usage": "剩余额度偏低",
+    "file": "quota/tight.svg"
+  },
+  {
+    "name": "ahead",
+    "category": "quota",
+    "zh": "超前于时间",
+    "en": "Usage ahead of time",
+    "keywords": [
+      "额度概念",
+      "超前于时间",
+      "usage",
+      "ahead",
+      "of",
+      "time",
+      "消耗快于时间进度"
+    ],
+    "usage": "消耗快于时间进度",
+    "file": "quota/ahead.svg"
+  },
+  {
+    "name": "behind",
+    "category": "quota",
+    "zh": "落后于时间",
+    "en": "Usage behind time",
+    "keywords": [
+      "额度概念",
+      "落后于时间",
+      "usage",
+      "behind",
+      "time",
+      "消耗慢于时间进度"
+    ],
+    "usage": "消耗慢于时间进度",
+    "file": "quota/behind.svg"
+  },
+  {
+    "name": "time-progress",
+    "category": "quota",
+    "zh": "时间进度",
+    "en": "Time progress",
+    "keywords": [
+      "额度概念",
+      "时间进度",
+      "time",
+      "progress",
+      "窗口已过比例"
+    ],
+    "usage": "窗口已过比例",
+    "file": "quota/time-progress.svg"
+  },
+  {
+    "name": "segments",
+    "category": "quota",
+    "zh": "来源分段",
+    "en": "Segments",
+    "keywords": [
+      "额度概念",
+      "来源分段",
+      "segments",
+      "拆分不同来源"
+    ],
+    "usage": "拆分不同来源",
+    "file": "quota/segments.svg"
+  },
+  {
+    "name": "cost",
+    "category": "usage",
+    "zh": "花费",
+    "en": "Cost",
+    "keywords": [
+      "用量概念",
+      "花费",
+      "cost",
+      "估算货币成本"
+    ],
+    "usage": "估算货币成本",
+    "file": "usage/cost.svg"
+  },
+  {
+    "name": "token",
+    "category": "usage",
+    "zh": "词元",
+    "en": "Token",
+    "keywords": [
+      "用量概念",
+      "词元",
+      "token",
+      "统计Token数量"
+    ],
+    "usage": "统计Token数量",
+    "file": "usage/token.svg"
+  },
+  {
+    "name": "model",
+    "category": "usage",
+    "zh": "模型",
+    "en": "Model",
+    "keywords": [
+      "用量概念",
+      "模型",
+      "model",
+      "对比模型使用量"
+    ],
+    "usage": "对比模型使用量",
+    "file": "usage/model.svg"
+  },
+  {
+    "name": "harness",
+    "category": "usage",
+    "zh": "编码工具",
+    "en": "Agent harness",
+    "keywords": [
+      "用量概念",
+      "编码工具",
+      "agent",
+      "harness",
+      "按客户端统计"
+    ],
+    "usage": "按客户端统计",
+    "file": "usage/harness.svg"
+  },
+  {
+    "name": "heatmap",
+    "category": "usage",
+    "zh": "热力图",
+    "en": "Heatmap",
+    "keywords": [
+      "用量概念",
+      "热力图",
+      "heatmap",
+      "浏览活跃分布"
+    ],
+    "usage": "浏览活跃分布",
+    "file": "usage/heatmap.svg"
+  },
+  {
+    "name": "trend-up",
+    "category": "usage",
+    "zh": "趋势上升",
+    "en": "Trend up",
+    "keywords": [
+      "用量概念",
+      "趋势上升",
+      "trend",
+      "up",
+      "指标环比增加"
+    ],
+    "usage": "指标环比增加",
+    "file": "usage/trend-up.svg"
+  },
+  {
+    "name": "trend-down",
+    "category": "usage",
+    "zh": "趋势下降",
+    "en": "Trend down",
+    "keywords": [
+      "用量概念",
+      "趋势下降",
+      "trend",
+      "down",
+      "指标环比减少"
+    ],
+    "usage": "指标环比减少",
+    "file": "usage/trend-down.svg"
+  },
+  {
+    "name": "daily-average",
+    "category": "usage",
+    "zh": "日均",
+    "en": "Daily average",
+    "keywords": [
+      "用量概念",
+      "日均",
+      "daily",
+      "average",
+      "比较每日平均值"
+    ],
+    "usage": "比较每日平均值",
+    "file": "usage/daily-average.svg"
+  },
+  {
+    "name": "monthly-total",
+    "category": "usage",
+    "zh": "月度汇总",
+    "en": "Monthly total",
+    "keywords": [
+      "用量概念",
+      "月度汇总",
+      "monthly",
+      "total",
+      "查看月度统计"
+    ],
+    "usage": "查看月度统计",
+    "file": "usage/monthly-total.svg"
+  },
+  {
+    "name": "share-of-total",
+    "category": "usage",
+    "zh": "占比",
+    "en": "Share of total",
+    "keywords": [
+      "用量概念",
+      "占比",
+      "share",
+      "of",
+      "total",
+      "查看构成比例"
+    ],
+    "usage": "查看构成比例",
+    "file": "usage/share-of-total.svg"
+  },
+  {
+    "name": "macbook",
+    "category": "devices",
+    "zh": "Mac笔记本",
+    "en": "MacBook",
+    "keywords": [
+      "设备类型",
+      "Mac笔记本",
+      "macbook",
+      "识别便携电脑"
+    ],
+    "usage": "识别便携电脑",
+    "file": "devices/macbook.svg"
+  },
+  {
+    "name": "mac-desktop",
+    "category": "devices",
+    "zh": "Mac台式",
+    "en": "Mac desktop",
+    "keywords": [
+      "设备类型",
+      "Mac台式",
+      "mac",
+      "desktop",
+      "识别桌面电脑"
+    ],
+    "usage": "识别桌面电脑",
+    "file": "devices/mac-desktop.svg"
+  },
+  {
+    "name": "iphone",
+    "category": "devices",
+    "zh": "iPhone",
+    "en": "iPhone",
+    "keywords": [
+      "设备类型",
+      "iPhone",
+      "iphone",
+      "识别手机"
+    ],
+    "usage": "识别手机",
+    "file": "devices/iphone.svg"
+  },
+  {
+    "name": "duo-folded",
+    "category": "devices",
+    "zh": "Duo合上",
+    "en": "iPhone Duo folded",
+    "keywords": [
+      "设备类型",
+      "Duo合上",
+      "iphone",
+      "duo",
+      "folded",
+      "识别折叠手机"
+    ],
+    "usage": "识别折叠手机",
+    "file": "devices/duo-folded.svg"
+  },
+  {
+    "name": "duo-open",
+    "category": "devices",
+    "zh": "Duo展开",
+    "en": "iPhone Duo open",
+    "keywords": [
+      "设备类型",
+      "Duo展开",
+      "iphone",
+      "duo",
+      "open",
+      "识别展开双屏"
+    ],
+    "usage": "识别展开双屏",
+    "file": "devices/duo-open.svg"
+  },
+  {
+    "name": "server",
+    "category": "devices",
+    "zh": "服务器",
+    "en": "Server",
+    "keywords": [
+      "设备类型",
+      "服务器",
+      "server",
+      "识别托管节点"
+    ],
+    "usage": "识别托管节点",
+    "file": "devices/server.svg"
+  },
+  {
+    "name": "probe",
+    "category": "devices",
+    "zh": "采集器",
+    "en": "Probe",
+    "keywords": [
+      "设备类型",
+      "采集器",
+      "probe",
+      "标识Probe采样端"
+    ],
+    "usage": "标识Probe采样端",
+    "file": "devices/probe.svg"
+  },
+  {
+    "name": "relay",
+    "category": "devices",
+    "zh": "中继",
+    "en": "Relay",
+    "keywords": [
+      "设备类型",
+      "中继",
+      "relay",
+      "标识Relay转发端"
+    ],
+    "usage": "标识Relay转发端",
+    "file": "devices/relay.svg"
+  },
+  {
+    "name": "e-ink-panel",
+    "category": "devices",
+    "zh": "墨水屏面板",
+    "en": "E-ink panel",
+    "keywords": [
+      "设备类型",
+      "墨水屏面板",
+      "e-ink",
+      "panel",
+      "识别电子纸终端"
+    ],
+    "usage": "识别电子纸终端",
+    "file": "devices/e-ink-panel.svg"
+  },
+  {
+    "name": "apple-watch",
+    "category": "devices",
+    "zh": "Apple手表",
+    "en": "Apple Watch",
+    "keywords": [
+      "设备类型",
+      "Apple手表",
+      "apple",
+      "watch",
+      "识别腕表"
+    ],
+    "usage": "识别腕表",
+    "file": "devices/apple-watch.svg"
+  },
+  {
+    "name": "widget",
+    "category": "devices",
+    "zh": "小组件",
+    "en": "Widget",
+    "keywords": [
+      "设备类型",
+      "小组件",
+      "widget",
+      "配置桌面卡片"
+    ],
+    "usage": "配置桌面卡片",
+    "file": "devices/widget.svg"
+  },
+  {
+    "name": "conversation",
+    "category": "sessions",
+    "zh": "对话",
+    "en": "Conversation",
+    "keywords": [
+      "会话内容",
+      "对话",
+      "conversation",
+      "打开完整交谈"
+    ],
+    "usage": "打开完整交谈",
+    "file": "sessions/conversation.svg"
+  },
+  {
+    "name": "user-message",
+    "category": "sessions",
+    "zh": "用户消息",
+    "en": "User message",
+    "keywords": [
+      "会话内容",
+      "用户消息",
+      "user",
+      "message",
+      "定位用户输入"
+    ],
+    "usage": "定位用户输入",
+    "file": "sessions/user-message.svg"
+  },
+  {
+    "name": "assistant-message",
+    "category": "sessions",
+    "zh": "助手消息",
+    "en": "Assistant message",
+    "keywords": [
+      "会话内容",
+      "助手消息",
+      "assistant",
+      "message",
+      "定位代理回复"
+    ],
+    "usage": "定位代理回复",
+    "file": "sessions/assistant-message.svg"
+  },
+  {
+    "name": "tool-call",
+    "category": "sessions",
+    "zh": "工具调用",
+    "en": "Tool call",
+    "keywords": [
+      "会话内容",
+      "工具调用",
+      "tool",
+      "call",
+      "查看工具执行"
+    ],
+    "usage": "查看工具执行",
+    "file": "sessions/tool-call.svg"
+  },
+  {
+    "name": "excerpt",
+    "category": "sessions",
+    "zh": "节选",
+    "en": "Excerpt",
+    "keywords": [
+      "会话内容",
+      "节选",
+      "excerpt",
+      "引用片段"
+    ],
+    "usage": "引用片段",
+    "file": "sessions/excerpt.svg"
+  },
+  {
+    "name": "omitted",
+    "category": "sessions",
+    "zh": "已省略",
+    "en": "Omitted",
+    "keywords": [
+      "会话内容",
+      "已省略",
+      "omitted",
+      "标识折叠片段"
+    ],
+    "usage": "标识折叠片段",
+    "file": "sessions/omitted.svg"
+  },
+  {
+    "name": "request-update",
+    "category": "sessions",
+    "zh": "请求更新",
+    "en": "Request update",
+    "keywords": [
+      "会话内容",
+      "请求更新",
+      "request",
+      "update",
+      "请求会话新内容"
+    ],
+    "usage": "请求会话新内容",
+    "file": "sessions/request-update.svg"
+  },
+  {
+    "name": "project",
+    "category": "sessions",
+    "zh": "项目",
+    "en": "Project",
+    "keywords": [
+      "会话内容",
+      "项目",
+      "project",
+      "按项目归类"
+    ],
+    "usage": "按项目归类",
+    "file": "sessions/project.svg"
+  },
+  {
+    "name": "branch",
+    "category": "sessions",
+    "zh": "分支",
+    "en": "Branch",
+    "keywords": [
+      "会话内容",
+      "分支",
+      "branch",
+      "查看Git分支"
+    ],
+    "usage": "查看Git分支",
+    "file": "sessions/branch.svg"
+  },
+  {
+    "name": "company",
+    "category": "account",
+    "zh": "公司",
+    "en": "Company",
+    "keywords": [
+      "账号与订阅",
+      "公司",
+      "company",
+      "按供应商归类"
+    ],
+    "usage": "按供应商归类",
+    "file": "account/company.svg"
+  },
+  {
+    "name": "subscription",
+    "category": "account",
+    "zh": "订阅",
+    "en": "Subscription",
+    "keywords": [
+      "账号与订阅",
+      "订阅",
+      "subscription",
+      "查看方案与账期"
+    ],
+    "usage": "查看方案与账期",
+    "file": "account/subscription.svg"
+  },
+  {
+    "name": "api-key",
+    "category": "account",
+    "zh": "API密钥",
+    "en": "API key",
+    "keywords": [
+      "账号与订阅",
+      "API密钥",
+      "api",
+      "key",
+      "管理接口凭据"
+    ],
+    "usage": "管理接口凭据",
+    "file": "account/api-key.svg"
+  },
+  {
+    "name": "account",
+    "category": "account",
+    "zh": "账号",
+    "en": "Account",
+    "keywords": [
+      "账号与订阅",
+      "账号",
+      "account",
+      "查看个人资料"
+    ],
+    "usage": "查看个人资料",
+    "file": "account/account.svg"
+  },
+  {
+    "name": "team",
+    "category": "account",
+    "zh": "团队",
+    "en": "Team",
+    "keywords": [
+      "账号与订阅",
+      "团队",
+      "team",
+      "管理成员"
+    ],
+    "usage": "管理成员",
+    "file": "account/team.svg"
+  },
+  {
+    "name": "brand-16",
+    "category": "menubar",
+    "zh": "Cadence 品牌字形 16px",
+    "en": "Cadence brand 16",
+    "keywords": [
+      "菜单栏",
+      "Cadence 品牌字形 16px",
+      "brand",
+      "cadence",
+      "16",
+      "菜单栏应用入口"
+    ],
+    "usage": "菜单栏应用入口（Cadence 标识，与应用图标同源）",
+    "file": "menubar/brand-16.svg"
+  },
+  {
+    "name": "bar-low-16",
+    "category": "menubar",
+    "zh": "低余量条 16px",
+    "en": "Bar low 16",
+    "keywords": [
+      "菜单栏",
+      "低余量条 16px",
+      "bar",
+      "low",
+      "16",
+      "余量较低"
+    ],
+    "usage": "余量较低",
+    "file": "menubar/bar-low-16.svg"
+  },
+  {
+    "name": "bar-mid-16",
+    "category": "menubar",
+    "zh": "中余量条 16px",
+    "en": "Bar mid 16",
+    "keywords": [
+      "菜单栏",
+      "中余量条 16px",
+      "bar",
+      "mid",
+      "16",
+      "余量适中"
+    ],
+    "usage": "余量适中",
+    "file": "menubar/bar-mid-16.svg"
+  },
+  {
+    "name": "bar-high-16",
+    "category": "menubar",
+    "zh": "高余量条 16px",
+    "en": "Bar high 16",
+    "keywords": [
+      "菜单栏",
+      "高余量条 16px",
+      "bar",
+      "high",
+      "16",
+      "余量充足"
+    ],
+    "usage": "余量充足",
+    "file": "menubar/bar-high-16.svg"
+  },
+  {
+    "name": "ring-16",
+    "category": "menubar",
+    "zh": "环形进度 16px",
+    "en": "Ring 16",
+    "keywords": [
+      "菜单栏",
+      "环形进度 16px",
+      "ring",
+      "16",
+      "显示周期比例"
+    ],
+    "usage": "显示周期比例",
+    "file": "menubar/ring-16.svg"
+  },
+  {
+    "name": "alert-16",
+    "category": "menubar",
+    "zh": "告警态 16px",
+    "en": "Alert 16",
+    "keywords": [
+      "菜单栏",
+      "告警态 16px",
+      "alert",
+      "16",
+      "提示额度异常"
+    ],
+    "usage": "提示额度异常",
+    "file": "menubar/alert-16.svg"
+  },
+  {
+    "name": "sync-16",
+    "category": "menubar",
+    "zh": "同步态 16px",
+    "en": "Sync 16",
+    "keywords": [
+      "菜单栏",
+      "同步态 16px",
+      "sync",
+      "16",
+      "显示正在同步"
+    ],
+    "usage": "显示正在同步",
+    "file": "menubar/sync-16.svg"
+  },
+  {
+    "name": "brand-18",
+    "category": "menubar",
+    "zh": "Cadence 品牌字形 18px",
+    "en": "Cadence brand 18",
+    "keywords": [
+      "菜单栏",
+      "Cadence 品牌字形 18px",
+      "brand",
+      "cadence",
+      "18",
+      "菜单栏应用入口"
+    ],
+    "usage": "菜单栏应用入口（Cadence 标识，与应用图标同源）",
+    "file": "menubar/brand-18.svg"
+  },
+  {
+    "name": "bar-low-18",
+    "category": "menubar",
+    "zh": "低余量条 18px",
+    "en": "Bar low 18",
+    "keywords": [
+      "菜单栏",
+      "低余量条 18px",
+      "bar",
+      "low",
+      "18",
+      "余量较低"
+    ],
+    "usage": "余量较低",
+    "file": "menubar/bar-low-18.svg"
+  },
+  {
+    "name": "bar-mid-18",
+    "category": "menubar",
+    "zh": "中余量条 18px",
+    "en": "Bar mid 18",
+    "keywords": [
+      "菜单栏",
+      "中余量条 18px",
+      "bar",
+      "mid",
+      "18",
+      "余量适中"
+    ],
+    "usage": "余量适中",
+    "file": "menubar/bar-mid-18.svg"
+  },
+  {
+    "name": "bar-high-18",
+    "category": "menubar",
+    "zh": "高余量条 18px",
+    "en": "Bar high 18",
+    "keywords": [
+      "菜单栏",
+      "高余量条 18px",
+      "bar",
+      "high",
+      "18",
+      "余量充足"
+    ],
+    "usage": "余量充足",
+    "file": "menubar/bar-high-18.svg"
+  },
+  {
+    "name": "ring-18",
+    "category": "menubar",
+    "zh": "环形进度 18px",
+    "en": "Ring 18",
+    "keywords": [
+      "菜单栏",
+      "环形进度 18px",
+      "ring",
+      "18",
+      "显示周期比例"
+    ],
+    "usage": "显示周期比例",
+    "file": "menubar/ring-18.svg"
+  },
+  {
+    "name": "alert-18",
+    "category": "menubar",
+    "zh": "告警态 18px",
+    "en": "Alert 18",
+    "keywords": [
+      "菜单栏",
+      "告警态 18px",
+      "alert",
+      "18",
+      "提示额度异常"
+    ],
+    "usage": "提示额度异常",
+    "file": "menubar/alert-18.svg"
+  },
+  {
+    "name": "sync-18",
+    "category": "menubar",
+    "zh": "同步态 18px",
+    "en": "Sync 18",
+    "keywords": [
+      "菜单栏",
+      "同步态 18px",
+      "sync",
+      "18",
+      "显示正在同步"
+    ],
+    "usage": "显示正在同步",
+    "file": "menubar/sync-18.svg"
+  }
+]

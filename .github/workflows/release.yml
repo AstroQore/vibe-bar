@@ -50,6 +50,9 @@ jobs:
           sw_vers -productVersion
           xcode-select -p
           swift --version
+          # build_app.sh compiles Resources/AppIcon.icon with actool.
+          xcrun --find actool
+          xcrun actool --version
 
       - name: Resolve release channel
         shell: bash

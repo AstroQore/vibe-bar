@@ -168,7 +168,9 @@ as.
   mini window, settings UI. Thin layer over Core.
 - `Tests/VibeBarCoreTests/` — `swift test` target. Add a test next to the
   area you changed.
-- `Resources/` — `Info.plist`, entitlements, app icon, README assets.
+- `Resources/` — `Info.plist`, entitlements, app icon (`AppIcon.icon`,
+  compiled by `build_app.sh`; `AppIcon.icns` / `AppIcon.png` are rendered
+  from it by `Scripts/render_app_icon.sh`), README assets.
 - `Scripts/build_app.sh` — release packaging.
 
 If your change adds heavy logic in `VibeBarApp`, that's usually a sign it

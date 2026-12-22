@@ -92,15 +92,18 @@ Single SwiftPM package, two product targets and one test target:
 │   ├── Info.plist                 # Bundle ID, version, LSUIElement, CFBundleLocalizations
 │   ├── VibeBar.entitlements       # Empty plist — vibe-bar runs unsandboxed (see § 6)
 │   ├── ThirdPartyLicenses/        # Verbatim licenses for bundled art and fonts
-│   └── AppIcon.icns / AppIcon.png
+│   ├── AppIcon.icon               # Layered Icon Composer app icon, compiled by actool (docs/DESIGN.md § 7.1)
+│   └── AppIcon.icns / AppIcon.png # Flat fallback + README image, rendered from AppIcon.icon
 ├── Scripts/
-│   ├── build_app.sh               # App packaging + nested codesign
+│   ├── build_app.sh               # App packaging, app icon compile + nested codesign
+│   ├── render_app_icon.sh         # Re-renders AppIcon.icns / AppIcon.png from AppIcon.icon
 │   ├── release_app.sh             # ZIP, checksum, signed Sparkle appcast
 │   ├── lint_localization.py       # Fails on a hardcoded string in a migrated file
 │   ├── generate_quota_naming_contract.py # Regenerates docs/contracts/quota-naming-v1.json
 │   ├── demo_home.py               # Builds the demo home README screenshots run on (§ 6.5)
 │   ├── capture_demo_screenshots.sh# Captures every README surface from demo mode (§ 6.5)
 │   └── optimize_screenshots.py    # Palette-quantises the captures (optional, Pillow)
+├── design/                        # Design sources: app-icon studies (Cadence chosen), interface icon library
 ├── docs/
 │   ├── DESIGN.md
 │   ├── screenshots/               # README images; regenerated, never hand-edited (§ 6.5)
@@ -333,12 +336,18 @@ What the script does (so each phase in its output is recognizable):
    location before falling back to `Bundle.module`.
 6. Copies the versioned `Sparkle.framework` tree under
    `Contents/Frameworks`, preserving symlinks and executable permissions.
-7. Copies `Resources/Info.plist` and `Resources/AppIcon.icns` into the
-   bundle.
-8. Writes `Contents/PkgInfo`.
-9. Signs Sparkle's nested helpers in the documented order, then signs the
+7. Copies `Resources/Info.plist` into the bundle.
+8. Compiles the layered app icon `Resources/AppIcon.icon` with
+   `xcrun actool` (`--app-icon AppIcon`, `--platform macosx`, the
+   bundle's `LSMinimumSystemVersion`) into `Contents/Resources/Assets.car`,
+   copies the flat fallback `Resources/AppIcon.icns` beside it, and merges
+   the keys actool emits (`CFBundleIconName`, `CFBundleIconFile`) into the
+   built `Info.plist`. A missing `actool` or an empty result fails the
+   build. See `docs/DESIGN.md` § 7.1.
+9. Writes `Contents/PkgInfo`.
+10. Signs Sparkle's nested helpers in the documented order, then signs the
    outer app with `Resources/VibeBar.entitlements`.
-10. Runs strict deep signature verification.
+11. Runs strict deep signature verification.
 
 The output bundle is `.build/Vibe Bar.app` (the bundle name has a
 literal space).

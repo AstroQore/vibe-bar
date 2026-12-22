@@ -49,11 +49,15 @@ mismatches fail before an asset is uploaded.
 
 `.github/workflows/release.yml` runs on GitHub's macOS 26 runner. It:
 
-1. checks out the tagged source and reports the active toolchain;
+1. checks out the tagged source and reports the active toolchain, including
+   `actool`, which compiles the app icon;
 2. optionally imports a Developer ID certificate;
 3. runs the complete Swift test suite;
-4. builds and signs the release app;
-5. verifies the strict code signature and rejects sandboxed entitlements;
+4. builds and signs the release app, compiling `Resources/AppIcon.icon`
+   into `Assets.car` before signing;
+5. verifies the compiled icon (`Assets.car`, the `AppIcon.icns` fallback
+   and `CFBundleIconName`), the strict code signature, and rejects
+   sandboxed entitlements;
 6. optionally notarizes and staples a Developer ID build;
 7. creates an architecture-labelled ZIP and SHA-256 checksum;
 8. preserves the current shared appcast, signs the ZIP with Sparkle's EdDSA

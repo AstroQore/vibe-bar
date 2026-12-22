@@ -1,0 +1,867 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Vibe Bar · 界面图标</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#20303c;background:#f6f8f9;font:14px system-ui}
+header,section{padding:28px 5vw}header{display:flex;align-items:center;gap:20px;flex-wrap:wrap}
+h1{font-size:19px;margin:0 auto 0 0}a{color:inherit;text-underline-offset:5px}
+.dark{background:#171d23;color:#dde5eb}h2{font-size:27px;margin:0}
+h3{margin:36px 0 12px;font-weight:550}small{font:12px ui-monospace,monospace;opacity:.7}
+ul{display:grid;grid-template-columns:repeat(auto-fit,minmax(138px,1fr));padding:0;margin:0;border-top:1px solid #81909f55}
+li{list-style:none;text-align:center;padding:22px 0 16px;border-bottom:1px solid #81909f33}
+svg{display:block;margin:0 auto 12px}b{display:block;font-weight:500;font-size:13px}
+code{display:block;font-size:11px;opacity:.74;margin-top:5px}
+body:has(input:checked) svg[width="24"]{width:16px;height:16px;margin-bottom:20px}
+</style></head><body><header><h1>Vibe Bar / 界面图标</h1>
+<label><input type="checkbox"/> 常规图标缩至 16px</label>
+<a href="#light">浅色</a><a href="#dark">深色</a></header>
+<section id="light" class="light"><h2>浅色 · 116</h2><h3>导航 <small>navigation / 13</small></h3><ul><li title="订阅余量"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 18A9 9 0 1 1 20 18M12 14L17 9M6 13H7M12 7V8"/>
+  <circle cx="12" cy="14" r="1.55" stroke="none" fill="currentColor"/>
+</svg><b>额度</b><code>quota</code></li>
+<li title="查看消耗变化"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 20V14M10 20V10M16 20V13M4 9L10 4L16 7L21 3M21 20V10"/>
+</svg><b>用量分析</b><code>analytics</code></li>
+<li title="浏览统计报告"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="5" y="3" width="14" height="18" rx="2.5"/>
+  <path d="M9 8H15M9 12H15M9 16H12"/>
+</svg><b>报表</b><code>reports</code></li>
+<li title="浏览历史对话"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M7 16L3 19V7Q3 4 6 4H15Q18 4 18 7V13Q18 16 15 16ZM9 20H18Q21 20 21 17V9"/>
+</svg><b>会话</b><code>sessions</code></li>
+<li title="管理同步终端"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M10 17H5Q3 17 3 15V6Q3 4 5 4H17Q19 4 19 6M8 17V20M6 20H10"/>
+  <rect x="13" y="9" width="8" height="12" rx="2"/>
+</svg><b>设备</b><code>devices</code></li>
+<li title="切换工作区域"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="4" width="18" height="16" rx="3"/>
+  <path d="M9 4V20M13 10L15 12L13 14M17 14H18"/>
+</svg><b>工作台</b><code>workbench</code></li>
+<li title="调整应用选项"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M3 7H6M11 7H21M3 17H13M18 17H21"/>
+  <circle cx="8.5" cy="7" r="2.5"/>
+  <circle cx="15.5" cy="17" r="2.5"/>
+</svg><b>设置</b><code>settings</code></li>
+<li title="检索知识与笔记"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M6 17H18Q20 17 20 15V5Q20 3 18 3H7Q4 3 4 6V18Q4 21 7 21H20M18 17V21M9 3V11L12 9L15 11V3"/>
+</svg><b>记忆</b><code>memory</code></li>
+<li title="管理可复用能力"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 8V5Q4 4 5 4H10C9 10 17 10 16 4H19Q20 4 20 5V19Q20 20 19 20H5Q4 20 4 19V15C10 16 10 7 4 8Z"/>
+</svg><b>技能</b><code>skills</code></li>
+<li title="选择编码代理"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="7" width="18" height="13" rx="3"/>
+  <path d="M7 4H17M9 12V15M15 12V15"/>
+</svg><b>Agent库</b><code>agent-library</code></li>
+<li title="配置电子纸显示"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="5" width="18" height="14" rx="2"/>
+  <path d="M7 15V12M11 15V9M15 15V11"/>
+  <circle cx="18" cy="8" r="1" stroke="none" fill="currentColor"/>
+</svg><b>墨水屏</b><code>e-ink</code></li>
+<li title="回看周期变动"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 10A8.5 8.5 0 1 1 5 17M4 5V10H9M12 8V13L15 15"/>
+</svg><b>重置记录</b><code>reset-history</code></li>
+<li title="查看提醒"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M6 10A6 6 0 0 1 18 10Q18 14 20 16Q21 17 19 17H5Q3 17 4 16Q6 14 6 10M10 20Q12 22 14 20M12 3V4"/>
+</svg><b>通知</b><code>notifications</code></li></ul><h3>操作 <small>actions / 27</small></h3><ul><li title="重新获取数据"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 10A8.5 8.5 0 0 1 19 7L20 9M20 4V9H15M20 14A8.5 8.5 0 0 1 5 17L4 15M4 20V15H9"/>
+</svg><b>刷新</b><code>refresh</code></li>
+<li title="限定结果范围"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M3 5H21L14 13V18L10 20V13Z"/>
+</svg><b>筛选</b><code>filter</code></li>
+<li title="更改列表顺序"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M7 20V4L3 8M7 4L11 8M17 4V20L13 16M17 20L21 16"/>
+</svg><b>排序</b><code>sort</code></li>
+<li title="查找匹配项"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="10.5" cy="10.5" r="7"/>
+  <path d="M16 16L21 21"/>
+</svg><b>搜索</b><code>search</code></li>
+<li title="保存到文件"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 3V15M7 10L12 15L17 10M4 15V18Q4 20 6 20H18Q20 20 20 18V15"/>
+</svg><b>导出</b><code>export</code></li>
+<li title="调用系统分享"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 15V3M7 8L12 3L17 8M5 11V19Q5 21 7 21H17Q19 21 19 19V11"/>
+</svg><b>分享</b><code>share</code></li>
+<li title="写入剪贴板"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="8" y="8" width="13" height="13" rx="2.5"/>
+  <path d="M5 16Q3 16 3 14V5Q3 3 5 3H14Q16 3 16 5"/>
+</svg><b>复制</b><code>copy</code></li>
+<li title="读取剪贴板"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="8" y="3" width="8" height="5" rx="1.5"/>
+  <path d="M8 5H6Q5 5 5 7V19Q5 21 7 21H17Q19 21 19 19V7Q19 5 16 5M9 12H15M9 16H13"/>
+</svg><b>粘贴</b><code>paste</code></li>
+<li title="新建条目"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 12H20M12 4V20"/>
+</svg><b>添加</b><code>add</code></li>
+<li title="删除列表项"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 12H20"/>
+</svg><b>移除</b><code>remove</code></li>
+<li title="修改内容"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 15L15 4Q16 3 17 4L20 7Q21 8 20 9L9 20L3 21ZM13 6L18 11"/>
+</svg><b>编辑</b><code>edit</code></li>
+<li title="置顶常用项"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M10 3L21 14M12 5L7 10L3 11L13 21L14 17L19 12M8 16L3 21"/>
+</svg><b>固定</b><code>pin</code></li>
+<li title="显示子项"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M5 9L12 16L19 9"/>
+</svg><b>展开</b><code>expand</code></li>
+<li title="隐藏子项"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M5 15L12 8L19 15"/>
+</svg><b>收起</b><code>collapse</code></li>
+<li title="在另一应用查看"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M10 5H6Q4 5 4 7V18Q4 20 6 20H17Q19 20 19 18V14M11 13L21 3M13 3H21V11"/>
+</svg><b>外部打开</b><code>open-external</code></li>
+<li title="回到上一级"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M15 5L8 12L15 19"/>
+</svg><b>返回</b><code>back</code></li>
+<li title="显示其他操作"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="5" cy="12" r="1.6" stroke="none" fill="currentColor"/>
+  <circle cx="12" cy="12" r="1.6" stroke="none" fill="currentColor"/>
+  <circle cx="19" cy="12" r="1.6" stroke="none" fill="currentColor"/>
+</svg><b>更多</b><code>more</code></li>
+<li title="关闭当前视图"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M5 5L19 19M5 19L19 5"/>
+</svg><b>关闭</b><code>close</code></li>
+<li title="应用当前选择"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 12L10 18L20 6"/>
+</svg><b>确认</b><code>confirm</code></li>
+<li title="连接两台设备"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M11 7L13 5A4.25 4.25 0 0 1 19 11L16 14M13 17L11 19A4.25 4.25 0 0 1 5 13L8 10M9 15L15 9"/>
+</svg><b>配对</b><code>pair</code></li>
+<li title="注册新终端"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M13 21H6Q4 21 4 19V5Q4 3 6 3H14Q16 3 16 5V9M14 15H21M17.5 11.5V18.5M9 17H11"/>
+</svg><b>添加设备</b><code>add-device</code></li>
+<li title="授权配对请求"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 3L20 6V11Q20 17 12 21Q4 17 4 11V6ZM8 12L11 15L16 9"/>
+</svg><b>批准</b><code>approve</code></li>
+<li title="恢复上一步"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M9 4L3 10L9 16M3 10H14Q21 10 21 17V19"/>
+</svg><b>撤销</b><code>undo</code></li>
+<li title="解除本机同步"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 4H7Q4 4 4 7V17Q4 20 7 20H12M10 12H21M17 8L21 12L17 16"/>
+</svg><b>离开同步组</b><code>leave-group</code></li>
+<li title="进入账号"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M13 4H18Q20 4 20 6V18Q20 20 18 20H13M3 12H15M10 7L15 12L10 17"/>
+</svg><b>登录</b><code>sign-in</code></li>
+<li title="注销当前账号"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M13 4H18Q20 4 20 6V18Q20 20 18 20H13M15 12H3M8 7L3 12L8 17"/>
+</svg><b>退出登录</b><code>sign-out</code></li>
+<li title="结束应用"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 3V12M7 6A8 8 0 1 0 17 6"/>
+</svg><b>退出</b><code>quit</code></li></ul><h3>状态 <small>status / 13</small></h3><ul><li title="终端可达"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="12" cy="12" r="8"/>
+  <circle cx="12" cy="12" r="3.5" stroke="none" fill="currentColor"/>
+</svg><b>在线</b><code>online</code></li>
+<li title="终端断开"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="12" cy="12" r="8"/>
+  <path d="M6 18L18 6"/>
+</svg><b>离线</b><code>offline</code></li>
+<li title="正在交换数据"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M3 8H20L15 3M21 16H4L9 21"/>
+</svg><b>同步中</b><code>syncing</code></li>
+<li title="数据已对齐"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M3 8H20L15 3M11 16H4L9 21M14 15L17 18L21 12"/>
+</svg><b>已同步</b><code>synced</code></li>
+<li title="提示缓存超时"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 21A9 9 0 1 1 21 11M12 7V12L15 14M19 14V17"/>
+  <circle cx="19" cy="20.5" r="1" stroke="none" fill="currentColor"/>
+</svg><b>数据过时</b><code>stale</code></li>
+<li title="需要关注"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M10.5 5Q12 2 13.5 5L21 18Q22 20 19 20H5Q2 20 3 18ZM12 10V13"/>
+  <circle cx="12" cy="16.5" r="1" stroke="none" fill="currentColor"/>
+</svg><b>警告</b><code>warning</code></li>
+<li title="操作失败"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="12" cy="12" r="9"/>
+  <path d="M9 9L15 15M9 15L15 9"/>
+</svg><b>错误</b><code>error</code></li>
+<li title="检查通过"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="12" cy="12" r="9"/>
+  <path d="M8 12L11 15L16 9"/>
+</svg><b>正常</b><code>ok</code></li>
+<li title="任务挂起"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="12" cy="12" r="9"/>
+  <path d="M10 9V15M14 9V15"/>
+</svg><b>已暂停</b><code>paused</code></li>
+<li title="仅允许查看"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M3 12Q12 -2 21 12Q12 26 3 12Z"/>
+  <circle cx="12" cy="12" r="3"/>
+</svg><b>只读</b><code>read-only</code></li>
+<li title="需要解锁"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="5" y="10" width="14" height="11" rx="2.5"/>
+  <path d="M8 10V7A4 4 0 0 1 16 7V10M12 14V17"/>
+</svg><b>已锁定</b><code>locked</code></li>
+<li title="受保护的传输"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 3L20 6V11Q20 17 12 21Q4 17 4 11V6ZM12 12V15"/>
+  <circle cx="12" cy="10.5" r="1.8" stroke="none" fill="currentColor"/>
+</svg><b>加密</b><code>encrypted</code></li>
+<li title="预测样本不足"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 19H20M5 14L10 10L14 12"/>
+  <circle cx="17" cy="8.5" r="1.1" stroke="none" fill="currentColor"/>
+  <circle cx="20" cy="5" r="1.1" stroke="none" fill="currentColor"/>
+</svg><b>学习中</b><code>learning</code></li></ul><h3>额度概念 <small>quota / 14</small></h3><ul><li title="显示上限"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 17V7H20V17M8 17V14M12 17V10M16 17V12"/>
+</svg><b>限额</b><code>limit</code></li>
+<li title="短周期额度"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 3A9 9 0 1 1 3 12M12 3V6M15 8H10L9 12H13A2.5 2.5 0 0 1 13 17H9"/>
+  <circle cx="5.5" cy="6" r="1.1" stroke="none" fill="currentColor"/>
+</svg><b>5小时窗口</b><code>five-hour</code></li>
+<li title="七天额度周期"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="5" width="18" height="16" rx="3"/>
+  <path d="M8 3V7M16 3V7M9 11H15L11 17"/>
+</svg><b>每周窗口</b><code>weekly</code></li>
+<li title="按月刷新额度"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="5" width="18" height="16" rx="3"/>
+  <path d="M8 3V7M16 3V7M7 11H17M7 16H12"/>
+</svg><b>每月窗口</b><code>monthly</code></li>
+<li title="开始新周期"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 10A8.5 8.5 0 1 1 5 17M4 5V10H9"/>
+</svg><b>重置</b><code>reset</code></li>
+<li title="使用额外重置次数"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 5H20V9C16 9 16 15 20 15V19H4V15C8 15 8 9 4 9ZM12 8V10M12 14V16"/>
+</svg><b>重置券</b><code>reset-pass</code></li>
+<li title="外推未来消耗"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M3 18L9 12L13 14M17 5H21V9"/>
+  <circle cx="16" cy="10" r="1" stroke="none" fill="currentColor"/>
+</svg><b>预测</b><code>forecast</code></li>
+<li title="估算耗尽时间"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 18L10 12L13 14M21 4V20"/>
+  <circle cx="16" cy="11" r="1" stroke="none" fill="currentColor"/>
+  <circle cx="18" cy="8" r="1" stroke="none" fill="currentColor"/>
+</svg><b>预计用完</b><code>depletion</code></li>
+<li title="余量充足"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="7" width="18" height="10" rx="3"/>
+  <path d="M7 11V13M11 11V13M15 11V13"/>
+</svg><b>富余</b><code>surplus</code></li>
+<li title="剩余额度偏低"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="7" width="18" height="10" rx="3"/>
+  <path d="M7 11V13"/>
+</svg><b>偏紧</b><code>tight</code></li>
+<li title="消耗快于时间进度"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M3 8H20M3 16H11M14 12V20"/>
+</svg><b>超前于时间</b><code>ahead</code></li>
+<li title="消耗慢于时间进度"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M3 8H8M3 16H11M14 4V20"/>
+</svg><b>落后于时间</b><code>behind</code></li>
+<li title="窗口已过比例"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 3A9 9 0 1 1 3 12M12 3V12H18"/>
+  <circle cx="5.5" cy="6" r="1.1" stroke="none" fill="currentColor"/>
+</svg><b>时间进度</b><code>time-progress</code></li>
+<li title="拆分不同来源"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="7" width="18" height="10" rx="3"/>
+  <path d="M9 7V17M16 7V17"/>
+</svg><b>来源分段</b><code>segments</code></li></ul><h3>用量概念 <small>usage / 10</small></h3><ul><li title="估算货币成本"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="12" cy="12" r="9"/>
+  <path d="M15 8H11A2 2 0 0 0 11 12H13A2 2 0 0 1 13 16H9M12 6V8M12 16V18"/>
+</svg><b>花费</b><code>cost</code></li>
+<li title="统计Token数量"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 3L20 7.5V16.5L12 21L4 16.5V7.5ZM9 10H15M12 10V15"/>
+</svg><b>词元</b><code>token</code></li>
+<li title="对比模型使用量"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 3L21 8L12 13L3 8ZM3 12L12 17L21 12M3 16L12 21L21 16"/>
+</svg><b>模型</b><code>model</code></li>
+<li title="按客户端统计"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="4" width="18" height="16" rx="3"/>
+  <path d="M7 9L10 12L7 15M13 15H17"/>
+</svg><b>编码工具</b><code>harness</code></li>
+<li title="浏览活跃分布"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="4" y="4" width="6" height="6" rx="1.5"/>
+  <rect x="14" y="4" width="6" height="6" rx="1.5"/>
+  <rect x="4" y="14" width="6" height="6" rx="1.5"/>
+  <rect x="14" y="14" width="6" height="6" rx="1.5" stroke="none" fill="currentColor"/>
+</svg><b>热力图</b><code>heatmap</code></li>
+<li title="指标环比增加"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M3 17L9 11L13 15L21 6M14 6H21V13"/>
+</svg><b>趋势上升</b><code>trend-up</code></li>
+<li title="指标环比减少"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M3 7L9 13L13 9L21 18M14 18H21V11"/>
+</svg><b>趋势下降</b><code>trend-down</code></li>
+<li title="比较每日平均值"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M5 19V16M12 19V10M19 19V13M3 5H21"/>
+</svg><b>日均</b><code>daily-average</code></li>
+<li title="查看月度统计"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="5" width="18" height="16" rx="3"/>
+  <path d="M8 3V7M16 3V7M8 17V15M12 17V11M16 17V13"/>
+</svg><b>月度汇总</b><code>monthly-total</code></li>
+<li title="查看构成比例"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M10 4A8.5 8.5 0 1 0 20 14H10ZM14 3V10H21Q20 4 14 3Z"/>
+</svg><b>占比</b><code>share-of-total</code></li></ul><h3>设备类型 <small>devices / 11</small></h3><ul><li title="识别便携电脑"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M5 16V7Q5 5 7 5H17Q19 5 19 7V16M3 16H21L19 19H5Z"/>
+</svg><b>Mac笔记本</b><code>macbook</code></li>
+<li title="识别桌面电脑"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="4" width="18" height="13" rx="2.5"/>
+  <path d="M12 17V20M8 20H16M3 13H21"/>
+</svg><b>Mac台式</b><code>mac-desktop</code></li>
+<li title="识别手机"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="6" y="3" width="12" height="18" rx="3"/>
+  <path d="M10 6H14M11 18H13"/>
+</svg><b>iPhone</b><code>iphone</code></li>
+<li title="识别折叠手机"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="5" y="3" width="14" height="18" rx="3"/>
+  <path d="M9 3V21M13 6H15"/>
+</svg><b>Duo合上</b><code>duo-folded</code></li>
+<li title="识别展开双屏"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="4" width="18" height="16" rx="2.5"/>
+  <path d="M12 4V20M7 7H8M16 7H17"/>
+</svg><b>Duo展开</b><code>duo-open</code></li>
+<li title="识别托管节点"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="4" width="18" height="16" rx="3"/>
+  <path d="M3 12H21M14 8H17M14 16H17"/>
+  <circle cx="7" cy="8" r="1" stroke="none" fill="currentColor"/>
+  <circle cx="7" cy="16" r="1" stroke="none" fill="currentColor"/>
+</svg><b>服务器</b><code>server</code></li>
+<li title="标识Probe采样端"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M7 5Q1 11 7 17M17 5Q23 11 17 17M12 13V21"/>
+  <circle cx="12" cy="11" r="2.5"/>
+</svg><b>采集器</b><code>probe</code></li>
+<li title="标识Relay转发端"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="6" cy="12" r="3"/>
+  <circle cx="18" cy="6" r="2.8"/>
+  <circle cx="18" cy="18" r="2.8"/>
+  <path d="M9 12H12V6H15M12 12V18H15"/>
+</svg><b>中继</b><code>relay</code></li>
+<li title="识别电子纸终端"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="5" width="18" height="14" rx="2"/>
+  <path d="M7 9H13M7 13H11"/>
+  <circle cx="18" cy="8" r="1" stroke="none" fill="currentColor"/>
+</svg><b>墨水屏面板</b><code>e-ink-panel</code></li>
+<li title="识别腕表"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="5" y="6" width="14" height="12" rx="4"/>
+  <path d="M8 6L9 3H15L16 6M8 18L9 21H15L16 18M12 9V12L14 13"/>
+</svg><b>Apple手表</b><code>apple-watch</code></li>
+<li title="配置桌面卡片"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="4" width="18" height="16" rx="4"/>
+  <rect x="7" y="8" width="4" height="8" rx="1.5"/>
+  <path d="M15 9H17M15 13H17"/>
+</svg><b>小组件</b><code>widget</code></li></ul><h3>会话内容 <small>sessions / 9</small></h3><ul><li title="打开完整交谈"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M7 18L3 21V7Q3 4 6 4H18Q21 4 21 7V15Q21 18 18 18ZM8 11H16"/>
+</svg><b>对话</b><code>conversation</code></li>
+<li title="定位用户输入"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M7 18L3 21V7Q3 4 6 4H18Q21 4 21 7V15Q21 18 18 18ZM9 15Q12 12 15 15"/>
+  <circle cx="12" cy="9" r="2"/>
+</svg><b>用户消息</b><code>user-message</code></li>
+<li title="定位代理回复"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M17 18L21 21V7Q21 4 18 4H6Q3 4 3 7V15Q3 18 6 18ZM9 9V13M15 9V13"/>
+</svg><b>助手消息</b><code>assistant-message</code></li>
+<li title="查看工具执行"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M8 6L3 12L8 18M16 6L21 12L16 18M14 4L10 20"/>
+</svg><b>工具调用</b><code>tool-call</code></li>
+<li title="引用片段"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 5V19M9 7H20M9 12H20M9 17H15"/>
+</svg><b>节选</b><code>excerpt</code></li>
+<li title="标识折叠片段"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M7 5H4V19H7M17 5H20V19H17"/>
+  <circle cx="8" cy="12" r="1" stroke="none" fill="currentColor"/>
+  <circle cx="12" cy="12" r="1" stroke="none" fill="currentColor"/>
+  <circle cx="16" cy="12" r="1" stroke="none" fill="currentColor"/>
+</svg><b>已省略</b><code>omitted</code></li>
+<li title="请求会话新内容"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M10 18H7L3 21V7Q3 4 6 4H18Q21 4 21 7V10M13 16L17 12L21 16M17 12V21"/>
+</svg><b>请求更新</b><code>request-update</code></li>
+<li title="按项目归类"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M3 7Q3 5 5 5H10L13 8H19Q21 8 21 10V17Q21 19 19 19H5Q3 19 3 17Z"/>
+</svg><b>项目</b><code>project</code></li>
+<li title="查看Git分支"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="6" cy="6" r="2.5"/>
+  <circle cx="6" cy="18" r="2.5"/>
+  <circle cx="18" cy="7" r="2.5"/>
+  <path d="M6 9V15M6 15C6 11 18 15 18 10"/>
+</svg><b>分支</b><code>branch</code></li></ul><h3>账号与订阅 <small>account / 5</small></h3><ul><li title="按供应商归类"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 20V4H14V20M14 10H20V20M3 20H21M8 8H10M8 12H10"/>
+</svg><b>公司</b><code>company</code></li>
+<li title="查看方案与账期"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="5" width="18" height="14" rx="3"/>
+  <path d="M3 10H21M7 15H11"/>
+</svg><b>订阅</b><code>subscription</code></li>
+<li title="管理接口凭据"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="8" cy="15" r="5"/>
+  <path d="M12 12L21 3M16 8L19 11M19 5L21 7"/>
+</svg><b>API密钥</b><code>api-key</code></li>
+<li title="查看个人资料"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="12" cy="8" r="4"/>
+  <path d="M4 20C4 13 20 13 20 20"/>
+</svg><b>账号</b><code>account</code></li>
+<li title="管理成员"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="9" cy="8" r="3.5"/>
+  <path d="M3 20C3 13 15 13 15 20M16 5C21 5 21 12 16 12M17 15Q21 16 21 20"/>
+</svg><b>团队</b><code>team</code></li></ul><h3>菜单栏 <small>menubar / 14</small></h3><ul><li title="菜单栏应用入口（Cadence 标识，与应用图标同源）"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="1" y="6" width="2" height="4" rx="1" stroke="none" fill="currentColor"/>
+  <rect x="4" y="2" width="2" height="10" rx="1" stroke="none" fill="currentColor"/>
+  <rect x="7" y="5" width="2" height="6" rx="1" stroke="none" fill="currentColor"/>
+  <rect x="10" y="4" width="2" height="10" rx="1" stroke="none" fill="currentColor"/>
+  <rect x="13" y="6" width="2" height="4" rx="1" stroke="none" fill="currentColor"/>
+</svg><b>Cadence 品牌字形 16px</b><code>brand-16</code></li>
+<li title="余量较低"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="2" y="4" width="12" height="8" rx="2"/>
+  <rect x="4" y="6" width="2" height="4" rx="0" stroke="none" fill="currentColor"/>
+</svg><b>低余量条 16px</b><code>bar-low-16</code></li>
+<li title="余量适中"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="2" y="4" width="12" height="8" rx="2"/>
+  <rect x="4" y="6" width="4" height="4" rx="0" stroke="none" fill="currentColor"/>
+</svg><b>中余量条 16px</b><code>bar-mid-16</code></li>
+<li title="余量充足"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="2" y="4" width="12" height="8" rx="2"/>
+  <rect x="4" y="6" width="8" height="4" rx="0" stroke="none" fill="currentColor"/>
+</svg><b>高余量条 16px</b><code>bar-high-16</code></li>
+<li title="显示周期比例"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M8 2A6 6 0 1 1 2 8M8 2V5"/>
+</svg><b>环形进度 16px</b><code>ring-16</code></li>
+<li title="提示额度异常"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M8 1L15 15H1ZM8 7V9"/>
+  <circle cx="8" cy="12" r="1" stroke="none" fill="currentColor"/>
+</svg><b>告警态 16px</b><code>alert-16</code></li>
+<li title="显示正在同步"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M2 5H14L11 2M14 11H2L5 14"/>
+</svg><b>同步态 16px</b><code>sync-16</code></li>
+<li title="菜单栏应用入口（Cadence 标识，与应用图标同源）"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="2" y="7" width="2" height="4" rx="1" stroke="none" fill="currentColor"/>
+  <rect x="5" y="3" width="2" height="10" rx="1" stroke="none" fill="currentColor"/>
+  <rect x="8" y="6" width="2" height="6" rx="1" stroke="none" fill="currentColor"/>
+  <rect x="11" y="5" width="2" height="10" rx="1" stroke="none" fill="currentColor"/>
+  <rect x="14" y="7" width="2" height="4" rx="1" stroke="none" fill="currentColor"/>
+</svg><b>Cadence 品牌字形 18px</b><code>brand-18</code></li>
+<li title="余量较低"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="2" y="4" width="14" height="10" rx="2"/>
+  <rect x="4" y="6" width="2" height="6" rx="0" stroke="none" fill="currentColor"/>
+</svg><b>低余量条 18px</b><code>bar-low-18</code></li>
+<li title="余量适中"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="2" y="4" width="14" height="10" rx="2"/>
+  <rect x="4" y="6" width="5" height="6" rx="0" stroke="none" fill="currentColor"/>
+</svg><b>中余量条 18px</b><code>bar-mid-18</code></li>
+<li title="余量充足"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="2" y="4" width="14" height="10" rx="2"/>
+  <rect x="4" y="6" width="10" height="6" rx="0" stroke="none" fill="currentColor"/>
+</svg><b>高余量条 18px</b><code>bar-high-18</code></li>
+<li title="显示周期比例"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M9 2A7 7 0 1 1 2 9M9 2V5"/>
+</svg><b>环形进度 18px</b><code>ring-18</code></li>
+<li title="提示额度异常"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M9 1L17 16H1ZM9 7V10"/>
+  <circle cx="9" cy="13" r="1" stroke="none" fill="currentColor"/>
+</svg><b>告警态 18px</b><code>alert-18</code></li>
+<li title="显示正在同步"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M2 6H16L12 2M16 12H2L6 16"/>
+</svg><b>同步态 18px</b><code>sync-18</code></li></ul></section><section id="dark" class="dark"><h2>深色 · 116</h2><h3>导航 <small>navigation / 13</small></h3><ul><li title="订阅余量"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 18A9 9 0 1 1 20 18M12 14L17 9M6 13H7M12 7V8"/>
+  <circle cx="12" cy="14" r="1.55" stroke="none" fill="currentColor"/>
+</svg><b>额度</b><code>quota</code></li>
+<li title="查看消耗变化"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 20V14M10 20V10M16 20V13M4 9L10 4L16 7L21 3M21 20V10"/>
+</svg><b>用量分析</b><code>analytics</code></li>
+<li title="浏览统计报告"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="5" y="3" width="14" height="18" rx="2.5"/>
+  <path d="M9 8H15M9 12H15M9 16H12"/>
+</svg><b>报表</b><code>reports</code></li>
+<li title="浏览历史对话"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M7 16L3 19V7Q3 4 6 4H15Q18 4 18 7V13Q18 16 15 16ZM9 20H18Q21 20 21 17V9"/>
+</svg><b>会话</b><code>sessions</code></li>
+<li title="管理同步终端"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M10 17H5Q3 17 3 15V6Q3 4 5 4H17Q19 4 19 6M8 17V20M6 20H10"/>
+  <rect x="13" y="9" width="8" height="12" rx="2"/>
+</svg><b>设备</b><code>devices</code></li>
+<li title="切换工作区域"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="4" width="18" height="16" rx="3"/>
+  <path d="M9 4V20M13 10L15 12L13 14M17 14H18"/>
+</svg><b>工作台</b><code>workbench</code></li>
+<li title="调整应用选项"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M3 7H6M11 7H21M3 17H13M18 17H21"/>
+  <circle cx="8.5" cy="7" r="2.5"/>
+  <circle cx="15.5" cy="17" r="2.5"/>
+</svg><b>设置</b><code>settings</code></li>
+<li title="检索知识与笔记"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M6 17H18Q20 17 20 15V5Q20 3 18 3H7Q4 3 4 6V18Q4 21 7 21H20M18 17V21M9 3V11L12 9L15 11V3"/>
+</svg><b>记忆</b><code>memory</code></li>
+<li title="管理可复用能力"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 8V5Q4 4 5 4H10C9 10 17 10 16 4H19Q20 4 20 5V19Q20 20 19 20H5Q4 20 4 19V15C10 16 10 7 4 8Z"/>
+</svg><b>技能</b><code>skills</code></li>
+<li title="选择编码代理"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="7" width="18" height="13" rx="3"/>
+  <path d="M7 4H17M9 12V15M15 12V15"/>
+</svg><b>Agent库</b><code>agent-library</code></li>
+<li title="配置电子纸显示"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="5" width="18" height="14" rx="2"/>
+  <path d="M7 15V12M11 15V9M15 15V11"/>
+  <circle cx="18" cy="8" r="1" stroke="none" fill="currentColor"/>
+</svg><b>墨水屏</b><code>e-ink</code></li>
+<li title="回看周期变动"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 10A8.5 8.5 0 1 1 5 17M4 5V10H9M12 8V13L15 15"/>
+</svg><b>重置记录</b><code>reset-history</code></li>
+<li title="查看提醒"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M6 10A6 6 0 0 1 18 10Q18 14 20 16Q21 17 19 17H5Q3 17 4 16Q6 14 6 10M10 20Q12 22 14 20M12 3V4"/>
+</svg><b>通知</b><code>notifications</code></li></ul><h3>操作 <small>actions / 27</small></h3><ul><li title="重新获取数据"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 10A8.5 8.5 0 0 1 19 7L20 9M20 4V9H15M20 14A8.5 8.5 0 0 1 5 17L4 15M4 20V15H9"/>
+</svg><b>刷新</b><code>refresh</code></li>
+<li title="限定结果范围"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M3 5H21L14 13V18L10 20V13Z"/>
+</svg><b>筛选</b><code>filter</code></li>
+<li title="更改列表顺序"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M7 20V4L3 8M7 4L11 8M17 4V20L13 16M17 20L21 16"/>
+</svg><b>排序</b><code>sort</code></li>
+<li title="查找匹配项"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="10.5" cy="10.5" r="7"/>
+  <path d="M16 16L21 21"/>
+</svg><b>搜索</b><code>search</code></li>
+<li title="保存到文件"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 3V15M7 10L12 15L17 10M4 15V18Q4 20 6 20H18Q20 20 20 18V15"/>
+</svg><b>导出</b><code>export</code></li>
+<li title="调用系统分享"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 15V3M7 8L12 3L17 8M5 11V19Q5 21 7 21H17Q19 21 19 19V11"/>
+</svg><b>分享</b><code>share</code></li>
+<li title="写入剪贴板"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="8" y="8" width="13" height="13" rx="2.5"/>
+  <path d="M5 16Q3 16 3 14V5Q3 3 5 3H14Q16 3 16 5"/>
+</svg><b>复制</b><code>copy</code></li>
+<li title="读取剪贴板"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="8" y="3" width="8" height="5" rx="1.5"/>
+  <path d="M8 5H6Q5 5 5 7V19Q5 21 7 21H17Q19 21 19 19V7Q19 5 16 5M9 12H15M9 16H13"/>
+</svg><b>粘贴</b><code>paste</code></li>
+<li title="新建条目"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 12H20M12 4V20"/>
+</svg><b>添加</b><code>add</code></li>
+<li title="删除列表项"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 12H20"/>
+</svg><b>移除</b><code>remove</code></li>
+<li title="修改内容"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 15L15 4Q16 3 17 4L20 7Q21 8 20 9L9 20L3 21ZM13 6L18 11"/>
+</svg><b>编辑</b><code>edit</code></li>
+<li title="置顶常用项"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M10 3L21 14M12 5L7 10L3 11L13 21L14 17L19 12M8 16L3 21"/>
+</svg><b>固定</b><code>pin</code></li>
+<li title="显示子项"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M5 9L12 16L19 9"/>
+</svg><b>展开</b><code>expand</code></li>
+<li title="隐藏子项"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M5 15L12 8L19 15"/>
+</svg><b>收起</b><code>collapse</code></li>
+<li title="在另一应用查看"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M10 5H6Q4 5 4 7V18Q4 20 6 20H17Q19 20 19 18V14M11 13L21 3M13 3H21V11"/>
+</svg><b>外部打开</b><code>open-external</code></li>
+<li title="回到上一级"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M15 5L8 12L15 19"/>
+</svg><b>返回</b><code>back</code></li>
+<li title="显示其他操作"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="5" cy="12" r="1.6" stroke="none" fill="currentColor"/>
+  <circle cx="12" cy="12" r="1.6" stroke="none" fill="currentColor"/>
+  <circle cx="19" cy="12" r="1.6" stroke="none" fill="currentColor"/>
+</svg><b>更多</b><code>more</code></li>
+<li title="关闭当前视图"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M5 5L19 19M5 19L19 5"/>
+</svg><b>关闭</b><code>close</code></li>
+<li title="应用当前选择"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 12L10 18L20 6"/>
+</svg><b>确认</b><code>confirm</code></li>
+<li title="连接两台设备"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M11 7L13 5A4.25 4.25 0 0 1 19 11L16 14M13 17L11 19A4.25 4.25 0 0 1 5 13L8 10M9 15L15 9"/>
+</svg><b>配对</b><code>pair</code></li>
+<li title="注册新终端"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M13 21H6Q4 21 4 19V5Q4 3 6 3H14Q16 3 16 5V9M14 15H21M17.5 11.5V18.5M9 17H11"/>
+</svg><b>添加设备</b><code>add-device</code></li>
+<li title="授权配对请求"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 3L20 6V11Q20 17 12 21Q4 17 4 11V6ZM8 12L11 15L16 9"/>
+</svg><b>批准</b><code>approve</code></li>
+<li title="恢复上一步"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M9 4L3 10L9 16M3 10H14Q21 10 21 17V19"/>
+</svg><b>撤销</b><code>undo</code></li>
+<li title="解除本机同步"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 4H7Q4 4 4 7V17Q4 20 7 20H12M10 12H21M17 8L21 12L17 16"/>
+</svg><b>离开同步组</b><code>leave-group</code></li>
+<li title="进入账号"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M13 4H18Q20 4 20 6V18Q20 20 18 20H13M3 12H15M10 7L15 12L10 17"/>
+</svg><b>登录</b><code>sign-in</code></li>
+<li title="注销当前账号"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M13 4H18Q20 4 20 6V18Q20 20 18 20H13M15 12H3M8 7L3 12L8 17"/>
+</svg><b>退出登录</b><code>sign-out</code></li>
+<li title="结束应用"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 3V12M7 6A8 8 0 1 0 17 6"/>
+</svg><b>退出</b><code>quit</code></li></ul><h3>状态 <small>status / 13</small></h3><ul><li title="终端可达"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="12" cy="12" r="8"/>
+  <circle cx="12" cy="12" r="3.5" stroke="none" fill="currentColor"/>
+</svg><b>在线</b><code>online</code></li>
+<li title="终端断开"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="12" cy="12" r="8"/>
+  <path d="M6 18L18 6"/>
+</svg><b>离线</b><code>offline</code></li>
+<li title="正在交换数据"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M3 8H20L15 3M21 16H4L9 21"/>
+</svg><b>同步中</b><code>syncing</code></li>
+<li title="数据已对齐"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M3 8H20L15 3M11 16H4L9 21M14 15L17 18L21 12"/>
+</svg><b>已同步</b><code>synced</code></li>
+<li title="提示缓存超时"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 21A9 9 0 1 1 21 11M12 7V12L15 14M19 14V17"/>
+  <circle cx="19" cy="20.5" r="1" stroke="none" fill="currentColor"/>
+</svg><b>数据过时</b><code>stale</code></li>
+<li title="需要关注"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M10.5 5Q12 2 13.5 5L21 18Q22 20 19 20H5Q2 20 3 18ZM12 10V13"/>
+  <circle cx="12" cy="16.5" r="1" stroke="none" fill="currentColor"/>
+</svg><b>警告</b><code>warning</code></li>
+<li title="操作失败"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="12" cy="12" r="9"/>
+  <path d="M9 9L15 15M9 15L15 9"/>
+</svg><b>错误</b><code>error</code></li>
+<li title="检查通过"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="12" cy="12" r="9"/>
+  <path d="M8 12L11 15L16 9"/>
+</svg><b>正常</b><code>ok</code></li>
+<li title="任务挂起"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="12" cy="12" r="9"/>
+  <path d="M10 9V15M14 9V15"/>
+</svg><b>已暂停</b><code>paused</code></li>
+<li title="仅允许查看"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M3 12Q12 -2 21 12Q12 26 3 12Z"/>
+  <circle cx="12" cy="12" r="3"/>
+</svg><b>只读</b><code>read-only</code></li>
+<li title="需要解锁"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="5" y="10" width="14" height="11" rx="2.5"/>
+  <path d="M8 10V7A4 4 0 0 1 16 7V10M12 14V17"/>
+</svg><b>已锁定</b><code>locked</code></li>
+<li title="受保护的传输"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 3L20 6V11Q20 17 12 21Q4 17 4 11V6ZM12 12V15"/>
+  <circle cx="12" cy="10.5" r="1.8" stroke="none" fill="currentColor"/>
+</svg><b>加密</b><code>encrypted</code></li>
+<li title="预测样本不足"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 19H20M5 14L10 10L14 12"/>
+  <circle cx="17" cy="8.5" r="1.1" stroke="none" fill="currentColor"/>
+  <circle cx="20" cy="5" r="1.1" stroke="none" fill="currentColor"/>
+</svg><b>学习中</b><code>learning</code></li></ul><h3>额度概念 <small>quota / 14</small></h3><ul><li title="显示上限"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 17V7H20V17M8 17V14M12 17V10M16 17V12"/>
+</svg><b>限额</b><code>limit</code></li>
+<li title="短周期额度"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 3A9 9 0 1 1 3 12M12 3V6M15 8H10L9 12H13A2.5 2.5 0 0 1 13 17H9"/>
+  <circle cx="5.5" cy="6" r="1.1" stroke="none" fill="currentColor"/>
+</svg><b>5小时窗口</b><code>five-hour</code></li>
+<li title="七天额度周期"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="5" width="18" height="16" rx="3"/>
+  <path d="M8 3V7M16 3V7M9 11H15L11 17"/>
+</svg><b>每周窗口</b><code>weekly</code></li>
+<li title="按月刷新额度"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="5" width="18" height="16" rx="3"/>
+  <path d="M8 3V7M16 3V7M7 11H17M7 16H12"/>
+</svg><b>每月窗口</b><code>monthly</code></li>
+<li title="开始新周期"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 10A8.5 8.5 0 1 1 5 17M4 5V10H9"/>
+</svg><b>重置</b><code>reset</code></li>
+<li title="使用额外重置次数"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 5H20V9C16 9 16 15 20 15V19H4V15C8 15 8 9 4 9ZM12 8V10M12 14V16"/>
+</svg><b>重置券</b><code>reset-pass</code></li>
+<li title="外推未来消耗"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M3 18L9 12L13 14M17 5H21V9"/>
+  <circle cx="16" cy="10" r="1" stroke="none" fill="currentColor"/>
+</svg><b>预测</b><code>forecast</code></li>
+<li title="估算耗尽时间"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 18L10 12L13 14M21 4V20"/>
+  <circle cx="16" cy="11" r="1" stroke="none" fill="currentColor"/>
+  <circle cx="18" cy="8" r="1" stroke="none" fill="currentColor"/>
+</svg><b>预计用完</b><code>depletion</code></li>
+<li title="余量充足"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="7" width="18" height="10" rx="3"/>
+  <path d="M7 11V13M11 11V13M15 11V13"/>
+</svg><b>富余</b><code>surplus</code></li>
+<li title="剩余额度偏低"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="7" width="18" height="10" rx="3"/>
+  <path d="M7 11V13"/>
+</svg><b>偏紧</b><code>tight</code></li>
+<li title="消耗快于时间进度"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M3 8H20M3 16H11M14 12V20"/>
+</svg><b>超前于时间</b><code>ahead</code></li>
+<li title="消耗慢于时间进度"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M3 8H8M3 16H11M14 4V20"/>
+</svg><b>落后于时间</b><code>behind</code></li>
+<li title="窗口已过比例"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 3A9 9 0 1 1 3 12M12 3V12H18"/>
+  <circle cx="5.5" cy="6" r="1.1" stroke="none" fill="currentColor"/>
+</svg><b>时间进度</b><code>time-progress</code></li>
+<li title="拆分不同来源"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="7" width="18" height="10" rx="3"/>
+  <path d="M9 7V17M16 7V17"/>
+</svg><b>来源分段</b><code>segments</code></li></ul><h3>用量概念 <small>usage / 10</small></h3><ul><li title="估算货币成本"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="12" cy="12" r="9"/>
+  <path d="M15 8H11A2 2 0 0 0 11 12H13A2 2 0 0 1 13 16H9M12 6V8M12 16V18"/>
+</svg><b>花费</b><code>cost</code></li>
+<li title="统计Token数量"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 3L20 7.5V16.5L12 21L4 16.5V7.5ZM9 10H15M12 10V15"/>
+</svg><b>词元</b><code>token</code></li>
+<li title="对比模型使用量"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 3L21 8L12 13L3 8ZM3 12L12 17L21 12M3 16L12 21L21 16"/>
+</svg><b>模型</b><code>model</code></li>
+<li title="按客户端统计"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="4" width="18" height="16" rx="3"/>
+  <path d="M7 9L10 12L7 15M13 15H17"/>
+</svg><b>编码工具</b><code>harness</code></li>
+<li title="浏览活跃分布"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="4" y="4" width="6" height="6" rx="1.5"/>
+  <rect x="14" y="4" width="6" height="6" rx="1.5"/>
+  <rect x="4" y="14" width="6" height="6" rx="1.5"/>
+  <rect x="14" y="14" width="6" height="6" rx="1.5" stroke="none" fill="currentColor"/>
+</svg><b>热力图</b><code>heatmap</code></li>
+<li title="指标环比增加"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M3 17L9 11L13 15L21 6M14 6H21V13"/>
+</svg><b>趋势上升</b><code>trend-up</code></li>
+<li title="指标环比减少"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M3 7L9 13L13 9L21 18M14 18H21V11"/>
+</svg><b>趋势下降</b><code>trend-down</code></li>
+<li title="比较每日平均值"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M5 19V16M12 19V10M19 19V13M3 5H21"/>
+</svg><b>日均</b><code>daily-average</code></li>
+<li title="查看月度统计"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="5" width="18" height="16" rx="3"/>
+  <path d="M8 3V7M16 3V7M8 17V15M12 17V11M16 17V13"/>
+</svg><b>月度汇总</b><code>monthly-total</code></li>
+<li title="查看构成比例"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M10 4A8.5 8.5 0 1 0 20 14H10ZM14 3V10H21Q20 4 14 3Z"/>
+</svg><b>占比</b><code>share-of-total</code></li></ul><h3>设备类型 <small>devices / 11</small></h3><ul><li title="识别便携电脑"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M5 16V7Q5 5 7 5H17Q19 5 19 7V16M3 16H21L19 19H5Z"/>
+</svg><b>Mac笔记本</b><code>macbook</code></li>
+<li title="识别桌面电脑"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="4" width="18" height="13" rx="2.5"/>
+  <path d="M12 17V20M8 20H16M3 13H21"/>
+</svg><b>Mac台式</b><code>mac-desktop</code></li>
+<li title="识别手机"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="6" y="3" width="12" height="18" rx="3"/>
+  <path d="M10 6H14M11 18H13"/>
+</svg><b>iPhone</b><code>iphone</code></li>
+<li title="识别折叠手机"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="5" y="3" width="14" height="18" rx="3"/>
+  <path d="M9 3V21M13 6H15"/>
+</svg><b>Duo合上</b><code>duo-folded</code></li>
+<li title="识别展开双屏"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="4" width="18" height="16" rx="2.5"/>
+  <path d="M12 4V20M7 7H8M16 7H17"/>
+</svg><b>Duo展开</b><code>duo-open</code></li>
+<li title="识别托管节点"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="4" width="18" height="16" rx="3"/>
+  <path d="M3 12H21M14 8H17M14 16H17"/>
+  <circle cx="7" cy="8" r="1" stroke="none" fill="currentColor"/>
+  <circle cx="7" cy="16" r="1" stroke="none" fill="currentColor"/>
+</svg><b>服务器</b><code>server</code></li>
+<li title="标识Probe采样端"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M7 5Q1 11 7 17M17 5Q23 11 17 17M12 13V21"/>
+  <circle cx="12" cy="11" r="2.5"/>
+</svg><b>采集器</b><code>probe</code></li>
+<li title="标识Relay转发端"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="6" cy="12" r="3"/>
+  <circle cx="18" cy="6" r="2.8"/>
+  <circle cx="18" cy="18" r="2.8"/>
+  <path d="M9 12H12V6H15M12 12V18H15"/>
+</svg><b>中继</b><code>relay</code></li>
+<li title="识别电子纸终端"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="5" width="18" height="14" rx="2"/>
+  <path d="M7 9H13M7 13H11"/>
+  <circle cx="18" cy="8" r="1" stroke="none" fill="currentColor"/>
+</svg><b>墨水屏面板</b><code>e-ink-panel</code></li>
+<li title="识别腕表"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="5" y="6" width="14" height="12" rx="4"/>
+  <path d="M8 6L9 3H15L16 6M8 18L9 21H15L16 18M12 9V12L14 13"/>
+</svg><b>Apple手表</b><code>apple-watch</code></li>
+<li title="配置桌面卡片"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="4" width="18" height="16" rx="4"/>
+  <rect x="7" y="8" width="4" height="8" rx="1.5"/>
+  <path d="M15 9H17M15 13H17"/>
+</svg><b>小组件</b><code>widget</code></li></ul><h3>会话内容 <small>sessions / 9</small></h3><ul><li title="打开完整交谈"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M7 18L3 21V7Q3 4 6 4H18Q21 4 21 7V15Q21 18 18 18ZM8 11H16"/>
+</svg><b>对话</b><code>conversation</code></li>
+<li title="定位用户输入"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M7 18L3 21V7Q3 4 6 4H18Q21 4 21 7V15Q21 18 18 18ZM9 15Q12 12 15 15"/>
+  <circle cx="12" cy="9" r="2"/>
+</svg><b>用户消息</b><code>user-message</code></li>
+<li title="定位代理回复"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M17 18L21 21V7Q21 4 18 4H6Q3 4 3 7V15Q3 18 6 18ZM9 9V13M15 9V13"/>
+</svg><b>助手消息</b><code>assistant-message</code></li>
+<li title="查看工具执行"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M8 6L3 12L8 18M16 6L21 12L16 18M14 4L10 20"/>
+</svg><b>工具调用</b><code>tool-call</code></li>
+<li title="引用片段"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 5V19M9 7H20M9 12H20M9 17H15"/>
+</svg><b>节选</b><code>excerpt</code></li>
+<li title="标识折叠片段"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M7 5H4V19H7M17 5H20V19H17"/>
+  <circle cx="8" cy="12" r="1" stroke="none" fill="currentColor"/>
+  <circle cx="12" cy="12" r="1" stroke="none" fill="currentColor"/>
+  <circle cx="16" cy="12" r="1" stroke="none" fill="currentColor"/>
+</svg><b>已省略</b><code>omitted</code></li>
+<li title="请求会话新内容"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M10 18H7L3 21V7Q3 4 6 4H18Q21 4 21 7V10M13 16L17 12L21 16M17 12V21"/>
+</svg><b>请求更新</b><code>request-update</code></li>
+<li title="按项目归类"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M3 7Q3 5 5 5H10L13 8H19Q21 8 21 10V17Q21 19 19 19H5Q3 19 3 17Z"/>
+</svg><b>项目</b><code>project</code></li>
+<li title="查看Git分支"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="6" cy="6" r="2.5"/>
+  <circle cx="6" cy="18" r="2.5"/>
+  <circle cx="18" cy="7" r="2.5"/>
+  <path d="M6 9V15M6 15C6 11 18 15 18 10"/>
+</svg><b>分支</b><code>branch</code></li></ul><h3>账号与订阅 <small>account / 5</small></h3><ul><li title="按供应商归类"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 20V4H14V20M14 10H20V20M3 20H21M8 8H10M8 12H10"/>
+</svg><b>公司</b><code>company</code></li>
+<li title="查看方案与账期"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="5" width="18" height="14" rx="3"/>
+  <path d="M3 10H21M7 15H11"/>
+</svg><b>订阅</b><code>subscription</code></li>
+<li title="管理接口凭据"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="8" cy="15" r="5"/>
+  <path d="M12 12L21 3M16 8L19 11M19 5L21 7"/>
+</svg><b>API密钥</b><code>api-key</code></li>
+<li title="查看个人资料"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="12" cy="8" r="4"/>
+  <path d="M4 20C4 13 20 13 20 20"/>
+</svg><b>账号</b><code>account</code></li>
+<li title="管理成员"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="9" cy="8" r="3.5"/>
+  <path d="M3 20C3 13 15 13 15 20M16 5C21 5 21 12 16 12M17 15Q21 16 21 20"/>
+</svg><b>团队</b><code>team</code></li></ul><h3>菜单栏 <small>menubar / 14</small></h3><ul><li title="菜单栏应用入口（Cadence 标识，与应用图标同源）"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="1" y="6" width="2" height="4" rx="1" stroke="none" fill="currentColor"/>
+  <rect x="4" y="2" width="2" height="10" rx="1" stroke="none" fill="currentColor"/>
+  <rect x="7" y="5" width="2" height="6" rx="1" stroke="none" fill="currentColor"/>
+  <rect x="10" y="4" width="2" height="10" rx="1" stroke="none" fill="currentColor"/>
+  <rect x="13" y="6" width="2" height="4" rx="1" stroke="none" fill="currentColor"/>
+</svg><b>Cadence 品牌字形 16px</b><code>brand-16</code></li>
+<li title="余量较低"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="2" y="4" width="12" height="8" rx="2"/>
+  <rect x="4" y="6" width="2" height="4" rx="0" stroke="none" fill="currentColor"/>
+</svg><b>低余量条 16px</b><code>bar-low-16</code></li>
+<li title="余量适中"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="2" y="4" width="12" height="8" rx="2"/>
+  <rect x="4" y="6" width="4" height="4" rx="0" stroke="none" fill="currentColor"/>
+</svg><b>中余量条 16px</b><code>bar-mid-16</code></li>
+<li title="余量充足"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="2" y="4" width="12" height="8" rx="2"/>
+  <rect x="4" y="6" width="8" height="4" rx="0" stroke="none" fill="currentColor"/>
+</svg><b>高余量条 16px</b><code>bar-high-16</code></li>
+<li title="显示周期比例"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M8 2A6 6 0 1 1 2 8M8 2V5"/>
+</svg><b>环形进度 16px</b><code>ring-16</code></li>
+<li title="提示额度异常"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M8 1L15 15H1ZM8 7V9"/>
+  <circle cx="8" cy="12" r="1" stroke="none" fill="currentColor"/>
+</svg><b>告警态 16px</b><code>alert-16</code></li>
+<li title="显示正在同步"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M2 5H14L11 2M14 11H2L5 14"/>
+</svg><b>同步态 16px</b><code>sync-16</code></li>
+<li title="菜单栏应用入口（Cadence 标识，与应用图标同源）"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="2" y="7" width="2" height="4" rx="1" stroke="none" fill="currentColor"/>
+  <rect x="5" y="3" width="2" height="10" rx="1" stroke="none" fill="currentColor"/>
+  <rect x="8" y="6" width="2" height="6" rx="1" stroke="none" fill="currentColor"/>
+  <rect x="11" y="5" width="2" height="10" rx="1" stroke="none" fill="currentColor"/>
+  <rect x="14" y="7" width="2" height="4" rx="1" stroke="none" fill="currentColor"/>
+</svg><b>Cadence 品牌字形 18px</b><code>brand-18</code></li>
+<li title="余量较低"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="2" y="4" width="14" height="10" rx="2"/>
+  <rect x="4" y="6" width="2" height="6" rx="0" stroke="none" fill="currentColor"/>
+</svg><b>低余量条 18px</b><code>bar-low-18</code></li>
+<li title="余量适中"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="2" y="4" width="14" height="10" rx="2"/>
+  <rect x="4" y="6" width="5" height="6" rx="0" stroke="none" fill="currentColor"/>
+</svg><b>中余量条 18px</b><code>bar-mid-18</code></li>
+<li title="余量充足"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="2" y="4" width="14" height="10" rx="2"/>
+  <rect x="4" y="6" width="10" height="6" rx="0" stroke="none" fill="currentColor"/>
+</svg><b>高余量条 18px</b><code>bar-high-18</code></li>
+<li title="显示周期比例"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M9 2A7 7 0 1 1 2 9M9 2V5"/>
+</svg><b>环形进度 18px</b><code>ring-18</code></li>
+<li title="提示额度异常"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M9 1L17 16H1ZM9 7V10"/>
+  <circle cx="9" cy="13" r="1" stroke="none" fill="currentColor"/>
+</svg><b>告警态 18px</b><code>alert-18</code></li>
+<li title="显示正在同步"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M2 6H16L12 2M16 12H2L6 16"/>
+</svg><b>同步态 18px</b><code>sync-18</code></li></ul></section></body></html>
