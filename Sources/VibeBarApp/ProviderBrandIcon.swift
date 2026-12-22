@@ -264,7 +264,10 @@ enum ProviderBrandIcon {
     /// whatever backing scale it lands on (1x or 2x menu bar, a magnified
     /// Studio preview) instead of being baked once at the main screen's scale.
     /// At 16 and 18 points the matching drawing is used unscaled and every
-    /// straight edge falls on a pixel boundary.
+    /// straight edge falls on a pixel boundary. At any other size (a composed
+    /// strip's glyph follows its type size) the bars are snapped to the pixel
+    /// grid of the context being drawn into, by
+    /// `VibeBarMenuGlyph.bars(side:backingScale:)`.
     ///
     /// Untinted, it is a template image: the status bar paints it for the
     /// menu bar's light or dark appearance and for the pressed state. Tinted
@@ -276,26 +279,13 @@ enum ProviderBrandIcon {
         appearance: NSAppearance?
     ) -> NSImage? {
         let side = max(1, min(size.width, size.height))
-        let placement = VibeBarMenuGlyph.placement(side: Double(side))
-        let scale = CGFloat(placement.scale)
-        // Centre the square on the canvas, then the artwork in the square, on
-        // whole points so an unscaled drawing keeps its grid.
+        // Centre the square on the canvas on whole points; the glyph places
+        // itself inside the square.
         let origin = NSPoint(
-            x: floor((size.width - side) / 2) + CGFloat(placement.offset),
-            y: floor((size.height - side) / 2) + CGFloat(placement.offset)
+            x: floor((size.width - side) / 2),
+            y: floor((size.height - side) / 2)
         )
-        let bars = placement.artwork.bars.map { bar in
-            (
-                rect: NSRect(
-                    x: origin.x + CGFloat(bar.x) * scale,
-                    y: origin.y + CGFloat(bar.y) * scale,
-                    width: CGFloat(bar.width) * scale,
-                    height: CGFloat(bar.height) * scale
-                ),
-                radius: CGFloat(bar.cornerRadius) * scale
-            )
-        }
-        return vectorGlyph(size: size, bars: bars, tint: tint, appearance: appearance)
+        return vectorGlyph(size: size, side: side, origin: origin, tint: tint, appearance: appearance)
     }
 
     /// Nonisolated on purpose: AppKit may run an image's drawing handler off
@@ -303,15 +293,39 @@ enum ProviderBrandIcon {
     /// otherwise inherit main-actor isolation it cannot honour there.
     nonisolated private static func vectorGlyph(
         size: NSSize,
-        bars: [(rect: NSRect, radius: CGFloat)],
+        side: CGFloat,
+        origin: NSPoint,
         tint: NSColor?,
         appearance: NSAppearance?
     ) -> NSImage {
         let image = NSImage(size: size, flipped: true) { _ in
+            // The pixel grid of the context actually being drawn into — the
+            // menu bar's screen, a cached representation, a magnified preview
+            // — read from its transform rather than from any screen.
+            var backingScale: CGFloat = 1
+            var snappedOrigin = origin
+            if let context = NSGraphicsContext.current?.cgContext {
+                let toDevice = context.userSpaceToDeviceSpaceTransform
+                let measured = hypot(toDevice.a, toDevice.b)
+                if measured.isFinite, measured > 0 { backingScale = measured }
+                // Put the square's corner on a device pixel too, so the
+                // snapped bars stay snapped wherever the image is drawn.
+                let device = origin.applying(toDevice)
+                let rounded = CGPoint(x: device.x.rounded(), y: device.y.rounded())
+                snappedOrigin = rounded.applying(toDevice.inverted())
+            }
+            let bars = VibeBarMenuGlyph.bars(side: Double(side), backingScale: Double(backingScale))
             let fill = {
                 (tint ?? NSColor.black).setFill()
                 for bar in bars {
-                    NSBezierPath(roundedRect: bar.rect, xRadius: bar.radius, yRadius: bar.radius).fill()
+                    let rect = NSRect(
+                        x: snappedOrigin.x + CGFloat(bar.x),
+                        y: snappedOrigin.y + CGFloat(bar.y),
+                        width: CGFloat(bar.width),
+                        height: CGFloat(bar.height)
+                    )
+                    let radius = CGFloat(bar.cornerRadius)
+                    NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
                 }
             }
             if tint != nil, let appearance {

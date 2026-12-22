@@ -1469,16 +1469,17 @@
   {
     "name": "brand-16",
     "category": "menubar",
-    "zh": "品牌字形 16px",
-    "en": "Brand 16",
+    "zh": "Cadence 品牌字形 16px",
+    "en": "Cadence brand 16",
     "keywords": [
       "菜单栏",
-      "品牌字形 16px",
+      "Cadence 品牌字形 16px",
       "brand",
+      "cadence",
       "16",
       "菜单栏应用入口"
     ],
-    "usage": "菜单栏应用入口",
+    "usage": "菜单栏应用入口（Cadence 标识，与应用图标同源）",
     "file": "menubar/brand-16.svg"
   },
   {
@@ -1577,16 +1578,17 @@
   {
     "name": "brand-18",
     "category": "menubar",
-    "zh": "品牌字形 18px",
-    "en": "Brand 18",
+    "zh": "Cadence 品牌字形 18px",
+    "en": "Cadence brand 18",
     "keywords": [
       "菜单栏",
-      "品牌字形 18px",
+      "Cadence 品牌字形 18px",
       "brand",
+      "cadence",
       "18",
       "菜单栏应用入口"
     ],
-    "usage": "菜单栏应用入口",
+    "usage": "菜单栏应用入口（Cadence 标识，与应用图标同源）",
     "file": "menubar/brand-18.svg"
   },
   {

@@ -10,8 +10,9 @@ import Foundation
 /// SVG and the constant together.
 ///
 /// Both drawings put every straight edge on a whole point, so at their own
-/// size they land on the pixel grid at 1x and 2x. Coordinates are the SVGs':
-/// origin top-left, y down.
+/// size they land on the pixel grid at 1x and 2x. At any other size
+/// `bars(side:backingScale:)` snaps the scaled drawing to the destination's
+/// pixel grid. Coordinates are the SVGs': origin top-left, y down.
 public enum VibeBarMenuGlyph {
     public struct Bar: Equatable, Sendable {
         public let x: Double
@@ -80,6 +81,105 @@ public enum VibeBarMenuGlyph {
             return Placement(artwork: menu16, scale: side / 16, offset: 0)
         default:
             return Placement(artwork: menu18, scale: side / 18, offset: 0)
+        }
+    }
+
+    /// The bars to draw in a square of `side` points on a destination with
+    /// `backingScale` pixels per point, relative to the square's top-left
+    /// corner (y down), in points.
+    ///
+    /// Where `placement(side:)` keeps a drawing unscaled (16 up to 20 points)
+    /// the result is that drawing on its whole-point offset, untouched — at 16
+    /// and 18 points exactly `menu16` / `menu18`.
+    ///
+    /// Anywhere else the drawing is scaled, and a 2-point bar scaled to a
+    /// 10-point slot is 1.25 points — 2.5 pixels at 2x — so its straight edges
+    /// would fall between pixels. There every edge is snapped to the backing
+    /// pixel grid instead:
+    ///
+    /// - each bar keeps its own width and height, rounded to whole pixels and
+    ///   at least one pixel, so bars of equal size stay equal and a taller bar
+    ///   never comes out shorter than a lower one; widths round down instead
+    ///   when rounding would not leave room for the one-pixel gaps;
+    /// - left edges are rounded to the nearest pixel, then pushed right as
+    ///   needed so every gap is at least one pixel, then pulled back from the
+    ///   far edge so nothing passes the slot's last whole pixel;
+    /// - a bar's top is rounded and moved up if its bottom would leave the
+    ///   slot;
+    /// - the corner radius is half the snapped width (or height, if smaller),
+    ///   so the caps stay round.
+    ///
+    /// Five bars and four gaps need nine pixels; a slot narrower than that is
+    /// drawn as well as it fits, clamped at the left edge.
+    public static func bars(side: Double, backingScale: Double) -> [Bar] {
+        let placement = placement(side: side)
+        let artwork = placement.artwork
+        if placement.scale == 1 {
+            let offset = placement.offset
+            return artwork.bars.map { bar in
+                Bar(
+                    x: bar.x + offset,
+                    y: bar.y + offset,
+                    width: bar.width,
+                    height: bar.height,
+                    cornerRadius: bar.cornerRadius
+                )
+            }
+        }
+
+        let pixelsPerPoint = backingScale > 0 && backingScale.isFinite ? backingScale : 1
+        // Artwork units to pixels.
+        let factor = placement.scale * pixelsPerPoint
+        // The last whole pixel inside the slot. The small tolerance keeps a
+        // slot that is a whole number of pixels from losing one to rounding.
+        let limit = max(1, (max(1, side) * pixelsPerPoint + 1e-9).rounded(.down))
+
+        // Bar widths: rounded, unless five bars and four one-pixel gaps would
+        // then overflow the slot (a 2-point bar is 1.5 pixels in a 12-point
+        // slot at 1x, and 2 + 1 + 2 ... is 14), in which case rounded down,
+        // and at worst one pixel.
+        let gapCount = Double(artwork.bars.count - 1)
+        let widthCandidates: [(Double) -> Double] = [
+            { ($0 * factor).rounded() },
+            { ($0 * factor).rounded(.down) },
+            { _ in 1 },
+        ]
+        let widths = widthCandidates.lazy
+            .map { width in artwork.bars.map { max(1, width($0.width)) } }
+            .first { $0.reduce(0, +) + gapCount <= limit }
+            ?? artwork.bars.map { _ in 1 }
+        let heights = artwork.bars.map { max(1, min(limit, ($0.height * factor).rounded())) }
+
+        var lefts = artwork.bars.map { ($0.x * factor).rounded() }
+        // Forward: in the slot, and at least one pixel after the previous bar.
+        for index in lefts.indices {
+            let earliest = index == 0 ? 0 : lefts[index - 1] + widths[index - 1] + 1
+            lefts[index] = max(lefts[index], earliest)
+        }
+        // Backward: nothing past the slot, gaps kept.
+        for index in lefts.indices.reversed() {
+            let latest = index == lefts.count - 1
+                ? limit - widths[index]
+                : lefts[index + 1] - 1 - widths[index]
+            lefts[index] = min(lefts[index], latest)
+        }
+        // A slot too narrow for every bar and gap: hold the left edge.
+        if let first = lefts.first, first < 0 {
+            lefts = lefts.map { $0 - first }
+        }
+
+        return artwork.bars.indices.map { index in
+            let bar = artwork.bars[index]
+            let height = heights[index]
+            let top = max(0, min((bar.y * factor).rounded(), limit - height))
+            let width = widths[index]
+            return Bar(
+                x: lefts[index] / pixelsPerPoint,
+                y: top / pixelsPerPoint,
+                width: width / pixelsPerPoint,
+                height: height / pixelsPerPoint,
+                cornerRadius: min(width, height) / 2 / pixelsPerPoint
+            )
         }
     }
 }

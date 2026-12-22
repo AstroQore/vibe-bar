@@ -36,8 +36,21 @@ make('Fold','303849',[
  ('Rise','93AACC',p('M405 712 L625 274 Q637 250 665 250 H830 L567 754 Q552 780 520 780 H453Z')),
  ('Fall','F1F0E9',p('M194 250 H361 Q387 250 401 278 L589 648 L537 751 Q522 780 490 780 H477 Q455 780 440 750Z'))],
  lambda n:p(f'M1 3H4L{n//2} {n-6}L{n-4} 3H{n-1}L{n//2+1} {n-3}H{n//2-1}Z'))
-ic='/Applications/Xcode.app/Contents/Applications/Icon Composer.app/Contents/Executables/ictool'
+def icon_composer_tool():
+ # Icon Composer ships inside Xcode; find it through the selected developer
+ # directory (`xcode-select -p`, e.g. <Xcode>.app/Contents/Developer) rather
+ # than assuming where Xcode is installed.
+ try:
+  developer=subprocess.run(['xcode-select','-p'],capture_output=True,text=True,check=True).stdout.strip()
+ except (OSError,subprocess.CalledProcessError) as error:
+  sys.exit(f'xcode-select -p failed ({error}). Install Xcode 26 or newer and select it with xcode-select -s.')
+ tool=Path(developer).parent/'Applications/Icon Composer.app/Contents/Executables/ictool'
+ if not tool.is_file():
+  sys.exit(f'Icon Composer\'s ictool not found at {tool}. xcode-select -p points at {developer}; select a full Xcode 26 or newer (not the Command Line Tools) with xcode-select -s.')
+ return str(tool)
+ic=icon_composer_tool()
 looks=['Default','Dark','ClearLight','TintedDark']
+# exports.log is a local run log (ignored by git): every command, its output and exit code.
 with open('exports.log','w') as log:
  for name in names:
   for platform,r,n in [('macOS',x,1024) for x in looks]+[('macOS','Default',x) for x in (16,32,128,512)]+[('iOS','Default',1024)]:

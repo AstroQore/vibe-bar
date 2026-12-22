@@ -81,4 +81,75 @@ final class VibeBarMenuGlyphTests: XCTestCase {
         XCTAssertEqual(large.artwork, VibeBarMenuGlyph.menu18)
         XCTAssertEqual(large.scale, 24.0 / 18.0, accuracy: 0.0001)
     }
+
+    // MARK: - Pixel snapping
+
+    func testNativeSizesDrawTheExistingDrawingsExactly() {
+        for scale in [1.0, 2.0, 3.0] {
+            XCTAssertEqual(VibeBarMenuGlyph.bars(side: 16, backingScale: scale), VibeBarMenuGlyph.menu16.bars)
+            XCTAssertEqual(VibeBarMenuGlyph.bars(side: 18, backingScale: scale), VibeBarMenuGlyph.menu18.bars)
+        }
+    }
+
+    func testScaledSizesSnapToThePixelGrid() {
+        for side in [10.0, 12.0, 14.0, 20.0] {
+            for scale in [1.0, 2.0] {
+                let label = "\(side)pt at \(scale)x"
+                let artwork = VibeBarMenuGlyph.placement(side: side).artwork
+                let bars = VibeBarMenuGlyph.bars(side: side, backingScale: scale)
+                XCTAssertEqual(bars.count, artwork.bars.count, label)
+
+                // Every straight edge on a whole pixel.
+                let px = bars.map { bar in
+                    (left: bar.x * scale, top: bar.y * scale,
+                     right: (bar.x + bar.width) * scale, bottom: (bar.y + bar.height) * scale)
+                }
+                for edges in px {
+                    for edge in [edges.left, edges.top, edges.right, edges.bottom] {
+                        XCTAssertEqual(edge, edge.rounded(), accuracy: 1e-9, label)
+                    }
+                    // At least one pixel wide and tall, inside the slot.
+                    XCTAssertGreaterThanOrEqual(edges.right - edges.left, 1, label)
+                    XCTAssertGreaterThanOrEqual(edges.bottom - edges.top, 1, label)
+                    XCTAssertGreaterThanOrEqual(edges.left, 0, label)
+                    XCTAssertGreaterThanOrEqual(edges.top, 0, label)
+                    XCTAssertLessThanOrEqual(edges.right, side * scale + 1e-9, label)
+                    XCTAssertLessThanOrEqual(edges.bottom, side * scale + 1e-9, label)
+                }
+
+                // Order kept, every gap at least one pixel.
+                for index in px.indices.dropFirst() {
+                    XCTAssertGreaterThanOrEqual(px[index].left - px[index - 1].right, 1, label)
+                }
+
+                // Relative heights kept: a taller bar is never shorter, equal
+                // bars stay equal.
+                for i in bars.indices {
+                    for j in bars.indices {
+                        let a = artwork.bars[i].height, b = artwork.bars[j].height
+                        if a == b {
+                            XCTAssertEqual(bars[i].height, bars[j].height, label)
+                        } else if a > b {
+                            XCTAssertGreaterThan(bars[i].height, bars[j].height, label)
+                        }
+                    }
+                }
+
+                // Round caps.
+                for bar in bars {
+                    XCTAssertEqual(bar.cornerRadius, min(bar.width, bar.height) / 2, accuracy: 1e-9, label)
+                }
+            }
+        }
+    }
+
+    func testTenPointSlotAtTwoXDoesNotStraddlePixels() {
+        // The case that motivated snapping: 2-point bars scaled to 1.25
+        // points would be 2.5 pixels wide at 2x.
+        let bars = VibeBarMenuGlyph.bars(side: 10, backingScale: 2)
+        for bar in bars {
+            XCTAssertEqual(bar.width * 2, (bar.width * 2).rounded(), accuracy: 1e-9)
+            XCTAssertNotEqual(bar.width, 1.25)
+        }
+    }
 }

@@ -14,10 +14,10 @@
 
 ## 导出证据
 
-开发目录 `/Applications/Xcode.app/Contents/Developer/usr/bin/ictool --help` 实际返回 `Unknown argument '--help'.`。改用 Icon Composer.app 自带同名可执行文件，`--version` 返回 short-bundle-version 27.2、bundle-version 143。其帮助列出 --export-image 和 --version，未列独立校验命令。按下面的方法逐张读包验证，完整命令、标准输出、错误输出与退出码见 [exports.log](exports.log)。
+开发目录 `$(xcode-select -p)/usr/bin/ictool --help` 实际返回 `Unknown argument '--help'.`。改用 Icon Composer.app 自带同名可执行文件，`--version` 返回 short-bundle-version 27.2、bundle-version 143。其帮助列出 --export-image 和 --version，未列独立校验命令。按下面的方法逐张读包验证。build.py 运行时把每条完整命令、标准输出、错误输出与退出码写进本目录的 exports.log，它是派生的运行记录，不入库（.gitignore 已排除）。build.py 通过 `xcode-select -p` 找到当前选定的 Xcode，再取其 `../Applications/Icon Composer.app/Contents/Executables/ictool`，找不到时给出明确错误并退出，不假定 Xcode 的安装位置。
 
 ```sh
-IC="/Applications/Xcode.app/Contents/Applications/Icon Composer.app/Contents/Executables/ictool"
+IC="$(xcode-select -p)/../Applications/Icon Composer.app/Contents/Executables/ictool"
 "$IC" Pace/Pace.icon --export-image --output-file Pace/Default.png --platform macOS --rendition Default --width 1024 --height 1024 --scale 1 --design-generation 26
 # stdout
 {
@@ -28,7 +28,7 @@ IC="/Applications/Xcode.app/Contents/Applications/Icon Composer.app/Contents/Exe
 
 每款有 9 张真实 PNG。macOS 四张 1024 px 样图取 Default、Dark、ClearLight、TintedDark（色相参数 0.54、强度 0.65），另有默认 16、32、128、512 px 和 iOS 默认 1024 px。均用 26 代渲染、scale 1，未合成近似外观。未另出 ClearDark、TintedLight 或 iOS 其他外观。总览仅将原图缩放排版，最右列按 128、16、32 实际像素排出。
 
-为控制仓库体积，这些 PNG 导出和全尺寸样张 contact-sheet.png 不入库（本目录 .gitignore 只放行 overview.png），仓库只保留源文件、上面的半尺寸总览和 exports.log。需要时用 Python 3 和 Pillow 依次运行 build.py 和 sheet.py 重新生成：前者重写四款的设计源文件并导出 PNG，后者拼出 contact-sheet.png 和 overview.png。注意 build.py 会覆盖 Cadence 的源文件，Cadence 已进入应用，改动它要同步 Resources/AppIcon.icon 和菜单栏常量（见下方「接入状态」）。
+为控制仓库体积，这些 PNG 导出和全尺寸样张 contact-sheet.png 不入库（本目录 .gitignore 只放行 overview.png），仓库只保留源文件和上面的半尺寸总览。需要时用 Python 3 和 Pillow 依次运行 build.py 和 sheet.py 重新生成：前者重写四款的设计源文件并导出 PNG，后者拼出 contact-sheet.png 和 overview.png。注意 build.py 会覆盖 Cadence 的源文件，Cadence 已进入应用，改动它要同步 Resources/AppIcon.icon 和菜单栏常量（见下方「接入状态」）。
 
 ## 候选与选择
 

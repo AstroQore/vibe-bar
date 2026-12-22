@@ -30,6 +30,27 @@ jobs:
           xcode-select -p
           swift --version
 
+      # The release build compiles the layered app icon with actool. Nothing
+      # else in CI runs that tool, so without this step a runner that cannot
+      # compile the icon would first show at tag time. Keep the flags the same
+      # as the "compiling app icon" step of Scripts/build_app.sh.
+      - name: Compile the app icon
+        run: |
+          xcrun actool --version
+          work="$(mktemp -d)"
+          mkdir -p "$work/compiled"
+          xcrun actool Resources/AppIcon.icon \
+            --compile "$work/compiled" \
+            --app-icon AppIcon \
+            --platform macosx \
+            --target-device mac \
+            --minimum-deployment-target "$(plutil -extract LSMinimumSystemVersion raw -o - Resources/Info.plist)" \
+            --output-partial-info-plist "$work/partial.plist" \
+            --output-format human-readable-text \
+            --errors --warnings
+          test -s "$work/compiled/Assets.car"
+          test "$(plutil -extract CFBundleIconName raw -o - "$work/partial.plist")" = "AppIcon"
+
       - name: Build
         run: swift build
 

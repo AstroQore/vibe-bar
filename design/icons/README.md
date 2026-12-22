@@ -30,7 +30,7 @@ imageView.tintColor = .label
 
 ### 菜单栏
 
-menubar 下每个语义带 -16、-18 两个尺寸后缀。V 形折线和独立读数条是本库的品牌候选。按实际槽位选尺寸，2 单位笔画落在整数轴线上。进度条低、中、高用填充长度编码，环形为固定进度示例，精确数值由宿主提供。避免二次缩放和半点定位。可从每份矢量分别输出 1×、2× 透明 PNG（16/32 或 18/36 像素），按比例加入同名 Image Set。
+menubar 下每个语义带 -16、-18 两个尺寸后缀。brand-16、brand-18 是 Vibe Bar 选定的 Cadence 标识：五根高低错落的圆头竖条，几何与 design/app-icon/Cadence 的 Menu16Template.svg、Menu18Template.svg 一致，也是应用在菜单栏绘制的字形。按实际槽位选尺寸，2 单位笔画落在整数轴线上。进度条低、中、高用填充长度编码，环形为固定进度示例，精确数值由宿主提供。避免二次缩放和半点定位。可从每份矢量分别输出 1×、2× 透明 PNG（16/32 或 18/36 像素），按比例加入同名 Image Set。
 
 ```swift
 if let image = NSImage(named: "brand-18") {
