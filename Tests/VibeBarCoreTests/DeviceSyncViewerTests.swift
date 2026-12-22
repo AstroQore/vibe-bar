@@ -151,10 +151,10 @@ final class DeviceSyncViewerTests: XCTestCase {
     func testUsageDaysKeepDashboardTokensTheLedgerDoesNotCover() {
         let logged = SyncTokenAuthority.record(.init(tool: .grok, day: "2026-12-20", tokens: 100), early: false).payload!
         let days = SyncViewerPayloads.usageDays([
-            mac: [cost("grok", "2026-12-20", tokens: 1_000, micros: 400_000, account: "gx-one"), logged]
+            mac: [cost("grok", "2026-12-20", tokens: 1_000, micros: 0, account: "gx-one"), logged]
         ])
         XCTAssertEqual(days.first?.tokens, 1_000)
-        XCTAssertEqual(days.first?.micros, 400_000)
+        XCTAssertEqual(days.first?.micros, 0)
     }
 
     func testUsageDaysAddLocalGrokRowsBesideUnpricedAccountRows() {
@@ -166,6 +166,10 @@ final class DeviceSyncViewerTests: XCTestCase {
         XCTAssertEqual(days.first?.micros, 900_000)
         XCTAssertEqual(days.first?.tokens, 5_000)
         XCTAssertEqual(days.first?.byDevice, [mac: 300_000, server: 600_000])
+        let cloudOnly = SyncViewerPayloads.usageDays([
+            mac: [cost("grok", "2026-12-21", tokens: 70, micros: 0, account: "gx-one")]
+        ])
+        XCTAssertEqual(cloudOnly.first?.models.map(\.name), ["example-model"])
     }
 
     func testUsageDaysBreakEqualCostCursorTiesByTokens() {
@@ -174,6 +178,15 @@ final class DeviceSyncViewerTests: XCTestCase {
             server: [cost("cursor", "2026-12-20", tokens: 1_000, micros: 500)]
         ])
         XCTAssertEqual(days.first?.tokens, 1_000)
+        XCTAssertEqual(days.first?.micros, 500)
+    }
+
+    func testUsageDaysKeepCloudRowsApartFromCursorAccounts() {
+        let days = SyncViewerPayloads.usageDays([
+            mac: [cost("cursor", "2026-12-20", tokens: 100, micros: 500, account: "acct-one"),
+                  cost("cursor", "2026-12-20", tokens: 100, micros: 0, account: "gx-one")]
+        ])
+        XCTAssertEqual(days.first?.tokens, 100)
         XCTAssertEqual(days.first?.micros, 500)
     }
 

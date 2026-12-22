@@ -404,11 +404,12 @@ public enum SyncViewerPayloads {
         var days: [SyncViewUsageDay] = []
         for key in Set(plain.keys).union(accounts.keys).union(ledgerTokens.keys) {
             var perDevice: [String: Row] = [:]
-            let known = accounts[key] ?? [:]
+            // `gx-*` rows are a dashboard's token count for the day, unpriced:
+            // they overlap what devices logged, so they only raise the total.
+            let cloud = (accounts[key] ?? [:]).filter { $0.key.hasPrefix("gx-") }.map(\.value.row)
+            let known = (accounts[key] ?? [:]).filter { !$0.key.hasPrefix("gx-") }
             let ledger = ledgerTokens[key] ?? [:]
             let logged = ledger.values.reduce(Int64(0)) { sum($0, $1) }
-            // What the provider's own dashboard counted, when it is the day's source.
-            var reported: Int64?
             if key.tool == .cursor {
                 // Cursor rows are dashboard reads. Account-less copies are the
                 // same charges, so the largest stands for them, and it competes
@@ -430,19 +431,20 @@ public enum SyncViewerPayloads {
                         perDevice[entry.device] = row
                     }
                 }
-                reported = perDevice.values.reduce(Int64(0)) { sum($0, $1.tokens) }
             } else {
                 // Local rows add up per device, at the ledger's token count
-                // where there is one. Account rows of other tools carry the
-                // dashboard's tokens without a price: they only raise the total.
+                // where there is one; an identified account counts once.
                 perDevice = plain[key] ?? [:]
                 for (device, tokens) in ledger { perDevice[device, default: Row()].tokens = tokens }
-                if !known.isEmpty { reported = known.values.reduce(Int64(0)) { sum($0, $1.row.tokens) } }
-                for entry in known.values where entry.row.micros > 0 {
-                    perDevice[entry.device, default: Row()].micros = sum(perDevice[entry.device]?.micros ?? 0,
-                                                                         entry.row.micros)
+                for entry in known.values {
+                    var row = perDevice[entry.device] ?? Row()
+                    if ledger[entry.device] == nil { row.tokens = sum(row.tokens, entry.row.tokens) }
+                    row.micros = sum(row.micros, entry.row.micros)
+                    row.models += entry.row.models
+                    perDevice[entry.device] = row
                 }
             }
+            let reported = cloud.reduce(Int64(0)) { sum($0, $1.tokens) }
             var models: [String: (Int64, Int64)] = [:]
             for row in perDevice.values {
                 for model in row.models {
@@ -451,7 +453,13 @@ public enum SyncViewerPayloads {
                 }
             }
             let counted = perDevice.values.reduce(Int64(0)) { sum($0, $1.tokens) }
-            let tokens = key.tool == .cursor ? max(counted, logged) : max(counted, reported ?? 0)
+            let tokens = max(key.tool == .cursor ? max(counted, logged) : counted, reported)
+            if models.isEmpty {
+                for model in cloud.flatMap(\.models) {
+                    let total = models[model.name] ?? (0, 0)
+                    models[model.name] = (sum(total.0, model.tokens), sum(total.1, model.micros))
+                }
+            }
             let micros = perDevice.values.reduce(Int64(0)) { sum($0, $1.micros) }
             guard tokens > 0 || micros > 0 else { continue }
             days.append(SyncViewUsageDay(
