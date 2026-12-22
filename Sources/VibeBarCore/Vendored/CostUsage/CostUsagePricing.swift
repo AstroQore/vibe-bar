@@ -707,53 +707,67 @@ public enum CostUsagePricing {
         }
     }
 
-    private enum PriceFamily { case claude, codex, gemini, grok, mistral, muse }
+    /// The tables a no-quota harness's label can be tried against. The raw
+    /// values are `ProviderCatalog.noQuotaLabelCandidateFamilies` ids (`PriceFamilyID`).
+    enum NoQuotaPriceTable: String, CaseIterable, Sendable {
+        case claude, codex, gemini, grok, mistral, muse
+    }
 
-    /// First-party providers and the table that prices them.
-    private static let familyByProvider: [String: PriceFamily] = [
-        "anthropic": .claude, "claude": .claude,
-        "openai": .codex,
-        "google": .gemini, "gemini": .gemini, "google-vertex": .gemini, "vertex": .gemini,
-        "vertexai": .gemini, "google-ai-studio": .gemini,
-        "xai": .grok, "x-ai": .grok, "grok": .grok,
-        "mistral": .mistral, "mistralai": .mistral,
-        "meta": .muse, "meta-llama": .muse,
-    ]
+    /// Which table a no-quota label is tried against, and the model id looked
+    /// up there. A candidate, not a price: the id may still be missing from
+    /// the table.
+    struct NoQuotaPriceCandidate: Equatable, Sendable {
+        let table: NoQuotaPriceTable
+        let modelID: String
+    }
+
+    /// Model providers and the table that prices them — the catalogue's
+    /// `PriceFamily.noQuotaProviderAliases`.
+    private static let tableByProvider: [String: NoQuotaPriceTable] = {
+        var table: [String: NoQuotaPriceTable] = [:]
+        for family in ProviderCatalog.priceFamilies {
+            guard let priced = NoQuotaPriceTable(rawValue: family.id.rawValue) else { continue }
+            for alias in family.noQuotaProviderAliases { table[alias] = priced }
+        }
+        return table
+    }()
 
     /// First-party providers with no price table here. Their models stay
     /// unpriced rather than borrowing another family's rates.
-    private static let unpricedProviders: Set<String> = [
-        "deepseek", "minimax", "moonshot", "moonshotai", "kimi", "zhipu", "zhipuai", "zai", "z-ai",
-        "qwen", "alibaba", "dashscope", "bailian", "xiaomi", "mimo", "tencent", "hunyuan",
-        "volcengine", "doubao", "bytedance", "baidu", "qianfan", "iflytek",
-    ]
+    private static let unpricedProviders = Set(ProviderCatalog.unpricedModelProviders)
 
-    private static func family(forModelID model: String) -> PriceFamily? {
-        if model.hasPrefix("claude") { return .claude }
-        if model.hasPrefix("gpt") || model.hasPrefix("o3") || model.hasPrefix("o4")
-            || model.hasPrefix("codex") { return .codex }
-        if model.hasPrefix("gemini") { return .gemini }
-        if model.hasPrefix("grok") { return .grok }
-        if model.hasPrefix("mistral") || model.hasPrefix("devstral") || model.hasPrefix("codestral")
-            || model.hasPrefix("magistral") || model.hasPrefix("ministral") { return .mistral }
-        return nil
+    /// A bare model id's table — the catalogue's
+    /// `PriceFamily.noQuotaModelIDPrefixes`, a plain prefix test.
+    private static let tableByModelPrefix: [(prefix: String, table: NoQuotaPriceTable)] =
+        ProviderCatalog.priceFamilies.flatMap { family -> [(prefix: String, table: NoQuotaPriceTable)] in
+            guard let priced = NoQuotaPriceTable(rawValue: family.id.rawValue) else { return [] }
+            return family.noQuotaModelIDPrefixes.map { (prefix: $0, table: priced) }
+        }
+
+    private static func table(forModelID model: String) -> NoQuotaPriceTable? {
+        tableByModelPrefix.first { model.hasPrefix($0.prefix) }?.table
     }
 
-    static func noQuotaHarnessPricing(
-        for label: String,
-        dataSet: PricingDataSet = PricingResolver.active
-    ) -> NoQuotaHarnessPricing? {
+    /// The candidate table for a no-quota label: pure, no price data read.
+    ///
+    /// The label is trimmed and lowercased. A leading `<provider>/` that is a
+    /// catalogue alias selects its table and the rest is the model id (an
+    /// alias wins over the model id's own prefix: `openai/claude-x` is tried
+    /// in Codex's table); an unpriced provider ends at `nil`; any other
+    /// leading component (a gateway, a proxy) is peeled off, at most four
+    /// hops. A bare model id selects by prefix. An empty model id is `nil`.
+    static func noQuotaPriceCandidate(for label: String) -> NoQuotaPriceCandidate? {
         var remainder = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        var resolved: PriceFamily?
+        var resolved: NoQuotaPriceTable?
         // At most a few gateway hops; a label is never deeper than that.
         for _ in 0..<4 {
             guard let slash = remainder.firstIndex(of: "/") else {
-                resolved = family(forModelID: remainder)
+                resolved = table(forModelID: remainder)
                 break
             }
             let provider = String(remainder[..<slash])
             let rest = String(remainder[remainder.index(after: slash)...])
-            if let known = familyByProvider[provider] {
+            if let known = tableByProvider[provider] {
                 resolved = known
                 remainder = rest
                 break
@@ -762,8 +776,17 @@ public enum CostUsagePricing {
             remainder = rest
         }
         guard let resolved, !remainder.isEmpty else { return nil }
+        return NoQuotaPriceCandidate(table: resolved, modelID: remainder)
+    }
+
+    static func noQuotaHarnessPricing(
+        for label: String,
+        dataSet: PricingDataSet = PricingResolver.active
+    ) -> NoQuotaHarnessPricing? {
+        guard let candidate = noQuotaPriceCandidate(for: label) else { return nil }
+        let remainder = candidate.modelID
         let providers = dataSet.providers
-        switch resolved {
+        switch candidate.table {
         case .claude:
             return providers.claude.models[normalizeClaudeModel(remainder, models: providers.claude.models)].map { .claude($0) }
         case .codex:

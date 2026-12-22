@@ -249,13 +249,10 @@ enum ProviderBrandIcon {
         "chart.bar"
     }
 
+    /// The SF Symbol drawn when a tool's asset is missing — named by the kit
+    /// (`ToolType.markFallbackSymbol`).
     static func fallbackSystemImage(for tool: ToolType) -> String {
-        switch tool {
-        case .codex, .chatgptChat:  return "sparkle.magnifyingglass"
-        case .claude: return "sparkles"
-        case .alibaba, .alibabaTokenPlan, .gemini, .antigravity, .grok, .copilot, .zai, .minimax, .kimi, .cursor, .muse, .museAgent, .devin, .mistralVibe, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .vercelTokenPass, .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
-            return tool.miscFallbackSymbol
-        }
+        tool.markFallbackSymbol
     }
 
     /// Vibe Bar's own mark — the Cadence menu glyph (`VibeBarMenuGlyph`).
@@ -565,119 +562,15 @@ struct ToolBrandBadge: View {
     }
 }
 
-/// A brand the `ToolType` axis cannot name.
-///
-/// That axis is L2 — the thing whose quota is being read. Two kinds of brand
-/// sit off it. An **L1 company** above a pair of tools: SpaceXAI over Grok and
-/// Cursor, Google AI over Gemini and AntiGravity. And an **L2 SubProvider that
-/// shares another tool's account**: Grok Bot's quota arrives inside Cursor's,
-/// so the tool axis says Cursor and only the bucket says otherwise.
-///
-/// Drawing those from a member is how the SpaceXAI tab wore Grok's slash, the
-/// Google AI tab wore Gemini's spark, and Grok Bot wore Cursor's cursor.
-enum BrandMark: String, CaseIterable, Hashable {
-    case spaceXAI
-    case googleAI
-    case anthropic
-    case metaAI
-    case cognition
-    case mistralAI
-    case grokBot
-    /// The X Subscription — SpaceXAI's bundle of Grok, Grok Bot, Cursor and
-    /// X Premium. Worn by the family card's plan row when an account is on
-    /// it, where the product row used to read "Grok".
-    case xSubscription
-    /// The Codex **harness** — CLI, exec, the desktop app's Codex tab. On the
-    /// quota axis the same adapter's SubProviders are ChatGPT Agentic and
-    /// ChatGPT Work, and those keep ChatGPT's mark (`ProviderIcon-codex`);
-    /// only a usage row or a session, which names the harness, wears this.
-    case codex
-
-    /// The L1 company mark for a core provider, where the company has one the
-    /// representative tool does not already wear. OpenAI is absent on
-    /// purpose: `ProviderIcon-codex` *is* ChatGPT's mark, which is how OpenAI
-    /// signs everything Vibe Bar meters. Anthropic is not Claude — the company
-    /// has a mark of its own, and the Claude mark on the Anthropic tab was
-    /// a product standing in for its maker.
-    static func company(for tool: ToolType) -> BrandMark? {
-        switch tool.coreProviderRepresentative {
-        case .claude: return .anthropic
-        case .gemini: return .googleAI
-        case .grok:   return .spaceXAI
-        case .muse:   return .metaAI
-        case .devin:  return .cognition
-        case .mistralVibe: return .mistralAI
-        default:      return nil
-        }
-    }
-
-    /// The mark an L2 SubProvider wears when it is not its tool's own, keyed
-    /// by the bucket — the same seam `quotaSubProviderName(bucketID:)` names
-    /// it by, so the icon and the label can never disagree.
-    static func subProvider(tool: ToolType, bucketID: String?) -> BrandMark? {
-        guard tool == .cursor, bucketID == "grok_bot_weekly" else { return nil }
-        return .grokBot
-    }
-
-    var providerIconResourceName: String {
-        switch self {
-        case .spaceXAI:  return "ProviderIcon-spacexai"
-        case .googleAI:  return "ProviderIcon-googleai"
-        case .anthropic: return "ProviderIcon-anthropic"
-        case .metaAI:    return "ProviderIcon-metaai"
-        case .cognition: return "ProviderIcon-cognition"
-        case .mistralAI: return "ProviderIcon-mistral"
-        case .grokBot:   return "ProviderIcon-grokbot"
-        case .xSubscription: return "ProviderIcon-xsubscription"
-        case .codex:     return "ProviderIcon-codex-session"
-        }
-    }
-
-    /// The same overshoot every tool mark uses, for the same reason.
-    ///
-    /// These three arrived fitted edge-to-edge in their own viewBox, so this
-    /// was 1 for a while — and at 1 the source's canvas boundary lands exactly
-    /// on the visible edge and draws a faint frame around the glyph. The tool
-    /// marks never show it because they are authored with a tenth of the
-    /// canvas as margin on each side, which is precisely what 1.25 crops away.
-    /// Their viewBoxes now carry that same margin, so they overshoot too.
-    var providerIconDrawScale: CGFloat { 1.25 }
-
-    var fallbackSystemImage: String {
-        switch self {
-        case .spaceXAI:  return "x.circle"
-        case .googleAI:  return "g.circle"
-        case .anthropic: return "a.circle"
-        case .metaAI:    return "m.circle"
-        case .cognition: return "hexagon"
-        case .mistralAI: return "square.grid.3x3"
-        case .grokBot:   return "circle.dashed"
-        case .xSubscription: return "xmark"
-        case .codex:     return "terminal"
-        }
-    }
-
-    /// Whose palette entry tints this mark when a surface asks for colour.
-    ///
-    /// The marks have no accents of their own — `Theme.providerAccent` is
-    /// keyed by `ToolType` — so each borrows the one its company already
-    /// owns. Grok Bot is xAI's app, so it takes xAI's.
-    var accentTool: ToolType {
-        switch self {
-        case .spaceXAI, .grokBot, .xSubscription: return .grok
-        case .googleAI:           return .gemini
-        case .anthropic:          return .claude
-        case .metaAI:             return .muse
-        case .cognition:          return .devin
-        case .mistralAI:          return .mistralVibe
-        case .codex:              return .codex
-        }
-    }
-
+/// `BrandMark`, the `BrandMarkID` each mark is, and every rule about which
+/// subject wears which mark live in `VibeBarSyncKit` (`ProviderMarks.swift`,
+/// `ProviderCatalog`), so the iPhone names the same marks; this target only
+/// draws them.
+extension BrandMark {
     var markSource: ProviderBrandIcon.MarkSource {
         ProviderBrandIcon.MarkSource(
-            resourceName: providerIconResourceName,
-            drawScale: providerIconDrawScale
+            resourceName: resourceName,
+            drawScale: CGFloat(drawScale)
         )
     }
 }
@@ -706,7 +599,7 @@ struct BrandMarkIconView: View {
                     .resizable()
                     .scaledToFit()
             } else {
-                Image(systemName: mark.fallbackSystemImage)
+                Image(systemName: mark.fallbackSymbol)
                     .resizable()
                     .scaledToFit()
             }
@@ -808,20 +701,24 @@ struct QuotaBrandIconView: View {
 /// the one harness with no tool of its own — its quota rides in on Cursor's
 /// `grok_bot_weekly` bucket — so it is resolved to its own `BrandMark`
 /// instead of borrowing the account holder's mark or Grok Build's.
+///
+/// Which of those applies is the catalogue's one resolved answer
+/// (`UsageHarness.mark`); this view only draws it.
 struct HarnessBrandIconView: View {
     let harness: Harness
     var size: CGFloat = 16
     var brandColored: Bool = false
 
     var body: some View {
-        if let mark = harness.brandMark {
+        switch harness.catalogMark {
+        case .brand(let mark):
             BrandMarkIconView(mark: mark, size: size, brandColored: brandColored)
-        } else if let tool = harness.quotaTool ?? harness.brandTool {
+        case .tool(let tool):
             ToolBrandIconView(tool: tool, size: size, brandColored: brandColored)
-        } else {
+        case .symbol(let name):
             // A session-only harness this build has no mark for: the same
             // SF Symbol placeholder a misc provider without an SVG gets.
-            Image(systemName: harness.placeholderSystemImage)
+            Image(systemName: name)
                 .resizable()
                 .scaledToFit()
                 .frame(width: size, height: size)
@@ -845,80 +742,33 @@ struct HarnessBrandBadge: View {
     }
 }
 
+/// Which mark a harness wears is the kit's rule (`ProviderCatalog.harnesses`);
+/// these forward to it under the names the views already use.
 extension Harness {
-    /// The mark this harness wears when its quota tool is the wrong answer.
-    /// `nil` — the usual case — means "draw `quotaTool`".
-    ///
-    /// Codex is the one where the quota tool's mark is a different product:
-    /// `ToolType.codex` is the ChatGPT account (ChatGPT Agentic, ChatGPT
-    /// Work), and the Codex app has a mark of its own. ChatGPT Work stays on
-    /// ChatGPT's mark, because that is what it is.
-    var brandMark: BrandMark? {
-        switch self {
-        case .grokBot: return .grokBot
-        case .codex:   return .codex
-        default:       return nil
-        }
-    }
+    private var catalogEntry: UsageHarness? { ProviderCatalog.harness(for: self) }
+
+    /// The mark this harness wears when its ledger tool is the wrong answer.
+    /// `nil` — the usual case — means "draw `quotaTool`". Codex wears the
+    /// Codex app's mark rather than ChatGPT's; Grok Bot has its own.
+    var brandMark: BrandMark? { catalogEntry?.brandMark }
 
     /// The tool whose mark and tint a **session-only** harness borrows —
-    /// brand only, never a quota claim (`quotaTool` stays `nil`). OpenCode
-    /// wears OpenCode's own mark, which ships as OpenCode Go's file.
-    var brandTool: ToolType? {
-        switch self {
-        case .openCode: return .openCodeGo
-        default:        return nil
-        }
-    }
+    /// brand only, never a quota claim (`quotaTool` stays `nil`).
+    var brandTool: ToolType? { catalogEntry?.brandTool }
 
     /// The placeholder for a session-only harness with no mark in this build.
-    var placeholderSystemImage: String {
-        switch self {
-        case .deepSeekHarness: return "fish"
-        case .workBuddy:       return "briefcase"
-        case .codeBuddy:       return "curlybraces"
-        default:               return "terminal"
-        }
-    }
+    var placeholderSystemImage: String { catalogEntry?.placeholderSymbol ?? "terminal" }
+
+    /// What a session or usage row from this harness draws, resolved once by
+    /// the catalogue: its own mark, its ledger or brand tool's, or a
+    /// placeholder symbol.
+    var catalogMark: ProviderMark { catalogEntry?.mark ?? .symbol(placeholderSystemImage) }
 }
 
 extension ToolType {
-    var providerIconResourceName: String {
-        switch self {
-        case .codex, .chatgptChat:       return "ProviderIcon-codex"
-        case .claude:      return "ProviderIcon-claude"
-        case .alibaba:     return "ProviderIcon-alibaba"
-        case .alibabaTokenPlan: return "ProviderIcon-alibaba"
-        case .gemini:      return "ProviderIcon-gemini"
-        case .antigravity: return "ProviderIcon-antigravity"
-        case .grok:        return "ProviderIcon-grok"
-        case .copilot:     return "ProviderIcon-copilot"
-        case .zai:         return "ProviderIcon-zai"
-        case .minimax:     return "ProviderIcon-minimax"
-        case .kimi:        return "ProviderIcon-kimi"
-        case .cursor:      return "ProviderIcon-cursor"
-        case .muse:        return "ProviderIcon-muse"
-        case .museAgent:   return "ProviderIcon-museagent"
-        case .devin:       return "ProviderIcon-devin"
-        case .mistralVibe: return "ProviderIcon-mistral-vibe"
-        case .mimo:        return "ProviderIcon-mimo"
-        case .iflytek:     return "ProviderIcon-iflytek"
-        case .tencentHunyuan:   return "ProviderIcon-tencentHunyuan"
-        case .tencentTokenPlan: return "ProviderIcon-tencentHunyuan"
-        case .volcengine:  return "ProviderIcon-volcengine"
-        case .volcengineAgentPlan: return "ProviderIcon-volcengine"
-        case .baiduQianfan: return "ProviderIcon-baiduQianfan"
-        case .vercelTokenPass: return "ProviderIcon-vercel"
-        case .openCodeGo:  return "ProviderIcon-opencodego"
-        case .kilo:        return "ProviderIcon-kilo"
-        case .kiro:        return "ProviderIcon-kiro"
-        case .ollama:      return "ProviderIcon-ollama"
-        case .openRouter:  return "ProviderIcon-openrouter"
-        case .warp:        return "ProviderIcon-warp"
-        // Not a provider and has no mark; rows draw their harness's own.
-        case .noQuotaHarness: return ""
-        }
-    }
+    /// The kit names the asset (`markResourceName`); empty for the one tool
+    /// with no mark, which never resolves to a file.
+    var providerIconResourceName: String { markResourceName ?? "" }
 
     var markSource: ProviderBrandIcon.MarkSource {
         ProviderBrandIcon.MarkSource(
@@ -937,63 +787,5 @@ extension ToolType {
         }
     }
 
-    var providerIconDrawScale: CGFloat {
-        switch self {
-        // All dedicated and linked tools render at the same overshoot scale.
-        // The previous 1.0 for codex/claude let the SVG paths reach
-        // the canvas edge — the anti-aliased boundary that produced
-        // read as a "细线" (thin line / halo) around the glyph, while
-        // the 1.25 brands (gemini/grok) overshot the canvas and got
-        // clipped to crisp edges. Same scale → same edge treatment →
-        // no halo on either pair.
-        case .codex, .chatgptChat, .claude, .gemini, .antigravity, .grok, .copilot, .cursor, .muse, .museAgent, .devin, .mistralVibe:
-            return 1.25
-        case .alibaba, .alibabaTokenPlan, .minimax, .kimi, .mimo, .iflytek, .tencentHunyuan, .tencentTokenPlan, .volcengine, .volcengineAgentPlan, .baiduQianfan, .openCodeGo, .kilo, .kiro, .ollama, .openRouter, .warp, .noQuotaHarness:
-            return 1.36
-        case .vercelTokenPass:
-            return 1.0
-        case .zai:
-            return 1.5
-        }
-    }
-
-    /// SF Symbol used as the misc-card icon when the provider doesn't
-    /// have a brand SVG bundled. Picked for visual variety + a hint
-    /// of the provider's identity. Easy to swap once we have brand
-    /// assets on disk.
-    var miscFallbackSymbol: String {
-        switch self {
-        case .codex, .chatgptChat, .claude:
-            return "sparkles"
-        case .alibaba:     return "cube.transparent"
-        case .alibabaTokenPlan: return "creditcard"
-        case .gemini:      return "sparkle"
-        case .antigravity: return "arrow.up.forward.app"
-        case .grok:        return "x.circle"
-        case .copilot:     return "chevron.left.forward.slash.chevron.right"
-        case .zai:         return "z.circle"
-        case .minimax:     return "function"
-        case .kimi:        return "moon.stars"
-        case .cursor:      return "cursorarrow.rays"
-        case .muse:        return "infinity"
-        case .museAgent:   return "m.circle"
-        case .devin:       return "hexagon"
-        case .mistralVibe: return "square.grid.3x3"
-        case .mimo:        return "m.square.fill"
-        case .iflytek:     return "waveform"
-        case .tencentHunyuan:   return "globe.asia.australia"
-        case .tencentTokenPlan: return "creditcard.circle"
-        case .volcengine:  return "flame.fill"
-        case .volcengineAgentPlan: return "flame.circle.fill"
-        case .baiduQianfan: return "pawprint.fill"
-        case .vercelTokenPass: return "triangle.fill"
-        case .openCodeGo:  return "terminal"
-        case .kilo:        return "k.circle.fill"
-        case .kiro:        return "command"
-        case .ollama:      return "cloud"
-        case .openRouter:  return "point.3.connected.trianglepath.dotted"
-        case .warp:        return "terminal.fill"
-        case .noQuotaHarness: return "terminal"
-        }
-    }
+    var providerIconDrawScale: CGFloat { CGFloat(markDrawScale) }
 }

@@ -3,12 +3,16 @@
 
 The quota axis names — L1 company, L2 SubProvider, L3 group — decide how every
 surface in both clients arranges providers, and AGENTS.md § 7.1 makes getting
-them identical a behavioural rule rather than a nicety. They live in three
-different Swift files here, so this reads all three rather than restating them.
+them identical a behavioural rule rather than a nicety. They live in several
+places here, so this reads them rather than restating them: L1, L2 and the
+bucket overrides come from docs/contracts/provider-catalog-v1.json (serialised
+from the typed ProviderCatalog by ProviderCatalogContractTests; this script
+only validates and renders it), L3 from three Swift files.
 
-Run after changing ToolType.hierarchy, the group-label table in
-MiniWindowGroupLabelCatalog, the grouping rules in MenuBarQuotaGrouping, or the
-window suffixes in QuotaFieldRegistry. A test fails if the file drifts.
+Run after regenerating provider-catalog-v1.json, or after changing the
+group-label table in MiniWindowGroupLabelCatalog, the grouping rules in
+MenuBarQuotaGrouping, or the window suffixes in QuotaFieldRegistry. A test
+fails if the file drifts.
 """
 import json
 import pathlib
@@ -26,44 +30,61 @@ def slice_between(text: str, start: str, end: str) -> str:
     return text[begin : text.index(end, begin)]
 
 
-def hierarchy() -> dict:
-    """L1 company and L2 SubProvider for every tool.
+def provider_catalog() -> dict:
+    """The generated catalogue, checked before anything is read from it.
 
-    Two hops: ToolType.hierarchy maps a case to a named catalog entry, and the
-    catalog holds the strings. `ToolType: String` takes its raw value from the
-    case name, so the case name is also the wire key both clients use.
+    provider-catalog-v1.json is serialised from the typed Swift catalogue by
+    ProviderCatalogContractTests; this only validates the parts it renders.
     """
-    catalog_source = read("Sources/VibeBarSyncKit/ProviderHierarchy.swift")
-    catalog = {
-        name: {"company": vendor, "subProvider": product}
-        for name, vendor, product, _tool in re.findall(
-            r'static let (\w+)\s*=\s*ProviderHierarchy\(vendor: "([^"]*)",\s*'
-            r'product: "([^"]*)",\s*tool: "([^"]*)"\)',
-            catalog_source,
-        )
-    }
-    if not catalog:
-        raise SystemExit("ProviderHierarchyCatalog entries not found")
+    catalog = json.loads(read("docs/contracts/provider-catalog-v1.json"))
+    if catalog.get("schema") != "provider-catalog-v1":
+        raise SystemExit("provider-catalog-v1.json has an unexpected schema")
+    if not str(catalog.get("schemaVersion", "")).startswith("1."):
+        raise SystemExit("provider-catalog-v1.json has an unexpected schemaVersion")
+    companies = {entry["id"] for entry in catalog["companies"]}
+    whole = []
+    for sub in catalog["subProviders"]:
+        if sub["companyID"] not in companies:
+            raise SystemExit(f"{sub['id']} names an unknown company")
+        whole += [s["tool"] for s in sub["quotaSources"] if s["buckets"]["kind"] != "only"]
+    if len(whole) != len(set(whole)):
+        raise SystemExit("a tool has more than one whole-tool source")
+    return catalog
 
-    table = slice_between(
-        read("Sources/VibeBarSyncKit/ToolTypeNames.swift"),
-        "public var hierarchy: ProviderHierarchy",
-        "\n    }",
-    )
-    out = {}
-    for case, entry in re.findall(
-        r"case \.(\w+):\s*return ProviderHierarchyCatalog\.(\w+)", table
-    ):
-        # `noQuotaHarness` is the usage ledger's identity for harnesses that
-        # draw on no tracked quota; it has no place on the quota axis.
-        if case == "noQuotaHarness":
-            continue
-        if entry not in catalog:
-            raise SystemExit(f"{case} points at unknown catalog entry {entry}")
-        out[case] = catalog[entry]
+
+def sources(catalog: dict):
+    """Every (SubProvider, quota source) pair, in catalogue order."""
+    for sub in catalog["subProviders"]:
+        for source in sub["quotaSources"]:
+            yield sub, source
+
+
+def hierarchy(catalog: dict) -> dict:
+    """L1 company and L2 SubProvider for every quota tool as a whole.
+
+    The key is the tool's raw value — the wire key both clients use. A
+    bucket-scoped source (Grok Bot) is an override below, not a hierarchy
+    entry; `noQuotaHarness` has no source.
+    """
+    companies = {entry["id"]: entry["name"] for entry in catalog["companies"]}
+    out = {
+        source["tool"]: {"company": companies[sub["companyID"]], "subProvider": sub["name"]}
+        for sub, source in sources(catalog)
+        if source["buckets"]["kind"] != "only"
+    }
     if not out:
-        raise SystemExit("ToolType.hierarchy cases not found")
+        raise SystemExit("provider-catalog-v1.json has no whole-tool sources")
     return out
+
+
+def bucket_overrides(catalog: dict) -> list:
+    """(SubProvider, source, bucket) for buckets an `only` selector claims."""
+    return [
+        (sub, source, bucket)
+        for sub, source in sources(catalog)
+        if source["buckets"]["kind"] == "only"
+        for bucket in source["buckets"]["ids"]
+    ]
 
 
 def group_labels() -> dict:
@@ -172,24 +193,28 @@ def group_key_rules() -> dict:
 
 
 def main() -> None:
-    tools = hierarchy()
+    catalog = provider_catalog()
+    tools = hierarchy(catalog)
+    scoped = bucket_overrides(catalog)
     document = {
         "schema": "quota-naming-v1",
         "note": (
             "The quota axis: L1 company, L2 SubProvider, L3 group. Generated by "
-            "Scripts/generate_quota_naming_contract.py from ToolType.swift, "
-            "MenuBarQuotaGrouping.swift, MiniWindowGroupLabelCatalog.swift and "
-            "QuotaFieldRegistry.swift. "
+            "Scripts/generate_quota_naming_contract.py from provider-catalog-v1.json "
+            "(companies and SubProviders), MenuBarQuotaGrouping.swift, "
+            "MiniWindowGroupLabelCatalog.swift and QuotaFieldRegistry.swift. "
             "Usage-axis names (harnesses) are a different axis and never mix "
             "with these in one list."
         ),
         "hierarchy": tools,
         "subProviderOverrides": [
-            {"tool": "cursor", "bucket": "grok_bot_weekly", "subProvider": "Grok Bot"}
+            {"tool": source["tool"], "bucket": bucket, "subProvider": sub["name"]}
+            for sub, source, bucket in scoped
         ],
         "ungrouped": [
-            {"tool": "cursor", "bucket": "grok_bot_weekly",
+            {"tool": source["tool"], "bucket": bucket,
              "why": "sits directly under its SubProvider, with no L3 group"}
+            for sub, source, bucket in scoped if source["grouping"] == "ungrouped"
         ],
         "groupLabels": group_labels(),
         "groupKey": group_key_rules(),

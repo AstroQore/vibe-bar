@@ -7,7 +7,8 @@ import XCTest
 /// these names a behavioural rule rather than a nicety: a bucket filed under
 /// "Spark" here and "GPT-5.3 Codex Spark" there is two things to the reader.
 ///
-/// The contract is generated from three Swift files. Rather than reimplement
+/// The contract is generated from provider-catalog-v1.json and three Swift
+/// files. Rather than reimplement
 /// that parsing in Swift and get a second thing to keep in step, this runs the
 /// generator and compares — so the check is exact and total by construction,
 /// including any rule added after this test was written.
@@ -59,7 +60,7 @@ final class QuotaNamingContractTests: XCTestCase {
         XCTAssertEqual(
             regenerated, committed,
             """
-            quota-naming-v1.json is stale. The naming tables in ToolType.swift, \
+            quota-naming-v1.json is stale. provider-catalog-v1.json, \
             MiniWindowGroupLabelCatalog.swift or QuotaFieldRegistry.swift changed \
             without the contract being regenerated, which leaves Vibe Bar Desktop \
             grouping providers the way this app used to. Run \
