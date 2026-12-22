@@ -82,6 +82,10 @@ A malformed `shares` value — not an array, more than 16 entries, a
 non-object entry, a missing, oversized or unsafe label, a `used_ppm` that is
 not an integer in range, a sum above the tolerance, or shares on a bucket
 whose `used_ppm` is null — drops only the shares; the bucket is kept.
+This tolerance applies to a payload that is valid protocol JSON. A value
+the protocol's JSON does not allow anywhere, such as a fractional number or
+an integer out of range, fails the whole record when it is opened, as it
+does in any other field.
 (`grant_expires_at`, by contrast, invalidates its bucket.) Older readers
 ignore the key. When a record would exceed 400 KiB, the publisher drops
 every bucket's `shares` before refusing the record. A Mac drawing another

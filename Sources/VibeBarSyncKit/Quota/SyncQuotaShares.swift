@@ -41,7 +41,7 @@ package enum SyncQuotaShares {
     /// the bucket has no percentage, nothing is left, or the split does not
     /// fit the bucket.
     package static func publishable(_ shares: [QuotaBucketShare]?, bucketPPM: Int64?) -> [QuotaBucketShare]? {
-        guard let bucketPPM, let shares, !shares.isEmpty else { return nil }
+        guard let bucketPPM, (0...maximumPPM).contains(bucketPPM), let shares, !shares.isEmpty else { return nil }
         var entries: [(label: String, ppm: Int64)] = []
         for share in shares where share.usedPercent.isFinite {
             let ppm = Int64((min(100, max(0, share.usedPercent)) * 10_000).rounded())
@@ -75,7 +75,7 @@ package enum SyncQuotaShares {
     /// shares cost only the shares; the bucket stays. Labels off the list are
     /// summed into `Other`, repeats merged and zero entries dropped.
     package static func decode(_ wire: SyncJSON?, bucketPPM: Int64?) -> [QuotaBucketShare]? {
-        guard let wire, wire != .null, let bucketPPM, let items = wire.items,
+        guard let wire, wire != .null, let bucketPPM, (0...maximumPPM).contains(bucketPPM), let items = wire.items,
               !items.isEmpty, items.count <= maximumEntries else { return nil }
         var entries: [(label: String, ppm: Int64)] = []
         for item in items {
