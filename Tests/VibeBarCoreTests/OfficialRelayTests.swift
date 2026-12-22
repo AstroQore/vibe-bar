@@ -503,6 +503,67 @@ final class OfficialRelayTests: XCTestCase {
         XCTAssertEqual(answered.bodies.first?["request_id"] as? String, attempt.requestID.uuidString.lowercased())
     }
 
+    func testRetryDeadlineIsKeptBeforeAnAutomaticRetrySleepsAndSurvivesCancellation() async throws {
+        // A `503 Retry-After: 30` is retried automatically; the sheet is
+        // closed while that sleep runs. The deadline is already in the
+        // vault, so the reopened sheet waits it out before sending.
+        let store = ControlPlaneMemoryStore()
+        let origin = try ControlPlaneOrigin("https://control.example.com")
+        let session = ControlPlaneSession(token: "platform-token-0000000000000001", handle: "octocat", expiresAt: nil, userID: "1")
+        try store.write(session, for: origin)
+        let account = ControlPlaneAccount(client: client(ControlPlaneTransportStub([])), store: store)
+        let owner = OfficialRelayCreation.Owner(origin: origin, session: session)
+        let start = ContinuousClock.now
+        let wall = Date(timeIntervalSince1970: 1_800_000_000)
+        let busy = ControlPlaneTransportStub([ControlPlaneTransportStub.json(503, ["error": "unavailable"], retryAfter: "30")])
+        var open = OfficialRelayCreation()
+        open.bind(to: owner, now: start, wallNow: wall)
+        let pending = open.pending
+        XCTAssertNil(pending?.notBefore)
+        let seed = open.attempt
+        let sleeping = ControlPlaneBox<[Duration]>([])
+        let provisioner = OfficialRelayProvisioner(
+            client: client(busy),
+            sleep: { delay in
+                sleeping.mutate { $0.append(delay) }
+                throw CancellationError()
+            },
+            jitter: { 1 }, now: { start }, wallNow: { wall })
+        do {
+            var attempt = seed
+            _ = try await provisioner.provision(keeping: pending, in: account, token: session.token,
+                                                signing: "S1", agreement: "A1", region: nil, attempt: &attempt)
+            XCTFail("the automatic retry was not cancelled")
+        } catch is CancellationError {}
+        XCTAssertEqual(sleeping.value, [.seconds(30)])
+        XCTAssertEqual(busy.requests.count, 1)
+        let kept = try XCTUnwrap(try account.session()?.pendingCreation)
+        XCTAssertEqual(kept.requestID, seed.requestID)
+        XCTAssertEqual(kept.notBefore, 1_800_000_030, "the deadline was kept before the sleep")
+
+        // Reopened ten seconds later in a new process.
+        let later = ContinuousClock.now + .seconds(5)
+        var reopened = OfficialRelayCreation()
+        reopened.bind(to: owner, restoring: kept, now: later, wallNow: wall.addingTimeInterval(10))
+        XCTAssertEqual(reopened.attempt.requestID, seed.requestID)
+        XCTAssertEqual(reopened.attempt.wait(at: later), .seconds(20))
+        let answered = ControlPlaneTransportStub([ControlPlaneTransportStub.json(201, [
+            "workspace": "00000000-0000-4000-8000-000000000001", "device": "00000000-0000-4000-8000-000000000002",
+            "token": relayToken, "relay_url": "https://relay.example.com"])])
+        let slept = ControlPlaneBox<[(Duration, Int)]>([])
+        var resumed = reopened.attempt
+        resumed.resumeManually()
+        let outcome = try await OfficialRelayProvisioner(
+            client: client(answered), sleep: { delay in slept.mutate { $0.append((delay, answered.requests.count)) } },
+            jitter: { 1 }, now: { later }, wallNow: { wall.addingTimeInterval(10) })
+            .provision(keeping: reopened.pending, in: account, token: session.token, signing: "S2", agreement: "A2",
+                       region: nil, attempt: &resumed)
+        guard case .provisioned = outcome else { return XCTFail("\(outcome)") }
+        XCTAssertEqual(slept.value.map(\.0), [.seconds(20)])
+        XCTAssertEqual(slept.value.first?.1, 0, "the wait came before the request")
+        XCTAssertEqual(answered.bodies.first?["request_id"] as? String, seed.requestID.uuidString.lowercased())
+    }
+
     func testRestoredRetryDeadlineInThePastOrFarFuture() throws {
         let origin = try ControlPlaneOrigin("https://control.example.com")
         let session = ControlPlaneSession(token: "t", handle: "octocat", expiresAt: nil, userID: "1")

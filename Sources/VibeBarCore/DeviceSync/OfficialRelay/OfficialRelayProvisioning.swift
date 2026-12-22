@@ -266,12 +266,22 @@ public struct OfficialRelayPendingCreation: Codable, Sendable, Equatable {
     public let account: String
 
     public init(_ attempt: OfficialRelayBootstrapAttempt, owner: OfficialRelayCreation.Owner) {
+        self.init(attempt, origin: owner.origin.text, account: owner.account)
+    }
+
+    private init(_ attempt: OfficialRelayBootstrapAttempt, origin: String, account: String) {
         requestID = attempt.requestID
         createNew = attempt.createNew
         boundRegion = attempt.boundRegion
         notBefore = attempt.notBeforeDate.map { Int64($0.timeIntervalSince1970.rounded(.up)) }
-        origin = owner.origin.text
-        account = owner.account
+        self.origin = origin
+        self.account = account
+    }
+
+    /// The same owner's record for `attempt` as it stands now: a deadline
+    /// the server moved, a bound node.
+    public func updated(from attempt: OfficialRelayBootstrapAttempt) -> Self {
+        Self(attempt, origin: origin, account: account)
     }
 
     public func belongs(to owner: OfficialRelayCreation.Owner) -> Bool {
@@ -367,20 +377,33 @@ public struct OfficialRelayProvisioner: Sendable {
     /// tries the write again; a stored sign-in that is no longer `token`
     /// (or none, or no `pending` to keep) throws `.unauthorized`. The
     /// Keychain call runs detached, off the caller's actor.
+    ///
+    /// A `Retry-After` that moves the server's deadline during an automatic
+    /// retry is kept the same way before the sleep, best effort: closing the
+    /// sheet or quitting cancels that sleep, and the reopened sheet then
+    /// still waits out the deadline instead of sending at once.
     public func provision(keeping pending: OfficialRelayPendingCreation?, in account: ControlPlaneAccount,
                           token: String, signing: String, agreement: String, region: String?,
                           attempt: inout OfficialRelayBootstrapAttempt) async throws -> OfficialRelayProvisionOutcome {
         guard let pending else { throw ControlPlaneError.unauthorized }
         try await Task.detached { try account.keepPendingCreation(pending, token: token) }.value
         try Task.checkCancellation()
-        return try await provision(token: token, signing: signing, agreement: agreement, region: region, attempt: &attempt)
+        return try await provision(token: token, signing: signing, agreement: agreement, region: region,
+                                   attempt: &attempt) { moved in
+            let record = pending.updated(from: moved)
+            _ = try? await Task.detached { try account.keepPendingCreation(record, token: token) }.value
+        }
     }
 
     /// Sends nothing before the attempt's `notBefore`: a Retry the person
     /// pressed early first waits out the server's `Retry-After`
-    /// (cancellable, like every sleep here).
+    /// (cancellable, like every sleep here). `deadlineMoved` runs with the
+    /// attempt before an automatic retry's sleep whenever a `Retry-After`
+    /// moved its deadline.
     public func provision(token: String, signing: String, agreement: String, region: String?,
-                          attempt: inout OfficialRelayBootstrapAttempt) async throws -> OfficialRelayProvisionOutcome {
+                          attempt: inout OfficialRelayBootstrapAttempt,
+                          deadlineMoved: (@Sendable (OfficialRelayBootstrapAttempt) async -> Void)? = nil)
+        async throws -> OfficialRelayProvisionOutcome {
         let early = attempt.wait(at: now())
         if early > .zero { try await sleep(early) }
         while true {
@@ -390,8 +413,11 @@ public struct OfficialRelayProvisioner: Sendable {
             do {
                 return .provisioned(try await client.bootstrap(token: token, request: request))
             } catch let error as ControlPlaneError {
+                let deadline = attempt.notBeforeDate
                 switch attempt.step(after: error, jitter: jitter(), now: now(), wallNow: wallNow()) {
-                case let .retry(delay): try await sleep(delay)
+                case let .retry(delay):
+                    if attempt.notBeforeDate != deadline, let deadlineMoved { await deadlineMoved(attempt) }
+                    try await sleep(delay)
                 case .signIn: return .needsSignIn
                 case .confirmNewAttempt: return .confirmNewAttempt
                 case let .workspaceExists(list): return .workspaceExists(list)

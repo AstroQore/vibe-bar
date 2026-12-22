@@ -251,6 +251,9 @@ extension DeviceSyncEngine {
             guard let current = try await restore(), current.configuration.phase == .joining else {
                 throw SyncProtocolError("not_configured")
             }
+            // Keep Waiting inside the relay's back-off (a suspension
+            // included) waits on it rather than asking at once.
+            if let restriction = relayRestriction() { throw restriction }
             _ = try await finishJoin(current)
             try await catchUp()
         }
@@ -465,6 +468,9 @@ extension DeviceSyncEngine {
                                            kind: .full, phase: .recovering, genesis: nil)
                 current = try await configure(config, identity: SyncIdentity())
             }
+            // A retry inside the relay's back-off (a suspension included)
+            // waits on it rather than asking at once.
+            if let restriction = relayRestriction() { throw restriction }
             let feed: EnrollmentFeed
             do { feed = try await enrollmentFeed(current) }
             catch SyncRelayError.unauthorized {

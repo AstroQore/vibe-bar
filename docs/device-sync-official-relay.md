@@ -115,7 +115,9 @@ no new file appears. It is written before the first request with that id is
 sent, and if it cannot be written nothing is sent: a Keychain that refuses
 shows the generic "something went wrong" error and **Create Group** tries the
 write again with the same id, and a Keychain that no longer holds this
-sign-in asks you to sign in again. A reopened first-Mac sheet signed in as
+sign-in asks you to sign in again. A `Retry-After` that arrives during an
+automatic retry is written there too before Vibe Bar waits it out, so closing
+the sheet or quitting during that wait keeps it. A reopened first-Mac sheet signed in as
 the same account at the same control plane resumes it: the same id, sent with
 the reopened sheet's newly made public keys, which the control plane accepts
 for the same id until the roster is published, and not before the stored

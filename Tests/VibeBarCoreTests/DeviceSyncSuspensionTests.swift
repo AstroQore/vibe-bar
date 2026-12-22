@@ -200,6 +200,60 @@ final class DeviceSyncSuspensionTests: XCTestCase {
         await second.stop()
     }
 
+    /// A joining device and a recovering one meet the suspension. Pressing
+    /// again inside the back-off makes no relay request — proved by lifting
+    /// the suspension first, so a request would have gone through — and
+    /// once the back-off has passed the same press finishes.
+    func testUnfinishedJoinAndRecoveryWaitOutTheSuspensionBackOff() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let relay = try LocalDeviceSyncRelay(root: root)
+        try relay.start()
+        defer { relay.kill() }
+        let clock = ManualSyncClock()
+        func engine(_ name: String) -> DeviceSyncEngine {
+            DeviceSyncEngine(store: SyncStore(homeDirectory: root.appendingPathComponent(name).path),
+                             vault: SyncIdentityStore(backend: DeviceSyncTestVault().backend), allowLoopback: true,
+                             attempts: 1, timing: clock.timing)
+        }
+        let first = engine("first")
+        let second = engine("second")
+        let rescue = engine("rescue")
+        let draft = try await first.prepareBootstrap()
+        try await first.bootstrap(draft, credential: relay.provision(draft), origin: relay.origin, recoverySaved: true)
+        let code = try await first.announcePairing()
+        let check = try await second.join(code: code, name: "Other")
+        _ = try await first.approvePairing(code: code, matchingCheck: check)
+
+        try await relay.setSuspended(true)
+        do { try await second.completeJoin(); XCTFail("joined while suspended") }
+        catch { XCTAssertEqual(error as? SyncRelayError, .workspaceSuspended) }
+        do {
+            _ = try await rescue.prepareRecovery(code: draft.recoveryCode, workspace: relay.workspace, origin: relay.origin)
+            XCTFail("recovery went through while suspended")
+        } catch { XCTAssertEqual(error as? SyncRelayError, .workspaceSuspended) }
+
+        try await relay.setSuspended(false)
+        clock.advance(.seconds(5))
+        do { try await second.completeJoin(); XCTFail("Keep Waiting asked the relay inside the back-off") }
+        catch { XCTAssertEqual(error as? SyncRelayError, .workspaceSuspended) }
+        do {
+            _ = try await rescue.prepareRecovery(code: draft.recoveryCode, workspace: relay.workspace, origin: relay.origin)
+            XCTFail("a recovery retry asked the relay inside the back-off")
+        } catch { XCTAssertEqual(error as? SyncRelayError, .workspaceSuspended) }
+        let waiting = await second.membership()
+        XCTAssertNil(waiting)
+
+        clock.advance(.seconds(301))
+        try await second.completeJoin()
+        let joined = await second.membership()
+        XCTAssertNotNil(joined)
+        let session = try await rescue.prepareRecovery(code: draft.recoveryCode, workspace: relay.workspace,
+                                                       origin: relay.origin)
+        XCTAssertFalse(session.activeDevices.isEmpty)
+    }
+
     private func usage(_ amount: Int64) -> SyncJSON {
         .object(["schema": .int(1), "kind": .string("usage_hour"), "id": .string("-/codex/2026-12-08T03/0"),
                  "harness": .string("codex"), "hour": .string("2026-12-08T03:00:00Z"), "parser": .int(1), "via": .null,

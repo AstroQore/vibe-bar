@@ -720,7 +720,8 @@ A `403 workspace_suspended` is not a permission failure:
 `SyncRelayError.workspaceSuspended` becomes `SyncDeviceState.suspended`,
 the engine keeps its context, keys and outbox and keeps polling with a
 backoff of at least `SyncRelayError.suspensionRetry` and at most five
-minutes, every other entry point meets the same restriction meanwhile, and
+minutes, every other entry point (an unfinished join's `completeJoin` and
+`prepareRecovery` included) meets the same restriction meanwhile, and
 the first successful request after the resume returns to normal and sends
 what waited. Every other 403 is still `.forbidden`. A roster entry's
 `SyncDeviceRole` is read from its grants (`SyncRoster.Device.role`): a
@@ -2098,7 +2099,9 @@ capture against § 8 before committing it — a screenshot is source content.
     also outlives a closed sheet as `OfficialRelayPendingCreation` inside that
     control plane's existing vault entry (`ControlPlaneSession.pendingCreation`,
     written off the main actor only while the same sign-in is stored, before
-    the first request with the id). That first write fails closed
+    the first request with the id, and again, best effort, whenever an
+    automatic retry's `Retry-After` moves the deadline, before its sleep, so
+    a cancelled sleep keeps it). That first write fails closed
     (`OfficialRelayProvisioner.provision(keeping:in:…)`): a vault that
     refuses sends nothing and reports `ControlPlaneError.keychain`, keeping
     the attempt in memory so Create retries the write, and a stored sign-in
