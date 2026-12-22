@@ -190,6 +190,13 @@ final class DeviceSyncViewerTests: XCTestCase {
         XCTAssertEqual(days.first?.micros, 500)
     }
 
+    func testUsageDaysPreferTheCursorLedgerDayOverItsSnapshotCount() {
+        let logged = SyncTokenAuthority.record(.init(tool: .cursor, day: "2026-12-20", tokens: 100), early: false).payload!
+        let days = SyncViewerPayloads.usageDays([mac: [cost("cursor", "2026-12-20", tokens: 1_000, micros: 500), logged]])
+        XCTAssertEqual(days.first?.tokens, 100)
+        XCTAssertEqual(days.first?.micros, 500)
+    }
+
     func testUsageDaysKeepModelNamesThePublisherAccepts() {
         let name = String(repeating: "m", count: 256)
         var record = cost("codex", "2026-12-20", tokens: 10, micros: 1_000)

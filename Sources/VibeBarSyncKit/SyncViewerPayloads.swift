@@ -453,8 +453,10 @@ public enum SyncViewerPayloads {
                 }
             }
             let counted = perDevice.values.reduce(Int64(0)) { sum($0, $1.tokens) }
-            let tokens = max(key.tool == .cursor ? max(counted, logged) : counted, reported)
-            if models.isEmpty {
+            // Where a Cursor ledger day exists it is the corrected count.
+            let local = key.tool == .cursor && !ledger.isEmpty ? logged : counted
+            let tokens = max(local, reported)
+            if models.isEmpty, reported > local {
                 for model in cloud.flatMap(\.models) {
                     let total = models[model.name] ?? (0, 0)
                     models[model.name] = (sum(total.0, model.tokens), sum(total.1, model.micros))

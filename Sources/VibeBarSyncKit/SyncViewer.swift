@@ -98,10 +98,18 @@ public actor SyncViewer {
         let expired = requests.filter { $0.value.expires <= now }
         for key in expired.keys { requests[key] = nil }
         let removals = expired.values.map { SyncMutation(identifier: "request/\($0.nonce)", payload: nil) }
-        try await engine.submit(collection: SyncCollection.request, changes: removals + [request],
-                                reset: !clearedRequests)
+        // Claim the one reset and the pending entry before suspending: a
+        // second call arriving meanwhile must neither reset again nor ask twice.
+        let reset = !clearedRequests
         clearedRequests = true
         requests[session.id] = (nonce, session.device, now + SyncViewerPayloads.requestLifetime)
+        do {
+            try await engine.submit(collection: SyncCollection.request, changes: removals + [request], reset: reset)
+        } catch {
+            if requests[session.id]?.nonce == nonce { requests[session.id] = nil }
+            if reset { clearedRequests = false }
+            throw error
+        }
         return .requested
     }
 }
