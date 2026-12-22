@@ -369,7 +369,7 @@ makes at most one claim per epoch.
 | `epoch` | integer, 1 … 2^53 − 1 | 1 for a group's first claim; otherwise exactly the parent's epoch + 1 |
 | `publisher` | lower-case UUID | Must equal the record owner |
 | `previous_claim` | 43-char digest or `null` | `null` exactly when `epoch` is 1; otherwise the parent's claim digest |
-| `predecessor_manifest` | 43-char digest or `null` | `takeover`: manifest digest of the last manifest the claimant accepted from the parent's publisher under the parent claim. `restart`: the last manifest the claimant accepted from any authority. `null` if it accepted none, and always for `initial` |
+| `predecessor_manifest` | 43-char digest or `null` | `takeover`: manifest digest of the parent publisher's last manifest under the parent claim that passes A8 on the claimant apart from its own A7 watermark (it need not have been accepted there); `null` only when that publisher published none. `restart`: the last manifest the claimant accepted from any authority, `null` if it accepted none. Always `null` for `initial` |
 | `roster_version` | integer ≥ 1 | A roster version the claimant verified in which it is `full` and `active` |
 | `reason` | `"initial"`, `"restart"` or `"takeover"` | `"initial"` and `"restart"` only with epoch 1; `"takeover"` only above it. `restart` is the recovery mode of A3: an epoch-1 claim made, on the user's confirmation, when evidence says the group had statistics before but no valid claim is visible |
 | `created_at` | integer | The claimant's clock; display only, never compared |
@@ -970,8 +970,9 @@ a fresh epoch 1 without anyone noticing.
 
 **A4. Takeover.** Only an explicit user action on a full Mac writes a
 successor claim. Before writing it the Mac (a) is `active` and `full`, (b)
-has drained the feed, (c) holds the current authority's last accepted
-manifest, or knows there is none, and names it in `predecessor_manifest`,
+has drained the feed, (c) holds the current authority's last manifest that
+passes A8 apart from this Mac's own A7 watermark, or knows there is none, and
+names it in `predecessor_manifest` (§ 4.3),
 (d) has computed `required_inputs` (per owner, the higher verified head of
 that manifest's input and of the last manifest this Mac accepted from any
 authority) and holds a verified `usage` head at least as high for each, with
@@ -1312,12 +1313,12 @@ receives as an input.
     from the markings below. If that run comes late (the Mac was off for more
     than two days), detail may be gone because publishers delete their own
     `usage_hour` parts at the same age (§ 1.7): the projector freezes the
-    records it last published for that day unchanged, and a day it never
-    published (a first claim over old history) is computed from what remains
-    and frozen with `final_reason: "late"`. On the projector Mac the index's
-    retention instant is the earlier of R and the earliest instant of the
-    oldest day label not yet frozen, so its own index never expires detail
-    first; other Macs keep today's retention.
+    records it last published, or inherited, for that day unchanged, and only
+    a day with no such record (a first claim over old history) is computed
+    from what remains and frozen with `final_reason: "late"`. On the
+    projector Mac the index's retention instant is the earlier of R and the
+    earliest instant of the oldest day label not yet frozen, so its own index
+    never expires detail first; other Macs keep today's retention.
 
     Later changes are reported, not applied. When, after the freeze, an
     indexed input that falls on a frozen day changes (a full device's day
@@ -1347,10 +1348,16 @@ receives as an input.
     (§ 7.1) when that copy's manifest digest equals the checkpoint's
     `predecessor_manifest`, otherwise from the predecessor's day and state
     records when they verify against the checkpoint's `summary_digest`,
-    `day_count` and `state_count`. With neither, it does not guess which days
-    existed: it publishes no record for any day already final when its term
-    began and sets `unrecoverable_through` to the last such day. Days that
-    become final later are frozen as above.
+    `day_count` and `state_count`. A newer result this Mac accepted from an
+    earlier authority only raises `required_inputs` (§ 4.10); it is not
+    inherited. A day that became final before the term began but is not
+    final in the inherited result (the predecessor was off across its freeze
+    point) is frozen from its inherited record unchanged, as if this Mac had
+    published it, without `late`. With neither the copy nor verifying
+    records, the projector does not guess which days existed: it publishes no
+    record for any day already final when its term began and sets
+    `unrecoverable_through` to the last such day. Days that become final
+    later are frozen as above.
 
     Custom selections cannot be computed for final days; from the same
     threshold they are labelled "Cannot be computed for this selection:
@@ -1490,7 +1497,7 @@ reasons only the statistics Mac knows ("storage full", "group too large").
 | Unrecoverable history | Through `unrecoverable_through`: "History before <day> could not be recovered" |
 | Waiting to be linked | Writer held; "<writer> says it replaced <machine> from <H>: confirm on the statistics Mac" |
 | Confirm again | Writer held; "A confirmed link can no longer be read: confirm it again on the statistics Mac" |
-| Move conflict | The competing writers or hours; Resolve on the statistics Mac |
+| Move conflict | The competing writers or hours; on the statistics Mac, Resolve when `v` is in conflict (§ 9.3), otherwise Confirm or Reject for the held writer (§ 9.2) |
 | Needs recovery | A new writer names a machine whose bound writer was revoked; its usage held (§ 9.4) |
 | Group too large | On the projector and on a new client's size check (§ 4.4); elsewhere stale or catching up |
 | Authority conflict | The competing Macs and a Resolve action (a takeover from the chosen Mac) |
@@ -1865,7 +1872,7 @@ result does not depend on arrival order:
 | No legacy subject of `v` with `sharing: true` in the group scope | `own` | `w` is its own writer subject from `h` (`t ≥ h`); `v`'s legacy facts are in no shared result. A writer that names a v1 producer nobody shares is never held forever |
 | Effective `reject` for `(v, w)` | `rejected` | `w` is its own writer subject from `h`; the marker does not bound `v` |
 | A legacy subject of `v` with sharing on, no effective decision for `(v, w)`, no contract for `v` | `waiting` | `w` is held; legacy facts of `v` count without an upper bound; days from `h` on are partial for the subject |
-| A contract for `v` with another writer that is active | `conflict` | `w` is held while its marker names `v`; the bound writer keeps counting |
+| A contract for `v` with another writer that is active | `conflict` | `w` is held while its marker names `v`; the bound writer keeps counting. Reject writes a `reject` for `(v, w)` (`w` becomes `rejected`); Confirm writes a `bind`, which puts `v` in conflict (§ 9.3) |
 | A contract for `v` whose writer is revoked, and `w` is a different writer | `needs_recovery` | `w` is held (§ 9.4) |
 | `v` in conflict | `conflict` | § 9.3 |
 
@@ -2337,6 +2344,7 @@ published result must be identical.
 | A resolution naming a record together with the resolution that already superseded it | Invalid |
 | Two disagreeing resolutions of the same conflict written in two partitions | Both tips; the `via` in conflict again until one resolution names both |
 | Two writers bind one `via`; the resolution keeps the first | First writer bound; the second `rejected`, counted as its own subject from its marker hour |
+| Writer w1 bound to `v`, then w2's marker names `v` | w2 `conflict` and held, w1 counting, no Resolve; Reject makes w2 `rejected`, its own subject from its marker hour; Confirm puts `v` in conflict, w1's decision stays applied, Resolve offered |
 | A bound writer is revoked, then a new Mac rebuilds its index from the sync database | The contract is restored in step 1; legacy facts count only `t < H`; no v1 fact at or after H returns |
 | A bound writer's later `device` record without `replaces`, or naming another hour | H unchanged; diagnostic |
 | Writer's `usage` head verified before its `device` head carrying `replaces` | Writer events held, no writer-subject record written; once the marker arrives and is confirmed, v1 is bounded at H, with no double count in any published result |
@@ -2362,7 +2370,9 @@ published result must be identical.
 | A writer `own` with events, then sharing enabled for its producer, one of its counted days already final, the two subjects in different zones | Non-final days: writer held, days partial; the frozen day keeps its snapshot with `regenerate` and `awaiting_link`, never combined with legacy facts; after confirmation non-final days are counted under the legacy subject with the same H and relabelled in its zone |
 | A custom selection over final days | "Cannot be computed", never zero |
 | Takeover after some days became final, one with a negative deduction (two fulls at 100, deduction 100, writer 20) | Inherited unchanged at 120 from this Mac's accepted copy or the predecessor's verified records |
+| Takeover after the predecessor was off across some days' freeze point | Those days frozen from the inherited records unchanged, without `late` |
 | Takeover with no verified copy of the predecessor's result | No record for days final at the start of the term; `unrecoverable_through` set; later days computed |
+| Takeover by a Mac that rejected the parent's last manifest under A7, or by a new Mac that accepted none | `predecessor_manifest` names the parent's last manifest that passes A8 apart from A7; final days inherited from its verified records |
 | The predecessor manifest has Linux at head 100, the taking-over Mac accepted head 130 | `required_inputs` names 130; a first manifest built at head 110 is rejected by every reader, a new iPhone included |
 | The same head with different hashes in those two manifests | Takeover refused as a conflict |
 | A publication split into five commits, stopped after the third | Readers keep the last accepted result and show "Updating"; no corruption error; stale after 1,200 s at that head; a new device waits; after restart the projector continues |
