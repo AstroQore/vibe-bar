@@ -608,10 +608,18 @@ private struct FirstMacSheet: View {
     /// sheet shows it instead of making new keys.
     private var finishing: DeviceSyncFinishingGroup? { created == nil ? presentation.finishing : nil }
 
+    /// What a made group reads as now: paused while the engine says so,
+    /// ready only once this Mac is a member of a group that is not paused.
+    private var createdOutcome: DeviceSyncCreatedOutcome? {
+        created.map {
+            DeviceSyncCreatedOutcome(status: presentation.status, finishing: presentation.finishing, reportedPaused: $0.paused)
+        }
+    }
+
     private var progress: String? {
         // Only while it is actually trying: an issue the relay reported is
         // said in the sheet instead.
-        if finishing != nil {
+        if finishing != nil || createdOutcome == .finishing {
             return DeviceSyncIssue(presentation.status.local) == nil ? L10n.Settings.DeviceSync.First.creating : nil
         }
         if presentation.operation == .creatingWorkspace, let until = official.waitingUntil {
@@ -674,7 +682,8 @@ private struct FirstMacSheet: View {
             }
         }
         .onChange(of: presentation.finishing) { old, new in
-            // The engine published the stored roster while the sheet was open.
+            // The engine published the stored roster while the sheet was
+            // open; what it reads as (paused or ready) follows the engine.
             guard let old, new == nil, presentation.isMember else { return }
             created = Created(group: old.group, relay: old.relay)
         }
@@ -702,14 +711,18 @@ private struct FirstMacSheet: View {
 
     @ViewBuilder
     private var content: some View {
-        if let created {
+        if let created, createdOutcome == .finishing {
+            finishingView(DeviceSyncFinishingGroup(group: created.group, relay: created.relay))
+        } else if let created {
             // A group paused by the relay's operator shows that, not an
-            // error: it finishes by itself once resumed.
+            // error, for as long as it stays paused: it finishes by itself
+            // once resumed.
+            let paused = createdOutcome == .paused
             SheetOutcome(
-                systemImage: created.paused ? "pause.circle" : "checkmark.circle",
-                tint: created.paused ? .secondary : .green,
-                title: created.paused ? L10n.Settings.DeviceSync.Issue.Suspended.title : L10n.Settings.DeviceSync.First.done,
-                detail: created.paused ? L10n.Settings.DeviceSync.Issue.Suspended.detail : L10n.Settings.DeviceSync.First.doneDetail
+                systemImage: paused ? "pause.circle" : "checkmark.circle",
+                tint: paused ? .secondary : .green,
+                title: paused ? L10n.Settings.DeviceSync.Issue.Suspended.title : L10n.Settings.DeviceSync.First.done,
+                detail: paused ? L10n.Settings.DeviceSync.Issue.Suspended.detail : L10n.Settings.DeviceSync.First.doneDetail
             ) {
                 VStack(spacing: 8) {
                     savedRow(L10n.Settings.DeviceSync.groupID, created.group)

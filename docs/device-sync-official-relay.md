@@ -65,7 +65,8 @@ involved in joining, and syncing never uses the sign-in.
    (`403 workspace_suspended`), that is not an error: the credential and the
    roster still to be published stay stored, syncing starts and keeps asking
    with the suspension back-off, and the sheet ends on "The service has paused
-   this group". The group finishes by itself once it is resumed, without
+   this group" and stays there for as long as the group is paused, whether or
+   not roster version 1 went out before the pause. The group finishes by itself once it is resumed, without
    another press; pressing Create Group again in the meantime waits on the
    same back-off, and once the roster is out it simply succeeds. An ordinary
    failure at that point (the relay cannot be reached) is handled the same
@@ -86,7 +87,9 @@ answers (`DeviceSyncEngine.unfinishedBootstrap`, then `start`). Until then:
 - The first-Mac sheet makes no keys and offers no second creation: it shows
   "Creating the group…" (or the relay's state) with the group id and the
   relay address, and **Done**. When the roster goes out while it is open, it
-  ends on "The group is ready".
+  ends on "The group is ready" — or on the paused state, for as long as the
+  group is paused: "ready" needs this Mac to be a member of a group that is
+  not paused (`DeviceSyncCreatedOutcome`).
 - The recovery key confirmed before the creation is the one the stored roster
   carries; nothing asks to save another.
 

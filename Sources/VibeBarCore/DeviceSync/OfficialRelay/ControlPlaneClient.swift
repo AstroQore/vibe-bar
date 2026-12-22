@@ -265,8 +265,33 @@ public protocol ControlPlaneWebAuthenticating: Sendable {
     func authenticate(_ url: URL, callbackScheme: String) async throws -> URL
 }
 
+/// One lock per control plane, shared by every `ControlPlaneAccount` in the
+/// process, so each change to that control plane's vault entry — the
+/// sign-in's write, a pending creation's conditional write or clear, a
+/// sign-out's delete — runs whole before the next begins. A conditional
+/// write re-reads under it, so one that started before a delete can never
+/// put the entry back after it. Held only across synchronous vault calls,
+/// never across a network request.
+final class ControlPlaneSessionLocks: @unchecked Sendable {
+    static let shared = ControlPlaneSessionLocks()
+
+    private let lock = NSLock()
+    private var locks: [String: NSLock] = [:]
+
+    func withLock<T>(_ origin: ControlPlaneOrigin, _ body: () throws -> T) rethrows -> T {
+        let entry = lock.withLock {
+            if let existing = locks[origin.text] { return existing }
+            let created = NSLock()
+            locks[origin.text] = created
+            return created
+        }
+        return try entry.withLock(body)
+    }
+}
+
 /// Sign-in and sign-out against one control plane. Stateless: the vault
-/// entry is the state.
+/// entry is the state, and every change to it goes through
+/// `ControlPlaneSessionLocks` for its origin.
 public struct ControlPlaneAccount: Sendable {
     public let client: ControlPlaneClient
     private let store: any ControlPlaneCredentialStoring
@@ -292,13 +317,15 @@ public struct ControlPlaneAccount: Sendable {
             throw ControlPlaneError.signInFailed(reason)
         case let .code(code):
             var session = try await client.exchange(code: code, verifier: pkce.verifier)
-            // The same account signing in again keeps the creation it left
-            // unfinished here; anyone else starts without one.
-            if let pending = (try? store.read(client.origin))?.pendingCreation,
-               pending.belongs(to: .init(origin: client.origin, session: session)) {
-                session.pendingCreation = pending
+            try serialized {
+                // The same account signing in again keeps the creation it
+                // left unfinished here; anyone else starts without one.
+                if let pending = (try? store.read(client.origin))?.pendingCreation,
+                   pending.belongs(to: .init(origin: client.origin, session: session)) {
+                    session.pendingCreation = pending
+                }
+                try store.write(session, for: client.origin)
             }
-            try store.write(session, for: client.origin)
             return session
         }
     }
@@ -306,15 +333,19 @@ public struct ControlPlaneAccount: Sendable {
     /// Keeps `pending` (nil removes it) in this control plane's vault entry,
     /// but only while the sign-in whose `token` it was made under is still
     /// the one stored: after a sign-out there is nothing to attach it to,
-    /// and nothing is written. Returns whether it is now stored. A Keychain
-    /// call: callers on the main actor run it detached.
+    /// and nothing is written. Returns whether it is now stored. The read
+    /// and the write run under this origin's lock, so a sign-out cannot fall
+    /// between them. A Keychain call: callers on the main actor run it
+    /// detached.
     @discardableResult
     public func recordPendingCreation(_ pending: OfficialRelayPendingCreation?, token: String) throws -> Bool {
-        guard var session = try store.read(client.origin), session.token == token else { return false }
-        guard session.pendingCreation != pending else { return true }
-        session.pendingCreation = pending
-        try store.write(session, for: client.origin)
-        return true
+        try serialized {
+            guard var session = try store.read(client.origin), session.token == token else { return false }
+            guard session.pendingCreation != pending else { return true }
+            session.pendingCreation = pending
+            try store.write(session, for: client.origin)
+            return true
+        }
     }
 
     /// `recordPendingCreation` for the write that must succeed before a
@@ -338,7 +369,7 @@ public struct ControlPlaneAccount: Sendable {
         if revoke, let session = try? store.read(client.origin) {
             try? await client.logout(token: session.token)
         }
-        do { try store.delete(client.origin) }
+        do { try serialized { try store.delete(client.origin) } }
         catch { throw ControlPlaneError.keychain }
     }
 
@@ -348,10 +379,12 @@ public struct ControlPlaneAccount: Sendable {
     /// its own token. Throws `.keychain` when the vault kept the entry. A
     /// Keychain call: callers on the main actor run it detached.
     public func forgetLocally() throws -> String? {
-        let token = (try? store.read(client.origin))?.token
-        do { try store.delete(client.origin) }
-        catch { throw ControlPlaneError.keychain }
-        return token
+        try serialized {
+            let token = (try? store.read(client.origin))?.token
+            do { try store.delete(client.origin) }
+            catch { throw ControlPlaneError.keychain }
+            return token
+        }
     }
 
     /// Revokes a token already forgotten here (best effort).
@@ -360,5 +393,9 @@ public struct ControlPlaneAccount: Sendable {
     }
 
     /// The server no longer accepts the token (401).
-    public func forget() { try? store.delete(client.origin) }
+    public func forget() { serialized { try? store.delete(client.origin) } }
+
+    private func serialized<T>(_ body: () throws -> T) rethrows -> T {
+        try ControlPlaneSessionLocks.shared.withLock(client.origin, body)
+    }
 }

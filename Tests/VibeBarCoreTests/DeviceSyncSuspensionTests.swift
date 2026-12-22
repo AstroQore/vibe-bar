@@ -168,6 +168,8 @@ final class DeviceSyncSuspensionTests: XCTestCase {
         let snapshot = await first.snapshot
         XCTAssertEqual(DeviceSyncStage(DeviceSyncPresentation(status: snapshot), privacyMode: false), .member,
                        "Settings shows the group, paused, not the set-up card")
+        let finishing = DeviceSyncFinishingGroup(group: credential.workspace, relay: origin.url.absoluteString)
+        XCTAssertEqual(DeviceSyncCreatedOutcome(status: snapshot, finishing: finishing, reportedPaused: true), .paused)
         let unfinished = await first.membership()
         XCTAssertNil(unfinished, "roster version 1 has not gone out yet")
         let pendingRoster = try await first.store.metadata("control")
@@ -186,6 +188,21 @@ final class DeviceSyncSuspensionTests: XCTestCase {
         try await waitUntil { await first.snapshot.local != .suspended }
         let control = try await first.store.metadata("control")
         XCTAssertNil(control, "the roster was published")
+        // Ready once a member of a group that is not paused.
+        try await waitUntil {
+            DeviceSyncCreatedOutcome(status: await first.snapshot, finishing: nil, reportedPaused: true) == .ready
+        }
+        // Paused again after roster version 1 is out: still paused in the
+        // sheet, though this Mac is a member and nothing is being finished.
+        try await relay.setSuspended(true)
+        do { try await first.pull(); XCTFail("pull went through while suspended") }
+        catch { XCTAssertEqual(error as? SyncRelayError, .workspaceSuspended) }
+        let pausedMember = await first.snapshot
+        XCTAssertTrue(pausedMember.details.contains(where: \.isLocal))
+        XCTAssertEqual(DeviceSyncCreatedOutcome(status: pausedMember, finishing: nil, reportedPaused: false), .paused)
+        try await relay.setSuspended(false)
+        clock.advance(.seconds(301))
+        try await first.pull()
         // Another press now is done, not `already_configured`.
         try await first.bootstrap(draft, credential: credential, origin: origin, recoverySaved: true)
         // An ordinary group from here: a second device pairs with a code.
@@ -198,6 +215,35 @@ final class DeviceSyncSuspensionTests: XCTestCase {
         XCTAssertNotNil(joined)
         await first.stop()
         await second.stop()
+    }
+
+    /// The first-Mac sheet's verdict: paused whenever the engine says
+    /// suspended, roster published or not; ready only for a member of a
+    /// group that is not paused; otherwise still finishing.
+    func testCreatedOutcomeIsPausedWhileSuspendedAndReadyOnlyForAnUnpausedMember() {
+        let group = DeviceSyncFinishingGroup(group: "00000000-0000-4000-8000-000000000001", relay: "https://relay.example.com")
+        func row(_ state: SyncDeviceState) -> SyncDeviceInfo {
+            SyncDeviceInfo(id: "00000000-0000-4000-8000-000000000002", name: "Example", platform: "macos",
+                           version: "1.0", at: 1_900_000_000, isLocal: true, state: state)
+        }
+        let member = SyncDeviceSnapshot(local: .current, details: [row(.current)])
+        let pausedMember = SyncDeviceSnapshot(local: .suspended, details: [row(.suspended)])
+        let pausedUnpublished = SyncDeviceSnapshot(local: .suspended)
+        let nothingYet = SyncDeviceSnapshot(local: .notConfigured)
+        for reported in [false, true] {
+            // Roster published, then paused: `settleFinishing` already cleared
+            // `finishing`, and the sheet must not say ready.
+            XCTAssertEqual(DeviceSyncCreatedOutcome(status: pausedMember, finishing: nil, reportedPaused: reported), .paused)
+            XCTAssertEqual(DeviceSyncCreatedOutcome(status: pausedMember, finishing: group, reportedPaused: reported), .paused)
+            XCTAssertEqual(DeviceSyncCreatedOutcome(status: pausedUnpublished, finishing: group, reportedPaused: reported), .paused)
+            XCTAssertEqual(DeviceSyncCreatedOutcome(status: member, finishing: nil, reportedPaused: reported), .ready)
+            // A member whose finishing has not been settled yet is not ready.
+            XCTAssertNotEqual(DeviceSyncCreatedOutcome(status: member, finishing: group, reportedPaused: reported), .ready)
+        }
+        // The creation came back paused before the engine's state caught up.
+        XCTAssertEqual(DeviceSyncCreatedOutcome(status: nothingYet, finishing: group, reportedPaused: true), .paused)
+        XCTAssertEqual(DeviceSyncCreatedOutcome(status: nothingYet, finishing: group, reportedPaused: false), .finishing)
+        XCTAssertEqual(DeviceSyncCreatedOutcome(status: nothingYet, finishing: nil, reportedPaused: false), .finishing)
     }
 
     /// A joining device and a recovering one meet the suspension. Pressing
@@ -238,6 +284,8 @@ final class DeviceSyncSuspensionTests: XCTestCase {
         clock.advance(.seconds(5))
         do { try await second.completeJoin(); XCTFail("Keep Waiting asked the relay inside the back-off") }
         catch { XCTAssertEqual(error as? SyncRelayError, .workspaceSuspended) }
+        do { _ = try await second.join(code: code, name: "Other"); XCTFail("a resumed join asked the relay inside the back-off") }
+        catch { XCTAssertEqual(error as? SyncRelayError, .workspaceSuspended) }
         do {
             _ = try await rescue.prepareRecovery(code: draft.recoveryCode, workspace: relay.workspace, origin: relay.origin)
             XCTFail("a recovery retry asked the relay inside the back-off")
@@ -252,6 +300,68 @@ final class DeviceSyncSuspensionTests: XCTestCase {
         let session = try await rescue.prepareRecovery(code: draft.recoveryCode, workspace: relay.workspace,
                                                        origin: relay.origin)
         XCTAssertFalse(session.activeDevices.isEmpty)
+    }
+
+    /// Confirming a recovery meets the suspension. Confirming again inside
+    /// the back-off publishes nothing on either path — a takeover roster not
+    /// yet built, and one stored by the attempt that met the suspension —
+    /// proved by lifting the suspension first, so a request would have gone
+    /// through. Once the back-off has passed the same confirm finishes.
+    func testCompletingARecoveryWaitsOutTheSuspensionBackOffOnBothPaths() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let relay = try LocalDeviceSyncRelay(root: root)
+        try relay.start()
+        defer { relay.kill() }
+        let clock = ManualSyncClock()
+        func engine(_ name: String) -> DeviceSyncEngine {
+            DeviceSyncEngine(store: SyncStore(homeDirectory: root.appendingPathComponent(name).path),
+                             vault: SyncIdentityStore(backend: DeviceSyncTestVault().backend), allowLoopback: true,
+                             attempts: 1, timing: clock.timing)
+        }
+        let first = engine("first")
+        let rescue = engine("rescue")
+        let draft = try await first.prepareBootstrap()
+        try await first.bootstrap(draft, credential: relay.provision(draft), origin: relay.origin, recoverySaved: true)
+        let session = try await rescue.prepareRecovery(code: draft.recoveryCode, workspace: relay.workspace,
+                                                       origin: relay.origin)
+
+        // A suspension answered before any takeover roster was built.
+        try await relay.setSuspended(true)
+        do {
+            _ = try await rescue.prepareRecovery(code: draft.recoveryCode, workspace: relay.workspace, origin: relay.origin)
+            XCTFail("recovery went through while suspended")
+        } catch { XCTAssertEqual(error as? SyncRelayError, .workspaceSuspended) }
+        try await relay.setSuspended(false)
+        clock.advance(.seconds(5))
+        do { try await rescue.completeRecovery(session, keeping: []); XCTFail("confirm published inside the back-off") }
+        catch { XCTAssertEqual(error as? SyncRelayError, .workspaceSuspended) }
+        let unbuilt = try await rescue.store.metadata("control")
+        XCTAssertNil(unbuilt, "no takeover roster was built or sent")
+
+        // The confirm that meets the suspension keeps its takeover roster.
+        clock.advance(.seconds(301))
+        try await relay.setSuspended(true)
+        do { try await rescue.completeRecovery(session, keeping: []); XCTFail("took over while suspended") }
+        catch { XCTAssertEqual(error as? SyncRelayError, .workspaceSuspended) }
+        let stored = try await rescue.store.metadata("control")
+        XCTAssertNotNil(stored, "the takeover roster is kept for the next confirm")
+        try await relay.setSuspended(false)
+        clock.advance(.seconds(5))
+        do { try await rescue.completeRecovery(session, keeping: []); XCTFail("a stored takeover went out inside the back-off") }
+        catch { XCTAssertEqual(error as? SyncRelayError, .workspaceSuspended) }
+        let waiting = await rescue.membership()
+        XCTAssertNil(waiting, "the takeover was not published")
+        let held = try await rescue.store.metadata("control")
+        XCTAssertEqual(held, stored, "the same takeover roster is still waiting")
+
+        clock.advance(.seconds(301))
+        try await rescue.completeRecovery(session, keeping: [])
+        let recovered = await rescue.membership()
+        XCTAssertNotNil(recovered)
+        await rescue.stop()
+        await first.stop()
     }
 
     private func usage(_ amount: Int64) -> SyncJSON {

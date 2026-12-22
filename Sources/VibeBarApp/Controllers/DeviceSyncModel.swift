@@ -855,6 +855,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     /// The engine published the stored roster: this Mac is a member of the
     /// group it was finishing. The request id a hosted-relay creation kept
     /// for that group has done its work and is cleared, off the main actor.
+    /// A group still paused stays paused in the sheet all the same: that is
+    /// `DeviceSyncCreatedOutcome`'s to say, from the engine's state.
     private func settleFinishing(_ engine: DeviceSyncEngine) async {
         guard let group = presentation.finishing, await engine.membership() != nil else { return }
         let state = await engine.snapshot
@@ -874,6 +876,9 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
 
     private func startMember(_ engine: DeviceSyncEngine) async throws {
         _ = try await engine.start()
+        // Before the operation ends, so a sheet deciding between "ready"
+        // and "paused" reads the engine's state, not the one before it.
+        presentation.status = await engine.snapshot
         activate(engine)
         requestRefresh()
     }

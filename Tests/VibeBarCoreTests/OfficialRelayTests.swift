@@ -54,6 +54,41 @@ final class ControlPlaneMemoryStore: ControlPlaneCredentialStoring, @unchecked S
     }
 }
 
+/// A vault whose next read or delete stops inside the call until the test
+/// lets it go, so two changes to one entry can be interleaved on purpose.
+private final class ControlPlaneGatedStore: ControlPlaneCredentialStoring, @unchecked Sendable {
+    enum Gate { case read, delete }
+    let inner = ControlPlaneMemoryStore()
+    private let lock = NSLock()
+    private var armed: Gate?
+    let entered = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+
+    func arm(_ gate: Gate) { lock.withLock { armed = gate } }
+
+    private func pass(_ gate: Gate) {
+        let stops = lock.withLock {
+            guard armed == gate else { return false }
+            armed = nil
+            return true
+        }
+        guard stops else { return }
+        entered.signal()
+        release.wait()
+    }
+
+    func read(_ origin: ControlPlaneOrigin) throws -> ControlPlaneSession? {
+        let session = try inner.read(origin)
+        pass(.read)
+        return session
+    }
+    func write(_ session: ControlPlaneSession, for origin: ControlPlaneOrigin) throws { try inner.write(session, for: origin) }
+    func delete(_ origin: ControlPlaneOrigin) throws {
+        pass(.delete)
+        try inner.delete(origin)
+    }
+}
+
 private struct ScriptedAuthenticator: ControlPlaneWebAuthenticating {
     let answer: @Sendable (URL) throws -> URL
     func authenticate(_ url: URL, callbackScheme: String) async throws -> URL {
@@ -697,6 +732,47 @@ final class OfficialRelayTests: XCTestCase {
     }
 
     // MARK: Sign-in, token, sign-out
+
+    /// A pending-creation update that read the stored sign-in, then a
+    /// sign-out: the update cannot write the entry back after the delete.
+    /// And one that starts while the delete is under way finds nothing and
+    /// says it wrote nothing.
+    func testPendingCreationUpdateNeverRecreatesASignedOutEntry() async throws {
+        let origin = try ControlPlaneOrigin("https://control-interleave.example.com")
+        let session = ControlPlaneSession(token: "platform-token-0000000000000001", handle: "octocat", expiresAt: nil, userID: "1")
+        let pending = OfficialRelayPendingCreation(OfficialRelayBootstrapAttempt(), owner: .init(origin: origin, session: session))
+        let client = ControlPlaneClient(origin: origin, transport: ControlPlaneTransportStub([]).transport)
+
+        // The update reads first and stops there; the sign-out starts.
+        let first = ControlPlaneGatedStore()
+        try first.inner.write(session, for: origin)
+        let account = ControlPlaneAccount(client: client, store: first)
+        first.arm(.read)
+        let update = Task.detached { try account.recordPendingCreation(pending, token: session.token) }
+        first.entered.wait()
+        let signOut = Task.detached { try await account.signOut(revoke: false) }
+        try await Task.sleep(for: .milliseconds(100))
+        first.release.signal()
+        let wroteBeforeDelete = try await update.value
+        try await signOut.value
+        XCTAssertTrue(wroteBeforeDelete, "it finished whole before the delete began")
+        XCTAssertNil(try first.inner.read(origin), "signed out stays signed out")
+
+        // The sign-out is deleting; the update starts meanwhile.
+        let second = ControlPlaneGatedStore()
+        try second.inner.write(session, for: origin)
+        let other = ControlPlaneAccount(client: client, store: second)
+        second.arm(.delete)
+        let deleting = Task.detached { try await other.signOut(revoke: false) }
+        second.entered.wait()
+        let late = Task.detached { try other.recordPendingCreation(pending, token: session.token) }
+        try await Task.sleep(for: .milliseconds(100))
+        second.release.signal()
+        try await deleting.value
+        let wrote = try await late.value
+        XCTAssertFalse(wrote, "the update reports that it did not write")
+        XCTAssertNil(try second.inner.read(origin), "and the entry is absent")
+    }
 
     func testSignOutWithoutRevokingStillForgetsTheToken() async throws {
         let stub = ControlPlaneTransportStub([])

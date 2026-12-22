@@ -249,6 +249,8 @@ extension DeviceSyncEngine {
                 current = try await configure(config, identity: identity,
                     metadata: [("join", .object(["join": join, "sealed": sealed]))])
             }
+            // A join resumed inside the relay's back-off waits on it.
+            if let restriction = relayRestriction() { throw restriction }
             do { try await current.relay.join(invite.pairingID, sealed: sealed) }
             catch SyncRelayError.slotTaken {
                 let existing = try? await current.relay.slot(invite.pairingID, .join)
@@ -544,6 +546,10 @@ extension DeviceSyncEngine {
                   current.device == prepared.device, current.workspace == prepared.pin.latest?.workspace else {
                 throw SyncProtocolError("wrong_recovery")
             }
+            // Confirming again inside the relay's back-off (a suspension
+            // included) waits on it rather than publishing at once, on
+            // either path: a stored takeover roster or a new one.
+            if let restriction = relayRestriction() { throw restriction }
             if try await store.metadata("control") != nil {
                 try await resumeRecovery(current)
                 try await catchUp()

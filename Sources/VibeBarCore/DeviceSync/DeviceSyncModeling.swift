@@ -144,6 +144,32 @@ public enum DeviceSyncFirstMacStart: Sendable, Equatable {
     }
 }
 
+/// What Set Up the First Mac says about a group it made once there is
+/// nothing left to confirm. Derived from the engine's state whenever that
+/// changes, so a group the relay's operator paused reads as paused for as
+/// long as the engine says so — whether or not roster version 1 went out
+/// before the pause — and "ready" appears only once this Mac is a member of
+/// a group that is not paused.
+public enum DeviceSyncCreatedOutcome: Sendable, Equatable {
+    case ready
+    case paused
+    /// Neither yet: the engine is still finishing the stored creation.
+    case finishing
+
+    /// `reportedPaused`: the creation itself came back paused, before the
+    /// engine's state may have caught up.
+    public init(status: SyncDeviceSnapshot, finishing: DeviceSyncFinishingGroup?, reportedPaused: Bool) {
+        let member = finishing == nil && status.details.contains(where: \.isLocal)
+        if status.local == .suspended || (reportedPaused && !member) {
+            self = .paused
+        } else if member {
+            self = .ready
+        } else {
+            self = .finishing
+        }
+    }
+}
+
 public struct DeviceSyncPresentation: Sendable, Equatable {
     public var status: SyncDeviceSnapshot
     /// A creation this Mac stored and is still finishing.

@@ -720,8 +720,9 @@ A `403 workspace_suspended` is not a permission failure:
 `SyncRelayError.workspaceSuspended` becomes `SyncDeviceState.suspended`,
 the engine keeps its context, keys and outbox and keeps polling with a
 backoff of at least `SyncRelayError.suspensionRetry` and at most five
-minutes, every other entry point (an unfinished join's `completeJoin` and
-`prepareRecovery` included) meets the same restriction meanwhile, and
+minutes, every other entry point (an unfinished join's `completeJoin`, a
+resumed `join`, `prepareRecovery` and both of `completeRecovery`'s
+publication paths included) meets the same restriction meanwhile, and
 the first successful request after the resume returns to normal and sends
 what waited. Every other 403 is still `.forbidden`. A roster entry's
 `SyncDeviceRole` is read from its grants (`SyncRoster.Device.role`): a
