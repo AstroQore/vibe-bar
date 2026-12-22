@@ -250,7 +250,8 @@ public struct OfficialRelayBootstrapAttempt: Sendable, Equatable {
 /// (`OfficialRelayProvisioner.provision(keeping:in:…)`) — and removed when
 /// the roster is published — by the sheet that created the group or, for a
 /// creation the engine finished later (a relaunch, a closed sheet, a resumed
-/// group), once this Mac is a member of the group the record names —
+/// group), once this Mac is a member of the group the record names, and
+/// again before leaving a group whose roster went out —
 /// when the person starts a new attempt (replaced by the new one) and with
 /// the token on sign-out. The server re-issues the first credential for the
 /// same id, with whatever public keys it is sent, until the roster is

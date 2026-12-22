@@ -2114,7 +2114,9 @@ capture against § 8 before committing it — a screenshot is source content.
     `maximumRetryAfter` from now is clamped to it). It is removed when the roster is published — by the
     sheet that created the group, or by `DeviceSyncModel.settleFinishing`
     once this Mac is a member of the group the record names, for a creation
-    the engine finished later — replaced by a new
+    the engine finished later, and again (`ControlPlaneAccount.forgetCreation`)
+    before leaving a group whose roster went out, so a removal the vault
+    refused earlier cannot be resumed by the next creation — replaced by a new
     attempt the person chose, and deleted with the token on sign-out or a
     `401`; another account or control plane never resumes it. A credential
     the control plane re-issued before genesis replaces the stored relay

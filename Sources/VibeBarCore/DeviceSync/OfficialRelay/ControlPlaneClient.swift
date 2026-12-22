@@ -348,6 +348,20 @@ public struct ControlPlaneAccount: Sendable {
         }
     }
 
+    /// Removes the kept creation record when it produced `group`, whose
+    /// roster this Mac published: the id has done its work, and a later
+    /// creation must not resume it. A record for another group, or for none
+    /// yet, is left alone. Under this origin's lock; a Keychain call, so
+    /// callers on the main actor run it detached.
+    public func forgetCreation(of group: String) throws {
+        try serialized {
+            guard var session = try store.read(client.origin),
+                  session.pendingCreation?.created(group: group) == true else { return }
+            session.pendingCreation = nil
+            try store.write(session, for: client.origin)
+        }
+    }
+
     /// `recordPendingCreation` for the write that must succeed before a
     /// request id is first sent: throws `.keychain` when the vault refused
     /// it and `.unauthorized` when the stored sign-in is no longer the one

@@ -70,6 +70,18 @@ extension DeviceSyncEngine {
         }
     }
 
+    /// The group whose roster this Mac has published and so is a member of
+    /// (or was, until removed), if any. Set after `finishBootstrap` even
+    /// when the catch-up that follows it failed. Reads nothing over the
+    /// network and creates no store.
+    public func publishedGroup() async throws -> String? {
+        guard await hasStoredState() else { return nil }
+        return try await exclusive(reportFailures: false) {
+            guard let current = try await restore(), current.configuration.phase == .member else { return nil }
+            return current.workspace
+        }
+    }
+
     public func prepareBootstrap() async throws -> SyncBootstrapDraft {
         try await exclusive {
             try await discardUnfinishedEnrollment()

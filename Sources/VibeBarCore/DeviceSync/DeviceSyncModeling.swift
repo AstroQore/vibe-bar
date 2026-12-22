@@ -142,6 +142,18 @@ public enum DeviceSyncFirstMacStart: Sendable, Equatable {
     public init(unfinished: SyncUnfinishedBootstrap?) {
         self = unfinished.map { .finish(DeviceSyncFinishingGroup($0)) } ?? .prepare
     }
+
+    /// After the creation of `creating` failed. Besides a stored roster
+    /// still to publish, a roster that went out before the failure — only
+    /// the catch-up after it failed — left this Mac a member of the group it
+    /// was creating (`published`): that group is finished the same way, by
+    /// the engine's loop, not reported as a failure only the sheet's Retry
+    /// could clear.
+    public init(unfinished: SyncUnfinishedBootstrap?, published: String?, creating: DeviceSyncFinishingGroup) {
+        if let unfinished { self = .finish(DeviceSyncFinishingGroup(unfinished)) }
+        else if published == creating.group { self = .finish(creating) }
+        else { self = .prepare }
+    }
 }
 
 /// What Set Up the First Mac says about a group it made once there is
@@ -157,10 +169,14 @@ public enum DeviceSyncCreatedOutcome: Sendable, Equatable {
     case finishing
 
     /// `reportedPaused`: the creation itself came back paused, before the
-    /// engine's state may have caught up.
+    /// engine's state may have caught up. It counts only until the engine
+    /// reports any state of its own: after that, a resumed group that meets
+    /// another issue (an unreachable relay) reads as finishing, with that
+    /// issue, not as paused.
     public init(status: SyncDeviceSnapshot, finishing: DeviceSyncFinishingGroup?, reportedPaused: Bool) {
         let member = finishing == nil && status.details.contains(where: \.isLocal)
-        if status.local == .suspended || (reportedPaused && !member) {
+        let caughtUp = status.local != .notConfigured
+        if status.local == .suspended || (reportedPaused && !member && !caughtUp) {
             self = .paused
         } else if member {
             self = .ready
