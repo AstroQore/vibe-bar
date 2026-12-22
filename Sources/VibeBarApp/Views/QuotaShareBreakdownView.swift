@@ -17,7 +17,8 @@ enum QuotaShareColors {
         (Color(red: 0.239, green: 0.247, blue: 0.322), Color(red: 0.816, green: 0.824, blue: 0.863)),  // graphite
         (Color(red: 0.541, green: 0.553, blue: 0.612), Color(red: 0.604, green: 0.616, blue: 0.675)),  // slate
         (Color(red: 0.725, green: 0.737, blue: 0.776), Color(red: 0.431, green: 0.443, blue: 0.502)),  // light gray
-        (Color(red: 0.659, green: 0.624, blue: 0.569), Color(red: 0.561, green: 0.529, blue: 0.482))   // warm gray
+        (Color(red: 0.659, green: 0.624, blue: 0.569), Color(red: 0.561, green: 0.529, blue: 0.482)),  // warm gray
+        (Color(red: 0.580, green: 0.447, blue: 0.584), Color(red: 0.722, green: 0.600, blue: 0.729))   // mauve
     ]
 
     /// One colour per row, in the breakdown's order. Which slot a product

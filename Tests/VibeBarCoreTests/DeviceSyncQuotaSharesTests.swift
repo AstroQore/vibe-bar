@@ -140,7 +140,7 @@ final class DeviceSyncQuotaSharesTests: XCTestCase {
         produced.formUnion(SharedPoolSummary.displayOrder)
         produced.formUnion(SharedPoolSummary.legacyLabels.values)
         produced.formUnion((0...64).compactMap { GrokQuotaAdapter.productLabel(code: $0) })
-        produced.formUnion(["GrokBuild", "GrokChat", "GrokImagine", "GrokVoice", "GrokAPI", "GrokBot"]
+        produced.formUnion(["GrokBuild", "GrokChat", "GrokImagine", "GrokVoice", "GrokAPI", "GrokBot", "Bugbot"]
             .map(GrokQuotaAdapter.productLabel))
         produced.formUnion(QuotaProductHarnessTable.entries.map(\.product))
         produced.formUnion(["Chats", "Cowork"])  // claude.ai's usage-by-product rows

@@ -39,6 +39,35 @@ final class QuotaShareBreakdownTests: XCTestCase {
         XCTAssertNil(QuotaShareBreakdown(shares: [QuotaBucketShare(label: "Chats", usedPercent: 0)]))
     }
 
+    /// The X Subscription's Weekly with Bugbot in it (2026-12): Bugbot is its
+    /// own row with its own colour — not Other — after a sync round trip too.
+    func testBugbotIsItsOwnRowWithItsOwnColourNotOther() throws {
+        let shares = [
+            QuotaBucketShare(label: "Grok Bot", usedPercent: 8),
+            QuotaBucketShare(label: "Bugbot", usedPercent: 3),
+            QuotaBucketShare(label: "Cursor", usedPercent: 2)
+        ]
+        let breakdown = try XCTUnwrap(QuotaShareBreakdown(shares: shares))
+        XCTAssertEqual(breakdown.rows.map(\.label), ["Grok Bot", "Bugbot", "Cursor"])
+        XCTAssertEqual(QuotaShareVocabulary.syncLabel("bugbot"), "Bugbot")
+
+        let published = try XCTUnwrap(SyncQuotaShares.publishable(shares, bucketPPM: 130_000))
+        XCTAssertEqual(published.map(\.label), ["Grok Bot", "Bugbot", "Cursor"], "Published under its own name")
+        let read = try XCTUnwrap(SyncQuotaShares.decode(SyncQuotaShares.wire(published), bucketPPM: 130_000))
+        XCTAssertEqual(read.map(\.label), ["Grok Bot", "Bugbot", "Cursor"], "Read back under its own name")
+
+        // Every X Subscription product at once: nine distinct colours, Other
+        // keeps its own.
+        let everything = try XCTUnwrap(QuotaShareBreakdown(shares:
+            (QuotaShareVocabulary.displayOrder + [QuotaShareVocabulary.other]).enumerated().map {
+                QuotaBucketShare(label: $0.element, usedPercent: Double(20 - $0.offset))
+            }))
+        let slots = everything.colorSlots
+        XCTAssertEqual(Set(slots).count, slots.count, "No two products share a colour")
+        XCTAssertTrue(slots.allSatisfy { (0..<QuotaShareBreakdown.colorSlotCount).contains($0) })
+        XCTAssertEqual(SharedPoolSummary.member(for: "Bugbot"), .cursor)
+    }
+
     func testACachedLegacyLabelMergesIntoTheCurrentProduct() throws {
         let breakdown = try XCTUnwrap(QuotaShareBreakdown(shares: [
             QuotaBucketShare(label: "Build", usedPercent: 2), QuotaBucketShare(label: "Grok Build", usedPercent: 1)

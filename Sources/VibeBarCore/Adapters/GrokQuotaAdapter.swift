@@ -422,7 +422,8 @@ public struct GrokQuotaAdapter: QuotaAdapter {
     }
 
     /// The names grok.com's usage page uses: `GrokBuild` → "Grok Build",
-    /// `GrokChat` → "Chat", `GrokImagine` → "Imagine"; a product this does
+    /// `GrokChat` → "Chat", `GrokImagine` → "Imagine", Cursor's review agent
+    /// → "Bugbot" (grok.com's spelling); a product this does
     /// not know keeps xAI's key minus the brand prefix.
     static func productLabel(_ product: String) -> String {
         switch product.lowercased() {
@@ -432,6 +433,7 @@ public struct GrokQuotaAdapter: QuotaAdapter {
         case "grokvoice", "voice": return "Voice"
         case "grokapi", "api": return "API"
         case "grokbot": return "Grok Bot"
+        case "bugbot", "grokbugbot": return "Bugbot"
         default:
             let stripped = product.hasPrefix("Grok") ? String(product.dropFirst(4)) : product
             return stripped.isEmpty ? product : stripped
