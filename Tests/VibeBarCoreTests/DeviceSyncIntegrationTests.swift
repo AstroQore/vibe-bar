@@ -124,6 +124,27 @@ final class LocalDeviceSyncRelay {
         self.process = nil
     }
 
+    /// The loopback administration token, for a test double that stands in
+    /// for the control plane.
+    var adminToken: String { admin }
+
+    /// One loopback administration request, e.g. suspending a workspace.
+    func administer(_ path: String, body: SyncJSON) async throws -> (status: Int, body: SyncJSON?) {
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)\(path)")!)
+        request.httpMethod = "POST"
+        request.httpBody = try body.encoded()
+        request.setValue("Bearer " + admin, forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let (data, response) = try await URLSession(configuration: .ephemeral).data(for: request)
+        return ((response as? HTTPURLResponse)?.statusCode ?? 0, try? SyncJSON.parse(data))
+    }
+
+    func setSuspended(_ suspended: Bool) async throws {
+        let result = try await administer("/admin/v2/workspaces/\(workspace)/suspend",
+                                          body: .object(["suspended": .bool(suspended)]))
+        guard result.status == 200 else { throw SyncProtocolError("suspend_failed_\(result.status)") }
+    }
+
     func provision(_ draft: SyncBootstrapDraft) async throws -> SyncFirstDeviceCredential {
         let client = try SyncRelayClient(origin: origin, attempts: 1)
         return try await client.provisionFirstDevice(workspace: workspace, draft: draft, adminBearer: admin,

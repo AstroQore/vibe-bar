@@ -8,6 +8,8 @@ public enum DeviceSyncOperation: String, Sendable, Equatable {
 public enum DeviceSyncFailure: String, Error, Sendable, Equatable {
     case disabled, invalidInput, verificationMismatch, recoveryNotConfirmed, invitationExpired
     case credentialsUnavailable, permissionDenied, identityInUse, conflict, relayUnavailable, storage, unexpected
+    /// The relay's operator paused the group; nothing was lost.
+    case suspended
 
     public init(_ error: Error) {
         if let failure = error as? Self { self = failure; return }
@@ -22,6 +24,7 @@ public enum DeviceSyncFailure: String, Error, Sendable, Equatable {
         if let error = error as? SyncRelayError {
             switch error {
             case .unauthorized, .forbidden: self = .permissionDenied
+            case .workspaceSuspended: self = .suspended
             case .pairingExpired, .pairingUnavailable: self = .invitationExpired
             case .headConflict, .rosterConflict, .staleGeneration, .staleLast, .slotTaken: self = .conflict
             case .unavailable, .rateLimited, .rateLimitedFor, .httpStatus: self = .relayUnavailable

@@ -48,6 +48,8 @@ public extension DeviceSyncPresentation {
 /// Something about this Mac's membership that a person should read.
 public enum DeviceSyncIssue: Sendable, Equatable {
     case keysUnreadable, removed, relayUnreachable, identityInUse, conflict, catchingUp
+    /// The relay's operator paused the group. It resumes by itself.
+    case suspended
 
     public enum Remedy: Sendable, Equatable { case none, retry, leave }
 
@@ -59,18 +61,19 @@ public enum DeviceSyncIssue: Sendable, Equatable {
         case .identityInUse: self = .identityInUse
         case .conflict: self = .conflict
         case .incomplete: self = .catchingUp
+        case .suspended: self = .suspended
         case .current, .asleep, .stale, .unknown, .notConfigured: return nil
         }
     }
 
-    /// An unreachable relay and a running catch-up settle by themselves.
-    public var needsAttention: Bool { self != .catchingUp && self != .relayUnreachable }
+    /// An unreachable relay, a running catch-up and a paused group settle by themselves.
+    public var needsAttention: Bool { ![.catchingUp, .relayUnreachable, .suspended].contains(self) }
 
     public var remedy: Remedy {
         switch self {
         case .keysUnreadable, .relayUnreachable: .retry
         case .removed, .identityInUse, .conflict: .leave
-        case .catchingUp: .none
+        case .catchingUp, .suspended: .none
         }
     }
 
@@ -82,6 +85,7 @@ public enum DeviceSyncIssue: Sendable, Equatable {
         case .identityInUse: L10n.Settings.DeviceSync.Issue.Identity.title
         case .conflict: L10n.Settings.DeviceSync.Issue.Conflict.title
         case .catchingUp: L10n.Settings.DeviceSync.Issue.Incomplete.title
+        case .suspended: L10n.Settings.DeviceSync.Issue.Suspended.title
         }
     }
 
@@ -93,6 +97,7 @@ public enum DeviceSyncIssue: Sendable, Equatable {
         case .identityInUse: L10n.Settings.DeviceSync.Issue.Identity.detail
         case .conflict: L10n.Settings.DeviceSync.Issue.Conflict.detail
         case .catchingUp: L10n.Settings.DeviceSync.Issue.Incomplete.detail
+        case .suspended: L10n.Settings.DeviceSync.Issue.Suspended.detail
         }
     }
 }
@@ -106,6 +111,8 @@ public struct DeviceSyncDevice: Sendable, Equatable, Identifiable {
         case unheard
         /// This Mac only.
         case offline, waiting
+        /// This Mac only: the relay's operator paused the group.
+        case paused
 
         public init(_ state: SyncDeviceState, isLocal: Bool) {
             switch state {
@@ -114,6 +121,7 @@ public struct DeviceSyncDevice: Sendable, Equatable, Identifiable {
             case .revoked, .rejected: self = .removed
             case .conflict, .identityInUse, .keysUnavailable: self = .needsAttention
             case .relayUnreachable: self = isLocal ? .offline : .unheard
+            case .suspended: self = isLocal ? .paused : .unheard
             case .asleep: self = isLocal ? .waiting : .asleep
             case .stale: self = isLocal ? .waiting : .notSeenLately
             case .unknown, .notConfigured: self = isLocal ? .waiting : .unheard
@@ -131,6 +139,7 @@ public struct DeviceSyncDevice: Sendable, Equatable, Identifiable {
             case .unheard: nil
             case .offline: L10n.Settings.DeviceSync.State.offline
             case .waiting: L10n.Settings.DeviceSync.State.waiting
+            case .paused: L10n.Settings.DeviceSync.Summary.paused
             }
         }
     }
@@ -166,6 +175,8 @@ public struct DeviceSyncDevice: Sendable, Equatable, Identifiable {
     public let status: Status
     public let platform: Platform?
     public let version: String?
+    /// What its roster entry allows; nil before the roster said.
+    public let role: SyncDeviceRole?
     /// By the device's own clock: for display only.
     public let lastSeen: Date?
     private let reportedName: String?
@@ -177,6 +188,7 @@ public struct DeviceSyncDevice: Sendable, Equatable, Identifiable {
         status = Status(info.state, isLocal: info.isLocal)
         platform = Platform(info.platform)
         version = info.version.flatMap { $0.isEmpty ? nil : $0 }
+        role = info.role
         lastSeen = info.at.map { Date(timeIntervalSince1970: TimeInterval($0)) }
         reportedName = Self.name(info)
         self.sharesName = sharesName
@@ -195,11 +207,23 @@ public struct DeviceSyncDevice: Sendable, Equatable, Identifiable {
         return sharesName ? "\(reportedName) (\(shortID))" : reportedName
     }
 
-    /// "macOS · Vibe Bar 1.11.0", or what is known of it.
+    /// "macOS · Vibe Bar 1.11.0", or what is known of it. A probe reports
+    /// its own version, not Vibe Bar's.
     public var detail: String? {
         guard let platform else { return nil }
         guard let version else { return platform.name }
+        if role == .writer { return L10n.Settings.Remote.machineDetail(platform: platform.name, version: version) }
         return L10n.Settings.DeviceSync.deviceDetail(platform: platform.name, version: version)
+    }
+
+    /// The tag beside the name for a device that cannot do everything a Mac
+    /// can; nil for a full device.
+    public var roleLabel: String? {
+        switch role {
+        case .writer: L10n.Settings.DeviceSync.Role.writer
+        case .viewer: L10n.Settings.DeviceSync.Role.viewer
+        case .full, .source, nil: nil
+        }
     }
 
     /// Without removed devices that have nothing left to show for the last
@@ -249,6 +273,7 @@ public extension DeviceSyncFailure {
         case (.conflict, .join): L10n.Settings.DeviceSync.Error.usedCode
         case (.conflict, _): L10n.Settings.DeviceSync.Error.conflict
         case (.relayUnavailable, _): L10n.Settings.DeviceSync.Error.relayUnavailable
+        case (.suspended, _): L10n.Settings.DeviceSync.Error.suspended
         case (.storage, _): L10n.Settings.DeviceSync.Error.storage
         case (.unexpected, .join): L10n.Settings.DeviceSync.Error.unexpectedCode
         case (.unexpected, _): L10n.Settings.DeviceSync.Error.unexpected

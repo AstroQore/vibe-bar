@@ -459,17 +459,22 @@ private struct AddDeviceSheet: View {
                     .font(.title3.weight(.semibold))
                     .lineLimit(2)
                 Group {
-                    if request.role == .viewer {
-                        Label(L10n.Settings.DeviceSync.Kind.phone, systemImage: "iphone")
-                    } else {
-                        Label(
-                            request.kind == .full ? L10n.Settings.DeviceSync.Kind.mac : L10n.Settings.DeviceSync.Kind.server,
-                            systemImage: request.kind == .full ? "desktopcomputer" : "server.rack"
-                        )
+                    switch request.role {
+                    case .viewer: Label(L10n.Settings.DeviceSync.Kind.phone, systemImage: "iphone")
+                    case .full: Label(L10n.Settings.DeviceSync.Kind.mac, systemImage: "desktopcomputer")
+                    // Approved with the default source grants: usage and
+                    // presence, written only.
+                    case .source: Label(L10n.Settings.DeviceSync.Kind.writer, systemImage: "server.rack")
                     }
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                if request.role == .source {
+                    Text(L10n.Settings.DeviceSync.Add.writerDetail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             Text(L10n.Settings.DeviceSync.Add.compare(device: request.name))
                 .font(.callout)

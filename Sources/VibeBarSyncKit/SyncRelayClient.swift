@@ -6,6 +6,9 @@ public enum SyncRelayError: Error, Equatable, Sendable {
     case pairingLimit, pairingUnavailable, joinMissing, slotTaken, pairingExpired
     case deviceExists, tokenConflict, rotationPending, challengeUnavailable, bootstrapExists
     case unauthorized, forbidden, notFound, invalidRequest, methodNotAllowed
+    /// The operator paused the workspace. Data, keys and credentials stay
+    /// valid; every request is refused until it is resumed.
+    case workspaceSuspended
     case recordTooLarge, rosterTooLarge, requestTooLarge, storagePressure
     case rateLimited, rateLimitedFor(Duration), unavailable, invalidResponse, httpStatus(Int)
 
@@ -16,6 +19,10 @@ public enum SyncRelayError: Error, Equatable, Sendable {
         default: return nil
         }
     }
+
+    /// The shortest wait before asking a suspended workspace again. The
+    /// regular backoff grows from there to its five-minute ceiling.
+    public static let suspensionRetry: Duration = .seconds(15)
 }
 
 public struct SyncFeedPage: Sendable {
@@ -322,6 +329,7 @@ public struct SyncRelayClient: Sendable {
         case (410, "pairing_expired"): return .pairingExpired
         case (400, _): return .invalidRequest
         case (401, _): return .unauthorized
+        case (403, "workspace_suspended"): return .workspaceSuspended
         case (403, _): return .forbidden
         case (404, _): return .notFound
         case (405, _): return .methodNotAllowed

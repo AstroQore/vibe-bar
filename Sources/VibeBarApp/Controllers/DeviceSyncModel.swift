@@ -667,7 +667,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         guard let engine, !privacyMode, !stopped else { return }
         let state = await engine.snapshot
         guard state.details.contains(where: \.isLocal) else { return }
-        let writable = ![.relayUnreachable, .rejected, .revoked, .identityInUse, .conflict, .keysUnavailable].contains(state.local)
+        let writable = ![.relayUnreachable, .rejected, .revoked, .identityInUse, .conflict, .keysUnavailable, .suspended]
+            .contains(state.local)
         if writable {
             try await engine.ensureCurrentCollections()
             try Task.checkCancellation()

@@ -321,6 +321,7 @@ struct DeviceSyncSettingsSection: View {
                         .font(.callout.weight(.medium))
                         .lineLimit(1)
                     if device.isLocal { DeviceSyncLocalTag() }
+                    if let role = device.roleLabel { DeviceSyncRoleTag(text: role) }
                 }
                 if let detail = device.detail {
                     Text(detail)
@@ -531,6 +532,21 @@ struct DeviceSyncLocalTag: View {
     }
 }
 
+/// What a device that is not a full member may do: send usage only, or view only.
+struct DeviceSyncRoleTag: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 9.5, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1.5)
+            .overlay(Capsule(style: .continuous).strokeBorder(Color.primary.opacity(0.15)))
+            .fixedSize()
+    }
+}
+
 struct DeviceSyncLastSeen: View {
     let date: Date
     let fontSize: CGFloat
@@ -557,7 +573,7 @@ struct DeviceSyncStatusLabel: View {
         case .upToDate: .green
         case .needsAttention: .orange
         case .catchingUp: .accentColor
-        case .asleep, .notSeenLately, .removed, .unheard, .offline, .waiting: .secondary
+        case .asleep, .notSeenLately, .removed, .unheard, .offline, .waiting, .paused: .secondary
         }
     }
 
@@ -626,6 +642,7 @@ struct DeviceSyncIssueNotice<Action: View>: View {
         switch issue {
         case .catchingUp: "arrow.down.circle"
         case .relayUnreachable: "wifi.slash"
+        case .suspended: "pause.circle"
         case .keysUnreadable: "key.slash"
         case .removed, .identityInUse, .conflict: "exclamationmark.triangle.fill"
         }
