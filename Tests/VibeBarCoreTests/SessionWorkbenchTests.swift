@@ -383,6 +383,38 @@ final class SessionWorkbenchTests: XCTestCase {
         XCTAssertFalse(requests.isRequested(logSummary("old2")), "handed back and never read")
     }
 
+    func testARecentClaudeSessionIsAskedAgainAfterTheInterval() {
+        var requests = SessionListingRequests()
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func claude(_ name: String, activeAgo: TimeInterval) -> SessionSummary {
+            SessionSummary(provider: .claude, sessionID: name, lastActiveAt: now.addingTimeInterval(-activeAgo),
+                           sourcePath: "/Users/example/\(name).jsonl", sizeBytes: 100)
+        }
+        let recent = claude("recent", activeAgo: 600)
+        let idle = claude("idle", activeAgo: 7 * 3_600)
+        let codex = SessionSummary(provider: .codex, sessionID: "codex", lastActiveAt: now,
+                                   sourcePath: "/Users/example/codex.jsonl", sizeBytes: 100)
+        XCTAssertTrue(requests.enqueue([recent, idle, codex], atFront: false, now: now))
+        XCTAssertFalse(requests.enqueue([recent, idle, codex], atFront: false, now: now.addingTimeInterval(30)),
+                       "still waiting, and not due")
+        XCTAssertFalse(requests.enqueue([recent], atFront: false, now: now.addingTimeInterval(61)),
+                       "due, but already queued")
+        _ = requests.takeBatch(limit: 10)
+        requests.finishBatch()
+        XCTAssertTrue(requests.enqueue([recent, idle, codex], atFront: false, now: now.addingTimeInterval(130)))
+        XCTAssertEqual(requests.queue.map(\.sessionID), ["recent"], "only the recent Claude session at the same size")
+    }
+
+    func testAPartlyAnsweredRowIsAskedAgain() {
+        var requests = SessionListingRequests()
+        let row = logSummary("partial", provider: .claude)
+        requests.enqueue([row], atFront: false)
+        _ = requests.takeBatch(limit: 10)
+        requests.forget([row.sourcePath])
+        requests.finishBatch()
+        XCTAssertTrue(requests.enqueue([row], atFront: false))
+    }
+
     // MARK: - Markdown fences
 
     func testALongerFenceHoldsAShorterOne() {

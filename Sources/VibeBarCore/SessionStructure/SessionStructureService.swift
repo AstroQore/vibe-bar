@@ -185,9 +185,14 @@ public actor SessionStructureService {
                 report.missing += 1
                 continue
             }
-            if let store, await store.record(forPath: summary.sourcePath, fingerprint: fingerprint) != nil {
-                report.upToDate += 1
-                continue
+            if let store, let record = await store.record(forPath: summary.sourcePath, fingerprint: fingerprint) {
+                let refold = summary.provider == .claude
+                    ? await Self.claudeRowsNeedingRefold([(summary.sourcePath, record.stats, fingerprint)]).isEmpty == false
+                    : false
+                if !refold {
+                    report.upToDate += 1
+                    continue
+                }
             }
             if fingerprint.size > configuration.batchMaxFileBytes {
                 report.skippedLarge += 1
@@ -218,7 +223,11 @@ public actor SessionStructureService {
         var pending: [(path: String, fingerprint: SessionFileFingerprint)] = []
         for summary in summaries where Self.supports(summary.provider) {
             guard let fingerprint = SessionFileFingerprint.of(path: summary.sourcePath) else { continue }
-            if let cached = cache[summary.sourcePath], cached.fingerprint == fingerprint {
+            // A full parse kept in memory is not refolded by `refresh`
+            // (which writes the sidecar row), so an incomplete one defers
+            // to that row.
+            if let cached = cache[summary.sourcePath], cached.fingerprint == fingerprint,
+               !cached.structure.stats.isIncompleteSubagentFold {
                 out[summary.sourcePath] = SessionStructureListing(structure: cached.structure)
                 continue
             }
@@ -227,6 +236,47 @@ public actor SessionStructureService {
         if let store, !pending.isEmpty {
             out.merge(await store.listings(for: pending)) { current, _ in current }
         }
+        // A Claude row whose agents moved on since its fold is not on hand:
+        // the list asks `refresh` for it, which folds it again. A fold that
+        // stopped at its budget is kept — a lower bound is shown — and
+        // `SessionStructureListing.isIncomplete` tells the list to refresh it.
+        let claude = summaries.compactMap { summary -> (String, SessionStats, SessionFileFingerprint)? in
+            guard summary.provider == .claude, let listing = out[summary.sourcePath],
+                  !listing.stats.isIncompleteSubagentFold,
+                  let fingerprint = SessionFileFingerprint.of(path: summary.sourcePath)
+            else { return nil }
+            return (summary.sourcePath, listing.stats, fingerprint)
+        }
+        for path in await Self.claudeRowsNeedingRefold(claude) {
+            out[path] = nil
+            // The refold lands in the sidecar row; an in-memory parse of the
+            // same main log would otherwise keep answering first.
+            cache[path] = nil
+            recency.removeAll { $0 == path }
+        }
+        return out
+    }
+
+    /// The paths among `rows` (Claude main logs, each with the stats of a row
+    /// fresh by its own fingerprint) whose agent files have to be folded
+    /// again (`ClaudeSubagentUsage.needsRefold`). Only a row written within
+    /// `ClaudeSubagentUsage.recentWindow` costs a look at its folder, and
+    /// that runs off this actor.
+    nonisolated static func claudeRowsNeedingRefold(
+        _ rows: [(path: String, stats: SessionStats, fingerprint: SessionFileFingerprint)],
+        now: Date = Date()
+    ) async -> Set<String> {
+        var out = Set(rows.filter { $0.stats.isIncompleteSubagentFold }.map(\.path))
+        let recent = rows.filter {
+            !$0.stats.isIncompleteSubagentFold && ClaudeSubagentUsage.isRecent($0.fingerprint, now: now)
+        }
+        guard !recent.isEmpty else { return out }
+        let stale = await Task.detached(priority: .utility) { () -> [String] in
+            recent.filter {
+                ClaudeSubagentUsage.needsRefold(stats: $0.stats, parentLog: $0.path, fingerprint: $0.fingerprint, now: now)
+            }.map(\.path)
+        }.value
+        out.formUnion(stale)
         return out
     }
 
@@ -358,25 +408,48 @@ public actor SessionStructureService {
 
     /// Fold a Claude main log's agent transcripts and model calls into its
     /// stats (`ClaudeSubagentUsage`). Each transcript's own sidecar row is
-    /// used when fresh and written when it was parsed here, so the rows the
-    /// list shows for those agents share the work. The parent's row is keyed
-    /// by the parent log alone: an agent file that grows after the parent's
-    /// last write is folded in at the parent's next write.
+    /// used when fresh — looked up for all of them in one batch query that
+    /// reads stats only — and written when it was parsed here, so the rows
+    /// the list shows for those agents share the work.
+    ///
+    /// At most `parseByteBudget` bytes of transcripts without a fresh row
+    /// are parsed; past it the rest wait for a later refresh and the stats
+    /// are marked a lower bound (`hasUnpricedUsage`, and
+    /// `subagentFoldSignature` set to `incompleteSignature`, which keeps the
+    /// parent row stale). Otherwise the stats record the agent files'
+    /// signature, which `ClaudeSubagentUsage.needsRefold` compares against
+    /// while the session is recent, so agents that keep writing while the
+    /// main log is idle are folded in without waiting for its next write.
     nonisolated static func foldClaudeSubagentUsage(
         into structure: inout SessionStructure,
         parentLog path: String,
-        store: SessionStructureStore?
+        store: SessionStructureStore?,
+        parseByteBudget: Int64 = ClaudeSubagentUsage.foldParseByteBudget
     ) async {
-        let files = ClaudeSubagentUsage.files(parentLog: path)
-        guard !files.transcripts.isEmpty || files.modelCalls != nil else { return }
+        // Fingerprints first: a file that grows while it is read is newer
+        // than the signature recorded, so the next check folds it again.
+        guard let files = ClaudeSubagentUsage.snapshot(parentLog: path) else { return }
+        // Cut short (cancelled), the row must not read as complete.
+        structure.stats.subagentFoldSignature = ClaudeSubagentUsage.incompleteSignature
+        guard !files.transcripts.isEmpty || files.modelCalls != nil else {
+            structure.stats.subagentFoldSignature = files.signature
+            return
+        }
+        let fresh = await store?.listings(for: files.transcripts.map { ($0.url.path, $0.fingerprint) }) ?? [:]
         var parts: [ClaudeSubagentUsage.Part] = []
-        for url in files.transcripts {
+        var parsedBytes: Int64 = 0
+        var stoppedAtBudget = false
+        for (url, fingerprint) in files.transcripts {
             if Task.isCancelled { return }
-            guard let fingerprint = SessionFileFingerprint.of(path: url.path) else { continue }
-            if let store, let record = await store.record(forPath: url.path, fingerprint: fingerprint) {
-                parts.append(ClaudeSubagentUsage.part(record.stats))
+            if let listing = fresh[url.path] {
+                parts.append(ClaudeSubagentUsage.part(listing.stats))
                 continue
             }
+            if parsedBytes >= parseByteBudget {
+                stoppedAtBudget = true
+                continue
+            }
+            parsedBytes += fingerprint.size
             guard let child = runParser(provider: .claude, url: url, options: SessionStructureParseOptions(detail: .outline))
             else { continue }
             if let store, !child.diagnostics.incomplete {
@@ -384,11 +457,16 @@ public actor SessionStructureService {
             }
             parts.append(ClaudeSubagentUsage.part(child.stats))
         }
-        if let calls = files.modelCalls, let part = ClaudeSubagentUsage.modelCallsPart(calls) {
+        if let calls = files.modelCalls, let part = ClaudeSubagentUsage.modelCallsPart(calls.url) {
             parts.append(part)
         }
         if Task.isCancelled { return }
         ClaudeSubagentUsage.fold(parts, into: &structure.stats)
+        if stoppedAtBudget {
+            structure.stats.hasUnpricedUsage = true
+        } else {
+            structure.stats.subagentFoldSignature = files.signature
+        }
     }
 
     nonisolated static func runParser(

@@ -254,6 +254,41 @@ final class UsageLedgerAccuracyTests: XCTestCase {
         }
     }
 
+    /// The thread's own requests keep the keys they had before the
+    /// auto-review copies were counted: the copies follow them in the
+    /// batch instead of being sorted in among them by date.
+    func testGuardianCopiesLeaveTheThreadsOwnRowKeysUnchanged() async throws {
+        let home = try makeHome("StableKeys")
+        defer { try? FileManager.default.removeItem(at: home) }
+        let at = now.addingTimeInterval(-3_600)
+        let parent = sessionsDirectory(home).appendingPathComponent(parentName)
+        func ownKeys(withCopies: Bool, modified: Date) async throws -> [[String]] {
+            var lines = [
+                codexMeta(at, id: "thread-parent"),
+                taskStarted(at.addingTimeInterval(1)),
+                turnContext(at.addingTimeInterval(2), model: "gpt-5"),
+                tokenCount(at.addingTimeInterval(3), totalInput: 1_000, input: 1_000, output: 10)
+            ]
+            if withCopies {
+                lines.append(rawResponse(at.addingTimeInterval(5), responseID: "resp-a", input: 13_000, cached: 5_000, output: 200))
+                lines.append(rawResponse(at.addingTimeInterval(8), responseID: "resp-b", input: 14_000, cached: 13_000, output: 70))
+            }
+            lines.append(tokenCount(at.addingTimeInterval(10), totalInput: 3_000, input: 2_000, output: 20))
+            lines.append(tokenCount(at.addingTimeInterval(12), totalInput: 6_000, input: 3_000, output: 30))
+            try write(lines, to: parent, modified: modified)
+            let (ledger, directory) = try UsageLedgerFixtures.makeLedger("StableKeys")
+            defer { try? FileManager.default.removeItem(at: directory) }
+            _ = await CostUsageScanner.scan(tool: .codex, homeDirectory: home.path, now: now, eventSink: ledger)
+            let reviews = try rows(directory, "SELECT COUNT(*) FROM usage_events WHERE model = 'codex-auto-review'")
+            XCTAssertEqual(reviews, [[withCopies ? "2" : "0"]])
+            return try rows(directory, "SELECT dedupe_key, id FROM usage_events WHERE model = 'gpt-5' ORDER BY ts")
+        }
+        let without = try await ownKeys(withCopies: false, modified: now.addingTimeInterval(-600))
+        let with = try await ownKeys(withCopies: true, modified: now.addingTimeInterval(-300))
+        XCTAssertEqual(without.count, 3)
+        XCTAssertEqual(with, without)
+    }
+
     // MARK: - L2: compacted rollout without usage records
 
     func testCompactedRolloutWithoutRecordsDropsItsCarriedInSnapshot() async throws {
@@ -426,6 +461,42 @@ final class UsageLedgerAccuracyTests: XCTestCase {
         XCTAssertEqual(after.count, 2)
         XCTAssertEqual(after.first, Array(before.first?.prefix(2) ?? []))
         XCTAssertEqual(try rows(directory, "SELECT size > 0 FROM ingested_files WHERE tool = 'claude'"), [["1"]])
+    }
+
+    /// A cache entry from before native identities existed is completed in
+    /// place; a model call already carries its own (request id alone) and
+    /// keeps it, so its row stays the one `r:` row.
+    func testIdentityBackfillKeepsAModelCallsOwnIdentity() async throws {
+        let home = try makeHome("ModelCallsBackfill")
+        defer { try? FileManager.default.removeItem(at: home) }
+        let (ledger, directory) = try UsageLedgerFixtures.makeLedger("ModelCallsBackfill")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let session = "session-main-3"
+        let at = now.addingTimeInterval(-3_600)
+        let calls = modelCallsFile(home, session: session)
+        try write([
+            claudeSent(at, model: "claude-opus-4-5", session: session),
+            claudeCame(at.addingTimeInterval(30), requestID: "req-compact-c", session: session, usage: compactUsage)
+        ], to: calls, modified: now.addingTimeInterval(-600))
+        _ = await CostUsageScanner.scan(tool: .claude, homeDirectory: home.path, now: now, eventSink: ledger)
+        let before = try rows(directory, "SELECT id, dedupe_key FROM usage_events")
+        XCTAssertEqual(before.count, 1)
+        XCTAssertEqual(before.first?[1].hasPrefix("r:"), true)
+
+        // Mark the entry as written before the identity projection, and make
+        // the ledger take the file again.
+        var cache = CostUsageScanCache.load(homeDirectory: home.path, tool: .claude)
+        XCTAssertEqual(cache.entries.count, 1)
+        for key in cache.entries.keys { cache.entries[key]?.usageParserVersion = 1 }
+        cache.save(homeDirectory: home.path, tool: .claude)
+        try execute(directory, "DELETE FROM ingested_files WHERE tool = 'claude'")
+
+        let sink = CapturingSink()
+        _ = await CostUsageScanner.scan(tool: .claude, homeDirectory: home.path, now: now, eventSink: sink)
+        let replayed = await sink.events()
+        XCTAssertEqual(replayed.map { $0.nativeIdentity?.kind }, [CostUsageScanner.claudeModelCallIdentityKind])
+        _ = await CostUsageScanner.scan(tool: .claude, homeDirectory: home.path, now: now, eventSink: ledger)
+        XCTAssertEqual(try rows(directory, "SELECT id, dedupe_key FROM usage_events"), before)
     }
 
     func testOnlyTheModelCallsFileNameIsRecognized() {

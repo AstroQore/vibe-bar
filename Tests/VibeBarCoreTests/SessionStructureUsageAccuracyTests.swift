@@ -319,6 +319,153 @@ final class SessionStructureUsageAccuracyTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(scanned?.allTimeCostUSD), main + agents + calls, accuracy: 1e-12)
     }
 
+    private var fullBill: Double {
+        claudeCost(20, read: 2_000, write: 1_000, oneHour: 600, output: 100)
+            + claudeCost(5, read: 100, write: 50, oneHour: 50, output: 10)
+            + claudeCost(7, read: 300, write: 0, oneHour: 0, output: 30, fast: true)
+            + claudeCost(9, read: 0, write: 200, oneHour: 100, output: 40)
+            + claudeCost(3, read: 0, write: 0, oneHour: 0, output: 300)
+    }
+
+    private func makeStore() -> SessionStructureStore {
+        SessionStructureStore(url: home.appendingPathComponent("session_structure.sqlite3"))
+    }
+
+    // MARK: - S5: workflow agents are not threads of the list
+
+    func testWorkflowAgentRowsAreLeftOutOfThreadCounts() async throws {
+        try writeSessionWithAgents()
+        let store = makeStore()
+        _ = await SessionStructureService(store: store).stats(for: mainSummary)
+        let workflowAgent = subagentsDir.appendingPathComponent("workflows/wf_00000000-001/agent-a0000000000000002.jsonl").path
+        let fingerprint = try XCTUnwrap(SessionFileFingerprint.of(path: workflowAgent))
+        let agentRecord = await store.record(forPath: workflowAgent, fingerprint: fingerprint)
+        XCTAssertEqual(agentRecord?.stats.kind, .subagent, "the fold wrote the workflow agent's row")
+        let threads = await store.threadPaths()
+        XCTAssertEqual(threads, [:])
+        let counts = await store.threadKindCounts()
+        XCTAssertEqual(counts.count, 0)
+    }
+
+    // MARK: - S6: one set of agent files for the total and the tree
+
+    func testSymlinkedAgentTranscriptIsNeitherCountedNorListed() async throws {
+        try writeSessionWithAgents()
+        let outside = home.appendingPathComponent("elsewhere/agent-a0000000000000007.jsonl")
+        try SessionStructureFixtures.write([
+            claudeAssistant(20, message: "msg_link", request: "req_link", usage: oneHourUsage(50, read: 0, write: 0, oneHour: 0, output: 5_000),
+                            sidechain: true, agentID: "a0000000000000007")
+        ], to: outside)
+        try FileManager.default.createSymbolicLink(
+            at: subagentsDir.appendingPathComponent("agent-a0000000000000007.jsonl"), withDestinationURL: outside
+        )
+        XCTAssertFalse(ClaudeSubagentFiles.list(parentLog: mainLog.path).contains { $0.agentID == "a0000000000000007" })
+        XCTAssertEqual(ClaudeSubagentUsage.files(parentLog: mainLog.path).transcripts.count, 3)
+        let fetched = await SessionStructureService(store: makeStore()).stats(for: mainSummary)
+        let stats = try XCTUnwrap(fetched)
+        XCTAssertEqual(try XCTUnwrap(stats.estimatedCostUSD), fullBill, accuracy: 1e-12)
+    }
+
+    // MARK: - S7: the fold's parse budget converges
+
+    func testBudgetedFoldIsALowerBoundUntilLaterFoldsComplete() async throws {
+        try writeSessionWithAgents()
+        let store = makeStore()
+        var passes = 0
+        var stats: SessionStats
+        repeat {
+            var structure = try XCTUnwrap(ClaudeSessionStructureParser.parse(fileURL: mainLog))
+            await SessionStructureService.foldClaudeSubagentUsage(
+                into: &structure, parentLog: mainLog.path, store: store, parseByteBudget: 1
+            )
+            stats = structure.stats
+            passes += 1
+            if passes < 3 {
+                // One new transcript per pass: the rest wait, and say so.
+                XCTAssertTrue(stats.isIncompleteSubagentFold, "pass \(passes)")
+                XCTAssertTrue(stats.hasUnpricedUsage, "pass \(passes)")
+                XCTAssertLessThan(try XCTUnwrap(stats.estimatedCostUSD), fullBill)
+            }
+        } while stats.isIncompleteSubagentFold && passes < 10
+        XCTAssertEqual(passes, 3)
+        XCTAssertFalse(stats.hasUnpricedUsage)
+        XCTAssertEqual(try XCTUnwrap(stats.estimatedCostUSD), fullBill, accuracy: 1e-12)
+        XCTAssertEqual(stats.subagentFoldSignature, ClaudeSubagentUsage.snapshot(parentLog: mainLog.path)?.signature)
+        XCTAssertNotEqual(stats.subagentFoldSignature, 0)
+
+        // Every transcript now answers from its row: nothing left to parse.
+        var again = try XCTUnwrap(ClaudeSessionStructureParser.parse(fileURL: mainLog))
+        await SessionStructureService.foldClaudeSubagentUsage(into: &again, parentLog: mainLog.path, store: store, parseByteBudget: 0)
+        XCTAssertEqual(again.stats, stats)
+    }
+
+    /// A parent row stored from a budgeted fold is listed as a lower bound,
+    /// and `refresh` folds it again rather than calling it up to date.
+    func testServiceRefreshesARowWhoseFoldStoppedAtTheBudget() async throws {
+        try writeSessionWithAgents()
+        let store = makeStore()
+        var partial = try XCTUnwrap(ClaudeSessionStructureParser.parse(fileURL: mainLog))
+        await SessionStructureService.foldClaudeSubagentUsage(into: &partial, parentLog: mainLog.path, store: store, parseByteBudget: 1)
+        let fingerprint = try XCTUnwrap(SessionFileFingerprint.of(path: mainLog.path))
+        await store.upsert(SessionStructureRecord(structure: partial, fingerprint: fingerprint))
+
+        let service = SessionStructureService(store: store)
+        let before = await service.listings(for: [mainSummary])
+        XCTAssertEqual(before[mainLog.path]?.isIncomplete, true)
+        let report = await service.refresh(summaries: [mainSummary])
+        XCTAssertEqual(report.parsed, 1)
+        XCTAssertEqual(report.upToDate, 0)
+        let afterListings = await service.listings(for: [mainSummary])
+        let after = try XCTUnwrap(afterListings[mainLog.path])
+        XCTAssertFalse(after.isIncomplete)
+        XCTAssertEqual(try XCTUnwrap(after.stats.estimatedCostUSD), fullBill, accuracy: 1e-12)
+    }
+
+    // MARK: - S8: agents writing while the main log is idle
+
+    func testRecentSessionPicksUpAgentWritesWithoutAMainLogWrite() async throws {
+        try writeSessionWithAgents()
+        let service = SessionStructureService(store: makeStore())
+        _ = await service.refresh(summaries: [mainSummary])
+        let first = await service.listings(for: [mainSummary])
+        XCTAssertEqual(try XCTUnwrap(first[mainLog.path]?.stats.estimatedCostUSD), fullBill, accuracy: 1e-12)
+        let mainBefore = SessionFileFingerprint.of(path: mainLog.path)
+
+        // A new workflow run starts; the main log is not written.
+        let run = subagentsDir.appendingPathComponent("workflows/wf_00000000-002")
+        try writeAgent(run, id: "a0000000000000004", meta: ["agentType": "workflow-subagent"],
+                       second: 30, message: "msg_w3", usage: oneHourUsage(11, read: 0, write: 0, oneHour: 0, output: 70))
+        XCTAssertEqual(SessionFileFingerprint.of(path: mainLog.path), mainBefore)
+
+        let stale = await service.listings(for: [mainSummary])
+        XCTAssertNil(stale[mainLog.path], "a row the agents moved past is asked for again")
+        let report = await service.refresh(summaries: [mainSummary])
+        XCTAssertEqual(report.parsed, 1)
+        let updatedListings = await service.listings(for: [mainSummary])
+        let updated = try XCTUnwrap(updatedListings[mainLog.path])
+        XCTAssertEqual(try XCTUnwrap(updated.stats.estimatedCostUSD),
+                       fullBill + claudeCost(11, read: 0, write: 0, oneHour: 0, output: 70), accuracy: 1e-12)
+        // Unchanged since: up to date, no further look needed.
+        let settled = await service.refresh(summaries: [mainSummary])
+        XCTAssertEqual(settled.upToDate, 1)
+    }
+
+    /// A session idle past the window is not looked at: its folder is not
+    /// listed on every pass.
+    func testIdleSessionIsNotCheckedForAgentWrites() async throws {
+        try writeSessionWithAgents()
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-7 * 3_600)],
+                                              ofItemAtPath: mainLog.path)
+        let service = SessionStructureService(store: makeStore())
+        _ = await service.refresh(summaries: [mainSummary])
+        try writeAgent(subagentsDir.appendingPathComponent("workflows/wf_00000000-002"), id: "a0000000000000004",
+                       meta: [:], second: 30, message: "msg_w3", usage: oneHourUsage(11, read: 0, write: 0, oneHour: 0, output: 70))
+        let listed = await service.listings(for: [mainSummary])
+        XCTAssertEqual(try XCTUnwrap(listed[mainLog.path]?.stats.estimatedCostUSD), fullBill, accuracy: 1e-12)
+        let report = await service.refresh(summaries: [mainSummary])
+        XCTAssertEqual(report.upToDate, 1)
+    }
+
     func testParserVersionInvalidatesOlderRows() {
         XCTAssertGreaterThanOrEqual(SessionStructure.parserVersion, 11)
     }

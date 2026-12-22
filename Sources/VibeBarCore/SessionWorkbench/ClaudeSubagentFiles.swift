@@ -73,16 +73,21 @@ public enum ClaudeSubagentFiles {
     }
 
     /// Every agent transcript of the session whose subagent folder is
-    /// `directory`: the direct ones, then each workflow run's. Regular
-    /// files only; the agent id must be a plain segment.
+    /// `directory`: the direct ones, then each workflow run's, each folder
+    /// in name order. Regular files only — a symbolic link is not followed
+    /// and not listed — and the agent id must be a plain segment. The
+    /// session total (`ClaudeSubagentUsage`) and the thread tree (`list`)
+    /// both read this, so they count the same files.
     static func transcripts(in directory: URL) -> [(agentID: String, url: URL, workflowRunID: String?)] {
         var out: [(agentID: String, url: URL, workflowRunID: String?)] = []
         func scan(_ folder: URL, run: String?) {
             guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return }
-            for name in names where name.hasPrefix("agent-") && name.hasSuffix(".jsonl") {
+            for name in names.sorted() where name.hasPrefix("agent-") && name.hasSuffix(".jsonl") {
                 let agentID = String(name.dropFirst("agent-".count).dropLast(".jsonl".count))
                 guard isSafeSegment(agentID) else { continue }
-                out.append((agentID, folder.appendingPathComponent(name), run))
+                let file = folder.appendingPathComponent(name)
+                guard isRegularFileNoFollow(file.path) else { continue }
+                out.append((agentID, file, run))
             }
         }
         scan(directory, run: nil)
@@ -90,6 +95,12 @@ public enum ClaudeSubagentFiles {
             scan(folder, run: folder.lastPathComponent)
         }
         return out
+    }
+
+    /// `lstat(2)`: a regular file, never what a link points at.
+    static func isRegularFileNoFollow(_ path: String) -> Bool {
+        var info = stat()
+        return lstat(path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG
     }
 
     /// `<dir>/<id>.jsonl` → `<dir>/<id>/subagents`. Nil when the parent is

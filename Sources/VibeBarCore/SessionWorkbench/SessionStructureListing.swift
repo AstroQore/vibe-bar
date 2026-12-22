@@ -7,6 +7,11 @@ public struct SessionStructureListing: Sendable, Hashable {
     public var stats: SessionStats
     public var firstPromptPreview: String?
 
+    /// A Claude session whose agent usage was only partly folded in (a
+    /// lower bound): the list asks `SessionStructureService.refresh` for
+    /// it again, and each refresh folds in more.
+    public var isIncomplete: Bool { stats.isIncompleteSubagentFold }
+
     public init(stats: SessionStats, firstPromptPreview: String?) {
         self.stats = stats
         self.firstPromptPreview = firstPromptPreview

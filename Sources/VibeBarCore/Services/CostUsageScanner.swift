@@ -413,17 +413,15 @@ public enum CostUsageScanner {
     /// compacted rollout without usage records opens with.
     static let codexParserVersion = 5
 
+    /// The rule lives in `CostUsagePricing.codexBillingTier`, which the
+    /// session structure parser applies too, so both bill a request alike.
     private static func codexBillingTier(_ event: CodexEvent, pricing: CostPricingContext) -> String? {
-        if let explicit = event.explicitServiceTier { return explicit }
-        // A parent thread can be Ultrafast while its auxiliary requests
-        // use a model without that mode. Keep those requests undetermined
-        // (standard estimate), never invent an Ultrafast multiplier.
-        if event.serviceTier == "ultrafast",
-           ["gpt-6-luna", "gpt-6.3-astra", "codex-auto-review", "gpt-6.1-terra"].contains(event.model),
-           pricing.dataSet.providers.codex.models[event.model]?.ultrafast == nil {
-            return nil
-        }
-        return event.serviceTier
+        CostUsagePricing.codexBillingTier(
+            explicit: event.explicitServiceTier,
+            inherited: event.serviceTier,
+            model: event.model,
+            models: pricing.dataSet.providers.codex.models
+        )
     }
 
     typealias CodexTotals = CodexEvent.Totals
@@ -787,11 +785,12 @@ public enum CostUsageScanner {
         var counted = codexMergeUsage(records: records, snapshots: events, fileStartedTurn: sawTurn)
         // A copy of a response this file records itself is that record.
         guardianCopies.removeAll { $0.nativeIdentity.flatMap(\.ids.first).map(recordIDs.contains) ?? false }
-        if !guardianCopies.isEmpty {
-            counted = (counted + guardianCopies).enumerated()
-                .sorted { ($0.element.date, $0.offset) < ($1.element.date, $1.offset) }
-                .map(\.element)
-        }
+        // Appended after the thread's own requests, not merged by date: a
+        // Codex row without a response key is keyed by its position in the
+        // batch (`UsageEventLedger.dedupeKey`), and a copy sorted in among
+        // them would move every later one's key and row id. The copies are
+        // keyed by response id, so their own position never matters.
+        counted += guardianCopies
         return CodexRolloutUsage(
             events: didRead ? counted : [], originator: originator, projectPath: projectPath,
             nativeSessionId: nativeSessionId, didRead: didRead
@@ -936,8 +935,14 @@ public enum CostUsageScanner {
                 // logs there are; none is re-read for this.
                 if (entry.usageParserVersion ?? 1) < projection.version {
                     cache.store(
+                        // Only an event without one: a model call already
+                        // has its own (request id alone), which a
+                        // message-request identity cannot express — it
+                        // would come back `nil` and turn the call's `r:`
+                        // row into a second, positional one.
                         entry.events.map {
-                            $0.withNativeIdentity(UsageNativeIdentity("message-request", $0.messageId, $0.requestId))
+                            $0.nativeIdentity != nil ? $0
+                                : $0.withNativeIdentity(UsageNativeIdentity("message-request", $0.messageId, $0.requestId))
                         },
                         for: file.path, mtime: mtime, size: size, usageParserVersion: projection.version
                     )

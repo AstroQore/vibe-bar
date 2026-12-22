@@ -288,9 +288,9 @@ public enum CostUsagePricing {
     /// from `turn_context` / `thread_settings_applied`). A thread can be
     /// Ultrafast while its auxiliary requests use a model without that
     /// mode; those stay undetermined (`nil`, standard estimate) instead of
-    /// getting an invented Ultrafast multiplier. The rule
-    /// `CostUsageScanner.codexBillingTier` applies; the session structure
-    /// parser reads it from here so both paths bill a request alike.
+    /// getting an invented Ultrafast multiplier. The ledger scanner
+    /// (`CostUsageScanner.codexBillingTier`) and the session structure
+    /// parser both call this, so both paths bill a request alike.
     static func codexBillingTier(
         explicit: String?,
         inherited: String?,

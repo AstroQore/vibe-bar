@@ -637,7 +637,8 @@ final class SessionListModel {
             let cached = await structure.listings(for: batch)
             guard !Task.isCancelled else { return }
             merge(cached)
-            let misses = batch.filter { cached[$0.sourcePath] == nil }
+            // A partly folded row is shown (a lower bound) and refreshed.
+            let misses = batch.filter { cached[$0.sourcePath]?.isIncomplete ?? true }
             var start = 0
             while start < misses.count {
                 guard !Task.isCancelled else { return }
@@ -645,7 +646,10 @@ final class SessionListModel {
                 start += chunk.count
                 _ = await structure.refresh(summaries: chunk)
                 guard !Task.isCancelled else { return }
-                merge(await structure.listings(for: chunk))
+                let answered = await structure.listings(for: chunk)
+                merge(answered)
+                // Still partial: the next pass asks again and folds in more.
+                requests.forget(answered.filter(\.value.isIncomplete).map(\.key))
                 // A fresher page asked for its rows first; serve it.
                 if let next = requests.queue.first, !batch.contains(where: { $0.sourcePath == next.sourcePath }) {
                     requests.requeue(Array(misses[start...]))

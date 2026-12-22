@@ -224,10 +224,18 @@ public actor SessionStructureStore {
         return out
     }
 
+    /// SQL that leaves out Claude agent transcripts in both layouts:
+    /// `subagents/agent-*.jsonl` and a Workflow run's
+    /// `subagents/workflows/wf_*/agent-*.jsonl`
+    /// (`ClaudeSubagentFiles.isAgentTranscript`).
+    static let notClaudeAgentTranscript = """
+        source_path NOT LIKE '%/subagents/agent-%' AND source_path NOT LIKE '%/subagents/workflows/wf%/agent-%'
+        """
+
     /// Rows per provider, originator and thread kind, for the kinds that are
     /// not a conversation of their own. Claude subagent transcripts are left
-    /// out: the session index never lists them, so they are not part of any
-    /// count the page shows next to these.
+    /// out (`notClaudeAgentTranscript`): the session index never lists them,
+    /// so they are not part of any count the page shows next to these.
     public func threadKindCounts() -> [SessionThreadKindCount] {
         let kinds = SessionThreadTree.nestedKinds.union(SessionThreadTree.filteredKinds)
             .subtracting([.guardian])
@@ -239,7 +247,7 @@ public actor SessionStructureStore {
                 SELECT provider, json_extract(stats_json, '$.originator'), kind, COUNT(*)
                 FROM session_structure
                 WHERE parser_version = ?1 AND kind IN (\(kinds))
-                  AND source_path NOT LIKE '%/subagents/agent-%'
+                  AND \(Self.notClaudeAgentTranscript)
                 GROUP BY 1, 2, 3
                 """)
         else { return [] }
@@ -274,7 +282,7 @@ public actor SessionStructureStore {
               let statement = database.prepare("""
                 SELECT source_path, kind FROM session_structure
                 WHERE parser_version = ?1 AND kind IN (\(kinds))
-                  AND source_path NOT LIKE '%/subagents/agent-%'
+                  AND \(Self.notClaudeAgentTranscript)
                 """)
         else { return [:] }
         defer { sqlite3_finalize(statement) }

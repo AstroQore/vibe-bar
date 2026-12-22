@@ -682,8 +682,23 @@ public struct SessionStats: Codable, Sendable, Hashable {
     /// shown. Optional so a sidecar row written before it decodes as known.
     public var stepCountsUnavailable: Bool?
 
+    /// Claude main log only: what its agent transcripts and model-calls
+    /// record looked like when they were folded into these stats
+    /// (`ClaudeSubagentUsage.signature`), so a row can be judged stale when
+    /// agents keep writing while the main log is idle. `0` when it has none,
+    /// `ClaudeSubagentUsage.incompleteSignature` when the fold stopped at
+    /// its byte budget (the totals are then a lower bound), `nil` for every
+    /// other row and for one written before it existed.
+    public var subagentFoldSignature: Int64?
+
     /// Whether `promptCount` / `toolCallCount` are measured values.
     public var hasStepCounts: Bool { stepCountsUnavailable != true }
+
+    /// Whether the folded agent usage stopped short of every transcript
+    /// (see `subagentFoldSignature`); later refreshes complete it.
+    public var isIncompleteSubagentFold: Bool {
+        subagentFoldSignature == ClaudeSubagentUsage.incompleteSignature
+    }
 
     public init(
         promptCount: Int = 0,
