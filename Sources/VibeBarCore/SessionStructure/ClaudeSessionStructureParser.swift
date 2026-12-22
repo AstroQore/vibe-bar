@@ -37,19 +37,20 @@ public enum ClaudeSessionStructureParser {
         return builder.finish(outcome: outcome)
     }
 
-    /// `subagents/agent-<id>.jsonl` → `<id>`.
+    /// `subagents/agent-<id>.jsonl` (or a Workflow run's
+    /// `subagents/workflows/wf_<run>/agent-<id>.jsonl`) → `<id>`.
     static func subagentID(forFile url: URL) -> String? {
-        let stem = url.deletingPathExtension().lastPathComponent
-        guard url.deletingLastPathComponent().lastPathComponent == "subagents",
-              stem.hasPrefix("agent-"), stem.count > "agent-".count
-        else { return nil }
-        return String(stem.dropFirst("agent-".count))
+        guard ClaudeSubagentFiles.isAgentTranscript(url) else { return nil }
+        return String(url.deletingPathExtension().lastPathComponent.dropFirst("agent-".count))
     }
 
+    /// `Workflow` starts agents too; it names no single one (its result
+    /// carries a run id, not an `agentId`), so the step stays without a
+    /// child link and its agents are listed from the run folder.
     static func toolKind(_ name: String) -> SessionStructure.Step.Kind {
         switch name {
         case "Bash", "PowerShell": return .command
-        case "Task", "Agent": return .subagent
+        case "Task", "Agent", "Workflow": return .subagent
         default: return name.hasPrefix("mcp__") ? .mcpCall : .toolCall
         }
     }
@@ -97,6 +98,8 @@ public enum ClaudeSessionStructureParser {
             let description = SessionStructureText.string(input["description"]) ?? ""
             if let type = SessionStructureText.string(input["subagent_type"]) { return "\(type): \(description)" }
             return description
+        case "Workflow":
+            return SessionStructureText.string(input["name"]) ?? SessionStructureText.compactJSON(input)
         case "TodoWrite":
             return "\((input["todos"] as? [Any])?.count ?? 0) todos"
         case "Skill":
@@ -116,6 +119,10 @@ private final class ClaudeStructureBuilder {
         var model: String?
         var usage: SessionStructure.TokenUsage
         var isFast: Bool
+        /// The one-hour part of `usage.cacheWrite`
+        /// (`usage.cache_creation.ephemeral_1h_input_tokens`); the rest are
+        /// five-minute writes. Priced as the cost scanner prices it.
+        var cacheWrite1h: Int = 0
     }
 
     let url: URL
@@ -508,9 +515,12 @@ private final class ClaudeStructureBuilder {
         )
         guard !tokens.isZero else { return }
         let tier = (usage["speed"] as? String) ?? (usage["service_tier"] as? String)
+        let oneHour = (usage["cache_creation"] as? [String: Any])
+            .map { min(tokens.cacheWrite, max(0, SessionStructureText.int($0["ephemeral_1h_input_tokens"]) ?? 0)) } ?? 0
         let record = UsageRecord(
             turn: turn, sidechain: sidechain, model: model, usage: tokens,
-            isFast: tier == "fast" || tier == "priority"
+            isFast: tier == "fast" || tier == "priority",
+            cacheWrite1h: oneHour
         )
         if let messageID = message["id"] as? String, let requestID = object["requestId"] as? String {
             let key = messageID + "\u{0}" + requestID
@@ -589,7 +599,8 @@ private final class ClaudeStructureBuilder {
                     cacheReadInputTokens: record.usage.cacheRead,
                     cacheCreationInputTokens: record.usage.cacheWrite,
                     outputTokens: record.usage.output,
-                    isFast: record.isFast
+                    isFast: record.isFast,
+                    cacheCreation1hInputTokens: record.cacheWrite1h
                 )
             }
             acc.ledger.add(model: record.model, usage: record.usage, cost: cost)

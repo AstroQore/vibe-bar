@@ -73,7 +73,16 @@ private final class CodexStructureBuilder {
     var sawUserMessageEvents = false
     var promptsSeen = 0
     var currentModel: String?
+    /// The tier the thread runs on (`turn_context.service_tier`,
+    /// `thread_settings_applied.thread_settings.service_tier`); it holds
+    /// until the thread's settings name another. A request's own tier
+    /// (`explicit`) wins over it for that request only.
     var currentTier: String?
+    /// Records read so far that a later `token_count` reporting the same
+    /// response can still lend its tier to (`CostUsageScanner`'s pairing),
+    /// oldest first per token key.
+    var unpairedRecords: [PairKey: [Int]] = [:]
+    var recordLog: [(turn: Int, model: String?, delta: RawTotals, explicit: Bool, cost: Double?)] = []
     /// `token_count` series: its cumulative counter and what it last read.
     var lastTotals: RawTotals?
     var lastCumulativeTotal: Int?
@@ -171,12 +180,15 @@ private final class CodexStructureBuilder {
             if !sawMeta { readMeta(object) }
             return
         }
+        let payload = object["payload"] as? [String: Any] ?? [:]
+        // Model and tier follow every line, inherited history included —
+        // the reading the cost scanner prices each request with.
+        noteModelAndTier(type: type, payload: payload, object: object)
         if let cutOrdinal, let ordinal = SessionStructureText.int(object["ordinal"]), ordinal < cutOrdinal {
             acc.diagnostics.inheritedLinesSkipped += 1
             trackInheritedTotals(object)
             return
         }
-        let payload = object["payload"] as? [String: Any] ?? [:]
         switch type {
         case "turn_context":
             handleTurnContext(payload)
@@ -187,7 +199,7 @@ private final class CodexStructureBuilder {
         case "compacted":
             addNote("compaction", line: line, object: object)
         case "token_usage_record":
-            applyUsageRecord(payload)
+            applyUsageRecord(payload, object: object)
         default:
             break
         }
@@ -280,9 +292,31 @@ private final class CodexStructureBuilder {
             }
             becomeGuardianIfReviewModel(model)
         }
-        // Same rule as the cost scanner: each turn states its tier, and a
-        // turn that states none ran on the default.
-        currentTier = CostUsagePricing.normalizedCodexServiceTier(payload["service_tier"] as? String)
+        // The tier itself is read in `noteModelAndTier`: a turn that names
+        // none keeps the thread's.
+    }
+
+    /// The model and thread tier each request is priced with, read the way
+    /// `CostUsageScanner` reads them: `turn_context` and
+    /// `thread_settings_applied` set the thread's tier, and any line's
+    /// `model` (a `token_usage_record` names the model of its own request)
+    /// becomes the current model.
+    func noteModelAndTier(type: String?, payload: [String: Any], object: [String: Any]) {
+        if type == "turn_context",
+           let tier = CostUsagePricing.normalizedCodexServiceTier(payload["service_tier"] as? String) {
+            currentTier = tier
+        }
+        if payload["type"] as? String == "thread_settings_applied",
+           let settings = payload["thread_settings"] as? [String: Any],
+           let tier = CostUsagePricing.normalizedCodexServiceTier(settings["service_tier"] as? String) {
+            currentTier = tier
+        }
+        if let model = SessionStructureText.string(payload["model"]) { currentModel = model }
+        if let info = payload["info"] as? [String: Any],
+           let model = SessionStructureText.string(info["model"]) ?? SessionStructureText.string(info["model_name"]) {
+            currentModel = model
+        }
+        if let model = SessionStructureText.string(object["model"]) { currentModel = model }
     }
 
     // MARK: event_msg
@@ -327,13 +361,15 @@ private final class CodexStructureBuilder {
             }
         case "token_count":
             guard let info = payload["info"] as? [String: Any] else { return }
-            if let tier = (info["service_tier"] as? String) ?? (payload["service_tier"] as? String) {
-                currentTier = CostUsagePricing.normalizedCodexServiceTier(tier)
-            }
+            // A tier the snapshot names applies to its own request only.
+            let explicit = CostUsagePricing.normalizedCodexServiceTier(
+                info["service_tier"] as? String ?? payload["service_tier"] as? String ?? object["service_tier"] as? String
+            )
             if let total = info["total_token_usage"] as? [String: Any] {
-                applyCumulative(RawTotals(total), response: (info["last_token_usage"] as? [String: Any]).map(RawTotals.init))
+                applyCumulative(RawTotals(total), response: (info["last_token_usage"] as? [String: Any]).map(RawTotals.init),
+                                explicitTier: explicit)
             } else if let last = info["last_token_usage"] as? [String: Any] {
-                applyIncrement(RawTotals(last))
+                applyIncrement(RawTotals(last), explicitTier: explicit)
             }
         default:
             break
@@ -984,6 +1020,20 @@ private final class CodexStructureBuilder {
             return result
         }
 
+        /// Re-price one request already added at `old`.
+        mutating func reprice(turn: Int, model: String?, from old: Double?, to new: Double?) {
+            let key = model ?? ""
+            guard var entry = byTurn[turn]?[key] else { return }
+            if let old, old.isFinite { entry.cost -= old }
+            if let new, new.isFinite {
+                entry.cost += new
+                entry.priced = true
+            } else {
+                entry.unpriced = true
+            }
+            byTurn[turn, default: [:]][key] = entry
+        }
+
         mutating func add(turn: Int, model: String?, usage: SessionStructure.TokenUsage, cost: Double?) {
             let key = model ?? ""
             var entry = byTurn[turn]?[key] ?? UsageEntry()
@@ -1004,7 +1054,7 @@ private final class CodexStructureBuilder {
     /// against its own previous value only. `response` is the record's
     /// `last_token_usage`; growth beyond it is catch-up for replies the
     /// counter skipped before.
-    func applyCumulative(_ totals: RawTotals, response: RawTotals? = nil) {
+    func applyCumulative(_ totals: RawTotals, response: RawTotals? = nil, explicitTier: String? = nil) {
         let hadOwnCounter = counterSeen
         ownCounterSeen = true
         counterSeen = true
@@ -1020,10 +1070,14 @@ private final class CodexStructureBuilder {
             // that request.
             lastTotals = totals
             if totals.total > (response?.total ?? 0) { counterStartedWithHistory = true }
-            if (options.byteRange?.lowerBound ?? 0) == 0, let response { record(delta: response, source: .counter) }
+            if (options.byteRange?.lowerBound ?? 0) == 0, let response {
+                pairSnapshot(response, explicitTier: explicitTier)
+                record(delta: response, source: .counter, explicitTier: explicitTier)
+            }
             return
         }
         if totals == last { return }
+        pairSnapshot(response ?? (totals.total < last.total ? totals : totals.minus(last)), explicitTier: explicitTier)
         if totals.total < last.total {
             // A counter that went backwards was reset; what it shows now is
             // new. (Dropping below an *inherited* baseline is a cut fork's
@@ -1033,38 +1087,88 @@ private final class CodexStructureBuilder {
                 counterResetTurns.insert(acc.current ?? -1)
             }
             lastTotals = totals
-            record(delta: totals, source: .counter)
+            record(delta: totals, source: .counter, explicitTier: explicitTier)
             return
         }
         lastTotals = totals
         let delta = totals.minus(last)
         guard let response else {
-            record(delta: delta, source: .counter)
+            record(delta: delta, source: .counter, explicitTier: explicitTier)
             return
         }
         let own = delta.clamped(to: response)
-        record(delta: own, source: .counter)
-        record(delta: delta.minus(own), source: .counterCatchUp)
+        record(delta: own, source: .counter, explicitTier: explicitTier)
+        record(delta: delta.minus(own), source: .counterCatchUp, explicitTier: explicitTier)
     }
 
-    func applyIncrement(_ increment: RawTotals) {
+    func applyIncrement(_ increment: RawTotals, explicitTier: String? = nil) {
         ownCounterSeen = true
         counterSeen = true
         lastTotals = (lastTotals ?? RawTotals()).plus(increment)
         lastCumulativeTotal = lastTotals?.total
-        record(delta: increment, source: .counter)
+        pairSnapshot(increment, explicitTier: explicitTier)
+        record(delta: increment, source: .counter, explicitTier: explicitTier)
+    }
+
+    /// Tokens a `token_count` and the `token_usage_record` of the same
+    /// response share (the cost scanner's pairing key).
+    struct PairKey: Hashable {
+        var input: Int
+        var cached: Int
+        var output: Int
+        init(_ totals: RawTotals) {
+            input = totals.input
+            cached = totals.cached
+            output = totals.output
+        }
+    }
+
+    /// A `token_count` reporting a response a record already counted lends
+    /// the record the tier it named, when the record named none — the
+    /// cost scanner's `codexMergeUsage` rule. Snapshots before the first
+    /// turn pair with nothing there either.
+    func pairSnapshot(_ reported: RawTotals, explicitTier: String?) {
+        guard hasTaskEvents else { return }
+        let key = PairKey(reported)
+        guard var waiting = unpairedRecords[key], !waiting.isEmpty else { return }
+        let index = waiting.removeFirst()
+        unpairedRecords[key] = waiting.isEmpty ? nil : waiting
+        guard let explicitTier, !recordLog[index].explicit else { return }
+        let entry = recordLog[index]
+        let cost = cost(for: entry.delta, model: entry.model, tier: explicitTier)
+        recordSeries.reprice(turn: entry.turn, model: entry.model, from: entry.cost, to: cost)
+        recordLog[index].explicit = true
+        recordLog[index].cost = cost
+    }
+
+    /// One request's price at the tier it is billed at
+    /// (`CostUsagePricing.codexBillingTier`), standard when undetermined.
+    func cost(for delta: RawTotals, model: String?, tier billing: String?) -> Double? {
+        guard let model else { return nil }
+        let tier = billing ?? "default"
+        guard let entry = pricing.codexEntry(for: model, serviceTier: tier) else { return nil }
+        return CostUsagePricing.codexCostUSD(
+            pricing: entry,
+            inputTokens: delta.input,
+            cachedInputTokens: delta.cached,
+            outputTokens: delta.output,
+            serviceTier: tier
+        )
     }
 
     /// `token_usage_record`: its `usage` is the one response's tokens, so it
     /// needs no baseline; `thread_token_usage` is differenced only against
     /// earlier records when `usage` is missing.
-    func applyUsageRecord(_ payload: [String: Any]) {
+    func applyUsageRecord(_ payload: [String: Any], object: [String: Any]) {
         let thread = (payload["thread_token_usage"] as? [String: Any]).map(RawTotals.init)
         if let thread { lastRecordThreadTotal = thread.total }
         if let usage = payload["usage"] as? [String: Any] {
             ownCounterSeen = true
             if let thread { lastRecordThread = thread }
-            record(delta: RawTotals(usage), source: .record)
+            let explicit = CostUsagePricing.normalizedCodexServiceTier(
+                usage["service_tier"] as? String ?? payload["service_tier"] as? String ?? object["service_tier"] as? String
+            )
+            record(delta: RawTotals(usage), source: .record, explicitTier: explicit, pairable: true)
             return
         }
         guard let thread else { return }
@@ -1089,20 +1193,19 @@ private final class CodexStructureBuilder {
         }
     }
 
-    func record(delta: RawTotals, source: UsageSource) {
+    func record(delta: RawTotals, source: UsageSource, explicitTier: String? = nil, pairable: Bool = false) {
         let usage = delta.usage
         guard !usage.isZero else { return }
-        var cost: Double?
-        if let model = currentModel, let entry = pricing.codexEntry(for: model, serviceTier: currentTier) {
-            cost = CostUsagePricing.codexCostUSD(
-                pricing: entry,
-                inputTokens: delta.input,
-                cachedInputTokens: delta.cached,
-                outputTokens: delta.output,
-                serviceTier: currentTier
-            )
-        }
+        let tier = CostUsagePricing.codexBillingTier(
+            explicit: explicitTier, inherited: currentTier, model: currentModel,
+            models: pricing.dataSet.providers.codex.models
+        )
+        let cost = cost(for: delta, model: currentModel, tier: tier)
         let turn = acc.current ?? -1
+        if pairable {
+            unpairedRecords[PairKey(delta), default: []].append(recordLog.count)
+            recordLog.append((turn, currentModel, delta, explicitTier != nil, cost))
+        }
         acc.noteUsage()
         switch source {
         case .counter: counterSeries.add(turn: turn, model: currentModel, usage: usage, cost: cost)

@@ -328,12 +328,16 @@ public actor SessionStructureService {
         let url = URL(fileURLWithPath: summary.sourcePath)
         let provider = summary.provider
         let codexState = self.codexState
+        let store = self.store
         let task = Task.detached(priority: .utility) { () -> SessionStructure? in
             guard var structure = Self.runParser(
                 provider: provider, url: url, options: SessionStructureParseOptions(detail: detail)
             ) else { return nil }
             if provider == .codex, let codexState {
                 Self.applyCodexState(codexState, to: &structure, sessionID: structure.sessionID ?? summary.sessionID)
+            }
+            if provider == .claude {
+                await Self.foldClaudeSubagentUsage(into: &structure, parentLog: url.path, store: store)
             }
             return structure
         }
@@ -350,6 +354,41 @@ public actor SessionStructureService {
             remember(summary.sourcePath, fingerprint: fingerprint, structure: result)
         }
         return result
+    }
+
+    /// Fold a Claude main log's agent transcripts and model calls into its
+    /// stats (`ClaudeSubagentUsage`). Each transcript's own sidecar row is
+    /// used when fresh and written when it was parsed here, so the rows the
+    /// list shows for those agents share the work. The parent's row is keyed
+    /// by the parent log alone: an agent file that grows after the parent's
+    /// last write is folded in at the parent's next write.
+    nonisolated static func foldClaudeSubagentUsage(
+        into structure: inout SessionStructure,
+        parentLog path: String,
+        store: SessionStructureStore?
+    ) async {
+        let files = ClaudeSubagentUsage.files(parentLog: path)
+        guard !files.transcripts.isEmpty || files.modelCalls != nil else { return }
+        var parts: [ClaudeSubagentUsage.Part] = []
+        for url in files.transcripts {
+            if Task.isCancelled { return }
+            guard let fingerprint = SessionFileFingerprint.of(path: url.path) else { continue }
+            if let store, let record = await store.record(forPath: url.path, fingerprint: fingerprint) {
+                parts.append(ClaudeSubagentUsage.part(record.stats))
+                continue
+            }
+            guard let child = runParser(provider: .claude, url: url, options: SessionStructureParseOptions(detail: .outline))
+            else { continue }
+            if let store, !child.diagnostics.incomplete {
+                await store.upsert(SessionStructureRecord(structure: child, fingerprint: fingerprint))
+            }
+            parts.append(ClaudeSubagentUsage.part(child.stats))
+        }
+        if let calls = files.modelCalls, let part = ClaudeSubagentUsage.modelCallsPart(calls) {
+            parts.append(part)
+        }
+        if Task.isCancelled { return }
+        ClaudeSubagentUsage.fold(parts, into: &structure.stats)
     }
 
     nonisolated static func runParser(

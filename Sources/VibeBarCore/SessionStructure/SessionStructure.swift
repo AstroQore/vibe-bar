@@ -38,7 +38,15 @@ public struct SessionStructure: Codable, Sendable, Hashable {
     /// already counted from an earlier turn's records.
     /// v10: a Codex rollout's first `token_count` only sets the baseline (a
     /// resumed thread's inherited counter is not its first turn's usage).
-    public static let parserVersion = 10
+    /// v11: Codex requests are billed at the thread's tier from
+    /// `thread_settings_applied` as well as `turn_context` (a turn naming
+    /// none keeps it; a request's own tier wins for that request), with
+    /// the cost scanner's model reading and auxiliary-model rule. Claude
+    /// one-hour cache writes are priced as such; Workflow agents
+    /// (`subagents/workflows/wf_*/agent-*.jsonl`) are subagents; and a
+    /// Claude session's stats fold in its agent transcripts and model calls
+    /// (`ClaudeSubagentUsage`).
+    public static let parserVersion = 11
 
     /// How much of each turn was materialized.
     public enum Detail: String, Codable, Sendable, Hashable {
@@ -663,8 +671,9 @@ public struct SessionStats: Codable, Sendable, Hashable {
     public var agentRole: String?
     public var guardianAllowCount: Int
     public var guardianDenyCount: Int
-    /// Claude only: usage that came from inline sidechain lines (already
-    /// included in `totalUsage`).
+    /// Claude only: usage spent off the main thread — inline sidechain
+    /// lines, and for a main log its agent transcripts and model calls
+    /// (`ClaudeSubagentUsage`). Already included in `totalUsage`.
     public var sidechainUsage: SessionStructure.TokenUsage
     /// `true` when the prompt and tool counts were not read — an
     /// AntiGravity conversation whose database could not be opened while
