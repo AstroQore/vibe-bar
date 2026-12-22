@@ -12,6 +12,12 @@ public struct SessionStructureListing: Sendable, Hashable {
     /// it again, and each refresh folds in more.
     public var isIncomplete: Bool { stats.isIncompleteSubagentFold }
 
+    /// Whether the totals are a lower bound: a partial fold (`isIncomplete`,
+    /// retried) or one that can never read every transcript
+    /// (`SessionStats.subagentFoldTruncated`, not retried). What the list
+    /// marks with "+"; only `isIncomplete` asks for a refresh.
+    public var isLowerBound: Bool { isIncomplete || stats.subagentFoldTruncated == true }
+
     /// A Claude session whose agents wrote since these stats were folded:
     /// the stats are the last ones folded — shown as they are — and
     /// `SessionStructureService.refresh` folds the newer writes in. Set by

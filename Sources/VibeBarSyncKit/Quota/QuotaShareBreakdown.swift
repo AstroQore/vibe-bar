@@ -9,7 +9,9 @@ public enum QuotaShareVocabulary {
 
     /// How grok.com's usage page breaks ties when two products used the
     /// same share; anything it does not name follows, in the order reported.
-    public static let displayOrder = ["API", "Chat", "Imagine", "Voice", "Grok Build", "Grok Bot", "Cursor"]
+    /// Bugbot (Cursor's review agent, billed to the pool since 2026-12) sits
+    /// between the two Cursor-side products it ships beside.
+    public static let displayOrder = ["API", "Chat", "Imagine", "Voice", "Grok Build", "Grok Bot", "Bugbot", "Cursor"]
 
     /// Labels an earlier build wrote into the quota cache, read as the
     /// current name so an upgrade does not show them as unknown products
@@ -37,7 +39,7 @@ public enum QuotaShareVocabulary {
         "Desktop app", "CLI", "Exec", "IDE extensions", "Web", "Mobile", "ChatGPT Work",
         "GitHub code review", "Integrations", "SDK", "Unknown",
         // Grok / X Subscription products
-        "API", "Chat", "Imagine", "Voice", "Grok Build", "Grok Bot", "Cursor",
+        "API", "Chat", "Imagine", "Voice", "Grok Build", "Grok Bot", "Bugbot", "Cursor",
         // Claude products
         "Claude Code", "Chats", "Cowork",
         // Catch-all
@@ -140,11 +142,12 @@ public struct QuotaShareBreakdown: Equatable, Sendable {
 
     /// How many colours the product palette has. A client maps slot `n` to
     /// its own `n`th colour; the Mac's palette is `QuotaShareColors`.
-    public static let colorSlotCount = 8
+    public static let colorSlotCount = 9
 
     /// Fixed slots by product name, across providers: a colour follows its
     /// product, never its rank. Claude Code and Grok Build share the first
-    /// slot because they never appear in the same pool.
+    /// slot because they never appear in the same pool. Bugbot has the ninth
+    /// slot to itself: the X Subscription's pool can name every other slot.
     private static let colorSlotByLabel: [String: Int] = [
         "claude code": 0, "grok build": 0,
         "cowork": 1, "grok bot": 1,
@@ -152,17 +155,18 @@ public struct QuotaShareBreakdown: Equatable, Sendable {
         "imagine": 3,
         "chat": 4,
         "voice": 5,
-        "cursor": 6, "other": 7
+        "cursor": 6, "other": 7,
+        "bugbot": 8
     ]
 
     /// One palette slot (0..<`colorSlotCount`) per row, in the rows' order.
     /// A product without a fixed slot takes the first slot no other row in
-    /// this pool uses.
+    /// this pool uses, or Other's when every slot is taken.
     public static func colorSlots(for rows: [Row]) -> [Int] {
         var used = Set(rows.compactMap { colorSlotByLabel[$0.label.lowercased()] })
         return rows.map { row in
             if let fixed = colorSlotByLabel[row.label.lowercased()] { return fixed }
-            let slot = (0..<colorSlotCount).first { !used.contains($0) } ?? colorSlotCount - 1
+            let slot = (0..<colorSlotCount).first { !used.contains($0) } ?? colorSlotByLabel["other"]!
             used.insert(slot)
             return slot
         }

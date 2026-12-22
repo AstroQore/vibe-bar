@@ -67,8 +67,8 @@ Labels form a closed vocabulary, `QuotaShareVocabulary.syncLabels` in
 `VibeBarSyncKit`: the Codex surfaces (`Desktop app`, `CLI`, `Exec`,
 `IDE extensions`, `Web`, `Mobile`, `ChatGPT Work`, `GitHub code review`,
 `Integrations`, `SDK`, `Unknown`), the X Subscription products (`API`,
-`Chat`, `Imagine`, `Voice`, `Grok Build`, `Grok Bot`, `Cursor`; the
-legacy `Build` is sent as `Grok Build`), the Claude products (`Claude
+`Chat`, `Imagine`, `Voice`, `Grok Build`, `Grok Bot`, `Bugbot`,
+`Cursor`; the legacy `Build` is sent as `Grok Build`), the Claude products (`Claude
 Code`, `Chats`, `Cowork`) and `Other`. Matching is case-insensitive and
 yields the listed spelling. A publisher sums every other label — Claude's
 server-provided names, Grok's pass-through of a product it does not know —

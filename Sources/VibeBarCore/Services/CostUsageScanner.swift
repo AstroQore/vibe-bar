@@ -129,10 +129,38 @@ public enum CostUsageScanner {
         // The ledger retains source evidence; totals count each native ID once.
         func firstObservation(_ event: CostUsageScanCache.ParsedEvent) -> Bool {
             guard let identity = event.nativeIdentity else { return true }
-            // An auto-review response logged by its parent and by its own
-            // rollout is one request, whichever harness each file names.
-            let namespace = event.pathRole == nil ? (event.harness?.rawValue ?? Harness.codex.rawValue) : "guardian"
+            let namespace = event.harness?.rawValue ?? Harness.codex.rawValue
             return seen.insert([namespace, identity.kind] + identity.ids).inserted
+        }
+        // An auto-review response logged by its parent and by its own
+        // rollout is one request, whichever harness each file names — and
+        // the copies can disagree (the parent's copy takes the parent's tier
+        // and its own line's time). The ledger keeps one by a fixed rule
+        // (`UsageEventLedger.insertEventSQL`, `r:` keys): the guardian's own
+        // copy over the parent's, then the smaller source. Counting the
+        // first copy this pass happens to meet would make the snapshot
+        // depend on which rollout was written last, so the copies are held
+        // until every file is read and the ledger's winner is counted.
+        var guardianCopies: [[String]: CodexGuardianCopy] = [:]
+        func count(_ event: CostUsageScanCache.ParsedEvent, costUSD: Double, source: String) {
+            if event.pathRole != nil, let identity = event.nativeIdentity {
+                let candidate = CodexGuardianCopy(event: event, costUSD: costUSD, source: source)
+                let key = [identity.kind] + identity.ids
+                if let current = guardianCopies[key], !candidate.outranks(current) { return }
+                guardianCopies[key] = candidate
+                return
+            }
+            guard firstObservation(event) else { return }
+            aggregator.add(at: event.date, model: event.model, input: event.input,
+                           output: event.output, cache: event.cache, costUSD: costUSD)
+        }
+        func countingGuardianCopies(_ aggregator: CostAggregator) -> CostAggregator {
+            var aggregator = aggregator
+            for copy in guardianCopies.values {
+                aggregator.add(at: copy.event.date, model: copy.event.model, input: copy.event.input,
+                               output: copy.event.output, cache: copy.event.cache, costUSD: copy.costUSD)
+            }
+            return aggregator
         }
         var coverage = ScanCoverageRecorder(now: now)
 
@@ -146,7 +174,7 @@ public enum CostUsageScanner {
                     cache, homeDirectory: homeDirectory, tool: .codex,
                     retentionDays: retentionDays, persist: false
                 )
-                var partial = aggregator.snapshot(jsonlFilesFound: files.count)
+                var partial = countingGuardianCopies(aggregator).snapshot(jsonlFilesFound: files.count)
                 partial.scanCoverage = coverage.coverage(isComplete: false)
                 return partial
             }
@@ -173,9 +201,7 @@ public enum CostUsageScanner {
                         if eventSink != nil {
                             priced.append(PricedUsageEvent(event: event, costUSD: optionalCost))
                         }
-                        guard firstObservation(event) else { continue }
-                        aggregator.add(at: event.date, model: event.model, input: event.input,
-                                       output: event.output, cache: event.cache, costUSD: cost)
+                        count(event, costUSD: cost, source: CostUsageScanCache.entryKey(for: cacheKey))
                     }
                     return priced
                 }
@@ -233,10 +259,7 @@ public enum CostUsageScanner {
                     if eventSink != nil {
                         priced.append(PricedUsageEvent(event: parsedEvent, costUSD: optionalCost))
                     }
-                    guard firstObservation(parsedEvent) else { continue }
-                    aggregator.add(at: parsedEvent.date, model: parsedEvent.model,
-                                   input: parsedEvent.input, output: parsedEvent.output,
-                                   cache: parsedEvent.cache, costUSD: cost)
+                    count(parsedEvent, costUSD: cost, source: CostUsageScanCache.entryKey(for: cacheKey))
                 }
                 // Only a file we actually read describes its own contents.
                 // Caching `[]` against a live fingerprint after a failed read
@@ -259,7 +282,12 @@ public enum CostUsageScanner {
                 allRolloutsRead = false
                 if !shouldReparseRollouts,
                    let entry = cache.reusableEntry(for: cacheKey, mtime: mtime, size: size) {
-                    addCachedUsage(entry.events, tool: .codex, cutoff: cutoff, pricing: pricing, to: &aggregator)
+                    // The same rules as a replay: one copy per request.
+                    autoreleasepool {
+                        for event in entry.events where isRetained(event.date, cutoff: cutoff) {
+                            count(event, costUSD: costUSD(tool: .codex, event: event, pricing: pricing), source: CostUsageScanCache.entryKey(for: cacheKey))
+                        }
+                    }
                 }
             }
         }
@@ -274,9 +302,26 @@ public enum CostUsageScanner {
         CostUsageScanCacheStore.shared.checkin(
             cache, homeDirectory: homeDirectory, tool: .codex, retentionDays: retentionDays
         )
-        var snapshot = aggregator.snapshot(jsonlFilesFound: files.count)
+        var snapshot = countingGuardianCopies(aggregator).snapshot(jsonlFilesFound: files.count)
         snapshot.scanCoverage = coverage.coverage(isComplete: allRolloutsRead)
         return snapshot
+    }
+
+    /// One copy of an auto-review response a Codex pass met, kept until the
+    /// pass knows every copy (see `scanCodex`).
+    struct CodexGuardianCopy {
+        let event: CostUsageScanCache.ParsedEvent
+        let costUSD: Double
+        /// The ledger's `source_key` for the rollout (the hashed canonical path), so ties break the same way.
+        let source: String
+
+        /// The ledger's `r:` rule: the guardian rollout's own copy beats its
+        /// parent's; between copies of one role, the smaller source wins.
+        func outranks(_ other: CodexGuardianCopy) -> Bool {
+            let mine = event.pathRole == .subagent, theirs = other.event.pathRole == .subagent
+            if mine != theirs { return mine }
+            return source < other.source
+        }
     }
 
     /// Collects `CostScanCoverage.coveredDays` for one pass — the one

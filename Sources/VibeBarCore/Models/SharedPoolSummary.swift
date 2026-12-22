@@ -110,7 +110,8 @@ public struct SharedPoolSummary: Equatable, Sendable {
     static func member(for label: String) -> Member {
         switch label.lowercased().replacingOccurrences(of: " ", with: "") {
         case "grokbot": return .grokBot
-        case "cursor": return .cursor
+        // Bugbot is Cursor's review agent: it wears Cursor's mark.
+        case "cursor", "bugbot": return .cursor
         case "other": return .other
         default: return .grok
         }

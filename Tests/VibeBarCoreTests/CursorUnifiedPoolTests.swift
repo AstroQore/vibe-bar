@@ -113,5 +113,7 @@ final class CursorUnifiedPoolTests: XCTestCase {
         XCTAssertEqual(GrokQuotaAdapter.productLabel("GrokImagine"), "Imagine")
         XCTAssertEqual(GrokQuotaAdapter.productLabel("GrokVoice"), "Voice")
         XCTAssertEqual(GrokQuotaAdapter.productLabel("Cursor"), "Cursor")
+        XCTAssertEqual(GrokQuotaAdapter.productLabel("Bugbot"), "Bugbot")
+        XCTAssertEqual(GrokQuotaAdapter.productLabel("GrokBugbot"), "Bugbot")
     }
 }

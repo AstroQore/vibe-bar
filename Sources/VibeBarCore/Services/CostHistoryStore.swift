@@ -179,7 +179,13 @@ public actor CostHistoryStore {
     /// stored days hold the sum of both). Their recent days are
     /// replaced by the first complete scan, as v3 did for Codex.
     /// v7: move reopened AntiGravity desktop requests to their model-step days.
-    private static let currentHistoryCorrectionVersion = 7
+    /// v8: Codex auto-review responses. Rollouts the previous parser read
+    /// counted some reviews twice (the ledger's `codex_guardian_copy_v1`
+    /// re-read removed those rows), and a scan that met the parent thread's
+    /// copy of a review before the guardian's priced it at the parent's tier
+    /// — both only ever high, so max-merge kept them. The first complete
+    /// Codex scan replaces its recent days, as v3 did.
+    private static let currentHistoryCorrectionVersion = 8
 
     /// How far back a pending recent-day replacement reaches, counting
     /// today: the request ledger's detail window, so the cost cards and the
@@ -311,7 +317,11 @@ public actor CostHistoryStore {
         for point in series {
             let key = dateFormatter.string(from: point.date)
             if let cutoffKey, key < cutoffKey { continue }
+            // A day is replaced only where the scan says it covered it: a
+            // point alone (a session that ran past midnight) is not proof
+            // the scan saw the whole day, and falls back to the max-merge.
             if let replacingFrom, key >= replacingFrom, !adjusted.contains(key),
+               replacement?.coveredKeys.contains(key) ?? true,
                point.costUSD > 0 || point.totalTokens > 0,
                let idx = storage.entries.firstIndex(where: { $0.tool == toolKey && $0.date == key }) {
                 storage.entries[idx].costUSD = point.costUSD
@@ -860,6 +870,12 @@ public actor CostHistoryStore {
             if storage.pendingStepDateRepair == true {
                 recent.append(ToolType.antigravity.rawValue)
             }
+            storage.pendingRecentDayReplacements = recent
+        }
+        // v8: Codex days holding a review twice, or at its parent's tier.
+        if applied < 8 {
+            var recent = storage.pendingRecentDayReplacements ?? []
+            if !recent.contains(ToolType.codex.rawValue) { recent.append(ToolType.codex.rawValue) }
             storage.pendingRecentDayReplacements = recent
         }
         storage.historyCorrectionVersion = Self.currentHistoryCorrectionVersion

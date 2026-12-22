@@ -27,7 +27,14 @@ public enum SessionIndexReparse {
     /// v2: `CodexReviewLinkRepair` re-points Auto Review rollouts that the
     /// kit linked to themselves (Codex before 0.142). Only those rows are
     /// re-read — a few hundred files, not the whole Codex tree.
-    public static let currentVersion = 2
+    ///
+    /// v3: a budgeted pass read a Codex rollout's head only to 256 KiB, and a
+    /// current rollout's first prompt sits 200–400 KiB in, so a session with
+    /// no `thread_name` was stored untitled (and never read again: its file
+    /// had not changed). The head is now 512 KiB
+    /// (`BoundedSessionAdapter.codexMetadataHeadByteLimit`); only the
+    /// untitled Codex rows are re-read.
+    public static let currentVersion = 3
     /// Providers re-read whole by v1, as `SessionSummary.provider` spells them.
     public static let providers = ["antigravity"]
 
@@ -36,6 +43,8 @@ public enum SessionIndexReparse {
     public enum TargetedDrop: String, Sendable, Equatable {
         /// Codex rows whose Auto Review variant names the row itself.
         case codexSelfLinkedAutoReviews
+        /// Codex rows stored without a title.
+        case codexUntitledRows
 
         /// One `DELETE` whose only parameter is a `LIKE` pattern. Joined
         /// through `session_files.session_row`, which every cursor the kit
@@ -51,6 +60,13 @@ public enum SessionIndexReparse {
                        AND substr(provider_variant, \(CodexSessionAdapter.autoReviewVariantPrefix.utf8.count + 1))
                            = session_id)
                 """
+            case .codexUntitledRows:
+                """
+                DELETE FROM session_files WHERE session_row IN (
+                    SELECT id FROM sessions
+                     WHERE provider = ?1
+                       AND (title IS NULL OR trim(title) = ''))
+                """
             }
         }
 
@@ -58,6 +74,8 @@ public enum SessionIndexReparse {
             switch self {
             case .codexSelfLinkedAutoReviews:
                 SessionReviewIndex.likePrefix(CodexSessionAdapter.autoReviewVariantPrefix)
+            case .codexUntitledRows:
+                SessionProvider.codex.rawValue
             }
         }
     }
@@ -80,7 +98,8 @@ public enum SessionIndexReparse {
     /// Every version, in order. A launch runs the ones newer than its stamp.
     public static let steps: [Step] = [
         Step(version: 1, providers: providers),
-        Step(version: 2, targeted: [.codexSelfLinkedAutoReviews])
+        Step(version: 2, targeted: [.codexSelfLinkedAutoReviews]),
+        Step(version: 3, targeted: [.codexUntitledRows])
     ]
 
     public struct Outcome: Equatable, Sendable {

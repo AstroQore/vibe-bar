@@ -488,6 +488,7 @@ public actor SessionStructureService {
     /// parser returns nothing, or it stops short — leaves the fold a lower
     /// bound with `incompleteSignature`, so a later check reads it again
     /// once it can (restoring access moves neither its size nor its mtime).
+    /// So does an agent folder that exists but cannot be listed.
     ///
     /// `excludingUsageKeys` are responses the main log counted already
     /// (`ClaudeSessionStructureParser.parseWithFoldExclusions`): non-empty
@@ -510,8 +511,15 @@ public actor SessionStructureService {
         guard let files = ClaudeSubagentUsage.snapshot(parentLog: path) else { return }
         // Cut short (cancelled), the row must not read as complete.
         structure.stats.subagentFoldSignature = ClaudeSubagentUsage.incompleteSignature
+        structure.stats.subagentFoldTruncated = files.truncated ? true : nil
         guard !files.transcripts.isEmpty || files.modelCalls != nil else {
-            structure.stats.subagentFoldSignature = files.signature
+            if files.complete {
+                structure.stats.subagentFoldSignature = files.signature
+            } else {
+                // A folder that is there but cannot be listed is not an
+                // empty one: a lower bound, retried until it can be read.
+                structure.stats.hasUnpricedUsage = true
+            }
             return
         }
         let excluding = !exclusions.isEmpty
@@ -523,7 +531,9 @@ public actor SessionStructureService {
         var parts: [ClaudeSubagentUsage.Part] = []
         var parsedBytes: Int64 = 0
         var stoppedAtBudget = false
-        var unreadable = false
+        // A folder that could not be listed hides files: retried, as an
+        // unreadable transcript is.
+        var unreadable = !files.complete
         for (url, fingerprint) in files.transcripts {
             if Task.isCancelled { return }
             if let listing = fresh[url.path] {
@@ -567,7 +577,9 @@ public actor SessionStructureService {
         } else {
             structure.stats.subagentFoldSignature = files.signature
             // More transcripts than the fold reads: a lower bound that no
-            // later pass completes, so it is marked but not retried.
+            // later pass completes, so it is marked (`subagentFoldTruncated`,
+            // set above) but not retried. The signature counts every
+            // transcript, so one added past the cut is noticed.
             if files.truncated { structure.stats.hasUnpricedUsage = true }
         }
     }

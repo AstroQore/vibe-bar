@@ -38,12 +38,20 @@ enum ClaudeSubagentUsage {
     /// fold reads — each path with its size and modification time — so a
     /// file added, removed or grown changes it. `0` when there are none.
     /// FNV-1a, so it means the same in every process (it is stored).
+    ///
+    /// `truncatedTotal` is how many transcripts the session holds when that
+    /// is more than the fold reads (`maxFiles`): a transcript added past the
+    /// cut changes no file the fold reads, so the count goes into the digest
+    /// — otherwise a fold at exactly `maxFiles` would never learn it had
+    /// become a lower bound. Nil (the common case) leaves the digest what it
+    /// always was, so rows stored before it stay fresh.
     static func signature(
         transcripts: [(url: URL, fingerprint: SessionFileFingerprint)],
-        modelCalls: (url: URL, fingerprint: SessionFileFingerprint)?
+        modelCalls: (url: URL, fingerprint: SessionFileFingerprint)?,
+        truncatedTotal: Int? = nil
     ) -> Int64 {
         let files = transcripts + (modelCalls.map { [$0] } ?? [])
-        guard !files.isEmpty else { return 0 }
+        guard !files.isEmpty || truncatedTotal != nil else { return 0 }
         var hash: UInt64 = 0xcbf2_9ce4_8422_2325
         func mix<S: Sequence>(_ bytes: S) where S.Element == UInt8 {
             for byte in bytes {
@@ -60,6 +68,11 @@ enum ClaudeSubagentUsage {
             mix(file.fingerprint.size)
             mix(file.fingerprint.mtimeNs)
         }
+        if let truncatedTotal {
+            mix("truncated".utf8)
+            mix(0)
+            mix(Int64(truncatedTotal))
+        }
         let value = Int64(bitPattern: hash)
         // Keep clear of the two reserved values.
         return value == 0 || value == incompleteSignature ? 1 : value
@@ -69,11 +82,17 @@ enum ClaudeSubagentUsage {
     /// their signature; nil when `path` is not a main log. A directory
     /// listing per folder and one `stat` per file — bounded by `maxFiles`
     /// and `ClaudeSubagentFiles.maxWorkflowRuns`.
+    ///
+    /// `complete` is false when a folder on the way exists but could not be
+    /// listed (`ClaudeSubagentFiles.transcriptListing`): the files are then
+    /// the part that could be seen, and a fold of them is a lower bound to
+    /// retry, like one with an unreadable transcript.
     static func snapshot(parentLog path: String) -> (
         transcripts: [(url: URL, fingerprint: SessionFileFingerprint)],
         modelCalls: (url: URL, fingerprint: SessionFileFingerprint)?,
         signature: Int64,
-        truncated: Bool
+        truncated: Bool,
+        complete: Bool
     )? {
         guard ClaudeSubagentFiles.directory(forParentLog: path) != nil else { return nil }
         let files = files(parentLog: path)
@@ -83,7 +102,9 @@ enum ClaudeSubagentUsage {
         let calls = files.modelCalls.flatMap { url in
             SessionFileFingerprint.of(path: url.path).map { (url: url, fingerprint: $0) }
         }
-        return (transcripts, calls, signature(transcripts: transcripts, modelCalls: calls), files.truncated)
+        let digest = signature(transcripts: transcripts, modelCalls: calls,
+                               truncatedTotal: files.truncated ? files.transcriptTotal : nil)
+        return (transcripts, calls, digest, files.truncated, files.complete)
     }
 
     /// Whether a fresh row of the main log `path` (fresh by the main log's
@@ -96,9 +117,11 @@ enum ClaudeSubagentUsage {
     ) -> Bool {
         if stats.isIncompleteSubagentFold { return true }
         guard isRecent(fingerprint, now: now),
-              let current = snapshot(parentLog: path)?.signature
+              let current = snapshot(parentLog: path)
         else { return false }
-        return current != (stats.subagentFoldSignature ?? 0)
+        // A folder that cannot be listed now hides files behind an unchanged
+        // signature: fold again, so the total turns into a lower bound.
+        return !current.complete || current.signature != (stats.subagentFoldSignature ?? 0)
     }
 
     static func isRecent(_ fingerprint: SessionFileFingerprint, now: Date) -> Bool {
@@ -114,15 +137,22 @@ enum ClaudeSubagentUsage {
 
     /// The session's agent transcripts and its model-calls record, when
     /// `path` is a main log (nil folder for an agent transcript itself).
-    /// `truncated` when the session holds more transcripts than `maxFiles`:
-    /// the rest are never read, so its total is a lower bound for good.
-    static func files(parentLog path: String) -> (transcripts: [URL], modelCalls: URL?, truncated: Bool) {
-        guard let directory = ClaudeSubagentFiles.directory(forParentLog: path) else { return ([], nil, false) }
+    /// `truncated` when the session holds more transcripts than `maxFiles`
+    /// (`transcriptTotal` of them): the rest are never read, so its total is
+    /// a lower bound for good. `complete` is false when a folder on the way
+    /// exists but could not be listed or examined.
+    static func files(parentLog path: String) -> (
+        transcripts: [URL], modelCalls: URL?, truncated: Bool, transcriptTotal: Int, complete: Bool
+    ) {
+        guard let directory = ClaudeSubagentFiles.directory(forParentLog: path) else { return ([], nil, false, 0, true) }
         // One set of rules for both: real directories level by level, no
         // link followed, regular files only.
-        let all = ClaudeSubagentFiles.transcripts(in: directory)
+        let listing = ClaudeSubagentFiles.transcriptListing(in: directory)
+        let calls = ClaudeSubagentFiles.modelCallsListing(in: directory)
+        let all = listing.transcripts
         let transcripts = all.prefix(maxFiles).map(\.url)
-        return (Array(transcripts), ClaudeSubagentFiles.modelCallsRecord(in: directory), all.count > maxFiles)
+        return (Array(transcripts), calls.record, all.count > maxFiles, all.count,
+                listing.complete && calls.complete)
     }
 
     static func part(_ stats: SessionStats) -> Part {

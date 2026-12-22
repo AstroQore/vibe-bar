@@ -228,14 +228,19 @@ final class SessionReviewLinkingTests: XCTestCase {
         XCTAssertEqual(before[selfLinkedID], .some(prefix + selfLinkedID))
 
         // A launch that already ran v1 runs v2 alone.
-        XCTAssertEqual(SessionIndexReparse.steps.map(\.version), [1, SessionIndexReparse.currentVersion])
+        XCTAssertEqual(SessionIndexReparse.steps.map(\.version), [1, 2, SessionIndexReparse.currentVersion])
         try Data(#"{"version":1}"#.utf8).write(to: stampURL)
-        let outcome = SessionIndexReparse.runIfNeeded(databaseURL: databaseURL, stampURL: stampURL)
+        let outcome = SessionIndexReparse.runIfNeeded(
+            databaseURL: databaseURL, stampURL: stampURL,
+            steps: SessionIndexReparse.steps.filter { $0.version <= 2 }
+        )
         XCTAssertEqual(outcome?.version, 2)
         XCTAssertEqual(outcome?.cursorsDropped, 2, "the two self-linked reviews, and nothing else")
         XCTAssertEqual(remainingCursorCount(), 3)
-        XCTAssertNil(SessionIndexReparse.runIfNeeded(databaseURL: databaseURL, stampURL: stampURL),
-                     "stamped: a relaunch does not re-read them again")
+        XCTAssertNil(SessionIndexReparse.runIfNeeded(
+            databaseURL: databaseURL, stampURL: stampURL,
+            steps: SessionIndexReparse.steps.filter { $0.version <= 2 }
+        ), "stamped: a relaunch does not re-read them again")
 
         // The rows survived the reparse — nothing vanished meanwhile — and
         // until the re-read lands, nobody who opens no Workbench sees them as
