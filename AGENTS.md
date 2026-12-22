@@ -2080,13 +2080,20 @@ capture against § 8 before committing it — a screenshot is source content.
     relay credential belong to the sign-in that asked
     (`OfficialRelayCreation`): sign-out, or a sign-in as another account or
     at another control plane, forgets both. The unfinished attempt — request
-    id, `new`, the node the server bound it to, and its owner (control-plane
-    origin and account id), no secret — also outlives a closed sheet as
-    `OfficialRelayPendingCreation` inside that control plane's existing vault
-    entry (`ControlPlaneSession.pendingCreation`, written off the main actor
-    only while the same sign-in is stored, before the first request with the
-    id): a reopened sheet of the same owner resends that id with its new
-    keys. It is removed when the roster is published, replaced by a new
+    id, `new`, the node the server bound it to, the server's retry deadline
+    as wall-clock Unix seconds (`not_before`, optional so older records still
+    decode), and its owner (control-plane origin and account id), no secret —
+    also outlives a closed sheet as `OfficialRelayPendingCreation` inside that
+    control plane's existing vault entry (`ControlPlaneSession.pendingCreation`,
+    written off the main actor only while the same sign-in is stored, before
+    the first request with the id). That first write fails closed
+    (`OfficialRelayProvisioner.provision(keeping:in:…)`): a vault that
+    refuses sends nothing and reports `ControlPlaneError.keychain`, keeping
+    the attempt in memory so Create retries the write, and a stored sign-in
+    that is no longer this token sends nothing and asks to sign in. A
+    reopened sheet of the same owner resends that id with its new keys, not
+    before the restored deadline (a past one is no wait, one beyond
+    `maximumRetryAfter` from now is clamped to it). It is removed when the roster is published, replaced by a new
     attempt the person chose, and deleted with the token on sign-out or a
     `401`; another account or control plane never resumes it. A credential
     the control plane re-issued before genesis replaces the stored relay

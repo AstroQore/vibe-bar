@@ -587,10 +587,11 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         return session
     }
 
-    /// Keeps the unfinished attempt in the control plane's vault entry, off
-    /// the main actor, before a request with its id goes out; nil removes
-    /// it. Best effort: a vault that refuses only loses the resumption after
-    /// a closed sheet.
+    /// Keeps the unfinished attempt's later state (a bound node, the
+    /// server's retry deadline) in the control plane's vault entry, off the
+    /// main actor; nil removes it. Best effort: the id itself was kept before
+    /// it was first sent (`OfficialRelayProvisioner.provision(keeping:in:…)`),
+    /// so a vault that refuses here only loses the newer detail.
     private func recordOfficialCreation(_ pending: OfficialRelayPendingCreation?, stored: inout OfficialRelayPendingCreation?,
                                         account: ControlPlaneAccount, token: String) async {
         guard pending != stored else { return }
@@ -679,10 +680,9 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             case nil: attempt.resumeManually()
             }
             // The id outlives a closed sheet: kept before it is first sent,
-            // replaced by a new attempt's.
+            // replaced by a new attempt's. Not kept means not sent.
             officialCreation.attempt = attempt
-            await recordOfficialCreation(officialCreation.pending, stored: &stored, account: account, token: session.token)
-            try Task.checkCancellation()
+            let keeping = officialCreation.pending
             let listed = Set(presentation.official.regions.map(\.region.id))
             // A Retry pressed before the server's Retry-After waits for it;
             // the sheet says until when, and Cancel stops the wait.
@@ -700,13 +700,22 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             let outcome: OfficialRelayProvisionOutcome
             do {
                 outcome = try await OfficialRelayProvisioner(client: account.client).provision(
+                    keeping: keeping, in: account,
                     token: session.token, signing: bootstrapDraft.signingPublicKey,
                     agreement: bootstrapDraft.agreementPublicKey,
                     region: attempt.region(for: region, listed: listed), attempt: &attempt)
+            } catch ControlPlaneError.unauthorized {
+                // The vault no longer holds this sign-in: nothing was sent.
+                officialCreation.attempt = attempt
+                presentation.official.account = nil
+                throw ControlPlaneError.unauthorized
             } catch {
+                // A refused vault write (`.keychain`) sent nothing either;
+                // the attempt stays, so Create tries the write again.
                 officialCreation.attempt = attempt
                 throw error
             }
+            stored = keeping
             officialCreation.attempt = attempt
             // A node the server bound the id to is kept with it.
             await recordOfficialCreation(officialCreation.pending, stored: &stored, account: account, token: session.token)

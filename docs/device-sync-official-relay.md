@@ -107,14 +107,20 @@ working; Vibe Bar then replaces the token it stored with the new one before
 it publishes the roster (`DeviceSyncEngine.bootstrap`).
 
 The unfinished attempt — its request id, whether it asked for another group,
-the region the server bound the id to, and whose sign-in it is (the control
-plane's address and the account id) — is kept inside that control plane's
-Keychain entry, beside the sign-in token. None of it is a secret, and no
-new file appears. It is written before the first request with that id is
-sent, and a reopened first-Mac sheet signed in as the same account at the
-same control plane resumes it: the same id, sent with the reopened sheet's
-newly made public keys, which the control plane accepts for the same id until
-the roster is published. It is removed when the roster is published, when
+the region the server bound the id to, the time the server's last
+`Retry-After` ends (as a wall-clock time), and whose sign-in it is (the
+control plane's address and the account id) — is kept inside that control
+plane's Keychain entry, beside the sign-in token. None of it is a secret, and
+no new file appears. It is written before the first request with that id is
+sent, and if it cannot be written nothing is sent: a Keychain that refuses
+shows the generic "something went wrong" error and **Create Group** tries the
+write again with the same id, and a Keychain that no longer holds this
+sign-in asks you to sign in again. A reopened first-Mac sheet signed in as
+the same account at the same control plane resumes it: the same id, sent with
+the reopened sheet's newly made public keys, which the control plane accepts
+for the same id until the roster is published, and not before the stored
+`Retry-After` time — a time already past means no wait, and one more than a
+day away (a clock that was changed) is read as a day. It is removed when the roster is published, when
 you choose **Start a New Attempt** or **Create Another Group** (the new
 attempt replaces it), and on **Sign Out** with the token. Another account or
 another control plane never uses it, and signing in again as the same
@@ -186,7 +192,10 @@ control-plane address rules, answer mapping, latency ordering, every branch
 of the retry rules (a Retry pressed before `Retry-After` included), the
 unlisted region mismatch, a creation tied to its sign-in and a sign-out the
 Keychain refused, an attempt resumed from the Keychain after a closed sheet
-(same id, new keys; removed after completion; never another account's), and
+(same id, new keys; removed after completion; never another account's; the
+stored `Retry-After` time waited out, a past one ignored, a far one cut to a
+day; an older record without it still read), an id the Keychain refused to
+keep never sent, and
 the old token deleted before it is revoked, and `DeviceSyncRoleTests` the roster roles and their
 device-list tags; both need no environment.
 

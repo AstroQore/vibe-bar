@@ -36,9 +36,16 @@ final class ControlPlaneMemoryStore: ControlPlaneCredentialStoring, @unchecked S
     private var sessions: [String: ControlPlaneSession] = [:]
     /// A vault that refuses to delete, as a locked Keychain can.
     var refusesDelete = false
+    /// A vault that refuses to write, as a locked Keychain can.
+    var refusesWrite = false
 
     func read(_ origin: ControlPlaneOrigin) throws -> ControlPlaneSession? { lock.withLock { sessions[origin.text] } }
-    func write(_ session: ControlPlaneSession, for origin: ControlPlaneOrigin) throws { lock.withLock { sessions[origin.text] = session } }
+    func write(_ session: ControlPlaneSession, for origin: ControlPlaneOrigin) throws {
+        try lock.withLock {
+            if refusesWrite { throw KeychainStore.KeychainError.interactionNotAllowed }
+            sessions[origin.text] = session
+        }
+    }
     func delete(_ origin: ControlPlaneOrigin) throws {
         try lock.withLock {
             if refusesDelete { throw KeychainStore.KeychainError.interactionNotAllowed }
@@ -445,6 +452,142 @@ final class OfficialRelayTests: XCTestCase {
         try account.recordPendingCreation(pending, token: octocat.token)
         try await account.signOut()
         XCTAssertNil(try store.read(origin))
+    }
+
+    func testRetryDeadlineSurvivesAClosedSheetAndIsWaitedOut() async throws {
+        // A long `503 Retry-After`, then the sheet is closed: the reopened
+        // one waits out what is left of it before anything is sent.
+        let store = ControlPlaneMemoryStore()
+        let origin = try ControlPlaneOrigin("https://control.example.com")
+        let session = ControlPlaneSession(token: "platform-token-0000000000000001", handle: "octocat", expiresAt: nil, userID: "1")
+        try store.write(session, for: origin)
+        let account = ControlPlaneAccount(client: client(ControlPlaneTransportStub([])), store: store)
+        let owner = OfficialRelayCreation.Owner(origin: origin, session: session)
+        let start = ContinuousClock.now
+        let wall = Date(timeIntervalSince1970: 1_800_000_000)
+        let busy = ControlPlaneTransportStub([ControlPlaneTransportStub.json(503, ["error": "unavailable"], retryAfter: "7200")])
+        var open = OfficialRelayCreation()
+        open.bind(to: owner, now: start, wallNow: wall)
+        var attempt = open.attempt
+        let first = try await OfficialRelayProvisioner(client: client(busy), sleep: { _ in }, jitter: { 1 },
+                                                       now: { start }, wallNow: { wall })
+            .provision(keeping: open.pending, in: account, token: session.token, signing: "S1", agreement: "A1",
+                       region: nil, attempt: &attempt)
+        guard case .failed(.unavailable(retryAfter: .seconds(7200))) = first else { return XCTFail("\(first)") }
+        open.attempt = attempt
+        XCTAssertEqual(open.pending?.notBefore, 1_800_007_200)
+        XCTAssertTrue(try account.recordPendingCreation(open.pending, token: session.token))
+
+        // Reopened an hour later, in a new process with a new monotonic clock.
+        let later = ContinuousClock.now + .seconds(5)
+        var reopened = OfficialRelayCreation()
+        reopened.bind(to: owner, restoring: try account.session()?.pendingCreation,
+                      now: later, wallNow: wall.addingTimeInterval(3600))
+        XCTAssertEqual(reopened.attempt.requestID, attempt.requestID)
+        XCTAssertEqual(reopened.attempt.wait(at: later), .seconds(3600))
+        XCTAssertEqual(reopened.pending?.notBefore, 1_800_007_200, "restoring does not move the deadline")
+        let answered = ControlPlaneTransportStub([ControlPlaneTransportStub.json(201, [
+            "workspace": "00000000-0000-4000-8000-000000000001", "device": "00000000-0000-4000-8000-000000000002",
+            "token": relayToken, "relay_url": "https://relay.example.com"])])
+        let slept = ControlPlaneBox<[(Duration, Int)]>([])
+        var resumed = reopened.attempt
+        resumed.resumeManually()
+        let outcome = try await OfficialRelayProvisioner(
+            client: client(answered), sleep: { delay in slept.mutate { $0.append((delay, answered.requests.count)) } },
+            jitter: { 1 }, now: { later }, wallNow: { wall.addingTimeInterval(3600) })
+            .provision(keeping: reopened.pending, in: account, token: session.token, signing: "S2", agreement: "A2",
+                       region: nil, attempt: &resumed)
+        guard case .provisioned = outcome else { return XCTFail("\(outcome)") }
+        XCTAssertEqual(slept.value.map(\.0), [.seconds(3600)])
+        XCTAssertEqual(slept.value.first?.1, 0, "the wait came before the request")
+        XCTAssertEqual(answered.bodies.first?["request_id"] as? String, attempt.requestID.uuidString.lowercased())
+    }
+
+    func testRestoredRetryDeadlineInThePastOrFarFuture() throws {
+        let origin = try ControlPlaneOrigin("https://control.example.com")
+        let session = ControlPlaneSession(token: "t", handle: "octocat", expiresAt: nil, userID: "1")
+        let owner = OfficialRelayCreation.Owner(origin: origin, session: session)
+        let start = ContinuousClock.now
+        let wall = Date(timeIntervalSince1970: 1_800_000_000)
+        func pending(notBefore: Int64) throws -> OfficialRelayPendingCreation {
+            let id = UUID().uuidString
+            let json = #"{"request_id":"\#(id)","new":false,"not_before":\#(notBefore),"origin":"\#(origin.text)","account":"id:1"}"#
+            return try JSONDecoder().decode(OfficialRelayPendingCreation.self, from: Data(json.utf8))
+        }
+        // Already past: no wait, and nothing carried forward.
+        var past = OfficialRelayCreation()
+        past.bind(to: owner, restoring: try pending(notBefore: 1_799_999_000), now: start, wallNow: wall)
+        XCTAssertEqual(past.attempt.wait(at: start), .zero)
+        XCTAssertNil(past.attempt.notBefore)
+        XCTAssertNil(past.pending?.notBefore)
+        // Further than the one-day ceiling (a clock that moved): cut to it.
+        var far = OfficialRelayCreation()
+        far.bind(to: owner, restoring: try pending(notBefore: 1_800_000_000 + 30 * 86_400), now: start, wallNow: wall)
+        XCTAssertEqual(far.attempt.wait(at: start), .seconds(ControlPlaneClient.maximumRetryAfter))
+        XCTAssertEqual(far.pending?.notBefore, 1_800_000_000 + ControlPlaneClient.maximumRetryAfter)
+    }
+
+    func testRequestIDThatCannotBeKeptIsNeverSent() async throws {
+        let store = ControlPlaneMemoryStore()
+        let origin = try ControlPlaneOrigin("https://control.example.com")
+        let session = ControlPlaneSession(token: "platform-token-0000000000000001", handle: "octocat", expiresAt: nil, userID: "1")
+        try store.write(session, for: origin)
+        let stub = ControlPlaneTransportStub([])
+        let account = ControlPlaneAccount(client: client(stub), store: store)
+        let provisioner = OfficialRelayProvisioner(client: client(stub), sleep: { _ in })
+        var creation = OfficialRelayCreation()
+        creation.bind(to: .init(origin: origin, session: session))
+        creation.attempt.startNewAttempt(createNew: true)
+        let before = creation.attempt
+
+        // The vault refuses the write: the keychain failure, zero requests,
+        // and the attempt as it was, so Create tries the write again.
+        store.refusesWrite = true
+        var attempt = creation.attempt
+        do {
+            _ = try await provisioner.provision(keeping: creation.pending, in: account, token: session.token,
+                                                signing: "S", agreement: "A", region: nil, attempt: &attempt)
+            XCTFail("sent without keeping the id")
+        } catch let error as ControlPlaneError {
+            XCTAssertEqual(error, .keychain)
+        }
+        XCTAssertEqual(stub.requests.count, 0)
+        XCTAssertEqual(attempt, before)
+        XCTAssertNil(try store.read(origin)?.pendingCreation)
+
+        // The stored sign-in is no longer this one: needs sign-in, nothing sent.
+        store.refusesWrite = false
+        try store.write(ControlPlaneSession(token: "platform-token-0000000000000002", handle: "octocat",
+                                            expiresAt: nil, userID: "1"), for: origin)
+        do {
+            _ = try await provisioner.provision(keeping: creation.pending, in: account, token: session.token,
+                                                signing: "S", agreement: "A", region: nil, attempt: &attempt)
+            XCTFail("sent under a sign-in that is gone")
+        } catch let error as ControlPlaneError {
+            XCTAssertEqual(error, .unauthorized)
+        }
+        XCTAssertEqual(stub.requests.count, 0)
+        XCTAssertNil(try store.read(origin)?.pendingCreation)
+
+        // Kept: then, and only then, the request goes out.
+        try store.write(session, for: origin)
+        _ = try await provisioner.provision(keeping: creation.pending, in: account, token: session.token,
+                                            signing: "S", agreement: "A", region: nil, attempt: &attempt)
+        XCTAssertEqual(try store.read(origin)?.pendingCreation?.requestID, before.requestID)
+        XCTAssertGreaterThan(stub.requests.count, 0)
+    }
+
+    func testPendingCreationWithoutARetryDeadlineStillDecodes() throws {
+        // Written by an earlier commit of this branch: no `not_before`.
+        let json = #"{"request_id":"00000000-0000-4000-8000-0000000000aa","new":true,"bound_region":"eu-west","#
+            + #""origin":"https://control.example.com","account":"id:1"}"#
+        let pending = try JSONDecoder().decode(OfficialRelayPendingCreation.self, from: Data(json.utf8))
+        XCTAssertNil(pending.notBefore)
+        XCTAssertEqual(pending.boundRegion, "eu-west")
+        let start = ContinuousClock.now
+        let attempt = OfficialRelayBootstrapAttempt(restoring: pending, now: start)
+        XCTAssertEqual(attempt.wait(at: start), .zero)
+        XCTAssertTrue(attempt.createNew)
     }
 
     func testSessionFromAnEarlierBuildStillDecodes() throws {

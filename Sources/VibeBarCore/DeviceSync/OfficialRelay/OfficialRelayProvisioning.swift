@@ -134,6 +134,10 @@ public struct OfficialRelayBootstrapAttempt: Sendable, Equatable {
     /// last `Retry-After`. It concerns the server, not the id, so a new
     /// attempt keeps it.
     public private(set) var notBefore: ContinuousClock.Instant?
+    /// `notBefore` as a wall-clock time, recorded beside it: the vault
+    /// keeps this one (`OfficialRelayPendingCreation.notBefore`), because a
+    /// monotonic instant means nothing once the process is gone.
+    public private(set) var notBeforeDate: Date?
     /// The node the server said this request id is bound to
     /// (`409 region_mismatch`); cleared with the id.
     public private(set) var boundRegion: String?
@@ -153,17 +157,37 @@ public struct OfficialRelayBootstrapAttempt: Sendable, Equatable {
     }
 
     /// The attempt a closed sheet left: the same id, `new` and bound node,
-    /// with a fresh retry budget. The server's wait is not kept across it.
-    public init(restoring pending: OfficialRelayPendingCreation) {
+    /// with a fresh retry budget, and what is left of the server's wait.
+    /// A deadline already past restores as no wait; one further away than
+    /// `ControlPlaneClient.maximumRetryAfter` (a clock that moved) is cut to
+    /// that ceiling, so it cannot lock the sheet for longer.
+    public init(restoring pending: OfficialRelayPendingCreation,
+                now: ContinuousClock.Instant = .now, wallNow: Date = Date()) {
         requestID = pending.requestID
         createNew = pending.createNew
         boundRegion = pending.boundRegion
+        if let seconds = pending.notBefore {
+            let deadline = Date(timeIntervalSince1970: TimeInterval(seconds))
+            let ceiling = TimeInterval(ControlPlaneClient.maximumRetryAfter)
+            let remaining = deadline.timeIntervalSince(wallNow)
+            if remaining > ceiling {
+                notBefore = now + .seconds(ceiling)
+                notBeforeDate = wallNow.addingTimeInterval(ceiling)
+            } else if remaining > 0 {
+                notBefore = now + .seconds(remaining)
+                notBeforeDate = deadline
+            }
+        }
     }
 
     public mutating func step(after error: ControlPlaneError, jitter: Double = 1,
-                              now: ContinuousClock.Instant = .now) -> Step {
+                              now: ContinuousClock.Instant = .now, wallNow: Date = Date()) -> Step {
         if case let .unavailable(retryAfter?) = error {
-            notBefore = max(notBefore ?? now, now + retryAfter)
+            let candidate = now + retryAfter
+            if notBefore.map({ candidate > $0 }) ?? true {
+                notBefore = candidate
+                notBeforeDate = wallNow.addingTimeInterval(retryAfter / .seconds(1))
+            }
         }
         switch error {
         case .unavailable, .network:
@@ -218,10 +242,13 @@ public struct OfficialRelayBootstrapAttempt: Sendable, Equatable {
 
 /// What outlives a closed first-Mac sheet of an unfinished hosted-relay
 /// creation: the request id, whether it asked for another group, the node
-/// the server bound the id to, and whose sign-in it is. None of it is a
-/// secret. It is kept inside that control plane's vault entry, beside the
-/// token (`ControlPlaneSession.pendingCreation`), written before the first
-/// request with the id goes out, and removed when the roster is published,
+/// the server bound the id to, the server's last retry deadline, and whose
+/// sign-in it is. None of it is a secret. It is kept inside that control
+/// plane's vault entry, beside the token (`ControlPlaneSession.pendingCreation`),
+/// written before the first request with the id goes out — when it cannot
+/// be written, that request is not sent
+/// (`OfficialRelayProvisioner.provision(keeping:in:…)`) — and removed when
+/// the roster is published,
 /// when the person starts a new attempt (replaced by the new one) and with
 /// the token on sign-out. The server re-issues the first credential for the
 /// same id, with whatever public keys it is sent, until the roster is
@@ -230,6 +257,10 @@ public struct OfficialRelayPendingCreation: Codable, Sendable, Equatable {
     public let requestID: UUID
     public let createNew: Bool
     public let boundRegion: String?
+    /// The earliest moment the server allows the next request (its last
+    /// `Retry-After`), as whole Unix seconds rounded up. Absent from a
+    /// record written before it existed, which then restores with no wait.
+    public let notBefore: Int64?
     /// `OfficialRelayCreation.Owner`: the control-plane origin and account.
     public let origin: String
     public let account: String
@@ -238,6 +269,7 @@ public struct OfficialRelayPendingCreation: Codable, Sendable, Equatable {
         requestID = attempt.requestID
         createNew = attempt.createNew
         boundRegion = attempt.boundRegion
+        notBefore = attempt.notBeforeDate.map { Int64($0.timeIntervalSince1970.rounded(.up)) }
         origin = owner.origin.text
         account = owner.account
     }
@@ -247,7 +279,8 @@ public struct OfficialRelayPendingCreation: Codable, Sendable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case requestID = "request_id", createNew = "new", boundRegion = "bound_region", origin, account
+        case requestID = "request_id", createNew = "new", boundRegion = "bound_region", notBefore = "not_before",
+             origin, account
     }
 }
 
@@ -278,11 +311,14 @@ public struct OfficialRelayCreation: Sendable {
     /// starts from nothing: no credential, and a new request id unless
     /// `stored` is the attempt this same owner left unfinished, which is
     /// resumed. Already bound to `owner`, the creation in memory is kept.
-    public mutating func bind(to owner: Owner, restoring stored: OfficialRelayPendingCreation? = nil) {
+    public mutating func bind(to owner: Owner, restoring stored: OfficialRelayPendingCreation? = nil,
+                              now: ContinuousClock.Instant = .now, wallNow: Date = Date()) {
         guard self.owner != owner else { return }
         self = Self()
         self.owner = owner
-        if let stored, stored.belongs(to: owner) { attempt = OfficialRelayBootstrapAttempt(restoring: stored) }
+        if let stored, stored.belongs(to: owner) {
+            attempt = OfficialRelayBootstrapAttempt(restoring: stored, now: now, wallNow: wallNow)
+        }
     }
 
     /// What to keep in the vault for this creation; nil before it is bound.
@@ -311,14 +347,33 @@ public struct OfficialRelayProvisioner: Sendable {
     private let sleep: @Sendable (Duration) async throws -> Void
     private let jitter: @Sendable () -> Double
     private let now: @Sendable () -> ContinuousClock.Instant
+    private let wallNow: @Sendable () -> Date
 
     public init(client: ControlPlaneClient, sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
                 jitter: @escaping @Sendable () -> Double = { Double.random(in: 0.8...1.2) },
-                now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }) {
+                now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
+                wallNow: @escaping @Sendable () -> Date = { Date() }) {
         self.client = client
         self.sleep = sleep
         self.jitter = jitter
         self.now = now
+        self.wallNow = wallNow
+    }
+
+    /// Keeps `pending` in `account`'s vault entry, then provisions — and
+    /// fails closed: an id that could not be kept is never sent, because a
+    /// lost answer followed by a closed sheet would then lose it. A vault
+    /// that refuses throws `.keychain`, with the attempt untouched so Create
+    /// tries the write again; a stored sign-in that is no longer `token`
+    /// (or none, or no `pending` to keep) throws `.unauthorized`. The
+    /// Keychain call runs detached, off the caller's actor.
+    public func provision(keeping pending: OfficialRelayPendingCreation?, in account: ControlPlaneAccount,
+                          token: String, signing: String, agreement: String, region: String?,
+                          attempt: inout OfficialRelayBootstrapAttempt) async throws -> OfficialRelayProvisionOutcome {
+        guard let pending else { throw ControlPlaneError.unauthorized }
+        try await Task.detached { try account.keepPendingCreation(pending, token: token) }.value
+        try Task.checkCancellation()
+        return try await provision(token: token, signing: signing, agreement: agreement, region: region, attempt: &attempt)
     }
 
     /// Sends nothing before the attempt's `notBefore`: a Retry the person
@@ -335,7 +390,7 @@ public struct OfficialRelayProvisioner: Sendable {
             do {
                 return .provisioned(try await client.bootstrap(token: token, request: request))
             } catch let error as ControlPlaneError {
-                switch attempt.step(after: error, jitter: jitter(), now: now()) {
+                switch attempt.step(after: error, jitter: jitter(), now: now(), wallNow: wallNow()) {
                 case let .retry(delay): try await sleep(delay)
                 case .signIn: return .needsSignIn
                 case .confirmNewAttempt: return .confirmNewAttempt

@@ -317,6 +317,18 @@ public struct ControlPlaneAccount: Sendable {
         return true
     }
 
+    /// `recordPendingCreation` for the write that must succeed before a
+    /// request id is first sent: throws `.keychain` when the vault refused
+    /// it and `.unauthorized` when the stored sign-in is no longer the one
+    /// whose `token` it was made under (or there is none), instead of
+    /// returning. A Keychain call.
+    public func keepPendingCreation(_ pending: OfficialRelayPendingCreation, token: String) throws {
+        let written: Bool
+        do { written = try recordPendingCreation(pending, token: token) }
+        catch { throw ControlPlaneError.keychain }
+        guard written else { throw ControlPlaneError.unauthorized }
+    }
+
     /// Revokes the token on the server when it can and `revoke` allows, and
     /// deletes it here whatever the server said. Throws `.keychain` when the
     /// vault kept it: then this Mac is still signed in and must say so.
