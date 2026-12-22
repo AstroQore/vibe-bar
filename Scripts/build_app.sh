@@ -6,6 +6,14 @@
 # Signing defaults to ad-hoc for local builds. Public release automation can
 # set VIBEBAR_CODESIGN_IDENTITY to a Developer ID Application identity; the
 # same unsandboxed entitlements remain in force in both modes.
+#
+# VIBEBAR_ACTOOL overrides the asset compiler (default: `xcrun --find actool`).
+# It exists so the failure path can be exercised without touching the
+# toolchain — point it at a path that does not exist and the build must stop
+# and leave no bundle behind.
+#
+# A build either produces a complete, signed bundle or none: once packaging
+# starts, any failure removes the partial bundle (see `cleanup_on_exit`).
 set -euo pipefail
 
 CONFIG="${1:-release}"
@@ -67,6 +75,36 @@ if [[ "${VIBEBAR_REVIEW_BUILD:-0}" == "1" ]]; then
 fi
 ENTITLEMENTS="$ROOT/Resources/VibeBar.entitlements"
 SPARKLE_FRAMEWORK="$APP_DIR/Contents/Frameworks/Sparkle.framework"
+
+# Everything from here on runs under one EXIT trap. It always deletes the
+# scratch directories (icon compile, smoke-launch home) and puts back the
+# build-directory resource bundles the smoke launch hides. Unless the script
+# reached its last line, it also deletes the bundle at "$APP_DIR": an
+# unsigned or icon-less app left at the output path looks like a build.
+packaging_complete=0
+icon_work=""
+smoke_home=""
+restore_core_bundle() {
+    if [[ -d "$CORE_RESOURCE_BUNDLE.packaging-smoke" ]]; then
+        mv "$CORE_RESOURCE_BUNDLE.packaging-smoke" "$CORE_RESOURCE_BUNDLE"
+    fi
+    if [[ -d "$I18N_RESOURCE_BUNDLE.packaging-smoke" ]]; then
+        mv "$I18N_RESOURCE_BUNDLE.packaging-smoke" "$I18N_RESOURCE_BUNDLE"
+    fi
+}
+cleanup_on_exit() {
+    local status=$?
+    restore_core_bundle || true
+    [[ -n "$icon_work" ]] && rm -rf "$icon_work"
+    [[ -n "$smoke_home" ]] && rm -rf "$smoke_home"
+    if [[ "$packaging_complete" != "1" && -e "$APP_DIR" ]]; then
+        rm -rf "$APP_DIR"
+        echo "Build failed; removed the incomplete bundle at $APP_DIR." >&2
+    fi
+    return "$status"
+}
+trap cleanup_on_exit EXIT
+
 echo "==> packaging $APP_DIR"
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS"
@@ -128,9 +166,89 @@ cp "$ROOT/THIRD_PARTY_NOTICES.md" \
     "$APP_DIR/Contents/Resources/THIRD_PARTY_NOTICES.md"
 cp -R "$ROOT/Resources/ThirdPartyLicenses" \
     "$APP_DIR/Contents/Resources/ThirdPartyLicenses"
-if [[ -f "$ROOT/Resources/AppIcon.icns" ]]; then
-    cp "$ROOT/Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
+
+# The app icon. `Resources/AppIcon.icon` is the Icon Composer package — the
+# layered Liquid Glass source macOS 26 renders in every appearance (default,
+# dark, clear, tinted). A bundle built without an Xcode project has to compile
+# it itself: `actool` turns it into `Assets.car`, and the partial Info.plist it
+# emits names the icon (`CFBundleIconName`) so the system looks there first.
+# Copying the package into the bundle would do nothing.
+#
+# `Resources/AppIcon.icns` is the flat fallback, rendered from the same
+# package by `Scripts/render_app_icon.sh`, for anything that still resolves
+# `CFBundleIconFile`. actool writes its own reduced `.icns` (two sizes for a
+# 26.0 target) into the compile directory; that directory is scratch, so the
+# committed full-size fallback is the one that ships and nothing is copied
+# over `Assets.car` afterwards. A missing compiler or an empty result fails
+# the build: shipping a bundle with no icon is worse than not shipping.
+echo "==> compiling app icon"
+ICON_SOURCE="$ROOT/Resources/AppIcon.icon"
+ICON_FALLBACK="$ROOT/Resources/AppIcon.icns"
+MIN_SYSTEM_VERSION="$(plutil -extract LSMinimumSystemVersion raw -o - "$APP_DIR/Contents/Info.plist")"
+if [[ ! -f "$ICON_SOURCE/icon.json" ]]; then
+    echo "Layered app icon not found at $ICON_SOURCE" >&2
+    exit 1
 fi
+if [[ ! -f "$ICON_FALLBACK" ]]; then
+    echo "Fallback app icon not found at $ICON_FALLBACK (run ./Scripts/render_app_icon.sh)." >&2
+    exit 1
+fi
+if [[ -n "${VIBEBAR_ACTOOL:-}" ]]; then
+    ACTOOL="$VIBEBAR_ACTOOL"
+elif ! ACTOOL="$(xcrun --find actool 2>/dev/null)"; then
+    ACTOOL=""
+fi
+if [[ -z "$ACTOOL" || ! -x "$ACTOOL" ]]; then
+    echo "actool not found${ACTOOL:+ at $ACTOOL}. The app icon is compiled with Xcode's actool;" >&2
+    echo "install Xcode 26 or newer and point xcode-select at it." >&2
+    exit 1
+fi
+icon_work="$(mktemp -d)"
+mkdir -p "$icon_work/compiled"
+if ! "$ACTOOL" "$ICON_SOURCE" \
+        --compile "$icon_work/compiled" \
+        --app-icon AppIcon \
+        --platform macosx \
+        --target-device mac \
+        --minimum-deployment-target "$MIN_SYSTEM_VERSION" \
+        --output-partial-info-plist "$icon_work/partial.plist" \
+        --output-format human-readable-text \
+        --errors --warnings > "$icon_work/actool.log" 2>&1; then
+    echo "actool failed to compile $ICON_SOURCE:" >&2
+    cat "$icon_work/actool.log" >&2
+    exit 1
+fi
+if [[ ! -s "$icon_work/compiled/Assets.car" ]] ||
+   ! plutil -extract CFBundleIconName raw -o - "$icon_work/partial.plist" >/dev/null 2>&1; then
+    echo "actool produced no Assets.car or no CFBundleIconName:" >&2
+    cat "$icon_work/actool.log" >&2
+    exit 1
+fi
+cp "$icon_work/compiled/Assets.car" "$APP_DIR/Contents/Resources/Assets.car"
+cp "$ICON_FALLBACK" "$APP_DIR/Contents/Resources/AppIcon.icns"
+# Merge every key actool emitted (CFBundleIconName, CFBundleIconFile) into the
+# bundle's Info.plist, replacing any value of the same name.
+python3 - "$APP_DIR/Contents/Info.plist" "$icon_work/partial.plist" <<'PYICON'
+import plistlib, sys
+info_path, partial_path = sys.argv[1], sys.argv[2]
+with open(info_path, "rb") as file:
+    info = plistlib.load(file)
+with open(partial_path, "rb") as file:
+    info.update(plistlib.load(file))
+with open(info_path, "wb") as file:
+    plistlib.dump(info, file)
+PYICON
+rm -rf "$icon_work"
+icon_work=""
+# The same icon checks `Scripts/release_app.sh` applies, run before signing so
+# a broken icon fails a local build too, not only a release.
+if [[ ! -s "$APP_DIR/Contents/Resources/Assets.car" \
+    || ! -s "$APP_DIR/Contents/Resources/AppIcon.icns" ]] \
+    || [[ "$(plutil -extract CFBundleIconName raw -o - "$APP_DIR/Contents/Info.plist" 2>/dev/null)" != "AppIcon" ]]; then
+    echo "Packaged app icon is incomplete (Assets.car, AppIcon.icns, CFBundleIconName = AppIcon)." >&2
+    exit 1
+fi
+
 if [[ -d "$ROOT/Resources/ProviderIcons" ]]; then
     cp -R "$ROOT/Resources/ProviderIcons" "$APP_DIR/Contents/Resources/ProviderIcons"
 fi
@@ -232,14 +350,6 @@ mkdir -p "$smoke_home/.vibebar"
 : > "$smoke_home/VIBEBAR_DEMO_HOME.txt"
 mv "$CORE_RESOURCE_BUNDLE" "$CORE_RESOURCE_BUNDLE.packaging-smoke"
 mv "$I18N_RESOURCE_BUNDLE" "$I18N_RESOURCE_BUNDLE.packaging-smoke"
-restore_core_bundle() {
-    [[ -d "$CORE_RESOURCE_BUNDLE.packaging-smoke" ]] &&
-        mv "$CORE_RESOURCE_BUNDLE.packaging-smoke" "$CORE_RESOURCE_BUNDLE"
-    [[ -d "$I18N_RESOURCE_BUNDLE.packaging-smoke" ]] &&
-        mv "$I18N_RESOURCE_BUNDLE.packaging-smoke" "$I18N_RESOURCE_BUNDLE"
-    rm -rf "$smoke_home"
-}
-trap restore_core_bundle EXIT
 
 VIBEBAR_DEMO_HOME="$smoke_home" \
 VIBEBAR_DEMO_SURFACE=popover \
@@ -255,7 +365,9 @@ else
     exit 1
 fi
 restore_core_bundle
-trap - EXIT
+rm -rf "$smoke_home"
+smoke_home=""
+packaging_complete=1
 
 echo "==> done: $APP_DIR"
 echo "Run with: open \"$APP_DIR\""

@@ -66,9 +66,7 @@ enum ProviderBrandIcon {
             includeStatusDot: false
         )
         if let cached = renderCache[key] { return cached }
-        let image = vibeBarGlyphImage(
-            size: size, tint: tint, appearance: appearance, includeStatusDot: false
-        )
+        let image = vibeBarGlyphImage(size: size, tint: tint, appearance: appearance)
         if let image { store(image, for: key) }
         return image
     }
@@ -260,89 +258,85 @@ enum ProviderBrandIcon {
         }
     }
 
+    /// Vibe Bar's own mark — the Cadence menu glyph (`VibeBarMenuGlyph`).
+    ///
+    /// Drawn as vector paths in a drawing handler, so it is rasterized at
+    /// whatever backing scale it lands on (1x or 2x menu bar, a magnified
+    /// Studio preview) instead of being baked once at the main screen's scale.
+    /// At 16 and 18 points the matching drawing is used unscaled and every
+    /// straight edge falls on a pixel boundary. At any other size (a composed
+    /// strip's glyph follows its type size) the bars are snapped to the pixel
+    /// grid of the context being drawn into, by
+    /// `VibeBarMenuGlyph.bars(side:backingScale:)`.
+    ///
+    /// Untinted, it is a template image: the status bar paints it for the
+    /// menu bar's light or dark appearance and for the pressed state. Tinted
+    /// (a composed strip's colour role), the tint is resolved in `appearance`
+    /// at draw time, so a dynamic system colour follows the bar it sits in.
     private static func vibeBarGlyphImage(
         size: NSSize,
         tint: NSColor?,
-        appearance: NSAppearance?,
-        includeStatusDot: Bool
+        appearance: NSAppearance?
     ) -> NSImage? {
-        drawWithAppearance(appearance) {
-            let canvas = NSImage(size: size)
-            canvas.lockFocus()
-            let rect = NSRect(origin: .zero, size: size)
-            NSColor.clear.setFill()
-            rect.fill()
+        let side = max(1, min(size.width, size.height))
+        // Centre the square on the canvas on whole points; the glyph places
+        // itself inside the square.
+        let origin = NSPoint(
+            x: floor((size.width - side) / 2),
+            y: floor((size.height - side) / 2)
+        )
+        return vectorGlyph(size: size, side: side, origin: origin, tint: tint, appearance: appearance)
+    }
 
-            let resolvedTint = tint ?? NSColor.labelColor
-            resolvedTint.setFill()
-            resolvedTint.withAlphaComponent(0.86).setStroke()
-
-            let side = max(1, min(size.width, size.height))
-            let scale = side / 20
-            let origin = NSPoint(
-                x: floor((size.width - 20 * scale) / 2),
-                y: floor((size.height - 20 * scale) / 2)
-            )
-            func scaledRect(x: CGFloat, y: CGFloat, width: CGFloat, height: CGFloat) -> NSRect {
-                NSRect(
-                    x: origin.x + x * scale,
-                    y: origin.y + y * scale,
-                    width: width * scale,
-                    height: height * scale
-                )
+    /// Nonisolated on purpose: AppKit may run an image's drawing handler off
+    /// the main thread, and a closure formed in this `@MainActor` type would
+    /// otherwise inherit main-actor isolation it cannot honour there.
+    nonisolated private static func vectorGlyph(
+        size: NSSize,
+        side: CGFloat,
+        origin: NSPoint,
+        tint: NSColor?,
+        appearance: NSAppearance?
+    ) -> NSImage {
+        let image = NSImage(size: size, flipped: true) { _ in
+            // The pixel grid of the context actually being drawn into — the
+            // menu bar's screen, a cached representation, a magnified preview
+            // — read from its transform rather than from any screen.
+            var backingScale: CGFloat = 1
+            var snappedOrigin = origin
+            if let context = NSGraphicsContext.current?.cgContext {
+                let toDevice = context.userSpaceToDeviceSpaceTransform
+                let measured = hypot(toDevice.a, toDevice.b)
+                if measured.isFinite, measured > 0 { backingScale = measured }
+                // Put the square's corner on a device pixel too, so the
+                // snapped bars stay snapped wherever the image is drawn.
+                let device = origin.applying(toDevice)
+                let rounded = CGPoint(x: device.x.rounded(), y: device.y.rounded())
+                snappedOrigin = rounded.applying(toDevice.inverted())
             }
-
-            let topBar = NSBezierPath(
-                roundedRect: scaledRect(x: 2.4, y: 13.2, width: 15.2, height: 4.0),
-                xRadius: 2.0 * scale,
-                yRadius: 2.0 * scale
-            )
-            topBar.lineWidth = max(0.85, 1.05 * scale)
-            topBar.stroke()
-
-            let dotXs: [CGFloat] = [4.5, 6.7, 8.9]
-            for dotX in dotXs {
-                NSBezierPath(
-                    ovalIn: scaledRect(x: dotX, y: 14.55, width: 1.0, height: 1.0)
-                ).fill()
+            let bars = VibeBarMenuGlyph.bars(side: Double(side), backingScale: Double(backingScale))
+            let fill = {
+                (tint ?? NSColor.black).setFill()
+                for bar in bars {
+                    let rect = NSRect(
+                        x: snappedOrigin.x + CGFloat(bar.x),
+                        y: snappedOrigin.y + CGFloat(bar.y),
+                        width: CGFloat(bar.width),
+                        height: CGFloat(bar.height)
+                    )
+                    let radius = CGFloat(bar.cornerRadius)
+                    NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+                }
             }
-
-            NSBezierPath(
-                roundedRect: scaledRect(x: 13.8, y: 14.35, width: 2.7, height: 1.4),
-                xRadius: 0.7 * scale,
-                yRadius: 0.7 * scale
-            ).fill()
-
-            let bars: [(x: CGFloat, height: CGFloat)] = [
-                (2.8, 8.5),
-                (6.9, 5.6),
-                (11.0, 7.1),
-                (15.1, 9.2)
-            ]
-            for bar in bars {
-                NSBezierPath(
-                    roundedRect: scaledRect(x: bar.x, y: 2.2, width: 2.4, height: bar.height),
-                    xRadius: 1.2 * scale,
-                    yRadius: 1.2 * scale
-                ).fill()
+            if tint != nil, let appearance {
+                appearance.performAsCurrentDrawingAppearance(fill)
+            } else {
+                fill()
             }
-
-            if includeStatusDot {
-                let dotSize = max(4, size.width * 0.28)
-                let dotRect = NSRect(
-                    x: size.width - dotSize,
-                    y: 0,
-                    width: dotSize,
-                    height: dotSize
-                )
-                NSColor.systemGreen.setFill()
-                NSBezierPath(ovalIn: dotRect).fill()
-            }
-
-            canvas.unlockFocus()
-            canvas.isTemplate = tint == nil && !includeStatusDot
-            return canvas
+            return true
         }
+        image.isTemplate = tint == nil
+        return image
     }
 
     private static func sourceImage(for mark: MarkSource, size: NSSize) -> NSImage? {

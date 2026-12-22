@@ -1,0 +1,55 @@
+{
+  "fill": {
+    "solid": "extended-srgb:0.88627,0.91373,0.90588,1.00000"
+  },
+  "groups": [
+    {
+      "name": "Now",
+      "layers": [
+        {
+          "image-name": "Now.svg",
+          "name": "Now"
+        }
+      ],
+      "lighting": "individual",
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.18
+      }
+    },
+    {
+      "name": "Used",
+      "layers": [
+        {
+          "image-name": "Used.svg",
+          "name": "Used"
+        }
+      ],
+      "lighting": "individual",
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.18
+      }
+    },
+    {
+      "name": "Forecast",
+      "layers": [
+        {
+          "image-name": "Forecast.svg",
+          "name": "Forecast"
+        }
+      ],
+      "lighting": "individual",
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.18
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": "shared"
+  }
+}
