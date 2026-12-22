@@ -1602,7 +1602,42 @@ public actor UsageEventLedger: CostUsageEventSink {
                native_identity = excluded.native_identity,
                native_session_id = excluded.native_session_id,
                usage_parser_version = excluded.usage_parser_version
-           WHERE
+           WHERE CASE WHEN excluded.dedupe_key LIKE 'r:%' THEN (
+                   -- A guardian rollout's own copy outranks the one its
+                   -- parent logged; between equals, the source re-read takes
+                   -- its new reading and otherwise the smaller source wins.
+                   (
+                       COALESCE(excluded.path_role, 'parent') = 'subagent'
+                       AND COALESCE(usage_events.path_role, 'parent') <> 'subagent'
+                       AND excluded.tool = 'codex'
+                   )
+                OR (
+                       (COALESCE(excluded.path_role, 'parent') = COALESCE(usage_events.path_role, 'parent')
+                        OR excluded.tool <> 'codex')
+                       AND (
+                           (
+                               excluded.source_key IS usage_events.source_key
+                               AND (
+                                   excluded.ts IS NOT usage_events.ts
+                                   OR excluded.model IS NOT usage_events.model
+                                   OR excluded.harness IS NOT usage_events.harness
+                                   OR excluded.project IS NOT usage_events.project
+                                   OR excluded.fresh_input IS NOT usage_events.fresh_input
+                                   OR excluded.output IS NOT usage_events.output
+                                   OR excluded.cache_read IS NOT usage_events.cache_read
+                                   OR excluded.cache_creation IS NOT usage_events.cache_creation
+                                   OR excluded.cache_creation_1h IS NOT usage_events.cache_creation_1h
+                                   OR excluded.cost_micros IS NOT usage_events.cost_micros
+                                   OR excluded.service_tier IS NOT usage_events.service_tier
+                                   OR excluded.status IS NOT usage_events.status
+                                   OR excluded.duration_ms IS NOT usage_events.duration_ms
+                                   OR excluded.first_token_ms IS NOT usage_events.first_token_ms
+                               )
+                           )
+                        OR COALESCE(excluded.source_key, '') < COALESCE(usage_events.source_key, '')
+                       )
+                   )
+               ) ELSE (
                (
                    excluded.tool = 'cursor'
                    AND excluded.source_key LIKE 'cursor-event-v1-%'
@@ -1670,6 +1705,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                )
              )
             )
+           ) END
         """
 
     private struct PositionalUsageFields: Hashable {
@@ -1774,6 +1810,7 @@ public actor UsageEventLedger: CostUsageEventSink {
            let requestId = event.requestId {
             return Self.claudeDedupeKey(messageId: messageId, requestId: requestId)
         }
+        if let key = Self.sharedResponseKey(event: event, tool: tool) { return key }
         if tool == .cursor,
            let sourceKey = event.sourceKey,
            sourceKey.hasPrefix("cursor-event-v1") {
@@ -1801,6 +1838,27 @@ public actor UsageEventLedger: CostUsageEventSink {
             String(freshInput), String(output), String(cacheRead), String(cacheCreation)
         ].joined(separator: "|")
         return "f:" + PrivacyPreservingHash.fileComponent(prefix: "ue-v1", rawValue: seed)
+    }
+
+    /// A response two files log, keyed by its own id so both copies land on
+    /// one row whichever file is read first (`r:` — `insertEventSQL` gives
+    /// these their own preference order):
+    ///
+    /// - a Codex auto-review request, in its guardian rollout and as the
+    ///   `raw_response_completed` its parent wrote (the scanner marks both
+    ///   with a `pathRole`);
+    /// - a Claude Code model call (`model-calls/calls.jsonl.record`), keyed
+    ///   by its request id, which no transcript repeats — the key only has
+    ///   to stay put while the file grows.
+    static func sharedResponseKey(event: CostUsageScanCache.ParsedEvent, tool: ToolType) -> String? {
+        guard let identity = event.nativeIdentity, let id = identity.ids.first, identity.ids.count == 1 else { return nil }
+        let prefix: String
+        switch (tool, identity.kind) {
+        case (.codex, "response") where event.pathRole != nil: prefix = "codex-guardian-response-v1"
+        case (.claude, CostUsageScanner.claudeModelCallIdentityKind): prefix = "claude-model-call-v1"
+        default: return nil
+        }
+        return "r:" + PrivacyPreservingHash.fileComponent(prefix: prefix, rawValue: id)
     }
 
     /// One API response, wherever a transcript copied it: Claude mints the
@@ -1965,6 +2023,12 @@ public actor UsageEventLedger: CostUsageEventSink {
     /// (`CostUsageScanner.codexParserVersion` 3); same reason to drop the
     /// fingerprints.
     static let codexRecordTierKey = "codex_record_tier_v1"
+    /// Codex auto-review requests read from the parent's
+    /// `raw_response_completed` and keyed by response id, and compacted
+    /// rollouts' carried-in snapshot dropped
+    /// (`CostUsageScanner.codexParserVersion` 5); same reason to drop the
+    /// fingerprints. Source replacement removes each rollout's old rows.
+    static let codexGuardianCopyKey = "codex_guardian_copy_v1"
     /// Every stored cost is recomputed once with this release's pricing
     /// rules — long-context tiers billed per whole request, one-hour Claude
     /// cache writes, AntiGravity at its Gemini / Claude list prices — by
@@ -2010,6 +2074,8 @@ public actor UsageEventLedger: CostUsageEventSink {
         ReingestMigration(key: "codex_response_tier_v2", tool: .codex,
                           dropsUnsourcedRows: false, rebuildsRollups: false),
         ReingestMigration(key: codexRecordTierKey, tool: .codex,
+                          dropsUnsourcedRows: false, rebuildsRollups: false),
+        ReingestMigration(key: codexGuardianCopyKey, tool: .codex,
                           dropsUnsourcedRows: false, rebuildsRollups: false)
     ]
     private var didCheckReingestMigrations = false

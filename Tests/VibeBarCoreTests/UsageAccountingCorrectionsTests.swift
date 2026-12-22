@@ -107,7 +107,7 @@ final class UsageAccountingCorrectionsTests: XCTestCase {
         let events = await sink.events.map(\.event)
         XCTAssertEqual(events.map(\.input), [1_000, 2_000])
         XCTAssertEqual(events.map(\.serviceTier), ["priority", nil])
-        XCTAssertEqual(CostUsageScanner.codexParserVersion, 4)
+        XCTAssertGreaterThanOrEqual(CostUsageScanner.codexParserVersion, 4)
     }
 
     // MARK: - Claude one-hour cache writes (5)
