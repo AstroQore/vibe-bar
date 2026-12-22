@@ -2039,7 +2039,8 @@ capture against § 8 before committing it — a screenshot is source content.
     driven only by `DeviceSyncModel`'s `.official*` actions from the first-Mac
     sheet and the Settings sign-out row. `RelayRegionLatency.healthProbe` is
     the only other new request: `GET /health` at each relay origin the
-    control plane listed. The GitHub page opens in the App's
+    control plane listed, timed to the status line with the body never read
+    (`bytes(for:)`, task cancelled). The GitHub page opens in the App's
     `ControlPlaneWebAuthenticator` (`ASWebAuthenticationSession`,
     `prefersEphemeralWebBrowserSession`, callback `vibebar://auth/callback`
     intercepted by the session, no URL scheme registered).
@@ -2060,17 +2061,24 @@ capture against § 8 before committing it — a screenshot is source content.
     request id, and `new: true` only when the person chose to create another
     group — never a device name, usage, a private key or the recovery key,
     which is confirmed saved before the request. A relay address the control
-    plane returns must still pass `SyncRelayOrigin`. No redirect is followed,
+    plane returns must still pass `SyncRelayOrigin` (the control plane names
+    the relay; it is not compared with the listed region). No redirect is followed,
     no cookie is stored or sent, nothing is cached, answers are cut off at
     `ControlPlaneClient.maximumBody`, at most
     `ControlPlaneClient.maximumRegions` regions are read, and the
     `User-Agent` is the bare `VibeBar`. One shared `URLSession` serves every
     control-plane request and another every `/health` timing. Retries keep
     one request id per creation (`OfficialRelayBootstrapAttempt`): lost
-    answers, 503 with or without `Retry-After` and dropped connections retry
-    with it, never sooner than `Retry-After` asked and automatically only
-    when that is at most a minute; only an explicit choice after
-    `503 pending_reconciliation` or `409 workspace_exists` makes a new one.
+    answers, 503 with or without `Retry-After`, dropped connections and
+    `409 token_conflict` retry with it, never sooner than `Retry-After` asked
+    (`notBefore`, which the person's Retry waits out too; read as at most an
+    hour) and automatically only when that is at most a minute; only an
+    explicit choice after `503 pending_reconciliation` or
+    `409 workspace_exists` makes a new one. After `409 region_mismatch`
+    naming a node the list does not offer, the same id goes out without a
+    region. The attempt and an issued relay credential belong to the sign-in
+    that asked (`OfficialRelayCreation`): sign-out, or a sign-in as another
+    account or at another control plane, forgets both.
   - *Keys.* The platform token lives in the credential vault behind
     `ControlPlaneCredentialStore` (service `com.astroqore.VibeBar.control-plane`,
     account = the control-plane origin, so one control plane's token is never
@@ -2078,10 +2086,15 @@ capture against § 8 before committing it — a screenshot is source content.
     `AppSettings`, written under `~/.vibebar/`, logged, put in a URL or
     carried by an error, and every vault read or delete runs off the main
     actor. A `401` deletes it; **Sign Out** deletes it whatever the state of
-    syncing and, outside Privacy Mode, first posts `/api/v1/auth/logout`;
-    a sign-in at another control plane deletes the previous one's. The relay
-    bearer the bootstrap returns goes straight into the existing
-    `device-sync-v2` identity through `DeviceSyncEngine.bootstrap`.
+    syncing (Privacy Mode included, where Settings still shows the account
+    row) and, outside Privacy Mode, first posts `/api/v1/auth/logout`; a
+    vault that refuses the delete leaves the account on show with the
+    generic failure. A sign-in at another control plane revokes the previous
+    one's token there outside Privacy Mode (best effort), then deletes it.
+    The relay bearer the bootstrap returns goes straight into the existing
+    `device-sync-v2` identity through `DeviceSyncEngine.bootstrapAndStart`,
+    which treats `403 workspace_suspended` while publishing roster version 1
+    as the ordinary suspended state and finishes the group once it resumes.
   - *Nothing new on disk.* `settings.json` gains only
     `deviceSync.controlPlane`, written after a sign-in at a non-default
     control plane succeeded. No request or response body is written or

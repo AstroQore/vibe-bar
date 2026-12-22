@@ -79,6 +79,9 @@ public enum RelayRegionLatency {
     }
 
     /// `GET <relay>/health`, no cookies, no cache, no redirects; 200 only.
+    /// Timed to the response head: the body is never read or kept, and the
+    /// task is cancelled as soon as the status is known, so up to
+    /// `ControlPlaneClient.maximumRegions` timings in parallel buffer nothing.
     public static func healthProbe(timeout: TimeInterval = 3) -> Probe {
         { origin in
             var request = URLRequest(url: origin.url.appendingPathComponent("health"))
@@ -88,9 +91,10 @@ public enum RelayRegionLatency {
             let session = healthSession
             let clock = ContinuousClock()
             let start = clock.now
-            guard let (_, response) = try? await session.data(for: request),
-                  (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-            return start.duration(to: clock.now)
+            guard let (bytes, response) = try? await session.bytes(for: request) else { return nil }
+            let elapsed = start.duration(to: clock.now)
+            bytes.task.cancel()
+            return (response as? HTTPURLResponse)?.statusCode == 200 ? elapsed : nil
         }
     }
 
@@ -113,12 +117,12 @@ public enum RelayRegionLatency {
 /// The request id is made when the flow starts and kept until it ends: a
 /// lost answer, a `503` (with or without `Retry-After`) and a dropped
 /// connection are all retried with the same id, so the server hands back the
-/// same group instead of making a second one. A retry never comes earlier
-/// than `Retry-After` asked, and a wait longer than `maximumAutomaticWait`
-/// is left to the person's Try Again, still with the same id. Only two
-/// things make a new
-/// id: the person confirming after `503 pending_reconciliation`, and the
-/// person choosing "create another" after `409 workspace_exists`.
+/// same group instead of making a second one. No request goes out before the
+/// last `Retry-After` has passed (`notBefore`), whether the retry is
+/// automatic or the person's Retry; a wait longer than
+/// `maximumAutomaticWait` is never taken automatically. Only two things make
+/// a new id: the person confirming after `503 pending_reconciliation`, and
+/// the person choosing "create another" after `409 workspace_exists`.
 public struct OfficialRelayBootstrapAttempt: Sendable, Equatable {
     public static let maximumAutomaticRetries = 4
     public static let maximumAutomaticWait = Duration.seconds(60)
@@ -126,6 +130,13 @@ public struct OfficialRelayBootstrapAttempt: Sendable, Equatable {
     public private(set) var requestID: UUID
     public private(set) var createNew = false
     public private(set) var automaticRetries = 0
+    /// The earliest moment the server allows the next request, from the
+    /// last `Retry-After`. It concerns the server, not the id, so a new
+    /// attempt keeps it.
+    public private(set) var notBefore: ContinuousClock.Instant?
+    /// The node the server said this request id is bound to
+    /// (`409 region_mismatch`); cleared with the id.
+    public private(set) var boundRegion: String?
 
     public enum Step: Sendable, Equatable {
         case retry(after: Duration)
@@ -141,7 +152,11 @@ public struct OfficialRelayBootstrapAttempt: Sendable, Equatable {
         self.requestID = requestID
     }
 
-    public mutating func step(after error: ControlPlaneError, jitter: Double = 1) -> Step {
+    public mutating func step(after error: ControlPlaneError, jitter: Double = 1,
+                              now: ContinuousClock.Instant = .now) -> Step {
+        if case let .unavailable(retryAfter?) = error {
+            notBefore = max(notBefore ?? now, now + retryAfter)
+        }
         switch error {
         case .unavailable, .network:
             guard automaticRetries < Self.maximumAutomaticRetries else { return .failed(error) }
@@ -153,11 +168,21 @@ public struct OfficialRelayBootstrapAttempt: Sendable, Equatable {
         case .pendingReconciliation: return .confirmNewAttempt
         case let .workspaceExists(list): return .workspaceExists(list)
         case .unauthorized: return .signIn
+        case let .regionMismatch(id):
+            boundRegion = id.isEmpty ? nil : id
+            return .failed(error)
         default: return .failed(error)
         }
     }
 
-    /// The person pressed Try Again: same id, a fresh retry budget.
+    /// How long a request sent now would still come too early.
+    public func wait(at now: ContinuousClock.Instant = .now) -> Duration {
+        guard let notBefore, notBefore > now else { return .zero }
+        return now.duration(to: notBefore)
+    }
+
+    /// The person pressed Try Again: same id, a fresh retry budget. The
+    /// server's wait still holds (`wait(at:)`).
     public mutating func resumeManually() { automaticRetries = 0 }
 
     /// A new logical operation. `createNew` asks for a separate group even
@@ -165,8 +190,57 @@ public struct OfficialRelayBootstrapAttempt: Sendable, Equatable {
     public mutating func startNewAttempt(createNew: Bool? = nil) {
         requestID = UUID()
         automaticRetries = 0
+        boundRegion = nil
         if let createNew { self.createNew = createNew }
     }
+
+    /// The region to send for `chosen`. Once the server named the node this
+    /// id is bound to and that node is not among `listed`, the region is
+    /// left out: the server then keeps the node it saved for the id
+    /// (`API-V2.md`), where naming any listed one would only be refused again.
+    public func region(for chosen: String?, listed: Set<String>) -> String? {
+        isBoundElsewhere(listed: listed) ? nil : chosen
+    }
+
+    /// The server bound this id to a node `listed` does not offer.
+    public func isBoundElsewhere(listed: Set<String>) -> Bool {
+        boundRegion.map { !listed.contains($0) } ?? false
+    }
+}
+
+/// The hosted-relay creation of one open first-Mac sheet: its attempt and
+/// the relay credential it was issued, tied to the sign-in that asked for
+/// them. Another account or another control plane never inherits either.
+public struct OfficialRelayCreation: Sendable {
+    /// Whose sign-in, at which control plane.
+    public struct Owner: Sendable, Equatable {
+        public let origin: ControlPlaneOrigin
+        public let account: String
+
+        public init(origin: ControlPlaneOrigin, session: ControlPlaneSession) {
+            self.origin = origin
+            account = session.userID.map { "id:" + $0 } ?? "handle:" + session.handle
+        }
+    }
+
+    public var attempt = OfficialRelayBootstrapAttempt()
+    /// Kept until the group exists, so a failure while publishing the roster
+    /// retries with it instead of asking for another.
+    public var issued: ControlPlaneFirstDevice?
+    public private(set) var owner: Owner?
+
+    public init() {}
+
+    /// Ties the creation to `owner`. A different sign-in or control plane
+    /// starts from nothing: a new request id, no credential.
+    public mutating func bind(to owner: Owner) {
+        guard self.owner != owner else { return }
+        self = Self()
+        self.owner = owner
+    }
+
+    /// Sign-out, a closed sheet, a created group.
+    public mutating func forget() { self = Self() }
 }
 
 public enum OfficialRelayProvisionOutcome: Sendable {
@@ -185,16 +259,24 @@ public struct OfficialRelayProvisioner: Sendable {
     public let client: ControlPlaneClient
     private let sleep: @Sendable (Duration) async throws -> Void
     private let jitter: @Sendable () -> Double
+    private let now: @Sendable () -> ContinuousClock.Instant
 
     public init(client: ControlPlaneClient, sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
-                jitter: @escaping @Sendable () -> Double = { Double.random(in: 0.8...1.2) }) {
+                jitter: @escaping @Sendable () -> Double = { Double.random(in: 0.8...1.2) },
+                now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }) {
         self.client = client
         self.sleep = sleep
         self.jitter = jitter
+        self.now = now
     }
 
+    /// Sends nothing before the attempt's `notBefore`: a Retry the person
+    /// pressed early first waits out the server's `Retry-After`
+    /// (cancellable, like every sleep here).
     public func provision(token: String, signing: String, agreement: String, region: String?,
                           attempt: inout OfficialRelayBootstrapAttempt) async throws -> OfficialRelayProvisionOutcome {
+        let early = attempt.wait(at: now())
+        if early > .zero { try await sleep(early) }
         while true {
             try Task.checkCancellation()
             let request = ControlPlaneBootstrapRequest(signing: signing, agreement: agreement, region: region,
@@ -202,7 +284,7 @@ public struct OfficialRelayProvisioner: Sendable {
             do {
                 return .provisioned(try await client.bootstrap(token: token, request: request))
             } catch let error as ControlPlaneError {
-                switch attempt.step(after: error, jitter: jitter()) {
+                switch attempt.step(after: error, jitter: jitter(), now: now()) {
                 case let .retry(delay): try await sleep(delay)
                 case .signIn: return .needsSignIn
                 case .confirmNewAttempt: return .confirmNewAttempt

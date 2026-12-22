@@ -277,6 +277,10 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         }
     }
 
+    /// A wait the relay imposed that has not passed yet: a suspension, a
+    /// rate limit or a rejection.
+    package func relayRestriction() -> SyncRelayError? { retry.restriction(at: timing.now()) }
+
     package func restore() async throws -> Context? {
         if let context { return context }
         if !(try await removeRetiredKeys()) { scheduleKeyCleanup() }

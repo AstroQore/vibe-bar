@@ -48,16 +48,25 @@ involved in joining, and syncing never uses the sign-in.
    at most 32). Vibe Bar times three `GET /health` requests to each node's
    relay in parallel, with a short timeout, and preselects the fastest; nodes
    that do not answer go last. Until the timing finishes the menu shows the
-   region names only.
-   With one node there is nothing to choose. To change the region after the
-   group exists, create a new group and pair every device again.
+   region names only. Each timing reads only the status line of the answer
+   and drops the connection; no body is kept.
+   With one node there is nothing to choose. Once the control plane has
+   issued a relay credential for this creation, the menu is locked: the
+   choice is made. To change the region after the group exists, create a new
+   group and pair every device again.
 4. **Create.** `POST /api/v2/bootstrap` sends
    `{signing, agreement, region, request_id}` — the two public keys, the
    region id and a random id for this creation — with the platform token.
    The answer `{workspace, device, token, relay_url}` is the first device's
    relay credential; the existing first-device path then publishes roster
    version 1 to that relay directly, signed with this Mac's key and the
-   recovery key.
+   recovery key. If the relay's operator has suspended the new group by then
+   (`403 workspace_suspended`), that is not an error: the credential and the
+   roster still to be published stay stored, syncing starts and keeps asking
+   with the suspension back-off, and the sheet ends on "The service has paused
+   this group". The group finishes by itself once it is resumed, without
+   another press; pressing Create Group again in the meantime waits on the
+   same back-off, and once the roster is out it simply succeeds.
 
 ## Retries and answers
 
@@ -68,18 +77,36 @@ closes, so a retry never makes a second group:
 | --- | --- |
 | No answer (connection lost, timeout) | Retries with the same id, with backoff. |
 | `503` with `Retry-After` of at most a minute | Waits at least that long, retries with the same id. |
-| `503` with a longer `Retry-After` | Stops without retrying and shows the error; **Retry** sends the same id again. |
+| `503` with a longer `Retry-After` | Stops without retrying and shows the error. **Retry** sends the same id again, but not before that time: pressed earlier, the sheet says "Trying again at …" and waits, and **Cancel** stops the wait without leaving the sheet. |
 | `503` without `Retry-After` | Retries with the same id, with backoff. After a few tries it stops and **Retry** tries again, still with the same id. |
 | `503 pending_reconciliation` | Says the server has not finished an earlier attempt. **Start a New Attempt** makes a new id. |
 | `409 workspace_exists` | Says the account already has a group and to pair from a Mac in it. **Create Another Group** sends `new: true` with a new id. |
 | `403 workspace_limit` | Says the account has its five groups. |
-| `409 region_mismatch` | Names the region the id was first used in and, when that region is in the list, selects it; **Create Group** then sends the same id there. A new id would get the same answer, so none is made. |
+| `409 region_mismatch` | Names the region the id was first used in. When that region is in the list it selects it, and **Create Group** sends the same id there. When it is not, the menu is locked and **Create Group** sends the same id without a region, which keeps the node the server saved for it. A new id would get the same answer, so none is made. |
+| `400 unknown_region` | Says the region is no longer offered and reads the region list again. |
+| `409 token_conflict` | Says something went wrong; **Retry** sends the same id, which returns the newest credential. |
 | `429` | Asks to wait a minute. |
 | `401` | Forgets the token and asks you to sign in again. |
 
+No request is ever sent before the last `Retry-After` has passed, whether the
+retry is automatic or yours; a `Retry-After` over an hour is read as an hour.
+
 A credential the control plane issued is kept in memory until the group is
 created, so a failure while publishing the roster retries with that
-credential rather than asking for a new one.
+credential rather than asking for a new one. That credential and the request
+id belong to the sign-in that asked for them: signing out, or signing in as
+another account or at another control plane, forgets both, and the next
+**Create Group** asks the control plane afresh.
+
+### Known limits
+
+- The request id lives as long as one open sheet. If the answer to a
+  **Create Another Group** request is lost and the sheet is then closed, the
+  next attempt uses a new id, and the first group stays behind as an empty
+  group the owner can delete.
+- The control plane names the relay. Vibe Bar uses the `relay_url` the
+  bootstrap answer carries, after checking that it is an `https` origin,
+  without comparing it with the region that was listed.
 
 ## Your own control plane
 
@@ -88,7 +115,8 @@ must be a bare `https` origin: no user name, password, path, query or
 fragment. Redirects are never followed. The sign-in token is stored per
 control plane, so one is never sent to another. Once a sign-in there works,
 `deviceSync.controlPlane` in `settings.json` remembers it, and the token
-kept for the control plane it replaces is deleted from the Keychain.
+kept for the control plane it replaces is revoked there (best effort) and
+then deleted from the Keychain.
 
 ## Privacy
 
@@ -100,8 +128,10 @@ recovery key. The relay stores only end-to-end encrypted records, as on
 any other relay. **Sign Out** (in the sheet, or in Settings › Device Sync)
 revokes the token on the control plane and deletes it from the Keychain;
 the group keeps syncing. It deletes the token even while syncing is paused
-or stopped, and in Privacy Mode it only deletes it, without contacting the
-control plane.
+or stopped, and in Privacy Mode — where Settings › Device Sync still shows
+the account with its **Sign Out** button — it only deletes it, without
+contacting the control plane. If the Keychain does not delete it, Vibe Bar
+stays signed in and says that something went wrong.
 
 ## When the service pauses a group
 
@@ -122,16 +152,18 @@ devices and view-only devices.
 ## Testing
 
 `OfficialRelayTests` covers PKCE (the RFC 7636 vector), callback parsing,
-control-plane address rules, answer mapping, latency ordering and every
-branch of the retry rules, and `DeviceSyncRoleTests` the roster roles and
-their device-list tags; both need no environment.
+control-plane address rules, answer mapping, latency ordering, every branch
+of the retry rules (a Retry pressed before `Retry-After` included), the
+unlisted region mismatch, a creation tied to its sign-in and a sign-out the
+Keychain refused, and `DeviceSyncRoleTests` the roster roles and their
+device-list tags; both need no environment.
 
 The others start real processes and skip unless their variables are set:
 
 | Test | Needs |
 | --- | --- |
 | `OfficialRelayIntegrationTests` | `VIBEBAR_RELAY_SOURCE`: a `vibebar-relay` checkout. Signs in, lists regions, bootstraps with a lost first answer and syncs a second device against a loopback stand-in for the control plane and the real loopback relay. |
-| `DeviceSyncSuspensionTests` | `VIBEBAR_RELAY_SOURCE`, pointing at a relay source that has the suspend route. Suspends and resumes a workspace through the relay's administration API. |
+| `DeviceSyncSuspensionTests` | `VIBEBAR_RELAY_SOURCE`, pointing at a relay source that has the suspend route. Suspends and resumes a workspace through the relay's administration API: a group in use (relaunched while suspended), and a first Mac suspended between being issued its credential and publishing its roster. |
 | `DeviceSyncProbeWriterTests` | `VIBEBAR_PROBE_SOURCE` (a `vibebar-probe` checkout with the `join` command) and `VIBEBAR_RELAY_SOURCE`; also `VIBEBAR_PROBE_PYTHON` (a Python 3.10+ interpreter with `cryptography`) unless the probe checkout has `.venv/bin/python`. |
 
 The loopback relay runs with `<VIBEBAR_RELAY_SOURCE>/.venv/bin/python`

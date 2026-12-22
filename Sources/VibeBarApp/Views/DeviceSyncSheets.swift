@@ -575,6 +575,8 @@ private struct FirstMacSheet: View {
     private struct Created: Equatable {
         let group: String
         let relay: String
+        /// The relay's operator paused the group before it was finished.
+        var paused = false
     }
 
     @Environment(\.dismiss) private var dismiss
@@ -603,7 +605,10 @@ private struct FirstMacSheet: View {
     }
 
     private var progress: String? {
-        switch presentation.operation {
+        if presentation.operation == .creatingWorkspace, let until = official.waitingUntil {
+            return L10n.Settings.DeviceSync.Official.waiting(time: AppLocale.string(until, dateStyle: .none, timeStyle: .short))
+        }
+        return switch presentation.operation {
         case .creatingWorkspace: L10n.Settings.DeviceSync.First.creating
         case .signingIn: L10n.Settings.DeviceSync.First.Official.signingIn
         case .loadingRegions: L10n.Settings.DeviceSync.First.Official.measuring
@@ -649,7 +654,7 @@ private struct FirstMacSheet: View {
             // The keys go once the relay has accepted them, whatever the
             // first sync after that did.
             if old == .creatingWorkspace, presentation.bootstrap == nil {
-                created = official.created.map { Created(group: $0.group, relay: $0.relay) } ?? creating
+                created = official.created.map { Created(group: $0.group, relay: $0.relay, paused: $0.paused) } ?? creating
                 credential = ""
             } else {
                 prepare()
@@ -681,10 +686,13 @@ private struct FirstMacSheet: View {
     @ViewBuilder
     private var content: some View {
         if let created {
+            // A group paused by the relay's operator shows that, not an
+            // error: it finishes by itself once resumed.
             SheetOutcome(
-                systemImage: "checkmark.circle", tint: .green,
-                title: L10n.Settings.DeviceSync.First.done,
-                detail: L10n.Settings.DeviceSync.First.doneDetail
+                systemImage: created.paused ? "pause.circle" : "checkmark.circle",
+                tint: created.paused ? .secondary : .green,
+                title: created.paused ? L10n.Settings.DeviceSync.Issue.Suspended.title : L10n.Settings.DeviceSync.First.done,
+                detail: created.paused ? L10n.Settings.DeviceSync.Issue.Suspended.detail : L10n.Settings.DeviceSync.First.doneDetail
             ) {
                 VStack(spacing: 8) {
                     savedRow(L10n.Settings.DeviceSync.groupID, created.group)
@@ -840,10 +848,13 @@ private struct FirstMacSheet: View {
                 .keyboardShortcut(.defaultAction)
         } else {
             Button(L10n.Common.cancel) {
-                if presentation.bootstrap == nil { dismiss() } else { isDiscarding = true }
+                // While a Retry waits for the server's time, Cancel stops
+                // the wait and keeps the sheet and its request id.
+                if isCreating, official.waitingUntil != nil { model.cancelOperation() }
+                else if presentation.bootstrap == nil { dismiss() } else { isDiscarding = true }
             }
             .keyboardShortcut(.cancelAction)
-            .disabled(isCreating)
+            .disabled(isCreating && official.waitingUntil == nil)
             switch step {
             case .key where presentation.bootstrap == nil && presentation.error != nil:
                 Button(L10n.Common.retry) { model.perform(.prepareWorkspace) }
@@ -970,7 +981,8 @@ private struct FirstMacSheet: View {
                         Text(official.measuring ? timing.region.name : timing.label).tag(timing.region.id)
                     }
                 }
-                .disabled(presentation.operation != nil)
+                // Issued or bound by the server: the choice is made.
+                .disabled(presentation.operation != nil || official.regionFixed)
                 Text(L10n.Settings.DeviceSync.First.Official.regionNote)
                     .font(.caption)
                     .foregroundStyle(.secondary)

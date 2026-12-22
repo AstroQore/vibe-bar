@@ -110,21 +110,92 @@ final class DeviceSyncSuspensionTests: XCTestCase {
         XCTAssertEqual(retained.count, 1)
         let rejected = try await first.store.metadata("rejected_until")
         XCTAssertNil(rejected)
-        let restarted = try await first.start(automaticPull: false)
+        // A relaunch while suspended: a new engine over the same store and
+        // vault, with none of the first one's memory of the suspension.
+        await first.stop()
+        let relaunched = engine("first", firstVault)
+        let restarted = try await relaunched.start(automaticPull: false)
         XCTAssertEqual(restarted, .suspended, "a launch while suspended keeps the state, not an error")
+        let restored = await relaunched.membership()
+        XCTAssertEqual(restored?.device, firstID, "membership comes back from the store")
+        let held = try await relaunched.store.pending("usage")
+        XCTAssertEqual(held.count, 1, "the held commit survived the relaunch")
 
         try await relay.setSuspended(false)
         clock.advance(.seconds(301))
-        try await first.pull()
-        let resumed = await first.snapshot.local
+        try await relaunched.pull()
+        let resumed = await relaunched.snapshot.local
         XCTAssertNotEqual(resumed, .suspended)
-        let drained = try await first.store.pending("usage")
+        let drained = try await relaunched.store.pending("usage")
         XCTAssertTrue(drained.isEmpty, "the held commit went out after the resume")
         try await waitUntil {
             let records = try await second.visibleRecords(owner: firstID, collection: "usage")
             let tokens = records.first?["events"]?.items?.first?["in"]?.number
             return await second.snapshot.local != .suspended && tokens == 9
         }
+        await relaunched.stop()
+        await second.stop()
+    }
+
+    /// The first Mac meets the suspension after the credential was issued
+    /// and before roster version 1 went out. Creating ends in the ordinary
+    /// suspended state with everything kept, and the group finishes by
+    /// itself once resumed — no second press.
+    func testFirstMacSuspendedWhileCreatingFinishesByItselfAfterResume() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let relay = try LocalDeviceSyncRelay(root: root)
+        try relay.start()
+        defer { relay.kill() }
+        let clock = ManualSyncClock()
+        let vault = DeviceSyncTestVault()
+        func engine(_ name: String, _ vault: DeviceSyncTestVault) -> DeviceSyncEngine {
+            DeviceSyncEngine(store: SyncStore(homeDirectory: root.appendingPathComponent(name).path),
+                             vault: SyncIdentityStore(backend: vault.backend), allowLoopback: true, attempts: 1,
+                             timing: clock.timing)
+        }
+        let first = engine("first", vault)
+        let draft = try await first.prepareBootstrap()
+        let credential = try await relay.provision(draft)
+        let origin = try relay.origin
+        try await relay.setSuspended(true)
+
+        let outcome = try await first.bootstrapAndStart(draft, credential: credential, origin: origin, recoverySaved: true)
+        XCTAssertEqual(outcome, .suspended)
+        let paused = await first.snapshot.local
+        XCTAssertEqual(paused, .suspended)
+        let snapshot = await first.snapshot
+        XCTAssertEqual(DeviceSyncStage(DeviceSyncPresentation(status: snapshot), privacyMode: false), .member,
+                       "Settings shows the group, paused, not the set-up card")
+        let unfinished = await first.membership()
+        XCTAssertNil(unfinished, "roster version 1 has not gone out yet")
+        let pendingRoster = try await first.store.metadata("control")
+        XCTAssertNotNil(pendingRoster, "the roster to publish is kept")
+        XCTAssertFalse(vault.accounts.isEmpty, "the keys and the relay credential are kept")
+        // Pressing again inside the back-off waits on it rather than asking
+        // the relay at once or refusing as already configured.
+        do {
+            try await first.bootstrap(draft, credential: credential, origin: origin, recoverySaved: true)
+            XCTFail("a second press went through while suspended")
+        } catch { XCTAssertEqual(error as? SyncRelayError, .workspaceSuspended) }
+
+        try await relay.setSuspended(false)
+        clock.advance(.seconds(301))
+        try await waitUntil { await first.membership() != nil }
+        try await waitUntil { await first.snapshot.local != .suspended }
+        let control = try await first.store.metadata("control")
+        XCTAssertNil(control, "the roster was published")
+        // Another press now is done, not `already_configured`.
+        try await first.bootstrap(draft, credential: credential, origin: origin, recoverySaved: true)
+        // An ordinary group from here: a second device pairs with a code.
+        let second = engine("second", DeviceSyncTestVault())
+        let code = try await first.announcePairing()
+        let check = try await second.join(code: code, name: "Other")
+        _ = try await first.approvePairing(code: code, matchingCheck: check)
+        try await second.completeJoin()
+        let joined = await second.membership()
+        XCTAssertNotNil(joined)
         await first.stop()
         await second.stop()
     }

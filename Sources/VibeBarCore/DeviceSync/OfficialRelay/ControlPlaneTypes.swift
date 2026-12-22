@@ -125,14 +125,19 @@ public struct ControlPlaneSession: Codable, Sendable, Equatable {
     /// The GitHub user name, for "Signed in as".
     public let handle: String
     public let expiresAt: Date?
+    /// The control plane's id for the account, when it sent one: what tells
+    /// two sign-ins apart (`OfficialRelayCreation.Owner`). Absent from a
+    /// session stored by an earlier build.
+    public let userID: String?
 
-    public init(token: String, handle: String, expiresAt: Date?) {
+    public init(token: String, handle: String, expiresAt: Date?, userID: String? = nil) {
         self.token = token
         self.handle = handle
         self.expiresAt = expiresAt
+        self.userID = userID
     }
 
-    private enum CodingKeys: String, CodingKey { case token, handle, expiresAt = "expires_at" }
+    private enum CodingKeys: String, CodingKey { case token, handle, expiresAt = "expires_at", userID = "user_id" }
 }
 
 /// One relay node the control plane offers.
@@ -208,4 +213,7 @@ public enum ControlPlaneError: Error, Sendable, Equatable {
     case httpStatus(Int)
     /// The control plane offers no region to create a group in.
     case noRegions
+    /// The credential vault did not delete the platform token: it is still
+    /// on this Mac, so it is still shown as signed in.
+    case keychain
 }

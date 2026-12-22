@@ -20,6 +20,12 @@ public struct DeviceSyncOfficialState: Sendable, Equatable {
     public var failure: ControlPlaneError?
     /// The group made on the hosted relay, for the sheet's last step.
     public var created: DeviceSyncCreatedGroup?
+    /// The region can no longer change for this creation: a relay
+    /// credential was issued, or the server bound the request id to a node
+    /// the list does not offer.
+    public var regionFixed = false
+    /// A Retry pressed before the server's `Retry-After` waits until then.
+    public var waitingUntil: Date?
 
     public init(account: String? = nil) { self.account = account }
 
@@ -35,7 +41,9 @@ public struct DeviceSyncOfficialState: Sendable, Equatable {
     public var offersRetry: Bool {
         guard !regions.isEmpty else { return false }
         switch failure {
-        case .unavailable, .network: return true
+        // `409 token_conflict`: two issuances crossed; the same id again
+        // gets the newest credential.
+        case .unavailable, .network, .tokenConflict: return true
         default: return false
         }
     }
@@ -44,10 +52,14 @@ public struct DeviceSyncOfficialState: Sendable, Equatable {
 public struct DeviceSyncCreatedGroup: Sendable, Equatable {
     public let group: String
     public let relay: String
+    /// The relay's operator paused the group before it was finished; it
+    /// finishes by itself once resumed.
+    public let paused: Bool
 
-    public init(group: String, relay: String) {
+    public init(group: String, relay: String, paused: Bool = false) {
         self.group = group
         self.relay = relay
+        self.paused = paused
     }
 }
 
@@ -68,8 +80,13 @@ public extension ControlPlaneError {
         case .pendingReconciliation: L10n.Settings.DeviceSync.Official.Error.pending
         case .workspaceLimit: L10n.Settings.DeviceSync.Official.Error.limit
         case let .regionMismatch(id):
-            L10n.Settings.DeviceSync.Official.Error.regionMismatch(
-                region: regions.first { $0.region.id == id }?.region.name ?? id)
+            if let name = regions.first(where: { $0.region.id == id })?.region.name {
+                L10n.Settings.DeviceSync.Official.Error.regionMismatch(region: name)
+            } else {
+                // Not offered: Create Group sends the id without a region,
+                // which keeps the node the server saved for it.
+                L10n.Settings.DeviceSync.Official.Error.regionMismatchUnlisted(region: id)
+            }
         case .unknownRegion: L10n.Settings.DeviceSync.Official.Error.unknownRegion
         case .rateLimited: L10n.Settings.DeviceSync.Official.Error.rateLimited
         case .unauthorized, .invalidGrant: L10n.Settings.DeviceSync.Official.Error.signedOut
@@ -79,7 +96,7 @@ public extension ControlPlaneError {
         case .invalidAddress: L10n.Settings.DeviceSync.First.Official.controlAddressInvalid
         case .unavailable, .network, .invalidResponse, .httpStatus, .notFound:
             L10n.Settings.DeviceSync.Official.Error.unavailable
-        case .tokenConflict, .forbidden, .invalidRequest: L10n.Settings.DeviceSync.Error.unexpected
+        case .tokenConflict, .forbidden, .invalidRequest, .keychain: L10n.Settings.DeviceSync.Error.unexpected
         case .signInCancelled: ""
         }
     }

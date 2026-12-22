@@ -101,7 +101,11 @@ struct DeviceSyncSettingsSection: View {
     private var content: some View {
         VStack(alignment: .leading, spacing: density.interSectionSpacing) {
             switch DeviceSyncStage(presentation, privacyMode: settingsStore.settings.costData.privacyModeEnabled) {
-            case .paused: pausedCard
+            case .paused:
+                pausedCard
+                // Signing out stays possible in Privacy Mode; it only
+                // deletes the token here.
+                if let account = presentation.official.account { officialAccountCard(account) }
             case .notSetUp: introCard
             case .joining: joiningCard
             case .recovering: recoveringCard
@@ -148,6 +152,17 @@ struct DeviceSyncSettingsSection: View {
     /// The sign-in kept for creating groups on the hosted relay. Syncing
     /// never uses it, so signing out changes nothing about the group.
     private func officialAccountRow(_ account: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            officialAccountLine(account)
+            // The vault kept the token: still signed in, and saying so.
+            if sheet == nil, presentation.official.failure == .keychain {
+                DeviceSyncNotice(systemImage: "exclamationmark.triangle.fill", tint: .orange,
+                                 title: L10n.Settings.DeviceSync.Error.unexpected)
+            }
+        }
+    }
+
+    private func officialAccountLine(_ account: String) -> some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(L10n.Settings.DeviceSync.Official.account(account: account))

@@ -19,6 +19,14 @@ public struct SyncPairingRequest: Sendable, Equatable {
     }
 }
 
+/// How `DeviceSyncEngine.bootstrapAndStart` left the new group.
+public enum SyncBootstrapOutcome: Sendable, Equatable {
+    case created
+    /// The relay's operator paused the group; it finishes and syncs by
+    /// itself once resumed.
+    case suspended
+}
+
 public struct SyncRecoverySession: Sendable {
     public let activeDevices: [String: SyncDeviceKind]
     package let recovery: SyncRecoveryKey
@@ -55,16 +63,27 @@ extension DeviceSyncEngine {
         }
     }
 
+    /// Creates the group with roster version 1, or resumes that for the
+    /// same credential. Pressing it again is safe: a roster still to be
+    /// published waits out the relay's back-off (a suspension included)
+    /// instead of asking at once, and one already published means the group
+    /// exists, which is success rather than `already_configured`.
     public func bootstrap(_ draft: SyncBootstrapDraft, credential: SyncFirstDeviceCredential, origin: SyncRelayOrigin,
                           recoverySaved: Bool, collections: Set<String> = ["device", "usage"]) async throws {
         try await exclusive {
             try syncRequire(recoverySaved, "recovery_not_confirmed")
             if let current = try await restore() {
-                try syncRequire(current.configuration.phase == .bootstrap && current.workspace == credential.workspace &&
-                    current.device == credential.device && current.configuration.origin == origin, "already_configured")
-                try await finishBootstrap(current)
-                try await catchUp()
-                return
+                try syncRequire(current.workspace == credential.workspace && current.device == credential.device &&
+                    current.configuration.origin == origin, "already_configured")
+                switch current.configuration.phase {
+                case .member: return
+                case .bootstrap:
+                    if let restriction = relayRestriction() { throw restriction }
+                    try await finishBootstrap(current)
+                    try await catchUp()
+                    return
+                case .joining, .recovering: throw SyncProtocolError("already_configured")
+                }
             }
             try syncRequire(collections.contains("device") && collections.count <= 64, "invalid_genesis")
             for name in collections { _ = try SyncJSON.string(name).collection() }
@@ -84,6 +103,25 @@ extension DeviceSyncEngine {
             try await finishBootstrap(current)
             try await catchUp()
         }
+    }
+
+    /// `bootstrap`, then syncing starts. A relay whose operator suspended
+    /// the group meanwhile is not a failure: the credential and the roster
+    /// still to be published stay stored, the running loop keeps asking with
+    /// the suspension back-off, and the group finishes by itself once it is
+    /// resumed. Any other failure is thrown as `bootstrap` throws it.
+    public func bootstrapAndStart(_ draft: SyncBootstrapDraft, credential: SyncFirstDeviceCredential,
+                                  origin: SyncRelayOrigin, recoverySaved: Bool,
+                                  collections: Set<String> = ["device", "usage"]) async throws -> SyncBootstrapOutcome {
+        var suspended = false
+        do {
+            try await bootstrap(draft, credential: credential, origin: origin, recoverySaved: recoverySaved,
+                                collections: collections)
+        } catch SyncRelayError.workspaceSuspended {
+            suspended = true
+        }
+        let state = try await start()
+        return suspended || state == .suspended ? .suspended : .created
     }
 
     package func finishBootstrap(_ current: Context) async throws {

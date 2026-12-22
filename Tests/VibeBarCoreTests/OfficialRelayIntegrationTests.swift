@@ -283,7 +283,7 @@ final class OfficialRelayIntegrationTests: XCTestCase {
 
         // A replay of the same id after genesis is the server's to refuse;
         // signing out forgets the token here and on the control plane.
-        await account.signOut()
+        try await account.signOut()
         XCTAssertNil(try account.session())
         var stale = OfficialRelayBootstrapAttempt()
         let afterSignOut = try await OfficialRelayProvisioner(client: client, sleep: { _ in }).provision(

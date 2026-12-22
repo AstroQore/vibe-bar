@@ -76,7 +76,9 @@ public struct ControlPlaneClient: Sendable {
         let handle = (user["handle"] as? String) ?? (user["displayName"] as? String) ?? ""
         let expires = (value["expires_at"] as? String).flatMap { try? Date($0, strategy: .iso8601) }
             ?? (value["expires_at"] as? String).flatMap(Self.fractionalDate)
-        return ControlPlaneSession(token: token, handle: String(handle.prefix(64)), expiresAt: expires)
+        let id = (user["id"] as? String) ?? (user["id"] as? NSNumber).map(\.stringValue)
+        return ControlPlaneSession(token: token, handle: String(handle.prefix(64)), expiresAt: expires,
+                                   userID: id.flatMap { $0.isEmpty ? nil : String($0.prefix(64)) })
     }
 
     /// Revokes the token on the server. A missing or unknown token is not an
@@ -172,13 +174,17 @@ public struct ControlPlaneClient: Sendable {
         }
     }
 
-    /// `Retry-After` as delay seconds or an HTTP date, capped at five
-    /// minutes. Anything longer than a minute is not retried automatically
-    /// (`OfficialRelayBootstrapAttempt`), so the cap never shortens a wait.
+    /// The longest `Retry-After` honoured: a longer one is read as an hour.
+    /// Anything over a minute is never retried automatically, and a Retry
+    /// the person presses waits for it (`OfficialRelayBootstrapAttempt`).
+    static let maximumRetryAfter: Int64 = 3600
+
+    /// `Retry-After` as delay seconds or an HTTP date, capped at
+    /// `maximumRetryAfter`.
     static func retryDelay(_ header: String?, now: Date = Date()) -> Duration? {
         guard let text = header?.trimmingCharacters(in: .whitespaces), !text.isEmpty else { return nil }
         if let seconds = Int64(text) {
-            return seconds >= 0 ? .seconds(min(seconds, 300)) : nil
+            return seconds >= 0 ? .seconds(min(seconds, maximumRetryAfter)) : nil
         }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -186,7 +192,7 @@ public struct ControlPlaneClient: Sendable {
         formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
         guard let date = formatter.date(from: text) else { return nil }
         let seconds = max(0, date.timeIntervalSince(now).rounded(.up))
-        return .seconds(Int64(min(seconds, 300)))
+        return .seconds(Int64(min(seconds, Double(maximumRetryAfter))))
     }
 
     private static func json(_ fields: [String: Any]) throws -> Data {
@@ -288,13 +294,16 @@ public struct ControlPlaneAccount: Sendable {
     }
 
     /// Revokes the token on the server when it can and `revoke` allows, and
-    /// forgets it here whatever the server said. Callers on the main actor
-    /// run it detached: the vault read and delete are Keychain calls.
-    public func signOut(revoke: Bool = true) async {
+    /// deletes it here whatever the server said. Throws `.keychain` when the
+    /// vault kept it: then this Mac is still signed in and must say so.
+    /// Callers on the main actor run it detached: the vault read and delete
+    /// are Keychain calls.
+    public func signOut(revoke: Bool = true) async throws {
         if revoke, let session = try? store.read(client.origin) {
             try? await client.logout(token: session.token)
         }
-        try? store.delete(client.origin)
+        do { try store.delete(client.origin) }
+        catch { throw ControlPlaneError.keychain }
     }
 
     /// The server no longer accepts the token (401).
