@@ -34,14 +34,26 @@ public actor SyncViewer {
         return result
     }
 
+    /// Read with the Mac's bounds: two rows are enough to know a device
+    /// holding more than its one quota record is ignored.
     public func quota() async throws -> [SyncViewQuotaAccount] {
-        SyncViewerPayloads.quota(try await records(SyncCollection.quota), now: wallSeconds())
+        var records: [String: [SyncJSON]] = [:]
+        for device in await engine.devices() where !device.isLocal && device.state != .revoked {
+            try Task.checkCancellation()
+            guard let rows = try await engine.visibleRecords(owner: device.id, collection: SyncCollection.quota, limit: 2,
+                                                             maximumPayloadBytes: SyncCollection.quotaPayloadLimit)
+            else { return [] }
+            records[device.id] = rows
+        }
+        return SyncViewerPayloads.quota(records, now: wallSeconds())
     }
 
     /// Every other device's `quota-forecast` lanes, read with the Mac's
     /// count and size caps. Cached until the collection's verified revision
-    /// or the set of devices changes.
+    /// or the set of devices changes. Empty, and the cache left alone, while
+    /// the host has turned the engine off.
     public func quotaForecastLanes() async throws -> SyncViewQuotaForecastLanes {
+        guard !(await engine.isDisabled()) else { return .empty }
         let revision = await engine.collectionRevision(SyncQuotaForecast.collection)
         let devices = await engine.devices().filter { !$0.isLocal && $0.state != .revoked }.map(\.id).sorted()
         if let cached = forecastLanes, cached.revision == revision, cached.devices == devices { return cached.lanes }
@@ -49,9 +61,11 @@ public actor SyncViewer {
         for device in devices {
             try Task.checkCancellation()
             // One row over the cap is enough to know the device is ignored.
-            records[device] = try await engine.store.visible(owner: device, collection: SyncQuotaForecast.collection,
+            guard let rows = try await engine.visibleRecords(owner: device, collection: SyncQuotaForecast.collection,
                                                              limit: SyncQuotaForecast.maximumLanes + 1,
                                                              maximumPayloadBytes: SyncQuotaForecast.maximumBytes)
+            else { return .empty }
+            records[device] = rows
         }
         let lanes = SyncViewerPayloads.quotaForecastLanes(records, now: wallSeconds())
         forecastLanes = (revision, devices, lanes)

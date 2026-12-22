@@ -210,19 +210,22 @@ public enum SyncViewerPayloads {
 
     // MARK: quota
 
-    /// Newest observation per provider and account; the lower device id breaks ties.
+    /// Newest observation per provider and account; the lower device id
+    /// breaks ties. As on a Mac, a device contributes only while it holds
+    /// exactly one quota record, and an observation dated after `now` (a
+    /// device whose clock runs ahead) never wins.
     public static func quota(_ records: [String: [SyncJSON]], now: Int64) -> [SyncViewQuotaAccount] {
         var selected: [String: SyncViewQuotaAccount] = [:]
+        let wall = Date(timeIntervalSince1970: Double(now))
         for (device, payloads) in records.sorted(by: { $0.key < $1.key }) {
-            for payload in payloads {
-                guard payload["kind"] == .string("quota_snapshot"), payload["schema"] == .int(1),
-                      let published = payload["published_at"]?.number, (1...max(1, now + 300)).contains(published),
-                      let accounts = payload["accounts"]?.items, accounts.count <= 256 else { continue }
-                for wire in accounts {
-                    guard let account = quotaAccount(wire, device: device, now: now) else { continue }
-                    if let current = selected[account.id], current.fetchedAt >= account.fetchedAt { continue }
-                    selected[account.id] = account
-                }
+            guard payloads.count == 1, let payload = payloads.first,
+                  payload["kind"] == .string("quota_snapshot"), payload["schema"] == .int(1),
+                  let published = payload["published_at"]?.number, (1...max(1, now + 300)).contains(published),
+                  let accounts = payload["accounts"]?.items, accounts.count <= 256 else { continue }
+            for wire in accounts {
+                guard let account = quotaAccount(wire, device: device, now: now), account.fetchedAt <= wall else { continue }
+                if let current = selected[account.id], current.fetchedAt >= account.fetchedAt { continue }
+                selected[account.id] = account
             }
         }
         return selected.values.sorted { $0.id < $1.id }

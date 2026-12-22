@@ -83,4 +83,3 @@ public struct CostHistory: Sendable, Equatable {
         self.updatedAt = updatedAt
     }
 }
-

@@ -909,7 +909,10 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         defer { relay.kill() }
         let first = engine(root, "first", vault: DeviceSyncTestVault())
         let second = engine(root, "second", vault: DeviceSyncTestVault())
-        let phone = engine(root, "phone", vault: DeviceSyncTestVault())
+        let switchedOff = ViewerSwitch()
+        let phone = DeviceSyncEngine(store: SyncStore(homeDirectory: root.appendingPathComponent("phone").path),
+                                     vault: SyncIdentityStore(backend: DeviceSyncTestVault().backend),
+                                     allowLoopback: true, attempts: 1, disabled: { switchedOff.isOn })
         let draft = try await first.prepareBootstrap()
         let credential = try await relay.provision(draft)
         try await first.bootstrap(draft, credential: credential, origin: relay.origin, recoverySaved: true)
@@ -979,6 +982,19 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         XCTAssertEqual(shown.evidence.cycles.count, 2)
         let lanes = try await viewer.quotaForecastLanes()
         XCTAssertEqual(lanes.laneCount, 1)
+
+        // The host's switch turns this read off like every other viewer
+        // read, without serving or replacing the cached lanes.
+        switchedOff.set(true)
+        let off = try await viewer.quotaForecastLanes()
+        XCTAssertEqual(off, .empty)
+        let offQuota = try await viewer.quota()
+        XCTAssertEqual(offQuota, [])
+        let offForecast = try await viewer.quotaForecast(account: account, bucket: try XCTUnwrap(account.buckets.first))
+        XCTAssertEqual(offForecast.evidence.observations.count, 0)
+        switchedOff.set(false)
+        let on = try await viewer.quotaForecastLanes()
+        XCTAssertEqual(on, lanes)
         await first.stop()
         await second.stop()
         await phone.stop()
@@ -1964,4 +1980,12 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         XCTAssertEqual(unavailableState.local, .keysUnavailable)
         await unavailable.stop()
     }
+}
+
+/// The host's "disabled" switch a test flips while the engine runs.
+private final class ViewerSwitch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var on = false
+    var isOn: Bool { lock.lock(); defer { lock.unlock() }; return on }
+    func set(_ value: Bool) { lock.lock(); on = value; lock.unlock() }
 }

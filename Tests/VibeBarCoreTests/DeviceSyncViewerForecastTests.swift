@@ -116,6 +116,72 @@ final class DeviceSyncViewerForecastTests: XCTestCase {
         let account = SyncViewQuotaAccount(tool: .codex, account: SyncCrypto.b64(Data(repeating: 3, count: 32)),
                                            plan: nil, fetchedAt: now, buckets: [bucket], device: mac)
         XCTAssertNil(SyncViewerPayloads.quotaForecast(account: account, bucket: bucket, lanes: .empty, now: now).forecast)
+
+        // A caller-supplied percentage goes through QuotaBucket's sanitising.
+        let nan = SyncViewQuotaBucket(id: "weekly", title: "Weekly", shortLabel: "Weekly", usedPercent: .nan,
+                                      resetAt: reset, windowSeconds: week)
+        XCTAssertEqual(nan.quotaBucket.usedPercent, 0)
+        XCTAssertTrue(nan.quotaBucket.hasPercentage)
+        let over = SyncViewQuotaBucket(id: "weekly", title: "Weekly", shortLabel: "Weekly", usedPercent: 250)
+        XCTAssertEqual(over.quotaBucket.usedPercent, 100)
+    }
+
+    /// A device whose clock runs ahead cannot hide another device's valid
+    /// reading: like a Mac, the viewer never selects a snapshot dated after
+    /// its own clock, and the reading it does select gets the Mac's forecast.
+    func testReadingFromAClockAheadDeviceNeverWins() throws {
+        let ahead = try published(local("ahead", used: 60, lag: 30, offsets: [-4, -2, 0], slope: 1, cyclesAgo: [1]),
+                                  device: mac)
+        let behind = try published(local("behind", used: 54, lag: -20, offsets: [-9, -7, -5, -3, -1], slope: 2,
+                                         cyclesAgo: [1, 3]), device: server)
+        // The Mac's own selection drops the ahead entry (`fetchedAt <= time`).
+        let macEntries = try XCTUnwrap(SyncQuota.Record(ahead.quota, now: time)?.entries)
+        XCTAssertTrue(macEntries.allSatisfy { $0.fetchedAt > time })
+
+        let accounts = SyncViewerPayloads.quota([mac: [ahead.quota], server: [behind.quota]], now: time)
+        let account = try XCTUnwrap(accounts.first)
+        XCTAssertEqual(accounts.count, 1)
+        XCTAssertEqual(account.device, server, "the reading dated after the viewer's clock does not win")
+        XCTAssertEqual(account.fetchedAt, now.addingTimeInterval(-20))
+        let bucket = try XCTUnwrap(account.buckets.first)
+        let lanes = SyncViewerPayloads.quotaForecastLanes([mac: [ahead.lane], server: [behind.lane]], now: time)
+        let viewer = SyncViewerPayloads.quotaForecast(account: account, bucket: bucket, lanes: lanes, now: now)
+        let expected = try XCTUnwrap(try macForecast(quota: behind.quota, lanes: [ahead.lane, behind.lane], wall: now))
+        XCTAssertEqual(viewer.forecast, expected)
+
+        // Alone, the ahead reading shows nothing until the viewer's clock reaches it.
+        XCTAssertEqual(SyncViewerPayloads.quota([mac: [ahead.quota]], now: time), [])
+        XCTAssertEqual(SyncViewerPayloads.quota([mac: [ahead.quota]], now: time + 30).first?.device, mac)
+    }
+
+    /// A Mac accepts a device only while it holds exactly one quota record.
+    func testDeviceWithMoreThanOneQuotaRecordContributesNothing() throws {
+        let first = try published(local("first", used: 55, lag: -20, offsets: [-2, 0], slope: 1, cyclesAgo: []),
+                                  device: mac)
+        let other = try published(local("other", used: 40, lag: -60, offsets: [-2, 0], slope: 1, cyclesAgo: []),
+                                  device: server)
+        XCTAssertEqual(SyncViewerPayloads.quota([mac: [first.quota, first.quota]], now: time), [])
+        let accounts = SyncViewerPayloads.quota([mac: [first.quota, other.quota], server: [other.quota]], now: time)
+        XCTAssertEqual(accounts.map(\.device), [server])
+        XCTAssertEqual(accounts.first?.fetchedAt, now.addingTimeInterval(-60))
+    }
+
+    /// Extreme wall times are held to the wire's range instead of trapping.
+    func testExtremeWallTimesDoNotTrap() throws {
+        let valid = try published(local("first", used: 55, lag: -20, offsets: [-4, -2, 0], slope: 1, cyclesAgo: [1]),
+                                  device: mac).lane
+        let account = try XCTUnwrap(valid["account"]?.text)
+        for extreme in [Int64.max, Int64.min] {
+            let lanes = SyncViewerPayloads.quotaForecastLanes([mac: [valid]], now: extreme)
+            _ = lanes.evidence(tool: .codex, account: account, bucketID: "weekly", now: extreme)
+            let decoded = SyncViewerPayloads.quotaForecastLanes([mac: [valid]], now: time)
+            _ = decoded.evidence(tool: .codex, account: account, bucketID: "weekly", now: extreme)
+        }
+        // Both ends behave as the wire's first and last instant.
+        XCTAssertEqual(SyncViewerPayloads.quotaForecastLanes([mac: [valid]], now: .max),
+                       SyncViewerPayloads.quotaForecastLanes([mac: [valid]], now: 32_503_680_000))
+        XCTAssertEqual(SyncViewerPayloads.quotaForecastLanes([mac: [valid]], now: .min),
+                       SyncViewerPayloads.quotaForecastLanes([mac: [valid]], now: 1))
     }
 
     func testMalformedAndOversizedLanesAreRejected() throws {

@@ -25,6 +25,7 @@ public struct SyncViewQuotaForecastLanes: Sendable, Equatable {
     /// `now` is the viewer's wall time in Unix seconds; samples and
     /// completions after it, or older than the retention horizon, are left out.
     public func evidence(tool: ToolType, account: String, bucketID: String, now: Int64) -> DeviceSyncQuotaEvidence {
+        let now = SyncViewerPayloads.clampedSeconds(now)
         let id = SyncQuotaForecast.laneID(tool: tool, account: account, bucket: bucketID)
         let lanes = byDevice.keys.sorted().compactMap { byDevice[$0]?[id] }
         return SyncQuotaForecast.Lane.merged(lanes, accountID: account, now: now)
@@ -66,15 +67,19 @@ public extension SyncViewQuotaBucket {
     /// A bucket without a percentage gets an incomplete quantity, so it
     /// reports no percentage and no forecast.
     var quotaBucket: QuotaBucket {
-        var bucket = QuotaBucket(id: id, title: title, shortLabel: shortLabel, usedPercent: 0, groupTitle: groupTitle)
-        bucket.usedPercent = usedPercent ?? 0
-        bucket.resetAt = resetAt
-        bucket.rawWindowSeconds = windowSeconds
-        bucket.notStarted = notStarted
-        bucket.hasRollingReset = hasRollingReset
+        // The initialiser clamps a non-finite or out-of-range percentage.
+        var bucket = QuotaBucket(id: id, title: title, shortLabel: shortLabel, usedPercent: usedPercent ?? 0,
+                                 resetAt: resetAt, rawWindowSeconds: windowSeconds, groupTitle: groupTitle,
+                                 hasRollingReset: hasRollingReset, notStarted: notStarted)
         if usedPercent == nil { bucket.quantity = QuotaQuantity(coverageComplete: false) }
         return bucket
     }
+}
+
+extension SyncViewerPayloads {
+    /// A caller's wall time held to the instants the wire can carry, so the
+    /// window arithmetic below never overflows.
+    static func clampedSeconds(_ now: Int64) -> Int64 { min(max(now, 1), lastSecond) }
 }
 
 public extension SyncViewerPayloads {
@@ -82,6 +87,7 @@ public extension SyncViewerPayloads {
     /// `records` maps a device id to that device's visible payloads, as
     /// `SyncViewer` reads them; `now` is the viewer's wall time.
     static func quotaForecastLanes(_ records: [String: [SyncJSON]], now: Int64) -> SyncViewQuotaForecastLanes {
+        let now = clampedSeconds(now)
         var byDevice: [String: [String: SyncQuotaForecast.Lane]] = [:]
         for (device, rows) in records {
             var lanes: [String: SyncQuotaForecast.Lane] = [:]

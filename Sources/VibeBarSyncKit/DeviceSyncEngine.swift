@@ -808,6 +808,19 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         return try await store.visible(owner: owner, collection: collection, containing: containing)
     }
 
+    /// Whether the host's switch has turned every read and write off.
+    package func isDisabled() -> Bool { disabled() }
+
+    /// A read capped in count and payload size, behind the same switch as
+    /// `visibleRecords`: nil, not an empty list, when the host turned it off,
+    /// so a caller can tell "nothing published" from "not reading".
+    package func visibleRecords(owner: String, collection: String, limit: Int,
+                                maximumPayloadBytes: Int) async throws -> [SyncJSON]? {
+        guard !disabled() else { return nil }
+        return try await store.visible(owner: owner, collection: collection, limit: limit,
+                                       maximumPayloadBytes: maximumPayloadBytes)
+    }
+
     /// This device's id and whether its roster entry is read-only, once it is a member.
     public func membership() -> (device: String, isViewer: Bool)? {
         guard let current = context, current.configuration.phase == .member,
