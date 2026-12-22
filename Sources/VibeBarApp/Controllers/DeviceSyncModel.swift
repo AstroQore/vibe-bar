@@ -546,7 +546,9 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                 // delete it here.
                 let replaced = officialAccount(previous)
                 let revoke = !privacyMode
-                await Task.detached { try? await replaced.signOut(revoke: revoke) }.value
+                // Not awaited: an unreachable old control plane must not hold up
+                // the regions of the new one.
+                Task.detached { try? await replaced.signOut(revoke: revoke) }
             }
             try await loadRegions(account.client)
         case .officialSignOut:
@@ -653,7 +655,13 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             if early > .zero {
                 presentation.official.waitingUntil = Date().addingTimeInterval(early / .seconds(1))
             }
-            defer { presentation.official.waitingUntil = nil }
+            // The line about waiting goes when the wait does, not when the
+            // request that follows it returns.
+            let waitShown = Task { [weak self] in
+                guard early > .zero, (try? await Task.sleep(for: early)) != nil else { return }
+                self?.presentation.official.waitingUntil = nil
+            }
+            defer { waitShown.cancel(); presentation.official.waitingUntil = nil }
             let outcome: OfficialRelayProvisionOutcome
             do {
                 outcome = try await OfficialRelayProvisioner(client: account.client).provision(
