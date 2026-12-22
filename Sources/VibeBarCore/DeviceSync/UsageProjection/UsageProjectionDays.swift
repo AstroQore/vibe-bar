@@ -56,7 +56,7 @@ extension UsageProjectionContext {
         }
         let encoded = rows.map { (try? $0.encoded()) ?? Data() }.sorted { $0.lexicographicallyPrecedes($1) }
         let list = SyncJSON.array(encoded.compactMap { try? SyncJSON.parse($0) })
-        return (try? SyncCrypto.hash("vibebar/v2/summary-fingerprint", list)).map(SyncCrypto.b64) ?? ""
+        return (try? SyncCrypto.hash("vibebar/v2/summary-fingerprint", .object(["rows": list]))).map(SyncCrypto.b64) ?? ""
     }
 
     func rawRows(_ device: String) -> [TableRow] {

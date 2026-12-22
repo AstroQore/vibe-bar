@@ -817,7 +817,7 @@ private final class Pass {
         }
         items.sort { $0.lexicographicallyPrecedes($1) }
         let list = SyncJSON.array(items.compactMap { try? SyncJSON.parse($0) })
-        return (try? SyncCrypto.hash("vibebar/v2/summary-fingerprint", list)).map(SyncCrypto.b64) ?? ""
+        return (try? SyncCrypto.hash("vibebar/v2/summary-fingerprint", .object(["rows": list]))).map(SyncCrypto.b64) ?? ""
     }
 
     var countedFacts: [(subject: String, fact: In.LegacyFact, tool: ToolType, day: String)] = []
