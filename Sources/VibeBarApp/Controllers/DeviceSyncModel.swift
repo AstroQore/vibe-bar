@@ -292,8 +292,9 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     func perform(_ action: DeviceSyncAction) {
         // A demo shows the states it was given; it starts nothing.
         guard !DemoMode.isEnabled else { return }
-        // Signing out needs no engine and is never refused: the token is
-        // always forgotten here, even when syncing is paused or stopped.
+        // Signing out needs no engine: the token is forgotten here even
+        // when syncing is paused or stopped. It waits its turn only behind
+        // an operation already running, when its buttons are disabled.
         if case let .officialSignOut(controlPlane) = action { signOutOfficial(controlPlane); return }
         guard let engine, !privacyMode, !stopped else { presentation.error = .disabled; return }
         guard operationTask == nil, !isLeaving else { return }

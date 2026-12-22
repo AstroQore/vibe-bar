@@ -94,7 +94,7 @@ ignored. The full reasoning and grep recipes live in `AGENTS.md`.
    `~/.vibebar/agent_library/` first, never through a link, and changing
    or removing only what its ownership receipts say it wrote — a hook
    only through a plan the user confirmed (`applyHookPlan`);
-   the E-ink displays feature, one of the three paths that send *off*
+   the E-ink displays feature, one of the three paths that write *off*
    this Mac — `EInkSyncService` through `DotDeviceClient` and nothing
    else reaches a panel, the API key stays in the vault behind
    `EInkCredentialStore`, and the only new file is

@@ -103,7 +103,7 @@ public enum RelayRegionLatency {
         config.urlCache = nil
         config.urlCredentialStorage = nil
         config.timeoutIntervalForRequest = 10
-        config.timeoutIntervalForResource = 10
+        config.timeoutIntervalForResource = 3
         return URLSession(configuration: config, delegate: RemoteNoRedirectDelegate(), delegateQueue: nil)
     }()
 }
