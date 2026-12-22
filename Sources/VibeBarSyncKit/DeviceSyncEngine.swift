@@ -330,7 +330,10 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     /// the device list and its states computed from verified, visible
     /// records — the reads `devices()` and `SyncViewer` serve — exactly as
     /// `start()` does when its first network request cannot connect. Device
-    /// states read `.unknown` until a synchronization observes them.
+    /// states read `.unknown` until a synchronization observes them, and
+    /// nothing read here counts as an observation: the first synchronization
+    /// after it sets the freshness baseline, exactly as after a plain
+    /// `start()`.
     ///
     /// Safe to call before or after `start()`: once the device list is known
     /// it is left alone. A device still joining, or one with no stored
@@ -344,7 +347,13 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 return .notConfigured
             }
             guard current.configuration.phase == .member, current.pin?.latest != nil else { return snapshot.local }
-            if snapshot.details.isEmpty { _ = try await refreshStates(current, revision: pollRevision) }
+            // The heads read here are not observations: the first real
+            // synchronization sets the freshness baseline, as after `start()`
+            // alone, so a backlog published while this device was offline
+            // never reads as current merely because the disk was read first.
+            if snapshot.details.isEmpty {
+                _ = try await refreshStates(current, revision: pollRevision, observing: false)
+            }
             return snapshot.local
         }
     }
@@ -771,9 +780,14 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         publish(local, devices: states)
     }
 
-    private func refreshStates(_ current: Context, revision: UInt64) async throws -> Bool {
+    /// - Parameter observing: false computes the states from disk without
+    ///   recording anything about them: no head is remembered and no
+    ///   freshness baseline is set, so the next synchronization classifies
+    ///   every device exactly as if this call had not happened. Nothing is
+    ///   counted as fresh in this mode.
+    private func refreshStates(_ current: Context, revision: UInt64, observing: Bool = true) async throws -> Bool {
         guard revision == pollRevision, !sleeping else { return false }
-        let baseline = awakeSince == nil
+        let baseline = awakeSince == nil || !observing
         var nextObserved = observed
         let latest = current.pin!.latest!
         let streamStates = try await store.streamStates()
@@ -826,8 +840,10 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 timeZone: payload?["time_zone"]?.text, usageHead: usageHead))
         }
         guard revision == pollRevision, !sleeping else { return false }
-        observed = nextObserved
-        if baseline { awakeSince = now }
+        if observing {
+            observed = nextObserved
+            if baseline { awakeSince = now }
+        }
         let ownState = states[current.device] ?? .unknown
         let local = stoppedWriting && ownState != .revoked ? SyncDeviceState.identityInUse : ownState
         publish(local, devices: states, details: details)
@@ -862,6 +878,21 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         return try await store.visiblePage(owner: owner, collection: collection, kinds: kinds,
                                            maximumPayloadBytes: maximumPayloadBytes, after: after, limit: limit,
                                            containing: containing)
+    }
+
+    /// What a reader compares before and after a paged scan of a collection:
+    /// the verified revision and every owner's visible head.
+    package struct VisibleMark: Sendable, Equatable {
+        package let revision: UInt64
+        package let heads: [String: Data]
+    }
+
+    /// The collection's `VisibleMark`, behind the same switch: nil when the
+    /// host turned the engine off.
+    package func visibleMark(_ collection: String) async throws -> VisibleMark? {
+        guard !disabled() else { return nil }
+        let revision = collectionRevision(collection)
+        return VisibleMark(revision: revision, heads: try await store.visibleHeads(collection: collection))
     }
 
     /// This device's id and whether its roster entry is read-only, once it is a member.

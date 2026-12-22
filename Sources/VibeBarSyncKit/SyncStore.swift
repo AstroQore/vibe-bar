@@ -632,6 +632,19 @@ public actor SyncStore {
 
     /// Where a paged read of visible records resumes: the last row's primary
     /// key within the owner's collection.
+    /// Each owner's visible head of a collection, as stored: it changes in
+    /// the same transaction as the owner's visible records, so two equal
+    /// reads bracket a scan that saw one version of them.
+    package func visibleHeads(collection: String) throws -> [String: Data] {
+        let rows = try db().all("""
+            SELECT owner,visible FROM streams WHERE collection=? AND visible IS NOT NULL
+            """, [.text(collection)])
+        return Dictionary(uniqueKeysWithValues: rows.compactMap { row in
+            guard let owner = row[0].text, let head = row[1].bytes else { return nil }
+            return (owner, head)
+        })
+    }
+
     package struct VisibleCursor: Sendable, Equatable {
         package let bucket: Int64
         package let key: Data

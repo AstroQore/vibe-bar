@@ -37,8 +37,15 @@ skipping any payload over 32 KiB (`SyncCollection.usageDayPayloadLimit`)
 on its length, so `usage_hour` request detail is never parsed for a day
 total. Session blocks are read the same way within their 512 KiB bound,
 transcripts within 640 KiB a few at a time, and request answers within
-16 KiB. A day record larger than its bound is ignored; the Mac's writer
-stays far below it (20 model rows at most).
+16 KiB, 16 per page, paging on until the answer naming the request's
+nonce is found. A day record larger than its bound is ignored; the Mac's
+writer stays far below it (20 model rows at most).
+
+Pages are separate reads, so a feed page applied between two of them could
+leave a reader with half of a device's old records and half of its new
+ones. Each paged read therefore compares the collection's verified
+revision and every owner's visible head before and after the scan; when
+they changed it scans again, at most twice more, then keeps the last scan.
 
 ## `quota`
 
@@ -60,11 +67,12 @@ One logical identifier, `quota`, per device. Kind `quota_snapshot`:
 | `buckets[].not_started` | Boolean |
 | `buckets[].rolling_reset` | Optional boolean, defaults to false |
 | `buckets[].shares` | Optional product split of the used part, omitted when there is none or `used_ppm` is null; see below |
-| `accounts[].plan_label` | Optional plan badge the writer draws (its per-provider override, else `plan` in the user's subscription-name format); bucket-label rule, 1–96 UTF-8 bytes |
+| `accounts[].plan_label` | Optional plan badge the writer draws (its per-provider override, else `plan` in the user's subscription-name format); plan-label rule (below), 1–96 UTF-8 bytes |
 | `accounts[].state` | Optional refresh state: `ok`, `stale`, `refresh_failed` or `needs_sign_in` |
 | `accounts[].last_attempt_at` | Optional time of the writer's last refresh attempt, successful or not |
 | `accounts[].device_local` | Optional `true` when the account HMAC is `device-local` (see below); omitted otherwise |
 | `presentation` | Optional record-level object: how the writer arranges its quota surfaces; see below |
+| `shared_pool` | Optional record-level object: which of the record's rows the writer draws as one shared pool; see below |
 
 `shares` is an array of at most 16 objects `{"label": String, "used_ppm":
 Int}`, from the same observation as the bucket's percentage. Each
@@ -125,6 +133,7 @@ account, its buckets and the record stay.
 | `visible_misc` | Up to 64 ToolType IDs: Misc-page providers the Misc page shows |
 | `display_mode` | `used` or `remaining`: the figure the writer's bars show |
 | `stale_after_seconds` | Integer 60–604,800: the writer's stale bound, `max(300, 2 × refresh interval)` |
+| `hidden_providers` | Up to 64 quota-provider ToolType IDs the writer hides on their own although their company or page is shown (ChatGPT Chat while its own switch is off); a viewer places their accounts with the ones the Mac does not show |
 
 Each field is optional. A list that is not an array of strings within
 those bounds is dropped; an unknown ID inside a valid list is skipped, so
@@ -135,27 +144,77 @@ The object is ignored when it is not an object, exceeds 8 KiB, or leaves
 no usable field. When several devices publish one, a viewer uses the
 presentation of the snapshot whose newest `fetched_at` (never after now)
 is the most recent; a later `published_at`, then the lower device UUID,
-break ties.
+break ties. Without a presentation a viewer uses the Mac's defaults: the
+default company and Misc orders, everything visible, remaining shown, and
+a stale bound of 1,200 seconds (twice the default 600-second refresh).
+
+An empty `presentation` object is valid and carries no arrangement. Its
+presence — any object, empty or not — marks a writer that flags its
+`device-local` accounts; a `presentation` that is not an object marks
+nothing.
 
 The account additions carry no error text: `state` is a closed
 vocabulary, and the reason behind `refresh_failed` or `needs_sign_in`
 stays on the writer. `plan_label` follows the bucket-label rule at 96
-bytes. `last_attempt_at` must lie in 1…now + 300. `device_local` is read
+bytes and, because a custom badge is free text, also contains no path
+separator (`/` or `\`), does not start with `~`, and is a single line; a
+writer does not publish a badge that fails, and a reader drops it, so the
+viewer formats `plan` instead. `last_attempt_at` must lie in 1…now + 300,
+and a change to it alone does not make a writer commit: it is written
+only beside another change to the record. `device_local` is read
 only as `true`. `stale` means the last refresh did not fail but the
 reading was older than the writer's stale bound when published; a reader
 also treats a reading older than `stale_after_seconds` as stale.
 
 A record with additions that would exceed 400 KiB drops shares first,
-then the additions, before it is refused. A writer publishes every
+then the additions, before it is refused. The reduced form keeps only an
+empty `presentation` object and each account's `device_local` flag, so a
+viewer still knows which accounts are per device. A writer publishes every
 account it holds, visible or not: the presentation tells a viewer which
 ones the Mac shows.
 
 A viewer folds copies of one `device-local` account that two devices
-publish under different HMACs: the same provider, plan and set of bucket
-IDs from different devices, each flagged `device_local` or from a device
-whose snapshot has no `presentation` key (a writer that cannot flag). The
-newest reading stays. Accounts one device publishes are never folded
-together, and an unflagged account from a flagging writer is never folded.
+publish under different HMACs only when they are provably one
+subscription; anything short of that stays separate:
+
+- only accounts their writer flagged `device_local: true` are candidates;
+  an account from a writer too old to flag is never folded;
+- candidates with the same provider, plan and set of bucket IDs fold only
+  when they come from more than one device and every contributing device
+  has exactly one candidate under that key;
+- their readings must corroborate: every bucket ID whose `reset_at` any
+  candidate carries must carry one on every candidate, all within 60
+  seconds of each other.
+
+The newest reading stays (the lower device UUID breaks a tie).
+
+### Shared pool
+
+`shared_pool` is the writer's own decision that several of its rows read
+one pool, so a viewer draws the pool once as that Mac does instead of
+re-deriving the decision. On the Mac it is the SpaceXAI card's: on The X
+Subscription (or the legacy Grok and unified-Cursor pairing) Grok's Weekly
+is drawn once under "X Subscription" and Cursor's account is not drawn;
+otherwise, when Cursor's `grok_bot_weekly` is Grok's live Weekly, Cursor's
+Grok Bot row is not drawn. An object of at most 2 KiB:
+
+| Field | Shape |
+| --- | --- |
+| `row` | `{"provider", "account", "bucket"}`: the row drawn for the pool |
+| `percent_from` | Optional `{"provider", "account", "bucket"}`: a finer reading of the same pool whose `used_ppm` is drawn on `row`; its account's plan badge stands in when `row`'s account has none |
+| `members` | Up to 8 `{"provider", "account"}` or `{"provider", "account", "bucket"}`: rows, or whole accounts without `bucket`, that are the same pool and are not drawn |
+| `name` | Optional product-row name from a closed vocabulary (`X Subscription`); absent means `row`'s own SubProvider name |
+
+`provider` is a ToolType ID, `account` the account HMAC exactly as the
+same record's `accounts[].account` carries it, and `bucket` a bucket ID
+under the bucket-label rule. The object is one decision and is ignored
+whole when it is malformed, exceeds a bound, names a `name` outside the
+vocabulary, lists `row`'s account among `members`, or names an account
+the same record does not carry. The `row` account shows that row alone.
+When several devices publish one, a viewer applies them in the
+presentation's rank order and skips a decision that names an account an
+earlier one already claimed, or whose `row` it does not hold. It is
+applied before duplicate accounts fold.
 
 The HMAC key is the generation-1 quota scalar. The message uses v2
 length-prefixed fields: `vibebar/v2/quota-account`, provider ID and one of

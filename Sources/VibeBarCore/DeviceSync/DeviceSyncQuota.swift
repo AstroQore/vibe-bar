@@ -207,13 +207,29 @@ enum SyncQuota {
                   fetchedAt: Date(timeIntervalSince1970: TimeInterval(fetchedAt)), source: source)
         }
 
-        var wire: SyncJSON { wire(includingExtras: true) }
+        var wire: SyncJSON { wire(additions: .all) }
 
-        func wire(includingExtras: Bool) -> SyncJSON {
+        func wire(includingExtras: Bool) -> SyncJSON { wire(additions: includingExtras ? .all : .none) }
+
+        func wire(additions: Record.Additions) -> SyncJSON {
             let base = SyncJSON.object(["provider": .string(tool.rawValue), "account": .string(accountHash),
                 "fetched_at": .int(fetchedAt), "plan": plan.map(SyncJSON.string) ?? .null,
                 "buckets": .array(buckets.map(SyncQuota.bucketWire))])
-            return includingExtras ? extras.applied(to: base) : base
+            switch additions {
+            case .all: return extras.applied(to: base)
+            case .marker: return SyncQuotaAccountExtras(deviceLocal: extras.deviceLocal).applied(to: base)
+            case .none: return base
+            }
+        }
+
+        /// Whether the two differ in anything but `last_attempt_at`. The
+        /// attempt time alone never makes a commit: it moves on every failed
+        /// refresh, and it is written only beside a change worth publishing.
+        func differs(from other: Entry) -> Bool {
+            var left = self, right = other
+            left.extras.lastAttemptAt = nil
+            right.extras.lastAttemptAt = nil
+            return left != right
         }
     }
 
@@ -222,23 +238,46 @@ enum SyncQuota {
         let entries: [Entry]
         /// How this Mac arranges its quota surfaces, for viewers.
         let presentation: SyncQuotaPresentation?
+        /// Which of `entries` this Mac draws as one shared pool, for viewers.
+        let sharedPool: SyncQuotaSharedPool?
 
-        var wire: SyncJSON { wire(includingAdditions: true) }
+        /// Which optional additions a payload carries beside the documented
+        /// shape.
+        enum Additions {
+            /// The presentation and every per-account addition.
+            case all
+            /// Only what a viewer needs to read the record safely: an empty
+            /// `presentation` object, which marks a writer that flags its
+            /// device-local tags, and each account's `device_local` flag.
+            case marker
+            /// The documented shape alone.
+            case none
+        }
+
+        var wire: SyncJSON { wire(additions: .all) }
 
         /// `includingAdditions: false` leaves out the optional presentation
         /// and per-account additions, the documented shape alone.
-        func wire(includingAdditions: Bool) -> SyncJSON {
+        func wire(includingAdditions: Bool) -> SyncJSON { wire(additions: includingAdditions ? .all : .none) }
+
+        func wire(additions: Additions) -> SyncJSON {
             let base = SyncJSON.object(["kind": .string("quota_snapshot"), "schema": .int(1),
                 "published_at": .int(publishedAt),
-                "accounts": .array(entries.map { $0.wire(includingExtras: includingAdditions) })])
-            guard includingAdditions, let presentation = presentation?.wire else { return base }
-            return base.setting("presentation", presentation)
+                "accounts": .array(entries.map { $0.wire(additions: additions) })])
+            switch additions {
+            case .all:
+                return base.setting("presentation", presentation?.wire).setting("shared_pool", sharedPool?.wire)
+            case .marker: return base.setting("presentation", .object([:]))
+            case .none: return base
+            }
         }
 
-        init(publishedAt: Int64, entries: [Entry], presentation: SyncQuotaPresentation? = nil) {
+        init(publishedAt: Int64, entries: [Entry], presentation: SyncQuotaPresentation? = nil,
+             sharedPool: SyncQuotaSharedPool? = nil) {
             self.publishedAt = publishedAt
             self.entries = entries
             self.presentation = presentation
+            self.sharedPool = sharedPool
         }
 
         /// The record without any product split.
@@ -246,21 +285,25 @@ enum SyncQuota {
             .init(publishedAt: publishedAt, entries: entries.map {
                 Entry(tool: $0.tool, accountHash: $0.accountHash, fetchedAt: $0.fetchedAt, plan: $0.plan,
                       buckets: $0.buckets.map(\.withoutShares), extras: $0.extras)
-            }, presentation: presentation)
+            }, presentation: presentation, sharedPool: sharedPool)
         }
 
         /// The payload to publish within `limit`: the full record when it
         /// fits, else the record without product splits (shares are the
-        /// first thing to go), else that without the optional presentation
-        /// additions, else nil.
-        func fittedWire() throws -> SyncJSON? {
+        /// first thing to go), else that without the presentation, the shared
+        /// pool and the other optional per-account additions, else nil. The last form
+        /// still carries an empty `presentation` object and each account's
+        /// `device_local` flag (`Additions.marker`), so a viewer keeps
+        /// knowing which tags are per device and this writer reads the same
+        /// shape back after a restart.
+        func fittedWire(limit: Int = SyncQuota.limit) throws -> SyncJSON? {
             guard entries.count <= maximumAccounts else { return nil }
             let full = wire
             if try full.encoded().count <= limit { return full }
             let bare = withoutShares
             let unshared = bare.wire
             if try unshared.encoded().count <= limit { return unshared }
-            let minimal = bare.wire(includingAdditions: false)
+            let minimal = bare.wire(additions: .marker)
             return try minimal.encoded().count <= limit ? minimal : nil
         }
 
@@ -276,6 +319,9 @@ enum SyncQuota {
                 guard let entry = SyncQuota.decodeEntry($0, now: now), seen.insert(entry.key).inserted else { return nil }
                 return entry
             }
+            sharedPool = SyncQuotaSharedPool(wire: wire["shared_pool"], accounts: Set(entries.map {
+                $0.tool.rawValue + "/" + $0.accountHash
+            }))
         }
     }
 
@@ -293,6 +339,26 @@ enum SyncQuota {
         let label: [SyncCrypto.Field] = [.text("vibebar/v2/quota-account"), .text(local.identity.tool.rawValue)]
         let tag = HMAC<SHA256>.authenticationCode(for: SyncCrypto.fields(label + material), using: SymmetricKey(data: scalar))
         return SyncCrypto.b64(Data(tag))
+    }
+
+    /// `decision` in the record's terms: each local account id becomes the
+    /// provider and hash of the entry the record carries for it. Nil when the
+    /// pool's row, or the bucket it names, is not in the record; a
+    /// `percentFrom` or member whose account is not is left out.
+    static func sharedPool(_ decision: DeviceSyncQuotaSharedPool?, local: [DeviceSyncLocalQuota], entries: [Key: Entry],
+                           scalar: Data, device: String) -> SyncQuotaSharedPool? {
+        guard let decision else { return nil }
+        let identities = Dictionary(local.map { ($0.identity.id, $0) }, uniquingKeysWith: { first, _ in first })
+        func row(_ row: DeviceSyncQuotaSharedPool.Row) -> SyncQuotaSharedPool.Row? {
+            guard let account = identities[row.accountID] else { return nil }
+            let key = Key(tool: account.identity.tool, accountHash: accountHash(account, scalar: scalar, device: device))
+            guard let entry = entries[key], row.bucket.map({ id in entry.buckets.contains { $0.id == id } }) ?? true
+            else { return nil }
+            return .init(tool: key.tool, account: key.accountHash, bucket: row.bucket)
+        }
+        guard let stand = row(decision.row) else { return nil }
+        return SyncQuotaSharedPool(name: decision.name, row: stand, percentFrom: decision.percentFrom.flatMap(row),
+                                   members: decision.members.compactMap(row))
     }
 
     static func entry(_ local: DeviceSyncLocalQuota, scalar: Data, device: String, now: Int64) -> Entry? {

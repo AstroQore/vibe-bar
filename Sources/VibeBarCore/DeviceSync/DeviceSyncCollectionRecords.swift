@@ -1,16 +1,6 @@
 import Foundation
 
 extension SyncStore {
-    func visibleHeads(collection: String) throws -> [String: Data] {
-        let rows = try db().all("""
-            SELECT owner,visible FROM streams WHERE collection=? AND visible IS NOT NULL
-            """, [.text(collection)])
-        return Dictionary(uniqueKeysWithValues: rows.compactMap { row in
-            guard let owner = row[0].text, let head = row[1].bytes else { return nil }
-            return (owner, head)
-        })
-    }
-
     func writerRecords(collection: String, owner: String) throws -> [SyncRecord] {
         try db().all("""
             SELECT body FROM records WHERE phase=? AND collection=? AND owner=?

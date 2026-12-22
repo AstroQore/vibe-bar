@@ -20,22 +20,35 @@ public struct SyncQuotaPresentation: Sendable, Equatable {
     /// Whether the Mac's bars show the used or the remaining share.
     public var displayMode: DisplayMode?
     /// How old a successful reading may be before the Mac calls it stale:
-    /// `max(300, 2 × refresh interval)` on the Mac.
+    /// `staleAfterSeconds(refreshInterval:)` of the Mac's refresh interval.
     public var staleAfterSeconds: Int?
+    /// Quota providers the Mac hides on their own although their company or
+    /// page is shown — ChatGPT Chat while its own switch is off. A viewer
+    /// places their accounts with `notVisibleOnMac`.
+    public var hiddenProviders: Set<ToolType>?
 
     public init(coreOrder: [ToolType]? = nil, visibleCore: Set<ToolType>? = nil, miscOrder: [ToolType]? = nil,
-                visibleMisc: Set<ToolType>? = nil, displayMode: DisplayMode? = nil, staleAfterSeconds: Int? = nil) {
+                visibleMisc: Set<ToolType>? = nil, displayMode: DisplayMode? = nil, staleAfterSeconds: Int? = nil,
+                hiddenProviders: Set<ToolType>? = nil) {
         self.coreOrder = coreOrder.map(Self.companies)
         self.visibleCore = visibleCore.map { Set(Self.companies(Array($0))) }
         self.miscOrder = miscOrder.map(Self.miscProviders)
         self.visibleMisc = visibleMisc.map { Set(Self.miscProviders(Array($0))) }
         self.displayMode = displayMode
         self.staleAfterSeconds = staleAfterSeconds.flatMap { Self.staleRange.contains($0) ? $0 : nil }
+        self.hiddenProviders = hiddenProviders.map { Set($0.filter(\.isQuotaProvider)) }
     }
 
-    /// The Mac's default for a stale reading when no Mac published one:
-    /// `max(300, 2 × 300)`, the default five-minute refresh.
-    public static let defaultStaleAfterSeconds = 600
+    /// The Mac's default quota refresh interval (`AppSettings.default`).
+    public static let defaultRefreshIntervalSeconds = 600
+
+    /// The Mac's stale bound for a refresh interval: twice the interval,
+    /// never under five minutes.
+    public static func staleAfterSeconds(refreshInterval: Int) -> Int { max(300, refreshInterval * 2) }
+
+    /// The Mac's default for a stale reading when no Mac published one: the
+    /// bound of the default refresh interval (1,200 seconds).
+    public static let defaultStaleAfterSeconds = staleAfterSeconds(refreshInterval: defaultRefreshIntervalSeconds)
 
     // MARK: Bounds
 
@@ -76,6 +89,10 @@ public struct SyncQuotaPresentation: Sendable, Equatable {
 
     public var resolvedStaleAfterSeconds: Int { staleAfterSeconds ?? Self.defaultStaleAfterSeconds }
 
+    /// Whether the publishing Mac hides this provider on its own
+    /// (`hiddenProviders`); false when it did not say.
+    public func isHiddenOnItsOwn(_ tool: ToolType) -> Bool { hiddenProviders?.contains(tool) ?? false }
+
     // MARK: Wire
 
     /// The object to publish; nil when every field is nil. Sets are sorted so
@@ -89,6 +106,7 @@ public struct SyncQuotaPresentation: Sendable, Equatable {
         if let visibleMisc { fields["visible_misc"] = list(visibleMisc.sorted { $0.rawValue < $1.rawValue }) }
         if let displayMode { fields["display_mode"] = .string(displayMode.rawValue) }
         if let staleAfterSeconds { fields["stale_after_seconds"] = .int(Int64(staleAfterSeconds)) }
+        if let hiddenProviders { fields["hidden_providers"] = list(hiddenProviders.sorted { $0.rawValue < $1.rawValue }) }
         return fields.isEmpty ? nil : .object(fields)
     }
 
@@ -114,7 +132,7 @@ public struct SyncQuotaPresentation: Sendable, Equatable {
         self.init(coreOrder: tools("core_order"), visibleCore: tools("visible_core").map(Set.init),
                   miscOrder: tools("misc_order"), visibleMisc: tools("visible_misc").map(Set.init),
                   displayMode: wire["display_mode"]?.text.flatMap(DisplayMode.init(rawValue:)),
-                  staleAfterSeconds: stale)
+                  staleAfterSeconds: stale, hiddenProviders: tools("hidden_providers").map(Set.init))
         guard self.wire != nil else { return nil }
     }
 
@@ -156,7 +174,9 @@ public enum SyncQuotaAccountState: String, Sendable, Equatable, CaseIterable {
 /// documented ones, read and written by one set of rules.
 public struct SyncQuotaAccountExtras: Sendable, Equatable {
     /// The plan badge the Mac draws (its per-provider override, else the raw
-    /// plan in the user's subscription-name format), label rule, 96 bytes.
+    /// plan in the user's subscription-name format), plan-label rule
+    /// (`SyncQuotaWire.safePlanLabel`: the label rule, no path, one line),
+    /// 96 bytes. A badge that fails the rule is not published.
     public var planLabel: String?
     public var state: SyncQuotaAccountState?
     /// When the Mac last tried to refresh this account, successful or not.
@@ -170,7 +190,7 @@ public struct SyncQuotaAccountExtras: Sendable, Equatable {
 
     public init(planLabel: String? = nil, state: SyncQuotaAccountState? = nil, lastAttemptAt: Date? = nil,
                 deviceLocal: Bool = false) {
-        self.planLabel = planLabel.flatMap { $0.isEmpty ? nil : SyncQuotaWire.safeLabel($0, limit: Self.planLabelLimit) }
+        self.planLabel = planLabel.flatMap { $0.isEmpty ? nil : SyncQuotaWire.safePlanLabel($0, limit: Self.planLabelLimit) }
         self.state = state
         self.lastAttemptAt = lastAttemptAt.flatMap { SyncQuotaWire.seconds($0) }.map { Date(timeIntervalSince1970: Double($0)) }
         self.deviceLocal = deviceLocal

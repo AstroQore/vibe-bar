@@ -83,7 +83,8 @@ public struct SyncViewQuotaAccount: Sendable, Equatable, Identifiable {
     /// When the publishing Mac last tried to refresh this account.
     public let lastAttemptAt: Date?
     /// The account tag is per device: another device's copy of the same
-    /// account carries a different tag (`SyncQuotaLayout` collapses them).
+    /// account carries a different tag (`SyncQuotaLayout.collapsed` folds
+    /// copies it can prove are one subscription).
     public let isDeviceLocal: Bool
 
     public var id: String { tool.rawValue + "/" + account }
@@ -120,17 +121,24 @@ public struct SyncViewQuota: Sendable, Equatable {
     public let presentation: SyncQuotaPresentation?
     /// The device that published `presentation`.
     public let presentationDevice: String?
-    /// Devices whose snapshot carries a `presentation` key: writers new
-    /// enough to flag their per-device account tags (`isDeviceLocal`). An
-    /// account from any other device may be per-device without saying so.
+    /// Devices whose snapshot carries a `presentation` object (possibly
+    /// empty): writers new enough to flag their per-device account tags
+    /// (`isDeviceLocal`). An account from any other device may be per-device
+    /// without saying so; `SyncQuotaLayout` never folds such an account.
     public let annotatingDevices: Set<String>
+    /// Each Mac's shared-pool decision (`SyncQuotaSharedPool`), most
+    /// authoritative first: ranked like `presentation`, by the snapshot's
+    /// newest reading, then `published_at`, then the lower device id.
+    public let sharedPools: [SyncQuotaSharedPool]
 
     public init(accounts: [SyncViewQuotaAccount], presentation: SyncQuotaPresentation? = nil,
-                presentationDevice: String? = nil, annotatingDevices: Set<String> = []) {
+                presentationDevice: String? = nil, annotatingDevices: Set<String> = [],
+                sharedPools: [SyncQuotaSharedPool] = []) {
         self.accounts = accounts
         self.presentation = presentation
         self.presentationDevice = presentationDevice
         self.annotatingDevices = annotatingDevices
+        self.sharedPools = sharedPools
     }
 
     public static let empty = SyncViewQuota(accounts: [])
@@ -303,6 +311,7 @@ public enum SyncViewerPayloads {
         var selected: [String: SyncViewQuotaAccount] = [:]
         var arrangement: (presentation: SyncQuotaPresentation, rank: (Date, Int64), device: String)?
         var annotating: Set<String> = []
+        var pools: [(pool: SyncQuotaSharedPool, rank: (Date, Int64), device: String)] = []
         let wall = Date(timeIntervalSince1970: Double(now))
         for (device, payloads) in records.sorted(by: { $0.key < $1.key }) {
             guard payloads.count == 1, let payload = payloads.first,
@@ -310,21 +319,33 @@ public enum SyncViewerPayloads {
                   let published = payload["published_at"]?.number, (1...max(1, now + 300)).contains(published),
                   let accounts = payload["accounts"]?.items, accounts.count <= 256 else { continue }
             var newest = Date.distantPast
+            var carried: Set<String> = []
             for wire in accounts {
                 guard let account = quotaAccount(wire, device: device, now: now), account.fetchedAt <= wall else { continue }
+                carried.insert(account.id)
                 newest = max(newest, account.fetchedAt)
                 if let current = selected[account.id], current.fetchedAt >= account.fetchedAt { continue }
                 selected[account.id] = account
             }
-            if payload["presentation"] != nil { annotating.insert(device) }
+            // The marker is an object, possibly empty: a writer that had to
+            // shed its arrangement to fit still flags its device-local tags.
+            if case .object = payload["presentation"] { annotating.insert(device) }
             if let presentation = SyncQuotaPresentation(wire: payload["presentation"]),
                arrangement.map({ (newest, published) > $0.rank }) ?? true {
                 arrangement = (presentation, (newest, published), device)
             }
+            if let pool = SyncQuotaSharedPool(wire: payload["shared_pool"], accounts: carried) {
+                pools.append((pool, (newest, published), device))
+            }
         }
+        // Devices were visited in ascending id order: a stable sort keeps the
+        // lower id first among equal ranks.
+        let rankedPools = pools.enumerated().sorted { left, right in
+            left.element.rank != right.element.rank ? left.element.rank > right.element.rank : left.offset < right.offset
+        }.map(\.element.pool)
         return SyncViewQuota(accounts: selected.values.sorted { $0.id < $1.id },
                              presentation: arrangement?.presentation, presentationDevice: arrangement?.device,
-                             annotatingDevices: annotating)
+                             annotatingDevices: annotating, sharedPools: rankedPools)
     }
 
     private static func quotaAccount(_ wire: SyncJSON, device: String, now: Int64) -> SyncViewQuotaAccount? {

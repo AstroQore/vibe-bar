@@ -58,6 +58,7 @@ final class AppEnvironment: ObservableObject {
                 }
             },
             quotaPresentation: { [weak self] in self?.settingsStore.settings.deviceSyncQuotaPresentation },
+            quotaSharedPool: { [weak self] in self?.deviceSyncQuotaSharedPool() },
             localCost: { [weak self] in self?.costService.deviceSyncLocalCost() },
             selectedProbes: { [weak self] in self?.settingsStore.settings.remoteCostIncludedMachineIDs ?? [] },
             writePreferences: { [weak self] preferences in self?.settingsStore.settings.deviceSync = preferences },

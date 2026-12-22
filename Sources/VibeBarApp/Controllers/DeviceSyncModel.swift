@@ -125,6 +125,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     private let localQuota: () -> [DeviceSyncLocalQuota]
     /// How this Mac arranges its quota surfaces, published for viewers.
     private let quotaPresentation: () -> SyncQuotaPresentation?
+    /// Which of this Mac's accounts its Overview draws as one shared pool.
+    private let quotaSharedPool: () -> DeviceSyncQuotaSharedPool?
     private let library: DeviceSyncLibraryService?
     private let libraryPreview: (any DeviceSyncLibraryControlling)?
     private let overview: ([ToolType]) -> DeviceSyncCostOverview
@@ -167,6 +169,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
          previewSessions: ((String?, SessionQueryFilter, Int, Int) async throws -> DeviceSyncSessionPage)? = nil,
          localQuota: @escaping () -> [DeviceSyncLocalQuota] = { [] },
          quotaPresentation: @escaping () -> SyncQuotaPresentation? = { nil },
+         quotaSharedPool: @escaping () -> DeviceSyncQuotaSharedPool? = { nil },
          localCost: @escaping () -> DeviceSyncLocalCost? = { nil },
          selectedProbes: @escaping () -> Set<String> = { [] },
          writePreferences: @escaping (DeviceSyncPreferences) -> Void = { _ in },
@@ -180,6 +183,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         self.localSessionIndex = localSessionIndex
         self.localQuota = localQuota
         self.quotaPresentation = quotaPresentation
+        self.quotaSharedPool = quotaSharedPool
         self.library = library
         self.libraryPreview = libraryPreview
         self.overview = overview
@@ -687,7 +691,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                     presentation.quota = selection
                 }
                 if writable {
-                    try await quota.publish(local: local, enabled: enabled, presentation: quotaPresentation())
+                    try await quota.publish(local: local, enabled: enabled, presentation: quotaPresentation(),
+                                            sharedPool: quotaSharedPool())
                     try Task.checkCancellation()
                     try await quota.publishForecast(local: local, enabled: enabled)
                 }
