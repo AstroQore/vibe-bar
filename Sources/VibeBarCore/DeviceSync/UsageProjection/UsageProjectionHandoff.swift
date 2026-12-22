@@ -61,14 +61,24 @@ extension UsageProjectionContext {
             } else {
                 state.conflict = true
                 state.conflictFrom = tips.map(\.hour).min()
-                if let kept = tips.first(where: { applied.contains($0.digest) }) {
-                    state.applied = [kept.digest]
-                    if kept.binding == "bind" {
-                        state.contractWriter = kept.writer
-                        state.contractStart = kept.start
-                        state.bound = kept.hour
-                    } else {
-                        state.rejected.insert(kept.writer)
+                // Every applied record still among the tips stays applied,
+                // as long as those records still agree with one another;
+                // otherwise no decision is applied.
+                let kept = tips.filter { applied.contains($0.digest) }
+                let keptByWriter = Dictionary(grouping: kept, by: \.writer)
+                let keptDisagree = keptByWriter.values.contains { Set($0.map { "\($0.binding)|\($0.hour)" }).count > 1 }
+                let keptBinders = keptByWriter.filter { $0.value.contains { $0.binding == "bind" } }.count
+                if !kept.isEmpty && !keptDisagree && keptBinders <= 1 {
+                    state.applied = kept.map(\.digest)
+                    for writer in keptByWriter.keys.sorted(by: Self.less) {
+                        guard let first = keptByWriter[writer]?.first else { continue }
+                        if first.binding == "bind" {
+                            state.contractWriter = writer
+                            state.contractStart = first.start
+                            state.bound = first.hour
+                        } else {
+                            state.rejected.insert(writer)
+                        }
                     }
                 } else {
                     state.bound = tips.filter { $0.binding == "bind" }.map(\.hour).min()

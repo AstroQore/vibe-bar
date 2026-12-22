@@ -247,12 +247,18 @@ class UsageProjectionTestCase: XCTestCase {
         }
         let expected = UPF.bytes(result)
         for seed in [nil, 1, 7, 42] as [UInt64?] {
-            guard case let .success(other) = UsageProjection.run(UPF.variant(input, seed: seed)) else {
+            let variant = UPF.variant(input, seed: seed)
+            let label = "variant \(String(describing: seed))"
+            guard case let .success(other) = UsageProjection.run(variant) else {
                 XCTFail("variant failed", file: file, line: line)
                 continue
             }
-            XCTAssertEqual(UPF.bytes(other), expected, "variant \(String(describing: seed))", file: file, line: line)
+            XCTAssertEqual(UPF.bytes(other), expected, label, file: file, line: line)
             XCTAssertEqual(other.summaryDigest, result.summaryDigest, file: file, line: line)
+            let reference = UsageReconciler.reconcile(variant)
+            XCTAssertEqual(reference.days, result.days, "reconciler days, \(label)", file: file, line: line)
+            XCTAssertEqual(reference.states, result.states, "reconciler states, \(label)", file: file, line: line)
+            XCTAssertEqual(reference.unrecoverableThrough, result.unrecoverableThrough, label, file: file, line: line)
         }
         let reference = UsageReconciler.reconcile(input)
         XCTAssertEqual(reference.days, result.days, "reconciler days", file: file, line: line)

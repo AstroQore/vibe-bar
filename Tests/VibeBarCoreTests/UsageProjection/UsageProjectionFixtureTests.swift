@@ -860,6 +860,73 @@ final class UsageProjectionFixtureTests: UsageProjectionTestCase {
         XCTAssertEqual(without.group()?.tokens, 100)
     }
 
+    // 56b: an applied set naming two records of a via that later conflicts
+    // keeps both, whatever order their digests fall in (§ 9.3).
+    func testF56bAppliedSetKeepsEveryRecord() {
+        let writers = [UPF.writer(UPF.w1, marker: marker(h)), UPF.writer(UPF.w2, marker: marker(h2))]
+        let events = [UPF.w1: [writerCopy(t: h3, tokens: 9, id: "w-1", cost: 90)]]
+        let late = UPF.handoff(writer: UPF.w2, hour: h2, owner: UPF.macB, claim: UPF.claimB)
+        var orders: Set<Bool> = []
+        for head in Int64(1)...64 where orders.count < 2 {
+            let bind = UPF.handoff(writer: UPF.w1, hour: h, markerHead: head)
+            let reject = UPF.handoff(writer: UPF.w2, hour: h2, binding: "reject", markerHead: 65 - head)
+            let bindFirst = bind.digest < reject.digest
+            guard orders.insert(bindFirst).inserted else { continue }
+            let before = project(linked(writers, events: events, handoffs: [bind, reject]))
+            XCTAssertEqual(Set(before.state(UPF.subject)?.handoffs ?? []), [bind.digest, reject.digest])
+            let result = project(linked(writers, events: events, handoffs: [bind, reject, late],
+                                        reference: applied([bind, reject])))
+            XCTAssertEqual(result.state(UPF.subject)?.link, "conflict", "bind first: \(bindFirst)")
+            XCTAssertEqual(result.state(UPF.w1)?.link, "bound", "bind first: \(bindFirst)")
+            XCTAssertEqual(result.state(UPF.w2)?.link, "rejected", "bind first: \(bindFirst)")
+            XCTAssertEqual(result.group()?.tokens, 109, "bind first: \(bindFirst)")
+            XCTAssertEqual(result.differenceReport[UPF.subject]?.afterHandoff.facts, 1, "bind first: \(bindFirst)")
+            XCTAssertEqual(result.group()?.partial, true)
+        }
+        XCTAssertEqual(orders, [true, false])
+    }
+
+    // 56c: an applied set whose records no longer agree falls back to the
+    // no-decision rule: every writer held, legacy facts bounded by the
+    // earliest conflicting bind (§ 9.3).
+    func testF56cDisagreeingAppliedSetFallsBack() {
+        let writers = [UPF.writer(UPF.w1, marker: marker(h)), UPF.writer(UPF.w2, marker: marker(h2))]
+        let events = [UPF.w1: [writerCopy(t: h3, tokens: 9, id: "w-1", cost: 90)]]
+        let r1 = UPF.handoff(writer: UPF.w1, hour: h)
+        let r2 = UPF.handoff(writer: UPF.w2, hour: h2)
+        let result = project(linked(writers, events: events, handoffs: [r1, r2], reference: applied([r1, r2])))
+        XCTAssertEqual(result.state(UPF.w1)?.link, "conflict")
+        XCTAssertEqual(result.state(UPF.w2)?.link, "conflict")
+        XCTAssertEqual(result.group()?.tokens, 100)
+    }
+
+    // 56d: a replayed handoff copy under an owner without the record's
+    // claim never shadows the original, in either order (§ 4.7).
+    func testF56dReplayedHandoffCopy() {
+        let original = UPF.handoff(writer: UPF.w1, hour: h)
+        let replay = UPF.handoff(writer: UPF.w1, hour: h, owner: UPF.macB, claim: UPF.claimA)
+        XCTAssertEqual(replay.digest, original.digest)
+        let events = [UPF.w1: [writerCopy(t: h3, tokens: 9, id: "w-1", cost: 90)]]
+        for handoffs in [[replay, original], [original, replay]] {
+            let result = project(linked([UPF.writer(UPF.w1, marker: marker(h))], events: events, handoffs: handoffs))
+            XCTAssertEqual(result.state(UPF.w1)?.link, "bound")
+            XCTAssertEqual(result.group()?.tokens, 109)
+        }
+    }
+
+    // 56e: a withdrawal republished by a writer never shadows the full
+    // Mac's own, in either order (§ 4.6).
+    func testF56eReplayedRevisionCopy() {
+        let root = UPF.revision()
+        let withdraw = UPF.revision(revision: 2, previous: root.digest, sharing: false)
+        let replay = UPF.revision(owner: UPF.w1, revision: 2, previous: root.digest, importer: UPF.macA, sharing: false)
+        XCTAssertEqual(replay.digest, withdraw.digest)
+        for subjects in [[root, replay, withdraw], [root, withdraw, replay]] {
+            let result = project(linked([UPF.writer(UPF.w1)], subjects: subjects))
+            XCTAssertEqual(result.state(UPF.subject)?.history, "withdrawn")
+        }
+    }
+
     // 57
     func testF57WithdrawnAfterContract() {
         let root = UPF.revision(zone: "Asia/Tokyo")

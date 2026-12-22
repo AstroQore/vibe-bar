@@ -134,10 +134,14 @@ private final class Pass {
 
     var revisionMemo: [String: Bool] = [:]
 
+    /// Validity depends on who published the copy, so the memo is keyed by
+    /// owner as well as payload: a replayed copy never decides for the
+    /// original.
     func revisionValid(_ rev: In.SubjectRevision) -> Bool {
-        if let known = revisionMemo[rev.digest + rev.subject] { return known }
+        let key = rev.owner + "|" + rev.subject + "|" + rev.digest
+        if let known = revisionMemo[key] { return known }
         let result = judgeRevision(rev)
-        revisionMemo[rev.digest + rev.subject] = result
+        revisionMemo[key] = result
         return result
     }
 
@@ -156,10 +160,10 @@ private final class Pass {
             return rev.origin == "legacy" ? rev.owner == rev.importer : roster[rev.owner]?.kind == .full
         }
         if parent.sharing { return true }
-        guard rev.owner == rev.importer,
-              let grand = input.subjects.first(where: { $0.digest == parent.previous && $0.subject == parent.subject })
-        else { return false }
-        return grand.sharing && revisionValid(grand)
+        guard rev.owner == rev.importer else { return false }
+        return input.subjects.contains {
+            $0.digest == parent.previous && $0.subject == parent.subject && $0.sharing && revisionValid($0)
+        }
     }
 
     func chooseSubjects() {
@@ -287,12 +291,13 @@ private final class Pass {
     var handoffMemo: [String: Bool] = [:]
 
     func handoffValid(_ r: In.HandoffRecord) -> Bool {
-        if let known = handoffMemo[r.digest] { return known }
+        let key = r.owner + "|" + r.digest
+        if let known = handoffMemo[key] { return known }
         var ok = input.validClaims[r.owner]?.contains(r.authorityClaim) == true
         if ok && r.decision > 1 {
             var named: [In.HandoffRecord] = []
             for digest in r.resolves {
-                if let found = input.handoffs.first(where: { $0.digest == digest }), handoffValid(found) {
+                if let found = input.handoffs.first(where: { $0.digest == digest && handoffValid($0) }) {
                     named.append(found)
                 }
             }
@@ -310,7 +315,7 @@ private final class Pass {
                 && named.allSatisfy { $0.via == r.via && $0.sequence == 1 } && keys.count >= 2 && keeps
                 && r.decision == top + 1 && !reused
         }
-        handoffMemo[r.digest] = ok
+        handoffMemo[key] = ok
         return ok
     }
 
@@ -348,13 +353,29 @@ private final class Pass {
             if split || binders.count > 1 {
                 state.conflict = true
                 state.conflictFrom = tips.map(\.hour).min()
-                if let kept = tips.first(where: { appliedBefore.contains($0.digest) }) {
-                    state.applied = [kept.digest]
-                    if kept.binding == "bind" {
-                        state.contract = (kept.writer, kept.start, kept.hour)
-                        state.legacyBound = kept.hour
+                // The applied set keeps all of its records that are still
+                // tips, provided they still form one decision per writer
+                // with at most one bind among them.
+                let held = tips.filter { appliedBefore.contains($0.digest) }
+                var decided: [String: In.HandoffRecord] = [:]
+                var coherent = !held.isEmpty
+                for record in held {
+                    if let prior = decided[record.writer] {
+                        if prior.binding != record.binding || prior.hour != record.hour { coherent = false }
                     } else {
-                        state.rejected.insert(kept.writer)
+                        decided[record.writer] = record
+                    }
+                }
+                if decided.values.filter({ $0.binding == "bind" }).count > 1 { coherent = false }
+                if coherent {
+                    state.applied = held.map(\.digest)
+                    for record in decided.values {
+                        if record.binding == "bind" {
+                            state.contract = (record.writer, record.start, record.hour)
+                            state.legacyBound = record.hour
+                        } else {
+                            state.rejected.insert(record.writer)
+                        }
                     }
                 } else {
                     state.legacyBound = tips.filter { $0.binding == "bind" }.map(\.hour).min()
