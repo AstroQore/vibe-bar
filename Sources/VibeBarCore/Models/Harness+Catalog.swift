@@ -28,7 +28,7 @@ extension ProviderCatalog {
     /// The catalogue entry for a session-library raw value as the ledger and
     /// MCP arguments store it; `nil` for a raw value the session library
     /// does not know.
-    public static func harness(id rawValue: String) -> UsageHarness? {
+    public static func harness(rawValue: String) -> UsageHarness? {
         Harness(rawValue: rawValue).flatMap { harness(for: $0) }
     }
 }

@@ -118,6 +118,13 @@ final class ProviderMarkSnapshotTests: XCTestCase {
         }
     }
 
+    /// The merged card's title, as a literal: the catalogue derives it from
+    /// the ChatGPT product, so comparing it with that product proves nothing
+    /// about what the card reads.
+    func testChatGPTQuotaTitleIsUnchanged() {
+        XCTAssertEqual(ToolType.chatGPTQuotaTitle, "ChatGPT")
+    }
+
     func testCompanyRepresentativesAreUnchanged() {
         XCTAssertEqual(ToolType.coreProviderRepresentatives,
                        [.codex, .claude, .gemini, .grok, .muse, .devin, .mistralVibe])
@@ -197,12 +204,12 @@ final class ProviderMarkSnapshotTests: XCTestCase {
         ]
         XCTAssertEqual(Set(expected.keys), Set(Harness.allCases))
         for harness in Harness.allCases {
-            let entry = ProviderCatalog.harness(id: harness.rawValue)
+            let entry = ProviderCatalog.harness(rawValue: harness.rawValue)
             XCTAssertEqual(entry?.mark, expected[harness], harness.rawValue)
         }
         let placeholders: [Harness: String] = [.deepSeekHarness: "fish", .workBuddy: "briefcase", .codeBuddy: "curlybraces"]
         for harness in Harness.allCases {
-            XCTAssertEqual(ProviderCatalog.harness(id: harness.rawValue)?.placeholderSymbol,
+            XCTAssertEqual(ProviderCatalog.harness(rawValue: harness.rawValue)?.placeholderSymbol,
                            placeholders[harness] ?? "terminal", harness.rawValue)
         }
     }

@@ -193,7 +193,7 @@
         "subProviderID" : "gemini-web",
         "tool" : "gemini"
       },
-      "markID" : "gemini",
+      "markID" : "gemini-web",
       "name" : "Gemini CLI"
     },
     {
@@ -234,7 +234,7 @@
       "id" : "grokBot",
       "ledgerClassification" : {
         "defaultForTool" : false,
-        "subProviderID" : "grok-bot",
+        "subProviderID" : "cursor",
         "tool" : "cursor"
       },
       "markID" : "grok-bot",
@@ -248,7 +248,7 @@
         "subProviderID" : "muse-code",
         "tool" : "muse"
       },
-      "markID" : "muse",
+      "markID" : "muse-code",
       "name" : "Muse Code"
     },
     {
@@ -486,11 +486,11 @@
       "resourceName" : "ProviderIcon-anthropic"
     },
     {
-      "id" : "alibaba",
+      "id" : "bailian",
       "resourceName" : "ProviderIcon-alibaba"
     },
     {
-      "id" : "gemini",
+      "id" : "gemini-web",
       "resourceName" : "ProviderIcon-gemini"
     },
     {
@@ -518,11 +518,11 @@
       "resourceName" : "ProviderIcon-xsubscription"
     },
     {
-      "id" : "copilot",
+      "id" : "github-copilot",
       "resourceName" : "ProviderIcon-copilot"
     },
     {
-      "id" : "zai",
+      "id" : "zhipu",
       "resourceName" : "ProviderIcon-zai"
     },
     {
@@ -538,7 +538,7 @@
       "resourceName" : "ProviderIcon-cursor"
     },
     {
-      "id" : "muse",
+      "id" : "muse-code",
       "resourceName" : "ProviderIcon-muse"
     },
     {
@@ -574,15 +574,15 @@
       "resourceName" : "ProviderIcon-iflytek"
     },
     {
-      "id" : "tencent-hunyuan",
+      "id" : "hunyuan",
       "resourceName" : "ProviderIcon-tencentHunyuan"
     },
     {
-      "id" : "volcengine",
+      "id" : "doubao",
       "resourceName" : "ProviderIcon-volcengine"
     },
     {
-      "id" : "baidu-qianfan",
+      "id" : "qianfan",
       "resourceName" : "ProviderIcon-baiduQianfan"
     },
     {
@@ -614,7 +614,7 @@
       "resourceName" : "ProviderIcon-warp"
     }
   ],
-  "note" : "Vibe Bar's provider catalogue: companies, products, SubProviders (quota axis), harnesses (usage axis), price families, shared-pool definitions and brand marks, rendered from ProviderCatalog (VibeBarSyncKit) by ProviderCatalogContractTests. Every list is in catalogue order. Only confirmed facts appear; an absent optional field means the catalogue states no fact, and docs/provider-catalog.md says whether that is unknown, not applicable or conflicting. Identifiers: `tool` is a ToolType raw value and bucket ids are the adapters' own (storage and sync contracts, as they are); harness ids are the session library's Harness raw values and price-family ids PricingProviderFamily raw values, verbatim; every other id is lowercase ASCII with hyphens, chosen once and never derived from a display name. An id names the thing, never a hierarchy that could move (a company's name may be part of a product's recognisable name); a published id is never renamed or reused, and a later arrival disambiguates itself. A company is the subject Vibe Bar shows a provider or files a harness under, for display: a harness's `companyID` is not a claim about who made it. `quotaPlacement` (dedicated / misc / none) and `quotaRepresentativeTool` describe the reference client's layout, not an obligation on other clients. A quota reading (tool, bucket) resolves to the SubProvider whose `only` selector names the bucket, else to the tool's single whole-tool source (`all` / `allExcept`); a null bucket resolves to the whole-tool source. `grouping` is `byNamingRules` (each bucket goes through quota-naming-v1.json's L3 rules, which may give it no group) or `ungrouped` (no L3 group). `ledgerClassification` is where the ledger files a harness's usage rows: `tool` is the one ledger tool per row, `subProviderID` the SubProvider it is filed under (absent exactly for noQuotaHarness), and `defaultForTool` marks the at most one harness a row of that tool falls back to; it is not proof of what a request was billed to, and one usage event is never counted against more than one SubProvider. A price family's `noQuotaModelIDPrefixes` and `noQuotaProviderAliases` say only which table a no-quota harness's model label is tried against: not that the model has a price there, not who built it, and not the complete pricing algorithm. A pool here is a name and a mark only: which accounts form it is decided at runtime by the publishing Mac. Marks are named, not drawn: `resourceName` is the asset name without extension, and markAssets lists the SHA-256 of each file under Resources/ProviderIcons so a client can tell whether its copy matches. Evolution: adding an entity or a confirmed relation is a data change and leaves schemaVersion alone; adding an optional field or an entity kind is a structural minor bump; removing a field, changing a field's meaning or reusing an id is breaking and needs a new schema. Consumers must ignore optional fields they do not know and keep or safely skip ids they do not know. A consumer identifies the data it built against by this file's SHA-256 or the source revision it was generated from; there is no hand-maintained revision counter.",
+  "note" : "Vibe Bar's provider catalogue: companies, products, SubProviders (quota axis), harnesses (usage axis), price families, shared-pool definitions and brand marks, rendered from ProviderCatalog (VibeBarSyncKit) by ProviderCatalogContractTests. Every list is in catalogue order. Only confirmed facts appear; an absent optional field means the catalogue states no fact, and docs/provider-catalog.md says whether that is unknown, not applicable or conflicting. Identifiers: `tool` is a ToolType raw value and bucket ids are the adapters' own (storage and sync contracts, as they are); harness ids are the session library's Harness raw values and price-family ids PricingProviderFamily raw values, verbatim; every other id is lowercase ASCII with hyphens, chosen once and never derived from a display name. An id names the thing, never a hierarchy that could move (a company's name may be part of a product's recognisable name); a mark's id is the id of the entity it stands for (a company's CompanyID, a product's or SubProvider's ProductID or SubProviderID, a harness-only mark's HarnessID, a pool's PoolID), one id however many entities wear it, and where a company and its only SubProvider would both claim a mark it belongs to the one the artwork depicts; a published id is never renamed or reused, and a later arrival disambiguates itself. A company is the subject Vibe Bar shows a provider or files a harness under, for display: a harness's `companyID` is not a claim about who made it. `quotaPlacement` (dedicated / misc / none) and `quotaRepresentativeTool` describe the reference client's layout, not an obligation on other clients. A quota reading (tool, bucket) resolves to the SubProvider whose `only` selector names the bucket, else to the tool's single whole-tool source (`all` / `allExcept`); a null bucket resolves to the whole-tool source. `grouping` is `byNamingRules` (each bucket goes through quota-naming-v1.json's L3 rules, which may give it no group) or `ungrouped` (no L3 group). `ledgerClassification` is where the ledger files a harness's usage rows: `tool` is the one ledger tool per row, `subProviderID` the SubProvider it is filed under (absent exactly for noQuotaHarness), and `defaultForTool` marks the at most one harness a row of that tool falls back to; it is not proof of what a request was billed to, and one usage event is never counted against more than one SubProvider. A price family's `noQuotaModelIDPrefixes` and `noQuotaProviderAliases` say only which table a no-quota harness's model label is tried against: not that the model has a price there, not who built it, and not the complete pricing algorithm. A pool here is a name and a mark only: which accounts form it is decided at runtime by the publishing Mac. Marks are named, not drawn: `resourceName` is the asset name without extension, and markAssets lists the SHA-256 of each file under Resources/ProviderIcons so a client can tell whether its copy matches. Evolution: adding an entity or a confirmed relation is a data change and leaves schemaVersion alone; adding an optional field or an entity kind is a structural minor bump; removing a field, changing a field's meaning or reusing an id is breaking and needs a new schema. Consumers must ignore optional fields they do not know and keep or safely skip ids they do not know. A consumer identifies the data it built against by this file's SHA-256 or the source revision it was generated from; there is no hand-maintained revision counter.",
   "pools" : [
     {
       "id" : "x-subscription",
@@ -785,7 +785,7 @@
     {
       "companyID" : "alibaba",
       "id" : "bailian",
-      "markID" : "alibaba",
+      "markID" : "bailian",
       "name" : "Bailian",
       "quotaSources" : [
         {
@@ -809,7 +809,7 @@
     {
       "companyID" : "google-ai",
       "id" : "gemini-web",
-      "markID" : "gemini",
+      "markID" : "gemini-web",
       "name" : "Gemini Web",
       "quotaSources" : [
         {
@@ -857,7 +857,7 @@
     {
       "companyID" : "github",
       "id" : "github-copilot",
-      "markID" : "copilot",
+      "markID" : "github-copilot",
       "name" : "Copilot",
       "quotaSources" : [
         {
@@ -873,7 +873,7 @@
     {
       "companyID" : "zhipu",
       "id" : "glm",
-      "markID" : "zai",
+      "markID" : "zhipu",
       "name" : "GLM",
       "quotaSources" : [
         {
@@ -958,7 +958,7 @@
     {
       "companyID" : "meta-ai",
       "id" : "muse-code",
-      "markID" : "muse",
+      "markID" : "muse-code",
       "name" : "Muse Code",
       "quotaSources" : [
         {
@@ -1054,7 +1054,7 @@
     {
       "companyID" : "tencent",
       "id" : "hunyuan",
-      "markID" : "tencent-hunyuan",
+      "markID" : "hunyuan",
       "name" : "Hunyuan",
       "quotaSources" : [
         {
@@ -1078,7 +1078,7 @@
     {
       "companyID" : "bytedance",
       "id" : "doubao",
-      "markID" : "volcengine",
+      "markID" : "doubao",
       "name" : "Doubao",
       "quotaSources" : [
         {
@@ -1102,7 +1102,7 @@
     {
       "companyID" : "baidu",
       "id" : "qianfan",
-      "markID" : "baidu-qianfan",
+      "markID" : "qianfan",
       "name" : "Qianfan",
       "quotaSources" : [
         {

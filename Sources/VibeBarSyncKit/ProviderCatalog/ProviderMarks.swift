@@ -142,24 +142,24 @@ extension ToolType {
         switch self {
         case .codex, .chatgptChat: return .chatGPT
         case .claude:      return .claude
-        case .alibaba, .alibabaTokenPlan: return .alibaba
-        case .gemini:      return .gemini
+        case .alibaba, .alibabaTokenPlan: return .bailian
+        case .gemini:      return .geminiWeb
         case .antigravity: return .antigravity
         case .grok:        return .grok
-        case .copilot:     return .copilot
-        case .zai:         return .zai
+        case .copilot:     return .githubCopilot
+        case .zai:         return .zhipu
         case .minimax:     return .minimax
         case .kimi:        return .kimi
         case .cursor:      return .cursor
-        case .muse:        return .muse
+        case .muse:        return .museCode
         case .museAgent:   return .museAgent
         case .devin:       return .devin
         case .mistralVibe: return .mistralVibe
         case .mimo:        return .mimo
         case .iflytek:     return .iflytek
-        case .tencentHunyuan, .tencentTokenPlan: return .tencentHunyuan
-        case .volcengine, .volcengineAgentPlan: return .volcengine
-        case .baiduQianfan: return .baiduQianfan
+        case .tencentHunyuan, .tencentTokenPlan: return .hunyuan
+        case .volcengine, .volcengineAgentPlan: return .doubao
+        case .baiduQianfan: return .qianfan
         case .vercelTokenPass: return .vercel
         case .openCodeGo:  return .openCodeGo
         case .kilo:        return .kilo

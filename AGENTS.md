@@ -2501,7 +2501,11 @@ does the remaining switches (`Harness.quotaTool`, `companyName`,
 answer) and `docs/contracts/provider-catalog-v1.json` are generated from
 it — regenerate with
 `VIBEBAR_WRITE_PROVIDER_CATALOG=1 swift test --filter ProviderCatalogContractTests`,
-then `Scripts/generate_quota_naming_contract.py`. The tables below are a
+then `Scripts/generate_quota_naming_contract.py` — after any catalogue
+change and after any change to a file under `Resources/ProviderIcons`,
+whose digests the contract carries. A mark's id is the id of the entity
+it stands for (company, product, SubProvider, harness-only, pool), never
+a file or adapter name (`CatalogIdentifiers.swift`). The tables below are a
 reading aid; where they and the catalogue differ, the catalogue wins.
 
 **Quota axis** — what an account is billed against. L1 company → L2

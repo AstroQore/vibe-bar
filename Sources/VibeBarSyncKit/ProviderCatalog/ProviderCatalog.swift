@@ -139,7 +139,10 @@ public enum ProviderCatalog {
                 isDefault: true),
         harness(.grokBuild, "Grok Build", company: .spaceXAI, ledger: .grok, under: .grok, isDefault: true),
         harness(.cursor, "Cursor", company: .spaceXAI, ledger: .cursor, under: .cursor, isDefault: true),
-        harness(.grokBot, "Grok Bot", company: .spaceXAI, ledger: .cursor, under: .grokBot, brandMark: .grokBot),
+        // The ledger stores a tool, not a bucket: Grok Bot's dashboard rows sit
+        // on Cursor's tool, so they are filed with Cursor's — the SubProvider
+        // that tool resolves to — and no per-tool total can tell them apart.
+        harness(.grokBot, "Grok Bot", company: .spaceXAI, ledger: .cursor, under: .cursor, brandMark: .grokBot),
         harness(.museCode, "Muse Code", company: .metaAI, ledger: .muse, under: .museCode, isDefault: true),
         harness(.museAgent, "Muse", company: .metaAI, ledger: .museAgent, under: .museAgent, isDefault: true),
         harness(.devin, "Devin", company: .cognition, ledger: .devin, under: .devin, isDefault: true),
@@ -208,20 +211,20 @@ public enum ProviderCatalog {
         mark(.codex, "ProviderIcon-codex-session"),
         mark(.claude, "ProviderIcon-claude"),
         mark(.anthropic, "ProviderIcon-anthropic"),
-        mark(.alibaba, "ProviderIcon-alibaba"),
-        mark(.gemini, "ProviderIcon-gemini"),
+        mark(.bailian, "ProviderIcon-alibaba"),
+        mark(.geminiWeb, "ProviderIcon-gemini"),
         mark(.googleAI, "ProviderIcon-googleai"),
         mark(.antigravity, "ProviderIcon-antigravity"),
         mark(.grok, "ProviderIcon-grok"),
         mark(.spaceXAI, "ProviderIcon-spacexai"),
         mark(.grokBot, "ProviderIcon-grokbot"),
         mark(.xSubscription, "ProviderIcon-xsubscription"),
-        mark(.copilot, "ProviderIcon-copilot"),
-        mark(.zai, "ProviderIcon-zai"),
+        mark(.githubCopilot, "ProviderIcon-copilot"),
+        mark(.zhipu, "ProviderIcon-zai"),
         mark(.minimax, "ProviderIcon-minimax"),
         mark(.kimi, "ProviderIcon-kimi"),
         mark(.cursor, "ProviderIcon-cursor"),
-        mark(.muse, "ProviderIcon-muse"),
+        mark(.museCode, "ProviderIcon-muse"),
         mark(.museAgent, "ProviderIcon-museagent"),
         mark(.metaAI, "ProviderIcon-metaai"),
         mark(.devin, "ProviderIcon-devin"),
@@ -230,9 +233,9 @@ public enum ProviderCatalog {
         mark(.mistralAI, "ProviderIcon-mistral"),
         mark(.mimo, "ProviderIcon-mimo"),
         mark(.iflytek, "ProviderIcon-iflytek"),
-        mark(.tencentHunyuan, "ProviderIcon-tencentHunyuan"),
-        mark(.volcengine, "ProviderIcon-volcengine"),
-        mark(.baiduQianfan, "ProviderIcon-baiduQianfan"),
+        mark(.hunyuan, "ProviderIcon-tencentHunyuan"),
+        mark(.doubao, "ProviderIcon-volcengine"),
+        mark(.qianfan, "ProviderIcon-baiduQianfan"),
         mark(.openCodeGo, "ProviderIcon-opencodego"),
         mark(.vercel, "ProviderIcon-vercel"),
         mark(.kilo, "ProviderIcon-kilo"),
@@ -321,7 +324,7 @@ public enum ProviderCatalog {
 
     /// The tables a no-quota harness's model label can select as a candidate
     /// (`PriceFamily.isNoQuotaLabelCandidate`) — not a promise of a price.
-    public static let labelPricedFamilies: [PriceFamily] = priceFamilies.filter(\.isNoQuotaLabelCandidate)
+    public static let noQuotaLabelCandidateFamilies: [PriceFamily] = priceFamilies.filter(\.isNoQuotaLabelCandidate)
 
     /// The L1 / L2 / tool names of a quota tool as a whole.
     static func hierarchy(for tool: ToolType) -> ProviderHierarchy {

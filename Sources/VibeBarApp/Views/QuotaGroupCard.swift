@@ -160,7 +160,7 @@ enum QuotaGroupModuleBuilder {
                     tool: head.tool,
                     accountId: head.accountId,
                     title: title,
-                    showsGroupTitle: !(head.tool == .cursor && head.bucket.id == "grok_bot_weekly"),
+                    showsGroupTitle: ProviderCatalog.quotaGrouping(tool: head.tool, bucketID: head.bucket.id) != .ungrouped,
                     chartKey: chartKeys[index],
                     rows: raw[index...end].map {
                         QuotaGroupModule.Row(

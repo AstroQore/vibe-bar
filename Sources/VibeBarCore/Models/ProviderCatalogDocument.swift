@@ -87,8 +87,11 @@ public enum ProviderCatalogDocument {
                 raw values and price-family ids PricingProviderFamily raw values, verbatim; every other id \
                 is lowercase ASCII with hyphens, chosen once and never derived from a display name. An id \
                 names the thing, never a hierarchy that could move (a company's name may be part of a \
-                product's recognisable name); a published id is never renamed or reused, and a later \
-                arrival disambiguates itself. A company is the subject Vibe Bar shows a provider or files a \
+                product's recognisable name); a mark's id is the id of the entity it stands for (a company's \
+                CompanyID, a product's or SubProvider's ProductID or SubProviderID, a harness-only mark's \
+                HarnessID, a pool's PoolID), one id however many entities wear it, and where a company and \
+                its only SubProvider would both claim a mark it belongs to the one the artwork depicts; a \
+                published id is never renamed or reused, and a later arrival disambiguates itself. A company is the subject Vibe Bar shows a provider or files a \
                 harness under, for display: a harness's `companyID` is not a claim about who made it. \
                 `quotaPlacement` (dedicated / misc / none) and `quotaRepresentativeTool` describe the \
                 reference client's layout, not an obligation on other clients. A quota reading (tool, \
@@ -350,6 +353,14 @@ public enum ProviderCatalogDocument {
         line("- An id names the thing, not where it sits: it never encodes a hierarchy that could move. A")
         line("  company's name may still be part of a product's recognisable name (`github-copilot`,")
         line("  `iflytek-spark`, `vercel-token-pass`).")
+        line("- A mark's id is the id of the entity it stands for: a company's mark takes the `CompanyID`, a")
+        line("  product's or SubProvider's the `ProductID` or `SubProviderID`, a mark only a harness wears the")
+        line("  `HarnessID`, a pool's the `PoolID` — never an asset file's name, an adapter's name or a")
+        line("  company-product compound. A mark several entities wear has one id (`chatgpt` for the product")
+        line("  and both its SubProviders; `bailian`, `hunyuan`, `doubao` for both plans of each). Where a")
+        line("  company and its only SubProvider would both claim a mark, it belongs to the one the artwork")
+        line("  depicts, by the file's provenance comment or `<title>` and its current use: `iflytek`, `vercel`")
+        line("  and `zhipu` are companies' marks worn by their only SubProvider. The Marks table says which.")
         line("- A published id is never renamed or reused. Renaming changes a display name only; moving an")
         line("  entity changes its reference (`companyID`, `productID`), not its id. A later entity whose natural")
         line("  name collides with a published id disambiguates itself.")
@@ -419,6 +430,14 @@ public enum ProviderCatalogDocument {
                 line("**Harnesses filed under \(company.name)** (usage axis)")
                 line()
                 harnessTable(harnesses, into: &out)
+                if harnesses.contains(where: { $0.id == .grokBot }) {
+                    line()
+                    line("Grok Bot's usage is filed with Cursor's on the ledger: its dashboard rows are stored on")
+                    line("Cursor's ledger tool, and the ledger stores a tool, not a bucket, so its classification is")
+                    line("that tool's SubProvider, Cursor. Every per-tool or per-SubProvider ledger total counts them")
+                    line("as Cursor's and cannot separate them; only the rows' `grokBot` harness stamp tells them apart.")
+                    line("The harness keeps its own name and mark (Q6).")
+                }
             }
         }
 
@@ -499,11 +518,11 @@ public enum ProviderCatalogDocument {
         line()
         line("## Marks")
         line()
-        line("| Mark | Resource | Worn by |")
-        line("| --- | --- | --- |")
+        line("| Mark | Resource | Stands for | Worn by |")
+        line("| --- | --- | --- | --- |")
         for mark in ProviderCatalog.marks {
             let wearers = wearers(of: mark.id)
-            line("| `\(mark.id.rawValue)` | `\(mark.resourceName)` | "
+            line("| `\(mark.id.rawValue)` | `\(mark.resourceName)` | \(owner(of: mark.id) ?? missing(.unknown)) | "
                 + "\(wearers.isEmpty ? missing(.notApplicable) : wearers.joined(separator: "; ")) |")
         }
 
@@ -631,6 +650,33 @@ public enum ProviderCatalogDocument {
         return result
     }
 
+    /// The entity a mark stands for under the mark rule: the one whose id
+    /// it carries — a wearer, or the company of a wearer that is its only
+    /// SubProvider. Kinds are tried in the order the rule names them.
+    private static func owner(of mark: BrandMarkID) -> String? {
+        let id = mark.rawValue
+        let subProviders = ProviderCatalog.subProviders.filter { $0.markID == mark }
+        if let company = ProviderCatalog.companies.first(where: { company in
+            company.id.rawValue == id && (company.markID == mark || subProviders.contains {
+                $0.companyID == company.id && ProviderCatalog.subProviders(ofCompany: company.id).count == 1
+                    && ProviderCatalog.subProvider(SubProviderID(rawValue: id)) == nil
+            })
+        }) { return "company \(company.name)" }
+        if let product = ProviderCatalog.products.first(where: { $0.id.rawValue == id && $0.markID == mark }) {
+            return "product \(product.name)"
+        }
+        if let subProvider = subProviders.first(where: { $0.id.rawValue == id }) {
+            return "SubProvider \(subProvider.name)"
+        }
+        if let pool = ProviderCatalog.pools.first(where: { $0.id.rawValue == id && $0.markID == mark }) {
+            return "pool \(pool.name)"
+        }
+        if let harness = ProviderCatalog.harnesses.first(where: { $0.id.rawValue == id && $0.markID == mark }) {
+            return "harness \(harness.displayName)"
+        }
+        return nil
+    }
+
     // MARK: - Open questions
 
     struct OpenQuestion {
@@ -692,9 +738,9 @@ public enum ProviderCatalogDocument {
         OpenQuestion(
             title: "Grok Bot's usage.",
             status: .unknown,
-            state: "Grok Bot's local cache gives sessions only, with no model, tokens or cost. Cursor's dashboard ledger does carry its requests: an event whose `clientType` is \"grok-bot\", or whose model name starts with \"grok-bot\", is stamped harness `grokBot` (`CursorCostUsageFetcher.isGrokBot`) and stored on Cursor's ledger tool with the dashboard's model, tokens and cost — Grok Bot's ledger classification. The naming spec (`vibebar://naming-spec`) says the same. What is open is whether that attribution should stay.",
+            state: "Grok Bot's local cache gives sessions only, with no model, tokens or cost. Cursor's dashboard ledger does carry its requests: an event whose `clientType` is \"grok-bot\", or whose model name starts with \"grok-bot\", is stamped harness `grokBot` (`CursorCostUsageFetcher.isGrokBot`) and stored on Cursor's ledger tool with the dashboard's model, tokens and cost. The ledger stores a tool, not a bucket, so those rows are filed with Cursor's: the harness's ledger classification is tool `cursor` under SubProvider Cursor, and every per-tool or per-SubProvider ledger total counts Grok Bot's usage as Cursor's and cannot separate it — only the rows' harness stamp does. The catalogue therefore records no ledger relation between harness Grok Bot and SubProvider Grok Bot (Cursor's `grok_bot_weekly` bucket); linking them would be an inference the ledger cannot back. What is open is whether the harness stamp should stay.",
             candidates: [
-                "(a) Keep it: local sessions without usage, dashboard usage under Grok Bot (today).",
+                "(a) Keep it: local sessions without usage, dashboard usage stamped harness Grok Bot and filed with Cursor's (today).",
                 "(b) Stop attributing those events to Grok Bot and leave them under Cursor.",
             ]
         ),

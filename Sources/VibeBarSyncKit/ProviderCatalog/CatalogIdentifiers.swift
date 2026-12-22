@@ -31,6 +31,18 @@ import Foundation
 //   recognisable name (`github-copilot`, `iflytek-spark`,
 //   `vercel-token-pass`), because that is what tells two same-named
 //   products apart, not a claim about who owns them.
+// - **A mark's id is the id of the entity it stands for.** A company's mark
+//   takes the `CompanyID`'s value, a product's or SubProvider's mark the
+//   `ProductID`'s or `SubProviderID`'s, a mark only a harness wears the
+//   `HarnessID`'s, a pool's mark the `PoolID`'s — never an asset file's
+//   name, an adapter's name or a company-product compound. A mark several
+//   entities wear has one id: a product's mark worn by its SubProviders
+//   (`chatgpt`), a SubProvider's worn by all of its plans (`bailian`,
+//   `hunyuan`, `doubao`). Where a company and its only SubProvider would both
+//   claim a mark, it belongs to the one the artwork depicts, by the file's
+//   provenance comment (or `<title>`) and its current use: `iflytek`,
+//   `vercel` and `zhipu` are companies' marks worn by their only
+//   SubProvider; `bailian` and `github-copilot` are the SubProviders' own.
 // - **A published identifier is never renamed and never reused.** Renaming
 //   an entity changes its display name only; moving it to another parent
 //   changes the reference (`companyID`, `productID`), not its own id; a
@@ -38,7 +50,7 @@ import Foundation
 //   with a published id, the later one disambiguates itself; the published
 //   id keeps its meaning.
 //
-// `ProviderCatalogTests` enforces the spelling and uniqueness rules.
+// `ProviderCatalogTests` enforces the spelling, uniqueness and mark rules.
 
 /// The shape every catalogue identifier shares: a string in a typed wrapper.
 public protocol CatalogIdentifier: RawRepresentable, Hashable, Comparable, Codable, Sendable,
@@ -212,40 +224,83 @@ extension PriceFamilyID {
 }
 
 extension BrandMarkID {
-    /// ChatGPT's mark (`ProviderIcon-codex`): worn by ChatGPT Agentic,
-    /// ChatGPT Chat and, borrowed, by OpenAI.
+    // Each id is the id of the entity the mark stands for (the mark rule in
+    // the stability rules above); the asset file is an attribute
+    // (`ProviderCatalog.marks`) and keeps its own name.
+
+    /// Product ChatGPT's mark (`ProviderIcon-codex`): worn by both of its
+    /// SubProviders, ChatGPT Agentic and ChatGPT Chat, and borrowed by OpenAI.
     public static let chatGPT = BrandMarkID(rawValue: "chatgpt")
-    /// The Codex harness's mark (`ProviderIcon-codex-session`).
+    /// Harness Codex's mark (`ProviderIcon-codex-session`), worn by no
+    /// other entity.
     public static let codex = BrandMarkID(rawValue: "codex")
+    /// SubProvider Claude.
     public static let claude = BrandMarkID(rawValue: "claude")
+    /// Company Anthropic.
     public static let anthropic = BrandMarkID(rawValue: "anthropic")
-    public static let alibaba = BrandMarkID(rawValue: "alibaba")
-    public static let gemini = BrandMarkID(rawValue: "gemini")
+    /// SubProvider Bailian (`ProviderIcon-alibaba`), worn by both its plans.
+    /// The file states no provenance; the mark has only ever been Bailian's.
+    public static let bailian = BrandMarkID(rawValue: "bailian")
+    /// SubProvider Gemini Web (`ProviderIcon-gemini`).
+    public static let geminiWeb = BrandMarkID(rawValue: "gemini-web")
+    /// Company Google AI.
     public static let googleAI = BrandMarkID(rawValue: "google-ai")
+    /// SubProvider AntiGravity.
     public static let antigravity = BrandMarkID(rawValue: "antigravity")
+    /// SubProvider Grok.
     public static let grok = BrandMarkID(rawValue: "grok")
+    /// Company SpaceXAI.
     public static let spaceXAI = BrandMarkID(rawValue: "spacexai")
+    /// SubProvider Grok Bot.
     public static let grokBot = BrandMarkID(rawValue: "grok-bot")
+    /// Pool X Subscription.
     public static let xSubscription = BrandMarkID(rawValue: "x-subscription")
-    public static let copilot = BrandMarkID(rawValue: "copilot")
-    public static let zai = BrandMarkID(rawValue: "zai")
+    /// SubProvider Copilot (`ProviderIcon-copilot`): the artwork is
+    /// Copilot's, not GitHub's.
+    public static let githubCopilot = BrandMarkID(rawValue: "github-copilot")
+    /// Company Zhipu (`ProviderIcon-zai`): the artwork is the Z.ai mark,
+    /// the company's own name for itself, worn by its only SubProvider, GLM.
+    public static let zhipu = BrandMarkID(rawValue: "zhipu")
+    /// MiniMax (`<title>MiniMax</title>`): company and SubProvider share the
+    /// id, so either reading gives the same value.
     public static let minimax = BrandMarkID(rawValue: "minimax")
+    /// SubProvider Kimi.
     public static let kimi = BrandMarkID(rawValue: "kimi")
+    /// SubProvider Cursor.
     public static let cursor = BrandMarkID(rawValue: "cursor")
-    public static let muse = BrandMarkID(rawValue: "muse")
+    /// SubProvider Muse Code (`ProviderIcon-muse`).
+    public static let museCode = BrandMarkID(rawValue: "muse-code")
+    /// SubProvider Muse (`ProviderIcon-museagent`), whose id is `muse-agent`.
     public static let museAgent = BrandMarkID(rawValue: "muse-agent")
+    /// Company Meta AI.
     public static let metaAI = BrandMarkID(rawValue: "meta-ai")
+    /// SubProvider Devin.
     public static let devin = BrandMarkID(rawValue: "devin")
+    /// Company Cognition.
     public static let cognition = BrandMarkID(rawValue: "cognition")
+    /// SubProvider Mistral Vibe.
     public static let mistralVibe = BrandMarkID(rawValue: "mistral-vibe")
+    /// Company Mistral AI.
     public static let mistralAI = BrandMarkID(rawValue: "mistral-ai")
+    /// SubProvider MiMo.
     public static let mimo = BrandMarkID(rawValue: "mimo")
+    /// Company iFlytek (`<title>iFLYTEK</title>`), worn by its only
+    /// SubProvider, Spark.
     public static let iflytek = BrandMarkID(rawValue: "iflytek")
-    public static let tencentHunyuan = BrandMarkID(rawValue: "tencent-hunyuan")
-    public static let volcengine = BrandMarkID(rawValue: "volcengine")
-    public static let baiduQianfan = BrandMarkID(rawValue: "baidu-qianfan")
+    /// SubProvider Hunyuan (`<title>Hunyuan</title>`), worn by both its plans.
+    public static let hunyuan = BrandMarkID(rawValue: "hunyuan")
+    /// SubProvider Doubao (`ProviderIcon-volcengine`), worn by both its
+    /// plans. The artwork is Volcengine's, which is no catalogue entity.
+    public static let doubao = BrandMarkID(rawValue: "doubao")
+    /// SubProvider Qianfan (`<title>Baidu Qianfan</title>`).
+    public static let qianfan = BrandMarkID(rawValue: "qianfan")
+    /// SubProvider OpenCode Go, borrowed by the OpenCode harness.
     public static let openCodeGo = BrandMarkID(rawValue: "opencode-go")
+    /// Company Vercel (`ProviderIcon-vercel`, Vercel's triangle), worn by
+    /// its only SubProvider, Token Pass.
     public static let vercel = BrandMarkID(rawValue: "vercel")
+    /// Kilo, Kiro, Ollama, OpenRouter and Warp: company and SubProvider share
+    /// the id.
     public static let kilo = BrandMarkID(rawValue: "kilo")
     public static let kiro = BrandMarkID(rawValue: "kiro")
     public static let ollama = BrandMarkID(rawValue: "ollama")

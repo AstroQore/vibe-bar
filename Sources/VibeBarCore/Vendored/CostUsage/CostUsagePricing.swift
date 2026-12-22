@@ -708,7 +708,7 @@ public enum CostUsagePricing {
     }
 
     /// The tables a no-quota harness's label can be tried against. The raw
-    /// values are `ProviderCatalog.labelPricedFamilies` ids (`PriceFamilyID`).
+    /// values are `ProviderCatalog.noQuotaLabelCandidateFamilies` ids (`PriceFamilyID`).
     enum NoQuotaPriceTable: String, CaseIterable, Sendable {
         case claude, codex, gemini, grok, mistral, muse
     }

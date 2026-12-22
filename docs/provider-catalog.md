@@ -51,6 +51,14 @@ Every cell states a fact or says which of four it is:
 - An id names the thing, not where it sits: it never encodes a hierarchy that could move. A
   company's name may still be part of a product's recognisable name (`github-copilot`,
   `iflytek-spark`, `vercel-token-pass`).
+- A mark's id is the id of the entity it stands for: a company's mark takes the `CompanyID`, a
+  product's or SubProvider's the `ProductID` or `SubProviderID`, a mark only a harness wears the
+  `HarnessID`, a pool's the `PoolID` — never an asset file's name, an adapter's name or a
+  company-product compound. A mark several entities wear has one id (`chatgpt` for the product
+  and both its SubProviders; `bailian`, `hunyuan`, `doubao` for both plans of each). Where a
+  company and its only SubProvider would both claim a mark, it belongs to the one the artwork
+  depicts, by the file's provenance comment or `<title>` and its current use: `iflytek`, `vercel`
+  and `zhipu` are companies' marks worn by their only SubProvider. The Marks table says which.
 - A published id is never renamed or reused. Renaming changes a display name only; moving an
   entity changes its reference (`companyID`, `productID`), not its id. A later entity whose natural
   name collides with a published id disambiguates itself.
@@ -152,14 +160,14 @@ Mark: `google-ai`.
 
 | SubProvider (L2) | id | Product | Quota source | Buckets | Tool name | Grouping | Mark |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Gemini Web | `gemini-web` | *not applicable* | `gemini` | all | Gemini Web | byNamingRules | `gemini` |
+| Gemini Web | `gemini-web` | *not applicable* | `gemini` | all | Gemini Web | byNamingRules | `gemini-web` |
 | AntiGravity | `antigravity` | *not applicable* | `antigravity` | all | AntiGravity | byNamingRules | `antigravity` |
 
 **Harnesses filed under Google AI** (usage axis)
 
 | Harness | id | Ledger tool | Ledger SubProvider | Default for tool | Mark |
 | --- | --- | --- | --- | --- | --- |
-| Gemini CLI | `geminiCLI` | `gemini` | Gemini Web (`gemini-web`) | yes | `gemini` |
+| Gemini CLI | `geminiCLI` | `gemini` | Gemini Web (`gemini-web`) | yes | `gemini-web` |
 | AntiGravity | `antigravity` | `antigravity` | AntiGravity (`antigravity`) | yes | `antigravity` |
 
 ## SpaceXAI
@@ -180,7 +188,13 @@ Mark: `spacexai`.
 | --- | --- | --- | --- | --- | --- |
 | Grok Build | `grokBuild` | `grok` | Grok (`grok`) | yes | `grok` |
 | Cursor | `cursor` | `cursor` | Cursor (`cursor`) | yes | `cursor` |
-| Grok Bot | `grokBot` | `cursor` | Grok Bot (`grok-bot`) | no | `grok-bot` |
+| Grok Bot | `grokBot` | `cursor` | Cursor (`cursor`) | no | `grok-bot` |
+
+Grok Bot's usage is filed with Cursor's on the ledger: its dashboard rows are stored on
+Cursor's ledger tool, and the ledger stores a tool, not a bucket, so its classification is
+that tool's SubProvider, Cursor. Every per-tool or per-SubProvider ledger total counts them
+as Cursor's and cannot separate them; only the rows' `grokBot` harness stamp tells them apart.
+The harness keeps its own name and mark (Q6).
 
 ## Meta AI
 
@@ -190,14 +204,14 @@ Mark: `meta-ai`.
 
 | SubProvider (L2) | id | Product | Quota source | Buckets | Tool name | Grouping | Mark |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Muse Code | `muse-code` | *not applicable* | `muse` | all | Muse Code | byNamingRules | `muse` |
+| Muse Code | `muse-code` | *not applicable* | `muse` | all | Muse Code | byNamingRules | `muse-code` |
 | Muse | `muse-agent` | *not applicable* | `museAgent` | all | Muse | byNamingRules | `muse-agent` |
 
 **Harnesses filed under Meta AI** (usage axis)
 
 | Harness | id | Ledger tool | Ledger SubProvider | Default for tool | Mark |
 | --- | --- | --- | --- | --- | --- |
-| Muse Code | `museCode` | `muse` | Muse Code (`muse-code`) | yes | `muse` |
+| Muse Code | `museCode` | `muse` | Muse Code (`muse-code`) | yes | `muse-code` |
 | Muse | `museAgent` | `museAgent` | Muse (`muse-agent`) | yes | `muse-agent` |
 
 ## Cognition
@@ -241,19 +255,19 @@ last three columns are other names the code gives the same provider (`ToolType.d
 
 | Company | SubProvider (L2) | id | Product | Quota source | Tool name | Mark | Long name | Menu title | Status-page name |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Alibaba | Bailian | `bailian` | *not applicable* | `alibaba` | Coding Plan | `alibaba` | Alibaba Bailian Coding Plan | Bailian | Alibaba |
-| Alibaba | Bailian | `bailian` | *not applicable* | `alibabaTokenPlan` | Token Plan | `alibaba` | Alibaba Bailian Token Plan | Bailian | Alibaba |
-| GitHub | Copilot | `github-copilot` | *not applicable* | `copilot` | GitHub Copilot | `copilot` | GitHub - Copilot | Copilot | GitHub |
-| Zhipu | GLM | `glm` | *not applicable* | `zai` | GLM Coding Plan | `zai` | Zhipu GLM Coding Plan | Zhipu GLM | Z.ai |
+| Alibaba | Bailian | `bailian` | *not applicable* | `alibaba` | Coding Plan | `bailian` | Alibaba Bailian Coding Plan | Bailian | Alibaba |
+| Alibaba | Bailian | `bailian` | *not applicable* | `alibabaTokenPlan` | Token Plan | `bailian` | Alibaba Bailian Token Plan | Bailian | Alibaba |
+| GitHub | Copilot | `github-copilot` | *not applicable* | `copilot` | GitHub Copilot | `github-copilot` | GitHub - Copilot | Copilot | GitHub |
+| Zhipu | GLM | `glm` | *not applicable* | `zai` | GLM Coding Plan | `zhipu` | Zhipu GLM Coding Plan | Zhipu GLM | Z.ai |
 | MiniMax | MiniMax | `minimax` | *not applicable* | `minimax` | MiniMax Token Plan | `minimax` | MiniMax Token Plan | MiniMax | MiniMax |
 | Moonshot | Kimi | `kimi` | *not applicable* | `kimi` | Kimi Coding Plan | `kimi` | Kimi Coding Plan | Kimi | Moonshot |
 | Xiaomi | MiMo | `mimo` | *not applicable* | `mimo` | MiMo Token Plan | `mimo` | Xiaomi MiMo Token Plan | Xiaomi MiMo | Xiaomi |
 | iFlytek | Spark | `iflytek-spark` | *not applicable* | `iflytek` | Spark Coding Plan | `iflytek` | iFlytek Spark Coding Plan | iFlytek Spark | iFlytek |
-| Tencent | Hunyuan | `hunyuan` | *not applicable* | `tencentHunyuan` | Hunyuan Coding Plan | `tencent-hunyuan` | Tencent Hunyuan Coding Plan | Tencent Hunyuan | Tencent Cloud |
-| Tencent | Hunyuan | `hunyuan` | *not applicable* | `tencentTokenPlan` | Hunyuan Token Plan | `tencent-hunyuan` | Tencent Hunyuan Token Plan | Tencent Hunyuan | Tencent Cloud |
-| ByteDance | Doubao | `doubao` | *not applicable* | `volcengine` | Doubao Coding Plan | `volcengine` | Volcengine Coding Plan | Volcengine | Volcengine |
-| ByteDance | Doubao | `doubao` | *not applicable* | `volcengineAgentPlan` | Doubao Agent Plan | `volcengine` | Volcengine Agent Plan | Volcengine | Volcengine |
-| Baidu | Qianfan | `qianfan` | *not applicable* | `baiduQianfan` | Qianfan Coding Plan | `baidu-qianfan` | Baidu Qianfan Coding Plan | Baidu Qianfan | Baidu Qianfan |
+| Tencent | Hunyuan | `hunyuan` | *not applicable* | `tencentHunyuan` | Hunyuan Coding Plan | `hunyuan` | Tencent Hunyuan Coding Plan | Tencent Hunyuan | Tencent Cloud |
+| Tencent | Hunyuan | `hunyuan` | *not applicable* | `tencentTokenPlan` | Hunyuan Token Plan | `hunyuan` | Tencent Hunyuan Token Plan | Tencent Hunyuan | Tencent Cloud |
+| ByteDance | Doubao | `doubao` | *not applicable* | `volcengine` | Doubao Coding Plan | `doubao` | Volcengine Coding Plan | Volcengine | Volcengine |
+| ByteDance | Doubao | `doubao` | *not applicable* | `volcengineAgentPlan` | Doubao Agent Plan | `doubao` | Volcengine Agent Plan | Volcengine | Volcengine |
+| Baidu | Qianfan | `qianfan` | *not applicable* | `baiduQianfan` | Qianfan Coding Plan | `qianfan` | Baidu Qianfan Coding Plan | Baidu Qianfan | Baidu Qianfan |
 | OpenCode | OpenCode Go | `opencode-go` | *not applicable* | `openCodeGo` | OpenCode Go | `opencode-go` | OpenCode Go | OpenCode Go | OpenCode |
 | Vercel | Token Pass | `vercel-token-pass` | *not applicable* | `vercelTokenPass` | Vercel Token Pass | `vercel` | Vercel Token Pass | Vercel Token Pass | Vercel |
 | Kilo | Kilo | `kilo` | *not applicable* | `kilo` | Kilo | `kilo` | Kilo | Kilo | Kilo |
@@ -317,44 +331,44 @@ another family's model is priced from that family's table at scan time
 
 ## Marks
 
-| Mark | Resource | Worn by |
-| --- | --- | --- |
-| `chatgpt` | `ProviderIcon-codex` | company OpenAI; product ChatGPT; SubProvider ChatGPT Agentic, ChatGPT Chat; harness ChatGPT Work |
-| `codex` | `ProviderIcon-codex-session` | harness Codex |
-| `claude` | `ProviderIcon-claude` | SubProvider Claude; harness Claude Code, Claude Cowork |
-| `anthropic` | `ProviderIcon-anthropic` | company Anthropic |
-| `alibaba` | `ProviderIcon-alibaba` | SubProvider Bailian |
-| `gemini` | `ProviderIcon-gemini` | SubProvider Gemini Web; harness Gemini CLI |
-| `google-ai` | `ProviderIcon-googleai` | company Google AI |
-| `antigravity` | `ProviderIcon-antigravity` | SubProvider AntiGravity; harness AntiGravity |
-| `grok` | `ProviderIcon-grok` | SubProvider Grok; harness Grok Build |
-| `spacexai` | `ProviderIcon-spacexai` | company SpaceXAI |
-| `grok-bot` | `ProviderIcon-grokbot` | SubProvider Grok Bot; harness Grok Bot |
-| `x-subscription` | `ProviderIcon-xsubscription` | pool X Subscription |
-| `copilot` | `ProviderIcon-copilot` | SubProvider Copilot |
-| `zai` | `ProviderIcon-zai` | SubProvider GLM |
-| `minimax` | `ProviderIcon-minimax` | SubProvider MiniMax |
-| `kimi` | `ProviderIcon-kimi` | SubProvider Kimi |
-| `cursor` | `ProviderIcon-cursor` | SubProvider Cursor; harness Cursor |
-| `muse` | `ProviderIcon-muse` | SubProvider Muse Code; harness Muse Code |
-| `muse-agent` | `ProviderIcon-museagent` | SubProvider Muse; harness Muse |
-| `meta-ai` | `ProviderIcon-metaai` | company Meta AI |
-| `devin` | `ProviderIcon-devin` | SubProvider Devin; harness Devin |
-| `cognition` | `ProviderIcon-cognition` | company Cognition |
-| `mistral-vibe` | `ProviderIcon-mistral-vibe` | SubProvider Mistral Vibe; harness Mistral Vibe |
-| `mistral-ai` | `ProviderIcon-mistral` | company Mistral AI |
-| `mimo` | `ProviderIcon-mimo` | SubProvider MiMo |
-| `iflytek` | `ProviderIcon-iflytek` | SubProvider Spark |
-| `tencent-hunyuan` | `ProviderIcon-tencentHunyuan` | SubProvider Hunyuan |
-| `volcengine` | `ProviderIcon-volcengine` | SubProvider Doubao |
-| `baidu-qianfan` | `ProviderIcon-baiduQianfan` | SubProvider Qianfan |
-| `opencode-go` | `ProviderIcon-opencodego` | SubProvider OpenCode Go; harness OpenCode |
-| `vercel` | `ProviderIcon-vercel` | SubProvider Token Pass |
-| `kilo` | `ProviderIcon-kilo` | SubProvider Kilo |
-| `kiro` | `ProviderIcon-kiro` | SubProvider Kiro |
-| `ollama` | `ProviderIcon-ollama` | SubProvider Ollama |
-| `openrouter` | `ProviderIcon-openrouter` | SubProvider OpenRouter |
-| `warp` | `ProviderIcon-warp` | SubProvider Warp |
+| Mark | Resource | Stands for | Worn by |
+| --- | --- | --- | --- |
+| `chatgpt` | `ProviderIcon-codex` | product ChatGPT | company OpenAI; product ChatGPT; SubProvider ChatGPT Agentic, ChatGPT Chat; harness ChatGPT Work |
+| `codex` | `ProviderIcon-codex-session` | harness Codex | harness Codex |
+| `claude` | `ProviderIcon-claude` | SubProvider Claude | SubProvider Claude; harness Claude Code, Claude Cowork |
+| `anthropic` | `ProviderIcon-anthropic` | company Anthropic | company Anthropic |
+| `bailian` | `ProviderIcon-alibaba` | SubProvider Bailian | SubProvider Bailian |
+| `gemini-web` | `ProviderIcon-gemini` | SubProvider Gemini Web | SubProvider Gemini Web; harness Gemini CLI |
+| `google-ai` | `ProviderIcon-googleai` | company Google AI | company Google AI |
+| `antigravity` | `ProviderIcon-antigravity` | SubProvider AntiGravity | SubProvider AntiGravity; harness AntiGravity |
+| `grok` | `ProviderIcon-grok` | SubProvider Grok | SubProvider Grok; harness Grok Build |
+| `spacexai` | `ProviderIcon-spacexai` | company SpaceXAI | company SpaceXAI |
+| `grok-bot` | `ProviderIcon-grokbot` | SubProvider Grok Bot | SubProvider Grok Bot; harness Grok Bot |
+| `x-subscription` | `ProviderIcon-xsubscription` | pool X Subscription | pool X Subscription |
+| `github-copilot` | `ProviderIcon-copilot` | SubProvider Copilot | SubProvider Copilot |
+| `zhipu` | `ProviderIcon-zai` | company Zhipu | SubProvider GLM |
+| `minimax` | `ProviderIcon-minimax` | SubProvider MiniMax | SubProvider MiniMax |
+| `kimi` | `ProviderIcon-kimi` | SubProvider Kimi | SubProvider Kimi |
+| `cursor` | `ProviderIcon-cursor` | SubProvider Cursor | SubProvider Cursor; harness Cursor |
+| `muse-code` | `ProviderIcon-muse` | SubProvider Muse Code | SubProvider Muse Code; harness Muse Code |
+| `muse-agent` | `ProviderIcon-museagent` | SubProvider Muse | SubProvider Muse; harness Muse |
+| `meta-ai` | `ProviderIcon-metaai` | company Meta AI | company Meta AI |
+| `devin` | `ProviderIcon-devin` | SubProvider Devin | SubProvider Devin; harness Devin |
+| `cognition` | `ProviderIcon-cognition` | company Cognition | company Cognition |
+| `mistral-vibe` | `ProviderIcon-mistral-vibe` | SubProvider Mistral Vibe | SubProvider Mistral Vibe; harness Mistral Vibe |
+| `mistral-ai` | `ProviderIcon-mistral` | company Mistral AI | company Mistral AI |
+| `mimo` | `ProviderIcon-mimo` | SubProvider MiMo | SubProvider MiMo |
+| `iflytek` | `ProviderIcon-iflytek` | company iFlytek | SubProvider Spark |
+| `hunyuan` | `ProviderIcon-tencentHunyuan` | SubProvider Hunyuan | SubProvider Hunyuan |
+| `doubao` | `ProviderIcon-volcengine` | SubProvider Doubao | SubProvider Doubao |
+| `qianfan` | `ProviderIcon-baiduQianfan` | SubProvider Qianfan | SubProvider Qianfan |
+| `opencode-go` | `ProviderIcon-opencodego` | SubProvider OpenCode Go | SubProvider OpenCode Go; harness OpenCode |
+| `vercel` | `ProviderIcon-vercel` | company Vercel | SubProvider Token Pass |
+| `kilo` | `ProviderIcon-kilo` | SubProvider Kilo | SubProvider Kilo |
+| `kiro` | `ProviderIcon-kiro` | SubProvider Kiro | SubProvider Kiro |
+| `ollama` | `ProviderIcon-ollama` | SubProvider Ollama | SubProvider Ollama |
+| `openrouter` | `ProviderIcon-openrouter` | SubProvider OpenRouter | SubProvider OpenRouter |
+| `warp` | `ProviderIcon-warp` | SubProvider Warp | SubProvider Warp |
 
 ## Open questions
 
@@ -402,9 +416,9 @@ Cursor is its own SpaceXAI SubProvider and its own harness. The Bugbot share lab
 
 **Q6. Grok Bot's usage.** Status: *unknown*.
 
-Grok Bot's local cache gives sessions only, with no model, tokens or cost. Cursor's dashboard ledger does carry its requests: an event whose `clientType` is "grok-bot", or whose model name starts with "grok-bot", is stamped harness `grokBot` (`CursorCostUsageFetcher.isGrokBot`) and stored on Cursor's ledger tool with the dashboard's model, tokens and cost — Grok Bot's ledger classification. The naming spec (`vibebar://naming-spec`) says the same. What is open is whether that attribution should stay.
+Grok Bot's local cache gives sessions only, with no model, tokens or cost. Cursor's dashboard ledger does carry its requests: an event whose `clientType` is "grok-bot", or whose model name starts with "grok-bot", is stamped harness `grokBot` (`CursorCostUsageFetcher.isGrokBot`) and stored on Cursor's ledger tool with the dashboard's model, tokens and cost. The ledger stores a tool, not a bucket, so those rows are filed with Cursor's: the harness's ledger classification is tool `cursor` under SubProvider Cursor, and every per-tool or per-SubProvider ledger total counts Grok Bot's usage as Cursor's and cannot separate it — only the rows' harness stamp does. The catalogue therefore records no ledger relation between harness Grok Bot and SubProvider Grok Bot (Cursor's `grok_bot_weekly` bucket); linking them would be an inference the ledger cannot back. What is open is whether the harness stamp should stay.
 
-- (a) Keep it: local sessions without usage, dashboard usage under Grok Bot (today).
+- (a) Keep it: local sessions without usage, dashboard usage stamped harness Grok Bot and filed with Cursor's (today).
 - (b) Stop attributing those events to Grok Bot and leave them under Cursor.
 
 **Q7. What is the X Subscription?** Status: *unknown*.

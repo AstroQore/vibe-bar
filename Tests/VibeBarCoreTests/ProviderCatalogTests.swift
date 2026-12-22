@@ -58,10 +58,10 @@ final class ProviderCatalogTests: XCTestCase {
         for harness in Harness.allCases {
             XCTAssertEqual(harness.catalogID.harness, harness)
             XCTAssertEqual(ProviderCatalog.harness(for: harness)?.id, harness.catalogID)
-            XCTAssertEqual(ProviderCatalog.harness(id: harness.rawValue)?.id, harness.catalogID)
+            XCTAssertEqual(ProviderCatalog.harness(rawValue: harness.rawValue)?.id, harness.catalogID)
         }
         XCTAssertNil(HarnessID(rawValue: "notAHarness").harness)
-        XCTAssertNil(ProviderCatalog.harness(id: "notAHarness"))
+        XCTAssertNil(ProviderCatalog.harness(rawValue: "notAHarness"))
     }
 
     /// The kit projects the session library's display names; this proves the
@@ -221,6 +221,39 @@ final class ProviderCatalogTests: XCTestCase {
         }
     }
 
+    /// The ledger stores a tool, not a bucket, so a harness's rows can only
+    /// be filed under the SubProvider its ledger tool as a whole resolves to.
+    /// A bucket-scoped SubProvider (Grok Bot's `grok_bot_weekly`) is never a
+    /// ledger classification.
+    func testALedgerClassificationIsTheSubProviderItsToolResolvesTo() {
+        for harness in ProviderCatalog.harnesses {
+            let classification = harness.ledgerClassification
+            guard let id = classification.subProviderID else { continue }
+            XCTAssertEqual(ProviderCatalog.quotaIdentity(tool: classification.tool, bucketID: nil)?.subProvider.id, id,
+                           harness.id.rawValue)
+        }
+    }
+
+    /// Grok Bot's dashboard rows sit on Cursor's ledger tool and are filed
+    /// with Cursor's; the harness keeps its own name and mark.
+    func testGrokBotsUsageIsFiledWithCursors() throws {
+        let grokBot = try XCTUnwrap(ProviderCatalog.harness(.grokBot))
+        XCTAssertEqual(grokBot.ledgerClassification,
+                       LedgerClassification(tool: .cursor, subProviderID: .cursor, defaultForTool: false))
+        XCTAssertEqual(grokBot.displayName, "Grok Bot")
+        XCTAssertEqual(grokBot.mark, .brand(.grokBot))
+        XCTAssertEqual(ProviderCatalog.harnesses(ledgerClassifiedUnder: .cursor).map(\.id), [.cursor, .grokBot])
+        XCTAssertEqual(ProviderCatalog.harnesses(ledgerClassifiedUnder: .grokBot), [])
+        XCTAssertEqual(ProviderCatalog.ledgerDefaultHarness(for: .cursor)?.id, .cursor)
+        // Every harness on one ledger tool shares that tool's SubProvider, so
+        // a per-tool total and a per-SubProvider total agree.
+        let byTool = Dictionary(grouping: ProviderCatalog.harnesses.filter { $0.ledgerClassification.subProviderID != nil },
+                                by: \.ledgerTool)
+        for (tool, harnesses) in byTool {
+            XCTAssertEqual(Set(harnesses.compactMap(\.ledgerClassification.subProviderID)).count, 1, tool.rawValue)
+        }
+    }
+
     func testTheNoQuotaLedgerToolHasNoSubProvider() {
         for harness in ProviderCatalog.harnesses {
             let classification = harness.ledgerClassification
@@ -268,6 +301,42 @@ final class ProviderCatalogTests: XCTestCase {
             .isConsistent(with: hunyuan))
     }
 
+    // MARK: - Mark identifiers
+
+    /// Marks that depict a company and are worn only by that company's sole
+    /// SubProvider. Each is a reading of the artwork (its provenance comment
+    /// or `<title>`), so it is pinned here rather than inferred.
+    private let companyMarksWornBySoleSubProvider: Set<BrandMarkID> = [.iflytek, .vercel, .zhipu]
+
+    /// The mark rule: a mark's id is the id of the entity it stands for — a
+    /// company, product, SubProvider or pool that wears it, a harness when
+    /// only harnesses wear it, or (pinned above) the company whose only
+    /// SubProvider wears it. Never an asset name, adapter name or compound.
+    func testAMarksIDIsTheIDOfTheEntityItStandsFor() {
+        for mark in ProviderCatalog.marks {
+            let id = mark.id.rawValue
+            let companies = ProviderCatalog.companies.filter { $0.markID == mark.id }.map(\.id.rawValue)
+            let products = ProviderCatalog.products.filter { $0.markID == mark.id }.map(\.id.rawValue)
+            let subProviders = ProviderCatalog.subProviders.filter { $0.markID == mark.id }
+            let pools = ProviderCatalog.pools.filter { $0.markID == mark.id }.map(\.id.rawValue)
+            let harnesses = ProviderCatalog.harnesses.filter { $0.markID == mark.id }.map(\.id.rawValue)
+            let nonHarness = companies + products + subProviders.map(\.id.rawValue) + pools
+            XCTAssertFalse(nonHarness.isEmpty && harnesses.isEmpty, "\(id) is worn by nothing")
+
+            if companyMarksWornBySoleSubProvider.contains(mark.id) {
+                let owner = subProviders.first {
+                    $0.companyID.rawValue == id && ProviderCatalog.subProviders(ofCompany: $0.companyID).count == 1
+                }
+                XCTAssertNotNil(owner, "\(id) must be the company of the only SubProvider that wears it")
+                XCTAssertNotNil(ProviderCatalog.company(CompanyID(rawValue: id)), id)
+                continue
+            }
+            let candidates = nonHarness.isEmpty ? harnesses : nonHarness
+            XCTAssertTrue(candidates.contains(id),
+                          "\(id) (\(mark.resourceName)) is not the id of an entity that wears it: \(candidates)")
+        }
+    }
+
     // MARK: - Relation indexes
 
     /// The indexed relations answer exactly what a scan of the tables does.
@@ -294,7 +363,7 @@ final class ProviderCatalogTests: XCTestCase {
                                $0.ledgerClassification.defaultForTool && $0.ledgerClassification.tool == tool
                            })
         }
-        XCTAssertEqual(ProviderCatalog.labelPricedFamilies, ProviderCatalog.priceFamilies.filter(\.isNoQuotaLabelCandidate))
+        XCTAssertEqual(ProviderCatalog.noQuotaLabelCandidateFamilies, ProviderCatalog.priceFamilies.filter(\.isNoQuotaLabelCandidate))
         XCTAssertEqual(ProviderCatalog.products(ofCompany: CompanyID(rawValue: "not-a-company")), [])
         XCTAssertEqual(ProviderCatalog.harnesses(ledgerClassifiedUnder: SubProviderID(rawValue: "not-one")), [])
     }
@@ -426,7 +495,7 @@ final class ProviderCatalogTests: XCTestCase {
     /// label-candidate families: a family the pricer cannot name, or the
     /// reverse, would silently drop labels.
     func testNoQuotaCandidateTablesAreTheLabelCandidateFamilies() {
-        XCTAssertEqual(Set(ProviderCatalog.labelPricedFamilies.map(\.id.rawValue)),
+        XCTAssertEqual(Set(ProviderCatalog.noQuotaLabelCandidateFamilies.map(\.id.rawValue)),
                        Set(CostUsagePricing.NoQuotaPriceTable.allCases.map(\.rawValue)))
     }
 

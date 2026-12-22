@@ -5,7 +5,10 @@ import Foundation
 /// - ProviderCatalog/ProviderCatalog.swift (its SubProvider and company), then
 ///   regenerate the catalogue contract (`ProviderCatalogContractTests`)
 /// - ProviderCatalog/ProviderMarks.swift: `markID` (and a `MarkDefinition` in
-///   ProviderCatalog.swift for a new asset), draw scale, fallback
+///   ProviderCatalog.swift for a new asset, its id the id of the entity it
+///   stands for — `CatalogIdentifiers.swift`), draw scale, fallback
+/// - Regenerate the catalogue contract whenever a file under
+///   Resources/ProviderIcons changes (the contract carries every digest)
 /// - `VibeBarCore`'s Models/ToolType.swift (the computed vars), ProviderHierarchy.swift
 /// - Harness+Quota.swift: `defaultHarness(for:)`
 /// - MenuBarSettings.swift: MenuBarFieldCatalog slices + `allFields`

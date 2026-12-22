@@ -37,7 +37,12 @@ the same bytes. The test regenerates both and diffs; to write them:
 
 ```sh
 VIBEBAR_WRITE_PROVIDER_CATALOG=1 swift test --filter ProviderCatalogContractTests
+python3 Scripts/generate_quota_naming_contract.py
 ```
+
+Regenerate after any change to the catalogue and after any change to a
+file under `Resources/ProviderIcons` — the contract carries every mark
+file's digest.
 
 A SubProvider (quota axis) and a harness (usage axis) are separate
 arrays. A harness's `companyID` is the company Vibe Bar files it under
@@ -62,7 +67,14 @@ price-family identifiers verbatim; every new one lowercase with
 hyphens, naming the thing rather than a hierarchy that could move (a
 company's name may be part of a product's recognisable name, as in
 `github-copilot`), never renamed or reused — a later arrival
-disambiguates itself. Marks are named, not drawn: `resourceName` is the
+disambiguates itself. A mark's id is the id of the entity it stands
+for: a company's mark the `CompanyID`, a product's or SubProvider's the
+`ProductID` or `SubProviderID`, a harness-only mark the `HarnessID`, a
+pool's the `PoolID` — never an asset file's or adapter's name or a
+company-product compound; one id however many entities wear it; and
+where a company and its only SubProvider would both claim a mark, it
+belongs to the one the artwork depicts (`ProviderCatalogTests` pins
+which). Marks are named, not drawn: `resourceName` is the
 asset name without extension, `markAssets` holds each file's SHA-256
 under `Resources/ProviderIcons` (so the test also fails when an SVG
 changes without a regeneration), and Apple-only drawing details stay
