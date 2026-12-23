@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import VibeBarCore
@@ -6,6 +7,380 @@ final class LegacyUsageForwardingTests: XCTestCase {
     private let remoteWorkspace = UUID(uuidString: "00000000-0000-4000-8000-000000000010")!
     private let producer = UUID(uuidString: "00000000-0000-4000-8000-000000000020")!
     private let now = Date(timeIntervalSince1970: 1_786_000_000)
+
+    func testColdPublisherCannotCompleteInterruptedLegacyHead() async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1, count: 8)
+        try await enable(f, partBudget: 900, batchBudget: 2300)
+        try await interruptLegacyBatch(f)
+        _ = try await f.engine.usagePublicationState()
+        let pending = try await f.engine.store.pending("usage")
+        XCTAssertTrue(pending.isEmpty)
+        await f.engine.stop()
+        await f.engine.store.close()
+
+        let store = SyncStore(homeDirectory: f.home)
+        let engine = DeviceSyncEngine(store: store, vault: SyncIdentityStore(backend: f.vault.backend),
+                                      allowLoopback: true, attempts: 1)
+        _ = try await engine.restoreFromDisk()
+        let publisher = SyncUsagePublisher(ledger: f.local, engine: engine, homeDirectory: f.home, clock: { [now] in now })
+        await f.local.debugSetSyncPricingInProgress(false)
+        try await publisher.publish()
+        let writer = try await engine.usagePublicationState()
+        XCTAssertFalse(writer.complete)
+        let journal = try await store.legacyUsageJournal()
+        XCTAssertNotNil(journal)
+        await engine.stop()
+    }
+
+    func testWithdrawalDiscardsUnsentJournalParts() async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1, count: 8)
+        try await enable(f, partBudget: 900, batchBudget: 2300)
+        try await interruptLegacyBatch(f)
+        _ = try await f.engine.usagePublicationState()
+        try await f.publisher.debugShareLegacyHistory(workspace: remoteWorkspace, producer: producer,
+            name: "Synthetic Linux", timeZone: "UTC", enabled: false)
+        let before = await f.transport.usageEnvelopes
+        try await f.publisher.publish()
+        let after = await f.transport.usageEnvelopes
+        // One withdrawn coverage plus tombstones fits this fixture in one commit.
+        XCTAssertEqual(after, before + 1)
+        let withdrawn = try await f.coverage()
+        XCTAssertEqual(withdrawn?.state, "withdrawn")
+    }
+
+    func testProducerCollisionStillAllowsWithdrawalOfPublishedSubject() async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1)
+        try await enable(f)
+        try await f.publisher.publish()
+        try await f.publisher.debugShareLegacyHistory(workspace: UUID(), producer: producer,
+            name: "Other workspace", timeZone: "UTC", enabled: true)
+        try await f.publisher.publish()
+        let diagnostic = try await f.engine.store.metadata("usage_legacy_forwarding")?["progress"]?[producer.uuidString.lowercased()]?["diagnostic"]
+        XCTAssertEqual(diagnostic, .string("producer_collision"))
+        try await f.publisher.debugShareLegacyHistory(workspace: remoteWorkspace, producer: producer,
+            name: "Synthetic Linux", timeZone: "UTC", enabled: false)
+        try await f.publisher.publish()
+        let parts = try await f.parts()
+        let coverage = try await f.coverage()
+        XCTAssertTrue(parts.isEmpty)
+        XCTAssertNil(coverage)
+    }
+
+    func testFirstHeadWaitsForNativePublisherWhenPricingIsUnready() async throws {
+        let f = try await fixture(existingHead: false)
+        try await seed(f.remote, sequence: 1)
+        try await enable(f)
+        try await f.publisher.publish()
+        let before = await f.transport.usageEnvelopes
+        XCTAssertEqual(before, 0)
+        await f.local.debugSetSyncPricingInProgress(false)
+        try await f.publisher.publish()
+        let coverage = try await f.coverage()
+        XCTAssertEqual(coverage?.state, "complete")
+    }
+
+    func testDoubleStoragePressurePreservesLastVisibleCoverage() async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1, count: 8)
+        try await enable(f, partBudget: 900, batchBudget: 2300)
+        try await f.publisher.publish()
+        let before = try await f.coverage()
+        try await seed(f.remote, sequence: 2, count: 8, eventOffset: 100)
+        await f.transport.inject(.storagePressure(after: 1, count: 2))
+        try await f.publisher.publish()
+        let after = try await f.coverage()
+        XCTAssertEqual(after, before)
+    }
+
+    private func interruptLegacyBatch(_ f: Fixture) async throws {
+        await f.transport.inject(.loseReceipt(complete: false))
+        do {
+            try await f.publisher.publish()
+            XCTFail("Expected the first staged receipt to be interrupted")
+        } catch is CancellationError {}
+    }
+
+    func testMalformedExtraPartPoisonsOnlyItsSubjectsCoverageAfterPull() async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1)
+        try await enable(f)
+        try await f.publisher.publish()
+        let visible = try await f.records()
+        let part = try XCTUnwrap(visible.first { $0["kind"] == .string("usage_legacy_hour") })
+        let originalID = try XCTUnwrap(part["id"]?.text)
+        let id = String(originalID.dropLast()) + "9"
+        let malformed = part.setting("id", .string(id)).setting("facts", .array([.null]))
+        try await f.engine.submit(collection: "usage", changes: [.init(identifier: id, payload: malformed)])
+        let records = try await f.records()
+        XCTAssertTrue(records.contains(part))
+        let indexed = try await f.engine.store.legacyUsageIndex(usageOwners: [f.owner], summaryOwners: [])
+        let feed = try XCTUnwrap(indexed.feeds.first)
+        let coverage = try XCTUnwrap(feed.coverage)
+        XCTAssertFalse(SyncUsageSummary.coverageMatches(coverage, facts: feed.facts))
+        XCTAssertTrue(indexed.trusted.isEmpty)
+    }
+
+    func testClockRollbackWithLedgerChangeDoesNotPublishMismatchedCoverage() async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1, hour: "06")
+        try await enable(f)
+        try await f.publisher.publish()
+        try await seed(f.remote, sequence: 2, hour: "04", eventOffset: 100)
+        let rolledBack = ISO8601DateFormatter().date(from: "2026-08-03T05:00:00Z")!
+        let publisher = SyncUsagePublisher(ledger: f.local, engine: f.engine, homeDirectory: f.home, clock: { rolledBack })
+        try await publisher.debugConfigureLegacyForwarding(ledger: f.remote)
+        try await publisher.publish()
+        let coverage = try await f.coverage()
+        let parts = try await f.parts()
+        XCTAssertEqual(coverage?.factsDigest, UsageSummaryInput.factsDigest(parts.flatMap(\.facts)))
+        XCTAssertEqual(coverage?.importedThrough, 2)
+    }
+
+    func testRestoredLedgerWithLowerRevisionRebuildsCoverage() async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1)
+        try await seed(f.remote, sequence: 2, eventOffset: 100)
+        try await enable(f)
+        try await f.publisher.publish()
+        let prior = try await f.coverage()
+        XCTAssertEqual(prior?.factCount, 2)
+        let replacement = try RemoteUsageLedger(url: URL(fileURLWithPath: f.home).appendingPathComponent("restored.sqlite3"))
+        try await seed(replacement, sequence: 1, input: 123, eventOffset: 200)
+        try await f.publisher.debugConfigureLegacyForwarding(ledger: replacement)
+        try await f.publisher.publish()
+        let coverage = try await f.coverage()
+        let parts = try await f.parts()
+        XCTAssertEqual(coverage?.snapshotSequence, 1)
+        XCTAssertEqual(coverage?.importedThrough, 1)
+        XCTAssertEqual(parts.flatMap(\.facts).map(\.input), [123])
+        XCTAssertEqual(coverage?.factsDigest, UsageSummaryInput.factsDigest(parts.flatMap(\.facts)))
+    }
+
+    func testWithdrawalThenRestoreDiscardsThePreviousEpochJournal() async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1, count: 8)
+        try await enable(f, partBudget: 900, batchBudget: 2300)
+        try await interruptLegacyBatch(f)
+        _ = try await f.engine.usagePublicationState()
+        for sharing in [false, true] {
+            try await f.publisher.debugShareLegacyHistory(workspace: remoteWorkspace, producer: producer,
+                name: "Synthetic Linux", timeZone: "UTC", enabled: sharing)
+        }
+        try await f.publisher.publish()
+        let intermediate = try await f.coverage()
+        XCTAssertEqual(intermediate?.state, "withdrawn")
+        try await f.publisher.publish()
+        let final = try await f.coverage()
+        XCTAssertEqual(final?.state, "complete")
+    }
+
+    func testBadPartReceiptDoesNotBlockNativeUsageAfterCompleteHead() async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1)
+        try await enable(f)
+        await f.transport.inject(.loseReceipt(complete: true))
+        do { try await f.publisher.publish(); XCTFail("Expected lost receipt") } catch is CancellationError {}
+        _ = try await f.engine.usagePublicationState()
+        let stored = try await f.engine.store.legacyUsageJournal()
+        let plan = try XCTUnwrap(stored)
+        let chunks = try XCTUnwrap(plan["chunks"]?.items)
+        let malformed = chunks.map { chunk in
+            SyncJSON.array((chunk.items ?? []).map { change in
+                change.setting("payload", change["payload"]?.setting("test_corruption", .bool(true)))
+            })
+        }
+        try await f.engine.store.markLegacyUsageJournalForRepair(plan.setting("chunks", .array(malformed)))
+        try await ingestLocal(f, input: 81, revision: 1)
+        try await f.publisher.publish()
+        let records = try await f.records()
+        XCTAssertTrue(records.contains { $0["kind"] == .string("usage_hour") })
+        let remaining = try await f.engine.store.legacyUsageJournal()
+        XCTAssertNil(remaining)
+    }
+
+    func testRestartCorrectsPublishedHoursBeforeContinuingBackfill() async throws {
+        let f = try await fixture()
+        for sequence in 1...4 {
+            try await seed(f.remote, sequence: sequence, hour: "0\(sequence + 2)", count: 8, eventOffset: sequence * 20)
+        }
+        try await enable(f, partBudget: 900, batchBudget: 2300)
+        try await f.publisher.publish()
+        let initial = try await f.coverage()
+        XCTAssertEqual(initial?.state, "backfilling")
+        let pending = await f.publisher.hasPendingPublication()
+        XCTAssertTrue(pending)
+        try await seed(f.remote, sequence: 5, hour: "03", input: 59, eventOffset: 20)
+        let publisher = SyncUsagePublisher(ledger: f.local, engine: f.engine, homeDirectory: f.home, clock: { [now] in now })
+        try await publisher.debugConfigureLegacyForwarding(ledger: f.remote, partBudget: 900, batchBudget: 2300)
+        try await publisher.publish()
+        let intermediate = try await f.coverage()
+        let parts = try await f.parts()
+        XCTAssertEqual(intermediate?.state, "backfilling")
+        XCTAssertEqual(intermediate?.forwardedThrough, initial?.forwardedThrough)
+        XCTAssertTrue(parts.flatMap(\.facts).contains { $0.input == 59 })
+    }
+
+    func testFutureFactWakesOnClockWithoutLedgerWrite() async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1, hour: "07")
+        let before = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-08-03T06:00:00Z"))
+        let clock = TestClock(before)
+        let publisher = SyncUsagePublisher(ledger: f.local, engine: f.engine, homeDirectory: f.home, clock: { clock.read() })
+        try await publisher.debugConfigureLegacyForwarding(ledger: f.remote)
+        try await publisher.debugShareLegacyHistory(workspace: remoteWorkspace, producer: producer,
+            name: "Synthetic Linux", timeZone: "UTC", enabled: true)
+        try await publisher.publish()
+        let earlier = try await f.parts()
+        XCTAssertTrue(earlier.isEmpty)
+        let revision = try await f.remote.forwardingRevision()
+        clock.set(before.addingTimeInterval(3601))
+        try await publisher.publish()
+        let later = try await f.parts()
+        let revisionAfter = try await f.remote.forwardingRevision()
+        XCTAssertEqual(revisionAfter, revision)
+        XCTAssertEqual(later.flatMap(\.facts).map(\.input), [13])
+    }
+
+    private final class TestClock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var date: Date
+        init(_ date: Date) { self.date = date }
+        func read() -> Date { lock.withLock { date } }
+        func set(_ date: Date) { lock.withLock { self.date = date } }
+    }
+
+    func testUnreadableSubjectRootWithdrawsItsForwardedCoverage() async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1)
+        try await enable(f)
+        try await f.publisher.publish()
+        let records = try await f.engine.visibleRecords(owner: f.owner, collection: "usage-summary")
+        let root = try XCTUnwrap(records.first { $0["kind"] == .string("usage_summary_subject") })
+        let first = try XCTUnwrap(UsageSummaryInput.subjectRevision(root, owner: f.owner))
+        let id = "subject/\(first.subject)/2"
+        let child = root.setting("id", .string(id)).setting("revision", .int(2))
+            .setting("previous", .string(first.digest)).setting("name", .string("Renamed"))
+        try await f.engine.submit(collection: "usage-summary", changes: [
+            .init(identifier: id, payload: child),
+            .init(identifier: "subject/\(first.subject)/1", payload: nil)
+        ])
+        try await f.engine.pull()
+        try await f.publisher.publish()
+        let coverage = try await f.coverage()
+        let parts = try await f.parts()
+        XCTAssertEqual(coverage?.state, "withdrawn")
+        XCTAssertTrue(parts.isEmpty)
+    }
+
+    func testAmbiguous507ReplaysIdenticalLegacyEnvelope() async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1)
+        try await enable(f)
+        await f.transport.inject(.ambiguousStoragePressure)
+        do { try await f.publisher.publish(); XCTFail("Expected unknown 507") }
+        catch SyncRelayError.httpStatus(507) {}
+        let pending = try await f.engine.store.pending("usage")
+        let body = try XCTUnwrap(pending.first?.body)
+        try await f.publisher.publish()
+        let bodies = await f.transport.usageBodies
+        XCTAssertEqual(Array(bodies.suffix(2)), [body, body])
+    }
+
+    func testSyntheticLegacyBackfillBenchmark() async throws {
+        guard let raw = ProcessInfo.processInfo.environment["VIBEBAR_LEGACY_BENCHMARK_COUNT"],
+              let count = Int(raw), count >= 20 else { throw XCTSkip("Set VIBEBAR_LEGACY_BENCHMARK_COUNT") }
+        let f = try await fixture()
+        let second = UUID(uuidString: "00000000-0000-4000-8000-000000000021")!
+        let batchSize = 400
+        for (index, start) in stride(from: 0, to: count, by: batchSize).enumerated() {
+            let id = index.isMultiple(of: 2) ? producer : second
+            let sequence = index / 2 + 1
+            let batch = try Self.body(workspace: remoteWorkspace, producer: id, sequence: sequence,
+                                     hour: String(format: "%02d", index / 2 % 24),
+                                     count: min(batchSize, count - start), eventOffset: start)
+            _ = try await f.remote.importBatch(batch, sequence: Int64(sequence), receivedAt: now)
+        }
+        try await enable(f)
+        try await f.publisher.debugShareLegacyHistory(workspace: remoteWorkspace, producer: second,
+            name: "Synthetic Linux 2", timeZone: "UTC", enabled: true)
+        let clock = ContinuousClock()
+        var rounds: [Duration] = []
+        var nativeSend: [Duration] = []
+        let start = clock.now
+        for revision in 1...100 {
+            try await ingestLocal(f, input: 100 + revision, revision: revision)
+            let requestIndex = await f.transport.usageEnvelopes
+            let round = clock.now
+            try await f.publisher.publish()
+            let sent = await f.transport.usageSendTimes
+            if sent.indices.contains(requestIndex) { nativeSend.append(round.duration(to: sent[requestIndex])) }
+            rounds.append(round.duration(to: clock.now))
+            if try await f.parts().flatMap(\.facts).count == count { break }
+        }
+        let facts = try await f.parts().flatMap(\.facts)
+        XCTAssertEqual(facts.count, count)
+        var resource = rusage()
+        getrusage(RUSAGE_SELF, &resource)
+        print("legacy-benchmark facts=\(facts.count) producers=2 rounds=\(rounds.count) total=\(start.duration(to: clock.now))"
+              + " max_round=\(rounds.max() ?? .zero) peak_rss_bytes=\(resource.ru_maxrss)"
+              + " max_native_send=\(nativeSend.max() ?? .zero)")
+    }
+
+    func testJournalBeforeOutboxCanResumeWithoutSkippingParts() async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1, count: 8)
+        try await enable(f, partBudget: 900, batchBudget: 2300)
+        await f.transport.inject(.stopBeforeSend)
+        do { try await f.publisher.publish(); XCTFail("Expected unsent commit") } catch is CancellationError {}
+        for pending in try await f.engine.store.pending("usage") {
+            // The transport never sent this request; reconstruct the persisted state
+            // of a crash just before the outbox write.
+            try await f.engine.store.discardRefused(pending)
+        }
+        try await f.publisher.publish()
+        let parts = try await f.parts()
+        XCTAssertEqual(parts.flatMap(\.facts).count, 8)
+    }
+
+    func testSavedProgressBeforeJournalClearDoesNotPublishTwice() async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1)
+        try await enable(f)
+        await f.transport.inject(.loseReceipt(complete: true))
+        do { try await f.publisher.publish(); XCTFail("Expected lost receipt") } catch is CancellationError {}
+        let stored = try await f.engine.store.legacyUsageJournal()
+        let journal = try XCTUnwrap(stored)
+        try await f.publisher.publish()
+        let before = await f.transport.usageEnvelopes
+        try await f.engine.store.beginLegacyUsageJournal(journal)
+        try await f.publisher.publish()
+        let after = await f.transport.usageEnvelopes
+        XCTAssertEqual(before, after)
+        let remaining = try await f.engine.store.legacyUsageJournal()
+        XCTAssertNil(remaining)
+    }
+
+    func testInterruptedPauseRepairCanResumeWithoutCompletingAnInvalidHead() async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1, count: 8)
+        try await enable(f, partBudget: 900, batchBudget: 2300)
+        try await f.publisher.publish()
+        try await seed(f.remote, sequence: 2, count: 8, eventOffset: 100)
+        await f.transport.inject(.storagePressure(after: 1, count: 2))
+        try await f.publisher.publish()
+        let paused = try await f.engine.store.legacyUsageJournal()
+        XCTAssertEqual(paused?["paused_locally"], .bool(true))
+        try await f.publisher.debugResumeLegacyForwarding()
+        try await f.publisher.publish()
+        try await f.publisher.publish()
+        let coverage = try await f.coverage()
+        let facts = try await f.parts().flatMap(\.facts)
+        XCTAssertEqual(coverage?.importedThrough, 2)
+        XCTAssertEqual(coverage?.factsDigest, UsageSummaryInput.factsDigest(facts))
+    }
 
     func testUnreadyImporterPublishesLinuxWithoutChangingLocalUsage() async throws {
         let f = try await fixture()
@@ -52,6 +427,10 @@ final class LegacyUsageForwardingTests: XCTestCase {
 
     func testGateOffLeavesRosterGrantsAndNetworkWritesUnchanged() async throws {
         let f = try await fixture()
+        try await ingestLocal(f, input: 38, revision: 1)
+        try await f.publisher.publish()
+        let receiptsBefore = try await f.engine.usagePublicationState().receipts.mapValues(\.digest)
+        XCTAssertTrue(receiptsBefore.keys.contains { $0.hasPrefix("-/") })
         try await seed(f.remote, sequence: 1)
         let before = await f.engine.context?.pin?.latest
         let writes = await f.transport.writes
@@ -63,6 +442,8 @@ final class LegacyUsageForwardingTests: XCTestCase {
         XCTAssertNil(after?.collections["usage-summary"])
         XCTAssertTrue(after?.devices.values.allSatisfy { $0.grants["usage-summary"] == nil } == true)
         XCTAssertEqual(writes, writesAfter)
+        let receiptsAfter = try await f.engine.usagePublicationState().receipts.mapValues(\.digest)
+        XCTAssertEqual(receiptsAfter, receiptsBefore)
         let parts = try await f.parts()
         XCTAssertTrue(parts.isEmpty)
     }
@@ -302,6 +683,7 @@ final class LegacyUsageForwardingTests: XCTestCase {
         let transport: Transport
         let home: String
         let owner: String
+        let vault: DeviceSyncTestVault
 
         func records() async throws -> [SyncJSON] {
             try await engine.pull()
@@ -317,15 +699,16 @@ final class LegacyUsageForwardingTests: XCTestCase {
         }
     }
 
-    private func fixture() async throws -> Fixture {
+    private func fixture(existingHead: Bool = true) async throws -> Fixture {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let relay = try LocalDeviceSyncRelay(root: root)
         try relay.start()
         let home = root.appendingPathComponent("importer").path
         let transport = Transport()
+        let vault = DeviceSyncTestVault()
         let engine = DeviceSyncEngine(store: SyncStore(homeDirectory: home),
-                                      vault: SyncIdentityStore(backend: DeviceSyncTestVault().backend),
+                                      vault: SyncIdentityStore(backend: vault.backend),
                                       allowLoopback: true, attempts: 1, transport: { try await transport.send($0) })
         addTeardownBlock {
             await engine.stop()
@@ -336,13 +719,14 @@ final class LegacyUsageForwardingTests: XCTestCase {
         let credential = try await relay.provision(draft)
         try await engine.bootstrap(draft, credential: credential, origin: relay.origin, recoverySaved: true,
                                    collections: DeviceSyncEngine.currentCollections.union(["device", "usage"]))
+        if existingHead { try await engine.submit(collection: "usage", changes: []) }
         let owner = credential.device
         let local = try UsageEventLedger(url: root.appendingPathComponent("local.sqlite3"))
         await local.debugSetSyncPricingInProgress(true)
         let remote = try RemoteUsageLedger(url: root.appendingPathComponent("remote.sqlite3"))
         return .init(engine: engine, publisher: SyncUsagePublisher(ledger: local, engine: engine, homeDirectory: home,
                                                                   clock: { [now] in now }),
-                     remote: remote, local: local, transport: transport, home: home, owner: owner)
+                     remote: remote, local: local, transport: transport, home: home, owner: owner, vault: vault)
     }
 
     private func enable(_ f: Fixture, partBudget: Int = SyncUsagePublisher.partBudget,
@@ -386,10 +770,13 @@ final class LegacyUsageForwardingTests: XCTestCase {
     }
 
     private actor Transport {
-        enum Fault { case loseReceipt(complete: Bool), storagePressure(after: Int) }
+        enum Fault { case loseReceipt(complete: Bool), storagePressure(after: Int, count: Int = 1), ambiguousStoragePressure, stopBeforeSend }
         private var fault: Fault?
         private var acceptedPart: (@Sendable () async throws -> Void)?
         private(set) var writes = 0
+        private(set) var usageEnvelopes = 0
+        private(set) var usageBodies: [Data] = []
+        private(set) var usageSendTimes: [ContinuousClock.Instant] = []
         private let session = URLSession(configuration: .ephemeral)
 
         func inject(_ fault: Fault) { self.fault = fault }
@@ -402,12 +789,25 @@ final class LegacyUsageForwardingTests: XCTestCase {
             if request.httpMethod != "GET", request.url?.lastPathComponent != "ack" { writes += 1 }
             let head = request.httpBody.flatMap { (try? SyncJSON.parse($0))?["head"] }
             let usage = request.url?.lastPathComponent == "commits" && head?["collection"] == .string("usage")
-            if usage, case let .storagePressure(after) = fault {
-                if after == 0 {
+            if usage {
+                usageEnvelopes += 1
+                usageSendTimes.append(ContinuousClock().now)
+                if let body = request.httpBody { usageBodies.append(body) }
+                if case .stopBeforeSend = fault {
                     fault = nil
+                    throw CancellationError()
+                }
+                if case .ambiguousStoragePressure = fault {
+                    fault = nil
+                    return .init(status: 507, body: Data(), retryAfter: nil)
+                }
+            }
+            if usage, case let .storagePressure(after, count) = fault {
+                if after == 0 {
+                    fault = count > 1 ? .storagePressure(after: 0, count: count - 1) : nil
                     return .init(status: 507, body: Data(#"{"error":"storage_pressure"}"#.utf8), retryAfter: nil)
                 }
-                fault = .storagePressure(after: after - 1)
+                fault = .storagePressure(after: after - 1, count: count)
             }
             let (body, response) = try await session.data(for: request)
             guard let response = response as? HTTPURLResponse else { throw SyncRelayError.invalidResponse }
