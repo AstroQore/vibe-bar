@@ -114,6 +114,14 @@ extension LegacyUsageForwarding {
         return result
     }
 
+    static func gapsWhilePaused(_ prior: [Gap], from: Int64) -> [Gap] {
+        let known = prior.filter { $0.reason != "storage_limit" }
+        // If all slots are occupied, widen the open pause range to retain
+        // every omitted known hour. Resume regenerates their original reasons.
+        let start = min(from, known.dropFirst(15).compactMap(\.from).min() ?? from)
+        return Array(known.prefix(15)) + [.init(from: start, to: nil, reason: "storage_limit")]
+    }
+
     static func coverage(via: String, subject: String, state: String, first: Int64?, snapshot: Int64?,
                          imported: Int64?, frontier: Int64?, facts: [Fact], excluded: Int64,
                          gaps: [Gap], pending: [UsageSummaryInput.HourRange] = [], now: Int64) -> SyncJSON? {

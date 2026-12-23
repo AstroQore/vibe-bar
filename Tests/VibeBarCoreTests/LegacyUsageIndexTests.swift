@@ -2,6 +2,23 @@ import XCTest
 @testable import VibeBarCore
 
 final class LegacyUsageIndexTests: XCTestCase {
+    func testStoragePauseAtGapLimitKeepsPreviouslyUnknownHoursCovered() {
+        let old = (0..<16).map { index in
+            let start = Int64(index) * 7200
+            return UsageSummaryInput.Gap(from: start, to: start + 3600, reason: "out_of_bounds")
+        }
+        let paused = LegacyUsageForwarding.gapsWhilePaused(old, from: 1_000_800)
+        XCTAssertEqual(paused.count, 16)
+        XCTAssertEqual(paused.last?.reason, "storage_limit")
+        XCTAssertEqual(paused.last?.from, old.last?.from)
+        XCTAssertNil(paused.last?.to)
+        for gap in old {
+            XCTAssertTrue(paused.contains { candidate in
+                (candidate.from ?? .min) <= (gap.from ?? .min) && (candidate.to ?? .max) >= (gap.to ?? .max)
+            })
+        }
+    }
+
     func testMalformedPartCannotReplaceLastTrustedCompleteHistory() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

@@ -387,14 +387,15 @@ struct LegacyUsageForwarding: Sendable {
             from < $0 ? .init(from: from, to: $0) : nil
         }.map { [$0] } ?? []
         let imported = prior?["imported"]?.number
-        let gaps = (prior?["gaps"]?.items ?? []).prefix(15).compactMap { value -> Gap? in
-            guard let reason = value["reason"]?.text, reason != "storage_limit" else { return nil }
+        let knownGaps = (prior?["gaps"]?.items ?? []).compactMap { value -> Gap? in
+            guard let reason = value["reason"]?.text else { return nil }
             return .init(from: value["from"]?.number, to: value["to"]?.number, reason: reason)
         }
+        let gaps = Self.gapsWhilePaused(knownGaps, from: from)
         let marker = Self.coverage(via: via, subject: subject, state: state,
             first: intended["first_sequence"]?.number, snapshot: intended["snapshot_sequence"]?.number,
             imported: imported, frontier: frontier, facts: actual, excluded: prior?["excluded"]?.number ?? 0,
-            gaps: gaps + [.init(from: from, to: nil, reason: "storage_limit")], pending: pending, now: now)
+            gaps: gaps, pending: pending, now: now)
         if let marker {
             do {
                 try await engine.submitLegacyUsage([.init(identifier: "v1cov/\(via)", payload: marker)],
