@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import VibeBarCore
@@ -9,9 +10,14 @@ import XCTest
 final class QuotaServiceFreshnessTests: XCTestCase {
     func testTestProcessRejectsTheRealStoreHome() throws {
         let real = VibeBarLocalStore.baseDirectory(homeDirectory: RealHomeDirectory.systemPath)
-        let temporary = VibeBarLocalStore.baseDirectory(homeDirectory: try makeTemporaryVibeBarHome().path)
+        let home = try makeTemporaryVibeBarHome()
+        let temporary = VibeBarLocalStore.baseDirectory(homeDirectory: home.path)
+        let link = home.appendingPathComponent("linked-store", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
         XCTAssertFalse(VibeBarLocalStore.allowsStoreAccess(real))
         XCTAssertFalse(VibeBarLocalStore.allowsStoreAccess(real.appendingPathComponent("quotas/quota.json")))
+        XCTAssertFalse(VibeBarLocalStore.allowsStoreAccess(link))
+        XCTAssertFalse(VibeBarLocalStore.allowsStoreAccess(link.appendingPathComponent("quotas/quota.json")))
         XCTAssertTrue(VibeBarLocalStore.allowsStoreAccess(temporary))
     }
 
@@ -38,9 +44,13 @@ final class QuotaServiceFreshnessTests: XCTestCase {
         let registry = try VibeBarLocalStore.readJSON(QuotaFieldRegistry.self, from: paths.quotaFieldRegistryURL)
         XCTAssertEqual(registry, service.fieldRegistry)
         XCTAssertNotEqual(registry, .empty)
-        let fill = await UsageFillTimelineStore(fileURL: paths.fillTimelineDatabaseURL).allPoints()
+        let fillReader = UsageFillTimelineStore(fileURL: paths.fillTimelineDatabaseURL)
+        let forecastReader = UsageForecastTimelineStore(fileURL: paths.forecastTimelineDatabaseURL)
+        let fill = await fillReader.allPoints()
+        let forecast = await forecastReader.allPoints()
+        await fillReader.close()
+        await forecastReader.close()
         let history = await SubscriptionHistoryStore(fileURL: paths.subscriptionHistoryURL).allSamples()
-        let forecast = await UsageForecastTimelineStore(fileURL: paths.forecastTimelineDatabaseURL).allPoints()
         XCTAssertEqual(fill.map(\.bucketId), [bucket.id])
         XCTAssertEqual(history.map(\.bucketId), [bucket.id])
         XCTAssertEqual(forecast.map(\.bucketId), [bucket.id])
@@ -55,6 +65,54 @@ final class QuotaServiceFreshnessTests: XCTestCase {
         XCTAssertEqual(reloaded.fieldRegistry, registry)
         XCTAssertNil(isolated.cachedQuota(for: account.id))
         XCTAssertEqual(isolated.fieldRegistry, .empty)
+    }
+
+    func testFinishingIsolatedQuotaServicesClosesTimelineDescriptors() async throws {
+        let parent = try makeTemporaryVibeBarHome()
+        let now = Date()
+        let account = AccountIdentity(id: "isolated-quota", tool: .claude, source: .oauthCLI)
+        let bucket = QuotaBucket(
+            id: "weekly_synthetic", title: "Synthetic Weekly", shortLabel: "Wk", usedPercent: 42,
+            resetAt: now.addingTimeInterval(3600), rawWindowSeconds: 604_800
+        )
+        let quota = AccountQuota(accountId: account.id, tool: .claude, buckets: [bucket], queriedAt: now)
+        for index in 0..<8 {
+            let home = parent.appendingPathComponent(String(index), isDirectory: true)
+            try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
+            let service = try makeQuotaService(
+                adapters: [.claude: FreshnessSequenceAdapter(tool: .claude, results: [.success(quota)])],
+                mockProvider: { false }, homeDirectory: home
+            )
+            _ = await service.refresh(account)
+            await service.finishPersistence()
+
+            let paths = VibeBarLocalStore.QuotaPaths(base: VibeBarLocalStore.baseDirectory(homeDirectory: home.path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: paths.fillTimelineDatabaseURL.path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: paths.forecastTimelineDatabaseURL.path))
+            XCTAssertEqual(try openFilePaths(under: parent), [], "Descriptors left open after service \(index)")
+        }
+
+        // Verify the descriptor probe can see a connection while it is open.
+        let home = parent.appendingPathComponent("0", isDirectory: true)
+        let paths = VibeBarLocalStore.QuotaPaths(base: VibeBarLocalStore.baseDirectory(homeDirectory: home.path))
+        let reader = UsageFillTimelineStore(fileURL: paths.fillTimelineDatabaseURL)
+        _ = await reader.allPoints()
+        let openPaths = Result { try openFilePaths(under: parent) }
+        await reader.close()
+        XCTAssertTrue(try openPaths.get().contains(paths.fillTimelineDatabaseURL.resolvingSymlinksInPath().path))
+        XCTAssertEqual(try openFilePaths(under: parent), [])
+    }
+
+    private func openFilePaths(under directory: URL) throws -> [String] {
+        let prefix = directory.resolvingSymlinksInPath().path + "/"
+        return try FileManager.default.contentsOfDirectory(atPath: "/dev/fd").compactMap { entry in
+            guard let descriptor = Int32(entry) else { return nil }
+            var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+            guard fcntl(descriptor, F_GETPATH, &path) != -1 else { return nil }
+            let rawPath = String(decoding: path.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+            let resolved = URL(fileURLWithPath: rawPath).resolvingSymlinksInPath().path
+            return resolved.hasPrefix(prefix) ? resolved : nil
+        }
     }
 
     func testReauthenticatedAccountCanUseAnUnchangedNewerPeerReading() async throws {

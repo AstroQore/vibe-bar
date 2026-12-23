@@ -700,7 +700,7 @@ public final class QuotaService: ObservableObject {
         persistenceTasks[id] = task
     }
 
-    /// Drain this service's work before removing its isolated home.
+    /// Drain persistence and release SQLite handles before removing the isolated home.
     func finishPersistence() async {
         guard let isolatedPersistence else { return }
         while let task = persistenceTasks.values.first {
@@ -708,8 +708,8 @@ public final class QuotaService: ObservableObject {
         }
         await isolatedPersistence.cache.flushPendingWrites()
         await isolatedPersistence.history.flushPendingWrites()
-        await isolatedPersistence.fill.flushPendingWrites()
-        await isolatedPersistence.forecast.flushPendingWrites()
+        await isolatedPersistence.fill.close()
+        await isolatedPersistence.forecast.close()
     }
 
     /// Snapshot the pace forecast for every bucket that has one, so the history

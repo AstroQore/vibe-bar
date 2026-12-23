@@ -20,15 +20,24 @@ public enum VibeBarLocalStore {
     private static let canonicalStorePath = URL(fileURLWithPath: RealHomeDirectory.systemPath)
         .resolvingSymlinksInPath().appendingPathComponent(directoryName).path
 
-    /// Tests can name the default path (for example, in an MCP error message).
-    /// Opening a store or performing file I/O must use the fixture's home.
+    /// Tests must use a fixture home for quota paths and for file I/O through this store.
+    /// The check also rejects symlinks that lead to the real store.
     static func allowsStoreAccess(_ url: URL) -> Bool {
         guard isTestProcess else { return true }
         let normalized = url.standardizedFileURL
         let path = normalized.path
         if path == systemStorePath || path.hasPrefix(systemStorePath + "/") { return false }
-        let canonical = normalized.resolvingSymlinksInPath().path
-        return canonical != canonicalStorePath && !canonical.hasPrefix(canonicalStorePath + "/")
+        // Foundation may leave a symlink unresolved when the requested leaf
+        // does not exist or its metadata is inaccessible. Check its ancestors too.
+        var ancestor = normalized
+        while ancestor.pathComponents.count > 1 {
+            let canonical = ancestor.resolvingSymlinksInPath().path
+            if canonical == canonicalStorePath || canonical.hasPrefix(canonicalStorePath + "/") {
+                return false
+            }
+            ancestor = ancestor.deletingLastPathComponent()
+        }
+        return true
     }
 
     private static func requireStoreAccess(_ url: URL) {
