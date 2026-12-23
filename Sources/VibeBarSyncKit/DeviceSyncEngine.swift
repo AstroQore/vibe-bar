@@ -778,7 +778,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         }
     }
 
-    private var connectedTime: Duration {
+    package var connectedTime: Duration {
         connectedBefore + (awakeSince.map { timing.now() - $0 } ?? .zero)
     }
 
@@ -939,6 +939,11 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         })])
     }
 
+    private static let usageKindsWithIdentifiers = SyncUsageSummary.legacyKinds.union([
+        "usage_hour", "usage_legacy", SyncCostAuthority.kind, SyncCostAuthority.coverageKind,
+        SyncTokenAuthority.kind, SyncTokenAuthority.coverageKind
+    ])
+
     package func makeCommit(_ collection: String, work: SyncJSON) async throws -> SyncStore.Pending {
         let current = try await member(writing: true)
         let roster = current.pin!.latest!
@@ -958,7 +963,8 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             let key = try SyncCrypto.recordKey(current.identity.recordSecret, id)
             try syncRequire(used.insert(Data(id.utf8)).inserted, "duplicate_record")
             let payload = change["payload"]!
-            if collection == "usage", ["usage_hour", "usage_legacy", SyncCostAuthority.kind, SyncCostAuthority.coverageKind, SyncTokenAuthority.kind, SyncTokenAuthority.coverageKind].contains(payload["kind"]?.text ?? "") {
+            if collection == SyncCollection.usageSummary && change["deleted"] != .bool(true)
+                || collection == SyncCollection.usage && Self.usageKindsWithIdentifiers.contains(payload["kind"]?.text ?? "") {
                 try syncRequire(payload["id"] == .string(id), "invalid_identifier")
             }
             let header = scope.fields.merging(.object(["head": .int(number), "generation": .int(Int64(keys.count)),
@@ -1002,6 +1008,9 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 return
             } catch let error as SyncRelayError {
                 switch error {
+                case .storagePressure where Self.isUsageSummaryPublication(pending):
+                    try await store.discardRefused(pending)
+                    throw error
                 case .staleGeneration, .rosterConflict:
                     try await catchUp()
                     pending = try await makeCommit(pending.collection, work: SyncJSON.parse(pending.plaintext))
@@ -1029,6 +1038,17 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             }
         }
         throw SyncRelayError.staleGeneration
+    }
+
+    private static func isUsageSummaryPublication(_ pending: SyncStore.Pending) -> Bool {
+        if pending.collection == SyncCollection.usageSummary { return true }
+        guard pending.collection == SyncCollection.usage,
+              let changes = (try? SyncJSON.parse(pending.plaintext))?["changes"]?.items else { return false }
+        return changes.contains { change in
+            if let kind = change["payload"]?["kind"]?.text, SyncUsageSummary.legacyKinds.contains(kind) { return true }
+            guard change["deleted"] == .bool(true), let id = change["id"]?.text else { return false }
+            return id.hasPrefix("v1/") || id.hasPrefix("v1cov/")
+        }
     }
 
     /// Supply device metadata once and refresh it with locally committed heads.

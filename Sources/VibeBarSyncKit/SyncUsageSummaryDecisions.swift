@@ -1,0 +1,458 @@
+import Foundation
+
+extension SyncUsageSummary {
+    public struct SubjectSelection: Sendable {
+        public let selected: [String: UsageSummaryInput.SubjectRevision]
+        public let paused: Set<String>
+        public let chains: [String: [UsageSummaryInput.SubjectRevision]]
+        public let valid: [String: UsageSummaryInput.SubjectRevision]
+        public let conflicts: Set<String>
+        public let diagnostics: [String]
+    }
+
+    public struct WriterPlan: Sendable {
+        public fileprivate(set) var id: String
+        public fileprivate(set) var link: String
+        public fileprivate(set) var held: Bool
+        /// Events count only when `t >= lower`.
+        public fileprivate(set) var lower: Int64?
+        /// The subject the writer's counted events belong to.
+        public fileprivate(set) var subject: String
+        public fileprivate(set) var zone: String
+        public fileprivate(set) var handoffs: [String] = []
+        public fileprivate(set) var heldFrom: Int64?
+        public fileprivate(set) var via: String?
+    }
+    public struct ViaState: Sendable {
+        public fileprivate(set) var contractWriter: String?
+        public fileprivate(set) var contractStart: Int64?
+        /// Legacy facts of the via count only for `t < bound`.
+        public fileprivate(set) var bound: Int64?
+        public fileprivate(set) var applied: [String] = []
+        public fileprivate(set) var tips: [String] = []
+        public fileprivate(set) var conflict = false
+        public fileprivate(set) var conflictFrom: Int64?
+        public fileprivate(set) var involved: Set<String> = []
+        public fileprivate(set) var rejected: Set<String> = []
+        /// The hour of each rejected writer's decision, for a writer whose
+        /// marker no longer names this `via`.
+        public fileprivate(set) var rejectHours: [String: Int64] = [:]
+    }
+    public struct ResolvedInput: Sendable {
+        public let subjects: SubjectSelection
+        public let writers: [String: WriterPlan]
+        public let vias: [String: ViaState]
+        public let handoffDiagnostics: [String]
+        public let validHandoffs: Set<String>
+    }
+
+    public static func selectSubjects(_ input: UsageSummaryInput,
+                                      unavailableSummaryOwners: Set<String> = []) -> SubjectSelection {
+        UsageSummaryDecisions(input, unavailableSummaryOwners: unavailableSummaryOwners).selectSubjects()
+    }
+
+    public static func validHandoffs(_ input: UsageSummaryInput,
+                                     unavailableSummaryOwners: Set<String> = []) -> [String: UsageSummaryInput.HandoffRecord] {
+        UsageSummaryDecisions(input, unavailableSummaryOwners: unavailableSummaryOwners).validHandoffs()
+    }
+
+    /// Resolve the handoffs after the caller knows whether coverage paused
+    /// sharing for any selected subject.
+    public static func resolveHandoffs(_ input: UsageSummaryInput, subjects: SubjectSelection,
+                                       coveragePaused: Set<String> = [],
+                                       unavailableSummaryOwners: Set<String> = []) -> ResolvedInput {
+        let rules = UsageSummaryDecisions(input, unavailableSummaryOwners: unavailableSummaryOwners)
+        rules.classifyWriters(subjects, coveragePaused: coveragePaused)
+        return ResolvedInput(subjects: subjects, writers: rules.writers, vias: rules.vias,
+                             handoffDiagnostics: rules.diagnostics, validHandoffs: rules.readableHandoffs)
+    }
+
+    public static func resolve(_ input: UsageSummaryInput, unavailableSummaryOwners: Set<String> = []) -> ResolvedInput {
+        resolveHandoffs(input, subjects: selectSubjects(input, unavailableSummaryOwners: unavailableSummaryOwners),
+                        unavailableSummaryOwners: unavailableSummaryOwners)
+    }
+
+}
+
+private final class UsageSummaryDecisions {
+    typealias Input = UsageSummaryInput
+    typealias ViaState = SyncUsageSummary.ViaState
+    typealias WriterPlan = SyncUsageSummary.WriterPlan
+
+    struct Subject {
+        let revision: Input.SubjectRevision
+        let paused: Bool
+        var id: String { revision.subject }
+        var via: String? { revision.legacyProducer }
+        var zone: String? { revision.timeZone }
+        var sharing: Bool { revision.sharing && !paused }
+    }
+
+    let input: Input
+    let devices: [String: Input.Device]
+    let unavailableSummaryOwners: Set<String>
+    var diagnostics: [String] = []
+    var readableHandoffs = Set<String>()
+    var vias: [String: ViaState] = [:]
+    var writers: [String: WriterPlan] = [:]
+
+    init(_ input: Input, unavailableSummaryOwners: Set<String>) {
+        self.input = input
+        self.unavailableSummaryOwners = unavailableSummaryOwners
+        devices = Dictionary(input.devices.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    static func less(_ a: String, _ b: String) -> Bool { SyncUsageSummary.less(a, b) }
+
+    private func ownerIsFull(_ owner: String) -> Bool { devices[owner]?.kind == .full && !unavailableSummaryOwners.contains(owner) }
+
+    /// § 4.6 chain rules, applied in revision order so a parent is judged first.
+    private func validateRevisions() -> (valid: [String: Input.SubjectRevision], orphaned: Set<String>) {
+        var valid: [String: Input.SubjectRevision] = [:]
+        var orphaned: Set<String> = []
+        let ordered = input.subjects.sorted {
+            ($0.revision, $0.subject, $0.owner, $0.digest) < ($1.revision, $1.subject, $1.owner, $1.digest)
+        }
+        // The same record (one digest) published by several owners takes
+        // its lowest valid owner, so a verbatim replay by another Mac never
+        // changes which child § 4.6 selects. `ordered` visits the owners of
+        // one digest in ascending order.
+        for revision in ordered {
+            // Records that fail § 4 (here: not written by a full Mac) are
+            // ignored before anything else, an orphaned parent included.
+            guard ownerIsFull(revision.owner) else { continue }
+            guard valid[revision.digest] == nil else { continue }
+            if revision.revision == 1 {
+                if revision.origin == "legacy", revision.importer != revision.owner { continue }
+                valid[revision.digest] = revision
+                continue
+            }
+            guard let previous = revision.previous else { continue }
+            guard let parent = valid[previous], parent.subject == revision.subject,
+                  parent.revision == revision.revision - 1, parent.origin == revision.origin,
+                  parent.legacyWorkspace == revision.legacyWorkspace, parent.legacyProducer == revision.legacyProducer,
+                  parent.importer == revision.importer, parent.writer == revision.writer,
+                  parent.timeZone == revision.timeZone else { continue }
+            let renamed = parent.name != revision.name
+            let shared = parent.sharing != revision.sharing
+            guard renamed != shared else { continue }
+            if renamed {
+                if revision.origin == "legacy" ? revision.owner != revision.importer : !ownerIsFull(revision.owner) {
+                    continue
+                }
+            } else if parent.sharing {
+                // Withdrawal: any full Mac.
+            } else {
+                // Restore: the importer only, undoing the withdrawal it names.
+                guard revision.owner == revision.importer, let grand = parent.previous,
+                      valid[grand]?.sharing == true else { continue }
+            }
+            valid[revision.digest] = revision
+        }
+        // L4: a parent is known only through a valid copy a full Mac
+        // published; a full Mac's child of anything else is an orphan.
+        for revision in input.subjects where ownerIsFull(revision.owner) {
+            guard let previous = revision.previous, valid[previous]?.subject != revision.subject else { continue }
+            orphaned.insert(revision.subject)
+        }
+        return (valid, orphaned)
+    }
+
+    /// § 6 step 2 and § 4.6 selection, with revision 1 pinned by the
+    /// reference result's state records.
+    func selectSubjects() -> SyncUsageSummary.SubjectSelection {
+        let (valid, orphaned) = validateRevisions()
+        var selectedBySubject: [String: Input.SubjectRevision] = [:]
+        var paused = orphaned
+        var chains: [String: [Input.SubjectRevision]] = [:]
+        var conflicts = Set<String>()
+        var pinned: [String: String] = [:]
+        for state in input.reference.states {
+            guard let digest = state.revision?.digest else { continue }
+            var current = valid[digest]
+            while let revision = current, revision.revision > 1 { current = revision.previous.flatMap { valid[$0] } }
+            if let root = current, root.subject == state.subject { pinned[state.subject] = root.digest }
+        }
+        let bySubject = Dictionary(grouping: valid.values, by: \.subject)
+        for subject in bySubject.keys.sorted(by: Self.less) {
+            let revisions = bySubject[subject] ?? []
+            let roots = revisions.filter { $0.revision == 1 }.sorted {
+                ($0.owner, $0.digest) < ($1.owner, $1.digest)
+            }
+            guard var selected = pinned[subject].flatMap({ valid[$0] }) ?? roots.first else { continue }
+            var chain = [selected]
+            if roots.count > 1 { conflicts.insert(subject); diagnostics.append("subject_conflict subject=\(subject)") }
+            while true {
+                let children = revisions.filter { $0.previous == selected.digest }
+                let withdrawals = children.filter { selected.sharing && !$0.sharing }
+                let pool = withdrawals.isEmpty ? children : withdrawals
+                guard let next = pool.min(by: { ($0.owner, $0.digest) < ($1.owner, $1.digest) }) else { break }
+                if children.count > 1 { conflicts.insert(subject); diagnostics.append("subject_conflict subject=\(subject)") }
+                selected = next
+                chain.append(next)
+            }
+            if selected.origin == "legacy", selected.sharing,
+               input.reference.states.contains(where: {
+                   $0.subject == subject && $0.history == "withdrawn" &&
+                   $0.revision.map { valid[$0.digest] == nil } == true
+               }) {
+                paused.insert(subject)
+            }
+            selectedBySubject[subject] = selected
+            chains[subject] = chain
+        }
+        return .init(selected: selectedBySubject, paused: paused, chains: chains, valid: valid,
+                     conflicts: conflicts, diagnostics: diagnostics)
+    }
+
+    /// § 4.7 validation, in decision order so every record a resolution
+    /// names has been judged first.
+    func validHandoffs() -> [String: Input.HandoffRecord] {
+        var valid: [String: Input.HandoffRecord] = [:]
+        let ordered = input.handoffs.sorted { ($0.decision, $0.digest) < ($1.decision, $1.digest) }
+        for record in ordered {
+            guard !unavailableSummaryOwners.contains(record.owner), input.validClaims[record.owner]?.contains(record.authorityClaim) == true else { continue }
+            if record.decision == 1 {
+                valid[record.digest] = record
+                continue
+            }
+            let named = record.resolves.compactMap { valid[$0] }
+            guard named.count == record.resolves.count, Set(record.resolves).count == record.resolves.count,
+                  record.sequence == 1, named.allSatisfy({ $0.via == record.via && $0.sequence == 1 }),
+                  Set(named.map { "\($0.binding)|\($0.writer)|\($0.hour)" }).count >= 2,
+                  named.contains(where: {
+                      $0.writer == record.writer && $0.binding == record.binding && $0.hour == record.hour
+                          && $0.start == record.start && $0.markerHead == record.markerHead
+                          && $0.markerHash == record.markerHash
+                  }),
+                  record.decision == (named.map(\.decision).max() ?? 0) + 1,
+                  !named.contains(where: { other in
+                      other.decision >= 2 && other.resolves.contains(where: record.resolves.contains)
+                  }) else { continue }
+            valid[record.digest] = record
+        }
+        return valid
+    }
+
+    /// § 9.2 effective decisions and § 9.3's applied set, per `via`.
+    private func decideVias(_ valid: [String: Input.HandoffRecord]) {
+        let applied = Set(input.reference.states.flatMap(\.handoffs))
+        let byVia = Dictionary(grouping: valid.values.filter { $0.sequence == 1 }, by: \.via)
+        for via in byVia.keys.sorted(by: Self.less) {
+            let records = byVia[via] ?? []
+            let superseded = Set(records.filter { $0.decision >= 2 }.flatMap(\.resolves))
+            let tips = records.filter { !superseded.contains($0.digest) }.sorted { Self.less($0.digest, $1.digest) }
+            let byWriter = Dictionary(grouping: tips, by: \.writer)
+            let disagree = byWriter.values.contains { Set($0.map { "\($0.binding)|\($0.hour)" }).count > 1 }
+            let binders = byWriter.filter { $0.value.contains { $0.binding == "bind" } }.count
+            var state = ViaState()
+            state.involved = Set(tips.map(\.writer))
+            state.tips = tips.map(\.digest)
+            // § 9.2: every writer whose records a resolution names, all now
+            // superseded, has an effective reject — in conflict or not.
+            for record in records where superseded.contains(record.digest) && byWriter[record.writer] == nil {
+                state.rejected.insert(record.writer)
+                state.rejectHours[record.writer] = min(state.rejectHours[record.writer] ?? record.hour, record.hour)
+            }
+            if !disagree && binders <= 1 {
+                for writer in byWriter.keys.sorted(by: Self.less) {
+                    guard let first = byWriter[writer]?.first else { continue }
+                    if first.binding == "bind" {
+                        state.contractWriter = writer
+                        state.contractStart = first.start
+                        state.bound = first.hour
+                    } else {
+                        state.rejected.insert(writer)
+                        state.rejectHours[writer] = first.hour
+                    }
+                }
+                state.applied = tips.map(\.digest)
+            } else {
+                state.conflict = true
+                state.conflictFrom = tips.map(\.hour).min()
+                // Every applied record still among the tips stays applied,
+                // as long as those records still agree with one another;
+                // otherwise no decision is applied.
+                let kept = tips.filter { applied.contains($0.digest) }
+                let keptByWriter = Dictionary(grouping: kept, by: \.writer)
+                let keptDisagree = keptByWriter.values.contains { Set($0.map { "\($0.binding)|\($0.hour)" }).count > 1 }
+                let keptBinders = keptByWriter.filter { $0.value.contains { $0.binding == "bind" } }.count
+                if !kept.isEmpty && !keptDisagree && keptBinders <= 1 {
+                    state.applied = kept.map(\.digest)
+                    for writer in keptByWriter.keys.sorted(by: Self.less) {
+                        guard let first = keptByWriter[writer]?.first else { continue }
+                        if first.binding == "bind" {
+                            state.contractWriter = writer
+                            state.contractStart = first.start
+                            state.bound = first.hour
+                        } else {
+                            state.rejected.insert(writer)
+                            state.rejectHours[writer] = first.hour
+                        }
+                    }
+                } else {
+                    state.bound = tips.filter { $0.binding == "bind" }.map(\.hour).min()
+                }
+                diagnostics.append("handoff_conflict via=\(via)")
+            }
+            vias[via] = state
+        }
+    }
+
+    static func validZone(_ zone: String?) -> String? {
+        guard let zone, !zone.isEmpty, zone.utf8.count <= 64, TimeZone(identifier: zone) != nil else { return nil }
+        return zone
+    }
+
+    /// § 6 step 3 with § 9.2 and § 9.3.
+    func classifyWriters(_ selection: SyncUsageSummary.SubjectSelection, coveragePaused: Set<String>) {
+        let paused = selection.paused.union(coveragePaused)
+        let subjects = selection.selected.mapValues { Subject(revision: $0, paused: paused.contains($0.subject)) }
+        let valid = validHandoffs()
+        readableHandoffs = Set(valid.keys)
+        decideVias(valid)
+        var sharedByVia: [String: Subject] = [:]
+        var anyByVia: [String: Subject] = [:]
+        for id in subjects.keys.sorted(by: Self.less) {
+            guard let subject = subjects[id], let via = subject.via else { continue }
+            if anyByVia[via] == nil { anyByVia[via] = subject }
+            if subject.sharing, sharedByVia[via] == nil { sharedByVia[via] = subject }
+        }
+        var contracts: [String: String] = [:]
+        for via in vias.keys.sorted(by: Self.less) {
+            if let writer = vias[via]?.contractWriter, contracts[writer] == nil { contracts[writer] = via }
+        }
+        // § 9.2 lost decisions: a writer the reference result named for a
+        // subject whose applied record is no longer readable, or that it
+        // already held as `confirm_again`, stays held until the user
+        // confirms again. Keyed by writer, the `via` of that subject.
+        var lost: [String: String] = [:]
+        for state in input.reference.states.sorted(by: { Self.less($0.subject, $1.subject) }) {
+            guard let subject = subjects[state.subject], subject.sharing, let via = subject.via,
+                  state.link == "confirm_again" || state.handoffs.contains(where: { valid[$0] == nil }) else { continue }
+            for writer in state.writers where lost[writer].map({ Self.less(via, $0) }) ?? true { lost[writer] = via }
+        }
+        // § 9.3: a writer that takes part in a conflicted `via` is classified
+        // by the conflict whatever its marker says now.
+        var participant: [String: String] = [:]
+        for via in vias.keys.sorted(by: Self.less).reversed() {
+            guard let state = vias[via], state.conflict, sharedByVia[via] != nil else { continue }
+            for writer in state.involved { participant[writer] = via }
+        }
+        func firstEvent(_ id: String) -> Int64? {
+            (input.writerEvents[id] ?? []).filter { $0.via == nil && $0.tool.supportsTokenCost }.map(\.t).min()
+        }
+        for device in input.devices.sorted(by: { Self.less($0.id, $1.id) })
+        where device.kind == .writer && !device.unavailable {
+            let id = device.id
+            let ownZone = subjects[id]?.zone ?? Self.validZone(device.timeZone) ?? "UTC"
+            var plan = WriterPlan(id: id, link: "none", held: false, lower: nil, subject: id, zone: ownZone)
+            defer { writers[id] = plan }
+            guard device.deviceHeadVerified else {
+                plan.held = true
+                diagnostics.append("writer_device_head_missing writer=\(id)")
+                // A contract already names this writer: v1 stays bounded at
+                // H, so the legacy subject's days from the contract start are
+                // unknown until the writer's events can be read.
+                if let via = contracts[id], let state = vias[via] {
+                    plan.via = via
+                    plan.heldFrom = state.contractStart
+                }
+                continue
+            }
+            if let via = contracts[id], let state = vias[via] {
+                plan.link = "bound"
+                plan.lower = state.contractStart
+                plan.via = via
+                plan.handoffs = state.applied
+                if let subject = sharedByVia[via], let zone = subject.zone {
+                    plan.subject = subject.id
+                    plan.zone = zone
+                } else if let zone = anyByVia[via]?.zone {
+                    plan.zone = zone
+                }
+                if let marker = device.marker, marker.via != via || marker.hour != state.bound {
+                    diagnostics.append("bound_marker_differs writer=\(id)")
+                }
+                continue
+            }
+            // L3: a rejected writer counts as its own device from the reject
+            // record's hour, marker or not, conflict or not.
+            func reject(_ state: ViaState) {
+                plan.link = "rejected"
+                plan.lower = state.rejectHours[id]
+                plan.handoffs = state.applied
+            }
+            if let via = participant[id], let state = vias[via] {
+                plan.via = via
+                if state.rejected.contains(id) {
+                    reject(state)
+                } else {
+                    plan.link = "conflict"
+                    plan.held = true
+                    plan.heldFrom = state.conflictFrom ?? device.marker?.hour
+                }
+                continue
+            }
+            let markerVia = device.marker.flatMap { Input.isUUID($0.via) ? $0.via : nil }
+            // L1: a lost decision holds the writer only while its marker
+            // still names that `via` or it has none; a marker naming another
+            // `via` decides below like any other.
+            if markerVia == nil, let via = lost[id], sharedByVia[via] != nil {
+                // The lost decision's writer no longer carries a marker (a
+                // bound writer may drop it): still held, from its first
+                // event, the earliest hour it could have counted — unless a
+                // readable reject for it on that `via` decides (L2).
+                let state = vias[via] ?? ViaState()
+                plan.via = via
+                if state.rejected.contains(id) {
+                    reject(state)
+                } else {
+                    plan.link = "confirm_again"
+                    plan.held = true
+                    plan.heldFrom = firstEvent(id)
+                }
+                continue
+            }
+            guard let marker = device.marker, let via = markerVia else {
+                // L3: no marker, but an effective reject on some `via`,
+                // shared or not — a reject does not lapse with the legacy
+                // subject's sharing (the smallest, when there are several).
+                if let via = vias.keys.sorted(by: Self.less).first(where: { vias[$0]?.rejected.contains(id) == true }),
+                   let state = vias[via] {
+                    plan.via = via
+                    reject(state)
+                }
+                continue
+            }
+            plan.via = via
+            guard sharedByVia[via] != nil else {
+                plan.link = "own"
+                plan.lower = marker.hour
+                continue
+            }
+            let state = vias[via] ?? ViaState()
+            if state.rejected.contains(id) {
+                reject(state)
+            } else if lost[id] == via {
+                // L1: the lost decision still holds a writer whose marker
+                // names its `via`, ahead of the table's general rows.
+                plan.link = "confirm_again"
+                plan.held = true
+                plan.heldFrom = marker.hour
+            } else if state.conflict {
+                plan.link = "conflict"
+                plan.held = true
+                plan.heldFrom = state.conflictFrom ?? marker.hour
+            } else if let other = state.contractWriter {
+                plan.link = devices[other]?.revoked == true ? "needs_recovery" : "conflict"
+                plan.held = true
+                plan.heldFrom = marker.hour
+            } else {
+                plan.link = "waiting"
+                plan.held = true
+                plan.heldFrom = marker.hour
+            }
+        }
+    }
+}
