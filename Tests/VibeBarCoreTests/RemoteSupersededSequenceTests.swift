@@ -18,6 +18,22 @@ final class RemoteSupersededSequenceTests: XCTestCase {
     private let workspace = UUID(uuidString: "11111111-1111-4111-8111-111111111111")!
     private let producer = UUID(uuidString: "22222222-2222-4222-8222-222222222222")!
 
+    func testLegacySQLWriterAdvancesForwardingRevisionWhenUpdatingAFact() async throws {
+        let (ledger, url) = try makeLedger()
+        let first = try RemotePayloadDecoder.decode(payload(sequence: 1, previous: nil))
+        _ = try await ledger.importBatch(first, sequence: 1, receivedAt: Date())
+        let before = try await ledger.forwardingRevision()
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_exec(db, "UPDATE remote_usage_facts SET input_tokens=input_tokens+1",
+                                    nil, nil, nil), SQLITE_OK)
+        let after = try await ledger.forwardingRevision()
+        XCTAssertGreaterThan(after, before)
+        let snapshot = try await ledger.forwardingSnapshot(workspace: workspace, producer: producer, through: before)
+        XCTAssertFalse(snapshot.dirty.isEmpty)
+    }
+
     func testFrozenForwardingSnapshotRetainsNewerDirtyHourAndTracksBothPositions() async throws {
         let (ledger, _) = try makeLedger()
         let now = Date(timeIntervalSince1970: 1_786_000_000)

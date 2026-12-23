@@ -105,8 +105,26 @@ public actor RemoteUsageLedger {
                 hour INTEGER NOT NULL, revision INTEGER NOT NULL,
                 PRIMARY KEY(workspace, producer, tool, hour)
             ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS remote_forwarding_producer_revision (
+                workspace TEXT NOT NULL, producer TEXT NOT NULL, revision INTEGER NOT NULL,
+                PRIMARY KEY(workspace,producer)
+            ) WITHOUT ROWID;
+            BEGIN IMMEDIATE;
+            DROP TRIGGER IF EXISTS remote_forwarding_insert;
+            DROP TRIGGER IF EXISTS remote_forwarding_update;
+            CREATE TRIGGER IF NOT EXISTS remote_forwarding_batch
+            AFTER INSERT ON remote_imported_batches BEGIN
+                UPDATE remote_forwarding_revision SET revision=revision+1 WHERE id=1;
+                INSERT INTO remote_forwarding_producer_revision
+                VALUES (NEW.workspace_id,NEW.producer_id,(SELECT revision FROM remote_forwarding_revision WHERE id=1))
+                ON CONFLICT(workspace,producer) DO UPDATE SET revision=excluded.revision;
+            END;
             CREATE TRIGGER IF NOT EXISTS remote_forwarding_insert
             AFTER INSERT ON remote_usage_facts BEGIN
+                UPDATE remote_forwarding_revision SET revision=revision+1 WHERE id=1;
+                INSERT INTO remote_forwarding_producer_revision
+                VALUES (NEW.workspace_id,NEW.producer_id,(SELECT revision FROM remote_forwarding_revision WHERE id=1))
+                ON CONFLICT(workspace,producer) DO UPDATE SET revision=excluded.revision;
                 INSERT INTO remote_forwarding_dirty
                 VALUES (NEW.workspace_id, NEW.producer_id, NEW.tool,
                         NEW.occurred_at - ((NEW.occurred_at % 3600 + 3600) % 3600),
@@ -115,6 +133,10 @@ public actor RemoteUsageLedger {
             END;
             CREATE TRIGGER IF NOT EXISTS remote_forwarding_update
             AFTER UPDATE ON remote_usage_facts BEGIN
+                UPDATE remote_forwarding_revision SET revision=revision+1 WHERE id=1;
+                INSERT INTO remote_forwarding_producer_revision
+                VALUES (NEW.workspace_id,NEW.producer_id,(SELECT revision FROM remote_forwarding_revision WHERE id=1))
+                ON CONFLICT(workspace,producer) DO UPDATE SET revision=excluded.revision;
                 INSERT INTO remote_forwarding_dirty
                 VALUES (OLD.workspace_id, OLD.producer_id, OLD.tool,
                         OLD.occurred_at - ((OLD.occurred_at % 3600 + 3600) % 3600),
@@ -126,6 +148,7 @@ public actor RemoteUsageLedger {
                         (SELECT revision FROM remote_forwarding_revision WHERE id=1))
                 ON CONFLICT(workspace, producer, tool, hour) DO UPDATE SET revision=excluded.revision;
             END;
+            COMMIT;
             CREATE TABLE IF NOT EXISTS remote_sync_state (
                 workspace_id TEXT PRIMARY KEY,
                 relay_cursor TEXT,
@@ -237,8 +260,6 @@ public actor RemoteUsageLedger {
             guard payload.previousSequence == (sequence == 1 ? nil : sequence - 1) else {
                 throw RemoteSyncError.sequenceGap(expected: expected, received: sequence)
             }
-
-            try execute("UPDATE remote_forwarding_revision SET revision=revision+1 WHERE id=1")
 
             for operation in payload.operations {
                 guard case let .sourceReset(reset) = operation else { continue }
@@ -376,9 +397,6 @@ public actor RemoteUsageLedger {
                 """,
                 [.text(workspace), .text(producer), .integer(sequence), .integer(stamp)]
             )
-            try execute("""
-                UPDATE remote_forwarding_revision SET revision=revision+1 WHERE id=1 AND changes()>0
-                """)
             try run(
                 """
                 INSERT INTO remote_machines(
@@ -738,6 +756,12 @@ public actor RemoteUsageLedger {
         try scalarInt64("SELECT revision FROM remote_forwarding_revision WHERE id=1", []) ?? 0
     }
 
+    func forwardingRevision(workspace: UUID, producer: UUID) throws -> Int64 {
+        try scalarInt64("""
+            SELECT revision FROM remote_forwarding_producer_revision WHERE workspace=? AND producer=?
+            """, [.text(workspace.uuidString.lowercased()), .text(producer.uuidString.lowercased())]) ?? 0
+    }
+
     /// All reads share one SQLite snapshot, including when another connection
     /// imports a correction while the publisher is looking at these facts.
     func forwardingSnapshot(workspace: UUID, producer: UUID, through revision: Int64) throws -> ForwardingSnapshot {
@@ -746,7 +770,7 @@ public actor RemoteUsageLedger {
         let identity: [Binding] = [.text(workspaceID), .text(producerID)]
         try execute("BEGIN")
         do {
-            let currentRevision = try forwardingRevision()
+            let currentRevision = try forwardingRevision(workspace: workspace, producer: producer)
             let first = try scalarInt64("""
                 SELECT MIN(sequence) FROM remote_imported_batches WHERE workspace_id=? AND producer_id=?
                 """, identity)
