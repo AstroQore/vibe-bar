@@ -2808,10 +2808,6 @@ normative until folded into its section.
    whole feed again. Support for reading `usage-summary` therefore ships in a
    release before the one that registers it, and the cost of that full pull
    on a real group is measured before the gate opens.
-11. **Breakdowns come after the first version.** Per-model, per-project and
-   similar breakdowns for the iPhone are produced by the same projection in a
-   later stage and do not block V1.
-
 ### 13.2 Still open
 
 1. **Revoked inputs past the cap.** Whether to compress revoked devices'
