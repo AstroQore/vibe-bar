@@ -5,7 +5,7 @@ final class QuotaAccountPolicyTests: XCTestCase {
     private let now: Int64 = 1_800_000_000
     private let bucket = QuotaBucket(id: "weekly", title: "Weekly", shortLabel: "Weekly", usedPercent: 20)
 
-    func testConfiguredVisibleMiscAndHiddenPollingCoreQualify() {
+    func testVisibleMiscAndHiddenPollingCoreQualifyRegardlessOfCredentialSource() {
         var settings = AppSettings.default
         settings.setCoreProviderVisible(false, for: .grok)
         settings.miscProviderInstances = [
@@ -23,7 +23,7 @@ final class QuotaAccountPolicyTests: XCTestCase {
             .init(id: "signed-out", tool: .museAgent, source: .notConfigured)
         ]
         XCTAssertEqual(QuotaAccountPolicy.publishableAccountIDs(accounts, settings: settings, grok: nil),
-                       ["grok", "misc-visible", "misc-key"])
+                       ["grok", "misc-visible", "misc-key", "misc-no-key", "signed-out"])
         let polled = QuotaAccountPolicy.automaticallyPolled(
             QuotaAccountPolicy.candidates(accounts, settings: settings), grok: nil)
         XCTAssertFalse(polled.contains { $0.id == "misc-hidden" })

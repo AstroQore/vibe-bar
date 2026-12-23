@@ -184,11 +184,11 @@ A record with additions that would exceed 400 KiB drops shares first,
 then the additions, before it is refused. The reduced form keeps only an
 empty `presentation` object and each account's `device_local` flag, so a
 viewer still knows which accounts are per device. A writer rebuilds the
-snapshot from its current configured, automatically polled accounts. This
+snapshot from its current automatically polled accounts. This
 includes core accounts hidden on the Overview. An account missing from the
 current probe is withdrawn, including when its credentials are temporarily
-unavailable. Writers and upgraded readers cap observations at 30 days
-from fetch time.
+unavailable. Writers and the Mac sync reader cap quota snapshots at 30 days
+from their fetched_at.
 
 A viewer folds copies of one `device-local` account that two devices
 publish under different HMACs only when they are provably one

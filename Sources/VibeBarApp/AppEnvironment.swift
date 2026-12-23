@@ -51,19 +51,13 @@ final class AppEnvironment: ObservableObject {
                 self?.deviceSyncOverview(tools: tools) ?? .init(total: .empty, byDevice: [:])
             },
             localQuota: { [weak self] in
-                guard let self else { return [] }
+                guard let self else { return .init() }
                 let settings = self.settingsStore.settings
-                let accounts = self.accountStore.accounts
-                let grok = accounts.first { $0.tool == .grok }
-                    .flatMap { self.quotaService.localCachedQuota(for: $0.id) }
-                let eligible = QuotaAccountPolicy.publishableAccountIDs(accounts, settings: settings, grok: grok)
-                return accounts.map { account in
-                    self.quotaService.localQuotaForSync(account, settings: settings)
-                        .withPublicationEligibility(eligible.contains(account.id))
-                }
+                return .init(accounts: self.accountStore.accounts.map {
+                    self.quotaService.localQuotaForSync($0, settings: settings)
+                }, settings: settings)
             },
             quotaPresentation: { [weak self] in self?.settingsStore.settings.deviceSyncQuotaPresentation },
-            quotaSharedPool: { [weak self] in self?.deviceSyncQuotaSharedPool() },
             localCost: { [weak self] in self?.costService.deviceSyncLocalCost() },
             selectedProbes: { [weak self] in self?.settingsStore.settings.remoteCostIncludedMachineIDs ?? [] },
             writePreferences: { [weak self] preferences in self?.settingsStore.settings.deviceSync = preferences },

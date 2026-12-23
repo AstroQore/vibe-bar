@@ -754,9 +754,8 @@ identifies an account. Refresh, alerts and capacity attribution use the
 local cache. The menu bar, popover, mini windows, E-ink assembly and
 `quota.get` share the latest matching display snapshot. Accounts without
 a portable provider ID or email remain scoped to their reporting device.
-The writer rebuilds the snapshot from current configured, automatically
-polled accounts, including core accounts hidden on the Overview. Writers
-and upgraded readers cap observations at 30 days from fetch time.
+The writer rebuilds the snapshot from current automatically
+polled accounts, including core accounts hidden on the Overview. Writers and the Mac sync reader cap quota snapshots at 30 days from their fetched_at.
 
 The quota scope includes `quota-forecast`, an incremental collection of
 bounded sampling and completed-cycle lanes for the same account and bucket.

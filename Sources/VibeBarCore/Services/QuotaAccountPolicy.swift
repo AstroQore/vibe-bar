@@ -19,14 +19,27 @@ public enum QuotaAccountPolicy {
 
     public static func publishableAccountIDs(_ accounts: [AccountIdentity], settings: AppSettings,
                                              grok: AccountQuota?) -> Set<String> {
-        Set(automaticallyPolled(candidates(accounts, settings: settings), grok: grok)
-            .filter(hasUsableSource).map(\.id))
+        Set(automaticallyPolled(candidates(accounts, settings: settings), grok: grok).map(\.id))
     }
+}
 
-    private static func hasUsableSource(_ account: AccountIdentity) -> Bool {
-        // Most Misc page identities carry a placeholder source even when
-        // their adapters have credentials. These two report their real state.
-        account.source != .notConfigured || (account.tool.isMiscPageProvider
-            && account.tool != .openCodeGo && account.tool != .vercelTokenPass)
+/// The application takes one local reading of both quota accounts and pool
+/// membership before handing either to the asynchronous sync pass.
+public struct DeviceSyncQuotaInput {
+    public let accounts: [DeviceSyncLocalQuota]
+    public let sharedPool: DeviceSyncQuotaSharedPool?
+
+    public init(accounts local: [DeviceSyncLocalQuota] = [], settings: AppSettings = .default) {
+        let grok = local.first { $0.identity.tool == .grok }
+        let cursor = local.first { $0.identity.tool == .cursor }
+        let eligible = QuotaAccountPolicy.publishableAccountIDs(local.map(\.identity), settings: settings,
+                                                               grok: grok?.snapshot)
+        accounts = local.map { $0.withPublicationEligibility(eligible.contains($0.identity.id)) }
+        func failed(_ account: DeviceSyncLocalQuota) -> Bool {
+            account.state == .refreshFailed || account.state == .needsSignIn
+        }
+        sharedPool = DeviceSyncQuotaSharedPool.spaceXAI(
+            grok: grok.map { ($0.identity.id, $0.snapshot, failed($0)) },
+            cursor: cursor.map { ($0.identity.id, $0.snapshot, failed($0), $0.snapshot != nil) })
     }
 }

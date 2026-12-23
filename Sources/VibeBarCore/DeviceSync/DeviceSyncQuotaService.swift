@@ -111,8 +111,6 @@ public actor DeviceSyncQuotaService {
         }
 
         try await readForecastPeers(group.peers, now: time)
-        let localForecast = forecastLanes(local, scalar: group.scalar, device: group.local.id, now: time)
-        nextChange = min(nextChange, localForecast.nextExpiration)
         var matches: [String: DeviceSyncQuotaSnapshot] = [:]
         var shared: [String: DeviceSyncQuotaSnapshot] = [:]
         var evidence: [SubscriptionHistoryKey: DeviceSyncQuotaEvidence] = [:]
@@ -122,8 +120,7 @@ public actor DeviceSyncQuotaService {
             guard let candidate = winners.removeValue(forKey: key) else { continue }
             let ownEntry = SyncQuota.entry(account, scalar: group.scalar, device: group.local.id, now: time)
             let own = ownEntry.flatMap { entry -> DeviceSyncQuotaSnapshot? in
-                guard !entry.buckets.isEmpty, SyncQuota.isRecent(entry.fetchedAt, now: time) else { return nil }
-                nextChange = min(nextChange, SyncQuota.expiresAt(entry.fetchedAt))
+                guard !entry.buckets.isEmpty else { return nil }
                 return entry.snapshot(source: DeviceSyncOrigin(group.local))
             }
             let selected: DeviceSyncQuotaSnapshot
@@ -137,8 +134,11 @@ public actor DeviceSyncQuotaService {
             shared[account.identity.id] = selected
             for bucket in selected.buckets {
                 let id = SyncQuotaForecast.laneID(tool: key.tool, account: hash, bucket: bucket.id)
-                let lanes = [localForecast.lanes[id]].compactMap { $0 }
-                    + group.peers.compactMap { forecastPeers[$0.id]?.lanes[id] }
+                // Local evidence never travels through the publication gate.
+                let ownLane = account.evidence[bucket.id].map {
+                    SyncQuotaForecast.Lane(tool: key.tool, account: hash, bucket: bucket.id, evidence: $0, now: time)
+                }
+                let lanes = [ownLane].compactMap { $0 } + group.peers.compactMap { forecastPeers[$0.id]?.lanes[id] }
                 evidence[.init(accountId: account.identity.id, bucketId: bucket.id)] =
                     SyncQuotaForecast.Lane.merged(lanes, accountID: account.identity.id, now: time)
             }

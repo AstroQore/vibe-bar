@@ -1159,7 +1159,7 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         }
     }
 
-    func testFirstUnifiedGrokReplacesCursorInsideThrottle() async throws {
+    func testCapturedAppInputSwapsCursorForFirstUnifiedGrokAndThenStopsWriting() async throws {
         try await withQuotaPeers { writer, reader, writerID in
             let service = DeviceSyncQuotaService(engine: writer)
             let now = Date(timeIntervalSince1970: 1_800_000_000)
@@ -1173,8 +1173,20 @@ final class DeviceSyncIntegrationTests: XCTestCase {
             var snapshot = AccountQuota(accountId: grok.id, tool: .grok, buckets: [bucket], queriedAt: later)
             snapshot.xSubscription = true
             let unified = DeviceSyncLocalQuota(identity: grok, snapshot: snapshot)
-            let pool = DeviceSyncQuotaSharedPool.spaceXAI(grok: (grok.id, snapshot, false), cursor: nil)
-            try await service.publish(local: [old.withPublicationEligibility(false), unified], enabled: true, sharedPool: pool, now: later)
+            // The same input builder AppEnvironment invokes before the asynchronous read.
+            var appAccounts = [old, unified]
+            let input = DeviceSyncQuotaInput(accounts: appAccounts)
+            _ = try await service.read(local: input.accounts, enabled: true, now: later)
+            appAccounts = []
+            XCTAssertNil(DeviceSyncQuotaInput(accounts: appAccounts).sharedPool)
+            try await service.publish(local: input.accounts, enabled: true, sharedPool: input.sharedPool, now: later)
+            let head = try await writer.store.writerHeads()[SyncQuota.collection]
+            for seconds in [2.0, 61.0, 122.0] {
+                try await service.publish(local: input.accounts, enabled: true, sharedPool: input.sharedPool,
+                                          now: now.addingTimeInterval(seconds))
+                let unchanged = try await writer.store.writerHeads()[SyncQuota.collection]
+                XCTAssertEqual(unchanged, head)
+            }
             try await reader.pull()
             let rows = try await reader.visibleRecords(owner: writerID, collection: SyncQuota.collection)
             let record = try XCTUnwrap(SyncQuota.Record(try XCTUnwrap(rows.first), now: Int64(later.timeIntervalSince1970)))
@@ -1231,6 +1243,121 @@ final class DeviceSyncIntegrationTests: XCTestCase {
             XCTAssertEqual(recovered.first?["accounts"], published.first?["accounts"])
             XCTAssertEqual(recovered.count, 1)
         }
+    }
+
+    func testUnconfiguredPolledCursorAndMiscStillPublishWithPairedPercentage() async throws {
+        try await withQuotaPeers { writer, reader, writerID in
+            let now = Date(timeIntervalSince1970: 1_800_000_000)
+            let reset = now.addingTimeInterval(3_600)
+            func reading(_ tool: ToolType, _ id: String, _ bucket: String, _ percent: Double) -> DeviceSyncLocalQuota {
+                let identity = AccountIdentity(id: id, tool: tool, source: .notConfigured)
+                return .init(identity: identity, snapshot: .init(accountId: id, tool: tool, buckets: [
+                    .init(id: bucket, title: "Weekly", shortLabel: "Weekly", usedPercent: percent, resetAt: reset)
+                ], queriedAt: now))
+            }
+            var settings = AppSettings.default
+            settings.miscProviderInstances = [.init(id: "sample", tool: .vercelTokenPass)]
+            let input = DeviceSyncQuotaInput(accounts: [
+                reading(.grok, "grok", "weekly", 10),
+                reading(.cursor, "misc-cursor", "grok_bot_weekly", 23),
+                reading(.vercelTokenPass, "misc-sample", "weekly", 34)
+            ], settings: settings)
+            try await DeviceSyncQuotaService(engine: writer).publish(
+                local: input.accounts, enabled: true, sharedPool: input.sharedPool, now: now)
+            try await reader.pull()
+            let record = try await self.reviewQuotaRecord(reader, writerID, now)
+            XCTAssertEqual(Set(record.entries.map(\.tool)), [.grok, .cursor, .vercelTokenPass])
+            XCTAssertEqual(record.sharedPool?.percentFrom?.tool, .cursor)
+            XCTAssertEqual(record.entries.first { $0.tool == .cursor }?.buckets.first?.usedPercent, 23)
+        }
+    }
+
+    func testLocalForecastEvidenceSurvivesPublicationExclusionAndAge() async throws {
+        try await withQuotaPeers { writer, reader, _ in
+            let now = Date(timeIntervalSince1970: 1_800_000_000)
+            let identity = AccountIdentity(id: "synthetic", tool: .codex, accountId: "portable", source: .oauthCLI)
+            let bucket = QuotaBucket(id: "weekly", title: "Weekly", shortLabel: "Weekly", usedPercent: 20)
+            let peer = DeviceSyncLocalQuota(identity: identity, snapshot: .init(
+                accountId: identity.id, tool: .codex, buckets: [bucket], queriedAt: now))
+            try await DeviceSyncQuotaService(engine: writer).publish(local: [peer], enabled: true, now: now)
+            try await reader.pull()
+            let service = DeviceSyncQuotaService(engine: reader)
+            let point = FillTimelinePoint(accountId: identity.id, tool: .codex, bucketId: bucket.id,
+                slotStart: now, usedPercent: 17, sampledAt: now, resetAt: now.addingTimeInterval(86_400),
+                rawWindowSeconds: 604_800)
+            let local = DeviceSyncLocalQuota(identity: identity, snapshot: .init(accountId: identity.id, tool: .codex,
+                buckets: [bucket], queriedAt: now.addingTimeInterval(-Double(SyncQuota.longestPublishedAge + 1))),
+                evidence: [bucket.id: .init(observations: [point], cycles: [])], isPublishableAccount: false)
+            let selection = try await service.read(local: [local], enabled: true, now: now)
+            XCTAssertEqual(selection.preferredRemoteByLocalAccountID[identity.id]?.fetchedAt, now)
+            XCTAssertEqual(selection.forecastEvidence[.init(accountId: identity.id, bucketId: bucket.id)]?
+                .observations.map(\.usedPercent), [17])
+        }
+    }
+
+    func testEmptyPeerDoesNotReplaceOldLocalBuckets() async throws {
+        try await withQuotaPeers { writer, reader, _ in
+            let now = Date(timeIntervalSince1970: 1_800_000_000)
+            let identity = AccountIdentity(id: "synthetic", tool: .codex, accountId: "portable", source: .oauthCLI)
+            let peer = DeviceSyncLocalQuota(identity: identity, snapshot: .init(
+                accountId: identity.id, tool: .codex, buckets: [], queriedAt: now))
+            try await DeviceSyncQuotaService(engine: writer).publish(local: [peer], enabled: true, now: now)
+            try await reader.pull()
+            let local = DeviceSyncLocalQuota(identity: identity, snapshot: .init(accountId: identity.id, tool: .codex,
+                buckets: [.init(id: "weekly", title: "Weekly", shortLabel: "Weekly", usedPercent: 20)],
+                queriedAt: now.addingTimeInterval(-Double(SyncQuota.longestPublishedAge + 1))))
+            let selection = try await DeviceSyncQuotaService(engine: reader).read(local: [local], enabled: true, now: now)
+            XCTAssertNil(selection.preferredRemoteByLocalAccountID[identity.id])
+            XCTAssertEqual(selection.sharedSnapshots[identity.id]?.buckets.first?.usedPercent, 20)
+            XCTAssertEqual(selection.sharedSnapshots[identity.id]?.fetchedAt, local.snapshot?.queriedAt)
+        }
+    }
+
+    func testForecastLaneWithdrawsWhenAccountIsNoLongerPublishable() async throws {
+        try await withQuotaPeers { writer, reader, writerID in
+            let now = Date(timeIntervalSince1970: 1_800_000_000)
+            let identity = AccountIdentity(id: "synthetic", tool: .codex, accountId: "portable", source: .oauthCLI)
+            let bucket = QuotaBucket(id: "weekly", title: "Weekly", shortLabel: "Weekly", usedPercent: 20)
+            let point = FillTimelinePoint(accountId: identity.id, tool: .codex, bucketId: bucket.id,
+                slotStart: now, usedPercent: 20, sampledAt: now, resetAt: now.addingTimeInterval(86_400),
+                rawWindowSeconds: 604_800)
+            let local = DeviceSyncLocalQuota(identity: identity, snapshot: .init(accountId: identity.id, tool: .codex,
+                buckets: [bucket], queriedAt: now), evidence: [bucket.id: .init(observations: [point], cycles: [])])
+            let service = DeviceSyncQuotaService(engine: writer)
+            try await service.publishForecast(local: [local], enabled: true, now: now)
+            try await reader.pull()
+            let published = try await reader.visibleRecords(owner: writerID, collection: SyncQuotaForecast.collection)
+            XCTAssertEqual(published.count, 1)
+            try await service.publishForecast(local: [local.withPublicationEligibility(false)], enabled: true,
+                                              now: now.addingTimeInterval(1))
+            try await reader.pull()
+            let withdrawn = try await reader.visibleRecords(owner: writerID, collection: SyncQuotaForecast.collection)
+            XCTAssertTrue(withdrawn.isEmpty)
+        }
+    }
+
+    func testExpiredLocalReadingIsReplacedInsideThrottle() async throws {
+        try await withQuotaPeers { writer, reader, writerID in
+            let now = Date(timeIntervalSince1970: 1_800_000_000)
+            let boundary = now.addingTimeInterval(-Double(SyncQuota.longestPublishedAge))
+            let identity = AccountIdentity(id: "synthetic", tool: .codex, source: .oauthCLI)
+            func reading(_ time: Date) -> DeviceSyncLocalQuota {
+                .init(identity: identity, snapshot: .init(accountId: identity.id, tool: .codex,
+                    buckets: [.init(id: "weekly", title: "Weekly", shortLabel: "Weekly", usedPercent: 20)], queriedAt: time))
+            }
+            let service = DeviceSyncQuotaService(engine: writer)
+            try await service.publish(local: [reading(boundary)], enabled: true, now: now)
+            let later = now.addingTimeInterval(1)
+            try await service.publish(local: [reading(later)], enabled: true, now: later)
+            try await reader.pull()
+            let record = try await self.reviewQuotaRecord(reader, writerID, later)
+            XCTAssertEqual(record.entries.map(\.fetchedAt), [Int64(later.timeIntervalSince1970)])
+        }
+    }
+
+    private func reviewQuotaRecord(_ engine: DeviceSyncEngine, _ owner: String, _ now: Date) async throws -> SyncQuota.Record {
+        let rows = try await engine.visibleRecords(owner: owner, collection: SyncQuota.collection)
+        return try XCTUnwrap(SyncQuota.Record(try XCTUnwrap(rows.first), now: Int64(now.timeIntervalSince1970)))
     }
 
     private func withQuotaPeers(
