@@ -35,7 +35,7 @@ extension DeviceSyncEngine {
             let full = latest.devices.values.filter { $0.kind == .full }
             let usage = try Set(full.filter { try readable($0, collection: "usage", heads: usageHeads) }.map(\.id))
             let summary = try Set(full.filter { try readable($0, collection: SyncCollection.usageSummary, heads: summaryHeads) }.map(\.id))
-            _ = try await store.legacyUsageIndex(usageOwners: usage, summaryOwners: summary)
+            _ = try await store.legacyUsageIndex(usageOwners: usage, summaryOwners: summary, readHistory: false)
         }
         let peers = Set(devices.keys).subtracting([current.device])
         guard !peers.isEmpty else { return (nil, false) }

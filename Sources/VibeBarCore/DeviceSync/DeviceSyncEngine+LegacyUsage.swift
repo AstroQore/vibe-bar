@@ -61,7 +61,7 @@ extension DeviceSyncEngine {
                 owners.insert(owner.id)
             }
         }
-        let index = try await store.legacyUsageIndex(usageOwners: [], summaryOwners: owners)
+        let index = try await store.legacyUsageIndex(usageOwners: [], summaryOwners: owners, readHistory: false)
         var claims: [SyncUsageSummary.Claim] = []
         var checkpoints: [String: [SyncUsageSummary.Checkpoint]] = [:]
         var manifests: [SyncUsageSummary.Manifest] = []

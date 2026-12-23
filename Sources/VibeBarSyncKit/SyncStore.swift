@@ -163,6 +163,14 @@ public actor SyncStore {
         CREATE TABLE outbox (collection TEXT PRIMARY KEY, body BLOB NOT NULL, plaintext BLOB NOT NULL) WITHOUT ROWID;
         """
 
+    package func hasLegacyUsageJournal() throws -> Bool {
+        let db = try db()
+        guard !(try db.all("SELECT 1 FROM sqlite_master WHERE name='usage_legacy_journal_plan'")).isEmpty else {
+            return false
+        }
+        return !(try db.all("SELECT 1 FROM usage_legacy_journal_plan WHERE id=1")).isEmpty
+    }
+
     package func metadata(_ key: String) throws -> SyncJSON? {
         try Self.metadata(db(), key)
     }
@@ -303,7 +311,7 @@ public actor SyncStore {
 
     /// Bump when this build starts reading a payload an earlier build stored
     /// as unreadable.
-    package static let payloadReaderFormat = 3
+    package static let payloadReaderFormat = 4
     package static var payloadReader: String {
         "\(payloadReaderFormat)/\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "")"
     }

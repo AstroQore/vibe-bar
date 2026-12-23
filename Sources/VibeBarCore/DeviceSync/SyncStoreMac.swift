@@ -23,6 +23,7 @@ extension SyncStore {
                 DELETE FROM usage_legacy_journal;
                 DELETE FROM usage_legacy_journal_plan;
                 DELETE FROM usage_legacy_facts;
+                DELETE FROM usage_legacy_rejected_parts;
                 DELETE FROM usage_legacy_coverage;
                 DELETE FROM usage_legacy_trusted;
                 DELETE FROM usage_summary_subjects;

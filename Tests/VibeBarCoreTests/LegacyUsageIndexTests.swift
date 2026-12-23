@@ -1,7 +1,28 @@
+import SQLite3
 import XCTest
 @testable import VibeBarCore
 
 final class LegacyUsageIndexTests: XCTestCase {
+    func testUsageIndexThreeToFourKeepsNativeRowsAndCanReenter() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let db = try SyncDatabase(url: url, flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
+        try db.exec(SyncStore.usageIndexSchema)
+        try db.exec("""
+            CREATE TABLE usage_index_format (version INTEGER PRIMARY KEY);
+            INSERT INTO usage_index_format VALUES (3);
+            INSERT INTO usage_local_ids VALUES ('native-example','codex',42);
+            INSERT INTO usage_index_heads VALUES ('peer',9);
+            """)
+        try SyncStore.prepareUsageIndex(db)
+        XCTAssertEqual(try db.all("SELECT version FROM usage_index_format").first?.first?.int, 4)
+        XCTAssertEqual(try db.all("SELECT ts FROM usage_local_ids WHERE id='native-example'").first?.first?.int, 42)
+        XCTAssertTrue(try db.all("SELECT head FROM usage_index_heads").isEmpty)
+        try db.exec("INSERT INTO usage_index_heads VALUES ('peer',10)")
+        try SyncStore.prepareUsageIndex(db)
+        XCTAssertEqual(try db.all("SELECT head FROM usage_index_heads").first?.first?.int, 10)
+    }
+
     func testStoragePauseAtGapLimitKeepsPreviouslyUnknownHoursCovered() {
         let old = (0..<16).map { index in
             let start = Int64(index) * 7200

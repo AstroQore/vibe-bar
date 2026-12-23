@@ -6,6 +6,10 @@ extension SyncStore {
             owner TEXT NOT NULL, collection TEXT NOT NULL, head INTEGER NOT NULL,
             PRIMARY KEY(owner, collection)
         ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS usage_legacy_rejected_parts (
+            owner TEXT NOT NULL, record_key BLOB NOT NULL, subject TEXT NOT NULL,
+            PRIMARY KEY(owner, record_key)
+        ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS usage_legacy_facts (
             owner TEXT NOT NULL, record_key BLOB NOT NULL, subject TEXT NOT NULL, via TEXT NOT NULL,
             tool TEXT NOT NULL, hour INTEGER NOT NULL, lid TEXT NOT NULL, fact BLOB NOT NULL,
@@ -37,27 +41,31 @@ extension SyncStore {
         var handoffs: [UsageSummaryInput.HandoffRecord] = []
     }
 
-    func legacyUsageIndex(usageOwners: Set<String>, summaryOwners: Set<String>) throws -> LegacyUsageIndexSnapshot {
+    func legacyUsageIndex(usageOwners: Set<String>, summaryOwners: Set<String>, readHistory: Bool = true) throws -> LegacyUsageIndexSnapshot {
         let db = try db()
         try db.exec(Self.legacyTrustSchema)
         var snapshot = LegacyUsageIndexSnapshot()
         try db.transaction {
             for owner in usageOwners.sorted() {
-                guard let head = try Self.advanceLegacyIndex(db, owner: owner, collection: "usage") else { continue }
+                guard let (head, advanced) = try Self.advanceLegacyIndex(db, owner: owner, collection: "usage"),
+                      advanced || readHistory else { continue }
                 let binding: [SyncDatabase.Value] = [.text(owner)]
                 for row in try db.all("""
                     SELECT subject,via,payload FROM usage_legacy_coverage WHERE owner=?
                     """, binding) {
                     guard let subject = row[0].text, let via = row[1].text, let bytes = row[2].bytes else { continue }
                     let body = try SyncJSON.parse(bytes)
-                    guard let coverage = UsageSummaryInput.coverage(body) else { continue }
+                    guard var coverage = UsageSummaryInput.coverage(body) else { continue }
+                    coverage.hasRejectedPart = !(try db.all("""
+                        SELECT 1 FROM usage_legacy_rejected_parts WHERE owner=? AND subject=? LIMIT 1
+                        """, binding + [.text(subject)])).isEmpty
                     let facts = try db.all("""
                         SELECT tool,hour,fact FROM usage_legacy_facts WHERE owner=? AND subject=? AND via=? ORDER BY lid
                         """, binding + [.text(subject), .text(via)]).compactMap(Self.decodeIndexedLegacyFact)
-                    snapshot.feeds.append(.init(importer: owner, subject: subject, via: via, head: head.number,
-                                                headHash: head.checkpoint.hash, coverage: coverage, facts: facts))
-                    _ = try Self.verifyLegacyIndex(db, owner: owner, subject: subject, head: head.number,
-                                                   hash: head.checkpoint.hash, coverage: body, facts: facts)
+                    if readHistory { snapshot.feeds.append(.init(importer: owner, subject: subject, via: via, head: head.number,
+                                                headHash: head.checkpoint.hash, coverage: coverage, facts: facts)) }
+                    if advanced, !coverage.hasRejectedPart { _ = try Self.verifyLegacyIndex(db, owner: owner, subject: subject, head: head.number,
+                                                   hash: head.checkpoint.hash, coverage: body, facts: facts) }
                 }
             }
             for owner in summaryOwners.sorted() {
@@ -73,21 +81,21 @@ extension SyncStore {
                     }
                 }
             }
-            snapshot.trusted = try Self.loadTrustedLegacyIndex(db)
+            if readHistory { snapshot.trusted = try Self.loadTrustedLegacyIndex(db) }
         }
         return snapshot
     }
 
-    private static func advanceLegacyIndex(_ db: SyncDatabase, owner: String, collection: String) throws -> SyncHead? {
+    private static func advanceLegacyIndex(_ db: SyncDatabase, owner: String, collection: String) throws -> (SyncHead, Bool)? {
         let scope: [SyncDatabase.Value] = [.text(owner), .text(collection)]
         let old = try db.all("SELECT head FROM usage_legacy_index_heads WHERE owner=? AND collection=?", scope)
             .first?.first?.int ?? 0
         guard let bytes = try db.all("SELECT visible FROM streams WHERE owner=? AND collection=?", scope)
             .first?.first?.bytes else { return nil }
         let head = try SyncHead(SyncJSON.parse(bytes))
-        guard head.number > old else { return head }
+        guard head.number > old else { return (head, false) }
         let usage = collection == "usage"
-        let tables = usage ? ["usage_legacy_facts", "usage_legacy_coverage"] : ["usage_summary_subjects", "usage_summary_handoffs"]
+        let tables = usage ? ["usage_legacy_facts", "usage_legacy_coverage", "usage_legacy_rejected_parts"] : ["usage_summary_subjects", "usage_summary_handoffs"]
         if head.base > old {
             for table in tables { try db.run("DELETE FROM \(table) WHERE owner=?", [.text(owner)]) }
         }
@@ -100,6 +108,10 @@ extension SyncStore {
             for table in tables { try db.run("DELETE FROM \(table) WHERE owner=? AND record_key=?", record) }
             guard let bytes = row[1].bytes, let body = try? SyncJSON.parse(bytes) else { return }
             switch body["kind"]?.text {
+            case "local_legacy_part_rejected" where usage:
+                if let subject = body["subject"]?.text {
+                    try db.run("INSERT INTO usage_legacy_rejected_parts VALUES (?,?,?)", record + [.text(subject)])
+                }
             case "usage_legacy_hour" where usage:
                 guard let part = UsageSummaryInput.legacyHour(body) else { return }
                 for fact in part.facts {
@@ -121,7 +133,7 @@ extension SyncStore {
             }
         }
         try db.run("INSERT OR REPLACE INTO usage_legacy_index_heads VALUES (?,?,?)", scope + [.int(head.number)])
-        return head
+        return (head, true)
     }
 
     private static func decodeIndexedLegacyFact(_ row: [SyncDatabase.Value]) throws -> UsageSummaryInput.LegacyFact? {
