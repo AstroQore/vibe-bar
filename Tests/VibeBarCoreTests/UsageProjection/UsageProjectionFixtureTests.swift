@@ -1062,6 +1062,27 @@ final class UsageProjectionFixtureTests: UsageProjectionTestCase {
         }
     }
 
+    // 62b: a backfill that has forwarded nothing yet. The unknown range is
+    // authoritative in the state record; with no fact and no writer there is
+    // no tool to mark, so no day record exists for the subject, and another
+    // device's complete record on the same day stays complete.
+    func testF62bEmptyBackfillMarksStateNotDays() {
+        let forwarded = UPF.at("2026-12-22T05")
+        let empty = UPF.coverage([], state: "backfilling", forwarded: forwarded)
+        XCTAssertEqual(empty.factCount, 0)
+        let result = project(UPF.input(devices: legacyDevices, full: [UPF.macA: UPF.covered(day: "2026-12-22")],
+                                       feeds: [UPF.feed([], coverage: empty)], subjects: [UPF.revision()]))
+        let state = result.state(UPF.subject)
+        XCTAssertEqual(state?.history, "importing")
+        XCTAssertEqual(state?.partialFrom, "2026-12-22")
+        XCTAssertEqual(state?.forwardedThrough, forwarded)
+        XCTAssertFalse(result.days.contains { $0.subject == UPF.subject })
+        XCTAssertEqual(result.device(UPF.macA, .codex, "2026-12-22")?.partial, false)
+        XCTAssertEqual(result.device(UPF.macA, .codex, "2026-12-22")?.tokens, 100)
+        XCTAssertEqual(result.group(.codex, "2026-12-22")?.partial, false)
+        XCTAssertNil(result.group(.codex, "2026-12-23"))
+    }
+
     // 63
     func testF63NotStarted() {
         let none = project(UPF.input(devices: legacyDevices, subjects: [UPF.revision()]))
