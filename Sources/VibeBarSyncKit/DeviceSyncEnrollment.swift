@@ -293,9 +293,6 @@ extension DeviceSyncEngine {
             if let restriction = relayRestriction() { throw restriction }
             if current.configuration.phase == .joining { _ = try await finishJoin(current) }
             try await catchUp()
-            guard let member = context, member.pin?.latest?.devices[member.device]?.active == true else {
-                throw SyncProtocolError("wrong_device")
-            }
         }
     }
 
@@ -313,8 +310,17 @@ extension DeviceSyncEngine {
         }
         try SyncPairing.validate(accept, slot: .accept)
         let device = accept["device"]!.text!
-        let (pin, collections) = try await stageJoinFeed(current, genesis: invitation.genesis, device: device)
-        try SyncPairing.verifyAcceptance(accept, join: join, pin: pin)
+        let pin: SyncRosterPin
+        let collections: Set<String>
+        do {
+            (pin, collections) = try await stageJoinFeed(current, genesis: invitation.genesis, device: device)
+            try SyncPairing.verifyAcceptance(accept, join: join, pin: pin)
+        } catch let error as SyncProtocolError where ["truncated_chain", "broken_chain", "join_cursor_stalled"].contains(error.code) {
+            try await store.resetStagedJoinProgress()
+            // The next attempt can replay from genesis with the saved accept.
+            // Report a retryable feed error so clients keep the pairing open.
+            throw SyncProtocolError("feed_not_drained")
+        }
         let floors = try SyncPairing.floors(accept["heads"]!)
         var ready = current
         ready.pin = pin
@@ -327,7 +333,6 @@ extension DeviceSyncEngine {
             ("join", nil), ("accept", nil),
             (Self.joinDrainCollections, .array(collections.sorted().map(SyncJSON.string)))])
         context = ready
-        noteCollectionChanges(collections)
         _ = try await pruneInvitations(ready)
         return ready.device
     }
@@ -342,6 +347,7 @@ extension DeviceSyncEngine {
         for _ in 0..<10_000 {
             let page = try await current.relay.changes(current.workspace, token: current.identity.token, after: cursor, wait: 0)
             try Task.checkCancellation()
+            try syncRequire(page.drained || page.next != cursor, "join_cursor_stalled")
             // Defer judging the staged history until admission and its floors
             // have been verified and the member can import the keys.
             pin = try await store.apply(SyncFeedPage(holding: page), workspace: current.workspace,
@@ -353,11 +359,12 @@ extension DeviceSyncEngine {
             if page.drained && !rewound {
                 let readable = pin.latest?.devices[device]
                 if resuming, let readable {
+                    // Heads on earlier pages may be absent from this attempt.
+                    // Invalidate all readable collections, even ones with no visible head.
                     collections.formUnion(readable.grants.keys)
                 }
                 return (pin, collections.filter { readable?.reads($0) == true && SyncRecord.known($0) })
             }
-            try syncRequire(rewound || next != cursor, "feed_not_drained")
             cursor = next
         }
         throw SyncProtocolError("feed_not_drained")

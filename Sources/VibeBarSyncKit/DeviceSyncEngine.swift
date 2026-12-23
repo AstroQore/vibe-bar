@@ -124,6 +124,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     private var heartbeat: SyncJSON?
     private var lastHeartbeat: Duration?
     private var pendingCollectionChanges: Set<String> = []
+    private var notifiedJoinAccount: String?
     private var collectionRevisions: [String: UInt64] = [:]
     private var collectionObservers: [UUID: (names: Set<String>, continuation: AsyncStream<Void>.Continuation)] = [:]
 
@@ -729,6 +730,9 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             if latest.devices[current.device]?.active != true {
                 if !(try await refreshStates(current, revision: revision)) { publish(.revoked) }
                 endPolling()
+                if try await store.metadata(Self.joinDrainCollections) != nil {
+                    try await store.setMetadata(Self.joinDrainCollections, nil)
+                }
             } else {
                 try verifyAvailableKeys(current, latest: latest)
                 let empty = try SyncFeedPage(.object(["changes": .array([]), "next_after": .string(cursor), "drained": .bool(true)]))
@@ -738,17 +742,24 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                     local: current.device, decode: { [identity = current.identity] in try identity.decrypt($0) }))
                 let joinChanges = try await store.metadata(Self.joinDrainCollections)
                 if let names = joinChanges?.items {
-                    noteCollectionChanges(names.compactMap(\.text))
+                    // Leave the durable notification pending if a route or
+                    // sleep transition invalidates this read of device state.
+                    guard try await refreshStates(current, revision: revision) else { return false }
+                    let account = current.configuration.account
+                    if notifiedJoinAccount != account {
+                        noteCollectionChanges(names.compactMap(\.text))
+                        notifiedJoinAccount = account
+                    }
+                    flushCollectionChanges()
+                    // Record delivery in memory before the async cleanup, so a
+                    // failed write cannot replay it to this engine's observers.
+                    // After a process exit, a surviving marker serves new observers.
+                    try await store.setMetadata(Self.joinDrainCollections, nil)
+                    notifiedJoinAccount = nil
+                    return true
                 }
                 flushCollectionChanges()
-                // A durable page can finish applying as the Mac sleeps or
-                // the route changes. It cannot begin the new connection's
-                // presence baseline.
-                let refreshed = try await refreshStates(current, revision: revision)
-                if refreshed, joinChanges != nil {
-                    try await store.setMetadata(Self.joinDrainCollections, nil)
-                }
-                return refreshed
+                return try await refreshStates(current, revision: revision)
             }
         }
         return drained
