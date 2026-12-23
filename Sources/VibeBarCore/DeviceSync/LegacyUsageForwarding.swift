@@ -76,9 +76,12 @@ struct LegacyUsageForwarding: Sendable {
                 let oldEpoch = intent["progress"]?["share_epoch"]?.text
                 let revoked = control?.sharing != true || views.paused.contains(intendedSubject)
                     || (latestWithdrawal != nil && latestWithdrawal?.digest != oldEpoch)
-                if revoked, intent["coverage"]?["state"] != .string("withdrawn")
-                    || intent["drop_coverage"] == .bool(true) || intent["keep_coverage"] == .bool(true),
-                   let via = intent["via"]?.text {
+                let withdrawing = intent["coverage"]?["state"] == .string("withdrawn")
+                let obsoletePlan = intent["drop_coverage"] == .bool(true) || intent["keep_coverage"] == .bool(true)
+                    || intent["repair"] == .bool(true) || intent["restoring_visible"] == .bool(true)
+                let needsWithdrawal = (revoked && (!withdrawing || obsoletePlan))
+                    || (withdrawing && (obsoletePlan || intent["deferred_withdrawal"] == .bool(true)))
+                if needsWithdrawal, let via = intent["via"]?.text {
                     if let latestWithdrawal { try await saveWithdrawal(latestWithdrawal.digest, subject: intendedSubject) }
                     // A parked plan no longer owns a staged head. If native
                     // usage is staging, leave its final commit to its writer.
@@ -290,11 +293,16 @@ struct LegacyUsageForwarding: Sendable {
         let via = coverage["via"]!.text!
         let id = "v1cov/\(via)"
         let mutations = changes + [SyncMutation(identifier: id, payload: coverage)]
+        // Closing in one envelope lets a refusal leave the previous
+        // complete head untouched. Reserve the full safe envelope budget
+        // for tombstones, rather than the smaller ordinary fact-page budget.
+        let budget = coverage["state"] == .string("withdrawn")
+            ? max(batchBudget, SyncUsagePublisher.batchBudget) : batchBudget
         var chunks: [[SyncMutation]] = [[]]
         var size = 0
         for mutation in mutations {
             let bytes = try Self.size(mutation)
-            if size + bytes > batchBudget, !chunks[chunks.count - 1].isEmpty {
+            if size + bytes > budget, !chunks[chunks.count - 1].isEmpty {
                 size = 0
                 chunks.append([])
             }
@@ -312,21 +320,23 @@ struct LegacyUsageForwarding: Sendable {
     }
 
     @discardableResult
-    private func recover(_ intent: SyncJSON, writer: Writer, now: Int64) async throws -> Bool {
+    private func recover(_ intent: SyncJSON, writer: Writer, now: Int64,
+                         withdrawalRetries: Int = 2) async throws -> Bool {
         guard let chunks = intent["chunks"]?.items, let base = intent["start"]?.number,
               let via = intent["via"]?.text, let coverage = intent["coverage"], let from = intent["from"]?.number,
               writer.binding.wire == intent["binding"] else { throw SyncProtocolError("legacy_journal") }
-        if intent["restoring_visible"] == .bool(true) {
+        let withdrawing = coverage["state"] == .string("withdrawn")
+        if !withdrawing, intent["restoring_visible"] == .bool(true) {
             try await parkAtVisibleCoverage(intent, writer: writer, now: now)
             return false
         }
-        if intent["repair"] == .bool(true) {
+        if !withdrawing, intent["repair"] == .bool(true) {
             try await pause(intent, writer: writer, now: now)
             return false
         }
         var final = writer
         do {
-            if writer.refused { throw SyncRelayError.storagePressure }
+            if writer.refused && !withdrawing { throw SyncRelayError.storagePressure }
             let acknowledged = max(0, min(Int64(chunks.count), (writer.head ?? 0) - base))
             try Self.checkReceipts(chunks.prefix(Int(acknowledged)), against: writer.receipts)
             if acknowledged > 0 { try await engine.store.confirmLegacyUsageJournal(through: acknowledged - 1) }
@@ -343,6 +353,21 @@ struct LegacyUsageForwarding: Sendable {
             }
             final = try await engine.legacyForwardingWriter(now: now)
         } catch SyncRelayError.storagePressure {
+            if withdrawing {
+                let current = try await engine.legacyForwardingWriter(now: now)
+                var deferred = intent.setting("deferred_withdrawal", .bool(true))
+                if current.complete, let head = current.head {
+                    deferred = deferred.setting("parked", .bool(true)).setting("parked_head", .int(head))
+                }
+                try await engine.store.markLegacyUsageJournalForRepair(deferred)
+                if !current.complete, withdrawalRetries > 0 {
+                    // An incomplete head cannot be released to native usage.
+                    // Retry the shrinking withdrawal itself, never a history repair.
+                    return try await recover(deferred, writer: current, now: now,
+                                             withdrawalRetries: withdrawalRetries - 1)
+                }
+                return false
+            }
             let repair = intent.setting("repair", .bool(true)).setting("from", .int(from))
             try await engine.store.markLegacyUsageJournalForRepair(repair)
             try await pause(repair, writer: engine.legacyForwardingWriter(now: now), now: now)
