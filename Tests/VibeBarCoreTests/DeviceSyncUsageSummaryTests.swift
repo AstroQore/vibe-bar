@@ -84,9 +84,9 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
 
     private func configured(_ pin: SyncRosterPin, identity: SyncIdentity, as device: String,
                             relay: CommitRelay, extras: SyncStore.Extras = .init(),
-                            loopback: Bool = false) async throws -> DeviceSyncEngine {
+                            loopback: Bool = false, vault: DeviceSyncTestVault = DeviceSyncTestVault()) async throws -> DeviceSyncEngine {
         let store = SyncStore(directory: try root(), extras: extras)
-        let engine = DeviceSyncEngine(store: store, vault: SyncIdentityStore(backend: DeviceSyncTestVault().backend),
+        let engine = DeviceSyncEngine(store: store, vault: SyncIdentityStore(backend: vault.backend),
                                       allowLoopback: loopback, attempts: 1, transport: { try await relay.send($0) })
         let config = try DeviceSyncEngine.Configuration(account: UUID().uuidString.lowercased(), workspace: workspace,
             device: device, origin: SyncRelayOrigin(loopback ? "http://127.0.0.1:8765" : "https://relay.example.com",
@@ -101,7 +101,8 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
 
     private func parts(_ collection: String, number: Int64, payloads: [SyncJSON],
                        previous: SyncHead? = nil, retained: [SyncRecord] = [], complete: Bool = true,
-                       pin: SyncRosterPin, identity: SyncIdentity) throws -> (SyncHead, [SyncRecord]) {
+                       pin: SyncRosterPin, identity: SyncIdentity, publishingOwner: String? = nil) throws -> (SyncHead, [SyncRecord]) {
+        let owner = publishingOwner ?? self.owner
         let roster = try XCTUnwrap(pin.latest)
         let scope = SyncScope(workspace: workspace, collection: collection, owner: owner)
         let records = try payloads.map { payload in
@@ -326,6 +327,75 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(adoptionAfterLeave)
     }
 
+    func testViewerAdoptsDespiteHeartbeatDuringScan() async throws {
+        let (pin, identity, viewer) = try roster(["device", "usage", summary], includeReader: true)
+        let receiver = try XCTUnwrap(viewer)
+        let engine = try await configured(pin, identity: receiver, as: reader, relay: CommitRelay())
+        let claim = try fixture("usage_summary_authority")
+        let manifest = try fixture("usage_summary_manifest").setting("day_count", .int(0)).setting("state_count", .int(0))
+            .setting("summary_digest", .string(SyncUsageSummary.summaryDigest(days: [], states: [])))
+        let published = try parts(summary, number: 1, payloads: [claim, manifest], pin: pin, identity: identity)
+        try await apply(published, store: engine.store, pin: pin, sequence: 1) { try receiver.decrypt($0) }
+        let heartbeat = try parts("device", number: 1, payloads: [], pin: pin, identity: identity)
+        let snapshot = try await SyncViewer(engine: engine).usageSummary(afterScan: {
+            try await self.apply(heartbeat, store: engine.store, pin: pin, sequence: 2) { try receiver.decrypt($0) }
+        })
+        XCTAssertEqual(snapshot?.status, .current)
+    }
+
+    func testKilledWriterPreservesOldAdoptionBytes() async throws {
+        let (pin, identity, viewer) = try roster(["device", "usage", summary], includeReader: true)
+        let receiver = try XCTUnwrap(viewer)
+        let engine = try await configured(pin, identity: receiver, as: reader, relay: CommitRelay())
+        let claim = try fixture("usage_summary_authority")
+        let manifest = try fixture("usage_summary_manifest").setting("day_count", .int(0)).setting("state_count", .int(0))
+            .setting("summary_digest", .string(SyncUsageSummary.summaryDigest(days: [], states: [])))
+        let published = try parts(summary, number: 1, payloads: [claim, manifest], pin: pin, identity: identity)
+        try await apply(published, store: engine.store, pin: pin, sequence: 1) { try receiver.decrypt($0) }
+        let reader = SyncViewer(engine: engine)
+        let accepted = try await reader.usageSummary()
+        let old = try XCTUnwrap(accepted?.accepted?.payload.encoded())
+        let updated = try XCTUnwrap(accepted?.accepted?.payload)
+            .setting("manifest", manifest.setting("generated_at", .int(1_893_553_201)))
+        let oldHex = old.map { String(format: "%02x", $0) }.joined()
+        let hex = try updated.encoded().map { String(format: "%02x", $0) }.joined()
+        let db = await engine.store.databaseURL
+        await engine.store.close()
+
+        let marker = try root().appendingPathComponent("uncommitted")
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+        child.arguments = ["-batch", "-bail", db.path]
+        let input = Pipe()
+        child.standardInput = input
+        try child.run()
+        defer {
+            if child.isRunning { Darwin.kill(child.processIdentifier, SIGKILL) }
+            child.waitUntilExit()
+        }
+        let sql = """
+            BEGIN IMMEDIATE;
+            UPDATE usage_summary_accepted SET body=X'\(oldHex)';
+            COMMIT;
+            BEGIN IMMEDIATE;
+            UPDATE usage_summary_accepted SET body=X'\(hex)';
+            .shell /usr/bin/touch '\(marker.path)'
+
+            """
+        try input.fileHandleForWriting.write(contentsOf: Data(sql.utf8))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while child.isRunning && !FileManager.default.fileExists(atPath: marker.path) && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
+        XCTAssertEqual(Darwin.kill(child.processIdentifier, SIGKILL), 0)
+        child.waitUntilExit()
+        let reopened = try await reader.lastAcceptedUsageSummary()
+        XCTAssertEqual(try reopened?.payload.encoded(), old)
+        let mark = try await engine.store.metadata("usage_summary_adopted")
+        XCTAssertEqual(mark, .string(workspace))
+    }
+
     func testAuthoritySnapshotRescansWhenOwnerHeadAdvancesAndSendsNoRequests() async throws {
         let (pin, identity, _) = try roster(["device", "usage", summary])
         let relay = CommitRelay()
@@ -335,45 +405,140 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         let old = try parts("usage", number: 1, payloads: [costDay, legacy, coverage], pin: pin, identity: identity)
         let oldFacts = try XCTUnwrap(legacy["facts"]?.items)
         let changedLegacy = legacy.setting("facts", .array(oldFacts.map { $0.setting("in", .int(103)) }))
-        let changedDigest = UsageSummaryInput.factsDigest(try XCTUnwrap(UsageSummaryInput.legacyHour(changedLegacy)).facts)
-        let changedCoverage = coverage.setting("facts_digest", .string(changedDigest))
+        // The new facts fail the old coverage digest. The old trusted copy must survive.
         let new = try parts("usage", number: 2,
-            payloads: [costDay.setting("tokens", .int(2)), changedLegacy, changedCoverage],
+            payloads: [costDay.setting("tokens", .int(2)), changedLegacy, coverage],
             previous: old.0, retained: old.1, pin: pin, identity: identity)
         try await apply(old, store: engine.store, pin: pin, sequence: 1, as: owner) { try identity.decrypt($0) }
         try await indexUsage(engine)
         let initial = try await engine.usageAuthoritySnapshot(now: 1, pricing: .init(revision: "", digest: ""))
-        XCTAssertEqual(initial?.inputs.first?.hash, old.0.checkpoint.hash)
-        XCTAssertEqual(initial?.metadata.full[owner]?.costDays.first?.tokens, 1)
+        XCTAssertEqual(initial.inputs.first?.hash, old.0.checkpoint.hash)
+        XCTAssertEqual(initial.metadata.full[owner]?.costDays.first?.tokens, 1)
         let snapshot = try await engine.usageAuthoritySnapshot(now: 1, pricing: .init(revision: "", digest: ""),
             afterControls: {
                 let head = try await engine.store.head(old.0.scope, phase: .visible)
                 guard head?.number == old.0.number else { return }
                 try await self.apply(new, store: engine.store, pin: pin, sequence: 2, as: self.owner) { try identity.decrypt($0) }
-                let lagging = try await engine.usageAuthoritySnapshot(now: 1, pricing: .init(revision: "", digest: ""))
-                XCTAssertNil(lagging)
+                do {
+                    _ = try await engine.usageAuthoritySnapshot(now: 1, pricing: .init(revision: "", digest: ""))
+                    XCTFail("A new head must wait for the index")
+                } catch let error as UsageAuthoritySnapshotError {
+                    XCTAssertEqual(error, .indexBehind(owner: self.owner, collection: SyncCollection.usage))
+                }
                 try await self.indexUsage(engine)
             })
-        XCTAssertEqual(snapshot?.inputs.first?.number, 2)
-        XCTAssertEqual(snapshot?.inputs.first?.hash, new.0.checkpoint.hash)
-        XCTAssertEqual(snapshot?.metadata.full[owner]?.costDays.first?.tokens, 2)
-        let materialized = try await snapshot?.materialize()
-        XCTAssertEqual(materialized?.full[owner]?.costDays.first?.tokens, 2)
-        let feed = try XCTUnwrap(materialized?.legacyFeeds.first)
+        XCTAssertEqual(snapshot.inputs.first?.number, 2)
+        XCTAssertEqual(snapshot.inputs.first?.hash, new.0.checkpoint.hash)
+        XCTAssertEqual(snapshot.metadata.full[owner]?.costDays.first?.tokens, 2)
+        let materialized = try await snapshot.materialize()
+        XCTAssertEqual(materialized.full[owner]?.costDays.first?.tokens, 2)
+        let feed = try XCTUnwrap(materialized.legacyFeeds.first)
         XCTAssertEqual(feed.headHash, new.0.checkpoint.hash)
-        XCTAssertTrue(SyncUsageSummary.coverageMatches(try XCTUnwrap(feed.coverage), facts: feed.facts))
-        let oldFeed = try XCTUnwrap(initial?.metadata.legacyFeeds.first)
-        let stillPinned = try await initial?.facts.legacyPage(owner: owner, subject: oldFeed.subject, via: oldFeed.via)
-        XCTAssertEqual(stillPinned?.facts.map(\.lid), feed.facts.map(\.lid))
-        XCTAssertEqual(stillPinned?.facts.map(\.input), [100, 100])
+        let trusted = try await snapshot.facts.trustedCoverage(owner: owner, before: 2)
+        let trustedHead = try XCTUnwrap(trusted.first)
+        let trustedPage = try await snapshot.facts.trustedPage(owner: owner, subject: trustedHead.subject, head: trustedHead.head)
+        XCTAssertEqual(trustedPage.facts.map(\.input), [100, 100])
+        XCTAssertFalse(SyncUsageSummary.coverageMatches(try XCTUnwrap(feed.coverage), facts: feed.facts))
+        let oldFeed = try XCTUnwrap(initial.metadata.legacyFeeds.first)
+        let stillPinned = try await initial.facts.legacyPage(owner: owner, subject: oldFeed.subject, via: oldFeed.via)
+        XCTAssertEqual(stillPinned.facts.map(\.lid), feed.facts.map(\.lid))
+        XCTAssertEqual(stillPinned.facts.map(\.input), [100, 100])
         XCTAssertEqual(feed.facts.map(\.input), [103, 103])
-        await initial?.close()
-        await snapshot?.close()
+        await initial.close()
+        await snapshot.close()
         let requests = await relay.routes
         XCTAssertTrue(requests.isEmpty)
     }
 
+    func testAuthoritySnapshotReportsContinuouslyChangingInput() async throws {
+        let (pin, identity, _) = try roster(["device", "usage", summary])
+        let engine = try await configured(pin, identity: identity, as: owner, relay: CommitRelay(), extras: SyncStore.macExtras)
+        do {
+            _ = try await engine.usageAuthoritySnapshot(now: 1, pricing: .init(revision: "", digest: ""),
+                afterControls: {
+                    try await engine.store.setMetadata("payload_reader", .string(UUID().uuidString))
+                })
+            XCTFail("Expected a retryable snapshot failure")
+        } catch let error as UsageAuthoritySnapshotError {
+            XCTAssertEqual(error, .changing)
+        }
+    }
+
+    func testSnapshotRejectsUndrainedRevocationInBothCollections() async throws {
+        let names = Set(["device", "usage", summary])
+        var (pin, identity, peer) = try roster(names, includeReader: true)
+        let peerIdentity = try XCTUnwrap(peer)
+        let latest = try XCTUnwrap(pin.latest)
+        let oldUsage = try parts("usage", number: 1, payloads: [], complete: false,
+                                 pin: pin, identity: peerIdentity, publishingOwner: reader).0
+        let finalUsage = try parts("usage", number: 2, payloads: [], previous: oldUsage, complete: false,
+                                   pin: pin, identity: peerIdentity, publishingOwner: reader).0
+        let finalSummary = try parts(summary, number: 1, payloads: [], complete: false,
+                                     pin: pin, identity: peerIdentity, publishingOwner: reader).0
+        let revoked = try XCTUnwrap(latest.devices[reader]).wire.setting("status", .string("revoked"))
+            .setting("last", SyncCheckpoint.encode(["usage": finalUsage.checkpoint, summary: finalSummary.checkpoint]))
+        let rings = try DeviceSyncEngine.rotatedRings(names: names, old: latest, identity: &identity)
+        let next = try SyncRoster.signed(DeviceSyncEngine.successor(latest, signer: owner)
+            .setting("collections", .array(rings))
+            .setting("devices", .array([try XCTUnwrap(latest.devices[owner]).wire, revoked])), by: identity.signing)
+        _ = try pin.observe(next.wire)
+        let engine = try await configured(pin, identity: identity, as: owner, relay: CommitRelay(), extras: SyncStore.macExtras)
+        func expectBlock(_ collection: String) async throws {
+            do {
+                _ = try await engine.usageAuthoritySnapshot(now: 1, pricing: .init(revision: "", digest: ""))
+                XCTFail("Expected the revoked owner to block capture")
+            } catch let error as UsageAuthoritySnapshotError {
+                XCTAssertEqual(error, .revokedOwnerNotDrained(owner: reader, collection: collection))
+            }
+        }
+        try await expectBlock("usage")
+        for state in ["conflict", "incomplete"] {
+            try await engine.store.seedSnapshotStreamForTesting(oldUsage, state: state)
+            try await expectBlock("usage")
+        }
+        try await engine.store.seedSnapshotStreamForTesting(finalUsage, state: "incomplete")
+        try await expectBlock(summary)
+        try await engine.store.seedSnapshotStreamForTesting(finalSummary, state: "incomplete")
+        let snapshot = try await engine.usageAuthoritySnapshot(now: 1, pricing: .init(revision: "", digest: ""))
+        XCTAssertTrue(snapshot.inputs.isEmpty)
+        XCTAssertTrue(snapshot.controls.unavailableSummaryOwners.contains(reader))
+        await snapshot.close()
+    }
+
+    func testSingleDeviceSnapshotReplaysMissingIndexAndClosesOnLeave() async throws {
+        let (pin, identity, _) = try roster(["device", "usage", summary])
+        let vault = DeviceSyncTestVault()
+        let engine = try await configured(pin, identity: identity, as: owner, relay: CommitRelay(), extras: SyncStore.macExtras, vault: vault)
+        let batch = try parts("usage", number: 1, payloads: [costDay], pin: pin, identity: identity)
+        try await apply(batch, store: engine.store, pin: pin, sequence: 1, as: owner) { try identity.decrypt($0) }
+        _ = try await engine.indexVisibleUsage(identityBatch: nil, floors: [:], now: Date(timeIntervalSince1970: 1), prepareAuthority: true)
+        let emptyDevice = try parts("device", number: 1, payloads: [], pin: pin, identity: identity)
+        try await apply(emptyDevice, store: engine.store, pin: pin, sequence: 2, as: owner) { try identity.decrypt($0) }
+        let original = try await engine.usageAuthoritySnapshot(now: 1, pricing: .init(revision: "", digest: ""))
+        XCTAssertEqual(original.metadata.full[owner]?.costDays.first?.tokens, 1)
+        try await engine.store.dropCostDayIndexForTesting()
+        await engine.store.close()
+        _ = try await engine.indexVisibleUsage(identityBatch: nil, floors: [:], now: Date(timeIntervalSince1970: 1), prepareAuthority: true)
+        let replayed = try await engine.usageAuthoritySnapshot(now: 1, pricing: .init(revision: "", digest: ""))
+        XCTAssertEqual(replayed.metadata.full[owner]?.costDays.first?.tokens, 1)
+        XCTAssertEqual(replayed.metadata.retentionStart, -400 * 86_400)
+        XCTAssertEqual(replayed.metadata.devices.first?.deviceHeadVerified, false)
+        XCTAssertFalse(vault.accounts.isEmpty)
+        let result = try await engine.leave()
+        XCTAssertTrue(vault.accounts.isEmpty)
+        guard case .completed = result else { return XCTFail("Expected local identity removal") }
+        do {
+            _ = try await replayed.facts.eventPage(owner: owner)
+            XCTFail("A retired snapshot exposed its database")
+        } catch let error as UsageAuthoritySnapshotError {
+            XCTAssertEqual(error, .closed)
+        }
+    }
+
     func testAssembleAuthoritySnapshotWith300000IndexedFacts() async throws {
+        guard ProcessInfo.processInfo.environment["VIBEBAR_AUTHORITY_BENCHMARK"] == "1" else {
+            throw XCTSkip("Set VIBEBAR_AUTHORITY_BENCHMARK=1 to measure materialization")
+        }
         let (pin, identity, _) = try roster(["device", "usage", summary])
         let engine = try await configured(pin, identity: identity, as: owner, relay: CommitRelay(), extras: SyncStore.macExtras)
         let legacy = try fixture("usage_legacy_hour")
@@ -384,37 +549,26 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         try await engine.store.insertBenchmarkUsageEvents(owner: owner, count: 150_000)
         try await engine.store.insertBenchmarkLegacyFacts(owner: owner, coverage: coverage,
             fact: XCTUnwrap(legacy["facts"]?.items?.first), count: 150_000)
-        var before = rusage()
-        getrusage(RUSAGE_SELF, &before)
+        let interval = AuthorityMemoryInterval()
+        let baseline = interval.sample()
+        let monitor = Task.detached {
+            while !Task.isCancelled {
+                _ = interval.sample()
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+        }
         let start = ContinuousClock.now
         let snapshot = try await engine.usageAuthoritySnapshot(now: 1, pricing: .init(revision: "", digest: ""))
-        let reader = try XCTUnwrap(snapshot?.facts)
-        var count = 0
-        var cursor: UsageAuthorityFactReader.EventCursor?
-        repeat {
-            let page = try await reader.eventPage(owner: owner, after: cursor)
-            XCTAssertLessThanOrEqual(page.events.count, 512)
-            count += page.events.count
-            cursor = page.next
-        } while cursor != nil
-        let feed = try XCTUnwrap(snapshot?.metadata.legacyFeeds.first)
-        var legacyCount = 0
-        var legacyCursor: UsageAuthorityFactReader.LegacyCursor?
-        repeat {
-            let page = try await reader.legacyPage(owner: owner, subject: feed.subject, via: feed.via, after: legacyCursor)
-            XCTAssertLessThanOrEqual(page.facts.count, 512)
-            legacyCount += page.facts.count
-            legacyCursor = page.next
-        } while legacyCursor != nil
-        await snapshot?.close()
-        let elapsed = ContinuousClock.now - start
-        var after = rusage()
-        getrusage(RUSAGE_SELF, &after)
-        print("Stage 4A snapshot: 150000 native events + 150000 legacy facts, \(elapsed), peak RSS \(after.ru_maxrss) bytes"
-            + " (process peak before snapshot \(before.ru_maxrss) bytes)")
-        XCTAssertEqual(count, 150_000)
-        XCTAssertEqual(legacyCount, 150_000)
-        XCTAssertEqual(snapshot?.inputs.first?.hash, batch.0.checkpoint.hash)
+        let input = try await snapshot.materialize()
+        _ = interval.sample()
+        monitor.cancel()
+        await monitor.value
+        await snapshot.close()
+        XCTAssertEqual(input.full[owner]?.events.count, 150_000)
+        XCTAssertEqual(input.legacyFeeds.first?.facts.count, 150_000)
+        XCTAssertEqual(input.legacyFeeds.first?.facts.first?.json, .null)
+        print("Authority materialize: \(ContinuousClock.now - start), RSS baseline=\(baseline), peak=\(interval.peak), increase=\(interval.peak - baseline) bytes")
+
     }
 
     private func indexUsage(_ engine: DeviceSyncEngine) async throws {
@@ -463,9 +617,12 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
             fingerprints: ["frozen-day": .init(writers: [owner], scope: "scope")],
             scopeSnapshots: ["scope": [owner]],
             inheritance: .unrecoverable,
-            unrecoverableThrough: "2025-01-01",
-            publication: .init(inputs: [], summaryDigest: first.digest, configurationDigest: next, acknowledgedBatches: [0, 1]))
+            unrecoverableThrough: "2025-01-01")
         try await store.saveUsageProjectorRunState(state, for: firstKey)
+        let publication = UsageProjectorPublication(inputs: [], summaryDigest: first.digest, configurationDigest: next)
+        try await store.saveUsageProjectorPublication(publication, for: firstKey)
+        try await store.acknowledgeUsageProjectorRecords(["day/1": next, "state/1": first.digest],
+                                                        publication: publication, for: firstKey)
         let other = try await store.usageProjectorRunState(for: nextKey)
         XCTAssertNil(other)
         try await store.saveUsageProjectorRunState(.init(inheritance: .inherited), for: nextKey)
@@ -474,6 +631,14 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         let restored = try await store.usageProjectorRunState(for: firstKey)
         let second = try await store.usageProjectorRunState(for: nextKey)
         XCTAssertEqual(restored, state)
+        let progress = try await store.usageProjectorPublication(for: firstKey)
+        XCTAssertEqual(progress?.acknowledgedRecords, ["day/1": next, "state/1": first.digest])
+        try await store.deleteUsageProjectorRun(for: firstKey)
+        let deleted = try await store.usageProjectorPublication(for: firstKey)
+        XCTAssertNil(deleted)
+        try await store.setUnknownProjectorStateVersionForTesting()
+        let unknown = try await store.usageProjectorRunState(for: nextKey)
+        XCTAssertNil(unknown)
         XCTAssertEqual(second, .init(inheritance: .inherited))
         try await store.leaveWorkspace()
         let afterLeave = try await store.usageProjectorRunState(for: firstKey)
@@ -827,5 +992,48 @@ private extension SyncStore {
 
     func invalidateUsageIndexForTesting() throws {
         try db().exec("DROP TABLE usage_remote_events; DROP TABLE usage_legacy_facts; DELETE FROM usage_index_format;")
+    }
+}
+
+
+private extension SyncStore {
+    func dropCostDayIndexForTesting() throws {
+        try db().exec("DROP TABLE usage_cost_days")
+    }
+}
+
+private final class AuthorityMemoryInterval: @unchecked Sendable {
+    private let lock = NSLock()
+    private var maximum: UInt64 = 0
+    var peak: UInt64 { lock.withLock { maximum } }
+
+    func sample() -> UInt64 {
+        var info = mach_task_basic_info()
+        var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<integer_t>.size)
+        let status = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
+            }
+        }
+        guard status == KERN_SUCCESS else { return 0 }
+        return lock.withLock {
+            maximum = max(maximum, info.resident_size)
+            return info.resident_size
+        }
+    }
+}
+
+
+private extension SyncStore {
+    func setUnknownProjectorStateVersionForTesting() throws {
+        try db().run("UPDATE usage_projector_runs SET body=?", [.bytes(Data(#"{"version":100}"#.utf8))])
+    }
+}
+
+
+private extension SyncStore {
+    func seedSnapshotStreamForTesting(_ head: SyncHead, state: String) throws {
+        try db().run("INSERT OR REPLACE INTO streams(collection,owner,verified,state) VALUES (?,?,?,?)",
+                     [.text(head.scope.collection), .text(head.scope.owner), .bytes(try head.wire.encoded()), .text(state)])
     }
 }

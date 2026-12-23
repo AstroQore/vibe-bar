@@ -79,8 +79,24 @@ extension SyncStore {
     static let usageIndexFormat: Int64 = 4
 
     static func prepareUsageIndex(_ db: SyncDatabase) throws {
-        try db.exec(usageIndexSchema)
-        try db.exec(legacyUsageIndexSchema)
+        let existing = Set(try db.all("SELECT name FROM sqlite_master WHERE type='table'").compactMap { $0[0].text })
+        let nativeTables: Set<String> = ["usage_remote_events", "usage_remote_slots", "usage_legacy",
+            "usage_coverage", "usage_cost_coverage", "usage_cost_days", "usage_token_days", "usage_token_coverage",
+            "usage_cursor_utc", "usage_replacements", "usage_local_ids"]
+        let legacyTables: Set<String> = ["usage_legacy_facts", "usage_legacy_rejected_parts", "usage_legacy_coverage",
+            "usage_summary_subjects", "usage_summary_handoffs"]
+        try db.transaction {
+            try db.exec(usageIndexSchema)
+            try db.exec(legacyUsageIndexSchema)
+            try db.exec(SyncTokenAuthority.schema)
+            if !nativeTables.isSubset(of: existing) || !existing.contains("usage_index_heads") {
+                try db.exec("DELETE FROM usage_index_heads; DELETE FROM usage_remote_slots;")
+                try db.run("DELETE FROM metadata WHERE key='usage_slots_v1'")
+            }
+            if !legacyTables.isSubset(of: existing) {
+                try db.exec("DELETE FROM usage_legacy_index_heads")
+            }
+        }
         // A build that reads more record kinds than the one before it must
         // read every other device's usage again: the per-owner head says how
         // far the old build got, not what it understood. Local rows stay.
@@ -189,7 +205,7 @@ extension SyncStore {
 
     func updateUsageIndex(local: String, devices: [String: SyncDeviceKind],
                           identityBatch: [SyncLocalUsageID]?, floors: [ToolType: Date],
-                          now: Date) throws -> Bool {
+                          now: Date, recordAuthorityRetention: Bool = false) throws -> Bool {
         let db = try db()
         let second = Int64(now.timeIntervalSince1970)
         let retention = second - second % 3600 - 400 * 86_400
@@ -260,6 +276,9 @@ extension SyncStore {
             if changed {
                 try Self.markSlots(db, where: "native_id IN (SELECT id FROM usage_dirty)")
                 try Self.chooseWinners(db, unpublishedLocal: published ? nil : local)
+            }
+            if recordAuthorityRetention, try metadata("usage_index_retention_start")?.number != retention {
+                try setMetadata("usage_index_retention_start", .int(retention))
             }
             let coldSlots = try metadata("usage_slots_v1") == nil
             if changed || coldSlots {
@@ -370,7 +389,7 @@ extension SyncStore {
             .first?.first?.bytes else { return false }
         let head = try SyncHead(SyncJSON.parse(wire))
         guard head.number > old else { return false }
-        if head.base > old {
+        if old == 0 || head.base > old {
             try markSlots(db, where: "device=?", [ownerValue])
             try db.run("""
                 INSERT OR IGNORE INTO usage_dirty SELECT native_id FROM usage_remote_events
