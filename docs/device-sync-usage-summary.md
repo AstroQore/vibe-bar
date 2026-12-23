@@ -1360,8 +1360,13 @@ receives as an input.
     device a digest of its raw rows for that tool and day, per legacy
     subject the `lid` and fact hash of each counted fact, the counted
     writers, the applied handoff records, and a scope snapshot reference.
-    The scope snapshot is the sorted member ids of the legacy subjects and
-    full devices in the record's scope at freeze; the fingerprint holds only
+    The scope snapshot is the sorted ids of the full devices that are not
+    unavailable and of the legacy subjects whose selected revision has
+    sharing on at freeze. A subject known only from a coverage record, with
+    no revision yet, or one whose sharing is paused or withdrawn, is not a
+    member, so sharing turned on after the freeze reads as `scope_change`.
+    Writers are not listed; the counted-writers part of the fingerprint
+    covers them. The fingerprint holds only
     its digest (taken over an object holding the list, never over a bare
     array, § 11), and the calculator returns the snapshots (digest → member
     ids) once, beside the fingerprints, rather than a member list per frozen
@@ -1371,6 +1376,13 @@ receives as an input.
     falls on a frozen day changes, the projector compares it with the
     fingerprint and sets `final: "regenerate"` on the group record and the
     affected subject's device records, changing nothing else, with:
+
+    A frozen record carried over from a predecessor has no fingerprint on
+    the new projector (fingerprints are local). Its baseline is the inputs
+    and snapshot of the first run after the takeover: changes that landed
+    between the freeze and the takeover are not reported, later ones are.
+    A stored fingerprint with no snapshot, or one whose snapshot does not
+    hash back to its digest, treats no contributor as a member.
 
     - `scope_change`: a legacy subject or full device that was not a member
       of the scope snapshot now contributes, a member leaves the scope, a
@@ -2179,11 +2191,15 @@ stage 1.
 | Reference reconciler (§ 12.1) | Its own independent business decisions (handoff outcomes, winners, bounds, pricing totals, markings), reached by its own route; it never calls the calculator |
 
 There is exactly one production entry point, `UsageProjection.run`; the
-projector, custom selections and the debug entry all go through it, and the
-reconciler is reachable only from tests and the debug comparison. Every new
+projector, custom selections and the debug entry all go through it. The
+reconciler is internal to VibeBarCore and reachable only from tests; the
+debug comparison of § 12.1 arrives in stage 5 as a Core-side function that
+returns the differences, so the app never calls the reconciler itself. Every new
 digest input is an object at the top level (a list goes inside a named
-field, never hashed as a bare array), and the public digest entry used for
-the records of this page rejects a non-object top-level value.
+field, never hashed as a bare array). `SyncCrypto.hash` today turns any
+non-object value into the hash of an empty object, so all bare arrays
+collide; stage 1 adds a checked digest entry for the records of this page
+that rejects a non-object top-level value.
 
 ### Stage 1: protocol and kernel compatibility
 
@@ -2644,6 +2660,13 @@ Each was an open question; V1 implements the answer.
 3. **Regenerating frozen days.** How a later version repairs a day marked
    `regenerate`, `unavailable` or unrecoverable, and whether that needs the
    frozen contributions to be published.
-4. **Document split.** Whether to split this page during implementation into
+4. **A device revoked and enrolled again under the same id.** It is still a
+   member of the old scope snapshot, so its rows on a frozen day read as
+   `new_history`, not `scope_change`. Whether that needs its own rule.
+5. **Fingerprints across a takeover.** Whether a later version publishes
+   enough of the fingerprint for a successor to report changes that landed
+   between a freeze and the takeover (§ 6 step 12). Stage 4 decides this
+   together with the null `predecessor_manifest` case.
+6. **Document split.** Whether to split this page during implementation into
    product and architecture, wire format, recovery, and verification pages,
    so each behaviour has one normative place.
