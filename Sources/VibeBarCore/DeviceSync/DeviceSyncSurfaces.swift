@@ -251,6 +251,7 @@ public struct DeviceSyncOverallStatus: Sendable, Equatable {
         case let .waiting(count): L10n.Settings.DeviceSync.Summary.waiting(count: count)
         case let .attention(count): L10n.Settings.DeviceSync.Range.State.attention(count: count)
         case .offline: L10n.Settings.DeviceSync.State.offline
+        case .issue(.suspended): L10n.Settings.DeviceSync.Summary.paused
         case .issue: L10n.Status.Overview.needsAttention
         }
     }

@@ -19,6 +19,22 @@ public struct SyncPairingRequest: Sendable, Equatable {
     }
 }
 
+/// How `DeviceSyncEngine.bootstrapAndStart` left the new group.
+public enum SyncBootstrapOutcome: Sendable, Equatable {
+    case created
+    /// The relay's operator paused the group; it finishes and syncs by
+    /// itself once resumed.
+    case suspended
+}
+
+/// A first device whose credential and signed genesis roster are stored but
+/// whose roster the relay has not accepted yet. It needs no new keys and no
+/// new credential: the running loop publishes the stored roster.
+public struct SyncUnfinishedBootstrap: Sendable, Equatable {
+    public let workspace: String
+    public let origin: SyncRelayOrigin
+}
+
 public struct SyncRecoverySession: Sendable {
     public let activeDevices: [String: SyncDeviceKind]
     package let recovery: SyncRecoveryKey
@@ -42,6 +58,30 @@ extension DeviceSyncEngine {
         _ = try await forgetMembership()
     }
 
+    /// The group this Mac signed and stored but the relay has not accepted
+    /// yet, if any. `start()` finishes it with the stored keys and roster;
+    /// `prepareBootstrap()` refuses while it exists, and leaving abandons it.
+    /// Reads nothing over the network and creates no store.
+    public func unfinishedBootstrap() async throws -> SyncUnfinishedBootstrap? {
+        guard await hasStoredState() else { return nil }
+        return try await exclusive(reportFailures: false) {
+            guard let current = try await restore(), current.configuration.phase == .bootstrap else { return nil }
+            return SyncUnfinishedBootstrap(workspace: current.workspace, origin: current.configuration.origin)
+        }
+    }
+
+    /// The group whose roster this Mac has published and so is a member of
+    /// (or was, until removed), if any. Set after `finishBootstrap` even
+    /// when the catch-up that follows it failed. Reads nothing over the
+    /// network and creates no store.
+    public func publishedGroup() async throws -> String? {
+        guard await hasStoredState() else { return nil }
+        return try await exclusive(reportFailures: false) {
+            guard let current = try await restore(), current.configuration.phase == .member else { return nil }
+            return current.workspace
+        }
+    }
+
     public func prepareBootstrap() async throws -> SyncBootstrapDraft {
         try await exclusive {
             try await discardUnfinishedEnrollment()
@@ -55,16 +95,42 @@ extension DeviceSyncEngine {
         }
     }
 
+    /// Creates the group with roster version 1, or resumes that for the
+    /// same credential. Pressing it again is safe: a roster still to be
+    /// published waits out the relay's back-off (a suspension included)
+    /// instead of asking at once, and one already published means the group
+    /// exists, which is success rather than `already_configured`. While the
+    /// roster is still unpublished, a credential the control plane re-issued
+    /// for the same workspace, device and relay replaces the stored bearer
+    /// before publishing: the re-issue invalidated the old one.
     public func bootstrap(_ draft: SyncBootstrapDraft, credential: SyncFirstDeviceCredential, origin: SyncRelayOrigin,
                           recoverySaved: Bool, collections: Set<String> = ["device", "usage"]) async throws {
         try await exclusive {
             try syncRequire(recoverySaved, "recovery_not_confirmed")
             if let current = try await restore() {
-                try syncRequire(current.configuration.phase == .bootstrap && current.workspace == credential.workspace &&
-                    current.device == credential.device && current.configuration.origin == origin, "already_configured")
-                try await finishBootstrap(current)
-                try await catchUp()
-                return
+                try syncRequire(current.workspace == credential.workspace && current.device == credential.device &&
+                    current.configuration.origin == origin, "already_configured")
+                switch current.configuration.phase {
+                case .member: return
+                case .bootstrap:
+                    if let restriction = relayRestriction() { throw restriction }
+                    var current = current
+                    if current.identity.token != credential.token {
+                        // Re-issued before genesis (a retry asked the control
+                        // plane again): same device, new bearer, and the old
+                        // one no longer works. Adopt it before publishing —
+                        // only for the keys this identity holds, which the
+                        // stored roster is signed with.
+                        try syncRequire(draft.identity.signingRaw == current.identity.signingRaw &&
+                                        draft.identity.agreementRaw == current.identity.agreementRaw, "already_configured")
+                        current.identity.token = credential.token
+                        try await saveIdentity(current)
+                    }
+                    try await finishBootstrap(current)
+                    try await catchUp()
+                    return
+                case .joining, .recovering: throw SyncProtocolError("already_configured")
+                }
             }
             try syncRequire(collections.contains("device") && collections.count <= 64, "invalid_genesis")
             for name in collections { _ = try SyncJSON.string(name).collection() }
@@ -84,6 +150,25 @@ extension DeviceSyncEngine {
             try await finishBootstrap(current)
             try await catchUp()
         }
+    }
+
+    /// `bootstrap`, then syncing starts. A relay whose operator suspended
+    /// the group meanwhile is not a failure: the credential and the roster
+    /// still to be published stay stored, the running loop keeps asking with
+    /// the suspension back-off, and the group finishes by itself once it is
+    /// resumed. Any other failure is thrown as `bootstrap` throws it.
+    public func bootstrapAndStart(_ draft: SyncBootstrapDraft, credential: SyncFirstDeviceCredential,
+                                  origin: SyncRelayOrigin, recoverySaved: Bool,
+                                  collections: Set<String> = ["device", "usage"]) async throws -> SyncBootstrapOutcome {
+        var suspended = false
+        do {
+            try await bootstrap(draft, credential: credential, origin: origin, recoverySaved: recoverySaved,
+                                collections: collections)
+        } catch SyncRelayError.workspaceSuspended {
+            suspended = true
+        }
+        let state = try await start()
+        return suspended || state == .suspended ? .suspended : .created
     }
 
     package func finishBootstrap(_ current: Context) async throws {
@@ -176,6 +261,8 @@ extension DeviceSyncEngine {
                 current = try await configure(config, identity: identity,
                     metadata: [("join", .object(["join": join, "sealed": sealed]))])
             }
+            // A join resumed inside the relay's back-off waits on it.
+            if let restriction = relayRestriction() { throw restriction }
             do { try await current.relay.join(invite.pairingID, sealed: sealed) }
             catch SyncRelayError.slotTaken {
                 let existing = try? await current.relay.slot(invite.pairingID, .join)
@@ -198,6 +285,9 @@ extension DeviceSyncEngine {
             guard let current = try await restore(), current.configuration.phase == .joining else {
                 throw SyncProtocolError("not_configured")
             }
+            // Keep Waiting inside the relay's back-off (a suspension
+            // included) waits on it rather than asking at once.
+            if let restriction = relayRestriction() { throw restriction }
             _ = try await finishJoin(current)
             try await catchUp()
         }
@@ -412,6 +502,9 @@ extension DeviceSyncEngine {
                                            kind: .full, phase: .recovering, genesis: nil)
                 current = try await configure(config, identity: SyncIdentity())
             }
+            // A retry inside the relay's back-off (a suspension included)
+            // waits on it rather than asking at once.
+            if let restriction = relayRestriction() { throw restriction }
             let feed: EnrollmentFeed
             do { feed = try await enrollmentFeed(current) }
             catch SyncRelayError.unauthorized {
@@ -465,6 +558,10 @@ extension DeviceSyncEngine {
                   current.device == prepared.device, current.workspace == prepared.pin.latest?.workspace else {
                 throw SyncProtocolError("wrong_recovery")
             }
+            // Confirming again inside the relay's back-off (a suspension
+            // included) waits on it rather than publishing at once, on
+            // either path: a stored takeover roster or a new one.
+            if let restriction = relayRestriction() { throw restriction }
             if try await store.metadata("control") != nil {
                 try await resumeRecovery(current)
                 try await catchUp()

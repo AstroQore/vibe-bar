@@ -250,7 +250,8 @@ final class DeviceSyncLifecycleTests: XCTestCase {
         try await engine.pull()
         let rows = await engine.devices()
         XCTAssertEqual(rows, [SyncDeviceInfo(id: id, name: "Example device", platform: "macos", version: "2.0",
-                                             at: 1, sources: ["usage": .locked], isLocal: true, state: .current, timeZone: "UTC")])
+                                             at: 1, sources: ["usage": .locked], isLocal: true, state: .current, timeZone: "UTC",
+                                             role: .full)])
         time.advance(.seconds(1_201))
         try await engine.pull()
         let stale = await engine.snapshot.local

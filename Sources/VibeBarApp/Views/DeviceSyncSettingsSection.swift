@@ -101,7 +101,11 @@ struct DeviceSyncSettingsSection: View {
     private var content: some View {
         VStack(alignment: .leading, spacing: density.interSectionSpacing) {
             switch DeviceSyncStage(presentation, privacyMode: settingsStore.settings.costData.privacyModeEnabled) {
-            case .paused: pausedCard
+            case .paused:
+                pausedCard
+                // Signing out stays possible in Privacy Mode; it only
+                // deletes the token here.
+                if let account = presentation.official.account { officialAccountCard(account) }
             case .notSetUp: introCard
             case .joining: joiningCard
             case .recovering: recoveringCard
@@ -123,16 +127,58 @@ struct DeviceSyncSettingsSection: View {
                         .id("activity")
                 }
                 foldersCard
+                if let account = presentation.official.account { officialAccountCard(account) }
                 leaveCard
             }
             PreviousRemoteSection(density: density, service: environment.remoteProbeService)
         }
+        .onAppear { model.refreshOfficialAccount() }
         .sheet(item: $sheet) { flow in
             DeviceSyncSheet(flow: flow, density: density, model: model)
                 .vibeBarNoInitialFocus()
                 .vibeBarSystemControlFocus()
         }
         .onAppear { sheet = sheet ?? DeviceSyncDemo.takeSheet() }
+    }
+
+    // MARK: - Hosted relay account
+
+    private func officialAccountCard(_ account: String) -> some View {
+        SettingsSectionCard(title: L10n.Settings.DeviceSync.Official.accountTitle, density: density) {
+            officialAccountRow(account)
+        }
+    }
+
+    /// The sign-in kept for creating groups on the hosted relay. Syncing
+    /// never uses it, so signing out changes nothing about the group.
+    private func officialAccountRow(_ account: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            officialAccountLine(account)
+            // The vault kept the token: still signed in, and saying so.
+            if sheet == nil, presentation.official.failure == .keychain {
+                DeviceSyncNotice(systemImage: "exclamationmark.triangle.fill", tint: .orange,
+                                 title: L10n.Settings.DeviceSync.Error.unexpected)
+            }
+        }
+    }
+
+    private func officialAccountLine(_ account: String) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(L10n.Settings.DeviceSync.Official.account(account: account))
+                    .font(.callout)
+                    .lineLimit(1)
+                Text(L10n.Settings.DeviceSync.Official.accountDetail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            Button(L10n.Settings.DeviceSync.Official.signOut) {
+                model.perform(.officialSignOut(controlPlane: presentation.preferences.controlPlaneOrigin))
+            }
+            .disabled(presentation.operation != nil)
+        }
     }
 
     // MARK: - Not set up
@@ -161,6 +207,10 @@ struct DeviceSyncSettingsSection: View {
                     Button(L10n.Settings.DeviceSync.firstButton) { sheet = .first }
                     Button(L10n.Settings.DeviceSync.recoverButton) { sheet = .recover }
                         .buttonStyle(.link)
+                }
+                if let account = presentation.official.account {
+                    Divider()
+                    officialAccountRow(account)
                 }
             }
         }
@@ -321,6 +371,7 @@ struct DeviceSyncSettingsSection: View {
                         .font(.callout.weight(.medium))
                         .lineLimit(1)
                     if device.isLocal { DeviceSyncLocalTag() }
+                    if let role = device.roleLabel { DeviceSyncRoleTag(text: role) }
                 }
                 if let detail = device.detail {
                     Text(detail)
@@ -437,8 +488,10 @@ struct DeviceSyncSettingsSection: View {
         }
     }
 
+    /// A group still being finished has no other device yet either.
     private var isLastDevice: Bool {
-        model.devices.contains(where: \.isLocal) && !model.devices.contains { !$0.isLocal && $0.status != .removed }
+        if presentation.finishing != nil { return true }
+        return model.devices.contains(where: \.isLocal) && !model.devices.contains { !$0.isLocal && $0.status != .removed }
     }
 
     @ViewBuilder
@@ -521,7 +574,26 @@ struct DeviceSyncIcon: View {
 
 struct DeviceSyncLocalTag: View {
     var body: some View {
-        Text(L10n.Settings.DeviceSync.thisMac)
+        DeviceSyncTag(text: L10n.Settings.DeviceSync.thisMac)
+    }
+}
+
+/// What a device that is not a full member may do: send usage only, or view
+/// only. The same chip as "This Mac" beside it.
+struct DeviceSyncRoleTag: View {
+    let text: String
+
+    var body: some View {
+        DeviceSyncTag(text: text)
+    }
+}
+
+/// The one small chip beside a device's name.
+private struct DeviceSyncTag: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
             .font(.system(size: 9.5, weight: .semibold))
             .foregroundStyle(.secondary)
             .padding(.horizontal, 5)
@@ -557,7 +629,7 @@ struct DeviceSyncStatusLabel: View {
         case .upToDate: .green
         case .needsAttention: .orange
         case .catchingUp: .accentColor
-        case .asleep, .notSeenLately, .removed, .unheard, .offline, .waiting: .secondary
+        case .asleep, .notSeenLately, .removed, .unheard, .offline, .waiting, .paused: .secondary
         }
     }
 
@@ -626,6 +698,7 @@ struct DeviceSyncIssueNotice<Action: View>: View {
         switch issue {
         case .catchingUp: "arrow.down.circle"
         case .relayUnreachable: "wifi.slash"
+        case .suspended: "pause.circle"
         case .keysUnreadable: "key.slash"
         case .removed, .identityInUse, .conflict: "exclamationmark.triangle.fill"
         }

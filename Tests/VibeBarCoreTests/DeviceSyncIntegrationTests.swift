@@ -96,7 +96,9 @@ final class LocalDeviceSyncRelay {
         self.exited = exited
         var readiness = Data()
         let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: .seconds(5))
+        // A cold interpreter start (first import, no bytecode) can take
+        // several seconds on a loaded machine.
+        let deadline = clock.now.advanced(by: .seconds(15))
         while readiness.count < 128, !readiness.contains(0x0a), clock.now < deadline {
             var descriptor = pollfd(fd: pipe.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0)
             let ready = Darwin.poll(&descriptor, 1, 100)
@@ -122,6 +124,27 @@ final class LocalDeviceSyncRelay {
         // cooperative thread can miss the exit and wait for ever.
         _ = exited.wait(timeout: .now() + 10)
         self.process = nil
+    }
+
+    /// The loopback administration token, for a test double that stands in
+    /// for the control plane.
+    var adminToken: String { admin }
+
+    /// One loopback administration request, e.g. suspending a workspace.
+    func administer(_ path: String, body: SyncJSON) async throws -> (status: Int, body: SyncJSON?) {
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)\(path)")!)
+        request.httpMethod = "POST"
+        request.httpBody = try body.encoded()
+        request.setValue("Bearer " + admin, forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let (data, response) = try await URLSession(configuration: .ephemeral).data(for: request)
+        return ((response as? HTTPURLResponse)?.statusCode ?? 0, try? SyncJSON.parse(data))
+    }
+
+    func setSuspended(_ suspended: Bool) async throws {
+        let result = try await administer("/admin/v2/workspaces/\(workspace)/suspend",
+                                          body: .object(["suspended": .bool(suspended)]))
+        guard result.status == 200 else { throw SyncProtocolError("suspend_failed_\(result.status)") }
     }
 
     func provision(_ draft: SyncBootstrapDraft) async throws -> SyncFirstDeviceCredential {
