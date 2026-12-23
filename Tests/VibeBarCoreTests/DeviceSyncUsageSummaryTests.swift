@@ -303,6 +303,26 @@ final class DeviceSyncUsageSummaryTests: XCTestCase {
         }
     }
 
+    func testUnreadableAdoptedSubjectRootStaysPinnedAcrossPublications() throws {
+        let root = UPF.revision()
+        let pinned = UsageSummaryState.Revision(number: root.revision, digest: root.digest)
+        var input = UPF.input(devices: [UPF.full(UPF.macA), UPF.full(UPF.macB)],
+            feeds: [UPF.feed([UPF.fact("competing-root", t: UPF.now - 1, input: 9)], importer: UPF.macB)],
+            subjects: [UPF.revision(owner: UPF.macB)],
+            reference: .init(states: [.init(subject: root.subject, revision: pinned, requestDetail: "none")]))
+        for _ in 0..<2 {
+            let projected = try UsageProjection.run(input).get()
+            let reconciled = UsageReconciler.reconcile(input)
+            XCTAssertTrue(projected.days.isEmpty)
+            XCTAssertTrue(reconciled.days.isEmpty)
+            XCTAssertEqual(projected.states.first?.historyReason, "sharing_paused")
+            XCTAssertEqual(reconciled.states.first?.historyReason, "sharing_paused")
+            XCTAssertEqual(projected.states.first?.revision, pinned)
+            XCTAssertEqual(reconciled.states.first?.revision, pinned)
+            input.reference = .init(states: projected.states)
+        }
+    }
+
     func testDisabledPublicationDoesNotRegisterGrantOrWrite() async throws {
         let (pin, identity, _) = try roster(["device", "usage"])
         let relay = CommitRelay()

@@ -47,9 +47,12 @@ extension UsageProjectionContext {
             let open = marks.open
             let closed = marks.all.filter { label in open.map { Self.less(label, $0) } ?? true }
             let bound = plans.contains { $0.link == "bound" }
+            // Keep the adopted pin while sharing is paused, so the next
+            // publication still cannot adopt a different revision 1.
+            let pinned = subject.paused ? input.reference.states.first { $0.subject == id }?.revision : nil
             states.append(UsageSummaryState(
                 subject: id,
-                revision: subject.revision.map { .init(number: $0.revision, digest: $0.digest) },
+                revision: subject.revision.map { .init(number: $0.revision, digest: $0.digest) } ?? pinned,
                 // § 4.11: null when the subject contributes nothing.
                 timeZone: subject.sharing && contributing.contains(id) ? subject.zone : nil,
                 handoffs: Array((state?.applied ?? []).sorted(by: Self.less).prefix(16)),

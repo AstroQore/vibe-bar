@@ -20,7 +20,7 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
             XCTAssertEqual(actual, payload, kind.text)
         }
         let cases = try XCTUnwrap(vector["cases"]?.dictionary)
-        XCTAssertEqual(cases.count, 73)
+        XCTAssertEqual(cases.count, 81)
         for (key, item) in cases.sorted(by: { $0.key.text < $1.key.text }) {
             let name = key.text
             let input = try XCTUnwrap(item["input"], name)
@@ -62,6 +62,10 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
                                                  facts: facts))
         case "day_payload":
             return Summary.validate(input, collection: collection) ?? .null
+        case "legacy_hour_payload":
+            return Summary.validate(input, collection: SyncCollection.usage) ?? .null
+        case "handoff_cut":
+            return try handoffCut(input, subjectPayload: XCTUnwrap(payloads["usage_summary_subject"]))
         case "validate_manifest", "validate_checkpoint":
             let payload = try XCTUnwrap(input["payload"])
             var valid = Summary.validate(payload, collection: collection) != nil
@@ -178,16 +182,42 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
         }
         let applied = input["applied_revision"]?.text
         let withdrawal = input["observed_withdrawal"]?.text
-        let history = withdrawal == nil ? nil : "withdrawn"
-        let state = UsageSummaryState(subject: subject, revision: (applied ?? withdrawal).map { .init(number: 1, digest: $0) },
-                                      history: history, requestDetail: "none")
-        let selected = Summary.resolve(.init(now: 0, pricing: .init(revision: "", digest: ""), devices: devices,
-            subjects: revisions, reference: .init(states: [state])), unavailableSummaryOwners: unavailable).subjects
+        let state = UsageSummaryState(subject: subject, revision: applied.map { .init(number: 1, digest: $0) },
+                                      requestDetail: "none")
+        let selected = Summary.selectSubjects(.init(now: 0, pricing: .init(revision: "", digest: ""), devices: devices,
+            subjects: revisions, reference: .init(states: [state]),
+            observedWithdrawals: withdrawal.map { [subject: $0] } ?? [:]), unavailableSummaryOwners: unavailable)
         let tip = selected.selected[subject]
         return .object(["chain": strings(selected.chains[subject, default: []].map(\.digest)),
                         "selected": tip.map { .string($0.digest) } ?? .null, "owner": tip.map { .string($0.owner) } ?? .null,
                         "valid": strings(selected.valid.keys.sorted()), "paused": .bool(selected.paused.contains(subject)),
                         "conflict": .bool(selected.conflicts.contains(subject))])
+    }
+
+    private func handoffCut(_ input: SyncJSON, subjectPayload: SyncJSON) throws -> SyncJSON {
+        let owner = try text(subjectPayload["importer"])
+        let subject = try XCTUnwrap(UsageSummaryInput.subjectRevision(subjectPayload, owner: owner))
+        let handoff = try XCTUnwrap(UsageSummaryInput.handoff(XCTUnwrap(input["decision"]), owner: owner))
+        let legacy = try items(input["legacy"])
+        let writer = try items(input["writer"])
+        let now = (legacy + writer).compactMap(\.number).max() ?? 0
+        let devices = [UPF.full(owner), UPF.writer(handoff.writer, marker: .init(via: handoff.via, hour: handoff.hour))]
+        func project(facts: [UsageSummaryInput.LegacyFact], events: [UsageSummaryInput.Event]) throws -> Bool {
+            let feed = UPF.feed(facts, importer: owner, subject: subject.subject, via: handoff.via)
+            let projection = UsageSummaryInput(now: now, pricing: UPF.pricing, devices: devices,
+                writerEvents: [handoff.writer: events], legacyFeeds: [feed], subjects: [subject], handoffs: [handoff],
+                validClaims: [owner: [handoff.authorityClaim]])
+            return try UsageProjection.run(projection).get().days.contains { $0.subject == nil && $0.tokens == 1 }
+        }
+        let countedLegacy = try legacy.filter { time in
+            let t = try XCTUnwrap(time.number)
+            return try project(facts: [UPF.fact("legacy-\(t)", t: t, input: 1)], events: [])
+        }
+        let countedWriter = try writer.filter { time in
+            let t = try XCTUnwrap(time.number)
+            return try project(facts: [], events: [UPF.event(handoff.writer, id: nil, t: t, tokens: 1, cost: 1)])
+        }
+        return .object(["legacy": .array(countedLegacy), "writer": .array(countedWriter)])
     }
 
     private func handoffDecisions(_ input: SyncJSON, subjectPayload: SyncJSON) throws -> SyncJSON {

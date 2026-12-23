@@ -393,6 +393,8 @@ public struct UsageSummaryInput: Sendable {
     public var validClaims: [String: Set<String>]
     /// A6 availability is collection-specific, independently of Device.unavailable (usage).
     public var unavailableSummaryOwners: Set<String>
+    /// A withdrawal the importer has already acted on, keyed by subject.
+    public var observedWithdrawals: [String: String]
     public var reference: Reference
     public var term: Term?
 
@@ -401,7 +403,7 @@ public struct UsageSummaryInput: Sendable {
                 legacyFeeds: [LegacyFeed] = [], trusted: [TrustedLegacySet] = [],
                 subjects: [SubjectRevision] = [], handoffs: [HandoffRecord] = [],
                 validClaims: [String: Set<String>] = [:], reference: Reference = .empty, term: Term? = nil,
-                unavailableSummaryOwners: Set<String> = []) {
+                unavailableSummaryOwners: Set<String> = [], observedWithdrawals: [String: String] = [:]) {
         self.now = now
         self.scope = scope
         self.pricing = pricing
@@ -414,6 +416,7 @@ public struct UsageSummaryInput: Sendable {
         self.handoffs = handoffs
         self.validClaims = validClaims
         self.unavailableSummaryOwners = unavailableSummaryOwners
+        self.observedWithdrawals = observedWithdrawals
         self.reference = reference
         self.term = term
     }

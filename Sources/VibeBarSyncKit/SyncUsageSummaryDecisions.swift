@@ -167,14 +167,20 @@ private final class UsageSummaryDecisions {
         var chains: [String: [Input.SubjectRevision]] = [:]
         var conflicts = Set<String>()
         var pinned: [String: String] = [:]
+        var missingPinned = Set<String>()
         for state in input.reference.states {
             guard let digest = state.revision?.digest else { continue }
             var current = valid[digest]
             while let revision = current, revision.revision > 1 { current = revision.previous.flatMap { valid[$0] } }
-            if let root = current, root.subject == state.subject { pinned[state.subject] = root.digest }
+            if let root = current, root.subject == state.subject {
+                pinned[state.subject] = root.digest
+            } else if state.subject.hasPrefix("s-") {
+                missingPinned.insert(state.subject)
+            }
         }
+        paused.formUnion(missingPinned)
         let bySubject = Dictionary(grouping: valid.values, by: \.subject)
-        for subject in bySubject.keys.sorted(by: Self.less) {
+        for subject in bySubject.keys.sorted(by: Self.less) where !missingPinned.contains(subject) {
             let revisions = bySubject[subject] ?? []
             let roots = revisions.filter { $0.revision == 1 }.sorted {
                 ($0.owner, $0.digest) < ($1.owner, $1.digest)
@@ -191,11 +197,8 @@ private final class UsageSummaryDecisions {
                 selected = next
                 chain.append(next)
             }
-            if selected.origin == "legacy", selected.sharing,
-               input.reference.states.contains(where: {
-                   $0.subject == subject && $0.history == "withdrawn" &&
-                   $0.revision.map { valid[$0.digest] == nil } == true
-               }) {
+            if selected.origin == "legacy", selected.sharing, let withdrawal = input.observedWithdrawals[subject],
+               !chain.contains(where: { $0.sharing && $0.previous == withdrawal }) {
                 paused.insert(subject)
             }
             selectedBySubject[subject] = selected

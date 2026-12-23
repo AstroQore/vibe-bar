@@ -209,7 +209,7 @@ private final class Pass {
     }
 
     func judgeRevision(_ rev: In.SubjectRevision) -> Bool {
-        guard roster[rev.owner]?.kind == .full else { return false }
+        guard roster[rev.owner]?.kind == .full, !input.unavailableSummaryOwners.contains(rev.owner) else { return false }
         if rev.revision == 1 { return rev.origin != "legacy" || rev.importer == rev.owner }
         guard let parent = input.subjects.first(where: {
             $0.digest == rev.previous && $0.subject == rev.subject && revisionValid($0)
@@ -235,13 +235,23 @@ private final class Pass {
         func rootOf(_ rev: In.SubjectRevision) -> In.SubjectRevision? {
             rev.revision == 1 ? rev : byDigest(rev.previous).flatMap(rootOf)
         }
-        let subjects = Set(valid.map(\.subject)).sorted(by: before)
+        let orphaned = Set(input.subjects.filter { rev in
+            rev.previous != nil && roster[rev.owner]?.kind == .full &&
+                !input.unavailableSummaryOwners.contains(rev.owner) &&
+                !valid.contains { $0.subject == rev.subject && $0.digest == rev.previous }
+        }.map(\.subject))
+        let statedSubjects = input.reference.states.filter { $0.subject.hasPrefix("s-") && $0.revision != nil }
+        let subjects = Set(valid.map(\.subject)).union(orphaned).union(statedSubjects.map(\.subject)).sorted(by: before)
         for subject in subjects {
             let mine = valid.filter { $0.subject == subject }
             var root: In.SubjectRevision?
-            if let stated = input.reference.states.first(where: { $0.subject == subject })?.revision,
-               let rev = byDigest(stated.digest), let found = rootOf(rev), found.subject == subject {
-                root = found
+            if let stated = input.reference.states.first(where: { $0.subject == subject })?.revision {
+                if let rev = byDigest(stated.digest), let found = rootOf(rev), found.subject == subject {
+                    root = found
+                } else if subject.hasPrefix("s-") {
+                    legacies[subject] = Legacy(id: subject, revision: nil, paused: true)
+                    continue
+                }
             }
             if root == nil {
                 for candidate in mine where candidate.revision == 1 {
@@ -255,7 +265,13 @@ private final class Pass {
                     }
                 }
             }
-            guard var at = root else { continue }
+            guard var at = root else {
+                if orphaned.contains(subject), subject.hasPrefix("s-") {
+                    legacies[subject] = Legacy(id: subject, revision: nil, paused: true)
+                }
+                continue
+            }
+            var restored = false
             var stepping = true
             while stepping {
                 stepping = false
@@ -273,22 +289,17 @@ private final class Pass {
                         pickWithdraws = withdraws
                     }
                 }
-                if let next = pick { at = next; stepping = true }
+                if let next = pick {
+                    if !at.sharing && next.sharing && input.observedWithdrawals[subject] == at.digest { restored = true }
+                    at = next
+                    stepping = true
+                }
             }
             if at.origin == "writer" {
                 writerRevision[subject] = at
             } else {
-                // A parent nobody can read pauses sharing (§ 4.6), but only a
-                // revision a full Mac published can name one: anything else
-                // is not a subject revision at all.
-                // L4: the parent must exist as a valid copy from a full Mac.
-                let orphan = input.subjects.contains { rev in
-                    rev.subject == subject && rev.previous != nil && roster[rev.owner]?.kind == .full
-                        && !input.subjects.contains {
-                            $0.subject == subject && $0.digest == rev.previous && revisionValid($0)
-                        }
-                }
-                legacies[subject] = Legacy(id: subject, revision: at, paused: orphan)
+                let withdrawalPending = at.sharing && input.observedWithdrawals[subject] != nil && !restored
+                legacies[subject] = Legacy(id: subject, revision: at, paused: orphaned.contains(subject) || withdrawalPending)
             }
         }
         for feed in input.legacyFeeds where feed.coverage != nil && legacies[feed.subject] == nil && usable(feed.importer) {
@@ -311,8 +322,8 @@ private final class Pass {
     typealias HistoryRule = (Legacy, Evidence) -> (history: String, reason: String?)?
 
     lazy var historyRules: [HistoryRule] = [
-        { s, _ in s.revision == nil ? ("unknown", "revision_missing") : nil },
         { s, _ in s.paused ? ("withdrawn", "sharing_paused") : nil },
+        { s, _ in s.revision == nil ? ("unknown", "revision_missing") : nil },
         { s, _ in s.revision?.sharing == false ? ("withdrawn", nil) : nil },
         { [unowned self] _, e in
             e.importer.map { !self.usable($0) } == true ? ("unknown", "importer_unavailable") : nil
@@ -1559,8 +1570,16 @@ private final class Pass {
             if spans.count > 16 { spans = Array(spans.prefix(15)) + [.init(first: spans[15].first, last: spans.last!.last)] }
             // Q2: no zone when the subject contributes nothing.
             let contributes = s.on && !(ownUsage[id] ?? []).isEmpty
+            let revision: UsageSummaryState.Revision?
+            if let live = s.revision {
+                revision = .init(number: live.revision, digest: live.digest)
+            } else if s.paused {
+                revision = input.reference.states.first(where: { $0.subject == id })?.revision
+            } else {
+                revision = nil
+            }
             out.append(UsageSummaryState(
-                subject: id, revision: s.revision.map { .init(number: $0.revision, digest: $0.digest) },
+                subject: id, revision: revision,
                 timeZone: contributes ? s.revision?.timeZone : nil,
                 handoffs: Array((vstate?.applied ?? []).sorted(by: before).prefix(16)),
                 history: s.history, historyReason: s.reason, earlierMissing: s.earlier, link: link,

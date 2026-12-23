@@ -63,9 +63,12 @@ extension UsageProjectionContext {
                 legacy[subject] = entry
             }
         }
+        for subject in selection.paused where subject.hasPrefix("s-") && legacy[subject] == nil {
+            legacy[subject] = LegacySubject(id: subject, revision: nil, paused: true)
+        }
         for feed in feeds.values.sorted(by: { Self.less($0.subject, $1.subject) })
         where legacy[feed.subject] == nil && !feed.subject.isEmpty {
-            legacy[feed.subject] = LegacySubject(id: feed.subject, revision: nil, paused: selection.paused.contains(feed.subject))
+            legacy[feed.subject] = LegacySubject(id: feed.subject, revision: nil)
         }
     }
 
@@ -75,15 +78,19 @@ extension UsageProjectionContext {
         for id in legacy.keys.sorted(by: Self.less) {
             guard var subject = legacy[id] else { continue }
             defer { legacy[id] = subject }
+            if subject.paused {
+                subject.history = "withdrawn"
+                subject.historyReason = "sharing_paused"
+                continue
+            }
             guard let revision = subject.revision, let importer = revision.importer else {
                 subject.history = "unknown"
                 subject.historyReason = "revision_missing"
                 continue
             }
             let key = Self.key(importer, id)
-            if !revision.sharing || subject.paused {
+            if !revision.sharing {
                 subject.history = "withdrawn"
-                subject.historyReason = subject.paused ? "sharing_paused" : nil
                 continue
             }
             if devices[importer]?.unavailable == true {
