@@ -159,6 +159,7 @@ struct LegacyUsageForwarding: Sendable {
             let resetLedger = (saved?["ledger_file"]?.text).map { $0 != fileID } == true
                 || revision < (saved?["scanned_revision"]?.number ?? saved?["revision"]?.number ?? 0)
             let handoff = views.handoffs[via]
+            if !resetLedger, saved?["blocked_revision"] == .int(revision) { continue }
             if !resetLedger, saved?["revision"] == .int(revision), saved?["withdrawn"] != .bool(true),
                (saved?["next_due"]?.number ?? .max) > now,
                (saved?["read_time"]?.number ?? 0) <= now,
@@ -203,7 +204,21 @@ struct LegacyUsageForwarding: Sendable {
             let removed = old.keys.filter { !ids.contains($0) }.sorted().map { SyncMutation(identifier: $0, payload: nil) }
             let mutations = changed + removed
             let overlay = try Self.indexedChanges(mutations)
-            let evidence = try await engine.store.projectedLegacyEvidence(via: via, changes: overlay)
+            let evidence: Evidence
+            do {
+                evidence = try await engine.store.projectedLegacyEvidence(via: via, changes: overlay)
+            } catch let error as SyncProtocolError where error.code == "legacy_index_duplicate" {
+                // An older ledger may already have lost a move edge. Keep
+                // the last verified head and stop retrying this input revision.
+                let progress = (saved ?? .object([:]))
+                    .setting("ledger_file", .string(fileID))
+                    .setting("share_epoch", .string(shareEpoch))
+                    .setting("blocked_revision", .int(snapshot.revision))
+                    .setting("backfill_pending", .bool(false))
+                    .setting("diagnostic", .string(error.code))
+                try await saveProgress(progress, via: via)
+                continue
+            }
             // Parts excluded from the delta have the exact expected payload
             // digest in the verified writer receipts. Changed parts are from
             // this page's ledger rows, and every surplus part is tombstoned.

@@ -105,6 +105,11 @@ public actor RemoteUsageLedger {
                 hour INTEGER NOT NULL, revision INTEGER NOT NULL,
                 PRIMARY KEY(workspace, producer, tool, hour)
             ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS remote_forwarding_moves (
+                workspace TEXT NOT NULL, producer TEXT NOT NULL,
+                first_hour INTEGER NOT NULL, second_hour INTEGER NOT NULL,
+                PRIMARY KEY(workspace, producer, first_hour, second_hour)
+            ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS remote_forwarding_producer_revision (
                 workspace TEXT NOT NULL, producer TEXT NOT NULL, revision INTEGER NOT NULL,
                 PRIMARY KEY(workspace,producer)
@@ -147,6 +152,12 @@ public actor RemoteUsageLedger {
                         NEW.occurred_at - ((NEW.occurred_at % 3600 + 3600) % 3600),
                         (SELECT revision FROM remote_forwarding_revision WHERE id=1))
                 ON CONFLICT(workspace, producer, tool, hour) DO UPDATE SET revision=excluded.revision;
+                INSERT OR IGNORE INTO remote_forwarding_moves
+                SELECT NEW.workspace_id,NEW.producer_id,MIN(old_hour,new_hour),MAX(old_hour,new_hour)
+                FROM (
+                    SELECT OLD.occurred_at - ((OLD.occurred_at % 3600 + 3600) % 3600) AS old_hour,
+                           NEW.occurred_at - ((NEW.occurred_at % 3600 + 3600) % 3600) AS new_hour
+                ) WHERE old_hour <> new_hour;
             END;
             COMMIT;
             CREATE TABLE IF NOT EXISTS remote_sync_state (
@@ -833,6 +844,25 @@ public actor RemoteUsageLedger {
                     for (hour, revisions) in revisionsByHour {
                         for revision in revisions { byRevision[revision, default: []].insert(hour) }
                     }
+                    // A later write can replace an hour's latest dirty revision.
+                    // Move edges outlive that revision until both ends are clean.
+                    let moves = try prepare("""
+                        SELECT first_hour,second_hour FROM remote_forwarding_moves WHERE workspace=? AND producer=?
+                        """)
+                    defer { sqlite3_finalize(moves) }
+                    for (index, value) in identity.enumerated() {
+                        bind(value, at: Int32(index + 1), to: moves)
+                    }
+                    var links: [Int64: Set<Int64>] = [:]
+                    while true {
+                        let status = sqlite3_step(moves)
+                        if status == SQLITE_DONE { break }
+                        guard status == SQLITE_ROW else { throw RemoteSyncError.invalidPayload }
+                        let first = sqlite3_column_int64(moves, 0)
+                        let second = sqlite3_column_int64(moves, 1)
+                        links[first, default: []].insert(second)
+                        links[second, default: []].insert(first)
+                    }
                     var selected: Set<Int64> = []
                     var used = 0
                     for revision in byRevision.keys.sorted() {
@@ -840,6 +870,9 @@ public actor RemoteUsageLedger {
                         var linked = seed
                         var queue = Array(seed)
                         while let hour = queue.popLast() {
+                            for neighbor in links[hour] ?? [] where linked.insert(neighbor).inserted {
+                                queue.append(neighbor)
+                            }
                             for sibling in revisionsByHour[hour] ?? [] {
                                 for other in byRevision[sibling] ?? [] where linked.insert(other).inserted {
                                     queue.append(other)
@@ -858,7 +891,7 @@ public actor RemoteUsageLedger {
                         selected.formUnion(group)
                         used += rows
                     }
-                    more = selected.count < dirtyHours.count
+                    more = !dirtyHours.isSubset(of: selected)
                     readHours = selected
                     ranges = selected.filter { $0 <= now }.sorted().map { $0..<min($0 + 3600, now + 1) }
                     if let dueHour {
@@ -967,10 +1000,21 @@ public actor RemoteUsageLedger {
                                    hours: [Int64]? = nil) throws {
         let identity: [Binding] = [.text(workspace.uuidString.lowercased()), .text(producer.uuidString.lowercased()), .integer(revision)]
         let delete = "DELETE FROM remote_forwarding_dirty WHERE workspace=? AND producer=? AND revision<=?"
-        guard let hours else { try run(delete, identity); return }
         try execute("BEGIN IMMEDIATE")
         do {
-            for hour in hours { try run(delete + " AND hour=?", identity + [.integer(hour)]) }
+            if let hours {
+                for hour in hours { try run(delete + " AND hour=?", identity + [.integer(hour)]) }
+            } else {
+                try run(delete, identity)
+            }
+            try run("""
+                DELETE FROM remote_forwarding_moves AS m WHERE workspace=? AND producer=?
+                AND NOT EXISTS (
+                    SELECT 1 FROM remote_forwarding_dirty AS d
+                    WHERE d.workspace=m.workspace AND d.producer=m.producer
+                    AND d.hour IN (m.first_hour,m.second_hour)
+                )
+                """, Array(identity.prefix(2)))
             try execute("COMMIT")
         } catch {
             try? execute("ROLLBACK")
