@@ -789,20 +789,23 @@ public actor RemoteUsageLedger {
                 """, identity)
             let states = sources.flatMap { try? JSONDecoder().decode([String: String].self, from: Data($0.utf8)) }
             let dirtyRows = try prepare("""
-                SELECT tool,hour FROM remote_forwarding_dirty WHERE workspace=? AND producer=? AND revision>?
+                SELECT tool,hour,revision FROM remote_forwarding_dirty WHERE workspace=? AND producer=? AND revision>?
                 """)
             defer { sqlite3_finalize(dirtyRows) }
             for (index, value) in (identity + [.integer(revision)]).enumerated() {
                 bind(value, at: Int32(index + 1), to: dirtyRows)
             }
             var dirty: Set<ForwardingHour> = []
+            var revisionsByHour: [Int64: Set<Int64>] = [:]
             while true {
                 let result = sqlite3_step(dirtyRows)
                 if result == SQLITE_DONE { break }
                 guard result == SQLITE_ROW, let tool = columnText(dirtyRows, 0) else {
                     throw RemoteSyncError.invalidPayload
                 }
-                dirty.insert(.init(tool: tool, hour: sqlite3_column_int64(dirtyRows, 1)))
+                let hour = sqlite3_column_int64(dirtyRows, 1)
+                dirty.insert(.init(tool: tool, hour: hour))
+                revisionsByHour[hour, default: []].insert(sqlite3_column_int64(dirtyRows, 2))
             }
 
             var more = false
@@ -824,12 +827,52 @@ public actor RemoteUsageLedger {
                 correction = revisitsPrefix || (!dirtyHours.isEmpty &&
                     (!backfill || dirtyHours.contains { $0 < (frontier ?? .min) }))
                 if correction {
-                    // Both endpoints of a move are read under the same SQLite
-                    // snapshot, including dirty hours that are now empty.
-                    readHours = dirtyHours
-                    let starts = dirtyHours.filter { $0 <= now }.sorted()
-                    ranges = starts.map { $0..<min($0 + 3600, now + 1) }
-                    if let dueHour { ranges.append(dueHour..<(now + 1)) }
+                    // Keep hours touched by the same write together. Distinct
+                    // groups and the due range share the chronological page budget.
+                    var byRevision: [Int64: Set<Int64>] = [:]
+                    for (hour, revisions) in revisionsByHour {
+                        for revision in revisions { byRevision[revision, default: []].insert(hour) }
+                    }
+                    var selected: Set<Int64> = []
+                    var used = 0
+                    for revision in byRevision.keys.sorted() {
+                        guard let seed = byRevision[revision], !seed.isSubset(of: selected) else { continue }
+                        var linked = seed
+                        var queue = Array(seed)
+                        while let hour = queue.popLast() {
+                            for sibling in revisionsByHour[hour] ?? [] {
+                                for other in byRevision[sibling] ?? [] where linked.insert(other).inserted {
+                                    queue.append(other)
+                                }
+                            }
+                        }
+                        let group = linked.subtracting(selected)
+                        var rows = 0
+                        for hour in group where hour <= now {
+                            rows += Int(try scalarInt64("""
+                                SELECT COUNT(*) FROM remote_usage_facts WHERE workspace_id=? AND producer_id=?
+                                AND occurred_at>=? AND occurred_at<?
+                                """, identity + [.integer(hour), .integer(min(hour + 3600, now + 1))]) ?? 0)
+                        }
+                        if !selected.isEmpty, used + rows > limit || selected.count + group.count > 24 { break }
+                        selected.formUnion(group)
+                        used += rows
+                    }
+                    more = selected.count < dirtyHours.count
+                    readHours = selected
+                    ranges = selected.filter { $0 <= now }.sorted().map { $0..<min($0 + 3600, now + 1) }
+                    if let dueHour {
+                        if more || used >= limit {
+                            end = dueHour
+                            more = true
+                        } else {
+                            let page = try dueHourPage(identity: identity, start: dueHour, now: now,
+                                                       limit: max(1, limit - used))
+                            ranges.append(dueHour..<page.upper)
+                            end = page.end
+                            more = page.more
+                        }
+                    }
                     var merged: [Range<Int64>] = []
                     for range in ranges.sorted(by: { $0.lowerBound < $1.lowerBound }) {
                         if let last = merged.last, last.upperBound >= range.lowerBound {
@@ -841,25 +884,10 @@ public actor RemoteUsageLedger {
                     ranges = merged
                 } else {
                     let start = backfill ? (frontier ?? .min) : (dueHour ?? .max)
-                    let boundary = try scalarInt64("""
-                        SELECT occurred_at FROM remote_usage_facts
-                        WHERE workspace_id=? AND producer_id=? AND occurred_at>=? AND occurred_at<=?
-                        ORDER BY occurred_at LIMIT 1 OFFSET ?
-                        """, identity + [.integer(start), .integer(now), .integer(Int64(limit))])
-                    if let boundary {
-                        let hour = boundary - ((boundary % 3600 + 3600) % 3600)
-                        let earliest = try scalarInt64("""
-                            SELECT MIN(occurred_at) FROM remote_usage_facts
-                            WHERE workspace_id=? AND producer_id=? AND occurred_at>=? AND occurred_at<=?
-                            """, identity + [.integer(start), .integer(now)]) ?? boundary
-                        end = earliest >= hour ? hour + 3600 : hour
-                        more = try scalarInt64("""
-                            SELECT 1 FROM remote_usage_facts WHERE workspace_id=? AND producer_id=?
-                            AND occurred_at>=? AND occurred_at<=? LIMIT 1
-                            """, identity + [.integer(end ?? .max), .integer(now)]) != nil
-                    }
-                    let upper = min(now + 1, end ?? .max)
-                    ranges = start < upper ? [start..<upper] : []
+                    let page = try dueHourPage(identity: identity, start: start, now: now, limit: limit)
+                    end = page.end
+                    more = page.more
+                    ranges = start < page.upper ? [start..<page.upper] : []
                 }
             }
             let rows = try prepare("""
@@ -913,10 +941,41 @@ public actor RemoteUsageLedger {
         }
     }
 
-    func confirmForwardingSnapshot(workspace: UUID, producer: UUID, revision: Int64) throws {
-        try run("""
-            DELETE FROM remote_forwarding_dirty WHERE workspace=? AND producer=? AND revision<=?
-            """, [.text(workspace.uuidString.lowercased()), .text(producer.uuidString.lowercased()), .integer(revision)])
+    private func dueHourPage(identity: [Binding], start: Int64, now: Int64, limit: Int) throws
+        -> (upper: Int64, end: Int64?, more: Bool) {
+        guard let boundary = try scalarInt64("""
+            SELECT occurred_at FROM remote_usage_facts
+            WHERE workspace_id=? AND producer_id=? AND occurred_at>=? AND occurred_at<=?
+            ORDER BY occurred_at LIMIT 1 OFFSET ?
+            """, identity + [.integer(start), .integer(now), .integer(Int64(limit))]) else {
+            return (now + 1, nil, false)
+        }
+        let hour = boundary - ((boundary % 3600 + 3600) % 3600)
+        let earliest = try scalarInt64("""
+            SELECT MIN(occurred_at) FROM remote_usage_facts
+            WHERE workspace_id=? AND producer_id=? AND occurred_at>=? AND occurred_at<=?
+            """, identity + [.integer(start), .integer(now)]) ?? boundary
+        let end = earliest >= hour ? hour + 3600 : hour
+        let more = try scalarInt64("""
+            SELECT 1 FROM remote_usage_facts WHERE workspace_id=? AND producer_id=?
+            AND occurred_at>=? AND occurred_at<=? LIMIT 1
+            """, identity + [.integer(end), .integer(now)]) != nil
+        return (min(now + 1, end), end, more)
+    }
+
+    func confirmForwardingSnapshot(workspace: UUID, producer: UUID, revision: Int64,
+                                   hours: [Int64]? = nil) throws {
+        let identity: [Binding] = [.text(workspace.uuidString.lowercased()), .text(producer.uuidString.lowercased()), .integer(revision)]
+        let delete = "DELETE FROM remote_forwarding_dirty WHERE workspace=? AND producer=? AND revision<=?"
+        guard let hours else { try run(delete, identity); return }
+        try execute("BEGIN IMMEDIATE")
+        do {
+            for hour in hours { try run(delete + " AND hour=?", identity + [.integer(hour)]) }
+            try execute("COMMIT")
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
     }
 
     private struct UsageRow {

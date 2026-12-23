@@ -59,6 +59,19 @@ extension SyncStore {
             PRIMARY KEY(via,lid,id)
         ) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS legacy_forward_index_facts_part ON legacy_forward_index_facts(via,id);
+        CREATE TABLE IF NOT EXISTS legacy_forward_index_integrity (
+            via TEXT NOT NULL, id TEXT NOT NULL, count INTEGER NOT NULL, PRIMARY KEY(via,id)
+        ) WITHOUT ROWID;
+        CREATE TRIGGER IF NOT EXISTS legacy_forward_index_insert AFTER INSERT ON legacy_forward_index_facts BEGIN
+            DELETE FROM legacy_forward_index_integrity WHERE via=NEW.via AND id=NEW.id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS legacy_forward_index_delete AFTER DELETE ON legacy_forward_index_facts BEGIN
+            DELETE FROM legacy_forward_index_integrity WHERE via=OLD.via AND id=OLD.id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS legacy_forward_index_update AFTER UPDATE ON legacy_forward_index_facts BEGIN
+            DELETE FROM legacy_forward_index_integrity WHERE via=OLD.via AND id=OLD.id;
+            DELETE FROM legacy_forward_index_integrity WHERE via=NEW.via AND id=NEW.id;
+        END;
         """
 
     func prepareLegacyForwardingIndex(binding: SyncJSON) throws {
@@ -71,16 +84,24 @@ extension SyncStore {
                     DELETE FROM legacy_forward_index_facts;
                     DELETE FROM legacy_forward_index_parts;
                     DELETE FROM legacy_forward_index_scope;
+                    DELETE FROM legacy_forward_index_integrity;
                     """)
                 try db.run("INSERT INTO legacy_forward_index_scope VALUES (?)", [.bytes(encoded)])
             }
         }
     }
 
-    func legacyForwardingPartDigests(via: String) throws -> [String: Data] {
-        try Dictionary(uniqueKeysWithValues: db().all(
-            "SELECT id,digest FROM legacy_forward_index_parts WHERE via=?", [.text(via)]
-        ).compactMap { row in
+    func legacyForwardingPartDigests(via: String) throws -> [String: Data]? {
+        let db = try db()
+        let key: [SyncDatabase.Value] = [.text(via)]
+        let actual = try legacyForwardingIndexedCount(via: via)
+        let expected = try db.all("SELECT COALESCE(SUM(count),0) FROM legacy_forward_index_integrity WHERE via=?", key)
+            .first?.first?.int
+        guard actual == expected else { return nil }
+        return try Dictionary(uniqueKeysWithValues: db.all("""
+            SELECT p.id,p.digest FROM legacy_forward_index_parts p
+            JOIN legacy_forward_index_integrity i ON i.via=p.via AND i.id=p.id WHERE p.via=?
+            """, key).compactMap { row in
             guard let id = row[0].text, let digest = row[1].bytes else { return nil }
             return (id, digest)
         })
@@ -111,6 +132,7 @@ extension SyncStore {
         try db.transaction {
             try db.run("DELETE FROM legacy_forward_index_facts WHERE via=?", [.text(via)])
             try db.run("DELETE FROM legacy_forward_index_parts WHERE via=?", [.text(via)])
+            try db.run("DELETE FROM legacy_forward_index_integrity WHERE via=?", [.text(via)])
             try Self.applyLegacyForwardingIndex(db, via: via, changes: parts)
         }
     }
@@ -164,6 +186,7 @@ extension SyncStore {
             let key: [SyncDatabase.Value] = [.text(via), .text(change.id)]
             try db.run("DELETE FROM legacy_forward_index_facts WHERE via=? AND id=?", key)
             try db.run("DELETE FROM legacy_forward_index_parts WHERE via=? AND id=?", key)
+            try db.run("DELETE FROM legacy_forward_index_integrity WHERE via=? AND id=?", key)
             guard let part = change.part, let digest = change.digest else { continue }
             try db.run("INSERT INTO legacy_forward_index_parts VALUES (?,?,?,?,?,?)",
                        key + [.text(part.subject), .text(part.tool), .int(part.hour), .bytes(digest)])
@@ -172,6 +195,7 @@ extension SyncStore {
                            key + [.text(fact.lid), .text(fact.hash), .int(fact.t),
                                   .bytes(SyncCrypto.fields(.text(fact.lid), .text(fact.hash)))])
             }
+            try db.run("INSERT INTO legacy_forward_index_integrity VALUES (?,?,?)", key + [.int(Int64(part.facts.count))])
         }
     }
 }
