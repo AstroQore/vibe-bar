@@ -226,16 +226,18 @@ extension UsageProjectionContext {
             let state = vias[via] ?? ViaState()
             if state.rejected.contains(id) {
                 reject(state)
+            } else if lost[id] == via {
+                // L1: the lost decision still holds a writer whose marker
+                // names its `via`, ahead of the table's general rows.
+                plan.link = "confirm_again"
+                plan.held = true
+                plan.heldFrom = marker.hour
             } else if state.conflict {
                 plan.link = "conflict"
                 plan.held = true
                 plan.heldFrom = state.conflictFrom ?? marker.hour
             } else if let other = state.contractWriter {
                 plan.link = devices[other]?.revoked == true ? "needs_recovery" : "conflict"
-                plan.held = true
-                plan.heldFrom = marker.hour
-            } else if lost[id] == via {
-                plan.link = "confirm_again"
                 plan.held = true
                 plan.heldFrom = marker.hour
             } else {

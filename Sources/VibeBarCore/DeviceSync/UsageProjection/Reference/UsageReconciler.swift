@@ -554,7 +554,7 @@ private final class Pass {
             // (§ 9.2, first row of the table).
             let contested = vias.first { via in
                 guard let state = viaStates[via], legacyOf(via, shared: true) != nil else { return false }
-                return state.conflict && state.involved.contains(id) && !state.rejected.contains(id)
+                return state.conflict && state.involved.contains(id)
             }
             let marker = device.marker.flatMap { In.isUUID($0.via) ? $0 : nil }
             if !device.deviceHeadVerified {
@@ -576,11 +576,18 @@ private final class Pass {
                     plan.zone = zone
                 }
             } else if let via = contested, let state = viaStates[via] {
-                // A participant of a conflict is held by it, marker or not.
-                plan.link = "conflict"
-                plan.held = true
+                // A participant of a conflict is classified by it, marker or
+                // not: rejected by the kept set (L3), otherwise held.
                 plan.via = via
-                plan.heldFrom = state.conflictFrom
+                if state.rejected.contains(id) {
+                    plan.link = "rejected"
+                    plan.from = state.rejectHour[id]
+                    plan.handoffs = state.applied
+                } else {
+                    plan.link = "conflict"
+                    plan.held = true
+                    plan.heldFrom = state.conflictFrom
+                }
             } else if let via = lostVia(id), marker == nil || marker?.via == via,
                       viaStates[via]?.rejected.contains(id) != true {
                 // L1: held only while the marker names the lost `via` or there
@@ -1260,8 +1267,10 @@ private final class Pass {
             let usage = ownUsage[id] ?? []
             for day in marks(s).all {
                 for tool in ToolType.allCases where usage.contains(tool.rawValue + "|" + day) {
-                    sums[recordKey(nil, tool, day), default: Sum()].partial = true
-                    if custom == nil { sums[recordKey(id, tool, day), default: Sum()].partial = true }
+                    // Only records that exist: no zero record is written (Q1).
+                    var keys = [recordKey(nil, tool, day)]
+                    if custom == nil { keys.append(recordKey(id, tool, day)) }
+                    for key in keys where sums[key] != nil { sums[key]?.partial = true }
                 }
             }
         }

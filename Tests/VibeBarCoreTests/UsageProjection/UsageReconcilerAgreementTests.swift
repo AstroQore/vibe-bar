@@ -107,11 +107,54 @@ final class UsageReconcilerAgreementTests: UsageProjectionTestCase {
             feed.head += 1
             next.legacyFeeds = [feed]
         }
+        // Handoff changes between the runs (§ 9.2, § 9.3 and L1–L3): an
+        // applied record that is no longer readable, a writer whose marker
+        // moved to the other via, a writer that removed its marker, and a
+        // second writer's bind against the applied set.
+        var rng = SeededGenerator(state: seed &* 0x2545_F491)
+        func chance(_ percent: UInt64) -> Bool { rng.next() % 100 < percent }
+        let applied = Set(result.states.flatMap(\.handoffs))
+        if chance(35), let gone = next.handoffs.filter({ applied.contains($0.digest) }).min(by: { $0.digest < $1.digest }) {
+            next.handoffs.removeAll { $0.digest == gone.digest }
+        }
+        let marked = next.devices.indices.filter { next.devices[$0].kind == .writer && next.devices[$0].marker != nil }
+        if chance(35), let index = marked.first, let marker = next.devices[index].marker {
+            next.devices[index].marker = .init(via: marker.via == UPF.producer ? UPF.producer2 : UPF.producer,
+                                               hour: marker.hour)
+        }
+        if chance(35), let index = marked.last {
+            next.devices[index].marker = nil
+        }
+        if chance(35), let bound = next.handoffs.first(where: { applied.contains($0.digest) && $0.binding == "bind" }) {
+            let other = bound.writer == UPF.w1 ? UPF.w2 : UPF.w1
+            next.handoffs.append(UPF.handoff(writer: other, hour: bound.hour + 7200, markerHead: 3))
+        }
         return next
     }
 
+    /// Which handoff changes `later` made, read from the two inputs and the
+    /// second result.
+    private func handoffChanges(_ input: In, _ next: In, _ later: UsageProjectionResult) -> [String] {
+        var out: [String] = []
+        let readable = Set(next.handoffs.map(\.digest))
+        if next.reference.states.contains(where: { $0.handoffs.contains { !readable.contains($0) } }) {
+            out.append("unreadable-handoff")
+        }
+        for device in next.devices where device.kind == .writer {
+            let was = input.devices.first { $0.id == device.id }?.marker
+            if let was, let now = device.marker, was.via != now.via { out.append("marker-moved") }
+            if was != nil && device.marker == nil { out.append("marker-removed") }
+        }
+        // The calculator keeps a conflict's applied set only when it is
+        // coherent (§ 9.3 (a), (b)).
+        if later.states.contains(where: { $0.link == "conflict" && $0.subject.hasPrefix("s-") && !$0.handoffs.isEmpty }) {
+            out.append("conflict-coherent-kept")
+        }
+        return out
+    }
+
     func testGeneratedInputsAgree() {
-        for seed in UInt64(1)...UInt64(60) {
+        for seed in UInt64(1)...UInt64(400) {
             let input = generated(seed)
             guard case let .success(result) = UsageProjection.run(input) else { XCTFail("seed \(seed)"); continue }
             XCTAssertEqual(UPF.disagreements(result, UsageReconciler.reconcile(input)), [], "seed \(seed)")
@@ -127,8 +170,11 @@ final class UsageReconcilerAgreementTests: UsageProjectionTestCase {
         var seen: [String: Int] = [:]
         for seed in UInt64(1)...UInt64(60) {
             let input = generated(seed)
-            guard case let .success(result) = UsageProjection.run(input),
-                  case let .success(later) = UsageProjection.run(later(input, result, seed: seed)) else { continue }
+            guard case let .success(result) = UsageProjection.run(input) else { continue }
+            let next = later(input, result, seed: seed)
+            guard case let .success(later) = UsageProjection.run(next) else { continue }
+            for change in handoffChanges(input, next, later) { seen["change:\(change)", default: 0] += 1 }
+            for state in later.states { seen["later-link:\(state.link)", default: 0] += 1 }
             for day in result.days + later.days {
                 seen["final:\(day.final ?? "none")", default: 0] += 1
                 if let reason = day.finalReason { seen["reason:\(reason)", default: 0] += 1 }
@@ -145,7 +191,9 @@ final class UsageReconcilerAgreementTests: UsageProjectionTestCase {
         print("generated coverage", seen.sorted { $0.key < $1.key })
         for key in ["final:frozen", "final:none", "reason:late", "partial", "ledger-null", "unpriced", "source:full_snapshot",
                     "source:writer_hour", "source:legacy_hour", "link:bound", "link:own", "link:rejected", "link:waiting",
-                    "history:complete", "history:importing", "history:check_failed", "reason:correction", "reason:new_history"] {
+                    "history:complete", "history:importing", "history:check_failed", "reason:correction", "reason:new_history",
+                    "change:unreadable-handoff", "change:marker-moved", "change:marker-removed",
+                    "change:conflict-coherent-kept", "later-link:confirm_again"] {
             XCTAssertGreaterThan(seen[key] ?? 0, 0, key)
         }
     }

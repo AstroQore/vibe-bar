@@ -252,4 +252,73 @@ final class UsageProjectionLostDecisionTests: UsageProjectionTestCase {
         XCTAssertNil(result.device(UPF.w1))
         XCTAssertEqual(result.group()?.tokens, 150)
     }
+
+    // MARK: Found by the extended generator
+
+    /// G1: N3 with w1's marker on `producer2`, which nobody shares. A writer
+    /// taking part in a conflicted `via` is classified by the conflict
+    /// whatever its marker says (§ 9.3); the kept set rejects w1, so it is
+    /// `rejected` from r1's hour (L3), not `own`.
+    func testG1RejectedConflictParticipantWithAMovedMarker() {
+        let r1 = UPF.handoff(writer: UPF.w1, hour: h, binding: "reject")
+        let r2 = UPF.handoff(writer: UPF.w2, hour: h2)
+        let r3 = UPF.handoff(writer: UPF.w3, hour: h3)
+        let writers = [UPF.writer(UPF.w1, marker: marker(h, via: UPF.producer2)), UPF.writer(UPF.w2, marker: marker(h2)),
+                       UPF.writer(UPF.w3, marker: marker(h3))]
+        let events = [UPF.w1: [copy(UPF.w1, t: h - 60, tokens: 7, id: "w1-0"),
+                               copy(UPF.w1, t: h + 60, tokens: 6, id: "w1-1", position: 1)],
+                      UPF.w2: [copy(UPF.w2, t: h2 + 60, tokens: 4, id: "w2-1")],
+                      UPF.w3: [copy(UPF.w3, t: h3 + 60, tokens: 3, id: "w3-1")]]
+        let reference = In.Reference(states: [referenceState(link: "bound", writers: [UPF.w2], handoffs: [r1, r2])])
+        let result = project(linked(writers, events: events, handoffs: [r1, r2, r3], reference: reference))
+        XCTAssertEqual(result.state(UPF.w1)?.link, "rejected")
+        XCTAssertEqual(result.state(UPF.w1)?.handoffs, [r1.digest, r2.digest].sorted())
+        XCTAssertEqual(result.device(UPF.w1)?.tokens, 6)
+        XCTAssertEqual(result.state(UPF.subject)?.link, "conflict")
+        XCTAssertEqual(result.group()?.tokens, 110)
+    }
+
+    /// G2: the applied reject for w1 is gone and w1's marker still names
+    /// `producer`, where w2 holds a contract. L1: the lost decision holds w1
+    /// as `confirm_again` (§ 9.2, lost decisions), not as the table's
+    /// `conflict` row. v1 bounded at w2's 15:00 (100), w2 counted from
+    /// 15:00 (4), w1 held, partial from w1's marker hour.
+    func testG2LostDecisionAheadOfAnotherWritersContract() {
+        let reject = UPF.handoff(writer: UPF.w1, hour: h, binding: "reject")
+        let bind = UPF.handoff(writer: UPF.w2, hour: h2)
+        let writers = [UPF.writer(UPF.w1, marker: marker(h)), UPF.writer(UPF.w2, marker: marker(h2))]
+        let events = [UPF.w1: [copy(UPF.w1, t: h + 60, tokens: 9, id: "w1-1")],
+                      UPF.w2: [copy(UPF.w2, t: h2 + 60, tokens: 4, id: "w2-1")]]
+        let reference = In.Reference(states: [referenceState(link: "rejected", handoffs: [reject, bind])])
+        let result = project(linked(writers, events: events, handoffs: [bind], reference: reference))
+        XCTAssertEqual(result.state(UPF.w1)?.link, "confirm_again")
+        XCTAssertEqual(result.state(UPF.w2)?.link, "bound")
+        XCTAssertNil(result.device(UPF.w1))
+        XCTAssertEqual(result.state(UPF.subject)?.link, "confirm_again")
+        XCTAssertEqual(result.state(UPF.subject)?.writers, [UPF.w1])
+        XCTAssertEqual(result.state(UPF.subject)?.partialFrom, "2026-12-20")
+        XCTAssertEqual(result.group()?.tokens, 104)
+        XCTAssertEqual(result.group()?.partial, true)
+    }
+
+    /// G3 (Q1): w1, bound, sent request "dup" twice; the copy at 13:00 on
+    /// 2026-12-20 (position 1) outranks the one on 2026-12-21, which counts
+    /// nowhere. History is unknown from 2026-12-20 on, but 2026-12-21 has no
+    /// record, so none is written: no zero partial record.
+    func testG3NoZeroPartialRecordForAnUncountedCopy() {
+        let fact = UPF.fact("a", t: UPF.at("2026-12-20T03"), input: 100)
+        let coverage = UPF.coverage([fact], state: "backfilling", forwarded: UPF.at("2026-12-20T00"))
+        let events = [UPF.w1: [copy(UPF.w1, t: UPF.at("2026-12-21T13"), tokens: 9, id: "dup"),
+                               copy(UPF.w1, t: UPF.at("2026-12-20T13"), tokens: 9, id: "dup", position: 1)]]
+        let result = project(UPF.input(devices: legacyDevices + [UPF.writer(UPF.w1, marker: marker(h))], writers: events,
+                                       feeds: [UPF.feed([fact], coverage: coverage)], subjects: [UPF.revision()],
+                                       handoffs: [UPF.handoff(writer: UPF.w1, hour: h)]))
+        XCTAssertEqual(result.state(UPF.w1)?.link, "bound")
+        XCTAssertEqual(result.state(UPF.subject)?.partialFrom, "2026-12-20")
+        XCTAssertEqual(result.group()?.tokens, 109)
+        XCTAssertEqual(result.group()?.partial, true)
+        XCTAssertEqual(result.device(UPF.subject)?.tokens, 109)
+        XCTAssertNil(result.group(.codex, "2026-12-21"))
+        XCTAssertNil(result.device(UPF.subject, .codex, "2026-12-21"))
+    }
 }
