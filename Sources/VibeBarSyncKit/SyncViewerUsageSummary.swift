@@ -159,28 +159,48 @@ extension SyncViewer {
             reference: .init(states: previous?.states.compactMap { try? SyncUsageSummary.state($0) } ?? []),
             unavailableSummaryOwners: controls.unavailableSummaryOwners)
         let subjects = SyncUsageSummary.selectSubjects(input)
-        var candidate: SyncUsageSummary.PublishedResult?
-        if let owner = authority.current?.publisher {
-            var manifests: [SyncUsageSummary.Manifest] = []
-            var days: [SyncJSON] = []
-            var states: [SyncJSON] = []
-            guard try await summaryPages([owner], kinds: [.manifest, .day, .state], consume: { _, payload in
-                switch payload["kind"]?.text {
-                case SyncUsageSummary.Kind.manifest.rawValue:
-                    if let manifest = try? SyncUsageSummary.Manifest(payload) { manifests.append(manifest) }
-                case SyncUsageSummary.Kind.day.rawValue: days.append(payload)
-                case SyncUsageSummary.Kind.state.rawValue: states.append(payload)
-                default: break
-                }
-            }) else { return nil }
-            if manifests.count == 1, let manifest = manifests.first {
-                candidate = .init(owner: owner, manifest: manifest,
-                    days: days.sorted { SyncUsageSummary.less($0["id"]?.text ?? "", $1["id"]?.text ?? "") },
-                    states: states.sorted { SyncUsageSummary.less($0["id"]?.text ?? "", $1["id"]?.text ?? "") })
-            }
-        }
+        let candidate: SyncUsageSummary.PublishedResult?
+        do { candidate = try await usageSummaryCandidate(authority: authority) }
+        catch let error as SyncProtocolError where error.code == "usage_summary_scan_changed" { return nil }
         return SummaryScan(mark: mark, authority: authority, subjects: subjects, candidate: candidate, omittable: controls.omittable,
                            handoffs: SyncUsageSummary.validHandoffs(input))
+    }
+
+    /// The current authority's visible result, before applying a reader's A7
+    /// watermark. Claim preparation supplies the same read transaction as its controls.
+    package func usageSummaryCandidate(authority: SyncUsageSummary.Authority,
+                                       connection: SyncUsageReadConnection? = nil) async throws -> SyncUsageSummary.PublishedResult? {
+        guard let owner = authority.current?.publisher else { return nil }
+        var manifests: [SyncUsageSummary.Manifest] = []
+        var days: [SyncJSON] = []
+        var states: [SyncJSON] = []
+        let kinds: [SyncUsageSummary.Kind] = [.manifest, .day, .state]
+        func consume(_ owner: String, _ payload: SyncJSON) {
+            switch payload["kind"]?.text {
+            case SyncUsageSummary.Kind.manifest.rawValue:
+                if let manifest = try? SyncUsageSummary.Manifest(payload) { manifests.append(manifest) }
+            case SyncUsageSummary.Kind.day.rawValue: days.append(payload)
+            case SyncUsageSummary.Kind.state.rawValue: states.append(payload)
+            default: break
+            }
+        }
+        if let connection {
+            let names = kinds.map(\.rawValue)
+            _ = try await Self.readPages(owners: [owner], kinds: names, pageSize: 32, fetch: { owner, cursor, limit in
+                try connection.read {
+                    try SyncStore.visiblePage($0, owner: owner, collection: SyncCollection.usageSummary, kinds: names,
+                        maximumPayloadBytes: SyncCollection.usageDayPayloadLimit, after: cursor, limit: limit)
+                }
+            }, consume: consume)
+        } else {
+            guard try await summaryPages([owner], kinds: kinds, consume: consume) else {
+                throw SyncProtocolError("usage_summary_scan_changed")
+            }
+        }
+        guard manifests.count == 1, let manifest = manifests.first else { return nil }
+        return .init(owner: owner, manifest: manifest,
+            days: days.sorted { SyncUsageSummary.less($0["id"]?.text ?? "", $1["id"]?.text ?? "") },
+            states: states.sorted { SyncUsageSummary.less($0["id"]?.text ?? "", $1["id"]?.text ?? "") })
     }
 
     package struct UsageSummaryControls: Sendable {
