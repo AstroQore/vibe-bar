@@ -24,7 +24,7 @@ extension SyncUsageSummary {
                             summaryDigest(days: days, states: states) == manifest.summaryDigest, "usage_summary_cache")
         }
 
-        var payload: SyncJSON {
+        package var payload: SyncJSON {
             .object(["owner": .string(owner), "manifest": manifest.payload, "days": .array(days), "states": .array(states)])
         }
     }
@@ -51,6 +51,13 @@ extension SyncViewer {
         let candidate: SyncUsageSummary.PublishedResult?
         let omittable: Set<String>
         let handoffs: [String: UsageSummaryInput.HandoffRecord]
+    }
+
+    /// Restores the adopted result from local storage before starting the
+    /// sync engine. The host decides when the statistics feature is enabled.
+    public func lastAcceptedUsageSummary() async throws -> SyncUsageSummary.PublishedResult? {
+        guard !(await engine.isDisabled()) else { return nil }
+        return try await engine.store.lastAcceptedUsageSummary()
     }
 
     /// An explicit, local read. The host can call this after it enables
@@ -127,13 +134,65 @@ extension SyncViewer {
         guard let roster = pin.latest else { return nil }
         let mark = try await engine.store.usageSummaryReadMark()
         guard mark.roster == (try roster.wire.encoded()) else { return nil }
-        let summaryOwners = try eligibleOwners(roster, collection: SyncCollection.usageSummary, heads: mark.summary)
-        let usageOwners = try eligibleOwners(roster, collection: SyncCollection.usage, heads: mark.usage)
+        guard let controls = try await usageSummaryControls(pin: pin, mark: mark, previous: previous) else { return nil }
+        let authority = controls.authority
+        let revisions = controls.revisions
+        let handoffs = controls.handoffs
+        let devices = roster.devices.values.compactMap { entry -> UsageSummaryInput.Device? in
+            guard entry.kind == .full || entry.isWriter else { return nil }
+            return .init(id: entry.id, kind: entry.kind == .full ? .full : .writer, revoked: !entry.active)
+        }
+        let input = UsageSummaryInput(now: 0, pricing: .init(revision: "", digest: ""), devices: devices,
+            subjects: revisions, handoffs: handoffs, validClaims: authority.validClaims,
+            reference: .init(states: previous?.states.compactMap { try? SyncUsageSummary.state($0) } ?? []),
+            unavailableSummaryOwners: controls.unavailableSummaryOwners)
+        let subjects = SyncUsageSummary.selectSubjects(input)
+        var candidate: SyncUsageSummary.PublishedResult?
+        if let owner = authority.current?.publisher {
+            var manifests: [SyncUsageSummary.Manifest] = []
+            var days: [SyncJSON] = []
+            var states: [SyncJSON] = []
+            guard try await summaryPages([owner], kinds: [.manifest, .day, .state], consume: { _, payload in
+                switch payload["kind"]?.text {
+                case SyncUsageSummary.Kind.manifest.rawValue:
+                    if let manifest = try? SyncUsageSummary.Manifest(payload) { manifests.append(manifest) }
+                case SyncUsageSummary.Kind.day.rawValue: days.append(payload)
+                case SyncUsageSummary.Kind.state.rawValue: states.append(payload)
+                default: break
+                }
+            }) else { return nil }
+            if manifests.count == 1, let manifest = manifests.first {
+                candidate = .init(owner: owner, manifest: manifest,
+                    days: days.sorted { SyncUsageSummary.less($0["id"]?.text ?? "", $1["id"]?.text ?? "") },
+                    states: states.sorted { SyncUsageSummary.less($0["id"]?.text ?? "", $1["id"]?.text ?? "") })
+            }
+        }
+        return SummaryScan(mark: mark, authority: authority, subjects: subjects, candidate: candidate, omittable: controls.omittable,
+                           handoffs: SyncUsageSummary.validHandoffs(input))
+    }
+
+    package struct UsageSummaryControls: Sendable {
+        package let authority: SyncUsageSummary.Authority
+        package let claims: [SyncUsageSummary.Claim]
+        package let checkpoints: [String: [SyncUsageSummary.Checkpoint]]
+        package let revisions: [UsageSummaryInput.SubjectRevision]
+        package let handoffs: [UsageSummaryInput.HandoffRecord]
+        package let unavailableSummaryOwners: Set<String>
+        package let unavailableUsageOwners: Set<String>
+        package let omittable: Set<String>
+        package let usageOwners: [String]
+    }
+
+    package func usageSummaryControls(pin: SyncRosterPin, mark: SyncStore.UsageSummaryReadMark,
+                                      previous: SyncUsageSummary.PublishedResult?) async throws -> UsageSummaryControls? {
+        guard let roster = pin.latest, try roster.wire.encoded() == mark.roster else { return nil }
+        let summaryOwners = try eligibleOwners(roster, collection: SyncCollection.usageSummary, heads: mark.summary, visible: mark.visibleSummary)
+        let usageOwners = try eligibleOwners(roster, collection: SyncCollection.usage, heads: mark.usage, visible: mark.visibleUsage)
         var omittable = usageOwners.unavailable
         let contributionKinds = ["usage_hour", SyncCostAuthority.kind, SyncCostAuthority.coverageKind,
                                  SyncTokenAuthority.kind, SyncTokenAuthority.coverageKind] + SyncUsageSummary.legacyKinds.sorted()
         for owner in usageOwners.readable where roster.devices[owner]?.active == false {
-            let head = try mark.usage[owner].map { try SyncHead(SyncJSON.parse($0)) }
+            let head = try mark.visibleUsage[owner].map { try SyncHead(SyncJSON.parse($0)) }
             // A revoked empty stream is exempt only once its last state was
             // verified (or the roster recorded no head at all).
             if head == nil {
@@ -187,40 +246,12 @@ extension SyncViewer {
         guard try await summaryPages(Array(authority.validClaims.keys), kinds: [.handoff], consume: { owner, payload in
             if let handoff = UsageSummaryInput.handoff(payload, owner: owner) { handoffs.append(handoff) }
         }) else { return nil }
-        let devices = roster.devices.values.compactMap { entry -> UsageSummaryInput.Device? in
-            guard entry.kind == .full || entry.isWriter else { return nil }
-            return .init(id: entry.id, kind: entry.kind == .full ? .full : .writer, revoked: !entry.active)
-        }
-        let input = UsageSummaryInput(now: 0, pricing: .init(revision: "", digest: ""), devices: devices,
-            subjects: revisions, handoffs: handoffs, validClaims: authority.validClaims,
-            reference: .init(states: previous?.states.compactMap { try? SyncUsageSummary.state($0) } ?? []),
-            unavailableSummaryOwners: summaryOwners.unavailable)
-        let subjects = SyncUsageSummary.selectSubjects(input)
-        var candidate: SyncUsageSummary.PublishedResult?
-        if let owner = authority.current?.publisher {
-            var manifests: [SyncUsageSummary.Manifest] = []
-            var days: [SyncJSON] = []
-            var states: [SyncJSON] = []
-            guard try await summaryPages([owner], kinds: [.manifest, .day, .state], consume: { _, payload in
-                switch payload["kind"]?.text {
-                case SyncUsageSummary.Kind.manifest.rawValue:
-                    if let manifest = try? SyncUsageSummary.Manifest(payload) { manifests.append(manifest) }
-                case SyncUsageSummary.Kind.day.rawValue: days.append(payload)
-                case SyncUsageSummary.Kind.state.rawValue: states.append(payload)
-                default: break
-                }
-            }) else { return nil }
-            if manifests.count == 1, let manifest = manifests.first {
-                candidate = .init(owner: owner, manifest: manifest,
-                    days: days.sorted { SyncUsageSummary.less($0["id"]?.text ?? "", $1["id"]?.text ?? "") },
-                    states: states.sorted { SyncUsageSummary.less($0["id"]?.text ?? "", $1["id"]?.text ?? "") })
-            }
-        }
-        return SummaryScan(mark: mark, authority: authority, subjects: subjects, candidate: candidate, omittable: omittable,
-                           handoffs: SyncUsageSummary.validHandoffs(input))
+        return .init(authority: authority, claims: claims, checkpoints: checkpoints, revisions: revisions,
+                     handoffs: handoffs, unavailableSummaryOwners: summaryOwners.unavailable,
+                     unavailableUsageOwners: usageOwners.unavailable, omittable: omittable, usageOwners: usageOwners.readable)
     }
 
-    private func eligibleOwners(_ roster: SyncRoster, collection: String, heads: [String: Data]) throws
+    private func eligibleOwners(_ roster: SyncRoster, collection: String, heads: [String: Data], visible: [String: Data]) throws
         -> (readable: [String], unavailable: Set<String>) {
         var readable: [String] = []
         var unavailable = Set<String>()
@@ -231,7 +262,7 @@ extension SyncViewer {
                 let head = try heads[owner.id].map { try SyncHead(SyncJSON.parse($0)) }
                 if SyncUsageSummary.unavailable(owner, collection: collection, verified: head) {
                     unavailable.insert(owner.id)
-                } else if head?.checkpoint == last {
+                } else if head?.checkpoint == last, heads[owner.id] == visible[owner.id] {
                     readable.append(owner.id)
                 }
             } else if collection == SyncCollection.usage {

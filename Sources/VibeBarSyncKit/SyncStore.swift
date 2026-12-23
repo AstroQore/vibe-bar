@@ -103,6 +103,10 @@ public actor SyncStore {
         try db.exec("""
             CREATE TABLE IF NOT EXISTS usage_summary_accepted (
               workspace TEXT PRIMARY KEY, body BLOB NOT NULL
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS usage_projector_runs (
+              workspace TEXT NOT NULL, device TEXT NOT NULL, claim TEXT NOT NULL, body BLOB NOT NULL,
+              PRIMARY KEY(workspace,device,claim)
             ) WITHOUT ROWID
             """)
         try db.exec("CREATE TABLE IF NOT EXISTS library_state (key TEXT PRIMARY KEY, bytes BLOB NOT NULL) WITHOUT ROWID")
@@ -275,6 +279,7 @@ public actor SyncStore {
                 DELETE FROM usage_published;
                 DELETE FROM usage_published_projects;
                 DELETE FROM usage_summary_accepted;
+                DELETE FROM usage_projector_runs;
                 DELETE FROM sync_range_times;
                 """)
             if !extras.leave.isEmpty { try db.exec(extras.leave) }
@@ -744,6 +749,14 @@ public actor SyncStore {
         return VisiblePage(payloads: payloads, next: next)
     }
 
+    package func lastAcceptedUsageSummary() throws -> SyncUsageSummary.PublishedResult? {
+        guard exists() else { return nil }
+        let db = try db()
+        guard let workspace = try Self.metadata(db, "configuration")?["workspace"]?.text,
+              try Self.metadata(db, "usage_summary_adopted")?.text == workspace else { return nil }
+        return try acceptedUsageSummary(workspace: workspace)
+    }
+
     package func acceptedUsageSummary(workspace: String) throws -> SyncUsageSummary.PublishedResult? {
         let db = try db()
         guard let bytes = try db.all("SELECT body FROM usage_summary_accepted WHERE workspace=?", [.text(workspace)])
@@ -768,9 +781,13 @@ public actor SyncStore {
     }
 
     package struct UsageSummaryReadMark: Equatable, Sendable {
-        let roster: Data?
-        let summary: [String: Data]
-        let usage: [String: Data]
+        package let roster: Data?
+        package let summary: [String: Data]
+        package let usage: [String: Data]
+        package let device: [String: Data]
+        package let visibleSummary: [String: Data]
+        package let visibleUsage: [String: Data]
+        package let visibleDevice: [String: Data]
     }
 
     package func usageSummaryReadMark() throws -> UsageSummaryReadMark {
@@ -785,7 +802,9 @@ public actor SyncStore {
         }
         return try UsageSummaryReadMark(
             roster: db.all("SELECT body FROM rosters ORDER BY version DESC LIMIT 1").first?.first?.bytes,
-            summary: heads(SyncCollection.usageSummary), usage: heads(SyncCollection.usage)
+            summary: heads(SyncCollection.usageSummary), usage: heads(SyncCollection.usage), device: heads("device"),
+            visibleSummary: visibleHeads(collection: SyncCollection.usageSummary),
+            visibleUsage: visibleHeads(collection: SyncCollection.usage), visibleDevice: visibleHeads(collection: "device")
         )
     }
 

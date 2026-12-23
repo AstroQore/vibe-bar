@@ -1,11 +1,18 @@
 import Foundation
 
 extension SyncUsageSummary {
-    public struct InputHead: Sendable, Equatable {
+    public struct InputHead: Sendable, Equatable, Codable {
         public let owner: String
         public let number: Int64
         public let hash: String
         public let observedThrough: Int64?
+
+        package init(owner: String, checkpoint: SyncCheckpoint) {
+            self.owner = owner
+            number = checkpoint.number
+            hash = checkpoint.hash
+            observedThrough = nil
+        }
 
         package init(_ value: SyncJSON, manifest: Bool) throws {
             let f = Fields(value)

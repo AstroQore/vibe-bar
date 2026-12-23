@@ -426,7 +426,7 @@ public struct UsageSummaryInput: Sendable {
 /// What a frozen record was computed from (§ 6 step 12, "Later changes are
 /// reported"). Kept by the projector beside the published result; no record
 /// of § 4 carries it.
-public struct UsageSummaryFingerprint: Sendable, Equatable {
+public struct UsageSummaryFingerprint: Sendable, Equatable, Codable {
     /// Full device → digest of its raw cost and token rows for the tool and day.
     public var full: [String: String]
     /// Legacy subject → (`lid` → fact hash) of its counted facts on the day.
