@@ -7,6 +7,19 @@ import Foundation
 /// input and output containers, the wire DTO decoders, the `SyncCrypto`
 /// digests and the per-model price functions with the calculator; its
 /// independence test forbids the calculator's names in this directory.
+///
+/// Where § 12.1 asks for a route that is not a restatement of the
+/// calculator's, it takes one:
+/// - handoffs: every writer's standing on a `via` is read from all of its
+///   records at once (set aside by a resolution, or the positions its live
+///   records take), and the `via` verdict is built from those standings;
+/// - history: one ordered rule table decides state and reason, and the
+///   coverage effects follow from the verdict;
+/// - freezing walks day labels, deciding each day's finality and withdrawn
+///   tools once, then the records of that day;
+/// - the regenerate reason compares contributor sets in both directions at
+///   once and asks, for every contributor that left, whether it departed.
+///
 /// Internal: tests reach it through `@testable import`, and production code
 /// has one entry point, the calculator.
 enum UsageReconciler {
@@ -79,6 +92,29 @@ private enum Civil {
 
 private func before(_ a: String, _ b: String) -> Bool { a.utf8.lexicographicallyPrecedes(b.utf8) }
 
+/// Addition and subtraction that saturate instead of trapping. Value inputs
+/// bypass the wire bounds; the calculator reports the overflow, and the
+/// reconciler only has to stay alive and exact below the bound.
+private func plus(_ a: Int64, _ b: Int64) -> Int64 {
+    let (value, overflow) = a.addingReportingOverflow(b)
+    return overflow ? (b < 0 ? .min : .max) : value
+}
+
+private func minus(_ a: Int64, _ b: Int64) -> Int64 {
+    let (value, overflow) = a.subtractingReportingOverflow(b)
+    return overflow ? (b > 0 ? .min : .max) : value
+}
+
+private func total<S: Sequence>(_ values: S) -> Int64 where S.Element == Int64 { values.reduce(0, plus) }
+
+/// A model's identity is its UTF-8 byte sequence, never Swift's canonical
+/// string equality.
+private typealias ModelKey = [UInt8]
+
+private func modelKey(_ name: String) -> ModelKey { Array(name.utf8) }
+
+private func modelName(_ key: ModelKey) -> String { String(decoding: key, as: UTF8.self) }
+
 // MARK: - One pass
 
 private final class Pass {
@@ -92,10 +128,12 @@ private final class Pass {
     init(_ input: In) {
         self.input = input
         if case let .custom(set) = input.scope { custom = set } else { custom = nil }
-        for device in input.devices { roster[device.id] = device }
+        for device in input.devices where roster[device.id] == nil { roster[device.id] = device }
     }
 
     func selected(_ subject: String) -> Bool { custom.map { $0.contains(subject) } ?? true }
+
+    func usable(_ owner: String) -> Bool { roster[owner]?.unavailable != true }
 
     // MARK: Subjects
 
@@ -118,9 +156,23 @@ private final class Pass {
     var feedPresent: Set<String> = []
     var feedMatched: Set<String> = []
 
+    /// Two stored rows for one importer and subject: the higher head is the
+    /// later verification; the rest only makes the choice order-free.
+    static func later(_ a: In.TrustedLegacySet, than b: In.TrustedLegacySet) -> Bool {
+        if a.head != b.head { return a.head > b.head }
+        if a.headHash != b.headHash { return before(b.headHash, a.headHash) }
+        if a.coverage.factsDigest != b.coverage.factsDigest { return before(b.coverage.factsDigest, a.coverage.factsDigest) }
+        return a.facts.count > b.facts.count
+    }
+
     func checkFeeds() {
-        for row in input.trusted { trustedRows[row.importer + "|" + row.subject] = row }
-        for feed in input.legacyFeeds {
+        for row in input.trusted {
+            let key = row.importer + "|" + row.subject
+            if let held = trustedRows[key], !Self.later(row, than: held) { continue }
+            trustedRows[key] = row
+        }
+        // A6: an unavailable importer's `usage` records do not exist.
+        for feed in input.legacyFeeds where usable(feed.importer) {
             guard let coverage = feed.coverage, coverage.subject == feed.subject, coverage.via == feed.via else {
                 continue
             }
@@ -223,78 +275,114 @@ private final class Pass {
             if at.origin == "writer" {
                 writerRevision[subject] = at
             } else {
+                // A parent nobody can read pauses sharing (§ 4.6), but only a
+                // revision a full Mac published can name one: anything else
+                // is not a subject revision at all.
                 let orphan = input.subjects.contains { rev in
-                    rev.subject == subject && rev.previous != nil
+                    rev.subject == subject && rev.previous != nil && roster[rev.owner]?.kind == .full
                         && !input.subjects.contains { $0.subject == subject && $0.digest == rev.previous }
                 }
                 legacies[subject] = Legacy(id: subject, revision: at, paused: orphan)
             }
         }
-        for feed in input.legacyFeeds where feed.coverage != nil && legacies[feed.subject] == nil {
+        for feed in input.legacyFeeds where feed.coverage != nil && legacies[feed.subject] == nil && usable(feed.importer) {
             guard feed.coverage?.subject == feed.subject, feed.coverage?.via == feed.via else { continue }
             legacies[feed.subject] = Legacy(id: feed.subject, revision: nil)
         }
     }
 
+    // MARK: History (§ 8.7), one ordered rule table
+
+    /// What the coverage evidence says about one subject.
+    struct Evidence {
+        var importer: String?
+        var present = false
+        var row: In.TrustedLegacySet?
+        var verified = false
+        var coverage: In.Coverage? { row?.coverage }
+    }
+
+    typealias HistoryRule = (Legacy, Evidence) -> (history: String, reason: String?)?
+
+    lazy var historyRules: [HistoryRule] = [
+        { s, _ in s.revision == nil ? ("unknown", "revision_missing") : nil },
+        { s, _ in s.paused ? ("withdrawn", "sharing_paused") : nil },
+        { s, _ in s.revision?.sharing == false ? ("withdrawn", nil) : nil },
+        { [unowned self] _, e in
+            e.importer.map { !self.usable($0) } == true ? ("unknown", "importer_unavailable") : nil
+        },
+        { _, e in e.present ? nil : ("unknown", e.row == nil ? "not_started" : "coverage_missing") },
+        { _, e in e.row == nil ? ("unknown", "coverage_missing") : nil },
+        { _, e in e.coverage?.state == "withdrawn" ? ("withdrawn", "sharing_paused") : nil },
+        { _, e in
+            e.verified && e.coverage?.state == "backfilling" && e.coverage?.firstT == nil
+                && e.coverage?.forwardedThrough == nil ? ("unknown", "not_started") : nil
+        },
+        { _, e in e.verified ? nil : ("check_failed", nil) },
+        { _, e in e.coverage?.state == "complete" ? ("complete", nil) : nil },
+        { _, e in
+            guard e.coverage?.state == "gap", let gaps = e.coverage?.gaps else { return nil }
+            if gaps.contains(where: { $0.reason == "v1_stuck" }) { return ("gap", "v1_stuck") }
+            return ("gap", gaps.contains(where: { $0.reason == "out_of_bounds" }) ? "out_of_bounds" : nil)
+        },
+        { [unowned self] _, e in
+            e.importer.flatMap { self.roster[$0]?.revoked } == true ? ("gap", "importer_revoked") : nil
+        },
+        { _, e in
+            let paused = e.coverage?.gaps.contains { $0.reason == "storage_limit" && $0.to == nil } == true
+            return ("importing", paused ? "storage_limit" : nil)
+        }
+    ]
+
     func historyStates() {
-        for id in legacies.keys {
+        for id in legacies.keys.sorted(by: before) {
             var s = legacies[id]!
-            defer { legacies[id] = s }
-            guard let rev = s.revision, let importer = rev.importer else {
-                s.history = "unknown"; s.reason = "revision_missing"; continue
+            var evidence = Evidence(importer: s.revision?.importer)
+            if let importer = evidence.importer {
+                let key = importer + "|" + id
+                evidence.present = feedPresent.contains(key)
+                evidence.row = trustedRows[key]
+                evidence.verified = feedMatched.contains(key)
             }
-            if !rev.sharing || s.paused {
-                s.history = "withdrawn"; s.reason = s.paused ? "sharing_paused" : nil; continue
+            guard let verdict = historyRules.lazy.compactMap({ $0(s, evidence) }).first else { continue }
+            s.history = verdict.history
+            s.reason = verdict.reason
+            // The coverage's effects follow from the verdict alone.
+            if verdict.history == "withdrawn" && evidence.coverage?.state == "withdrawn" && s.revision?.sharing == true {
+                s.paused = true
             }
-            if roster[importer]?.unavailable == true {
-                s.history = "unknown"; s.reason = "importer_unavailable"; continue
-            }
-            let key = importer + "|" + id
-            guard feedPresent.contains(key) else {
-                s.history = "unknown"; s.reason = trustedRows[key] == nil ? "not_started" : "coverage_missing"; continue
-            }
-            guard let row = trustedRows[key] else {
-                s.history = "unknown"; s.reason = "coverage_missing"; continue
-            }
-            let failed = !feedMatched.contains(key)
-            let cov = row.coverage
-            if cov.state == "withdrawn" {
-                s.paused = true; s.history = "withdrawn"; s.reason = "sharing_paused"; continue
-            }
-            if !failed && cov.state == "backfilling" && cov.firstT == nil && cov.forwardedThrough == nil {
-                s.history = "unknown"; s.reason = "not_started"; continue
-            }
-            s.facts = row.facts
-            s.forwarded = cov.forwardedThrough
-            s.earlier = cov.gaps.contains { $0.reason == "before_first_sequence" }
-            for gap in cov.gaps { if let from = gap.from { s.unknown.append((from, gap.to)) } }
-            let tail = cov.forwardedThrough ?? cov.firstT
-            if failed {
-                s.history = "check_failed"
-                s.unknown += cov.pending.map { ($0.from, $0.to) }
-                if let tail { s.unknown.append((tail, nil)) }
-                continue
-            }
-            if cov.state == "complete" {
-                s.history = "complete"
-            } else if cov.state == "gap" {
-                s.history = "gap"
-                s.reason = cov.gaps.contains { $0.reason == "v1_stuck" } ? "v1_stuck"
-                    : (cov.gaps.contains { $0.reason == "out_of_bounds" } ? "out_of_bounds" : nil)
-            } else {
-                if roster[importer]?.revoked == true {
-                    s.history = "gap"; s.reason = "importer_revoked"
-                } else {
-                    s.history = "importing"
-                    if cov.gaps.contains(where: { $0.reason == "storage_limit" && $0.to == nil }) { s.reason = "storage_limit" }
+            if ["check_failed", "complete", "gap", "importing"].contains(verdict.history), let row = evidence.row {
+                let cov = row.coverage
+                s.facts = row.facts
+                s.forwarded = cov.forwardedThrough
+                s.earlier = cov.gaps.contains { $0.reason == "before_first_sequence" }
+                s.unknown = cov.gaps.compactMap { gap in gap.from.map { ($0, gap.to) } }
+                let tail = cov.forwardedThrough ?? cov.firstT
+                let open = verdict.history == "check_failed" || verdict.history == "importing"
+                    || verdict.reason == "importer_revoked"
+                if verdict.history == "check_failed" || (open && cov.state == "catching_up") {
+                    s.unknown += cov.pending.map { ($0.from, $0.to) }
                 }
-                if cov.state == "catching_up" { s.unknown += cov.pending.map { ($0.from, $0.to) } }
-                if let tail { s.unknown.append((tail, nil)) }
+                if open, let tail { s.unknown.append((tail, nil)) }
             }
+            legacies[id] = s
         }
     }
 
-    // MARK: Handoffs
+    // MARK: Handoffs (§ 9.2, § 9.3), writer by writer
+
+    struct Via {
+        var contract: (writer: String, start: Int64, hour: Int64)?
+        var legacyBound: Int64?
+        var applied: [String] = []
+        var conflict = false
+        var conflictFrom: Int64?
+        var involved: Set<String> = []
+        var rejected: Set<String> = []
+    }
+
+    var viaStates: [String: Via] = [:]
+    var readable: Set<String> = []
 
     var handoffMemo: [String: Bool] = [:]
 
@@ -327,85 +415,77 @@ private final class Pass {
         return ok
     }
 
-    struct Via {
-        var contract: (writer: String, start: Int64, hour: Int64)?
-        var legacyBound: Int64?
-        var applied: [String] = []
-        var conflict = false
-        var conflictFrom: Int64?
-        var involved: Set<String> = []
-        var rejected: Set<String> = []
+    /// One writer's standing on one `via`, read from every record naming it.
+    struct Standing {
+        /// Records no valid resolution names.
+        var live: [In.HandoffRecord]
+        /// True when the writer has records and a resolution set every one
+        /// of them aside: § 9.2's effective reject for the other writers.
+        var setAside: Bool { live.isEmpty }
+        /// The distinct (binding, hour) positions its live records take.
+        var positions: Set<String> { Set(live.map { "\($0.binding)|\($0.hour)" }) }
+        var agreed: In.HandoffRecord? { positions.count == 1 ? live.first : nil }
+        var binds: Bool { agreed?.binding == "bind" }
+        var rejects: Bool { agreed?.binding == "reject" }
     }
 
-    var viaStates: [String: Via] = [:]
-
-    /// One writer's stated position on a `via`.
-    struct Opinion: Hashable {
-        var writer: String
-        var binding: String
-        var hour: Int64
-    }
-
-    /// What a set of records decides, or nil when it decides nothing: a
-    /// writer holding two positions, or two writers bound. Counted, not
-    /// grouped: as many distinct positions as distinct writers, at most one
-    /// of them a bind.
-    func verdict(_ records: [In.HandoffRecord]) -> (contract: (writer: String, start: Int64, hour: Int64)?,
-                                                     rejected: Set<String>)? {
-        let opinions = Set(records.map { Opinion(writer: $0.writer, binding: $0.binding, hour: $0.hour) })
-        guard opinions.count == Set(opinions.map(\.writer)).count else { return nil }
-        let binds = opinions.filter { $0.binding == "bind" }
-        guard binds.count <= 1 else { return nil }
-        var contract: (writer: String, start: Int64, hour: Int64)?
-        if let bind = binds.first {
-            // The start of the lowest-digest record that states this bind.
-            let stating = records.filter { $0.writer == bind.writer && $0.binding == "bind" }
-            if let first = stating.min(by: { before($0.digest, $1.digest) }) {
-                contract = (bind.writer, first.start, bind.hour)
-            }
+    /// Standings over a set of records: coherent when every writer takes
+    /// one position and at most one of them binds.
+    static func standings(_ records: [In.HandoffRecord], setAside: Set<String>) -> [String: Standing] {
+        var out: [String: Standing] = [:]
+        for record in records {
+            var standing = out[record.writer] ?? Standing(live: [])
+            if !setAside.contains(record.digest) { standing.live.append(record) }
+            out[record.writer] = standing
         }
-        return (contract, Set(opinions.filter { $0.binding == "reject" }.map(\.writer)))
+        return out
+    }
+
+    static func coherent(_ standings: [String: Standing]) -> Bool {
+        standings.values.allSatisfy { $0.positions.count <= 1 } && standings.values.filter(\.binds).count <= 1
+    }
+
+    static func contract(_ standings: [String: Standing]) -> (writer: String, start: Int64, hour: Int64)? {
+        guard let (writer, standing) = standings.first(where: { $0.value.binds }) else { return nil }
+        // The lowest-digest live record states the start.
+        let first = standing.live.filter { $0.binding == "bind" }.min { before($0.digest, $1.digest) }!
+        return (writer, first.start, first.hour)
     }
 
     func decide() {
         let records = input.handoffs.filter { $0.sequence == 1 && handoffValid($0) }
+        readable = Set(input.handoffs.filter(handoffValid).map(\.digest))
         let appliedBefore = Set(input.reference.states.flatMap(\.handoffs))
+        let setAside = Set(records.filter { $0.decision > 1 }.flatMap(\.resolves))
         for via in Set(records.map(\.via)) {
             let mine = records.filter { $0.via == via }
-            let tips = mine.filter { record in
-                !mine.contains { $0.decision > 1 && $0.resolves.contains(record.digest) }
-            }
+            let all = Self.standings(mine, setAside: setAside)
             var state = Via()
-            state.involved = Set(tips.map(\.writer))
-            // The applied set's own verdict first: it is what stands if the
-            // tips no longer agree with one another.
-            let survivors = tips.filter { appliedBefore.contains($0.digest) }
-            let standing = survivors.isEmpty ? nil : verdict(survivors)
-            if let agreed = verdict(tips) {
-                if let contract = agreed.contract {
-                    state.contract = contract
-                    state.legacyBound = contract.hour
-                }
-                state.rejected = agreed.rejected
-                // A writer whose every record was set aside by a resolution.
-                for record in mine where !tips.contains(where: { $0.writer == record.writer }) {
-                    state.rejected.insert(record.writer)
-                }
-                state.applied = tips.map(\.digest).sorted(by: before)
+            let cleared = Set(all.filter { $0.value.setAside }.keys)
+            if Self.coherent(all) {
+                state.contract = Self.contract(all)
+                state.legacyBound = state.contract?.hour
+                state.rejected = cleared.union(all.filter { $0.value.rejects }.keys)
+                state.applied = all.values.flatMap { $0.live.map(\.digest) }.sorted(by: before)
             } else {
+                let live = all.values.flatMap(\.live)
                 state.conflict = true
-                state.conflictFrom = tips.map(\.hour).min()
-                if let kept = standing {
-                    if let contract = kept.contract {
-                        state.contract = contract
-                        state.legacyBound = contract.hour
-                    }
-                    state.rejected = kept.rejected
+                state.conflictFrom = live.map(\.hour).min()
+                state.involved = Set(all.filter { !$0.value.live.isEmpty }.keys)
+                // § 9.3: what the reference applied, among the live records.
+                let survivors = live.filter { appliedBefore.contains($0.digest) }
+                let standing = Self.standings(survivors, setAside: [])
+                if !survivors.isEmpty && Self.coherent(standing) {
+                    state.contract = Self.contract(standing)
+                    state.legacyBound = state.contract?.hour
+                    state.rejected = cleared.union(standing.filter { $0.value.rejects }.keys)
                     state.applied = survivors.map(\.digest).sorted(by: before)
                 } else {
-                    state.legacyBound = tips.filter { $0.binding == "bind" }.map(\.hour).min()
+                    state.rejected = cleared
+                    state.legacyBound = live.filter { $0.binding == "bind" }.map(\.hour).min()
                 }
             }
+            if !state.conflict { state.involved = Set(all.filter { !$0.value.live.isEmpty }.keys) }
             viaStates[via] = state
         }
     }
@@ -428,29 +508,46 @@ private final class Pass {
         return zone
     }
 
+    func legacyOf(_ via: String, shared: Bool) -> Legacy? {
+        legacies.values.filter { $0.revision?.legacyProducer == via && (!shared || $0.on) }
+            .min { before($0.id, $1.id) }
+    }
+
+    /// The shared legacy subject whose reference state names `writer` with a
+    /// decision that is gone: `confirm_again` already, or an applied record
+    /// no longer readable (§ 9.2, lost decisions).
+    func lostDecision(_ writer: String) -> Legacy? {
+        let holding = input.reference.states.filter { state in
+            state.subject.hasPrefix("s-") && state.writers.contains(writer)
+                && (state.link == "confirm_again" || state.handoffs.contains { !readable.contains($0) })
+        }
+        return holding.compactMap { legacies[$0.subject] }.filter(\.on).min { before($0.id, $1.id) }
+    }
+
     func classify() {
         decide()
-        func legacyOf(_ via: String, shared: Bool) -> Legacy? {
-            legacies.values.filter { $0.revision?.legacyProducer == via && (!shared || $0.on) }
-                .min { before($0.id, $1.id) }
-        }
-        let decisionDigests = Set(input.handoffs.filter(handoffValid).map(\.digest))
-        for device in input.devices where device.kind == .writer && !device.unavailable {
+        let vias = viaStates.keys.sorted(by: before)
+        for device in input.devices where device.kind == .writer && usable(device.id) && writerPlans[device.id] == nil {
             let id = device.id
             let ownZone = writerRevision[id]?.timeZone ?? Self.zoneOK(device.timeZone) ?? "UTC"
             var plan = Writer(subject: id, zone: ownZone)
-            let contractVia = viaStates.keys.sorted(by: before).first { viaStates[$0]?.contract?.writer == id }
+            let bound = vias.first { viaStates[$0]?.contract?.writer == id }
+            // A conflict holds its participants only where someone shares the
+            // producer: a writer naming a producer nobody shares is never held
+            // (§ 9.2, first row of the table).
+            let contested = vias.first { via in
+                guard let state = viaStates[via], legacyOf(via, shared: true) != nil else { return false }
+                return state.conflict && state.involved.contains(id) && !state.rejected.contains(id)
+            }
+            let marker = device.marker.flatMap { In.isUUID($0.via) ? $0 : nil }
             if !device.deviceHeadVerified {
                 plan.held = true
-                if let via = contractVia, let contract = viaStates[via]?.contract {
+                if let via = bound, let contract = viaStates[via]?.contract {
                     // Bound already: the subject's days from `start` wait.
                     plan.via = via
                     plan.heldFrom = contract.start
                 }
-                writerPlans[id] = plan
-                continue
-            }
-            if let via = contractVia, let state = viaStates[via], let contract = state.contract {
+            } else if let via = bound, let state = viaStates[via], let contract = state.contract {
                 plan.link = "bound"
                 plan.from = contract.start
                 plan.via = via
@@ -461,38 +558,44 @@ private final class Pass {
                 } else if let zone = legacyOf(via, shared: false)?.revision?.timeZone {
                     plan.zone = zone
                 }
-                writerPlans[id] = plan
-                continue
-            }
-            guard let marker = device.marker, In.isUUID(marker.via) else {
-                writerPlans[id] = plan
-                continue
-            }
-            plan.via = marker.via
-            guard let shared = legacyOf(marker.via, shared: true) else {
-                plan.link = "own"
-                plan.from = marker.hour
-                writerPlans[id] = plan
-                continue
-            }
-            let state = viaStates[marker.via] ?? Via()
-            if state.rejected.contains(id) {
-                plan.link = "rejected"
-                plan.from = marker.hour
-                plan.handoffs = state.applied
-            } else {
+            } else if let via = contested, let state = viaStates[via] {
+                // A participant of a conflict is held by it, marker or not.
+                plan.link = "conflict"
                 plan.held = true
-                plan.heldFrom = marker.hour
-                if state.conflict {
-                    plan.link = "conflict"
-                    plan.heldFrom = state.conflictFrom ?? marker.hour
-                } else if let other = state.contract?.writer {
-                    plan.link = roster[other]?.revoked == true ? "needs_recovery" : "conflict"
-                } else if let old = input.reference.states.first(where: { $0.subject == shared.id }),
-                          old.writers.contains(id), old.handoffs.contains(where: { !decisionDigests.contains($0) }) {
-                    plan.link = "confirm_again"
+                plan.via = via
+                plan.heldFrom = state.conflictFrom
+            } else if let lost = lostDecision(id), let via = lost.revision?.legacyProducer,
+                      !(viaStates[via]?.rejected.contains(id) == true && marker?.via == via) {
+                plan.link = "confirm_again"
+                plan.held = true
+                plan.via = via
+                // Without a marker H is unknown: the earliest hour it could
+                // have counted is its first event.
+                plan.heldFrom = marker?.via == via ? marker?.hour
+                    : (input.writerEvents[id] ?? []).map(\.t).min()
+            } else if let marker {
+                plan.via = marker.via
+                if legacyOf(marker.via, shared: true) == nil {
+                    plan.link = "own"
+                    plan.from = marker.hour
                 } else {
-                    plan.link = "waiting"
+                    let state = viaStates[marker.via] ?? Via()
+                    if state.rejected.contains(id) {
+                        plan.link = "rejected"
+                        plan.from = marker.hour
+                        plan.handoffs = state.applied
+                    } else {
+                        plan.held = true
+                        plan.heldFrom = marker.hour
+                        if state.conflict {
+                            plan.link = "conflict"
+                            plan.heldFrom = state.conflictFrom ?? marker.hour
+                        } else if let other = state.contract?.writer {
+                            plan.link = roster[other]?.revoked == true ? "needs_recovery" : "conflict"
+                        } else {
+                            plan.link = "waiting"
+                        }
+                    }
                 }
             }
             writerPlans[id] = plan
@@ -510,16 +613,18 @@ private final class Pass {
     // MARK: Pricing
 
     static func tokensOf(_ f: In.LegacyFact) -> Int64 {
-        if let total = f.total { return total }
-        if f.tool == "antigravity" { return f.input + (f.output > 0 ? f.output : f.reasoning + f.toolTokens) + f.cacheRead + f.cacheWrite }
-        return f.input + f.output + f.cacheRead + f.cacheWrite + f.reasoning + f.toolTokens
+        if let whole = f.total { return whole }
+        if f.tool == "antigravity" {
+            return total([f.input, f.output > 0 ? f.output : plus(f.reasoning, f.toolTokens), f.cacheRead, f.cacheWrite])
+        }
+        return total([f.input, f.output, f.cacheRead, f.cacheWrite, f.reasoning, f.toolTokens])
     }
 
     static func price(_ f: In.LegacyFact) -> Int64? {
         guard f.total == nil, let model = f.m else { return nil }
         var usd: Double?
         if f.tool == "codex" {
-            usd = CostUsagePricing.codexCostUSD(model: model, inputTokens: Int(f.input + f.cacheRead),
+            usd = CostUsagePricing.codexCostUSD(model: model, inputTokens: Int(plus(f.input, f.cacheRead)),
                                                 cachedInputTokens: Int(f.cacheRead), outputTokens: Int(f.output),
                                                 serviceTier: f.tier)
         } else if f.tool == "claude" {
@@ -532,9 +637,9 @@ private final class Pass {
             usd = CostUsagePricing.antigravityCostUSD(model: model, inputTokens: Int(f.input),
                                                       cacheReadInputTokens: Int(f.cacheRead),
                                                       cacheCreationInputTokens: Int(f.cacheWrite),
-                                                      outputTokens: Int(f.output > 0 ? f.output : f.reasoning + f.toolTokens))
+                                                      outputTokens: Int(f.output > 0 ? f.output : plus(f.reasoning, f.toolTokens)))
         } else if f.tool == "grok" {
-            usd = CostUsagePricing.grokCostUSD(model: model, inputTokens: Int(f.input + f.cacheRead),
+            usd = CostUsagePricing.grokCostUSD(model: model, inputTokens: Int(plus(f.input, f.cacheRead)),
                                                cachedInputTokens: Int(f.cacheRead), outputTokens: Int(f.output))
         }
         return usd.flatMap(SyncCostAuthority.micros)
@@ -542,35 +647,38 @@ private final class Pass {
 
     static func price(_ e: In.Event) -> Int64? {
         if let cost = e.reportedCost { return cost }
+        // Saturating sums, so a value input past the wire bounds prices as
+        // unknown instead of trapping.
+        func add(_ values: Int...) -> Int { values.reduce(0) { let (v, o) = $0.addingReportingOverflow($1); return o ? .max : v } }
         let fresh = Int(e.freshInput), out = Int(e.output), read = Int(e.cacheRead), write = Int(e.cacheCreation)
         let fast = e.tier == "fast" || e.tier == "priority"
         var usd: Double?
         switch e.tool {
         case .codex:
-            usd = CostUsagePricing.codexCostUSD(model: e.model, inputTokens: fresh + read, cachedInputTokens: read,
+            usd = CostUsagePricing.codexCostUSD(model: e.model, inputTokens: add(fresh, read), cachedInputTokens: read,
                                                 outputTokens: out, serviceTier: e.tier)
         case .claude:
             usd = CostUsagePricing.claudeCostUSD(model: e.model, inputTokens: fresh, cacheReadInputTokens: read,
                                                  cacheCreationInputTokens: write, outputTokens: out, isFast: fast,
                                                  cacheCreation1hInputTokens: Int(clamping: e.cache1h))
         case .gemini:
-            usd = CostUsagePricing.geminiCostUSD(model: e.model, inputTokens: fresh + read, cacheReadInputTokens: read,
+            usd = CostUsagePricing.geminiCostUSD(model: e.model, inputTokens: add(fresh, read), cacheReadInputTokens: read,
                                                  outputTokens: out)
         case .grok:
-            usd = CostUsagePricing.grokCostUSD(model: e.model, inputTokens: fresh + read + write,
+            usd = CostUsagePricing.grokCostUSD(model: e.model, inputTokens: add(fresh, read, write),
                                                cachedInputTokens: read, outputTokens: out,
                                                aggregate: e.tier == "turn-aggregate")
         case .antigravity:
             usd = CostUsagePricing.antigravityCostUSD(model: e.model, inputTokens: fresh, cacheReadInputTokens: read,
                                                       cacheCreationInputTokens: write, outputTokens: out)
         case .muse:
-            usd = CostUsagePricing.museCostUSD(model: e.model, inputTokens: fresh + read, cachedInputTokens: read,
+            usd = CostUsagePricing.museCostUSD(model: e.model, inputTokens: add(fresh, read), cachedInputTokens: read,
                                                outputTokens: out)
         case .mistralVibe:
-            usd = CostUsagePricing.mistralCostUSD(model: e.model, inputTokens: fresh + read, cachedInputTokens: read,
+            usd = CostUsagePricing.mistralCostUSD(model: e.model, inputTokens: add(fresh, read), cachedInputTokens: read,
                                                   outputTokens: out)
         case .devin:
-            usd = CostUsagePricing.devinCostUSD(model: e.model, inputTokens: fresh, cacheTokens: read + write,
+            usd = CostUsagePricing.devinCostUSD(model: e.model, inputTokens: fresh, cacheTokens: add(read, write),
                                                 cacheCreationTokens: write, outputTokens: out)
         case .noQuotaHarness:
             usd = CostUsagePricing.noQuotaHarnessCostUSD(model: e.model, inputTokens: fresh, cacheReadTokens: read,
@@ -580,6 +688,7 @@ private final class Pass {
         }
         return usd.flatMap { value in Int64(exactly: (value * 1_000_000).rounded()) }
     }
+
 
     // MARK: Requests
 
@@ -608,12 +717,17 @@ private final class Pass {
         a.e.owner == b.e.owner && a.e.recordKey == b.e.recordKey && a.e.position == b.e.position && a.e.wireID == b.e.wireID
     }
 
+    /// § 6 step 5: a full copy is a candidate on an axis only when its own
+    /// requests are in that baseline. A `gx-*` dashboard row is not the
+    /// device's own requests, so it never puts a copy in the cost baseline.
     func inBaseline(_ r: Req, ledger: Bool) -> Bool {
         guard !r.bad, r.e.nativeID != nil else { return false }
         guard r.full else { return true }
         guard let data = input.full[r.e.owner] else { return false }
         if ledger { return data.tokenCoverage && data.tokenDays.contains { $0.tool == r.e.tool && $0.day == r.day } }
-        return data.costCoverage && data.costDays.contains { $0.tool == r.e.tool && $0.day == r.day }
+        return data.costCoverage && data.costDays.contains {
+            $0.tool == r.e.tool && $0.day == r.day && !$0.account.hasPrefix("gx-")
+        }
     }
 
     /// The best candidate for this request's id on one axis, by checking
@@ -633,7 +747,7 @@ private final class Pass {
         return Self.same(best, r)
     }
 
-    struct Deduction { var tokens: Int64 = 0; var micros: Int64 = 0; var byModel: [String: (Int64, Int64)] = [:] }
+    struct Deduction { var tokens: Int64 = 0; var micros: Int64 = 0; var byModel: [ModelKey: (Int64, Int64)] = [:] }
 
     func deductions(_ all: [Req], ledger: Bool) -> [String: Deduction] {
         var out: [String: Deduction] = [:]
@@ -648,10 +762,10 @@ private final class Pass {
             guard firstOnDevice else { continue }
             let key = r.e.owner + "|" + r.e.tool.rawValue + "|" + r.day
             var d = out[key] ?? Deduction()
-            d.tokens += r.amount
-            d.micros += r.cost ?? 0
-            let m = d.byModel[r.e.model] ?? (0, 0)
-            d.byModel[r.e.model] = (m.0 + r.amount, m.1 + (r.cost ?? 0))
+            d.tokens = plus(d.tokens, r.amount)
+            d.micros = plus(d.micros, r.cost ?? 0)
+            let m = d.byModel[modelKey(r.e.model)] ?? (0, 0)
+            d.byModel[modelKey(r.e.model)] = (plus(m.0, r.amount), plus(m.1, r.cost ?? 0))
             out[key] = d
         }
         return out
@@ -670,14 +784,14 @@ private final class Pass {
         var capped: Bool
     }
 
-    static func shrink(_ models: [Row], _ lost: [String: (Int64, Int64)], _ tokens: Int64, _ micros: Int64) -> [Row] {
+    static func shrink(_ models: [Row], _ lost: [ModelKey: (Int64, Int64)], _ tokens: Int64, _ micros: Int64) -> [Row] {
         var leftT = tokens, leftM = micros
         var out: [Row] = []
         for row in models {
-            let t = min(leftT, max(0, row.tokens - (lost[row.name]?.0 ?? 0)))
-            let m = min(leftM, max(0, row.micros - (lost[row.name]?.1 ?? 0)))
-            leftT -= t
-            leftM -= m
+            let t = min(leftT, max(0, minus(row.tokens, lost[modelKey(row.name)]?.0 ?? 0)))
+            let m = min(leftM, max(0, minus(row.micros, lost[modelKey(row.name)]?.1 ?? 0)))
+            leftT = minus(leftT, t)
+            leftM = minus(leftM, m)
             out.append(Row(name: row.name, tokens: t, micros: m))
         }
         return out
@@ -700,7 +814,8 @@ private final class Pass {
                         pairs += 1
                         bTokens.insert(y.tokens)
                         minB = min(minB, y.micros)
-                        if !(x.tokens == 2 * y.tokens && abs(x.micros - 2 * y.micros) <= 2) { ok = false }
+                        let gap = minus(x.micros, plus(y.micros, y.micros))
+                        if !(x.tokens == plus(y.tokens, y.tokens) && gap >= -2 && gap <= 2) { ok = false }
                     }
                 }
                 if pairs >= 7 && bTokens.count >= 3 && minB > 0 && pairs == mineA.count && pairs == mineB.count && ok {
@@ -730,7 +845,9 @@ private final class Pass {
             var accounts: Set<String> = []
             for other in cursor where other.day == line.day && !other.account.isEmpty { accounts.insert(other.account) }
             for account in accounts {
-                if let f = firstFor(line.day, account) { namedM += f.micros; namedT += f.tokens; anyNamed = true }
+                if let f = firstFor(line.day, account) {
+                    namedM = plus(namedM, f.micros); namedT = plus(namedT, f.tokens); anyNamed = true
+                }
             }
             let bigger: (Line) -> Bool = { $0.micros > namedM || ($0.micros == namedM && $0.tokens > namedT) }
             if first.account.isEmpty {
@@ -757,9 +874,9 @@ private final class Pass {
         }
         if cloud.isEmpty { return native }
         let tools = Set(cloud.map(\.tool))
-        func total(_ device: String, _ day: String, _ tool: ToolType) -> Int64? {
+        func sumOf(_ device: String, _ day: String, _ tool: ToolType) -> Int64? {
             let lines = native.filter { $0.device == device && $0.day == day && $0.tool == tool }
-            return lines.isEmpty ? nil : lines.reduce(0) { $0 + $1.tokens }
+            return lines.isEmpty ? nil : total(lines.map(\.tokens))
         }
         var counted: [String: Int64] = [:]
         var places: Set<String> = []
@@ -767,14 +884,14 @@ private final class Pass {
         for place in places {
             let p = place.split(separator: "|").map(String.init)
             let tool = ToolType(rawValue: p[2])!
-            let all = total(p[0], p[1], tool) ?? 0
-            counted[p[1] + "|" + p[2], default: 0] += all
+            let all = sumOf(p[0], p[1], tool) ?? 0
+            counted[p[1] + "|" + p[2]] = plus(counted[p[1] + "|" + p[2]] ?? 0, all)
             var moves: [(String, Int64)] = []
             if tool == .grok {
                 var byDay: [String: Int64] = [:]
                 for r in requests where r.full && r.e.owner == p[0] && r.e.tool == .grok && r.day == p[1] && !r.bad {
                     let utc = Civil.utc(r.e.t)
-                    if utc != p[1] { byDay[utc, default: 0] += r.amount }
+                    if utc != p[1] { byDay[utc] = plus(byDay[utc] ?? 0, r.amount) }
                 }
                 moves = byDay.map { ($0.key, $0.value) }
             }
@@ -784,33 +901,32 @@ private final class Pass {
                     if row.nextUTC > 0 { moves.append((Civil.text(n + 1), row.nextUTC)) }
                 }
                 var merged: [String: Int64] = [:]
-                for (day, amount) in moves { merged[day, default: 0] += amount }
+                for (day, amount) in moves { merged[day] = plus(merged[day] ?? 0, amount) }
                 moves = merged.map { ($0.key, $0.value) }
             }
             moves.sort { before($0.0, $1.0) }
             var prior: Int64 = 0
             for (utc, amount) in moves {
-                let moved = min(max(0, all - prior), amount)
-                prior += amount
-                counted[p[1] + "|" + p[2], default: 0] -= moved
-                counted[utc + "|" + p[2], default: 0] += moved
+                let moved = min(max(0, minus(all, prior)), amount)
+                prior = plus(prior, amount)
+                counted[p[1] + "|" + p[2]] = minus(counted[p[1] + "|" + p[2]] ?? 0, moved)
+                counted[utc + "|" + p[2]] = plus(counted[utc + "|" + p[2]] ?? 0, moved)
             }
         }
-        for (key, value) in extra { counted[key, default: 0] += value }
+        for (key, value) in extra { counted[key] = plus(counted[key] ?? 0, value) }
         var out = native
+        func weight(_ l: Line) -> Int { l.account.hasSuffix("-Grok-Build") ? 0 : (l.account.hasSuffix("-Cursor") ? 1 : 2) }
         for line in cloud.sorted(by: { a, b in
             if a.day != b.day { return before(a.day, b.day) }
             if a.tool != b.tool { return before(a.tool.rawValue, b.tool.rawValue) }
-            func weight(_ l: Line) -> Int { l.account.hasSuffix("-Grok-Build") ? 0 : (l.account.hasSuffix("-Cursor") ? 1 : 2) }
             if weight(a) != weight(b) { return weight(a) < weight(b) }
             return before(a.account, b.account)
         }) {
-            let earlier = cloud.filter { other in
+            let earlier = total(cloud.filter { other in
                 guard other.day == line.day && other.tool == line.tool && other.account != line.account else { return false }
-                func weight(_ l: Line) -> Int { l.account.hasSuffix("-Grok-Build") ? 0 : (l.account.hasSuffix("-Cursor") ? 1 : 2) }
                 return weight(other) < weight(line) || (weight(other) == weight(line) && before(other.account, line.account))
-            }.reduce(Int64(0)) { $0 + $1.tokens }
-            let left = max(0, line.tokens - max(0, (counted[line.day + "|" + line.tool.rawValue] ?? 0) - earlier))
+            }.map(\.tokens))
+            let left = max(0, minus(line.tokens, max(0, minus(counted[line.day + "|" + line.tool.rawValue] ?? 0, earlier))))
             if left > 0 {
                 var extraLine = line
                 extraLine.tokens = left
@@ -826,13 +942,18 @@ private final class Pass {
 
     struct Sum {
         var micros: Int64 = 0, tokens: Int64 = 0, ledger: Int64 = 0, noLedger = false, unpriced: Int64 = 0
-        var models: [String: (Int64, Int64)] = [:]
+        var models: [ModelKey: (Int64, Int64)] = [:]
         var capped = false, partial = false
         var sources: Set<String> = []
         var fullDigests: [String: String] = [:]
         var lids: [String: [String: String]] = [:]
         var writers: Set<String> = []
         var handoffs: Set<String> = []
+
+        mutating func model(_ name: String, _ tokens: Int64, _ micros: Int64) {
+            let old = models[modelKey(name)] ?? (0, 0)
+            models[modelKey(name)] = (plus(old.0, tokens), plus(old.1, micros))
+        }
     }
 
     var sums: [String: Sum] = [:]
@@ -859,6 +980,9 @@ private final class Pass {
     }
 
     var countedFacts: [(subject: String, fact: In.LegacyFact, tool: ToolType, day: String)] = []
+    /// Legacy subject → "tool|day" on which it has usage of its own in this
+    /// result: counted facts and its bound writer's counted events.
+    var ownUsage: [String: Set<String>] = [:]
 
     func factTool(_ name: String) -> ToolType? {
         ["codex": ToolType.codex, "claude": .claude, "antigravity": .antigravity, "grok": .grok][name]
@@ -882,11 +1006,11 @@ private final class Pass {
         var s = sums[key] ?? Sum()
         let n = Self.tokensOf(entry.fact)
         let cost = Self.price(entry.fact)
-        s.tokens += n
-        s.ledger += n
-        s.micros += cost ?? 0
-        if cost == nil { s.unpriced += n }
-        if let m = entry.fact.m { let old = s.models[m] ?? (0, 0); s.models[m] = (old.0 + n, old.1 + (cost ?? 0)) }
+        s.tokens = plus(s.tokens, n)
+        s.ledger = plus(s.ledger, n)
+        s.micros = plus(s.micros, cost ?? 0)
+        if cost == nil { s.unpriced = plus(s.unpriced, n) }
+        if let m = entry.fact.m { s.model(m, n, cost ?? 0) }
         s.sources.insert("legacy_hour")
         s.lids[entry.subject, default: [:]][entry.fact.lid] = entry.fact.hash
         if let via = legacies[entry.subject]?.revision?.legacyProducer {
@@ -898,13 +1022,12 @@ private final class Pass {
     func addWriter(_ key: String, _ r: Req, cost: Bool, ledger: Bool) {
         var s = sums[key] ?? Sum()
         if cost {
-            s.tokens += r.amount
-            s.micros += r.cost ?? 0
-            if r.cost == nil { s.unpriced += r.amount }
-            let old = s.models[r.e.model] ?? (0, 0)
-            s.models[r.e.model] = (old.0 + r.amount, old.1 + (r.cost ?? 0))
+            s.tokens = plus(s.tokens, r.amount)
+            s.micros = plus(s.micros, r.cost ?? 0)
+            if r.cost == nil { s.unpriced = plus(s.unpriced, r.amount) }
+            s.model(r.e.model, r.amount, r.cost ?? 0)
         }
-        if ledger { s.ledger += r.amount }
+        if ledger { s.ledger = plus(s.ledger, r.amount) }
         s.sources.insert("writer_hour")
         s.writers.insert(r.e.owner + "@" + r.subject)
         s.handoffs.formUnion(writerPlans[r.e.owner]?.handoffs ?? [])
@@ -914,11 +1037,11 @@ private final class Pass {
     func addLine(_ key: String, _ line: Line, ledger: Bool) {
         var s = sums[key] ?? Sum()
         if ledger {
-            s.ledger += line.tokens
+            s.ledger = plus(s.ledger, line.tokens)
         } else {
-            s.tokens += line.tokens
-            s.micros += line.micros
-            for m in line.models { let old = s.models[m.name] ?? (0, 0); s.models[m.name] = (old.0 + m.tokens, old.1 + m.micros) }
+            s.tokens = plus(s.tokens, line.tokens)
+            s.micros = plus(s.micros, line.micros)
+            for m in line.models { s.model(m.name, m.tokens, m.micros) }
             if line.capped { s.capped = true }
         }
         s.sources.insert("full_snapshot")
@@ -949,14 +1072,16 @@ private final class Pass {
         }
     }
 
+    func amount(_ e: In.Event) -> Int64 { total([e.freshInput, e.output, e.cacheRead, e.cacheCreation]) }
+
     func buildRecords() {
         let fulls = input.devices.filter { $0.kind == .full && !$0.unavailable }.map(\.id)
         var reqs: [Req] = []
         for device in fulls {
             for var e in input.full[device]?.events ?? [] where e.via == nil && e.tool.supportsTokenCost {
                 e.owner = device
-                reqs.append(Req(e: e, full: true, subject: device, day: e.sourceDay ?? "",
-                                amount: e.freshInput + e.output + e.cacheRead + e.cacheCreation, cost: e.basisCost ?? 0))
+                reqs.append(Req(e: e, full: true, subject: device, day: e.sourceDay ?? "", amount: amount(e),
+                                cost: e.basisCost ?? 0))
             }
         }
         for (id, plan) in writerPlans where !plan.held {
@@ -964,8 +1089,12 @@ private final class Pass {
                 if let from = plan.from, e.t < from { continue }
                 e.owner = id
                 reqs.append(Req(e: e, full: false, subject: plan.subject, day: Civil.local(e.t, plan.zone),
-                                amount: e.freshInput + e.output + e.cacheRead + e.cacheCreation, cost: Self.price(e)))
+                                amount: amount(e), cost: Self.price(e)))
             }
+        }
+        for entry in countedFacts { ownUsage[entry.subject, default: []].insert(entry.tool.rawValue + "|" + entry.day) }
+        for r in reqs where !r.full && !r.bad && legacies[r.subject] != nil {
+            ownUsage[r.subject, default: []].insert(r.e.tool.rawValue + "|" + r.day)
         }
         let scoped = reqs.filter { selected($0.subject) }
         let scopedFulls = fulls.filter(selected)
@@ -977,8 +1106,8 @@ private final class Pass {
             for line in rawLines(device) {
                 var adjusted = line
                 if !line.account.hasPrefix("gx-"), let d = costCut[device + "|" + line.tool.rawValue + "|" + line.day] {
-                    adjusted.tokens = max(0, line.tokens - d.tokens)
-                    adjusted.micros = max(0, line.micros - d.micros)
+                    adjusted.tokens = max(0, minus(line.tokens, d.tokens))
+                    adjusted.micros = max(0, minus(line.micros, d.micros))
                     adjusted.models = Self.shrink(line.models, d.byModel, adjusted.tokens, adjusted.micros)
                 } else {
                     adjusted.models = Self.shrink(line.models, [:], line.tokens, line.micros)
@@ -988,7 +1117,7 @@ private final class Pass {
             for line in rawLedger(device) {
                 var adjusted = line
                 if let d = ledgerCut[device + "|" + line.tool.rawValue + "|" + line.day] {
-                    adjusted.tokens = max(0, line.tokens - d.tokens)
+                    adjusted.tokens = max(0, minus(line.tokens, d.tokens))
                 }
                 ledgerLines.append(adjusted)
             }
@@ -997,13 +1126,13 @@ private final class Pass {
         var ledgerExtra: [String: Int64] = [:]
         for r in scoped where !r.full && r.e.tool == .grok {
             let key = Civil.utc(r.e.t) + "|grok"
-            if counts(r, among: scoped, ledger: false) { costExtra[key, default: 0] += r.amount }
-            if counts(r, among: scoped, ledger: true) { ledgerExtra[key, default: 0] += r.amount }
+            if counts(r, among: scoped, ledger: false) { costExtra[key] = plus(costExtra[key] ?? 0, r.amount) }
+            if counts(r, among: scoped, ledger: true) { ledgerExtra[key] = plus(ledgerExtra[key] ?? 0, r.amount) }
         }
         for entry in countedFacts where entry.tool == .grok && selected(entry.subject) {
             let key = Civil.utc(entry.fact.t) + "|grok"
-            costExtra[key, default: 0] += Self.tokensOf(entry.fact)
-            ledgerExtra[key, default: 0] += Self.tokensOf(entry.fact)
+            costExtra[key] = plus(costExtra[key] ?? 0, Self.tokensOf(entry.fact))
+            ledgerExtra[key] = plus(ledgerExtra[key] ?? 0, Self.tokensOf(entry.fact))
         }
         let costCounted = scoped.filter { $0.full && counts($0, among: scoped, ledger: false) }
         let ledgerCounted = scoped.filter { $0.full && counts($0, among: scoped, ledger: true) }
@@ -1013,11 +1142,11 @@ private final class Pass {
         for line in accounts(costLines, pick: true, native: ledgerLines, requests: ledgerCounted, extra: ledgerExtra) {
             addLine(recordKey(nil, line.tool, line.day), line, ledger: true)
         }
+        // § 4.5: any cost row, a dashboard row included, nulls the ledger of a
+        // device with cost coverage and no token coverage.
         for device in scopedFulls {
             guard let data = input.full[device], data.costCoverage, !data.tokenCoverage else { continue }
-            for row in data.costDays where !row.account.hasPrefix("gx-") {
-                sums[recordKey(nil, row.tool, row.day), default: Sum()].noLedger = true
-            }
+            for row in data.costDays { sums[recordKey(nil, row.tool, row.day), default: Sum()].noLedger = true }
         }
         for r in scoped where !r.full && !r.bad {
             let c = counts(r, among: scoped, ledger: false)
@@ -1049,23 +1178,23 @@ private final class Pass {
                     }
                     var namedT: Int64 = 0, namedM: Int64 = 0, rest: Int64 = 0
                     for (account, line) in best {
-                        if account.hasPrefix("gx-") { rest += line.tokens } else if !account.isEmpty {
-                            namedT += line.tokens; namedM += line.micros
+                        if account.hasPrefix("gx-") { rest = plus(rest, line.tokens) } else if !account.isEmpty {
+                            namedT = plus(namedT, line.tokens); namedM = plus(namedM, line.micros)
                         }
                     }
-                    var t = namedT + rest, m = namedM
+                    var t = plus(namedT, rest), m = namedM
                     if let u = best[""], u.micros > namedM || (u.micros == namedM && u.tokens > namedT) {
-                        t = u.tokens + rest; m = u.micros
+                        t = plus(u.tokens, rest); m = u.micros
                     }
                     let key = recordKey(device, .cursor, day)
                     var s = sums[key] ?? Sum()
-                    s.tokens += t; s.micros += m; s.sources.insert("full_snapshot")
+                    s.tokens = plus(s.tokens, t); s.micros = plus(s.micros, m); s.sources.insert("full_snapshot")
                     sums[key] = s
                 }
                 for line in lines where line.tool != .cursor {
                     var s = sums[recordKey(device, line.tool, line.day)] ?? Sum()
-                    s.tokens += line.tokens; s.micros += line.micros
-                    for mrow in line.models { let o = s.models[mrow.name] ?? (0, 0); s.models[mrow.name] = (o.0 + mrow.tokens, o.1 + mrow.micros) }
+                    s.tokens = plus(s.tokens, line.tokens); s.micros = plus(s.micros, line.micros)
+                    for mrow in line.models { s.model(mrow.name, mrow.tokens, mrow.micros) }
                     if line.capped { s.capped = true }
                     s.sources.insert("full_snapshot")
                     sums[recordKey(device, line.tool, line.day)] = s
@@ -1073,14 +1202,12 @@ private final class Pass {
                 if data.tokenCoverage {
                     for line in accounts(raw, pick: false, native: rawLedger(device), requests: own, extra: [:]) {
                         var s = sums[recordKey(device, line.tool, line.day)] ?? Sum()
-                        s.ledger += line.tokens
+                        s.ledger = plus(s.ledger, line.tokens)
                         s.sources.insert("full_snapshot")
                         sums[recordKey(device, line.tool, line.day)] = s
                     }
                 } else if data.costCoverage {
-                    for row in data.costDays where !row.account.hasPrefix("gx-") {
-                        sums[recordKey(device, row.tool, row.day), default: Sum()].noLedger = true
-                    }
+                    for row in data.costDays { sums[recordKey(device, row.tool, row.day), default: Sum()].noLedger = true }
                 }
                 for key in sums.keys where key.hasPrefix("day/d/\(device)/") {
                     let parts = key.split(separator: "/").map(String.init)
@@ -1100,16 +1227,12 @@ private final class Pass {
             }
         }
 
+        // Q1: an unknown day is marked only for a tool on which the subject
+        // itself has usage that day; nothing is written for other days.
         for (id, s) in legacies where selected(id) {
-            let marked = marks(s).all
-            guard !marked.isEmpty else { continue }
-            var tools: Set<ToolType> = []
-            for f in s.facts { if let t = factTool(f.tool) { tools.insert(t) } }
-            for (writer, plan) in writerPlans where plan.via != nil && plan.via == s.revision?.legacyProducer {
-                for e in input.writerEvents[writer] ?? [] where e.tool.supportsTokenCost { tools.insert(e.tool) }
-            }
-            for day in marked {
-                for tool in tools {
+            let usage = ownUsage[id] ?? []
+            for day in marks(s).all {
+                for tool in ToolType.allCases where usage.contains(tool.rawValue + "|" + day) {
                     sums[recordKey(nil, tool, day), default: Sum()].partial = true
                     if custom == nil { sums[recordKey(id, tool, day), default: Sum()].partial = true }
                 }
@@ -1137,11 +1260,14 @@ private final class Pass {
         let parts = key.split(separator: "/").map(String.init)
         guard parts.count == 5, let tool = ToolType(rawValue: parts[3]) else { return nil }
         let subject: String? = parts[1] == "g" ? nil : parts[2]
-        var rows = s.models.map { Row(name: $0.key, tokens: $0.value.0, micros: $0.value.1) }
+        var rows = s.models.map { (key: $0.key, row: Row(name: modelName($0.key), tokens: $0.value.0, micros: $0.value.1)) }
         rows.sort { a, b in
-            a.micros != b.micros ? a.micros > b.micros : (a.tokens != b.tokens ? a.tokens > b.tokens : before(a.name, b.name))
+            a.row.micros != b.row.micros ? a.row.micros > b.row.micros
+                : (a.row.tokens != b.row.tokens ? a.row.tokens > b.row.tokens : a.key.lexicographicallyPrecedes(b.key))
         }
-        let kept = rows.prefix(20).map { Row(name: $0.name, tokens: min($0.tokens, s.tokens), micros: min($0.micros, s.micros)) }
+        let kept = rows.prefix(20).map {
+            Row(name: $0.row.name, tokens: min($0.row.tokens, s.tokens), micros: min($0.row.micros, s.micros))
+        }
         return UsageSummaryDay(scope: subject == nil ? "group" : "device", subject: subject, tool: tool, day: parts[4],
                                micros: s.micros, tokens: s.tokens, ledgerTokens: s.noLedger ? nil : s.ledger,
                                unpricedTokens: s.unpriced, models: Array(kept), modelsTruncated: rows.count > 20 || s.capped,
@@ -1153,7 +1279,7 @@ private final class Pass {
                                 handoffs: s.handoffs.sorted(by: before))
     }
 
-    // MARK: Final days
+    // MARK: Final days, walked day label by day label
 
     struct Finals {
         var days: [UsageSummaryDay] = []
@@ -1186,15 +1312,25 @@ private final class Pass {
         return Self.snapshotName(ordered) == name ? ordered : nil
     }
 
+    static func earliest(_ day: String) -> Int64? { Civil.parse(day).map { $0 * 86_400 - 50_400 } }
+
+    static func isFinal(_ day: String, at r: Int64) -> Bool { earliest(day).map { r >= $0 - 172_800 } ?? false }
+
+    static func unavailable(_ record: UsageSummaryDay) -> UsageSummaryDay {
+        var day = record
+        day.final = "unavailable"; day.finalReason = "withdrawn"
+        day.micros = 0; day.tokens = 0; day.ledgerTokens = 0; day.unpricedTokens = 0
+        day.models = []; day.modelsTruncated = false; day.partial = true
+        return day
+    }
+
     func finalDays(_ fresh: [String: UsageSummaryDay]) -> Finals {
         let now = input.now
         let r = now - (now % 3600) - 34_560_000
-        func earliest(_ day: String) -> Int64? { Civil.parse(day).map { $0 * 86_400 - 50_400 } }
-        func isFinal(_ day: String, _ at: Int64) -> Bool { earliest(day).map { at >= $0 - 172_800 } ?? false }
         var finals = Finals()
         if custom != nil {
-            finals.days = fresh.values.filter { !isFinal($0.day, r) }
-            finals.expired = Set(fresh.values.filter { isFinal($0.day, r) }.map(\.day)).sorted(by: before)
+            finals.days = fresh.values.filter { !Self.isFinal($0.day, at: r) }
+            finals.expired = Set(fresh.values.filter { Self.isFinal($0.day, at: r) }.map(\.day)).sorted(by: before)
             return finals
         }
         var cut = input.reference.unrecoverableThrough
@@ -1202,83 +1338,68 @@ private final class Pass {
             let r0 = term.startedAt - (term.startedAt % 3600) - 34_560_000
             // The last day label already final when the term began.
             var n = Civil.floorDiv(r0, 86_400) + 5
-            while let e = earliest(Civil.text(n)), r0 < e - 172_800 { n -= 1 }
+            while !Self.isFinal(Civil.text(n), at: r0) { n -= 1 }
             let last = Civil.text(n)
             if cut == nil || before(cut!, last) { cut = last }
         }
         finals.cut = cut
         let members = scopeMembers()
         let here = Self.snapshotName(members)
-        let old = Dictionary(input.reference.days.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         var gone: Set<String> = []
         for (_, s) in legacies where s.revision != nil && !s.on { gone.insert(s.id) }
         let waiting = Set(writerPlans.filter { $0.value.link == "waiting" }.map(\.key))
-        for id in Set(fresh.keys).union(old.keys) {
-            guard let any = fresh[id] ?? old[id] else { continue }
-            if let cut, !before(cut, any.day) { continue }
-            if !isFinal(any.day, r) {
-                if let f = fresh[id] { finals.days.append(f) }
+
+        // Every record of the result and of the reference, by day label.
+        var labels: [String: (fresh: [String: UsageSummaryDay], old: [String: UsageSummaryDay])] = [:]
+        for day in fresh.values { labels[day.day, default: ([:], [:])].fresh[day.id] = day }
+        for day in input.reference.days where labels[day.day]?.old[day.id] == nil {
+            labels[day.day, default: ([:], [:])].old[day.id] = day
+        }
+        for label in labels.keys.sorted(by: before) {
+            let (newer, older) = labels[label]!
+            if let cut, !before(cut, label) { continue }
+            guard Self.isFinal(label, at: r) else {
+                finals.days += newer.values
                 continue
             }
-            let late = earliest(any.day).map { r >= $0 } ?? false
-            if let kept = old[id], kept.final != nil {
-                var day = kept
-                let stored = input.reference.fingerprints[id]
-                var basis: UsageSummaryFingerprint
-                if let stored {
-                    basis = stored
-                } else {
-                    // Nothing kept from the freeze: today's inputs become the
-                    // baseline later runs compare against.
-                    basis = prints[id] ?? UsageSummaryFingerprint()
-                    basis.frozenReason = kept.final == "frozen" ? kept.finalReason : nil
+            let late = Self.earliest(label).map { r >= $0 } ?? false
+            // The tools of this day whose figures carry withdrawn history: a
+            // withdrawn subject's record listing `legacy_hour`, or already
+            // unavailable, among what was last published for the day.
+            let withdrawnTools = Set(older.values.filter { record in
+                record.subject.map(gone.contains) == true
+                    && (record.sources.contains("legacy_hour") || record.final == "unavailable")
+            }.map(\.tool))
+            func withdrawn(_ record: UsageSummaryDay) -> Bool {
+                if let subject = record.subject {
+                    return gone.contains(subject) && record.sources.contains("legacy_hour")
+                }
+                return withdrawnTools.contains(record.tool)
+            }
+            for id in Set(newer.keys).union(older.keys).sorted(by: before) {
+                if let kept = older[id], kept.final != nil {
+                    finals.days.append(carryFinal(id, kept, withdrawn: withdrawn(kept), waiting: waiting, members: members,
+                                                  here: here, into: &finals))
+                } else if let kept = older[id], late || input.reference.inherited {
+                    // First freeze from what was last published or inherited.
+                    var basis = prints[id] ?? UsageSummaryFingerprint()
+                    basis.frozenReason = nil
                     basis.scope = here
+                    finals.prints[id] = basis
+                    var day = kept
+                    day.final = "frozen"; day.finalReason = nil
+                    finals.days.append(withdrawn(kept) ? Self.unavailable(day) : day)
+                } else if var day = newer[id] {
+                    day.final = "frozen"; day.finalReason = late ? "late" : nil
+                    var basis = prints[id] ?? UsageSummaryFingerprint()
+                    basis.frozenReason = day.finalReason
+                    basis.scope = here
+                    finals.prints[id] = basis
+                    finals.days.append(day)
                 }
-                finals.prints[id] = basis
-                let withdrawn: Bool
-                if let subject = kept.subject {
-                    withdrawn = gone.contains(subject) && kept.sources.contains("legacy_hour")
-                } else {
-                    withdrawn = input.reference.days.contains { other in
-                        other.final != nil && other.tool == kept.tool && other.day == kept.day
-                            && other.subject.map { gone.contains($0) } == true
-                            && (other.sources.contains("legacy_hour") || other.final == "unavailable")
-                    }
-                }
-                if kept.final == "unavailable" || withdrawn {
-                    day.final = "unavailable"; day.finalReason = "withdrawn"
-                    day.micros = 0; day.tokens = 0; day.ledgerTokens = 0; day.unpricedTokens = 0
-                    day.models = []; day.modelsTruncated = false; day.partial = true
-                } else if basis.writers.contains(where: { w in waiting.contains(where: { w.hasPrefix($0 + "@") }) }) {
-                    day.final = "regenerate"; day.finalReason = "awaiting_link"
-                } else if let stored {
-                    let then = remembered(stored.scope).map(Set.init)
-                    if let why = change(stored, prints[id] ?? UsageSummaryFingerprint(), members: then) {
-                        day.final = "regenerate"; day.finalReason = why
-                    } else {
-                        day.final = "frozen"; day.finalReason = stored.frozenReason
-                    }
-                }
-                finals.days.append(day)
-            } else if let kept = old[id], late || input.reference.inherited {
-                var day = kept
-                day.final = "frozen"; day.finalReason = nil
-                var basis = prints[id] ?? UsageSummaryFingerprint()
-                basis.frozenReason = nil
-                basis.scope = here
-                finals.prints[id] = basis
-                finals.days.append(day)
-            } else if var f = fresh[id] {
-                f.final = "frozen"; f.finalReason = late ? "late" : nil
-                var basis = prints[id] ?? UsageSummaryFingerprint()
-                basis.frozenReason = f.finalReason
-                basis.scope = here
-                finals.prints[id] = basis
-                finals.days.append(f)
             }
         }
-        let named = Set(finals.prints.values.compactMap(\.scope))
-        for name in named {
+        for name in Set(finals.prints.values.compactMap(\.scope)) {
             if name == here {
                 finals.snapshots[name] = members
             } else if let list = remembered(name) {
@@ -1288,28 +1409,72 @@ private final class Pass {
         return finals
     }
 
-    /// The change a frozen record reports, judged contributor by contributor.
-    /// `then` is who was in the scope when it froze, nil when unknown.
+    /// A record already final in the reference: carried with its markings.
+    func carryFinal(_ id: String, _ kept: UsageSummaryDay, withdrawn: Bool, waiting: Set<String>, members: [String],
+                    here: String, into finals: inout Finals) -> UsageSummaryDay {
+        var day = kept
+        let stored = input.reference.fingerprints[id]
+        var basis: UsageSummaryFingerprint
+        if let stored {
+            basis = stored
+        } else {
+            // Nothing kept from the freeze: today's inputs become the
+            // baseline later runs compare against.
+            basis = prints[id] ?? UsageSummaryFingerprint()
+            basis.frozenReason = kept.final == "frozen" ? kept.finalReason : nil
+            basis.scope = here
+        }
+        finals.prints[id] = basis
+        if kept.final == "unavailable" || withdrawn { return Self.unavailable(day) }
+        if basis.writers.contains(where: { tag in waiting.contains { tag.hasPrefix($0 + "@") } }) {
+            day.final = "regenerate"; day.finalReason = "awaiting_link"
+        } else if let stored {
+            let then = remembered(stored.scope).map(Set.init)
+            if let why = change(stored, prints[id] ?? UsageSummaryFingerprint(), members: then) {
+                day.final = "regenerate"; day.finalReason = why
+            } else {
+                day.final = "frozen"; day.finalReason = stored.frozenReason
+            }
+        }
+        return day
+    }
+
+    /// The change a frozen record reports, from the contributor sets on both
+    /// sides at once. `then` is who was in the scope when it froze, nil when
+    /// unknown. A contributor that left counts as a scope change only when it
+    /// departed (left the roster or the scope, was held, or its decision is no
+    /// longer applied); ordinary detail expiry is no change.
     func change(_ was: UsageSummaryFingerprint, _ now: UsageSummaryFingerprint, members then: Set<String>?) -> String? {
-        func wasMember(_ id: String) -> Bool { then.map { $0.contains(id) } ?? false }
-        for w in now.writers where !was.writers.contains(w) { return "scope_change" }
-        for h in now.handoffs where !was.handoffs.contains(h) { return "scope_change" }
-        for device in was.full.keys where now.full[device] == nil {
-            if roster[device] == nil || roster[device]?.unavailable == true { return "scope_change" }
+        func member(_ id: String) -> Bool { then.map { $0.contains(id) } ?? false }
+        let applied = Set(viaStates.values.flatMap(\.applied))
+        func departedDevice(_ id: String) -> Bool { roster[id] == nil || roster[id]?.unavailable == true }
+        func departedSubject(_ id: String) -> Bool { legacies[id]?.on != true }
+        func departedWriter(_ tag: String) -> Bool {
+            let writer = String(tag.split(separator: "@", maxSplits: 1).first ?? "")
+            return roster[writer] == nil || roster[writer]?.unavailable == true || writerPlans[writer]?.held == true
         }
-        for subject in was.legacy.keys where now.legacy[subject] == nil { return "scope_change" }
-        var newcomers: [String] = []
-        for subject in now.legacy.keys where was.legacy[subject] == nil { newcomers.append(subject) }
-        for device in now.full.keys where was.full[device] == nil { newcomers.append(device) }
-        for id in newcomers where !wasMember(id) { return "scope_change" }
-        for (device, digest) in was.full where now.full[device] != digest { return "correction" }
-        for (subject, lids) in was.legacy {
-            for (lid, hash) in lids where now.legacy[subject]?[lid] != hash { return "correction" }
-        }
-        for (subject, lids) in now.legacy {
-            for lid in lids.keys where was.legacy[subject]?[lid] == nil { return "new_history" }
-        }
-        return newcomers.isEmpty ? nil : "new_history"
+        let fullBefore = Set(was.full.keys), fullNow = Set(now.full.keys)
+        let legacyBefore = Set(was.legacy.keys), legacyNow = Set(now.legacy.keys)
+        let writersBefore = Set(was.writers), writersNow = Set(now.writers)
+        let handoffsBefore = Set(was.handoffs), handoffsNow = Set(now.handoffs)
+        let fullIn = fullNow.subtracting(fullBefore), fullOut = fullBefore.subtracting(fullNow)
+        let legacyIn = legacyNow.subtracting(legacyBefore), legacyOut = legacyBefore.subtracting(legacyNow)
+
+        let scope = fullIn.contains { !member($0) } || legacyIn.contains { !member($0) }
+            || fullOut.contains(where: departedDevice) || legacyOut.contains(where: departedSubject)
+            || !writersNow.subtracting(writersBefore).isEmpty
+            || writersBefore.subtracting(writersNow).contains(where: departedWriter)
+            || !handoffsNow.subtracting(handoffsBefore).isEmpty
+            || handoffsBefore.subtracting(handoffsNow).contains { !applied.contains($0) }
+        if scope { return "scope_change" }
+
+        let correction = fullBefore.contains { now.full[$0] != was.full[$0] }
+            || was.legacy.contains { subject, lids in lids.contains { now.legacy[subject]?[$0.key] != $0.value } }
+        if correction { return "correction" }
+
+        let fresh = !fullIn.isEmpty || !legacyIn.isEmpty
+            || now.legacy.contains { subject, lids in lids.keys.contains { was.legacy[subject]?[$0] == nil } }
+        return fresh ? "new_history" : nil
     }
 
     var prints: [String: UsageSummaryFingerprint] = [:]
@@ -1334,7 +1499,7 @@ private final class Pass {
                 who = Set(plans.filter { $0.value.link == found }.map(\.key))
             }
             let m = marks(s)
-            var rest = Array(m.all.filter { m.open == nil || before($0, m.open!) }).compactMap(Civil.parse).sorted()
+            let rest = Array(m.all.filter { m.open == nil || before($0, m.open!) }).compactMap(Civil.parse).sorted()
             var spans: [UsageSummaryState.DayRange] = []
             var i = 0
             while i < rest.count {
@@ -1344,10 +1509,11 @@ private final class Pass {
                 i = j + 1
             }
             if spans.count > 16 { spans = Array(spans.prefix(15)) + [.init(first: spans[15].first, last: spans.last!.last)] }
-            rest.removeAll()
+            // Q2: no zone when the subject contributes nothing.
+            let contributes = s.on && !(ownUsage[id] ?? []).isEmpty
             out.append(UsageSummaryState(
                 subject: id, revision: s.revision.map { .init(number: $0.revision, digest: $0.digest) },
-                timeZone: s.on ? s.revision?.timeZone : nil,
+                timeZone: contributes ? s.revision?.timeZone : nil,
                 handoffs: Array((vstate?.applied ?? []).sorted(by: before).prefix(16)),
                 history: s.history, historyReason: s.reason, earlierMissing: s.earlier, link: link,
                 writers: Array(who.sorted(by: before).prefix(8)), partialFrom: m.open, gaps: spans,
