@@ -82,7 +82,11 @@ public enum SecureCookieHeaderStore {
         }
     }
 
-    public static func withInMemoryStoreForTesting<T>(_ operation: () throws -> T) throws -> T {
+    /// Isolate both the Keychain substitute and the legacy migration paths.
+    public static func withInMemoryStoreForTesting<T>(
+        homeDirectory: String,
+        _ operation: () throws -> T
+    ) throws -> T {
         testStoreLock.lock()
         let previous = testStore
         testStore = [:]
@@ -106,7 +110,7 @@ public enum SecureCookieHeaderStore {
             cacheLock.unlock()
         }
 
-        return try operation()
+        return try VibeBarLocalStore.$legacyCookieTestHome.withValue(homeDirectory, operation: operation)
     }
 
     private static func load(account: String, now: Date) -> LoadResult {

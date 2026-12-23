@@ -46,7 +46,12 @@ public struct GeminiWebUsageRecipe: Codable, Equatable, Sendable {
 /// cache state, not a user preference, and must not fan out UI updates.
 public enum GeminiWebUsageRecipeStore {
     public static var defaultURL: URL {
-        VibeBarLocalStore.baseDirectory.appendingPathComponent("gemini_web_usage_recipe.json")
+        fileURL(homeDirectory: RealHomeDirectory.path)
+    }
+
+    static func fileURL(homeDirectory: String) -> URL {
+        VibeBarLocalStore.baseDirectory(homeDirectory: homeDirectory)
+            .appendingPathComponent("gemini_web_usage_recipe.json")
     }
 
     public static func load(from url: URL = defaultURL) -> GeminiWebUsageRecipe {

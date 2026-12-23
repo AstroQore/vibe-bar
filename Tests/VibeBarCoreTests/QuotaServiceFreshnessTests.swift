@@ -7,12 +7,62 @@ import XCTest
 /// while it kept drawing hours-old buckets.
 @MainActor
 final class QuotaServiceFreshnessTests: XCTestCase {
-    func testReauthenticatedAccountCanUseAnUnchangedNewerPeerReading() async {
+    func testTestProcessRejectsTheRealStoreHome() throws {
+        let real = VibeBarLocalStore.baseDirectory(homeDirectory: RealHomeDirectory.systemPath)
+        let temporary = VibeBarLocalStore.baseDirectory(homeDirectory: try makeTemporaryVibeBarHome().path)
+        XCTAssertFalse(VibeBarLocalStore.allowsStoreAccess(real))
+        XCTAssertFalse(VibeBarLocalStore.allowsStoreAccess(real.appendingPathComponent("quotas/quota.json")))
+        XCTAssertTrue(VibeBarLocalStore.allowsStoreAccess(temporary))
+    }
+
+    func testRefreshPersistsAllQuotaStoresInTheInjectedHome() async throws {
+        let home = try makeTemporaryVibeBarHome()
+        let otherHome = try makeTemporaryVibeBarHome()
+        let now = Date()
+        let account = AccountIdentity(id: "isolated-quota", tool: .claude, source: .oauthCLI)
+        let bucket = QuotaBucket(
+            id: "weekly_synthetic", title: "Synthetic Weekly", shortLabel: "Wk", usedPercent: 42,
+            resetAt: now.addingTimeInterval(3600), rawWindowSeconds: 604_800
+        )
+        let quota = AccountQuota(accountId: account.id, tool: .claude, buckets: [bucket], queriedAt: now)
+        let service = try makeQuotaService(
+            adapters: [.claude: FreshnessSequenceAdapter(tool: .claude, results: [.success(quota)])],
+            mockProvider: { false }, homeDirectory: home
+        )
+        _ = await service.refresh(account)
+        await service.finishPersistence()
+
+        let base = VibeBarLocalStore.baseDirectory(homeDirectory: home.path)
+        let paths = VibeBarLocalStore.QuotaPaths(base: base)
+        XCTAssertEqual(QuotaCacheStore.load(accountId: account.id, base: base)?.buckets, [bucket])
+        let registry = try VibeBarLocalStore.readJSON(QuotaFieldRegistry.self, from: paths.quotaFieldRegistryURL)
+        XCTAssertEqual(registry, service.fieldRegistry)
+        XCTAssertNotEqual(registry, .empty)
+        let fill = await UsageFillTimelineStore(fileURL: paths.fillTimelineDatabaseURL).allPoints()
+        let history = await SubscriptionHistoryStore(fileURL: paths.subscriptionHistoryURL).allSamples()
+        let forecast = await UsageForecastTimelineStore(fileURL: paths.forecastTimelineDatabaseURL).allPoints()
+        XCTAssertEqual(fill.map(\.bucketId), [bucket.id])
+        XCTAssertEqual(history.map(\.bucketId), [bucket.id])
+        XCTAssertEqual(forecast.map(\.bucketId), [bucket.id])
+
+        let reloaded = try makeQuotaService(
+            adapters: [:], mockProvider: { false }, initialAccountIds: [account.id], homeDirectory: home
+        )
+        let isolated = try makeQuotaService(
+            adapters: [:], mockProvider: { false }, initialAccountIds: [account.id], homeDirectory: otherHome
+        )
+        XCTAssertEqual(reloaded.cachedQuota(for: account.id)?.buckets, [bucket])
+        XCTAssertEqual(reloaded.fieldRegistry, registry)
+        XCTAssertNil(isolated.cachedQuota(for: account.id))
+        XCTAssertEqual(isolated.fieldRegistry, .empty)
+    }
+
+    func testReauthenticatedAccountCanUseAnUnchangedNewerPeerReading() async throws {
         let account = AccountIdentity(id: "freshness-reauth", tool: .gemini, source: .webCookie)
         let now = Date()
         let local = AccountQuota(accountId: account.id, tool: account.tool, buckets: [],
                                  queriedAt: now.addingTimeInterval(-30))
-        let service = QuotaService(adapters: [.gemini: FreshnessSequenceAdapter(tool: .gemini, results: [.success(local)])],
+        let service = try makeQuotaService(adapters: [.gemini: FreshnessSequenceAdapter(tool: .gemini, results: [.success(local)])],
                                    mockProvider: { false })
         let peer = DeviceSyncQuotaSnapshot(accountHash: "h", tool: account.tool, plan: nil,
             buckets: [.init(id: "day", title: "Day", shortLabel: "D", usedPercent: 25)],
@@ -26,12 +76,12 @@ final class QuotaServiceFreshnessTests: XCTestCase {
         service.clear(accountId: account.id)
     }
 
-    func testNewerLocalReadRetiresTheSyncedOverlayEvenIfThePreviousSyncFinishesLate() async {
+    func testNewerLocalReadRetiresTheSyncedOverlayEvenIfThePreviousSyncFinishesLate() async throws {
         let account = AccountIdentity(id: "freshness-sync", tool: .gemini, source: .webCookie)
         let now = Date()
         let bucket = QuotaBucket(id: "day", title: "Day", shortLabel: "D", usedPercent: 71)
         let local = AccountQuota(accountId: account.id, tool: account.tool, buckets: [bucket], queriedAt: now)
-        let service = QuotaService(adapters: [.gemini: FreshnessSequenceAdapter(tool: .gemini, results: [.success(local)])],
+        let service = try makeQuotaService(adapters: [.gemini: FreshnessSequenceAdapter(tool: .gemini, results: [.success(local)])],
                                    mockProvider: { false })
         let remote = DeviceSyncQuotaSnapshot(accountHash: "h", tool: account.tool, plan: nil,
             buckets: [.init(id: "day", title: "Day", shortLabel: "D", usedPercent: 22)],
@@ -55,7 +105,7 @@ final class QuotaServiceFreshnessTests: XCTestCase {
         // Older than `credentialFallbackMaxAge`, so the failure is genuinely
         // surfaced rather than absorbed by the cached-credential grace.
         let queriedAt = Date().addingTimeInterval(-8 * 3_600)
-        let service = QuotaService(
+        let service = try makeQuotaService(
             adapters: [.gemini: FreshnessSequenceAdapter(tool: .gemini, results: [
                 .success(AccountQuota(
                     accountId: account.id,
@@ -90,7 +140,7 @@ final class QuotaServiceFreshnessTests: XCTestCase {
     func testAbsorbedCredentialFailureStillRecordsAnAttempt() async throws {
         let account = AccountIdentity(id: "freshness-absorbed", tool: .claude, source: .oauthCLI)
         let queriedAt = Date()
-        let service = QuotaService(
+        let service = try makeQuotaService(
             adapters: [.claude: FreshnessSequenceAdapter(results: [
                 .success(AccountQuota(
                     accountId: account.id,
@@ -121,7 +171,7 @@ final class QuotaServiceFreshnessTests: XCTestCase {
     func testSuccessAdvancesBothTimestamps() async throws {
         let account = AccountIdentity(id: "freshness-success", tool: .gemini, source: .webCookie)
         let queriedAt = Date()
-        let service = QuotaService(
+        let service = try makeQuotaService(
             adapters: [.gemini: FreshnessSequenceAdapter(tool: .gemini, results: [
                 .success(AccountQuota(
                     accountId: account.id,
@@ -149,7 +199,7 @@ final class QuotaServiceFreshnessTests: XCTestCase {
             shortLabel: "Wk",
             usedPercent: 25
         )
-        let service = QuotaService(
+        let service = try makeQuotaService(
             adapters: [.kimi: FreshnessSequenceAdapter(tool: .kimi, results: [
                 .success(AccountQuota(
                     accountId: account.id,
@@ -178,9 +228,9 @@ final class QuotaServiceFreshnessTests: XCTestCase {
         XCTAssertEqual(service.lastErrorByAccount[account.id], .network("upstream"))
     }
 
-    func testErrorBearingQuotaWithoutCacheDoesNotBecomeASuccess() async {
+    func testErrorBearingQuotaWithoutCacheDoesNotBecomeASuccess() async throws {
         let account = AccountIdentity(id: "embedded-error-empty", tool: .kimi, source: .browserCookie)
-        let service = QuotaService(
+        let service = try makeQuotaService(
             adapters: [.kimi: FreshnessSequenceAdapter(tool: .kimi, results: [
                 .success(AccountQuota(
                     accountId: account.id,
@@ -202,9 +252,9 @@ final class QuotaServiceFreshnessTests: XCTestCase {
         XCTAssertEqual(service.lastErrorByAccount[account.id], .needsLogin)
     }
 
-    func testClearingAnAccountDropsBothTimestamps() async {
+    func testClearingAnAccountDropsBothTimestamps() async throws {
         let account = AccountIdentity(id: "freshness-clear", tool: .gemini, source: .webCookie)
-        let service = QuotaService(
+        let service = try makeQuotaService(
             adapters: [.gemini: FreshnessSequenceAdapter(tool: .gemini, results: [
                 .success(AccountQuota(
                     accountId: account.id,

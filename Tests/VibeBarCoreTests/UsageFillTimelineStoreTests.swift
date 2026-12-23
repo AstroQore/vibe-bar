@@ -4,15 +4,9 @@ import XCTest
 final class UsageFillTimelineStoreTests: XCTestCase {
     private var tempURL: URL!
 
-    override func setUp() {
-        super.setUp()
-        tempURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("fill-timeline-tests-\(UUID().uuidString).json")
-    }
-
-    override func tearDown() {
-        if let tempURL { try? FileManager.default.removeItem(at: tempURL) }
-        super.tearDown()
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        tempURL = try makeTemporaryVibeBarHome().appendingPathComponent("fill_timeline.sqlite3")
     }
 
     private func quota(
@@ -233,7 +227,6 @@ final class UsageFillTimelineStoreTests: XCTestCase {
             let points: [FillTimelinePoint]
         }
         let legacyURL = tempURL.deletingPathExtension().appendingPathExtension("legacy.json")
-        defer { try? FileManager.default.removeItem(at: legacyURL) }
         try JSONEncoder().encode(LegacyStorage(points: [point])).write(to: legacyURL, options: .atomic)
 
         let store = UsageFillTimelineStore(fileURL: tempURL, legacyJSONURL: legacyURL)

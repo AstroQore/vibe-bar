@@ -55,7 +55,7 @@ public final class QuotaService: ObservableObject {
     private var synchronizedActivity: [ToolType: QuotaActivityContext] = [:]
 
     /// Catalog-external quota buckets seen on this Mac, loaded from and
-    /// persisted to `VibeBarLocalStore.quotaFieldRegistryURL`. The mini-window
+    /// persisted to `paths.quotaFieldRegistryURL`. The mini-window
     /// field picker and layouts merge this with the static catalog, which is
     /// how a bucket the provider shipped after this build (GPT-reserve, say)
     /// becomes selectable without a release.
@@ -69,6 +69,33 @@ public final class QuotaService: ObservableObject {
     /// the buckets — selections, named fields, and named groups. Wired by
     /// the App from settings; nil keeps everything (prune disabled).
     public var registryKeepProvider: (() -> QuotaFieldKeepSet)?
+
+    private let paths: VibeBarLocalStore.QuotaPaths
+    private let isolatedPersistence: IsolatedPersistence?
+    private var persistenceTasks: [UUID: Task<Void, Never>] = [:]
+
+    private struct IsolatedPersistence {
+        let cache: QuotaCacheWriter
+        let fill: UsageFillTimelineStore
+        let history: SubscriptionHistoryStore
+        let forecast: UsageForecastTimelineStore
+
+        init(paths: VibeBarLocalStore.QuotaPaths) {
+            cache = QuotaCacheWriter(
+                write: { try QuotaCacheStore.save($0, base: paths.base) },
+                remove: { try QuotaCacheStore.delete(accountId: $0, base: paths.base) },
+                sweepLeftovers: { QuotaCacheStore.sweepAtomicWriteLeftovers(in: paths.quotaDirectory) }
+            )
+            fill = UsageFillTimelineStore(fileURL: paths.fillTimelineDatabaseURL, legacyJSONURL: paths.fillTimelineURL)
+            history = SubscriptionHistoryStore(fileURL: paths.subscriptionHistoryURL)
+            forecast = UsageForecastTimelineStore(fileURL: paths.forecastTimelineDatabaseURL,
+                                                  legacyJSONURL: paths.forecastTimelineURL)
+        }
+    }
+
+    private var fillStore: UsageFillTimelineStore { isolatedPersistence?.fill ?? .shared }
+    private var historyStore: SubscriptionHistoryStore { isolatedPersistence?.history ?? .shared }
+    private var forecastStore: UsageForecastTimelineStore { isolatedPersistence?.forecast ?? .shared }
 
     private let adapters: [ToolType: any QuotaAdapter]
     private let mockProvider: () -> Bool
@@ -85,13 +112,23 @@ public final class QuotaService: ObservableObject {
         mockProvider: @escaping () -> Bool,
         retentionProvider: @escaping () -> Int = { CostDataSettings.defaultRetentionDays },
         initialAccountIds: [String] = [],
-        refreshTimeoutSeconds: Double = QuotaService.defaultRefreshTimeoutSeconds
+        refreshTimeoutSeconds: Double = QuotaService.defaultRefreshTimeoutSeconds,
+        homeDirectory: String? = nil
     ) {
         self.adapters = adapters
         self.mockProvider = mockProvider
         self.retentionProvider = retentionProvider
         self.refreshTimeoutSeconds = max(0.01, refreshTimeoutSeconds)
-        let cached = QuotaCacheStore.loadAll(accountIds: initialAccountIds)
+        let base = VibeBarLocalStore.baseDirectory(homeDirectory: homeDirectory ?? RealHomeDirectory.path)
+        let paths = VibeBarLocalStore.QuotaPaths(base: base)
+        self.paths = paths
+        if homeDirectory != nil {
+            try? VibeBarLocalStore.ensureDirectory(base)
+            self.isolatedPersistence = IsolatedPersistence(paths: paths)
+        } else {
+            self.isolatedPersistence = nil
+        }
+        let cached = QuotaCacheStore.loadAll(accountIds: initialAccountIds, base: base)
         self.lastSuccessByAccount = cached
         self.lastUpdatedByAccount = cached.mapValues(\.queriedAt)
         // A cache entry is by definition the last thing that succeeded, so at
@@ -103,7 +140,7 @@ public final class QuotaService: ObservableObject {
         // live refresh of this launch.
         var registry = (try? VibeBarLocalStore.readJSON(
             QuotaFieldRegistry.self,
-            from: VibeBarLocalStore.quotaFieldRegistryURL
+            from: paths.quotaFieldRegistryURL
         )) ?? .empty
         var registryChanged = false
         for quota in cached.values where ToolType.dedicatedCardProviders.contains(quota.tool) {
@@ -111,26 +148,27 @@ public final class QuotaService: ObservableObject {
         }
         self.fieldRegistry = registry
         if registryChanged {
-            try? VibeBarLocalStore.writeJSON(registry, to: VibeBarLocalStore.quotaFieldRegistryURL)
+            try? VibeBarLocalStore.writeJSON(registry, to: paths.quotaFieldRegistryURL, base: paths.base)
         }
 
         // Hydrate the subscription history dictionary from disk. The
         // store is an actor, so this has to be deferred — the popover
         // and mini window won't render samples until this Task resolves,
         // but neither is open at launch so the brief flicker is invisible.
-        Task { @MainActor [weak self] in
+        startPersistenceTask { [weak self, isolatedPersistence] in
             // Salvage only genuine refill jumps from the retired hourly
             // timeline before hydrating the cycle-based history UI.
-            let points = await UsageFillTimelineStore.shared.allPoints()
+            let points = await (isolatedPersistence?.fill ?? .shared).allPoints()
             self?.applyInitialObservations(points)
-            await SubscriptionHistoryStore.shared.importLegacyTimeline(
+            let history = isolatedPersistence?.history ?? .shared
+            await history.importLegacyTimeline(
                 points,
                 retentionDays: retentionProvider()
             )
-            let samples = await SubscriptionHistoryStore.shared.allSamples()
+            let samples = await history.allSamples()
             self?.applyInitialSubscriptionHistory(samples)
             await self?.reloadResetCredits()
-            self?.featureResetHistory = await SubscriptionHistoryStore.shared.allFeatureResets()
+            self?.featureResetHistory = await history.allFeatureResets()
             self?.capacityEvidenceRevision &+= 1
         }
     }
@@ -393,7 +431,9 @@ public final class QuotaService: ObservableObject {
         capacityEvidenceRevision &+= 1
         // Through the writer so a coalesced write for this account cannot land
         // after the delete and resurrect the file.
-        Task { await QuotaCacheWriter.shared.delete(accountId: accountId) }
+        startPersistenceTask { [isolatedPersistence] in
+            await (isolatedPersistence?.cache ?? .shared).delete(accountId: accountId)
+        }
     }
 
     public func replaceBucket(_ bucket: QuotaBucket, for accountId: String) {
@@ -599,7 +639,7 @@ public final class QuotaService: ObservableObject {
         var registry = fieldRegistry
         guard registry.forget(id: id) else { return }
         fieldRegistry = registry
-        try? VibeBarLocalStore.writeJSON(registry, to: VibeBarLocalStore.quotaFieldRegistryURL)
+        try? VibeBarLocalStore.writeJSON(registry, to: paths.quotaFieldRegistryURL, base: paths.base)
     }
 
     // MARK: - Private
@@ -625,7 +665,7 @@ public final class QuotaService: ObservableObject {
             }
             if changed {
                 fieldRegistry = registry
-                try? VibeBarLocalStore.writeJSON(registry, to: VibeBarLocalStore.quotaFieldRegistryURL)
+                try? VibeBarLocalStore.writeJSON(registry, to: paths.quotaFieldRegistryURL, base: paths.base)
             }
         }
 
@@ -634,13 +674,13 @@ public final class QuotaService: ObservableObject {
         // retain every bucket, including model-scoped limits.
         let retention = retentionProvider()
         let quota = success
-        Task { [weak self] in
+        startPersistenceTask { [weak self, isolatedPersistence] in
             // Every step below is deliberately actor work rather than main-actor
             // work: the cache write is an encode plus an atomic file write, and
             // the two stores parse and prune their whole file.
-            await QuotaCacheWriter.shared.save(quota)
-            await UsageFillTimelineStore.shared.observe(quota, retentionDays: retention)
-            await SubscriptionHistoryStore.shared.observe(quota, retentionDays: retention)
+            await (isolatedPersistence?.cache ?? .shared).save(quota)
+            await (isolatedPersistence?.fill ?? .shared).observe(quota, retentionDays: retention)
+            await (isolatedPersistence?.history ?? .shared).observe(quota, retentionDays: retention)
             await self?.refreshObservations(for: quota)
             await self?.refreshSubscriptionHistory(for: quota)
             self?.capacityEvidenceRevision &+= 1
@@ -649,6 +689,27 @@ public final class QuotaService: ObservableObject {
             // pay for a forecast at render time.
             await self?.recordForecastObservations(for: quota, retentionDays: retention)
         }
+    }
+
+    private func startPersistenceTask(_ operation: @escaping @MainActor () async -> Void) {
+        let id = UUID()
+        let task = Task { [weak self] in
+            await operation()
+            self?.persistenceTasks.removeValue(forKey: id)
+        }
+        persistenceTasks[id] = task
+    }
+
+    /// Drain this service's work before removing its isolated home.
+    func finishPersistence() async {
+        guard let isolatedPersistence else { return }
+        while let task = persistenceTasks.values.first {
+            await task.value
+        }
+        await isolatedPersistence.cache.flushPendingWrites()
+        await isolatedPersistence.history.flushPendingWrites()
+        await isolatedPersistence.fill.flushPendingWrites()
+        await isolatedPersistence.forecast.flushPendingWrites()
     }
 
     /// Snapshot the pace forecast for every bucket that has one, so the history
@@ -684,7 +745,7 @@ public final class QuotaService: ObservableObject {
             Self.forecastObservations(inputs: inputs, context: context, now: clock, calendar: calendar)
         }.value
         guard !observations.isEmpty else { return }
-        await UsageForecastTimelineStore.shared.observe(
+        await forecastStore.observe(
             observations,
             accountId: quota.accountId,
             tool: quota.tool,
@@ -742,7 +803,7 @@ public final class QuotaService: ObservableObject {
     private func refreshObservations(for quota: AccountQuota) async {
         let bucketIds = quota.buckets.map(\.id)
         guard !bucketIds.isEmpty else { return }
-        let grouped = await UsageFillTimelineStore.shared.points(
+        let grouped = await fillStore.points(
             accountId: quota.accountId,
             bucketIds: bucketIds
         )
@@ -779,8 +840,8 @@ public final class QuotaService: ObservableObject {
     /// Publishes only on change: every refresh lands here, and an equal
     /// assignment would still re-render every card that reads the record.
     private func reloadResetCredits() async {
-        let redemptions = await SubscriptionHistoryStore.shared.allRedemptions()
-        let grants = await SubscriptionHistoryStore.shared.allResetCreditGrants()
+        let redemptions = await historyStore.allRedemptions()
+        let grants = await historyStore.allResetCreditGrants()
         if redemptions != resetRedemptions { resetRedemptions = redemptions }
         if grants != resetCreditGrants { resetCreditGrants = grants }
         let ledger = ResetCreditLedgerEntry.ledger(redemptions: redemptions, grants: grants)
@@ -793,9 +854,9 @@ public final class QuotaService: ObservableObject {
     private func refreshSubscriptionHistory(for quota: AccountQuota) async {
         let bucketIds = Set(quota.buckets.map(\.id))
         guard !bucketIds.isEmpty else { return }
-        let all = await SubscriptionHistoryStore.shared.allSamples()
+        let all = await historyStore.allSamples()
         await reloadResetCredits()
-        featureResetHistory = await SubscriptionHistoryStore.shared.allFeatureResets()
+        featureResetHistory = await historyStore.allFeatureResets()
         var grouped: [String: [SubscriptionWindowSample]] = [:]
         for sample in all
         where sample.accountId == quota.accountId && bucketIds.contains(sample.bucketId) {
