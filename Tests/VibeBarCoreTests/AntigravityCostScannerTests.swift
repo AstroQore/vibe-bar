@@ -1402,24 +1402,44 @@ final class AntigravityCostScannerTests: XCTestCase {
         ))
     }
 
-    /// A label that names the family without its generation prices through
-    /// that family's one row, and stays unpriced when two generations exist.
-    func testGenerationlessFamilyLabelPricesThroughItsOnlyRow() throws {
+    /// A label that names no price row is stored under the routed id, which
+    /// is the price list's own key, with the label's effort kept. A label
+    /// that prices stays as it is, and a routed alias that names no row
+    /// (`gemini-default`) is never used.
+    func testLabelWithoutAPriceRowIsStoredUnderItsRoutedID() throws {
         let neon = PricingDataSet.GeminiEntry(input: 3e-6, output: 9e-6, cacheRead: 3e-7)
-        let one = Self.pricingWithGemini(["gemini-4-neon": neon])
-        for label in ["Gemini Neon (Medium)", "gemini-neon-medium", "Gemini Neon", "Gemini 4 Neon (Medium)"] {
-            let cost = try XCTUnwrap(CostUsagePricing.antigravityCostUSD(
-                model: label, inputTokens: 1_000_000, cacheReadInputTokens: 0,
-                cacheCreationInputTokens: 0, outputTokens: 0, dataSet: one), label)
-            XCTAssertEqual(cost, 3, accuracy: 1e-9, label)
+        let prices = Self.pricingWithGemini(["gemini-4-neon": neon, "gemini-5-neon": neon])
+        func name(_ label: String, _ routed: String?) -> String {
+            CostUsagePricing.antigravityStoredName(label: label, routed: routed, dataSet: prices)
         }
-        let two = Self.pricingWithGemini(["gemini-4-neon": neon, "gemini-5-neon": neon])
+        XCTAssertEqual(name("Gemini Neon (Medium)", "gemini-4-neon"), "Gemini 4 Neon (Medium)")
+        XCTAssertEqual(name("Gemini Neon", "gemini-4-neon"), "Gemini 4 Neon")
+        XCTAssertEqual(UsageModelNaming.canonicalDisplayName(name("Gemini Neon (Medium)", "gemini-4-neon")),
+                       "gemini-4-neon-medium")
+        XCTAssertEqual(name("Gemini 4 Neon (Medium)", "gemini-4-neon"), "Gemini 4 Neon (Medium)")
+        XCTAssertEqual(name("Gemini Neon (Medium)", "gemini-default"), "Gemini Neon (Medium)")
+        XCTAssertEqual(name("Gemini Neon (Medium)", "gemini-4-neon-a"), "Gemini Neon (Medium)")
+        XCTAssertEqual(name("Gemini Neon (Medium)", nil), "Gemini Neon (Medium)")
+        XCTAssertEqual(name("MODEL_PLACEHOLDER_M999", "gemini-default"), "gemini-default")
+        let cost = try XCTUnwrap(CostUsagePricing.antigravityCostUSD(
+            model: "Gemini 4 Neon (Medium)", inputTokens: 1_000_000, cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0, outputTokens: 0, dataSet: prices))
+        XCTAssertEqual(cost, 3, accuracy: 1e-9)
         XCTAssertNil(CostUsagePricing.antigravityCostUSD(
             model: "Gemini Neon (Medium)", inputTokens: 1_000_000, cacheReadInputTokens: 0,
-            cacheCreationInputTokens: 0, outputTokens: 0, dataSet: two))
-        XCTAssertNil(CostUsagePricing.antigravityCostUSD(
-            model: "Gemini Krypton (Medium)", inputTokens: 1_000_000, cacheReadInputTokens: 0,
-            cacheCreationInputTokens: 0, outputTokens: 0, dataSet: one))
+            cacheCreationInputTokens: 0, outputTokens: 0, dataSet: prices))
+    }
+
+    /// The live reader keeps the routed id the decoder drops beside a label.
+    func testLiveReaderKeepsTheRoutedIDBesideALabel() throws {
+        let blob = encodeTurnBlob(seconds: 1_779_434_426, input: 1_000, output: 200, cumulativeCache: 0,
+                                  model: "gemini-4-neon", modelEnum: "MODEL_PLACEHOLDER_M533",
+                                  modelLabel: "Gemini Neon (Medium)")
+        let turn = try XCTUnwrap(AntigravitySessionReader.decodeTurn(blob: blob))
+        XCTAssertNil(turn.routedModel)
+        let kept = AntigravityLiveDatabaseReader.withRoutedModel(turn, blob: blob)
+        XCTAssertEqual(kept.model, "Gemini Neon (Medium)")
+        XCTAssertEqual(kept.routedModel, "gemini-4-neon")
     }
 
     /// The bundled table plus Gemini rows the bundle may not have yet, at

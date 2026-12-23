@@ -78,10 +78,7 @@ public enum PricingResolver {
     /// The usage ledger persists costs, not just tokens. A session file can
     /// therefore be byte-identical while its correct cost changes after a
     /// catalog refresh or local override. The ledger records this revision
-    /// and retries previously unpriced rows when it changes. The prefix is
-    /// the code's own part of that identity: it moves when the way a model
-    /// name resolves to a price row changes, as it did when AntiGravity's
-    /// family-only labels ("Gemini Neon") began to price.
+    /// and retries previously unpriced rows when it changes.
     static var activeRevision: String {
         let dataSet = active
         let encoder = JSONEncoder()
@@ -93,10 +90,10 @@ public enum PricingResolver {
                   options: [.sortedKeys]
               )
         else {
-            return "pricing-v2-\(dataSet.schemaVersion)-\(dataSet.calculationVersion)"
+            return "pricing-v1-\(dataSet.schemaVersion)-\(dataSet.calculationVersion)"
         }
         return PrivacyPreservingHash.fileComponent(
-            prefix: "pricing-v2",
+            prefix: "pricing-v1",
             rawValue: String(decoding: data, as: UTF8.self)
         )
     }

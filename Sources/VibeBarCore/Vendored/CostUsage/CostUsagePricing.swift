@@ -933,8 +933,7 @@ public enum CostUsagePricing {
         name = name.split(whereSeparator: { $0 == " " || $0 == "_" }).joined(separator: "-")
         if name.hasPrefix("gemini") {
             let models = dataSet.providers.gemini.models
-            if let entry = models[normalizeGeminiModel(name, models: models)] { return .gemini(entry) }
-            return generationlessGeminiRow(name, models: models).map(AntigravityPricing.gemini)
+            return models[normalizeGeminiModel(name, models: models)].map(AntigravityPricing.gemini)
         }
         if name.hasPrefix("claude") {
             let models = dataSet.providers.claude.models
@@ -945,25 +944,35 @@ public enum CostUsagePricing {
         return nil
     }
 
-    /// AntiGravity sometimes labels a model by family alone — "Gemini Neon
-    /// (Medium)", or `gemini-neon-medium` once written as an id — where the
-    /// price list names the generation (`gemini-4-neon`). The label prices
-    /// through the one row of that family; with several generations listed
-    /// the label does not say which, and it stays unpriced.
-    private static func generationlessGeminiRow(
-        _ name: String, models: [String: PricingDataSet.GeminiEntry]
-    ) -> PricingDataSet.GeminiEntry? {
-        var segments = name.split(separator: "-").map(String.init)
-        if let last = segments.last, ["minimal", "low", "medium", "high", "xhigh"].contains(last) { segments.removeLast() }
-        guard segments.count >= 2, segments[0] == "gemini" else { return nil }
-        let family = segments.dropFirst().joined(separator: "-")
-        guard family.first?.isLetter == true else { return nil }
-        let rows = models.filter { id, _ in
-            let parts = id.split(separator: "-", maxSplits: 2).map(String.init)
-            return parts.count == 3 && parts[0] == "gemini" && parts[2] == family
-                && parts[1].first?.isNumber == true && parts[1].allSatisfy { $0.isNumber || $0 == "." }
-        }
-        return rows.count == 1 ? rows.first?.value : nil
+    /// The name an AntiGravity request is stored and priced under.
+    ///
+    /// A request carries up to three names: the label AntiGravity shows
+    /// ("Gemini 4 Neon (Medium)"), an internal id a learned label resolves,
+    /// and the id it was routed to (`gemini-4-neon`), which is the price
+    /// list's own key. The label is kept while it prices. When it does not —
+    /// AntiGravity began writing "Gemini Neon (Medium)", with no generation
+    /// — and the routed id does, the request is stored under the routed id
+    /// written the way AntiGravity writes a label ("Gemini 4 Neon"), with the
+    /// label's effort kept in parentheses. That is the name the same model
+    /// had before, so its rows stay together, and it prices exactly here and
+    /// wherever the row is priced again from its stored name. An unresolved
+    /// internal id falls back to the routed id as before.
+    static func antigravityStoredName(
+        label: String, routed: String?, dataSet: PricingDataSet = PricingResolver.active
+    ) -> String {
+        guard let routed, !routed.isEmpty, routed != label else { return label }
+        if label.hasPrefix("MODEL_") { return routed }
+        // Only a routed id that is itself a key of the price list is exact:
+        // a router alias such as `gemini-3-flash-a` normalises to a row and
+        // names a different model than the one that served the request.
+        let key = routed.lowercased()
+        guard antigravityPricing(for: label, dataSet: dataSet) == nil,
+              dataSet.providers.gemini.models[key] != nil || dataSet.providers.claude.models[key] != nil
+        else { return label }
+        let words = routed.split(separator: "-").map { $0.prefix(1).uppercased() + $0.dropFirst() }.joined(separator: " ")
+        var name = antigravityPricing(for: words, dataSet: dataSet) != nil ? words : routed
+        if let open = label.lastIndex(of: "("), label.hasSuffix(")") { name += " " + label[open...] }
+        return name
     }
 
     /// `inputTokens` is the fresh prompt (no cache reads in it).
