@@ -9,6 +9,12 @@ public enum UsageProjection {
     /// Raised for any change that alters numbers for the same inputs (§ 4.4).
     public static let projectionVersion: Int64 = 1
 
+    /// The one production entry point. Stage 2 merges before stage 1, so the
+    /// wire decoding, subject revision-chain selection and handoff legality
+    /// and conflict resolution done here are temporary: when stage 1 lands
+    /// they move to VibeBarSyncKit's shared rules, which hand this function
+    /// resolved inputs. Time filtering, winners, pricing, aggregation and
+    /// freezing stay here.
     public static func run(_ input: UsageSummaryInput) -> Result<UsageProjectionResult, UsageProjectionFailure> {
         guard input.pricing.revision == PricingResolver.activeRevision else { return .failure(.pricingMismatch) }
         let context = UsageProjectionContext(input)
@@ -116,6 +122,7 @@ final class UsageProjectionContext {
     var currentPrints: [String: UsageSummaryFingerprint] = [:]
     var days: [UsageSummaryDay] = []
     var fingerprints: [String: UsageSummaryFingerprint] = [:]
+    var scopeSnapshots: [String: [String]] = [:]
     var unrecoverableThrough: String?
     var expiredDays: [String] = []
     var partialDays: [String: Set<String>] = [:]
@@ -169,7 +176,7 @@ final class UsageProjectionContext {
             days: days, states: states, unrecoverableThrough: unrecoverableThrough, summaryDigest: digest,
             dayCount: days.count, stateCount: states.count,
             trusted: trusted.keys.sorted(by: Self.less).compactMap { trusted[$0] },
-            fingerprints: fingerprints, writerRevisionDrafts: drafts.sorted { Self.less($0.subject, $1.subject) },
+            fingerprints: fingerprints, scopeSnapshots: scopeSnapshots, writerRevisionDrafts: drafts.sorted { Self.less($0.subject, $1.subject) },
             differenceReport: report, diagnostics: diagnostics.sorted(by: Self.less), expiredDays: expiredDays)
     }
 }

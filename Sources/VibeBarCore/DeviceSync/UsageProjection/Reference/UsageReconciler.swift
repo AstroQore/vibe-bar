@@ -7,14 +7,22 @@ import Foundation
 /// input and output containers, the wire DTO decoders, the `SyncCrypto`
 /// digests and the per-model price functions with the calculator; its
 /// independence test forbids the calculator's names in this directory.
-public enum UsageReconciler {
-    public struct Output: Sendable, Equatable {
-        public var days: [UsageSummaryDay]
-        public var states: [UsageSummaryState]
-        public var unrecoverableThrough: String?
+/// Internal: tests reach it through `@testable import`, and production code
+/// has one entry point, the calculator.
+enum UsageReconciler {
+    struct Output: Sendable, Equatable {
+        var days: [UsageSummaryDay]
+        var states: [UsageSummaryState]
+        var unrecoverableThrough: String?
+        /// What each final record was frozen from, as the calculator keeps it.
+        var fingerprints: [String: UsageSummaryFingerprint]
+        /// Digest → sorted members, for every snapshot `fingerprints` names.
+        var scopeSnapshots: [String: [String]]
+        /// Custom selections only: final day labels it cannot compute.
+        var expiredDays: [String]
     }
 
-    public static func reconcile(_ input: UsageSummaryInput) -> Output {
+    static func reconcile(_ input: UsageSummaryInput) -> Output {
         Pass(input).run()
     }
 }
@@ -1147,12 +1155,48 @@ private final class Pass {
 
     // MARK: Final days
 
-    func finalDays(_ fresh: [String: UsageSummaryDay]) -> ([UsageSummaryDay], String?) {
+    struct Finals {
+        var days: [UsageSummaryDay] = []
+        var cut: String?
+        var prints: [String: UsageSummaryFingerprint] = [:]
+        var snapshots: [String: [String]] = [:]
+        var expired: [String] = []
+    }
+
+    /// Who is in the group scope right now, contributing or not: full
+    /// devices still on the roster and legacy subjects with sharing on.
+    func scopeMembers() -> [String] {
+        var ids: Set<String> = []
+        for device in input.devices where device.kind == .full && !device.unavailable { ids.insert(device.id) }
+        for (id, s) in legacies where s.on { ids.insert(id) }
+        return ids.sorted(by: before)
+    }
+
+    static func snapshotName(_ members: [String]) -> String {
+        let value = SyncJSON.object(["members": .array(members.map { .string($0) })])
+        guard let hash = try? SyncCrypto.hash("vibebar/v2/summary-scope", value) else { return "" }
+        return SyncCrypto.b64(hash)
+    }
+
+    /// The members a stored snapshot names, trusted only when they hash back
+    /// to its name.
+    func remembered(_ name: String?) -> [String]? {
+        guard let name, let list = input.reference.scopeSnapshots[name] else { return nil }
+        let ordered = list.sorted(by: before)
+        return Self.snapshotName(ordered) == name ? ordered : nil
+    }
+
+    func finalDays(_ fresh: [String: UsageSummaryDay]) -> Finals {
         let now = input.now
         let r = now - (now % 3600) - 34_560_000
         func earliest(_ day: String) -> Int64? { Civil.parse(day).map { $0 * 86_400 - 50_400 } }
         func isFinal(_ day: String, _ at: Int64) -> Bool { earliest(day).map { at >= $0 - 172_800 } ?? false }
-        if custom != nil { return (fresh.values.filter { !isFinal($0.day, r) }, nil) }
+        var finals = Finals()
+        if custom != nil {
+            finals.days = fresh.values.filter { !isFinal($0.day, r) }
+            finals.expired = Set(fresh.values.filter { isFinal($0.day, r) }.map(\.day)).sorted(by: before)
+            return finals
+        }
         var cut = input.reference.unrecoverableThrough
         if let term = input.term, !term.inheritanceVerified {
             let r0 = term.startedAt - (term.startedAt % 3600) - 34_560_000
@@ -1162,23 +1206,35 @@ private final class Pass {
             let last = Civil.text(n)
             if cut == nil || before(cut!, last) { cut = last }
         }
+        finals.cut = cut
+        let members = scopeMembers()
+        let here = Self.snapshotName(members)
         let old = Dictionary(input.reference.days.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         var gone: Set<String> = []
         for (_, s) in legacies where s.revision != nil && !s.on { gone.insert(s.id) }
         let waiting = Set(writerPlans.filter { $0.value.link == "waiting" }.map(\.key))
-        var out: [UsageSummaryDay] = []
         for id in Set(fresh.keys).union(old.keys) {
             guard let any = fresh[id] ?? old[id] else { continue }
             if let cut, !before(cut, any.day) { continue }
             if !isFinal(any.day, r) {
-                if let f = fresh[id] { out.append(f) }
+                if let f = fresh[id] { finals.days.append(f) }
                 continue
             }
             let late = earliest(any.day).map { r >= $0 } ?? false
             if let kept = old[id], kept.final != nil {
                 var day = kept
                 let stored = input.reference.fingerprints[id]
-                let basis = stored ?? (fresh[id].map { _ in prints[id] ?? UsageSummaryFingerprint() } ?? UsageSummaryFingerprint())
+                var basis: UsageSummaryFingerprint
+                if let stored {
+                    basis = stored
+                } else {
+                    // Nothing kept from the freeze: today's inputs become the
+                    // baseline later runs compare against.
+                    basis = prints[id] ?? UsageSummaryFingerprint()
+                    basis.frozenReason = kept.final == "frozen" ? kept.finalReason : nil
+                    basis.scope = here
+                }
+                finals.prints[id] = basis
                 let withdrawn: Bool
                 if let subject = kept.subject {
                     withdrawn = gone.contains(subject) && kept.sources.contains("legacy_hour")
@@ -1196,40 +1252,64 @@ private final class Pass {
                 } else if basis.writers.contains(where: { w in waiting.contains(where: { w.hasPrefix($0 + "@") }) }) {
                     day.final = "regenerate"; day.finalReason = "awaiting_link"
                 } else if let stored {
-                    if let why = change(stored, prints[id] ?? UsageSummaryFingerprint()) {
+                    let then = remembered(stored.scope).map(Set.init)
+                    if let why = change(stored, prints[id] ?? UsageSummaryFingerprint(), members: then) {
                         day.final = "regenerate"; day.finalReason = why
                     } else {
                         day.final = "frozen"; day.finalReason = stored.frozenReason
                     }
                 }
-                out.append(day)
+                finals.days.append(day)
             } else if let kept = old[id], late || input.reference.inherited {
                 var day = kept
                 day.final = "frozen"; day.finalReason = nil
-                out.append(day)
+                var basis = prints[id] ?? UsageSummaryFingerprint()
+                basis.frozenReason = nil
+                basis.scope = here
+                finals.prints[id] = basis
+                finals.days.append(day)
             } else if var f = fresh[id] {
                 f.final = "frozen"; f.finalReason = late ? "late" : nil
-                out.append(f)
+                var basis = prints[id] ?? UsageSummaryFingerprint()
+                basis.frozenReason = f.finalReason
+                basis.scope = here
+                finals.prints[id] = basis
+                finals.days.append(f)
             }
         }
-        return (out, cut)
+        let named = Set(finals.prints.values.compactMap(\.scope))
+        for name in named {
+            if name == here {
+                finals.snapshots[name] = members
+            } else if let list = remembered(name) {
+                finals.snapshots[name] = list
+            }
+        }
+        return finals
     }
 
-    func change(_ was: UsageSummaryFingerprint, _ now: UsageSummaryFingerprint) -> String? {
+    /// The change a frozen record reports, judged contributor by contributor.
+    /// `then` is who was in the scope when it froze, nil when unknown.
+    func change(_ was: UsageSummaryFingerprint, _ now: UsageSummaryFingerprint, members then: Set<String>?) -> String? {
+        func wasMember(_ id: String) -> Bool { then.map { $0.contains(id) } ?? false }
         for w in now.writers where !was.writers.contains(w) { return "scope_change" }
         for h in now.handoffs where !was.handoffs.contains(h) { return "scope_change" }
         for device in was.full.keys where now.full[device] == nil {
             if roster[device] == nil || roster[device]?.unavailable == true { return "scope_change" }
         }
         for subject in was.legacy.keys where now.legacy[subject] == nil { return "scope_change" }
-        if was.full != now.full { return "correction" }
+        var newcomers: [String] = []
+        for subject in now.legacy.keys where was.legacy[subject] == nil { newcomers.append(subject) }
+        for device in now.full.keys where was.full[device] == nil { newcomers.append(device) }
+        for id in newcomers where !wasMember(id) { return "scope_change" }
+        for (device, digest) in was.full where now.full[device] != digest { return "correction" }
         for (subject, lids) in was.legacy {
             for (lid, hash) in lids where now.legacy[subject]?[lid] != hash { return "correction" }
         }
         for (subject, lids) in now.legacy {
             for lid in lids.keys where was.legacy[subject]?[lid] == nil { return "new_history" }
         }
-        return nil
+        return newcomers.isEmpty ? nil : "new_history"
     }
 
     var prints: [String: UsageSummaryFingerprint] = [:]
@@ -1295,7 +1375,8 @@ private final class Pass {
         for (key, s) in sums {
             if let day = dayRecord(key, s) { fresh[key] = day; prints[key] = print(s) }
         }
-        let (days, cut) = finalDays(fresh)
-        return .init(days: days.sorted { before($0.id, $1.id) }, states: states(), unrecoverableThrough: cut)
+        let finals = finalDays(fresh)
+        return .init(days: finals.days.sorted { before($0.id, $1.id) }, states: states(), unrecoverableThrough: finals.cut,
+                     fingerprints: finals.prints, scopeSnapshots: finals.snapshots, expiredDays: finals.expired)
     }
 }

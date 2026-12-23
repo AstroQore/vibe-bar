@@ -91,7 +91,7 @@ final class UsageReconcilerAgreementTests: UsageProjectionTestCase {
     /// change that falls on frozen days: a corrected row or new history.
     private func later(_ input: In, _ result: UsageProjectionResult, seed: UInt64) -> In {
         var next = input
-        next.reference = .init(days: result.days, states: result.states, fingerprints: result.fingerprints)
+        next.reference = UPF.published(result)
         next.trusted = result.trusted
         next.now = input.now + 5 * 86_400
         if seed % 2 == 0 {
@@ -114,15 +114,11 @@ final class UsageReconcilerAgreementTests: UsageProjectionTestCase {
         for seed in UInt64(1)...UInt64(60) {
             let input = generated(seed)
             guard case let .success(result) = UsageProjection.run(input) else { XCTFail("seed \(seed)"); continue }
-            let reference = UsageReconciler.reconcile(input)
-            XCTAssertEqual(reference.days, result.days, "seed \(seed)")
-            XCTAssertEqual(reference.states, result.states, "seed \(seed)")
+            XCTAssertEqual(UPF.disagreements(result, UsageReconciler.reconcile(input)), [], "seed \(seed)")
             // A second run over its own published result: freezing and markings.
             let next = later(input, result, seed: seed)
             guard case let .success(later) = UsageProjection.run(next) else { XCTFail("seed \(seed) later"); continue }
-            let laterReference = UsageReconciler.reconcile(next)
-            XCTAssertEqual(laterReference.days, later.days, "seed \(seed) later")
-            XCTAssertEqual(laterReference.states, later.states, "seed \(seed) later")
+            XCTAssertEqual(UPF.disagreements(later, UsageReconciler.reconcile(next)), [], "seed \(seed) later")
         }
     }
 
@@ -159,11 +155,42 @@ final class UsageReconcilerAgreementTests: UsageProjectionTestCase {
             var input = generated(seed)
             input.scope = .custom([UPF.macB, UPF.macC, UPF.w1, UPF.subject])
             guard case let .success(result) = UsageProjection.run(input) else { XCTFail("seed \(seed)"); continue }
-            XCTAssertEqual(UsageReconciler.reconcile(input).days, result.days, "seed \(seed)")
+            XCTAssertEqual(UPF.disagreements(result, UsageReconciler.reconcile(input)), [], "seed \(seed)")
         }
     }
 
     func testBusyScenarioAgrees() {
         project(UsageProjectionShuffleTests.busyInput())
+    }
+
+    /// The comparison itself can fail: an altered day amount or an altered
+    /// fingerprint is reported, so agreement is not vacuous.
+    func testComparisonCatchesAlteredDayAndFingerprint() throws {
+        let input = generated(3)
+        let next = later(input, try XCTUnwrap(success(input)), seed: 3)
+        let result = try XCTUnwrap(success(next))
+        let reference = UsageReconciler.reconcile(next)
+        XCTAssertEqual(UPF.disagreements(result, reference), [])
+        XCTAssertFalse(result.days.isEmpty)
+        XCTAssertFalse(result.fingerprints.isEmpty)
+
+        var day = result
+        day.days[0].tokens += 1
+        XCTAssertEqual(UPF.disagreements(day, reference), ["day \(result.days[0].id)"])
+
+        var print = result
+        let id = try XCTUnwrap(print.fingerprints.keys.sorted().first)
+        print.fingerprints[id]?.writers.append("0c000000-0000-4000-8000-00000000000c@altered")
+        XCTAssertEqual(UPF.disagreements(print, reference), ["fingerprint \(id)"])
+
+        var scope = result
+        let digest = try XCTUnwrap(scope.scopeSnapshots.keys.first)
+        scope.scopeSnapshots[digest]?.append("altered")
+        XCTAssertEqual(UPF.disagreements(scope, reference), ["scopeSnapshots"])
+    }
+
+    private func success(_ input: In) -> UsageProjectionResult? {
+        if case let .success(result) = UsageProjection.run(input) { return result }
+        return nil
     }
 }

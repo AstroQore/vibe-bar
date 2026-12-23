@@ -231,6 +231,48 @@ extension UPF {
     static func bytes(_ result: UsageProjectionResult) -> [Data] {
         result.days.map { (try? $0.payload.encoded()) ?? Data() } + result.states.map { (try? $0.payload.encoded()) ?? Data() }
     }
+
+    /// Everything the calculator returns besides the records that must also
+    /// be order-free: the trusted sets, fingerprints and scope snapshots, the
+    /// writer drafts, diagnostics and expired custom days.
+    static func sideOutputDifferences(_ a: UsageProjectionResult, _ b: UsageProjectionResult) -> [String] {
+        var out: [String] = []
+        if a.trusted != b.trusted { out.append("trusted") }
+        if a.fingerprints != b.fingerprints { out.append("fingerprints") }
+        if a.scopeSnapshots != b.scopeSnapshots { out.append("scopeSnapshots") }
+        if a.writerRevisionDrafts != b.writerRevisionDrafts { out.append("writerRevisionDrafts") }
+        if a.diagnostics != b.diagnostics { out.append("diagnostics") }
+        if a.expiredDays != b.expiredDays { out.append("expiredDays") }
+        return out
+    }
+
+    /// Where the reconciler and the calculator disagree; empty when they
+    /// agree on every record, the final-day fingerprints and the snapshots.
+    static func disagreements(_ result: UsageProjectionResult, _ reference: UsageReconciler.Output) -> [String] {
+        var out: [String] = []
+        if reference.days != result.days {
+            let ids = Set(result.days.map(\.id)).union(reference.days.map(\.id)).sorted()
+            for id in ids where result.days.first(where: { $0.id == id }) != reference.days.first(where: { $0.id == id }) {
+                out.append("day \(id)")
+            }
+            if out.isEmpty { out.append("days") }
+        }
+        if reference.states != result.states { out.append("states") }
+        if reference.unrecoverableThrough != result.unrecoverableThrough { out.append("unrecoverableThrough") }
+        if reference.fingerprints != result.fingerprints {
+            let ids = Set(result.fingerprints.keys).union(reference.fingerprints.keys).sorted()
+            for id in ids where result.fingerprints[id] != reference.fingerprints[id] { out.append("fingerprint \(id)") }
+        }
+        if reference.scopeSnapshots != result.scopeSnapshots { out.append("scopeSnapshots") }
+        if reference.expiredDays != result.expiredDays { out.append("expiredDays") }
+        return out
+    }
+
+    /// The reference input of the next run over `result`.
+    static func published(_ result: UsageProjectionResult, inherited: Bool = false) -> In.Reference {
+        In.Reference(days: result.days, states: result.states, unrecoverableThrough: result.unrecoverableThrough,
+                     fingerprints: result.fingerprints, scopeSnapshots: result.scopeSnapshots, inherited: inherited)
+    }
 }
 
 class UsageProjectionTestCase: XCTestCase {
@@ -255,15 +297,11 @@ class UsageProjectionTestCase: XCTestCase {
             }
             XCTAssertEqual(UPF.bytes(other), expected, label, file: file, line: line)
             XCTAssertEqual(other.summaryDigest, result.summaryDigest, file: file, line: line)
-            let reference = UsageReconciler.reconcile(variant)
-            XCTAssertEqual(reference.days, result.days, "reconciler days, \(label)", file: file, line: line)
-            XCTAssertEqual(reference.states, result.states, "reconciler states, \(label)", file: file, line: line)
-            XCTAssertEqual(reference.unrecoverableThrough, result.unrecoverableThrough, label, file: file, line: line)
+            XCTAssertEqual(UPF.sideOutputDifferences(other, result), [], label, file: file, line: line)
+            XCTAssertEqual(UPF.disagreements(result, UsageReconciler.reconcile(variant)), [], "reconciler, \(label)",
+                           file: file, line: line)
         }
-        let reference = UsageReconciler.reconcile(input)
-        XCTAssertEqual(reference.days, result.days, "reconciler days", file: file, line: line)
-        XCTAssertEqual(reference.states, result.states, "reconciler states", file: file, line: line)
-        XCTAssertEqual(reference.unrecoverableThrough, result.unrecoverableThrough, file: file, line: line)
+        XCTAssertEqual(UPF.disagreements(result, UsageReconciler.reconcile(input)), [], "reconciler", file: file, line: line)
         return result
     }
 }

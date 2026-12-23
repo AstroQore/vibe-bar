@@ -19,29 +19,57 @@ extension UsageProjection {
         return retention >= earliest
     }
 
+    static let scopeLabel = "vibebar/v2/summary-scope"
+
+    /// Digest of one scope snapshot: the sorted member ids under an object.
+    static func scopeDigest(_ members: [String]) -> String {
+        (try? SyncCrypto.hash(scopeLabel, .object(["members": .array(members.map(SyncJSON.string))])))
+            .map(SyncCrypto.b64) ?? ""
+    }
+
     /// Which change a frozen record would take, or nil (§ 6 step 12).
+    /// `members` is the scope snapshot the record froze with, nil when that
+    /// snapshot is unknown: then nothing can be shown to have been a member,
+    /// and a contributor the record did not list counts as a scope change.
     static func regenerateReason(stored: UsageSummaryFingerprint, current: UsageSummaryFingerprint,
-                                 departed: (String) -> Bool) -> String? {
+                                 members: Set<String>?, departed: (String) -> Bool) -> String? {
+        func member(_ id: String) -> Bool { members?.contains(id) == true }
         if !Set(current.writers).isSubset(of: Set(stored.writers))
             || !Set(current.handoffs).isSubset(of: Set(stored.handoffs)) {
             return "scope_change"
         }
         if stored.full.keys.contains(where: { current.full[$0] == nil && departed($0) }) { return "scope_change" }
         if stored.legacy.keys.contains(where: { current.legacy[$0] == nil }) { return "scope_change" }
-        if stored.full != current.full { return "correction" }
-        var added = false
+        // A contributor the record never listed that was outside the scope
+        // when the day froze has entered it since.
+        if current.legacy.keys.contains(where: { stored.legacy[$0] == nil && !member($0) })
+            || current.full.keys.contains(where: { stored.full[$0] == nil && !member($0) }) {
+            return "scope_change"
+        }
+        if stored.full.contains(where: { current.full[$0.key] != $0.value }) { return "correction" }
         for (subject, lids) in stored.legacy {
             let now = current.legacy[subject] ?? [:]
             if lids.contains(where: { now[$0.key] != $0.value }) { return "correction" }
         }
+        // What is left is new data from members: more facts of a listed
+        // subject, or the first facts or rows of a member that had none.
         for (subject, lids) in current.legacy where lids.keys.contains(where: { stored.legacy[subject]?[$0] == nil }) {
-            added = true
+            return "new_history"
         }
-        return added ? "new_history" : nil
+        if current.full.keys.contains(where: { stored.full[$0] == nil }) { return "new_history" }
+        return nil
     }
 }
 
 extension UsageProjectionContext {
+    /// A snapshot handed back in the reference, only when its members still
+    /// hash to the digest that names it.
+    func storedSnapshot(_ digest: String?) -> [String]? {
+        guard let digest, let members = input.reference.scopeSnapshots[digest] else { return nil }
+        let sorted = members.sorted(by: Self.less)
+        return UsageProjection.scopeDigest(sorted) == digest ? sorted : nil
+    }
+
     /// § 6 step 12: freezing, markings, inheritance and
     /// `unrecoverable_through`.
     func finalise() throws {
@@ -65,6 +93,11 @@ extension UsageProjectionContext {
             if unrecoverable.map({ Self.less($0, last) }) ?? true { unrecoverable = last }
         }
         unrecoverableThrough = unrecoverable
+        // The scope snapshot of this run: every full device and every shared
+        // legacy subject, contributing or not. Records frozen now refer to it.
+        let members = Set(input.devices.filter { $0.kind == .full && !$0.unavailable }.map(\.id))
+            .union(legacy.values.filter(\.sharing).map(\.id)).sorted(by: Self.less)
+        let scope = UsageProjection.scopeDigest(members)
         let reference = Dictionary(input.reference.days.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         let withdrawn = Set(legacy.values.filter { $0.revision != nil && !$0.sharing }.map(\.id))
         var unavailableDays: Set<String> = []
@@ -88,7 +121,10 @@ extension UsageProjectionContext {
             if let carried = reference[id], let final = carried.final {
                 var day = carried
                 var print = input.reference.fingerprints[id] ?? currentPrints[id] ?? UsageSummaryFingerprint()
-                if input.reference.fingerprints[id] == nil { print.frozenReason = final == "frozen" ? carried.finalReason : nil }
+                if input.reference.fingerprints[id] == nil {
+                    print.frozenReason = final == "frozen" ? carried.finalReason : nil
+                    print.scope = scope
+                }
                 fingerprints[id] = print
                 let dayKey = carried.tool.rawValue + "|" + carried.day
                 let withdrawnRecord = carried.subject.map { withdrawn.contains($0) && carried.sources.contains("legacy_hour") }
@@ -109,6 +145,7 @@ extension UsageProjectionContext {
                 } else if input.reference.fingerprints[id] != nil,
                           let reason = UsageProjection.regenerateReason(
                               stored: print, current: currentPrints[id] ?? UsageSummaryFingerprint(),
+                              members: storedSnapshot(print.scope).map(Set.init),
                               departed: departed) {
                     day.final = "regenerate"
                     day.finalReason = reason
@@ -126,6 +163,7 @@ extension UsageProjectionContext {
                 day.finalReason = nil
                 var print = currentPrints[id] ?? UsageSummaryFingerprint()
                 print.frozenReason = nil
+                print.scope = scope
                 fingerprints[id] = print
                 days.append(day)
             } else if var fresh = computed[id] {
@@ -133,8 +171,17 @@ extension UsageProjectionContext {
                 fresh.finalReason = late ? "late" : nil
                 var print = currentPrints[id] ?? UsageSummaryFingerprint()
                 print.frozenReason = fresh.finalReason
+                print.scope = scope
                 fingerprints[id] = print
                 days.append(fresh)
+            }
+        }
+        for print in fingerprints.values {
+            guard let digest = print.scope, scopeSnapshots[digest] == nil else { continue }
+            if digest == scope {
+                scopeSnapshots[digest] = members
+            } else if let kept = storedSnapshot(digest) {
+                scopeSnapshots[digest] = kept
             }
         }
     }

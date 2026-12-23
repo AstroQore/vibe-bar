@@ -171,6 +171,9 @@ public struct UsageProjectionResult: Sendable {
     public var stateCount: Int
     public var trusted: [UsageSummaryInput.TrustedLegacySet]
     public var fingerprints: [String: UsageSummaryFingerprint]
+    /// Every scope snapshot `fingerprints` refers to: digest → sorted member
+    /// ids. Kept beside the fingerprints and handed back in the reference.
+    public var scopeSnapshots: [String: [String]]
     public var writerRevisionDrafts: [UsageProjectionWriterDraft]
     public var differenceReport: [String: UsageProjectionDifference]
     public var diagnostics: [String]

@@ -347,16 +347,21 @@ public struct UsageSummaryInput: Sendable {
         public var states: [UsageSummaryState]
         public var unrecoverableThrough: String?
         public var fingerprints: [String: UsageSummaryFingerprint]
+        /// Scope snapshots the fingerprints refer to: digest → the sorted ids
+        /// of the legacy subjects and full devices that were in the scope
+        /// when those days froze (§ 6 step 12, "Later changes are reported").
+        public var scopeSnapshots: [String: [String]]
         /// True on the first run of a term: `days` and `states` are the
         /// predecessor's verified result (§ 6 step 12, Inheritance).
         public var inherited: Bool
         public init(days: [UsageSummaryDay] = [], states: [UsageSummaryState] = [],
                     unrecoverableThrough: String? = nil, fingerprints: [String: UsageSummaryFingerprint] = [:],
-                    inherited: Bool = false) {
+                    scopeSnapshots: [String: [String]] = [:], inherited: Bool = false) {
             self.days = days
             self.states = states
             self.unrecoverableThrough = unrecoverableThrough
             self.fingerprints = fingerprints
+            self.scopeSnapshots = scopeSnapshots
             self.inherited = inherited
         }
         public static let empty = Reference()
@@ -424,13 +429,19 @@ public struct UsageSummaryFingerprint: Sendable, Equatable {
     public var handoffs: [String]
     /// The `final_reason` the record was frozen with (`nil` or `late`).
     public var frozenReason: String?
+    /// Digest of the scope snapshot taken when the record froze: which legacy
+    /// subjects and full devices were members of the scope then, whether or
+    /// not they contributed to this day. The member list itself travels once
+    /// per snapshot, in `scopeSnapshots`, not in every frozen day.
+    public var scope: String?
     public init(full: [String: String] = [:], legacy: [String: [String: String]] = [:], writers: [String] = [],
-                handoffs: [String] = [], frozenReason: String? = nil) {
+                handoffs: [String] = [], frozenReason: String? = nil, scope: String? = nil) {
         self.full = full
         self.legacy = legacy
         self.writers = writers
         self.handoffs = handoffs
         self.frozenReason = frozenReason
+        self.scope = scope
     }
 }
 

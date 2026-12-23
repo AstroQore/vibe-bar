@@ -67,11 +67,12 @@ final class UsageProjectionShuffleTests: UsageProjectionTestCase {
         let input = Self.busyInput()
         let first = project(input)
         var again = input
-        again.reference = .init(days: first.days, states: first.states, fingerprints: first.fingerprints)
+        again.reference = UPF.published(first)
         again.trusted = first.trusted
         let second = project(again)
         XCTAssertEqual(UPF.bytes(second), UPF.bytes(first))
         XCTAssertEqual(second.fingerprints, first.fingerprints)
+        XCTAssertEqual(second.scopeSnapshots, first.scopeSnapshots)
     }
 
     /// Splitting one producer's history into more parts, or one owner's
