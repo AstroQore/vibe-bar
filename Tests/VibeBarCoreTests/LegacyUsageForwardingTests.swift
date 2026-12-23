@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import SQLite3
 import XCTest
 @testable import VibeBarCore
 
@@ -293,24 +294,40 @@ final class LegacyUsageForwardingTests: XCTestCase {
         guard let raw = ProcessInfo.processInfo.environment["VIBEBAR_LEGACY_BENCHMARK_COUNT"],
               let count = Int(raw), count >= 20 else { throw XCTSkip("Set VIBEBAR_LEGACY_BENCHMARK_COUNT") }
         let f = try await fixture()
-        let second = UUID(uuidString: "00000000-0000-4000-8000-000000000021")!
-        let batchSize = 400
-        for (index, start) in stride(from: 0, to: count, by: batchSize).enumerated() {
-            let id = index.isMultiple(of: 2) ? producer : second
-            let sequence = index / 2 + 1
-            let batch = try Self.body(workspace: remoteWorkspace, producer: id, sequence: sequence,
-                                     hour: String(format: "%02d", index / 2 % 24),
-                                     count: min(batchSize, count - start), eventOffset: start)
-            _ = try await f.remote.importBatch(batch, sequence: Int64(sequence), receivedAt: now)
+        await f.transport.discardCapturedBodies()
+        let producers = [producer] + (21...23).map {
+            UUID(uuidString: String(format: "00000000-0000-4000-8000-%012d", $0))!
         }
-        try await enable(f)
-        try await f.publisher.debugShareLegacyHistory(workspace: remoteWorkspace, producer: second,
-            name: "Synthetic Linux 2", timeZone: "UTC", enabled: true)
+        let db = try SyncDatabase(url: f.remote.location, flags: SQLITE_OPEN_READWRITE)
+        let origin = Int64(now.timeIntervalSince1970) - 365 * 86_400
+        for (index, id) in producers.enumerated() {
+            let share = count / producers.count + (index < count % producers.count ? 1 : 0)
+            try db.transaction {
+                try db.run("""
+                    WITH RECURSIVE seed(i) AS (
+                        SELECT 0 UNION ALL SELECT i+1 FROM seed WHERE i+1<?
+                    )
+                    INSERT INTO remote_usage_facts
+                    SELECT ?,?,printf('synthetic-forwarding-%030d',i),'benchmark',1,'codex',?+(i/400)*3600,?,
+                           'synthetic',13,5,0,0,0,0,NULL,1,NULL,'exact',1 FROM seed
+                    """,
+                    [.int(Int64(share)), .text(remoteWorkspace.uuidString.lowercased()), .text(id.uuidString.lowercased()),
+                     .int(origin), .int(origin)])
+                try db.run("INSERT INTO remote_imported_batches VALUES (?,?,1,?)",
+                           [.text(remoteWorkspace.uuidString.lowercased()), .text(id.uuidString.lowercased()), .int(origin)])
+            }
+        }
+        try await f.publisher.debugConfigureLegacyForwarding(ledger: f.remote)
+        for (index, id) in producers.enumerated() {
+            try await f.publisher.debugShareLegacyHistory(workspace: remoteWorkspace, producer: id,
+                name: "Synthetic Linux \(index)", timeZone: "UTC", enabled: true)
+        }
         let clock = ContinuousClock()
         var rounds: [Duration] = []
         var nativeSend: [Duration] = []
         let start = clock.now
-        for revision in 1...100 {
+        var forwarded: Int64 = 0
+        for revision in 1...500 {
             try await ingestLocal(f, input: 100 + revision, revision: revision)
             let requestIndex = await f.transport.usageEnvelopes
             let round = clock.now
@@ -318,15 +335,28 @@ final class LegacyUsageForwardingTests: XCTestCase {
             let sent = await f.transport.usageSendTimes
             if sent.indices.contains(requestIndex) { nativeSend.append(round.duration(to: sent[requestIndex])) }
             rounds.append(round.duration(to: clock.now))
-            if try await f.parts().flatMap(\.facts).count == count { break }
+            forwarded = 0
+            for id in producers {
+                forwarded += try await f.engine.store.legacyForwardingIndexedCount(via: id.uuidString.lowercased())
+            }
+            if forwarded == count { break }
         }
-        let facts = try await f.parts().flatMap(\.facts)
-        XCTAssertEqual(facts.count, count)
+        let backfill = start.duration(to: clock.now)
+        XCTAssertEqual(forwarded, Int64(count))
+        let batch = try Self.body(workspace: remoteWorkspace, producer: producer, sequence: 2,
+                                  count: 100, eventOffset: count)
+        _ = try await f.remote.importBatch(batch, sequence: 2, receivedAt: now)
+        let incrementStart = clock.now
+        try await f.publisher.publish()
+        let increment = incrementStart.duration(to: clock.now)
+        let updated = try await f.engine.store.projectedLegacyEvidence(via: producer.uuidString.lowercased(), changes: [])
+        XCTAssertEqual(updated.count, Int64(count / producers.count + 100))
         var resource = rusage()
         getrusage(RUSAGE_SELF, &resource)
-        print("legacy-benchmark facts=\(facts.count) producers=2 rounds=\(rounds.count) total=\(start.duration(to: clock.now))"
+        print("legacy-benchmark facts=\(forwarded) producers=\(producers.count) rounds=\(rounds.count) total=\(backfill)"
               + " max_round=\(rounds.max() ?? .zero) peak_rss_bytes=\(resource.ru_maxrss)"
-              + " max_native_send=\(nativeSend.max() ?? .zero)")
+              + " max_native_send=\(nativeSend.max() ?? .zero) incremental_100=\(increment)")
+
     }
 
     func testJournalBeforeOutboxCanResumeWithoutSkippingParts() async throws {
@@ -380,6 +410,73 @@ final class LegacyUsageForwardingTests: XCTestCase {
         let facts = try await f.parts().flatMap(\.facts)
         XCTAssertEqual(coverage?.importedThrough, 2)
         XCTAssertEqual(coverage?.factsDigest, UsageSummaryInput.factsDigest(facts))
+    }
+
+    func testReplacedLedgerReopensWithoutReconfiguringPublisher() async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1, count: 2)
+        try await enable(f)
+        try await f.publisher.publish()
+
+        let directory = f.remote.location.deletingLastPathComponent()
+        let retired = directory.deletingLastPathComponent().appendingPathComponent("v1-retired")
+        try FileManager.default.moveItem(at: directory, to: retired)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let replacement = try RemoteUsageLedger(url: f.remote.location)
+        try await seed(replacement, sequence: 1, input: 137, eventOffset: 500)
+        try await f.publisher.publish()
+
+        let parts = try await f.parts()
+        let coverage = try await f.coverage()
+        XCTAssertEqual(parts.flatMap(\.facts).map(\.input), [137])
+        XCTAssertEqual(coverage?.factCount, 1)
+        XCTAssertEqual(coverage?.factsDigest, UsageSummaryInput.factsDigest(parts.flatMap(\.facts)))
+    }
+
+    func testMissingLedgerRecordsProducerDiagnosticBeforeJournal() async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1)
+        try await enable(f)
+        let directory = f.remote.location.deletingLastPathComponent()
+        let retired = directory.deletingLastPathComponent().appendingPathComponent("v1-missing")
+        try FileManager.default.moveItem(at: directory, to: retired)
+        try await f.publisher.publish()
+        let state = try await f.engine.store.metadata("usage_legacy_forwarding")
+        let journal = try await f.engine.store.legacyUsageJournal()
+        XCTAssertEqual(state?["progress"]?[producer.uuidString.lowercased()]?["diagnostic"], .string("legacy_ledger"))
+        XCTAssertNil(journal)
+    }
+
+    func testForwardingPageStopsBetweenWholeHours() async throws {
+        let f = try await fixture()
+        for index in 1...3 {
+            try await seed(f.remote, sequence: index, hour: "0\(index + 2)", count: 3, eventOffset: index * 10)
+        }
+        let revision = try await f.remote.forwardingRevision(workspace: remoteWorkspace, producer: producer)
+        let page = try await f.remote.forwardingSnapshot(workspace: remoteWorkspace, producer: producer, through: revision,
+                                                        now: Int64(now.timeIntervalSince1970), limit: 4)
+        XCTAssertTrue(page.more)
+        XCTAssertEqual(page.facts.count, 3)
+        let next = try await f.remote.forwardingSnapshot(workspace: remoteWorkspace, producer: producer, through: revision,
+            now: Int64(now.timeIntervalSince1970), frontier: page.end, limit: 4)
+        XCTAssertEqual(next.facts.count, 3)
+        XCTAssertTrue(Set(page.facts.map(\.time)).isDisjoint(with: Set(next.facts.map(\.time))))
+    }
+
+    func testMissingForwardingIndexRebuildsFromAcknowledgedParts() async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1, count: 5)
+        try await enable(f)
+        try await f.publisher.publish()
+        try await f.engine.store.replaceLegacyForwardingIndex(via: producer.uuidString.lowercased(), parts: [])
+        try await seed(f.remote, sequence: 2, hour: "07", count: 3, eventOffset: 30)
+        try await f.publisher.publish()
+        let parts = try await f.parts()
+        let coverage = try await f.coverage()
+        let indexed = try await f.engine.store.projectedLegacyEvidence(via: producer.uuidString.lowercased(), changes: [])
+        XCTAssertEqual(parts.flatMap(\.facts).count, 8)
+        XCTAssertEqual(indexed.digest, UsageSummaryInput.factsDigest(parts.flatMap(\.facts)))
+        XCTAssertEqual(coverage?.factsDigest, indexed.digest)
     }
 
     func testUnreadyImporterPublishesLinuxWithoutChangingLocalUsage() async throws {
@@ -723,7 +820,9 @@ final class LegacyUsageForwardingTests: XCTestCase {
         let owner = credential.device
         let local = try UsageEventLedger(url: root.appendingPathComponent("local.sqlite3"))
         await local.debugSetSyncPricingInProgress(true)
-        let remote = try RemoteUsageLedger(url: root.appendingPathComponent("remote.sqlite3"))
+        let remoteDirectory = root.appendingPathComponent("v1-ledger")
+        try FileManager.default.createDirectory(at: remoteDirectory, withIntermediateDirectories: false)
+        let remote = try RemoteUsageLedger(url: remoteDirectory.appendingPathComponent("remote.sqlite3"))
         return .init(engine: engine, publisher: SyncUsagePublisher(ledger: local, engine: engine, homeDirectory: home,
                                                                   clock: { [now] in now }),
                      remote: remote, local: local, transport: transport, home: home, owner: owner, vault: vault)
@@ -776,8 +875,11 @@ final class LegacyUsageForwardingTests: XCTestCase {
         private(set) var writes = 0
         private(set) var usageEnvelopes = 0
         private(set) var usageBodies: [Data] = []
+        private var captureBodies = true
         private(set) var usageSendTimes: [ContinuousClock.Instant] = []
         private let session = URLSession(configuration: .ephemeral)
+
+        func discardCapturedBodies() { captureBodies = false; usageBodies.removeAll() }
 
         func inject(_ fault: Fault) { self.fault = fault }
 
@@ -792,7 +894,7 @@ final class LegacyUsageForwardingTests: XCTestCase {
             if usage {
                 usageEnvelopes += 1
                 usageSendTimes.append(ContinuousClock().now)
-                if let body = request.httpBody { usageBodies.append(body) }
+                if captureBodies, let body = request.httpBody { usageBodies.append(body) }
                 if case .stopBeforeSend = fault {
                     fault = nil
                     throw CancellationError()
