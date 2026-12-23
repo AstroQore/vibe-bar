@@ -95,6 +95,36 @@ public actor RemoteUsageLedger {
                 imported_at INTEGER NOT NULL,
                 PRIMARY KEY(workspace_id, producer_id, sequence)
             );
+            CREATE TABLE IF NOT EXISTS remote_forwarding_revision (
+                id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL
+            );
+            INSERT OR IGNORE INTO remote_forwarding_revision VALUES (1, 0);
+            CREATE TABLE IF NOT EXISTS remote_forwarding_dirty (
+                workspace TEXT NOT NULL, producer TEXT NOT NULL, tool TEXT NOT NULL,
+                hour INTEGER NOT NULL, revision INTEGER NOT NULL,
+                PRIMARY KEY(workspace, producer, tool, hour)
+            ) WITHOUT ROWID;
+            CREATE TRIGGER IF NOT EXISTS remote_forwarding_insert
+            AFTER INSERT ON remote_usage_facts BEGIN
+                INSERT INTO remote_forwarding_dirty
+                VALUES (NEW.workspace_id, NEW.producer_id, NEW.tool,
+                        NEW.occurred_at - ((NEW.occurred_at % 3600 + 3600) % 3600),
+                        (SELECT revision FROM remote_forwarding_revision WHERE id=1))
+                ON CONFLICT(workspace, producer, tool, hour) DO UPDATE SET revision=excluded.revision;
+            END;
+            CREATE TRIGGER IF NOT EXISTS remote_forwarding_update
+            AFTER UPDATE ON remote_usage_facts BEGIN
+                INSERT INTO remote_forwarding_dirty
+                VALUES (OLD.workspace_id, OLD.producer_id, OLD.tool,
+                        OLD.occurred_at - ((OLD.occurred_at % 3600 + 3600) % 3600),
+                        (SELECT revision FROM remote_forwarding_revision WHERE id=1))
+                ON CONFLICT(workspace, producer, tool, hour) DO UPDATE SET revision=excluded.revision;
+                INSERT INTO remote_forwarding_dirty
+                VALUES (NEW.workspace_id, NEW.producer_id, NEW.tool,
+                        NEW.occurred_at - ((NEW.occurred_at % 3600 + 3600) % 3600),
+                        (SELECT revision FROM remote_forwarding_revision WHERE id=1))
+                ON CONFLICT(workspace, producer, tool, hour) DO UPDATE SET revision=excluded.revision;
+            END;
             CREATE TABLE IF NOT EXISTS remote_sync_state (
                 workspace_id TEXT PRIMARY KEY,
                 relay_cursor TEXT,
@@ -206,6 +236,8 @@ public actor RemoteUsageLedger {
             guard payload.previousSequence == (sequence == 1 ? nil : sequence - 1) else {
                 throw RemoteSyncError.sequenceGap(expected: expected, received: sequence)
             }
+
+            try execute("UPDATE remote_forwarding_revision SET revision=revision+1 WHERE id=1")
 
             for operation in payload.operations {
                 guard case let .sourceReset(reset) = operation else { continue }
@@ -343,6 +375,9 @@ public actor RemoteUsageLedger {
                 """,
                 [.text(workspace), .text(producer), .integer(sequence), .integer(stamp)]
             )
+            try execute("""
+                UPDATE remote_forwarding_revision SET revision=revision+1 WHERE id=1 AND changes()>0
+                """)
             try run(
                 """
                 INSERT INTO remote_machines(
@@ -675,6 +710,117 @@ public actor RemoteUsageLedger {
     private func clampedAdd(_ lhs: Int, _ rhs: Int) -> Int {
         let (sum, overflow) = lhs.addingReportingOverflow(rhs)
         return overflow ? Int.max : sum
+    }
+
+    struct ForwardingHour: Hashable, Sendable {
+        let tool: String
+        let hour: Int64
+    }
+
+    struct ForwardingFact: Sendable {
+        let tool: String
+        let time: Int64
+        let tokens: Int64
+        let wire: SyncJSON
+    }
+
+    struct ForwardingSnapshot: Sendable {
+        let revision: Int64
+        let firstSequence: Int64?
+        let sequence: Int64
+        let stuck: Bool
+        let facts: [ForwardingFact]
+        let dirty: Set<ForwardingHour>
+    }
+
+    func forwardingRevision() throws -> Int64 {
+        try scalarInt64("SELECT revision FROM remote_forwarding_revision WHERE id=1", []) ?? 0
+    }
+
+    /// All reads share one SQLite snapshot, including when another connection
+    /// imports a correction while the publisher is looking at these facts.
+    func forwardingSnapshot(workspace: UUID, producer: UUID, through revision: Int64) throws -> ForwardingSnapshot {
+        let workspaceID = workspace.uuidString.lowercased()
+        let producerID = producer.uuidString.lowercased()
+        let identity: [Binding] = [.text(workspaceID), .text(producerID)]
+        try execute("BEGIN")
+        do {
+            let currentRevision = try forwardingRevision()
+            let first = try scalarInt64("""
+                SELECT MIN(sequence) FROM remote_imported_batches WHERE workspace_id=? AND producer_id=?
+                """, identity)
+            let sequence = try scalarInt64("""
+                SELECT last_sequence FROM remote_machines WHERE workspace_id=? AND producer_id=?
+                """, identity) ?? 0
+            let sources = try scalarText("""
+                SELECT source_status_json FROM remote_machines WHERE workspace_id=? AND producer_id=?
+                """, identity)
+            let states = sources.flatMap { try? JSONDecoder().decode([String: String].self, from: Data($0.utf8)) }
+            let dirtyRows = try prepare("""
+                SELECT tool,hour FROM remote_forwarding_dirty WHERE workspace=? AND producer=? AND revision>?
+                """)
+            defer { sqlite3_finalize(dirtyRows) }
+            for (index, value) in (identity + [.integer(revision)]).enumerated() {
+                bind(value, at: Int32(index + 1), to: dirtyRows)
+            }
+            var dirty: Set<ForwardingHour> = []
+            while true {
+                let result = sqlite3_step(dirtyRows)
+                if result == SQLITE_DONE { break }
+                guard result == SQLITE_ROW, let tool = columnText(dirtyRows, 0) else {
+                    throw RemoteSyncError.invalidPayload
+                }
+                dirty.insert(.init(tool: tool, hour: sqlite3_column_int64(dirtyRows, 1)))
+            }
+
+            let rows = try prepare("""
+                SELECT event_key,tool,occurred_at,model,input_tokens,output_tokens,cache_read_tokens,
+                       cache_creation_tokens,reasoning_tokens,tool_tokens,total_only_tokens,
+                       request_count,service_tier,accounting,parser_version,source_generation
+                FROM remote_usage_facts WHERE workspace_id=? AND producer_id=? ORDER BY occurred_at
+                """)
+            defer { sqlite3_finalize(rows) }
+            for (index, value) in identity.enumerated() { bind(value, at: Int32(index + 1), to: rows) }
+            var facts: [ForwardingFact] = []
+            while true {
+                let result = sqlite3_step(rows)
+                if result == SQLITE_DONE { break }
+                guard result == SQLITE_ROW, let key = columnText(rows, 0), let tool = columnText(rows, 1) else {
+                    throw RemoteSyncError.invalidPayload
+                }
+                try Task.checkCancellation()
+                func number(_ index: Int32) -> Int64 { sqlite3_column_int64(rows, index) }
+                func text(_ index: Int32) -> SyncJSON {
+                    columnText(rows, index).map(SyncJSON.string) ?? .null
+                }
+                let total: SyncJSON = sqlite3_column_type(rows, 10) == SQLITE_NULL ? .null : .int(number(10))
+                let output = tool == "antigravity" && number(5) > 0
+                    ? number(5) : number(5) + number(8) + number(9)
+                let time = number(2)
+                let wire: SyncJSON = .object([
+                    "lid": .string(UsageSummaryInput.legacyID(workspace: workspaceID, producer: producerID, eventKey: key)),
+                    "t": .int(time), "m": text(3), "in": .int(number(4)), "out": .int(number(5)),
+                    "cr": .int(number(6)), "cw": .int(number(7)), "rs": .int(number(8)), "tl": .int(number(9)),
+                    "total": total, "n": .int(number(11)), "tier": text(12), "acct": text(13),
+                    "p": .int(number(14)), "g": .int(number(15)),
+                    "ex": tool == "grok" && total != .null ? .string("context_size") : .null
+                ])
+                facts.append(.init(tool: tool, time: time,
+                                   tokens: total.number ?? (number(4) + number(6) + number(7) + output), wire: wire))
+            }
+            try execute("COMMIT")
+            return .init(revision: currentRevision, firstSequence: first, sequence: sequence,
+                         stuck: states?.values.contains("stuck") == true, facts: facts, dirty: dirty)
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
+    }
+
+    func confirmForwardingSnapshot(workspace: UUID, producer: UUID, revision: Int64) throws {
+        try run("""
+            DELETE FROM remote_forwarding_dirty WHERE workspace=? AND producer=? AND revision<=?
+            """, [.text(workspace.uuidString.lowercased()), .text(producer.uuidString.lowercased()), .integer(revision)])
     }
 
     private struct UsageRow {
