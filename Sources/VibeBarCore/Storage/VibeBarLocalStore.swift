@@ -16,28 +16,33 @@ public enum VibeBarLocalStore {
 
     private static let isTestProcess = NSClassFromString("XCTestCase") != nil
 
-    private static let systemStorePath = baseDirectory(homeDirectory: RealHomeDirectory.systemPath).path
-    private static let canonicalStorePath = URL(fileURLWithPath: RealHomeDirectory.systemPath)
-        .resolvingSymlinksInPath().appendingPathComponent(directoryName).path
+    private static let systemStoreRoot = baseDirectory(homeDirectory: RealHomeDirectory.systemPath)
 
     /// Tests must use a fixture home for quota paths and for file I/O through this store.
-    /// The check also rejects symlinks that lead to the real store.
     static func allowsStoreAccess(_ url: URL) -> Bool {
         guard isTestProcess else { return true }
+        return !isStorePath(url, under: systemStoreRoot)
+    }
+
+    /// Check both spellings of the store root, including a symlink at the root itself.
+    static func isStorePath(_ url: URL, under storeRoot: URL) -> Bool {
         let normalized = url.standardizedFileURL
+        let root = storeRoot.standardizedFileURL
         let path = normalized.path
-        if path == systemStorePath || path.hasPrefix(systemStorePath + "/") { return false }
+        if path == root.path || path.hasPrefix(root.path + "/") { return true }
+
+        let canonicalRoot = root.resolvingSymlinksInPath().path
         // Foundation may leave a symlink unresolved when the requested leaf
         // does not exist or its metadata is inaccessible. Check its ancestors too.
         var ancestor = normalized
         while ancestor.pathComponents.count > 1 {
             let canonical = ancestor.resolvingSymlinksInPath().path
-            if canonical == canonicalStorePath || canonical.hasPrefix(canonicalStorePath + "/") {
-                return false
+            if canonical == canonicalRoot || canonical.hasPrefix(canonicalRoot + "/") {
+                return true
             }
             ancestor = ancestor.deletingLastPathComponent()
         }
-        return true
+        return false
     }
 
     private static func requireStoreAccess(_ url: URL) {

@@ -8,17 +8,32 @@ import XCTest
 /// while it kept drawing hours-old buckets.
 @MainActor
 final class QuotaServiceFreshnessTests: XCTestCase {
-    func testTestProcessRejectsTheRealStoreHome() throws {
-        let real = VibeBarLocalStore.baseDirectory(homeDirectory: RealHomeDirectory.systemPath)
+    func testStorePathGuardResolvesSymlinksOnBothSides() throws {
         let home = try makeTemporaryVibeBarHome()
-        let temporary = VibeBarLocalStore.baseDirectory(homeDirectory: home.path)
-        let link = home.appendingPathComponent("linked-store", isDirectory: true)
-        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
-        XCTAssertFalse(VibeBarLocalStore.allowsStoreAccess(real))
-        XCTAssertFalse(VibeBarLocalStore.allowsStoreAccess(real.appendingPathComponent("quotas/quota.json")))
-        XCTAssertFalse(VibeBarLocalStore.allowsStoreAccess(link))
-        XCTAssertFalse(VibeBarLocalStore.allowsStoreAccess(link.appendingPathComponent("quotas/quota.json")))
-        XCTAssertTrue(VibeBarLocalStore.allowsStoreAccess(temporary))
+        let root = home.appendingPathComponent("store", isDirectory: true)
+        let quotas = root.appendingPathComponent("quotas", isDirectory: true)
+        let rootLink = home.appendingPathComponent(".vibebar", isDirectory: true)
+        let quotasLink = home.appendingPathComponent("linked-quotas", isDirectory: true)
+        let unrelated = home.appendingPathComponent("store-other", isDirectory: true)
+        let files = FileManager.default
+        try files.createDirectory(at: quotas, withIntermediateDirectories: true)
+        try files.createDirectory(at: unrelated, withIntermediateDirectories: false)
+        try files.createSymbolicLink(at: rootLink, withDestinationURL: root)
+        try files.createSymbolicLink(at: quotasLink, withDestinationURL: quotas)
+
+        let missingQuota = quotas.appendingPathComponent("missing.json")
+        XCTAssertTrue(VibeBarLocalStore.isStorePath(root, under: root))
+        XCTAssertTrue(VibeBarLocalStore.isStorePath(missingQuota, under: root))
+        XCTAssertTrue(VibeBarLocalStore.isStorePath(rootLink, under: root))
+        XCTAssertTrue(VibeBarLocalStore.isStorePath(quotasLink, under: root))
+        XCTAssertTrue(VibeBarLocalStore.isStorePath(quotasLink.appendingPathComponent("missing.json"), under: root))
+
+        XCTAssertTrue(VibeBarLocalStore.isStorePath(rootLink, under: rootLink))
+        XCTAssertTrue(VibeBarLocalStore.isStorePath(root, under: rootLink))
+        XCTAssertTrue(VibeBarLocalStore.isStorePath(missingQuota, under: rootLink))
+        XCTAssertTrue(VibeBarLocalStore.isStorePath(quotasLink, under: rootLink))
+        XCTAssertFalse(VibeBarLocalStore.isStorePath(unrelated, under: root))
+        XCTAssertFalse(VibeBarLocalStore.isStorePath(unrelated, under: rootLink))
     }
 
     func testRefreshPersistsAllQuotaStoresInTheInjectedHome() async throws {
