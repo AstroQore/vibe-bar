@@ -8,14 +8,22 @@ extension UsageProjectionContext {
     func verifyCoverage() {
         // Facts are kept in `lid` order (UTF-8) so a trusted set never
         // depends on the order its parts arrived in.
+        // Two rows for one importer and subject: the later head wins, by a
+        // rule that does not depend on the order the rows arrived in.
         for var set in input.trusted {
             set.facts.sort { Self.less($0.lid, $1.lid) }
-            trusted[Self.key(set.importer, set.subject)] = set
+            let key = Self.key(set.importer, set.subject)
+            if let current = trusted[key], !Self.trustedPrecedes(current, set) { continue }
+            trusted[key] = set
         }
         let ordered = input.legacyFeeds.sorted {
             ($0.importer, $0.subject, $0.via) < ($1.importer, $1.subject, $1.via)
         }
         for feed in ordered {
+            // A6: an unavailable owner's `usage` records do not exist for
+            // this run; its feed neither refreshes a trusted set nor names a
+            // subject.
+            guard devices[feed.importer]?.unavailable != true else { continue }
             let key = Self.key(feed.importer, feed.subject)
             guard let coverage = feed.coverage, coverage.subject == feed.subject, coverage.via == feed.via else {
                 continue
@@ -36,21 +44,38 @@ extension UsageProjectionContext {
         }
     }
 
+    /// The order in which a trusted row replaces another for the same key:
+    /// head, then head hash, coverage digest and facts digest, by bytes.
+    static func trustedPrecedes(_ a: Input.TrustedLegacySet, _ b: Input.TrustedLegacySet) -> Bool {
+        if a.head != b.head { return a.head < b.head }
+        if a.headHash != b.headHash { return less(a.headHash, b.headHash) }
+        if a.coverage.factsDigest != b.coverage.factsDigest { return less(a.coverage.factsDigest, b.coverage.factsDigest) }
+        if a.coverage.factCount != b.coverage.factCount { return a.coverage.factCount < b.coverage.factCount }
+        return less(Input.factsDigest(a.facts), Input.factsDigest(b.facts))
+    }
+
     private func ownerIsFull(_ owner: String) -> Bool { devices[owner]?.kind == .full }
 
     /// § 4.6 chain rules, applied in revision order so a parent is judged first.
     private func validateRevisions() -> (valid: [String: Input.SubjectRevision], orphaned: Set<String>) {
         var valid: [String: Input.SubjectRevision] = [:]
         var orphaned: Set<String> = []
-        let known = Set(input.subjects.map { $0.subject + "|" + $0.digest })
+        let known = Set(input.subjects.filter { ownerIsFull($0.owner) }.map { $0.subject + "|" + $0.digest })
         let ordered = input.subjects.sorted {
             ($0.revision, $0.subject, $0.owner, $0.digest) < ($1.revision, $1.subject, $1.owner, $1.digest)
         }
+        // The same record (one digest) published by several owners takes
+        // its lowest valid owner, so a verbatim replay by another Mac never
+        // changes which child § 4.6 selects. `ordered` visits the owners of
+        // one digest in ascending order.
         for revision in ordered {
+            // Records that fail § 4 (here: not written by a full Mac) are
+            // ignored before anything else, an orphaned parent included.
+            guard ownerIsFull(revision.owner) else { continue }
             if let previous = revision.previous, !known.contains(revision.subject + "|" + previous) {
                 orphaned.insert(revision.subject)
             }
-            guard ownerIsFull(revision.owner) else { continue }
+            guard valid[revision.digest] == nil else { continue }
             if revision.revision == 1 {
                 if revision.origin == "legacy", revision.importer != revision.owner { continue }
                 valid[revision.digest] = revision

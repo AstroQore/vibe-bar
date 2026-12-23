@@ -184,6 +184,8 @@ public struct UsageProjectionResult: Sendable {
 public enum UsageProjectionFailure: Error, Equatable, Sendable {
     case amountOverflow(String)
     case pricingMismatch
+    /// Two entries of `devices` share an id.
+    case duplicateDevice(String)
 }
 
 enum UsageProjectionDigest {

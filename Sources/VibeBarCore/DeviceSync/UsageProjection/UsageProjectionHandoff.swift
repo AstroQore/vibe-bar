@@ -43,6 +43,12 @@ extension UsageProjectionContext {
             let binders = byWriter.filter { $0.value.contains { $0.binding == "bind" } }.count
             var state = ViaState()
             state.involved = Set(tips.map(\.writer))
+            // § 9.2: every writer whose records a resolution names, all now
+            // superseded, has an effective reject — in conflict or not.
+            for record in records where superseded.contains(record.digest) && byWriter[record.writer] == nil {
+                state.rejected.insert(record.writer)
+                state.rejectHours[record.writer] = min(state.rejectHours[record.writer] ?? record.hour, record.hour)
+            }
             if !disagree && binders <= 1 {
                 for writer in byWriter.keys.sorted(by: Self.less) {
                     guard let first = byWriter[writer]?.first else { continue }
@@ -52,10 +58,8 @@ extension UsageProjectionContext {
                         state.bound = first.hour
                     } else {
                         state.rejected.insert(writer)
+                        state.rejectHours[writer] = first.hour
                     }
-                }
-                for record in records where superseded.contains(record.digest) && byWriter[record.writer] == nil {
-                    state.rejected.insert(record.writer)
                 }
                 state.applied = tips.map(\.digest)
             } else {
@@ -78,6 +82,7 @@ extension UsageProjectionContext {
                             state.bound = first.hour
                         } else {
                             state.rejected.insert(writer)
+                            state.rejectHours[writer] = first.hour
                         }
                     }
                 } else {
@@ -109,7 +114,26 @@ extension UsageProjectionContext {
         for via in vias.keys.sorted(by: Self.less) {
             if let writer = vias[via]?.contractWriter, contracts[writer] == nil { contracts[writer] = via }
         }
-        let references = Dictionary(input.reference.states.map { ($0.subject, $0) }, uniquingKeysWith: { a, _ in a })
+        // § 9.2 lost decisions: a writer the reference result named for a
+        // subject whose applied record is no longer readable, or that it
+        // already held as `confirm_again`, stays held until the user
+        // confirms again. Keyed by writer, the `via` of that subject.
+        var lost: [String: String] = [:]
+        for state in input.reference.states.sorted(by: { Self.less($0.subject, $1.subject) }) {
+            guard let subject = legacy[state.subject], subject.sharing, let via = subject.via,
+                  state.link == "confirm_again" || state.handoffs.contains(where: { valid[$0] == nil }) else { continue }
+            for writer in state.writers where lost[writer].map({ Self.less(via, $0) }) ?? true { lost[writer] = via }
+        }
+        // § 9.3: a writer that takes part in a conflicted `via` is classified
+        // by the conflict whatever its marker says now.
+        var participant: [String: String] = [:]
+        for via in vias.keys.sorted(by: Self.less).reversed() {
+            guard let state = vias[via], state.conflict, sharedByVia[via] != nil else { continue }
+            for writer in state.involved { participant[writer] = via }
+        }
+        func firstEvent(_ id: String) -> Int64? {
+            (input.writerEvents[id] ?? []).filter { $0.via == nil && $0.tool.supportsTokenCost }.map(\.t).min()
+        }
         for device in input.devices.sorted(by: { Self.less($0.id, $1.id) })
         where device.kind == .writer && !device.unavailable {
             let id = device.id
@@ -144,10 +168,40 @@ extension UsageProjectionContext {
                 }
                 continue
             }
-            guard let marker = device.marker, Input.isUUID(marker.via) else { continue }
-            let via = marker.via
+            if let via = participant[id], let state = vias[via] {
+                plan.via = via
+                if state.rejected.contains(id) {
+                    plan.link = "rejected"
+                    plan.lower = device.marker.flatMap { $0.via == via ? $0.hour : nil } ?? state.rejectHours[id]
+                    plan.handoffs = state.applied
+                } else {
+                    plan.link = "conflict"
+                    plan.held = true
+                    plan.heldFrom = state.conflictFrom ?? device.marker?.hour
+                }
+                continue
+            }
+            let markerVia = device.marker.flatMap { Input.isUUID($0.via) ? $0.via : nil }
+            if markerVia == nil, let via = lost[id], sharedByVia[via] != nil {
+                // The lost decision's writer no longer carries a marker (a
+                // bound writer may drop it): still held, from its first
+                // event, the earliest hour it could have counted.
+                let state = vias[via] ?? ViaState()
+                plan.via = via
+                if state.rejected.contains(id) {
+                    plan.link = "rejected"
+                    plan.lower = state.rejectHours[id]
+                    plan.handoffs = state.applied
+                } else {
+                    plan.link = "confirm_again"
+                    plan.held = true
+                    plan.heldFrom = firstEvent(id)
+                }
+                continue
+            }
+            guard let marker = device.marker, let via = markerVia else { continue }
             plan.via = via
-            guard let subject = sharedByVia[via] else {
+            guard sharedByVia[via] != nil else {
                 plan.link = "own"
                 plan.lower = marker.hour
                 continue
@@ -165,8 +219,7 @@ extension UsageProjectionContext {
                 plan.link = devices[other]?.revoked == true ? "needs_recovery" : "conflict"
                 plan.held = true
                 plan.heldFrom = marker.hour
-            } else if let reference = references[subject.id], reference.writers.contains(id),
-                      reference.handoffs.contains(where: { valid[$0] == nil }) {
+            } else if lost[id] == via {
                 plan.link = "confirm_again"
                 plan.held = true
                 plan.heldFrom = marker.hour

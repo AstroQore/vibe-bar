@@ -11,15 +11,25 @@ extension UsageProjection {
         }
     }
 
+    /// The checked sum of `parts`, or nil when it leaves `Int64`.
+    static func total(_ parts: [Int64]) -> Int64? {
+        var result: Int64 = 0
+        for part in parts {
+            guard let next = UsageProjectionContext.checked(result, part) else { return nil }
+            result = next
+        }
+        return result
+    }
+
     /// `tokenTotal` of the v1 ledger (`RemoteUsageLedger`), including the
-    /// AntiGravity output rule.
-    static func legacyTokens(_ fact: UsageSummaryInput.LegacyFact) -> Int64 {
+    /// AntiGravity output rule; nil when the sum leaves `Int64`.
+    static func legacyTokens(_ fact: UsageSummaryInput.LegacyFact) -> Int64? {
         if let total = fact.total { return total }
         if fact.tool == "antigravity" {
-            let output = fact.output > 0 ? fact.output : fact.reasoning + fact.toolTokens
-            return fact.input + output + fact.cacheRead + fact.cacheWrite
+            guard let output = fact.output > 0 ? fact.output : total([fact.reasoning, fact.toolTokens]) else { return nil }
+            return total([fact.input, output, fact.cacheRead, fact.cacheWrite])
         }
-        return fact.input + fact.output + fact.cacheRead + fact.cacheWrite + fact.reasoning + fact.toolTokens
+        return total([fact.input, fact.output, fact.cacheRead, fact.cacheWrite, fact.reasoning, fact.toolTokens])
     }
 
     /// The per-tool price call `RemoteUsageLedger.costUSD` makes, returning
@@ -29,11 +39,13 @@ extension UsageProjection {
     static func legacyCostMicros(tool: String, model: String?, input: Int64, output: Int64, cacheRead: Int64,
                                  cacheWrite: Int64, reasoning: Int64, toolTokens: Int64, total: Int64?,
                                  tier: String?) -> Int64? {
-        guard total == nil, let model else { return nil }
+        guard total == nil, let model,
+              Self.total([input, output, cacheRead, cacheWrite, reasoning, toolTokens]) != nil,
+              let inputWithCache = Int(exactly: input + cacheRead) else { return nil }
         let usd: Double?
         switch tool {
         case "codex":
-            usd = CostUsagePricing.codexCostUSD(model: model, inputTokens: Int(input + cacheRead),
+            usd = CostUsagePricing.codexCostUSD(model: model, inputTokens: inputWithCache,
                                                 cachedInputTokens: Int(cacheRead), outputTokens: Int(output),
                                                 serviceTier: tier)
         case "claude":
@@ -48,7 +60,7 @@ extension UsageProjection {
                                                       cacheCreationInputTokens: Int(cacheWrite),
                                                       outputTokens: Int(whole))
         case "grok":
-            usd = CostUsagePricing.grokCostUSD(model: model, inputTokens: Int(input + cacheRead),
+            usd = CostUsagePricing.grokCostUSD(model: model, inputTokens: inputWithCache,
                                                cachedInputTokens: Int(cacheRead), outputTokens: Int(output))
         default:
             usd = nil
@@ -68,27 +80,36 @@ extension UsageProjectionContext {
             difference.outOfBounds.facts = trustedCoverage(subject)?.outOfBounds ?? 0
             let bound = subject.via.flatMap { vias[$0]?.bound }
             for fact in subject.facts.sorted(by: { Self.less($0.lid, $1.lid) }) {
-                let tokens = UsageProjection.legacyTokens(fact)
+                let day = label(fact.t, zone: zone)
+                let record = Self.recordID(id, UsageProjection.legacyTool(fact.tool) ?? .codex, day)
+                let tokens: Int64
+                if let total = UsageProjection.legacyTokens(fact) {
+                    tokens = total
+                } else {
+                    overflowIDs.insert(record)
+                    tokens = .max
+                }
                 difference.forwarded += 1
                 if let bound, fact.t >= bound {
                     difference.afterHandoff.facts += 1
-                    difference.afterHandoff.tokens += tokens
+                    difference.afterHandoff.tokens = sum(difference.afterHandoff.tokens, tokens, record)
                 } else if fact.tool == "grok", fact.total != nil {
                     difference.contextSize.facts += 1
-                    difference.contextSize.tokens += tokens
+                    difference.contextSize.tokens = sum(difference.contextSize.tokens, tokens, record)
                 } else if fact.t > now {
                     difference.notDue.facts += 1
-                    difference.notDue.tokens += tokens
+                    difference.notDue.tokens = sum(difference.notDue.tokens, tokens, record)
                 } else if let tool = UsageProjection.legacyTool(fact.tool) {
                     difference.counted.facts += 1
-                    difference.counted.tokens += tokens
+                    difference.counted.tokens = sum(difference.counted.tokens, tokens, record)
                     difference.contributing += 1
                     let micros = UsageProjection.legacyCostMicros(
                         tool: fact.tool, model: fact.m, input: fact.input, output: fact.output,
                         cacheRead: fact.cacheRead, cacheWrite: fact.cacheWrite, reasoning: fact.reasoning,
                         toolTokens: fact.toolTokens, total: fact.total, tier: fact.tier)
                     counted.append(CountedFact(subject: id, fact: fact, tool: tool, tokens: tokens, micros: micros,
-                                               day: label(fact.t, zone: zone)))
+                                               day: day))
+                    contributing.insert(id)
                 }
             }
             report[id] = difference

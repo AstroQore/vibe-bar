@@ -277,9 +277,10 @@ final class UsageProjectionFixtureTests: UsageProjectionTestCase {
         XCTAssertEqual(state?.historyReason, "out_of_bounds")
         XCTAssertEqual(state?.gaps, [.init(first: "2026-12-21", last: "2026-12-21")])
         XCTAssertNil(state?.partialFrom)
-        XCTAssertEqual(result.group(.codex, "2026-12-21")?.partial, true)
-        XCTAssertEqual(result.group(.codex, "2026-12-21")?.tokens, 0)
-        XCTAssertEqual(result.device(UPF.subject, .codex, "2026-12-21")?.partial, true)
+        // Q1: the subject has no usage on the gap day, so no record is
+        // written there; the state carries the range.
+        XCTAssertNil(result.group(.codex, "2026-12-21"))
+        XCTAssertNil(result.device(UPF.subject, .codex, "2026-12-21"))
         XCTAssertEqual(result.group()?.partial, false)
         XCTAssertEqual(result.differenceReport[UPF.subject]?.outOfBounds.facts, 1)
     }
@@ -633,8 +634,12 @@ final class UsageProjectionFixtureTests: UsageProjectionTestCase {
         XCTAssertEqual(state?.writers, [UPF.w1])
         XCTAssertEqual(state?.partialFrom, "2026-12-20")
         XCTAssertEqual(result.group()?.tokens, 130)
-        XCTAssertEqual(result.group(.codex, "2026-12-23")?.partial, true)
-        XCTAssertEqual(result.device(UPF.subject, .codex, "2026-12-22")?.partial, true)
+        // Q1: partial where the subject has usage (2026-12-20); no zero
+        // records for the rest of the range.
+        XCTAssertEqual(result.group()?.partial, true)
+        XCTAssertEqual(result.device(UPF.subject)?.partial, true)
+        XCTAssertNil(result.group(.codex, "2026-12-23"))
+        XCTAssertNil(result.device(UPF.subject, .codex, "2026-12-22"))
         XCTAssertEqual(result.state(UPF.w1)?.timeZone, nil)
     }
 
@@ -1056,9 +1061,9 @@ final class UsageProjectionFixtureTests: UsageProjectionTestCase {
         XCTAssertEqual(result.state(UPF.subject)?.forwardedThrough, UPF.at("2026-12-21T05"))
         XCTAssertEqual(result.group()?.partial, false)
         XCTAssertEqual(result.group()?.tokens, 100)
+        // Q1: no usage of the subject from 2026-12-21, so no records there.
         for day in ["2026-12-21", "2026-12-22", "2026-12-23"] {
-            XCTAssertEqual(result.group(.codex, day)?.partial, true)
-            XCTAssertEqual(result.group(.codex, day)?.tokens, 0)
+            XCTAssertNil(result.group(.codex, day), day)
         }
     }
 
@@ -1114,9 +1119,11 @@ final class UsageProjectionFixtureTests: UsageProjectionTestCase {
                                        subjects: [UPF.revision()]))
         XCTAssertEqual(result.state(UPF.subject)?.gaps, [.init(first: "2026-12-18", last: "2026-12-18")])
         XCTAssertEqual(result.state(UPF.subject)?.partialFrom, "2026-12-23")
-        XCTAssertEqual(result.group(.codex, "2026-12-18")?.partial, true)
+        // Q1: the subject's only usage is on 2026-12-20, outside both ranges.
+        XCTAssertNil(result.group(.codex, "2026-12-18"))
         XCTAssertNil(result.group(.codex, "2026-12-19"))
-        XCTAssertEqual(result.group(.codex, "2026-12-23")?.partial, true)
+        XCTAssertNil(result.group(.codex, "2026-12-23"))
+        XCTAssertEqual(result.group()?.partial, false)
     }
 
     // MARK: Final days
@@ -1328,8 +1335,10 @@ final class UsageProjectionFixtureTests: UsageProjectionTestCase {
         XCTAssertEqual(waiting.group(.codex, frozenDay)?.finalReason, "awaiting_link")
         XCTAssertEqual(waiting.group(.codex, frozenDay)?.tokens, 5)
         XCTAssertEqual(waiting.device(UPF.w1, .codex, frozenDay)?.finalReason, "awaiting_link")
-        XCTAssertEqual(waiting.group(.codex, "2026-12-21")?.partial, true)
-        XCTAssertEqual(waiting.group(.codex, "2026-12-21")?.tokens, 0)
+        // Q1: the waiting writer's usage is held, the subject has none of its
+        // own on 2026-12-21, so no record is written there.
+        XCTAssertNil(waiting.group(.codex, "2026-12-21"))
+        XCTAssertEqual(waiting.state(UPF.subject)?.partialFrom, "2025-11-20")
         let bound = project(linked([writer], events: events, handoffs: [UPF.handoff(writer: UPF.w1, hour: h0)],
                                    subjects: zone, reference: reference, facts: [fact20]))
         XCTAssertEqual(bound.group(.codex, frozenDay)?.finalReason, "scope_change")
@@ -1476,7 +1485,8 @@ final class UsageProjectionFixtureTests: UsageProjectionTestCase {
         XCTAssertEqual(result.state(UPF.subject)?.history, "importing")
         XCTAssertEqual(result.state(UPF.subject)?.historyReason, "storage_limit")
         XCTAssertEqual(result.state(UPF.subject)?.partialFrom, "2026-12-22")
-        XCTAssertEqual(result.group(.codex, "2026-12-22")?.partial, true)
+        // Q1: no usage of the subject on 2026-12-22, so no record there.
+        XCTAssertNil(result.group(.codex, "2026-12-22"))
     }
 
     // MARK: Stage 2 acceptance

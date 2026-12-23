@@ -50,7 +50,8 @@ extension UsageProjectionContext {
             states.append(UsageSummaryState(
                 subject: id,
                 revision: subject.revision.map { .init(number: $0.revision, digest: $0.digest) },
-                timeZone: subject.sharing ? subject.zone : nil,
+                // § 4.11: null when the subject contributes nothing.
+                timeZone: subject.sharing && contributing.contains(id) ? subject.zone : nil,
                 handoffs: Array((state?.applied ?? []).sorted(by: Self.less).prefix(16)),
                 history: subject.history, historyReason: subject.historyReason,
                 earlierMissing: subject.earlierMissing, link: link,

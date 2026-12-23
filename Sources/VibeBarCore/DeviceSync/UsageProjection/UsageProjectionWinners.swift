@@ -17,10 +17,14 @@ extension UsageProjectionContext {
         var rank: Int64 { full ? 0 : 1 }
     }
 
+    /// Model identity is the UTF-8 byte sequence of the name, never Swift's
+    /// canonical-equivalence `String` equality.
+    typealias ModelKey = [UInt8]
+
     struct Loss {
         var tokens: Int64 = 0
         var micros: Int64 = 0
-        var models: [String: (tokens: Int64, micros: Int64)] = [:]
+        var models: [ModelKey: (tokens: Int64, micros: Int64)] = [:]
     }
 
     struct Axis {
@@ -57,9 +61,13 @@ extension UsageProjectionContext {
         return less(a.event.recordKey, b.event.recordKey)
     }
 
+    /// A cost row of the device's own requests for the tool and day. The
+    /// xAI dashboard rows (`gx-*`) are account-wide remainders that no
+    /// deduction touches, so they put none of the device's copies in its
+    /// cost baseline (§ 6 steps 5–7).
     func hasCostRow(_ device: String, _ tool: ToolType, _ day: String) -> Bool {
         guard let data = input.full[device], data.costCoverage else { return false }
-        return data.costDays.contains { $0.tool == tool && $0.day == day }
+        return data.costDays.contains { $0.tool == tool && $0.day == day && !$0.account.hasPrefix("gx-") }
     }
 
     func hasTokenRow(_ device: String, _ tool: ToolType, _ day: String) -> Bool {
@@ -90,27 +98,36 @@ extension UsageProjectionContext {
             for owner in losers.keys.sorted(by: Self.less) {
                 guard let copy = losers[owner]?.min(by: Self.withinDevice) else { continue }
                 let key = "\(owner)|\(copy.event.tool.rawValue)|\(copy.day)"
+                let id = Self.recordID(owner, copy.event.tool, copy.day)
                 var loss = result.losses[key] ?? Loss()
-                loss.tokens += copy.tokens
-                loss.micros += copy.micros ?? 0
-                let previous = loss.models[copy.event.model] ?? (0, 0)
-                loss.models[copy.event.model] = (previous.tokens + copy.tokens, previous.micros + (copy.micros ?? 0))
+                loss.tokens = sum(loss.tokens, copy.tokens, id)
+                loss.micros = sum(loss.micros, copy.micros ?? 0, id)
+                let model = ModelKey(copy.event.model.utf8)
+                let previous = loss.models[model] ?? (0, 0)
+                loss.models[model] = (sum(previous.tokens, copy.tokens, id), sum(previous.micros, copy.micros ?? 0, id))
                 result.losses[key] = loss
             }
         }
         return result
     }
 
+    /// `max(0, amount - loss)`, clamped at zero, without trapping.
+    static func deduct(_ amount: Int64, _ loss: Int64) -> Int64 {
+        let (value, overflow) = amount.subtractingReportingOverflow(loss)
+        if overflow { return loss > 0 ? 0 : .max }
+        return max(0, value)
+    }
+
     /// `adjustedModels`: each model row loses its deduction, bounded by
     /// what the day row still has.
-    static func adjust(_ models: [ModelRow], losses: [String: (tokens: Int64, micros: Int64)]?, tokens: Int64,
+    static func adjust(_ models: [ModelRow], losses: [ModelKey: (tokens: Int64, micros: Int64)]?, tokens: Int64,
                        micros: Int64) -> [ModelRow] {
         var remainingTokens = tokens
         var remainingMicros = micros
         return models.map { row in
-            let lost = losses?[row.name]
-            let count = min(remainingTokens, max(0, row.tokens - (lost?.tokens ?? 0)))
-            let amount = min(remainingMicros, max(0, row.micros - (lost?.micros ?? 0)))
+            let lost = losses?[ModelKey(row.name.utf8)]
+            let count = min(remainingTokens, Self.deduct(row.tokens, lost?.tokens ?? 0))
+            let amount = min(remainingMicros, Self.deduct(row.micros, lost?.micros ?? 0))
             remainingTokens -= count
             remainingMicros -= amount
             return ModelRow(name: row.name, tokens: count, micros: amount)
@@ -124,8 +141,8 @@ extension UsageProjectionContext {
         return data.costDays.map { row in
             let gx = row.account.hasPrefix("gx-")
             let loss = gx ? nil : losses?["\(device)|\(row.tool.rawValue)|\(row.day)"]
-            let tokens = max(0, row.tokens - (loss?.tokens ?? 0))
-            let micros = max(0, row.micros - (loss?.micros ?? 0))
+            let tokens = Self.deduct(row.tokens, loss?.tokens ?? 0)
+            let micros = Self.deduct(row.micros, loss?.micros ?? 0)
             return TableRow(device: device, tool: row.tool, day: row.day, account: row.account, tokens: tokens,
                             micros: micros, models: Self.adjust(row.models, losses: loss?.models, tokens: tokens,
                                                                  micros: micros),
@@ -138,7 +155,7 @@ extension UsageProjectionContext {
         return data.tokenDays.map { row in
             let loss = losses?["\(device)|\(row.tool.rawValue)|\(row.day)"]
             return TableRow(device: device, tool: row.tool, day: row.day, account: "",
-                            tokens: max(0, row.tokens - (loss?.tokens ?? 0)), micros: 0, models: [], capped: false)
+                            tokens: Self.deduct(row.tokens, loss?.tokens ?? 0), micros: 0, models: [], capped: false)
         }
     }
 }

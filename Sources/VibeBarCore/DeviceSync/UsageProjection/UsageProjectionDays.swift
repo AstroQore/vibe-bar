@@ -7,7 +7,9 @@ extension UsageProjectionContext {
         var ledger: Int64 = 0
         var ledgerNull = false
         var unpriced: Int64 = 0
-        var models: [String: (tokens: Int64, micros: Int64)] = [:]
+        /// Keyed by the name's UTF-8 bytes: model identity is the byte
+        /// sequence, so canonically equivalent spellings stay two models.
+        var models: [ModelKey: (name: String, tokens: Int64, micros: Int64)] = [:]
         var capped = false
         var sources: Set<String> = []
         var partial = false
@@ -15,10 +17,24 @@ extension UsageProjectionContext {
         var legacy: [String: [String: String]] = [:]
         var writers: Set<String> = []
         var handoffs: Set<String> = []
+        /// A sum left `Int64`; the record cannot be published.
+        var overflow = false
+
+        /// Checked addition into one amount; saturates and flags on overflow.
+        mutating func add(_ field: WritableKeyPath<Accumulator, Int64>, _ amount: Int64) {
+            self[keyPath: field] = plus(self[keyPath: field], amount)
+        }
+
+        mutating func plus(_ a: Int64, _ b: Int64) -> Int64 {
+            if let value = UsageProjectionContext.checked(a, b) { return value }
+            overflow = true
+            return b < 0 ? .min : .max
+        }
 
         mutating func model(_ name: String, _ tokens: Int64, _ micros: Int64) {
-            let previous = models[name] ?? (0, 0)
-            models[name] = (previous.tokens + tokens, previous.micros + micros)
+            let key = ModelKey(name.utf8)
+            let previous = models[key] ?? (name, 0, 0)
+            models[key] = (previous.name, plus(previous.tokens, tokens), plus(previous.micros, micros))
         }
     }
 
@@ -33,14 +49,26 @@ extension UsageProjectionContext {
     /// publisher's price at the active table.
     static func writerPrice(_ event: Event) -> Int64? {
         if let cost = event.reportedCost { return cost }
+        // A token sum that leaves `Int64` has no price; the sum itself fails
+        // the run.
+        guard eventTokens(event) != nil else { return nil }
         return UsageEventLedger.syncCostMicros(tool: event.tool, model: event.model, freshInput: event.freshInput,
                                                output: event.output, cacheRead: event.cacheRead,
                                                cacheCreation: event.cacheCreation, cacheCreation1h: event.cache1h,
                                                serviceTier: event.tier)
     }
 
-    static func eventTokens(_ event: Event) -> Int64 {
-        event.freshInput + event.output + event.cacheRead + event.cacheCreation
+    /// `fresh_input + output + cache_read + cache_creation`, nil when the
+    /// sum leaves `Int64`.
+    static func eventTokens(_ event: Event) -> Int64? {
+        UsageProjection.total([event.freshInput, event.output, event.cacheRead, event.cacheCreation])
+    }
+
+    /// `eventTokens`, noting record `id` and saturating on overflow.
+    func tokens(_ event: Event, _ id: @autoclosure () -> String) -> Int64 {
+        if let total = Self.eventTokens(event) { return total }
+        overflowIDs.insert(id())
+        return .max
     }
 
     /// Digest of one full device's raw rows for a tool and day (fingerprints).
@@ -113,8 +141,10 @@ extension UsageProjectionContext {
             for event in input.full[device]?.events ?? [] where event.via == nil && event.tool.supportsTokenCost {
                 var event = event
                 event.owner = device
-                fullCopies.append(Copy(event: event, full: true, subject: device, day: event.sourceDay ?? "",
-                                       tokens: Self.eventTokens(event), micros: event.basisCost ?? 0))
+                let day = event.sourceDay ?? ""
+                fullCopies.append(Copy(event: event, full: true, subject: device, day: day,
+                                       tokens: tokens(event, Self.recordID(device, event.tool, day)),
+                                       micros: event.basisCost ?? 0))
             }
         }
         var writerCopies: [Copy] = []
@@ -124,9 +154,11 @@ extension UsageProjectionContext {
                 if let lower = plan.lower, event.t < lower { continue }
                 var event = event
                 event.owner = id
-                writerCopies.append(Copy(event: event, full: false, subject: plan.subject,
-                                         day: label(event.t, zone: plan.zone), tokens: Self.eventTokens(event),
+                let day = label(event.t, zone: plan.zone)
+                writerCopies.append(Copy(event: event, full: false, subject: plan.subject, day: day,
+                                         tokens: tokens(event, Self.recordID(plan.subject, event.tool, day)),
                                          micros: Self.writerPrice(event)))
+                if event.status != "failed" { contributing.insert(plan.subject) }
             }
         }
 
@@ -143,14 +175,18 @@ extension UsageProjectionContext {
         var costExtra: [String: Int64] = [:]
         var ledgerExtra: [String: Int64] = [:]
         for copy in scopeWriters where copy.event.tool == .grok {
-            let key = Self.utcLabel(copy.event.t) + "|grok"
-            if cost.counts(copy) { costExtra[key, default: 0] += copy.tokens }
-            if ledger.counts(copy) { ledgerExtra[key, default: 0] += copy.tokens }
+            let utc = Self.utcLabel(copy.event.t)
+            let key = utc + "|grok"
+            let id = Self.recordID(nil, .grok, utc)
+            if cost.counts(copy) { costExtra[key] = sum(costExtra[key] ?? 0, copy.tokens, id) }
+            if ledger.counts(copy) { ledgerExtra[key] = sum(ledgerExtra[key] ?? 0, copy.tokens, id) }
         }
         for fact in scopeFacts where fact.tool == .grok {
-            let key = Self.utcLabel(fact.fact.t) + "|grok"
-            costExtra[key, default: 0] += fact.tokens
-            ledgerExtra[key, default: 0] += fact.tokens
+            let utc = Self.utcLabel(fact.fact.t)
+            let key = utc + "|grok"
+            let id = Self.recordID(nil, .grok, utc)
+            costExtra[key] = sum(costExtra[key] ?? 0, fact.tokens, id)
+            ledgerExtra[key] = sum(ledgerExtra[key] ?? 0, fact.tokens, id)
         }
         let costTable = accountTable(observed: costRows, combine: true, ledger: nil,
                                      counted: scopeFullCopies.filter(cost.counts), covered: costExtra)
@@ -161,8 +197,8 @@ extension UsageProjectionContext {
         func key(_ tool: ToolType, _ day: String) -> String { tool.rawValue + "|" + day }
         for row in costTable {
             let k = key(row.tool, row.day)
-            group[k, default: .init()].tokens += row.tokens
-            group[k]?.micros += row.micros
+            group[k, default: .init()].add(\.tokens, row.tokens)
+            group[k]?.add(\.micros, row.micros)
             for model in row.models { group[k]?.model(model.name, model.tokens, model.micros) }
             if row.capped { group[k]?.capped = true }
             group[k]?.sources.insert("full_snapshot")
@@ -170,13 +206,15 @@ extension UsageProjectionContext {
         }
         for row in ledgerTable {
             let k = key(row.tool, row.day)
-            group[k, default: .init()].ledger += row.tokens
+            group[k, default: .init()].add(\.ledger, row.tokens)
             group[k]?.sources.insert("full_snapshot")
             group[k]?.full[row.device] = fullDigest(row.device, row.tool, row.day)
         }
+        // § 4.5: null when a full device in the scope has cost coverage and a
+        // `usage_cost_day` row for the tool and day but no token coverage.
         for device in scopeFull {
             guard let data = input.full[device], data.costCoverage, !data.tokenCoverage else { continue }
-            for row in data.costDays where !row.account.hasPrefix("gx-") {
+            for row in data.costDays {
                 group[key(row.tool, row.day), default: .init()].ledgerNull = true
             }
         }
@@ -187,12 +225,12 @@ extension UsageProjectionContext {
             let k = key(copy.event.tool, copy.day)
             var acc = group[k] ?? Accumulator()
             if inCost {
-                acc.tokens += copy.tokens
-                acc.micros += copy.micros ?? 0
-                if copy.micros == nil { acc.unpriced += copy.tokens }
+                acc.add(\.tokens, copy.tokens)
+                acc.add(\.micros, copy.micros ?? 0)
+                if copy.micros == nil { acc.add(\.unpriced, copy.tokens) }
                 acc.model(copy.event.model, copy.tokens, copy.micros ?? 0)
             }
-            if inLedger { acc.ledger += copy.tokens }
+            if inLedger { acc.add(\.ledger, copy.tokens) }
             acc.sources.insert("writer_hour")
             acc.writers.insert("\(copy.event.owner)@\(copy.subject)")
             acc.handoffs.formUnion(writers[copy.event.owner]?.handoffs ?? [])
@@ -211,33 +249,34 @@ extension UsageProjectionContext {
                 guard let data = input.full[id] else { continue }
                 let own = Self.best(fullCopies.filter { $0.event.owner == id })
                 let raw = rawRows(id)
-                let table = accountTable(observed: raw, combine: false, ledger: nil, counted: own, covered: [:])
+                let table = accountTable(observed: raw, combine: false, ledger: nil, counted: own, covered: [:], subject: id)
                 var accs: [String: Accumulator] = [:]
                 let cursorRows = Dictionary(grouping: table.filter { $0.tool == .cursor }, by: \.day)
                 for day in cursorRows.keys.sorted(by: Self.less) {
                     let combined = Self.combineCursor(cursorRows[day] ?? [])
                     let k = key(.cursor, day)
-                    accs[k, default: .init()].tokens += combined.tokens
-                    accs[k]?.micros += combined.micros
+                    accs[k, default: .init()].add(\.tokens, combined.tokens)
+                    accs[k]?.add(\.micros, combined.micros)
+                    if combined.overflow { accs[k]?.overflow = true }
                     accs[k]?.sources.insert("full_snapshot")
                 }
                 for row in table where row.tool != .cursor {
                     let k = key(row.tool, row.day)
-                    accs[k, default: .init()].tokens += row.tokens
-                    accs[k]?.micros += row.micros
+                    accs[k, default: .init()].add(\.tokens, row.tokens)
+                    accs[k]?.add(\.micros, row.micros)
                     for model in row.models { accs[k]?.model(model.name, model.tokens, model.micros) }
                     if row.capped { accs[k]?.capped = true }
                     accs[k]?.sources.insert("full_snapshot")
                 }
                 if data.tokenCoverage {
                     for row in accountTable(observed: raw, combine: false, ledger: rawTokenRows(id), counted: own,
-                                            covered: [:]) {
+                                            covered: [:], subject: id) {
                         let k = key(row.tool, row.day)
-                        accs[k, default: .init()].ledger += row.tokens
+                        accs[k, default: .init()].add(\.ledger, row.tokens)
                         accs[k]?.sources.insert("full_snapshot")
                     }
                 } else if data.costCoverage {
-                    for row in data.costDays where !row.account.hasPrefix("gx-") {
+                    for row in data.costDays {
                         accs[key(row.tool, row.day), default: .init()].ledgerNull = true
                     }
                 }
@@ -276,26 +315,37 @@ extension UsageProjectionContext {
             }
         }
 
-        // Partial days (§ 8.7, § 9.2).
+        // Partial days (§ 8.7, § 9.2), per day: only a tool and day on which
+        // the subject itself has usage — its counted legacy facts and the
+        // writer events counted under it — marks its device record and the
+        // group record. No zero record is written for the rest of the
+        // unknown range, and other devices' records are not marked; the
+        // state record carries the range.
         for id in legacy.keys.sorted(by: Self.less) where inScope(id) {
             guard let subject = legacy[id] else { continue }
             let marks = partialLabels(subject)
             partialDays[id] = marks.all
             guard !marks.all.isEmpty else { continue }
-            var tools = Set(subject.facts.compactMap { UsageProjection.legacyTool($0.tool) })
-            for plan in writers.values where plan.via != nil && plan.via == subject.via {
-                for event in input.writerEvents[plan.id] ?? [] where event.tool.supportsTokenCost {
-                    tools.insert(event.tool)
-                }
-            }
-            for day in marks.all {
-                for tool in tools {
-                    let k = key(tool, day)
-                    group[k, default: .init()].partial = true
-                    if isGroup { device[id, default: [:]][k, default: .init()].partial = true }
-                }
+            var used = Set(counted.filter { $0.subject == id }.map { key($0.tool, $0.day) })
+            used.formUnion(writerCopies.filter { $0.subject == id && !$0.failed }.map { key($0.event.tool, $0.day) })
+            for k in used {
+                guard let day = k.split(separator: "|").last.map(String.init), marks.all.contains(day) else { continue }
+                if group[k] != nil { group[k]?.partial = true }
+                if isGroup, device[id]?[k] != nil { device[id]?[k]?.partial = true }
             }
         }
+
+        for k in group.keys.sorted(by: Self.less) where group[k]?.overflow == true {
+            let parts = k.split(separator: "|").map(String.init)
+            if let tool = ToolType(rawValue: parts[0]) { overflowIDs.insert(Self.recordID(nil, tool, parts[1])) }
+        }
+        for id in device.keys.sorted(by: Self.less) {
+            for (k, acc) in device[id] ?? [:] where acc.overflow {
+                let parts = k.split(separator: "|").map(String.init)
+                if let tool = ToolType(rawValue: parts[0]) { overflowIDs.insert(Self.recordID(id, tool, parts[1])) }
+            }
+        }
+        if let first = overflowIDs.min(by: Self.less) { throw UsageProjectionFailure.amountOverflow(first) }
 
         for k in group.keys.sorted(by: Self.less) {
             try store(subject: nil, key: k, group[k]!)
@@ -306,10 +356,10 @@ extension UsageProjectionContext {
     }
 
     private func add(_ fact: CountedFact, to acc: inout Accumulator) {
-        acc.tokens += fact.tokens
-        acc.ledger += fact.tokens
-        acc.micros += fact.micros ?? 0
-        if fact.micros == nil { acc.unpriced += fact.tokens }
+        acc.add(\.tokens, fact.tokens)
+        acc.add(\.ledger, fact.tokens)
+        acc.add(\.micros, fact.micros ?? 0)
+        if fact.micros == nil { acc.add(\.unpriced, fact.tokens) }
         if let model = fact.fact.m { acc.model(model, fact.tokens, fact.micros ?? 0) }
         acc.sources.insert("legacy_hour")
         acc.legacy[fact.subject, default: [:]][fact.fact.lid] = fact.fact.hash
@@ -317,10 +367,10 @@ extension UsageProjectionContext {
     }
 
     private func addDevice(_ copy: Copy, to acc: inout Accumulator) {
-        acc.tokens += copy.tokens
-        acc.ledger += copy.tokens
-        acc.micros += copy.micros ?? 0
-        if copy.micros == nil { acc.unpriced += copy.tokens }
+        acc.add(\.tokens, copy.tokens)
+        acc.add(\.ledger, copy.tokens)
+        acc.add(\.micros, copy.micros ?? 0)
+        if copy.micros == nil { acc.add(\.unpriced, copy.tokens) }
         acc.model(copy.event.model, copy.tokens, copy.micros ?? 0)
         acc.sources.insert("writer_hour")
         acc.writers.insert("\(copy.event.owner)@\(copy.subject)")
@@ -332,9 +382,11 @@ extension UsageProjectionContext {
         guard parts.count == 2, let tool = ToolType(rawValue: parts[0]) else { return }
         let id = UsageSummaryDay.identifier(subject: subject, tool: tool, day: parts[1])
         let limit = SyncCostAuthority.limit
-        guard (0...limit).contains(acc.tokens), (0...limit).contains(acc.micros), (0...limit).contains(acc.ledger),
+        // A null ledger is not published, so its sum is not bounded.
+        guard !acc.overflow, (0...limit).contains(acc.tokens), (0...limit).contains(acc.micros),
+              acc.ledgerNull || (0...limit).contains(acc.ledger),
               (0...acc.tokens).contains(acc.unpriced) else { throw UsageProjectionFailure.amountOverflow(id) }
-        let sorted = acc.models.map { ModelRow(name: $0.key, tokens: $0.value.tokens, micros: $0.value.micros) }
+        let sorted = acc.models.values.map { ModelRow(name: $0.name, tokens: $0.tokens, micros: $0.micros) }
             .sorted { a, b in
                 if a.micros != b.micros { return a.micros > b.micros }
                 if a.tokens != b.tokens { return a.tokens > b.tokens }

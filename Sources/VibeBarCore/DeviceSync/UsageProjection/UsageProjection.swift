@@ -9,6 +9,12 @@ public enum UsageProjection {
     /// Raised for any change that alters numbers for the same inputs (§ 4.4).
     public static let projectionVersion: Int64 = 1
 
+    #if DEBUG
+    /// Test seam: runs between the legacy facts' pricing and the writer
+    /// events' pricing, so a test can move the active price table mid-run.
+    nonisolated(unsafe) static var afterLegacyPricingForTesting: (() -> Void)?
+    #endif
+
     /// The one production entry point. Stage 2 merges before stage 1, so the
     /// wire decoding, subject revision-chain selection and handoff legality
     /// and conflict resolution done here are temporary: when stage 1 lands
@@ -16,6 +22,10 @@ public enum UsageProjection {
     /// resolved inputs. Time filtering, winners, pricing, aggregation and
     /// freezing stay here.
     public static func run(_ input: UsageSummaryInput) -> Result<UsageProjectionResult, UsageProjectionFailure> {
+        var seen: Set<String> = []
+        var duplicates: [String] = []
+        for device in input.devices where !seen.insert(device.id).inserted { duplicates.append(device.id) }
+        if let first = duplicates.min(by: UsageProjectionContext.less) { return .failure(.duplicateDevice(first)) }
         guard input.pricing.revision == PricingResolver.activeRevision else { return .failure(.pricingMismatch) }
         let context = UsageProjectionContext(input)
         context.verifyCoverage()
@@ -23,8 +33,16 @@ public enum UsageProjection {
         context.resolveHistory()
         context.classifyWriters()
         context.classifyLegacy()
+        #if DEBUG
+        afterLegacyPricingForTesting?()
+        #endif
         do {
             try context.buildDays()
+            // The last priced amount is behind us: a table that moved since
+            // the entry check would have mixed two price tables (§ 6 step 8).
+            guard input.pricing.revision == PricingResolver.activeRevision else {
+                return .failure(.pricingMismatch)
+            }
             try context.finalise()
         } catch let failure as UsageProjectionFailure {
             return .failure(failure)
@@ -101,6 +119,9 @@ final class UsageProjectionContext {
         var conflictFrom: Int64?
         var involved: Set<String> = []
         var rejected: Set<String> = []
+        /// The hour of each rejected writer's decision, for a writer whose
+        /// marker no longer names this `via`.
+        var rejectHours: [String: Int64] = [:]
     }
     var vias: [String: ViaState] = [:]
     var drafts: [UsageProjectionWriterDraft] = []
@@ -126,6 +147,10 @@ final class UsageProjectionContext {
     var unrecoverableThrough: String?
     var expiredDays: [String] = []
     var partialDays: [String: Set<String>] = [:]
+    /// Subjects (legacy and writer) with at least one counted fact or event.
+    var contributing: Set<String> = []
+    /// Records whose sum left `Int64`; the least is reported (§ 4.5).
+    var overflowIDs: Set<String> = []
 
     // Step 13.
     var states: [UsageSummaryState] = []
@@ -167,6 +192,27 @@ final class UsageProjectionContext {
     }
 
     static func less(_ a: String, _ b: String) -> Bool { a.utf8.lexicographicallyPrecedes(b.utf8) }
+
+    // MARK: Checked arithmetic
+
+    /// `a + b`, or nil when it leaves `Int64`.
+    static func checked(_ a: Int64, _ b: Int64) -> Int64? {
+        let (value, overflow) = a.addingReportingOverflow(b)
+        return overflow ? nil : value
+    }
+
+    /// Checked addition for an accumulation that feeds record `id`: on
+    /// overflow the record is noted and the sum saturates, so nothing traps
+    /// and the run fails with `amountOverflow` (§ 4.5).
+    func sum(_ a: Int64, _ b: Int64, _ id: @autoclosure () -> String) -> Int64 {
+        if let value = Self.checked(a, b) { return value }
+        overflowIDs.insert(id())
+        return b < 0 ? .min : .max
+    }
+
+    static func recordID(_ subject: String?, _ tool: ToolType, _ day: String) -> String {
+        UsageSummaryDay.identifier(subject: subject, tool: tool, day: day)
+    }
 
     func summarise() -> UsageProjectionResult {
         days.sort { Self.less($0.id, $1.id) }
