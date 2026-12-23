@@ -920,6 +920,52 @@ final class UsageProjectionFixtureTests: UsageProjectionTestCase {
         XCTAssertEqual(result.group()?.tokens, 100)
     }
 
+    // 56f: § 9.3 case (b). The applied set survives the conflict and holds
+    // rejects only: v1 has no upper bound, the rejected writer counts as its
+    // own device, and days from the earliest conflict hour are partial.
+    func testF56fAppliedRejectOnlyConflictLeavesV1Unbounded() {
+        let reject = UPF.handoff(writer: UPF.w2, hour: h, binding: "reject")
+        let bind = UPF.handoff(writer: UPF.w2, hour: h, owner: UPF.macB, claim: UPF.claimB)
+        let result = project(linked([UPF.writer(UPF.w2, marker: marker(h))],
+                                    events: [UPF.w2: [writerCopy(UPF.w2, t: h + 1800, tokens: 200, id: "w2-1", cost: 2000)]],
+                                    handoffs: [reject, bind], reference: applied([reject], writers: [UPF.w2]),
+                                    facts: [UPF.fact("after", t: h + 3600, input: 100)]))
+        // 100 from v1 after 12:00 (no bound) + 200 from w2 as its own subject.
+        XCTAssertEqual(result.group()?.tokens, 300)
+        XCTAssertEqual(result.group()?.micros, 2000)
+        XCTAssertEqual(result.group()?.partial, true)
+        XCTAssertEqual(result.device(UPF.subject)?.tokens, 100)
+        XCTAssertEqual(result.device(UPF.w2)?.tokens, 200)
+        XCTAssertEqual(result.state(UPF.w2)?.link, "rejected")
+        XCTAssertEqual(result.state(UPF.subject)?.link, "conflict")
+        XCTAssertEqual(result.state(UPF.subject)?.handoffs, [reject.digest])
+        XCTAssertEqual(result.state(UPF.subject)?.writers, [UPF.w2])
+        XCTAssertEqual(result.state(UPF.subject)?.partialFrom, "2026-12-20")
+        XCTAssertEqual(result.differenceReport[UPF.subject]?.afterHandoff.facts, 0)
+    }
+
+    // 56g: § 9.3 case (c) between rejects only. Nothing applied, two rejects
+    // of one writer at different hours and no bind tip: no bound on v1, the
+    // writer held, days from the earliest conflict hour partial.
+    func testF56gConflictBetweenRejectsHasNoBound() {
+        let early = UPF.handoff(writer: UPF.w1, hour: h, binding: "reject")
+        let later = UPF.handoff(writer: UPF.w1, hour: h2, binding: "reject", owner: UPF.macB, claim: UPF.claimB)
+        let result = project(linked([UPF.writer(UPF.w1, marker: marker(h))],
+                                    events: [UPF.w1: [writerCopy(t: h + 60, tokens: 9, id: "w-1", cost: 90)]],
+                                    handoffs: [early, later]))
+        // Both v1 facts count (100 at 11:00, 30 at 16:00); the writer's 9 wait.
+        XCTAssertEqual(result.group()?.tokens, 130)
+        XCTAssertEqual(result.group()?.partial, true)
+        XCTAssertEqual(result.device(UPF.subject)?.tokens, 130)
+        XCTAssertNil(result.device(UPF.w1))
+        XCTAssertEqual(result.state(UPF.w1)?.link, "conflict")
+        XCTAssertEqual(result.state(UPF.subject)?.link, "conflict")
+        XCTAssertEqual(result.state(UPF.subject)?.handoffs, [])
+        XCTAssertEqual(result.state(UPF.subject)?.writers, [UPF.w1])
+        XCTAssertEqual(result.state(UPF.subject)?.partialFrom, "2026-12-20")
+        XCTAssertEqual(result.differenceReport[UPF.subject]?.afterHandoff.facts, 0)
+    }
+
     // 56d: a replayed handoff copy under an owner without the record's
     // claim never shadows the original, in either order (§ 4.7).
     func testF56dReplayedHandoffCopy() {
