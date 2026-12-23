@@ -331,68 +331,72 @@ private final class Pass {
 
     var viaStates: [String: Via] = [:]
 
+    /// One writer's stated position on a `via`.
+    struct Opinion: Hashable {
+        var writer: String
+        var binding: String
+        var hour: Int64
+    }
+
+    /// What a set of records decides, or nil when it decides nothing: a
+    /// writer holding two positions, or two writers bound. Counted, not
+    /// grouped: as many distinct positions as distinct writers, at most one
+    /// of them a bind.
+    func verdict(_ records: [In.HandoffRecord]) -> (contract: (writer: String, start: Int64, hour: Int64)?,
+                                                     rejected: Set<String>)? {
+        let opinions = Set(records.map { Opinion(writer: $0.writer, binding: $0.binding, hour: $0.hour) })
+        guard opinions.count == Set(opinions.map(\.writer)).count else { return nil }
+        let binds = opinions.filter { $0.binding == "bind" }
+        guard binds.count <= 1 else { return nil }
+        var contract: (writer: String, start: Int64, hour: Int64)?
+        if let bind = binds.first {
+            // The start of the lowest-digest record that states this bind.
+            let stating = records.filter { $0.writer == bind.writer && $0.binding == "bind" }
+            if let first = stating.min(by: { before($0.digest, $1.digest) }) {
+                contract = (bind.writer, first.start, bind.hour)
+            }
+        }
+        return (contract, Set(opinions.filter { $0.binding == "reject" }.map(\.writer)))
+    }
+
     func decide() {
         let records = input.handoffs.filter { $0.sequence == 1 && handoffValid($0) }
         let appliedBefore = Set(input.reference.states.flatMap(\.handoffs))
         for via in Set(records.map(\.via)) {
             let mine = records.filter { $0.via == via }
-            var tips: [In.HandoffRecord] = []
-            for record in mine {
-                let overtaken = mine.contains { $0.decision > 1 && $0.resolves.contains(record.digest) }
-                if !overtaken { tips.append(record) }
+            let tips = mine.filter { record in
+                !mine.contains { $0.decision > 1 && $0.resolves.contains(record.digest) }
             }
-            tips.sort { before($0.digest, $1.digest) }
             var state = Via()
             state.involved = Set(tips.map(\.writer))
-            var split = false
-            var binders: Set<String> = []
-            for a in tips {
-                if a.binding == "bind" { binders.insert(a.writer) }
-                for b in tips where a.writer == b.writer && (a.binding != b.binding || a.hour != b.hour) { split = true }
-            }
-            if split || binders.count > 1 {
-                state.conflict = true
-                state.conflictFrom = tips.map(\.hour).min()
-                // The applied set keeps all of its records that are still
-                // tips, provided they still form one decision per writer
-                // with at most one bind among them.
-                let held = tips.filter { appliedBefore.contains($0.digest) }
-                var decided: [String: In.HandoffRecord] = [:]
-                var coherent = !held.isEmpty
-                for record in held {
-                    if let prior = decided[record.writer] {
-                        if prior.binding != record.binding || prior.hour != record.hour { coherent = false }
-                    } else {
-                        decided[record.writer] = record
-                    }
+            // The applied set's own verdict first: it is what stands if the
+            // tips no longer agree with one another.
+            let survivors = tips.filter { appliedBefore.contains($0.digest) }
+            let standing = survivors.isEmpty ? nil : verdict(survivors)
+            if let agreed = verdict(tips) {
+                if let contract = agreed.contract {
+                    state.contract = contract
+                    state.legacyBound = contract.hour
                 }
-                if decided.values.filter({ $0.binding == "bind" }).count > 1 { coherent = false }
-                if coherent {
-                    state.applied = held.map(\.digest)
-                    for record in decided.values {
-                        if record.binding == "bind" {
-                            state.contract = (record.writer, record.start, record.hour)
-                            state.legacyBound = record.hour
-                        } else {
-                            state.rejected.insert(record.writer)
-                        }
-                    }
-                } else {
-                    state.legacyBound = tips.filter { $0.binding == "bind" }.map(\.hour).min()
-                }
-            } else {
-                for tip in tips {
-                    if tip.binding == "bind" {
-                        state.contract = (tip.writer, tip.start, tip.hour)
-                        state.legacyBound = tip.hour
-                    } else {
-                        state.rejected.insert(tip.writer)
-                    }
-                }
+                state.rejected = agreed.rejected
+                // A writer whose every record was set aside by a resolution.
                 for record in mine where !tips.contains(where: { $0.writer == record.writer }) {
                     state.rejected.insert(record.writer)
                 }
-                state.applied = tips.map(\.digest)
+                state.applied = tips.map(\.digest).sorted(by: before)
+            } else {
+                state.conflict = true
+                state.conflictFrom = tips.map(\.hour).min()
+                if let kept = standing {
+                    if let contract = kept.contract {
+                        state.contract = contract
+                        state.legacyBound = contract.hour
+                    }
+                    state.rejected = kept.rejected
+                    state.applied = survivors.map(\.digest).sorted(by: before)
+                } else {
+                    state.legacyBound = tips.filter { $0.binding == "bind" }.map(\.hour).min()
+                }
             }
             viaStates[via] = state
         }
