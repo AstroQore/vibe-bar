@@ -126,7 +126,6 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     private let localQuota: () -> DeviceSyncQuotaInput
     /// How this Mac arranges its quota surfaces, published for viewers.
     private let quotaPresentation: () -> SyncQuotaPresentation?
-    /// Which of this Mac's accounts its Overview draws as one shared pool.
     private let library: DeviceSyncLibraryService?
     private let libraryPreview: (any DeviceSyncLibraryControlling)?
     private let overview: ([ToolType]) -> DeviceSyncCostOverview

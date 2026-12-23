@@ -40,6 +40,6 @@ public struct DeviceSyncQuotaInput {
         }
         sharedPool = DeviceSyncQuotaSharedPool.spaceXAI(
             grok: grok.map { ($0.identity.id, $0.snapshot, failed($0)) },
-            cursor: cursor.map { ($0.identity.id, $0.snapshot, failed($0), $0.snapshot != nil) })
+            cursor: cursor.map { ($0.identity.id, $0.snapshot, failed($0), $0.identity.source != .notConfigured) })
     }
 }

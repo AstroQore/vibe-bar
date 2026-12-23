@@ -1272,6 +1272,52 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         }
     }
 
+    func testUnconfiguredFailedCursorKeepsItsBucketOutsideTheSharedPool() async throws {
+        try await withQuotaPeers { writer, reader, writerID in
+            let now = Date(timeIntervalSince1970: 1_800_000_000)
+            let reset = now.addingTimeInterval(3_600)
+            let grok = AccountIdentity(id: "synthetic-grok", tool: .grok, source: .oauthCLI)
+            let cursor = AccountIdentity(id: "misc-cursor", tool: .cursor, source: .notConfigured)
+            var grokReading = AccountQuota(accountId: grok.id, tool: .grok, buckets: [
+                .init(id: "weekly", title: "Weekly", shortLabel: "Weekly", usedPercent: 20, resetAt: reset)
+            ], queriedAt: now)
+            grokReading.xSubscription = false
+            let cursorReading = AccountQuota(accountId: cursor.id, tool: .cursor, buckets: [
+                .init(id: "grok_bot_weekly", title: "Grok Bot", shortLabel: "Grok Bot", usedPercent: 25,
+                      resetAt: reset.addingTimeInterval(10))
+            ], queriedAt: now.addingTimeInterval(-120))
+            let input = DeviceSyncQuotaInput(accounts: [
+                .init(identity: grok, snapshot: grokReading, state: .ok),
+                .init(identity: cursor, snapshot: cursorReading, state: .refreshFailed)
+            ])
+            try await DeviceSyncQuotaService(engine: writer).publish(
+                local: input.accounts, enabled: true, sharedPool: input.sharedPool, now: now)
+            try await reader.pull()
+            let record = try await self.reviewQuotaRecord(reader, writerID, now)
+            XCTAssertNil(record.sharedPool)
+            XCTAssertEqual(Set(record.entries.map(\.tool)), [.grok, .cursor])
+            XCTAssertEqual(record.entries.first { $0.tool == .cursor }?.buckets.map(\.id), ["grok_bot_weekly"])
+        }
+    }
+
+    func testMissingQuotaSnapshotIsOmittedAndEmptySnapshotIsPublished() async throws {
+        try await withQuotaPeers { writer, reader, writerID in
+            let now = Date(timeIntervalSince1970: 1_800_000_000)
+            let missing = AccountIdentity(id: "missing-codex", tool: .codex, source: .notConfigured)
+            let empty = AccountIdentity(id: "empty-claude", tool: .claude, source: .notConfigured)
+            let input = DeviceSyncQuotaInput(accounts: [
+                .init(identity: missing, snapshot: nil),
+                .init(identity: empty, snapshot: .init(accountId: empty.id, tool: empty.tool, buckets: [], queriedAt: now))
+            ])
+            try await DeviceSyncQuotaService(engine: writer).publish(
+                local: input.accounts, enabled: true, sharedPool: input.sharedPool, now: now)
+            try await reader.pull()
+            let record = try await self.reviewQuotaRecord(reader, writerID, now)
+            XCTAssertEqual(record.entries.map(\.tool), [.claude])
+            XCTAssertEqual(record.entries.first?.buckets, [])
+        }
+    }
+
     func testLocalForecastEvidenceSurvivesPublicationExclusionAndAge() async throws {
         try await withQuotaPeers { writer, reader, _ in
             let now = Date(timeIntervalSince1970: 1_800_000_000)
