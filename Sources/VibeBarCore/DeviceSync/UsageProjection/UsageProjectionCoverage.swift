@@ -6,7 +6,12 @@ extension UsageProjectionContext {
     /// § 6 step 1, the pure half: recount and redigest each feed against its
     /// coverage; a match becomes the subject's trusted set.
     func verifyCoverage() {
-        for set in input.trusted { trusted[Self.key(set.importer, set.subject)] = set }
+        // Facts are kept in `lid` order (UTF-8) so a trusted set never
+        // depends on the order its parts arrived in.
+        for var set in input.trusted {
+            set.facts.sort { Self.less($0.lid, $1.lid) }
+            trusted[Self.key(set.importer, set.subject)] = set
+        }
         let ordered = input.legacyFeeds.sorted {
             ($0.importer, $0.subject, $0.via) < ($1.importer, $1.subject, $1.via)
         }
@@ -16,7 +21,7 @@ extension UsageProjectionContext {
                 continue
             }
             feeds[key] = feed
-            let facts = feed.facts.filter { _ in true }
+            let facts = feed.facts.sorted { Self.less($0.lid, $1.lid) }
             let lids = Set(facts.map(\.lid))
             if lids.count == facts.count, Int64(facts.count) == coverage.factCount,
                Input.factsDigest(facts) == coverage.factsDigest {

@@ -60,6 +60,23 @@ final class UsageProjectionShuffleTests: UsageProjectionTestCase {
             guard case let .success(other) = UsageProjection.run(UPF.variant(input, seed: seed)) else { return XCTFail() }
             XCTAssertEqual(UPF.bytes(other), UPF.bytes(base), "seed \(seed)")
             XCTAssertEqual(other.summaryDigest, base.summaryDigest)
+            XCTAssertEqual(other.trusted, base.trusted, "seed \(seed)")
+            XCTAssertEqual(other.fingerprints, base.fingerprints, "seed \(seed)")
+            XCTAssertEqual(other.scopeSnapshots, base.scopeSnapshots, "seed \(seed)")
+            XCTAssertEqual(other.writerRevisionDrafts, base.writerRevisionDrafts, "seed \(seed)")
+            XCTAssertEqual(other.diagnostics, base.diagnostics, "seed \(seed)")
+        }
+    }
+
+    /// The trusted set keeps its facts in `lid` order whatever order the
+    /// feed delivered them in.
+    func testTrustedFactsAreInLidOrder() {
+        let input = Self.busyInput()
+        guard case let .success(result) = UsageProjection.run(input) else { return XCTFail() }
+        XCTAssertFalse(result.trusted.isEmpty)
+        for set in result.trusted {
+            let lids = set.facts.map(\.lid)
+            XCTAssertEqual(lids, lids.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) })
         }
     }
 
