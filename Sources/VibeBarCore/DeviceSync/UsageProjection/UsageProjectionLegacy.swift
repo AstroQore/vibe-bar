@@ -71,7 +71,8 @@ extension UsageProjection {
 
 extension UsageProjectionContext {
     /// § 6 step 4: one class per fact, in priority order; only `counted`
-    /// facts contribute.
+    /// facts contribute. A subject outside a custom selection is still
+    /// reported, but its overflows are not noted: no record holds it.
     func classifyLegacy() {
         for id in legacy.keys.sorted(by: Self.less) {
             guard let subject = legacy[id], subject.sharing, let zone = subject.zone,
@@ -79,6 +80,8 @@ extension UsageProjectionContext {
             var difference = UsageProjectionDifference()
             difference.outOfBounds.facts = trustedCoverage(subject)?.outOfBounds ?? 0
             let bound = subject.via.flatMap { vias[$0]?.bound }
+            let noted = overflowIDs
+            defer { if !inScope(id) { overflowIDs = noted } }
             for fact in subject.facts.sorted(by: { Self.less($0.lid, $1.lid) }) {
                 let day = label(fact.t, zone: zone)
                 let record = Self.recordID(id, UsageProjection.legacyTool(fact.tool) ?? .codex, day)

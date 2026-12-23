@@ -451,6 +451,10 @@ extension UsageSummaryInput {
     static let subjectLabel = "vibebar/v2/usage-summary-subject"
     static let handoffLabel = "vibebar/v2/usage-summary-handoff"
     static let factLabel = "vibebar/v2/legacy-usage-fact"
+    /// The Unix seconds a decoder accepts: 1970-01-01 through 9999-12-30, the
+    /// range of `SyncUsage.validDay` and of the index's event decoder.
+    static let timestamps: ClosedRange<Int64> = 0...253_402_214_399
+
     static let legacyTools: Set<String> = ["codex", "claude", "antigravity", "grok"]
 
     static func digest(_ label: String, _ value: SyncJSON) -> String? {
@@ -598,10 +602,10 @@ extension UsageSummaryInput {
     }
 
     public static func coverage(_ value: SyncJSON) -> Coverage? {
-        func optionalInt(_ key: String, minimum: Int64 = 0) -> Int64?? {
+        func optionalInt(_ key: String, _ bounds: ClosedRange<Int64> = 0...Int64.max) -> Int64?? {
             switch value[key] {
             case .null?: return .some(nil)
-            case let .int(number)? where number >= minimum: return .some(number)
+            case let .int(number)? where bounds.contains(number): return .some(number)
             default: return nil
             }
         }
@@ -611,9 +615,9 @@ extension UsageSummaryInput {
               let subject = value["subject"]?.text, subject.hasPrefix("s-"), isSubjectID(subject),
               let via = value["via"]?.text, isUUID(via), value["id"] == .string("v1cov/\(via)"),
               let state = value["state"]?.text, states.contains(state),
-              let firstSequence = optionalInt("first_sequence", minimum: 1),
+              let firstSequence = optionalInt("first_sequence", 1...Int64.max),
               let snapshot = optionalInt("snapshot_sequence"), let imported = optionalInt("imported_through"),
-              let firstT = optionalInt("first_t"), let lastT = optionalInt("last_t"),
+              let firstT = optionalInt("first_t", timestamps), let lastT = optionalInt("last_t", timestamps),
               let factCount = value["fact_count"]?.number, factCount >= 0,
               let digest = value["facts_digest"]?.text, isDigest(digest),
               let outOfBounds = value["excluded"]?["out_of_bounds"]?.number, outOfBounds >= 0,
@@ -629,7 +633,8 @@ extension UsageSummaryInput {
         }
         var pending: [HourRange] = []
         for item in pendingItems {
-            guard let from = item["from"]?.number, let to = item["to"]?.number, from < to else { return nil }
+            guard let from = item["from"]?.number, let to = item["to"]?.number, from < to,
+                  timestamps.contains(from), timestamps.contains(to) else { return nil }
             pending.append(.init(from: from, to: to))
         }
         var gaps: [Gap] = []
@@ -638,7 +643,9 @@ extension UsageSummaryInput {
             let from = item["from"]?.number
             let to = item["to"]?.number
             guard (from != nil || item["from"] == .null), (to != nil || item["to"] == .null),
-                  from != nil || reason == "before_first_sequence" else { return nil }
+                  from != nil || reason == "before_first_sequence",
+                  from.map(timestamps.contains) ?? true, to.map(timestamps.contains) ?? true else { return nil }
+            if let from, let to, from >= to { return nil }
             gaps.append(.init(from: from, to: to, reason: reason))
         }
         return Coverage(subject: subject, via: via, state: state, firstSequence: firstSequence,
@@ -776,7 +783,7 @@ extension UsageSummaryInput {
                       recordKey: String, position: Int64, parser: Int64, via: String?) -> Event? {
         let tokenLimit: Int64 = 1_000_000_000
         let maximumCost: Int64 = 10_000_000_000
-        guard let timestamp = item["t"]?.number, (0...253_402_214_399).contains(timestamp),
+        guard let timestamp = item["t"]?.number, timestamps.contains(timestamp),
               let model = item["m"]?.text, eventText(model, limit: 256),
               !model.hasPrefix("/"), !model.contains("\\"),
               model.unicodeScalars.contains(where: CharacterSet.alphanumerics.contains),

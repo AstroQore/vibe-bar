@@ -43,7 +43,7 @@ enum UsageReconciler {
 // MARK: - Calendar (proleptic Gregorian, from day numbers)
 
 private enum Civil {
-    static func floorDiv(_ a: Int64, _ b: Int64) -> Int64 { a >= 0 ? a / b : -((-a + b - 1) / b) }
+    static func floorDiv(_ a: Int64, _ b: Int64) -> Int64 { a % b < 0 ? a / b - 1 : a / b }
 
     /// Day number (days since 1970-01-01) → year, month, day.
     static func date(_ z0: Int64) -> (Int64, Int64, Int64) {
@@ -81,10 +81,13 @@ private enum Civil {
         return number(y, m, d)
     }
 
-    static func local(_ t: Int64, _ zone: String) -> String {
+    static func local(_ t: Int64, _ zone: String) -> String { text(localNumber(t, zone)) }
+
+    /// The day number `t` falls on in `zone`.
+    static func localNumber(_ t: Int64, _ zone: String) -> Int64 {
         let offset = Int64((TimeZone(identifier: zone) ?? TimeZone(secondsFromGMT: 0)!)
             .secondsFromGMT(for: Date(timeIntervalSince1970: Double(t))))
-        return text(floorDiv(t + offset, 86_400))
+        return floorDiv(plus(t, offset), 86_400)
     }
 
     static func utc(_ t: Int64) -> String { text(floorDiv(t, 86_400)) }
@@ -1286,18 +1289,20 @@ private final class Pass {
 
     func marks(_ s: Legacy) -> (open: String?, all: Set<String>) {
         guard let zone = s.revision?.timeZone else { return (nil, []) }
-        let today = Civil.local(input.now, zone)
-        var open: String?
+        let today = Civil.localNumber(input.now, zone)
+        var open: Int64?
         var all: Set<String> = []
-        for (from, to) in s.unknown {
-            let a = Civil.local(from, zone)
-            let b = to.map { Civil.local($0 - 1, zone) } ?? today
-            guard let na = Civil.parse(a), let nb = Civil.parse(b), na <= nb else { continue }
-            if to == nil && (open == nil || before(a, open!)) { open = a }
-            var n = na
-            while n <= nb { all.insert(Civil.text(n)); n += 1 }
+        // Day numbers, cut to the labels a record can carry (1970-01-01, day
+        // 0, through 9999-12-30), so a value range of any size stays finite.
+        let end = Civil.number(9999, 12, 30)
+        for (from, to) in s.unknown where to.map({ from < $0 }) ?? true {
+            let na = max(0, Civil.localNumber(from, zone))
+            let nb = min(end, to.map { Civil.localNumber(minus($0, 1), zone) } ?? today)
+            guard na <= nb else { continue }
+            if to == nil { open = min(open ?? na, na) }
+            for n in na...nb { all.insert(Civil.text(n)) }
         }
-        return (open, all)
+        return (open.map(Civil.text), all)
     }
 
     func dayRecord(_ key: String, _ s: Sum) -> UsageSummaryDay? {

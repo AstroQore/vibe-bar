@@ -128,12 +128,25 @@ extension UsageProjectionContext {
 
     func partialLabels(_ subject: LegacySubject) -> (open: String?, all: Set<String>) {
         guard let zone = subject.zone else { return (nil, []) }
-        let today = label(now, zone: zone)
+        // Ranges and the clock may be values no decoder bounded. A day past
+        // each end of the timestamp domain covers every zone offset, so a
+        // clamped instant still falls outside the valid labels below.
+        func dayLabel(_ t: Int64) -> String {
+            let domain = Input.timestamps
+            return label(min(max(t, domain.lowerBound - 86_400), domain.upperBound + 86_400), zone: zone)
+        }
+        let firstValid = Self.utcLabel(Input.timestamps.lowerBound)
+        let lastValid = Self.utcLabel(Input.timestamps.upperBound)
         var open: String?
         var all: Set<String> = []
         for range in subject.unknown {
-            let first = label(range.from, zone: zone)
-            let last = range.to.map { label($0 - 1, zone: zone) } ?? today
+            // `[from, to)` with `to <= from` holds no instant; otherwise
+            // `to - 1 >= from` cannot leave `Int64`.
+            if let to = range.to, to <= range.from { continue }
+            var first = dayLabel(range.from)
+            var last = dayLabel(range.to.map { $0 - 1 } ?? now)
+            if Self.less(first, firstValid) { first = firstValid }
+            if Self.less(lastValid, last) { last = lastValid }
             guard !Self.less(last, first) else { continue }
             if range.to == nil, open.map({ Self.less(first, $0) }) ?? true { open = first }
             all.formUnion(labels(from: first, through: last))
@@ -141,9 +154,11 @@ extension UsageProjectionContext {
         return (open, all)
     }
 
-    /// § 6 steps 5–11.
+    /// § 6 steps 5–11. Only subjects in scope are read: an excluded one is in
+    /// no record of the result, so nothing of it may fail the run.
     func buildDays() throws {
-        let fullDevices = input.devices.filter { $0.kind == .full && !$0.unavailable }.map(\.id).sorted(by: Self.less)
+        let fullDevices = input.devices.filter { $0.kind == .full && !$0.unavailable && inScope($0.id) }.map(\.id)
+            .sorted(by: Self.less)
         var fullCopies: [Copy] = []
         for device in fullDevices {
             for event in input.full[device]?.events ?? [] where event.via == nil && event.tool.supportsTokenCost {
@@ -157,7 +172,7 @@ extension UsageProjectionContext {
         }
         var writerCopies: [Copy] = []
         for id in writers.keys.sorted(by: Self.less) {
-            guard let plan = writers[id], !plan.held else { continue }
+            guard let plan = writers[id], !plan.held, inScope(plan.subject) else { continue }
             for event in input.writerEvents[id] ?? [] where event.via == nil && event.tool.supportsTokenCost {
                 if let lower = plan.lower, event.t < lower { continue }
                 var event = event
@@ -171,27 +186,24 @@ extension UsageProjectionContext {
         }
 
         // The group or custom scope.
-        let scopeFull = fullDevices.filter(inScope)
-        let scopeFullCopies = fullCopies.filter { inScope($0.subject) }
-        let scopeWriters = writerCopies.filter { inScope($0.subject) }
         let scopeFacts = counted.filter { inScope($0.subject) }
-        let copies = scopeFullCopies + scopeWriters
+        let copies = fullCopies + writerCopies
         // § 4.5: a group record's `ledger_tokens` is null when a full device
         // in the scope has cost coverage and a `usage_cost_day` row for the
         // tool and day but no token coverage. Known before anything is
         // summed, so its ledger rows are never accumulated.
         var nullLedger: Set<String> = []
-        for device in scopeFull {
+        for device in fullDevices {
             guard let data = input.full[device], data.costCoverage, !data.tokenCoverage else { continue }
             for row in data.costDays { nullLedger.insert(Self.recordID(nil, row.tool, row.day)) }
         }
         let cost = axis(copies, ledger: false)
         let ledger = axis(copies, ledger: true)
-        let costRows = scopeFull.flatMap { adjustedCostRows($0, losses: cost.losses) }
-        let tokenRows = scopeFull.flatMap { adjustedTokenRows($0, losses: ledger.losses) }
+        let costRows = fullDevices.flatMap { adjustedCostRows($0, losses: cost.losses) }
+        let tokenRows = fullDevices.flatMap { adjustedTokenRows($0, losses: ledger.losses) }
         var costExtra: [String: Int64] = [:]
         var ledgerExtra: [String: Int64] = [:]
-        for copy in scopeWriters where copy.event.tool == .grok {
+        for copy in writerCopies where copy.event.tool == .grok {
             let utc = Self.utcLabel(copy.event.t)
             let key = utc + "|grok"
             let id = Self.recordID(nil, .grok, utc)
@@ -206,15 +218,15 @@ extension UsageProjectionContext {
             ledgerExtra[key] = ledgerSum(ledgerExtra[key] ?? 0, fact.tokens, id, nullLedger)
         }
         let costTable = accountTable(observed: costRows, combine: true, ledger: nil,
-                                     counted: scopeFullCopies.filter(cost.counts), covered: costExtra)
+                                     counted: fullCopies.filter(cost.counts), covered: costExtra)
         let ledgerTable = ledgerOnly(nullLedger) {
             accountTable(observed: costRows, combine: true, ledger: tokenRows,
-                         counted: scopeFullCopies.filter(ledger.counts), covered: ledgerExtra)
+                         counted: fullCopies.filter(ledger.counts), covered: ledgerExtra)
         }
 
         var group: [String: Accumulator] = [:]
         func key(_ tool: ToolType, _ day: String) -> String { tool.rawValue + "|" + day }
-        for device in scopeFull {
+        for device in fullDevices {
             guard let data = input.full[device], data.costCoverage, !data.tokenCoverage else { continue }
             for row in data.costDays {
                 group[key(row.tool, row.day), default: .init()].ledgerNull = true
@@ -235,7 +247,7 @@ extension UsageProjectionContext {
             group[k]?.sources.insert("full_snapshot")
             group[k]?.full[row.device] = fullDigest(row.device, row.tool, row.day)
         }
-        for copy in scopeWriters where !copy.failed {
+        for copy in writerCopies where !copy.failed {
             let inCost = cost.counts(copy)
             let inLedger = ledger.counts(copy)
             guard inCost || inLedger else { continue }
