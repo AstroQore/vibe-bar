@@ -149,7 +149,7 @@ final class DeviceSyncUsageSummaryTests: XCTestCase {
         let stats = try parts(summary, number: 1, payloads: [claim, unknown], pin: pin, identity: identity)
         for (offset, batch) in [history, stats].enumerated() {
             try await apply(batch, store: old, pin: pin, sequence: Int64(offset + 1)) { _ in nil }
-            try await apply(batch, store: new, pin: pin, sequence: Int64(offset + 1), decode: receiver.decrypt)
+            try await apply(batch, store: new, pin: pin, sequence: Int64(offset + 1)) { try receiver.decrypt($0) }
             let oldHead = try await old.head(batch.0.scope, phase: .visible)
             let newHead = try await new.head(batch.0.scope, phase: .visible)
             XCTAssertEqual(oldHead?.checkpoint, batch.0.checkpoint)
@@ -178,7 +178,7 @@ final class DeviceSyncUsageSummaryTests: XCTestCase {
         try await apply(complete, store: store, pin: pin, sequence: 2) { _ in nil }
         try await apply(staged, store: store, pin: pin, sequence: 3) { _ in nil }
         try await store.setMetadata("payload_reader", .string("2/synthetic"))
-        let changed = try await store.rereadUnreadable(local: reader, decode: receiver.decrypt)
+        let changed = try await store.rereadUnreadable(local: reader) { try receiver.decrypt($0) }
         XCTAssertEqual(changed, ["usage", summary])
         let visible = try await store.visible(owner: owner, collection: "usage")
         let visibleClaims = try await store.visible(owner: owner, collection: summary)
@@ -197,7 +197,7 @@ final class DeviceSyncUsageSummaryTests: XCTestCase {
         let store = SyncStore(directory: try root())
         let malformed = try fixture("usage_legacy_hour").setting("facts", .array([.object([:])]))
         let batch = try parts("usage", number: 1, payloads: [usageHour, costDay, malformed], pin: pin, identity: identity)
-        try await apply(batch, store: store, pin: pin, sequence: 1, decode: receiver.decrypt)
+        try await apply(batch, store: store, pin: pin, sequence: 1) { try receiver.decrypt($0) }
         let state = try await store.streamStates()
         let visible = try await store.visible(owner: owner, collection: "usage")
         XCTAssertEqual(state[owner]?["usage"], "current")
@@ -258,17 +258,17 @@ final class DeviceSyncUsageSummaryTests: XCTestCase {
         let manifest = try fixture("usage_summary_manifest").setting("day_count", .int(1)).setting("state_count", .int(0))
             .setting("summary_digest", .string(SyncUsageSummary.summaryDigest(days: [day], states: [])))
         let published = try parts(summary, number: 1, payloads: [claim, day, manifest], pin: pin, identity: identity)
-        try await apply(published, store: engine.store, pin: pin, sequence: 1, decode: receiver.decrypt)
+        try await apply(published, store: engine.store, pin: pin, sequence: 1) { try receiver.decrypt($0) }
         let result = try await SyncViewer(engine: engine).usageSummary()
         XCTAssertEqual(result?.status, .current)
         XCTAssertEqual(result?.accepted?.days, [day])
         let adopted = try await engine.store.metadata("usage_summary_adopted")
         XCTAssertEqual(adopted, .string(workspace))
-        try await engine.store.close()
+        await engine.store.close()
         let malformed = day.setting("tokens", .int(-1))
         let mismatch = try parts(summary, number: 2, payloads: [malformed], previous: published.0, retained: published.1,
                                  pin: pin, identity: identity)
-        try await apply(mismatch, store: engine.store, pin: pin, sequence: 2, decode: receiver.decrypt)
+        try await apply(mismatch, store: engine.store, pin: pin, sequence: 2) { try receiver.decrypt($0) }
         let held = try await SyncViewer(engine: engine).usageSummary()
         XCTAssertEqual(held?.status, .updating)
         XCTAssertEqual(held?.accepted?.days, [day])

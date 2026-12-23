@@ -621,26 +621,24 @@ private final class Pass {
                 plan.handoffs = state.applied
             } else if let marker {
                 plan.via = marker.via
-                if legacyOf(marker.via, shared: true) == nil {
+                let state = viaStates[marker.via] ?? Via()
+                if state.rejected.contains(id) {
+                    plan.link = "rejected"
+                    plan.from = state.rejectHour[id]
+                    plan.handoffs = state.applied
+                } else if legacyOf(marker.via, shared: true) == nil {
                     plan.link = "own"
                     plan.from = marker.hour
                 } else {
-                    let state = viaStates[marker.via] ?? Via()
-                    if state.rejected.contains(id) {
-                        plan.link = "rejected"
-                        plan.from = state.rejectHour[id]
-                        plan.handoffs = state.applied
+                    plan.held = true
+                    plan.heldFrom = marker.hour
+                    if state.conflict {
+                        plan.link = "conflict"
+                        plan.heldFrom = state.conflictFrom ?? marker.hour
+                    } else if let other = state.contract?.writer {
+                        plan.link = roster[other]?.revoked == true ? "needs_recovery" : "conflict"
                     } else {
-                        plan.held = true
-                        plan.heldFrom = marker.hour
-                        if state.conflict {
-                            plan.link = "conflict"
-                            plan.heldFrom = state.conflictFrom ?? marker.hour
-                        } else if let other = state.contract?.writer {
-                            plan.link = roster[other]?.revoked == true ? "needs_recovery" : "conflict"
-                        } else {
-                            plan.link = "waiting"
-                        }
+                        plan.link = "waiting"
                     }
                 }
             }
