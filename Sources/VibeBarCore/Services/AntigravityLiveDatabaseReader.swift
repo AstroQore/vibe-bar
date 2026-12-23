@@ -103,7 +103,7 @@ enum AntigravityLiveDatabaseReader {
                 guard let blob = LiveSQLiteReader.blob(statement, 1), !blob.isEmpty else { continue }
                 if let absoluteTurn = AntigravitySessionReader.decodeTurn(blob: blob) {
                     if legacy != nil { legacyTurns.append((absoluteTurn, absoluteTurn.date)) }
-                    turns.append(absoluteTurn)
+                    turns.append(withRoutedModel(absoluteTurn, blob: blob))
                     continue
                 }
                 if stepDates == nil {
@@ -130,11 +130,12 @@ enum AntigravityLiveDatabaseReader {
                         inputTokens: turn.inputTokens, outputTokens: turn.outputTokens,
                         cacheReadTokens: turn.cacheReadTokens, cacheCreationTokens: turn.cacheCreationTokens,
                         reasoningTokens: turn.reasoningTokens, visibleOutputTokens: turn.visibleOutputTokens,
-                        requestId: turn.requestId, model: turn.model, routedModel: turn.routedModel
+                        requestId: turn.requestId, model: turn.model,
+                        routedModel: withRoutedModel(turn, blob: blob).routedModel
                     ))
                 } else if let turn = AntigravitySessionReader.decodeTurn(blob: blob, baseDate: baseDate) {
                     if legacy != nil { legacyTurns.append((turn, turn.date)) }
-                    turns.append(turn)
+                    turns.append(withRoutedModel(turn, blob: blob))
                 }
             }
             // Snapshot fallback may retry a failed live read.
@@ -148,6 +149,20 @@ enum AntigravityLiveDatabaseReader {
     private struct StepIdentity: Hashable {
         var stepID: [UInt8]
         var modelMessageID: [UInt8]
+    }
+
+    /// The decoder drops the routed model id (field 19) once it has a label.
+    /// The id is the price list's own key, so it is kept beside the label
+    /// for a label that names no price row.
+    static func withRoutedModel(_ turn: AntigravitySessionReader.Turn, blob: Data) -> AntigravitySessionReader.Turn {
+        guard turn.routedModel == nil,
+              let routed = AntigravitySessionReader.modelNames(blob: blob).routed, routed != turn.model else { return turn }
+        return AntigravitySessionReader.Turn(
+            date: turn.date, inputTokens: turn.inputTokens, outputTokens: turn.outputTokens,
+            cacheReadTokens: turn.cacheReadTokens, cacheCreationTokens: turn.cacheCreationTokens,
+            reasoningTokens: turn.reasoningTokens, visibleOutputTokens: turn.visibleOutputTokens,
+            requestId: turn.requestId, model: turn.model, routedModel: routed
+        )
     }
 
     private static func modelStepDates(_ handle: OpaquePointer) throws -> [StepIdentity: Date] {

@@ -73,6 +73,73 @@ final class DeviceSyncQueryTests: XCTestCase {
         XCTAssertEqual(disabledRemote, .empty)
     }
 
+    /// While this Mac publishes, the request log reads its own rows from the
+    /// synchronized index, which carries no timing. They still show the
+    /// duration and first token this Mac measured; a peer's rows show none.
+    func testOwnPublishedRowsKeepTheirLocalTiming() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let remoteURL = root.appendingPathComponent("sync.sqlite3")
+        let db = try SyncDatabase(url: remoteURL, flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
+        try SyncStore.prepareUsageIndex(db)
+        let start = Date(timeIntervalSince1970: 1_767_225_600)
+        let completed = start.addingTimeInterval(3_600)
+        let ledger = try UsageEventLedger(url: root.appendingPathComponent("local.sqlite3"),
+                                          timeZone: TimeZone(secondsFromGMT: 0)!)
+        let event = PricedUsageEvent(event: .init(date: completed, model: "model-a", input: 15, output: 400, cache: 5,
+                                                  harness: .codex, requestStartedAt: completed.addingTimeInterval(-10),
+                                                  firstBlockAt: completed.addingTimeInterval(-8), completedAt: completed),
+                                     costMicros: 60)
+        try await ledger.ingest(UsageEventFileBatch(tool: .codex, filePath: root.appendingPathComponent("synthetic.jsonl").path,
+                                                   mtime: completed, size: 1, events: [event]))
+        let alone = try await ledger.requestPage(UsageQueryFilter(range: DateInterval(start: start, duration: 86_400)),
+                                                 after: nil, pageSize: 10, includeTotal: false)
+        let measured = try XCTUnwrap(alone.rows.first)
+        XCTAssertEqual(measured.durationMs, 10_000)
+        XCTAssertEqual(measured.firstTokenMs, 2_000)
+
+        try db.run("""
+            INSERT INTO usage_remote_events (
+                device,record_key,wire_id,rank,parser,position,tool,harness,ts,day,model,
+                fresh_input,output,cache_read,cache_creation,cache_1h,cost_micros,winner
+            ) VALUES
+              (?,X'A1','own',0,1,0,'codex','codex',?,'2026-01-01','model-a',?,?,?,?,0,60,1),
+              (?,X'A2','peer',0,1,0,'codex','codex',?,'2026-01-01','model-a',?,?,?,?,0,60,1)
+            """, [.text(local), .int(Int64(completed.timeIntervalSince1970)), .int(measured.freshInput), .int(measured.output),
+                  .int(measured.cacheRead), .int(measured.cacheCreation),
+                  .text(peer), .int(Int64(completed.timeIntervalSince1970)), .int(measured.freshInput), .int(measured.output),
+                  .int(measured.cacheRead), .int(measured.cacheCreation)])
+        try await ledger.attachSyncedUsage(.init(url: remoteURL, localDevice: local, devices: [peer], published: true))
+        let page = try await ledger.requestPage(UsageQueryFilter(range: DateInterval(start: start, duration: 86_400)),
+                                                after: nil, pageSize: 10, includeTotal: false)
+        XCTAssertEqual(page.rows.count, 2)
+        let own = try XCTUnwrap(page.rows.first { $0.deviceID == local })
+        XCTAssertEqual(own.durationMs, 10_000)
+        XCTAssertEqual(own.firstTokenMs, 2_000)
+        XCTAssertNotNil(own.outputTokensPerSecond)
+        let other = try XCTUnwrap(page.rows.first { $0.deviceID == peer })
+        XCTAssertNil(other.durationMs)
+        XCTAssertNil(other.firstTokenMs)
+
+        // The speed figures take this Mac's samples too, once.
+        let facts = try await ledger.dashboardFacts(UsageQueryFilter(range: DateInterval(start: start, duration: 86_400)))
+        XCTAssertEqual(facts.speedSamples.count, 1)
+
+        // A second local request that the same published row could be: the
+        // row cannot be told apart from its twin and shows no timing.
+        let twin = PricedUsageEvent(event: .init(date: completed, model: "model-a", input: 15, output: 400, cache: 5,
+                                                 harness: .codex, projectPath: "/example/twin",
+                                                 requestStartedAt: completed.addingTimeInterval(-30),
+                                                 firstBlockAt: completed.addingTimeInterval(-20), completedAt: completed),
+                                    costMicros: 60)
+        try await ledger.ingest(UsageEventFileBatch(tool: .codex, filePath: root.appendingPathComponent("twin.jsonl").path,
+                                                   mtime: completed, size: 1, events: [twin]))
+        let ambiguous = try await ledger.requestPage(UsageQueryFilter(range: DateInterval(start: start, duration: 86_400)),
+                                                     after: nil, pageSize: 10, includeTotal: false)
+        XCTAssertNil(try XCTUnwrap(ambiguous.rows.first { $0.deviceID == local }).durationMs)
+    }
+
     func testToolSnapshotSubtractsTokenSplitAndArchiveBasisAcrossHarnesses() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
