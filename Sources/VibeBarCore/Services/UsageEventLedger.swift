@@ -1291,32 +1291,11 @@ public actor UsageEventLedger: CostUsageEventSink {
             """
         // Device IDs in this set come from a verified roster (canonical UUIDs).
         let peerList = peers.map { "'\($0)'" }.joined(separator: ",")
-        // Timing never leaves this Mac, so the synchronized index has none.
-        // While this Mac publishes, its own rows are read from that index
-        // too (the cross-device winner is decided there), and they take
-        // their timing back from the local row with the same request: same
-        // tool, second, model and token counts. A peer's rows have none.
-        let own = syncAttachment!.published ? syncAttachment!.localDevice : nil
-        func timing(_ column: String) -> String {
-            guard let own else { return "NULL" }
-            return """
-                CASE WHEN r.device='\(own)' THEN (SELECT l.\(column) FROM main.usage_events AS l
-                    WHERE l.tool=r.tool AND l.ts=r.ts AND l.model=r.model AND l.output=r.output
-                      AND l.fresh_input=r.fresh_input AND l.cache_read=r.cache_read
-                      AND l.cache_creation=r.cache_creation
-                    ORDER BY l.id LIMIT 1) END
-                """
-        }
-        let remoteColumns = columns.split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .map { $0 == "day" ? "viewer_day(r.ts) AS day" : "r.\($0)" }
-            .joined(separator: ",")
         let remote = """
-            SELECT -r.id AS id,\(remoteColumns),
-                   NULL AS source_key,\(timing("duration_ms")) AS duration_ms,
-                   \(timing("first_token_ms")) AS first_token_ms,
-                   r.device AS sync_device,r.project AS sync_project
-              FROM device_usage.usage_remote_events AS r WHERE r.winner=1 AND r.device IN (\(peerList))
+            SELECT -id AS id,\(columns.replacingOccurrences(of: "ts,day", with: "ts,viewer_day(ts) AS day")),
+                   NULL AS source_key,NULL AS duration_ms,NULL AS first_token_ms,
+                   device AS sync_device,project AS sync_project
+              FROM device_usage.usage_remote_events WHERE winner=1 AND device IN (\(peerList))
             """
         guard hasLocal else { return "(\(remote))" }
         let local = syncAttachment!.localDevice
@@ -3937,6 +3916,35 @@ public actor UsageEventLedger: CostUsageEventSink {
         }
         bind(.integer(Int64(size)), at: next + 1, to: statement)
 
+        // Timing never leaves this Mac, so the synchronized index has none.
+        // While this Mac publishes, its own rows come from that index too
+        // (the cross-device winner is decided there) and take their timing
+        // back from the local row of the same request: same tool, second,
+        // model and token counts. It is looked up for the page's rows only,
+        // and a request that matches more than one local row gets none.
+        let ownDevice = syncAttachment.flatMap { $0.published ? $0.localDevice : nil }
+        let ownTiming = try ownDevice.map { _ in
+            try prepare("""
+                SELECT COUNT(*), MAX(duration_ms), MAX(first_token_ms) FROM main.usage_events
+                 WHERE tool=? AND ts=? AND model=? AND output=? AND fresh_input=? AND cache_read=? AND cache_creation=?
+                """)
+        }
+        defer { if let ownTiming { sqlite3_finalize(ownTiming) } }
+        func localTiming(_ row: OpaquePointer, tool: String, model: String) -> (duration: Int64?, first: Int64?) {
+            guard let ownTiming else { return (nil, nil) }
+            sqlite3_reset(ownTiming)
+            bind(.text(tool), at: 1, to: ownTiming)
+            bind(.integer(sqlite3_column_int64(row, 2)), at: 2, to: ownTiming)
+            bind(.text(model), at: 3, to: ownTiming)
+            bind(.integer(sqlite3_column_int64(row, 5)), at: 4, to: ownTiming)
+            bind(.integer(sqlite3_column_int64(row, 4)), at: 5, to: ownTiming)
+            bind(.integer(sqlite3_column_int64(row, 6)), at: 6, to: ownTiming)
+            bind(.integer(sqlite3_column_int64(row, 7)), at: 7, to: ownTiming)
+            guard sqlite3_step(ownTiming) == SQLITE_ROW, sqlite3_column_int64(ownTiming, 0) == 1 else { return (nil, nil) }
+            return (sqlite3_column_type(ownTiming, 1) == SQLITE_NULL ? nil : sqlite3_column_int64(ownTiming, 1),
+                    sqlite3_column_type(ownTiming, 2) == SQLITE_NULL ? nil : sqlite3_column_int64(ownTiming, 2))
+        }
+
         var rows: [UsageRequestRow] = []
         // Counted separately from `rows`: a row whose tool or harness no
         // longer decodes is skipped, but it still consumed one of the LIMIT
@@ -3960,6 +3968,12 @@ public actor UsageEventLedger: CostUsageEventSink {
                   let harness = columnText(statement, 12).flatMap(Harness.init(rawValue:))
                     ?? Harness.defaultHarness(for: tool)
             else { continue }
+            let device = includesRemote ? columnText(statement, 16) : syncAttachment?.localDevice
+            var durationMs = sqlite3_column_type(statement, 13) == SQLITE_NULL ? nil : sqlite3_column_int64(statement, 13)
+            var firstTokenMs = sqlite3_column_type(statement, 14) == SQLITE_NULL ? nil : sqlite3_column_int64(statement, 14)
+            if durationMs == nil, sqlite3_column_int64(statement, 0) < 0, let ownDevice, device == ownDevice {
+                (durationMs, firstTokenMs) = localTiming(statement, tool: rawTool, model: model)
+            }
             rows.append(
                 UsageRequestRow(
                     id: sqlite3_column_int64(statement, 0),
@@ -3976,12 +3990,10 @@ public actor UsageEventLedger: CostUsageEventSink {
                     serviceTier: columnText(statement, 9),
                     sessionId: sqlite3_column_int64(statement, 0) > 0 ? columnText(statement, 10) : nil,
                     sourceKey: columnText(statement, 11),
-                    durationMs: sqlite3_column_type(statement, 13) == SQLITE_NULL
-                        ? nil : sqlite3_column_int64(statement, 13),
-                    firstTokenMs: sqlite3_column_type(statement, 14) == SQLITE_NULL
-                        ? nil : sqlite3_column_int64(statement, 14),
+                    durationMs: durationMs,
+                    firstTokenMs: firstTokenMs,
                     status: columnText(statement, 15).flatMap(UsageRequestStatus.init(rawValue:)),
-                    deviceID: includesRemote ? columnText(statement, 16) : syncAttachment?.localDevice,
+                    deviceID: device,
                     syncedProjectPath: includesRemote ? columnText(statement, 17) : nil
                 )
             )
@@ -4976,7 +4988,7 @@ extension UsageEventLedger {
         let bucketWidth = UsageLedgerDashboardFacts.promptBucketTokens
         let columns = "ts, tool, harness, model, project, fresh_input, output, cache_read, cache_creation, cost_micros, day"
         let remoteColumns = columns.replacingOccurrences(of: ", day", with: ", viewer_day(ts)")
-        func collect(_ statement: OpaquePointer, weighted: Bool) {
+        func collect(_ statement: OpaquePointer, weighted: Bool, speedOnly: Bool = false) {
             let toolID = interner.id(statement, 1)
             let harnessID = interner.id(statement, 2)
             let pair = toolID &* 4_096 &+ harnessID
@@ -4989,6 +5001,18 @@ extension UsageEventLedger {
             }
             guard let harness = resolved else { return }
             let tokens = dashboardSplit(statement, from: 5)
+            func sampleSpeed() {
+                guard sqlite3_column_type(statement, 11) != SQLITE_NULL else { return }
+                let modelID = interner.nonBlankID(statement, 3, blank: .whitespaceAndNewlines) ?? DashboardInterner.nullID
+                let key = DashboardGroupKey(id: Int64(modelID), harness: harness)
+                speed[key, default: UsageSpeedSamples()].add(
+                    output: tokens.output,
+                    durationMs: sqlite3_column_int64(statement, 11),
+                    firstTokenMs: sqlite3_column_type(statement, 12) == SQLITE_NULL
+                        ? nil : sqlite3_column_int64(statement, 12)
+                )
+            }
+            if speedOnly { return sampleSpeed() }
             let priced = sqlite3_column_type(statement, 9) != SQLITE_NULL
             let cost = priced ? sqlite3_column_int64(statement, 9) : 0
             let requests = weighted ? Int(sqlite3_column_int64(statement, 13)) : 1
@@ -5052,16 +5076,7 @@ extension UsageEventLedger {
             // Request timing, kept as raw samples per (model, harness) so the
             // page can take medians after its harness chips narrow the rows.
             // A blank model is grouped under id 0 and only counts per harness.
-            if sqlite3_column_type(statement, 11) != SQLITE_NULL {
-                let modelID = interner.nonBlankID(statement, 3, blank: .whitespaceAndNewlines) ?? DashboardInterner.nullID
-                let key = DashboardGroupKey(id: Int64(modelID), harness: harness)
-                speed[key, default: UsageSpeedSamples()].add(
-                    output: tokens.output,
-                    durationMs: sqlite3_column_int64(statement, 11),
-                    firstTokenMs: sqlite3_column_type(statement, 12) == SQLITE_NULL
-                        ? nil : sqlite3_column_int64(statement, 12)
-                )
-            }
+            sampleSpeed()
 
             let prompt = weighted ? sqlite3_column_int64(statement, 15) : tokens.prompt
             if prompt > 0 {
@@ -5084,6 +5099,16 @@ extension UsageEventLedger {
                 """, detail.bindings) { collect($0, weighted: false) }
         }
         let peers = selectedPeers(filter.devices)
+        // While this Mac publishes, its totals come from the synchronized
+        // index below, which has no timing. Its speed samples are still the
+        // requests it measured itself, read here and counted nowhere else.
+        if !includesLocal(filter.devices), let attachment = syncAttachment, attachment.published,
+           peers.contains(attachment.localDevice) {
+            try forEachDashboardRow("""
+                SELECT \(columns), duration_ms, first_token_ms FROM main.usage_events
+                WHERE \(detail.sql) AND duration_ms IS NOT NULL
+                """, detail.bindings) { collect($0, weighted: false, speedOnly: true) }
+        }
         if !peers.isEmpty {
             let lower = Int64(filter.range.start.timeIntervalSince1970.rounded(.down))
             let upper = Int64(filter.range.end.timeIntervalSince1970.rounded(.up))

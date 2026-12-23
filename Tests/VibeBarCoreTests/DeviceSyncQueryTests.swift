@@ -121,6 +121,23 @@ final class DeviceSyncQueryTests: XCTestCase {
         let other = try XCTUnwrap(page.rows.first { $0.deviceID == peer })
         XCTAssertNil(other.durationMs)
         XCTAssertNil(other.firstTokenMs)
+
+        // The speed figures take this Mac's samples too, once.
+        let facts = try await ledger.dashboardFacts(UsageQueryFilter(range: DateInterval(start: start, duration: 86_400)))
+        XCTAssertEqual(facts.speedSamples.count, 1)
+
+        // A second local request that the same published row could be: the
+        // row cannot be told apart from its twin and shows no timing.
+        let twin = PricedUsageEvent(event: .init(date: completed, model: "model-a", input: 15, output: 400, cache: 5,
+                                                 harness: .codex, projectPath: "/example/twin",
+                                                 requestStartedAt: completed.addingTimeInterval(-30),
+                                                 firstBlockAt: completed.addingTimeInterval(-20), completedAt: completed),
+                                    costMicros: 60)
+        try await ledger.ingest(UsageEventFileBatch(tool: .codex, filePath: root.appendingPathComponent("twin.jsonl").path,
+                                                   mtime: completed, size: 1, events: [twin]))
+        let ambiguous = try await ledger.requestPage(UsageQueryFilter(range: DateInterval(start: start, duration: 86_400)),
+                                                     after: nil, pageSize: 10, includeTotal: false)
+        XCTAssertNil(try XCTUnwrap(ambiguous.rows.first { $0.deviceID == local }).durationMs)
     }
 
     func testToolSnapshotSubtractsTokenSplitAndArchiveBasisAcrossHarnesses() async throws {
