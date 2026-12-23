@@ -90,6 +90,8 @@ private actor InMemoryDeviceSyncRelay {
     private var drainFromCursor: Int?
     private var joinPageOverrides: [Int: SyncJSON] = [:]
     private var onFinalJoinPage: (@Sendable () -> Void)?
+    private var finalPageActionsRemaining = 0
+    private var failAfterFinalPageActions = false
     private(set) var joinCursors: [Int] = []
     private(set) var deliveredPositions: [Int] = []
     private(set) var acceptRequests = 0
@@ -112,7 +114,11 @@ private actor InMemoryDeviceSyncRelay {
 
     func clearJoinPageOverrides() { joinPageOverrides.removeAll() }
 
-    func onFinalJoinPage(_ action: @escaping @Sendable () -> Void) { onFinalJoinPage = action }
+    func onFinalJoinPage(repeat count: Int = 1, failAfter: Bool = false, _ action: @escaping @Sendable () -> Void) {
+        onFinalJoinPage = action
+        finalPageActionsRemaining = count
+        failAfterFinalPageActions = failAfter
+    }
 
     func replaceAcceptHash(invitation: SyncInvitation) throws {
         let accept = try SyncPairing.open(XCTUnwrap(sealedAccept), slot: .accept, invitation: invitation)
@@ -164,9 +170,14 @@ private actor InMemoryDeviceSyncRelay {
                 return .init(status: 503, body: Data())
             }
             if let override = joinPageOverrides[start] { return try reply(override) }
-            if start == feed.count, let action = onFinalJoinPage {
-                onFinalJoinPage = nil
-                action()
+            if start == feed.count {
+                if let action = onFinalJoinPage {
+                    finalPageActionsRemaining -= 1
+                    if finalPageActionsRemaining == 0 { onFinalJoinPage = nil }
+                    action()
+                } else if failAfterFinalPageActions {
+                    return .init(status: 503, body: Data())
+                }
             }
         }
         let end = joining && start == drainFromCursor ? feed.count : min(start + (pageSize ?? feed.count), feed.count)
@@ -877,7 +888,7 @@ extension DeviceSyncLifecycleTests {
         let visible = try await fixture.joiner.visibleRecords(owner: fixture.ownerID, collection: "quota")
         XCTAssertEqual(cursors, Array(0...lastRequested) + (jumpedTo.map { [$0] } ?? []), "A bad feed is not replayed within this call")
         XCTAssertEqual(cursor, "0")
-        XCTAssertNil(pin.latest)
+        XCTAssertEqual(pin.latest?.version, 1, "Keep the verified prefix while resetting the cursor")
         let staged = try await Self.stagedRecordCount(fixture.joiner.store)
         XCTAssertEqual(staged, 0)
         XCTAssertNotNil(accept)
@@ -892,6 +903,8 @@ extension DeviceSyncLifecycleTests {
         let end = await fixture.relay.endCursor
         XCTAssertEqual(Array(retried.dropFirst(cursors.count)), Array(0...end))
         XCTAssertEqual(accepts, 1)
+        let resets = try await fixture.joiner.store.metadata("join_checkpoint_resets")
+        XCTAssertNil(resets)
     }
 
     func testJoinRecoversFromTruncatedChain() async throws {
@@ -981,15 +994,14 @@ extension DeviceSyncLifecycleTests {
         _ = release.wait(timeout: .now() + 3)
     }
 
-    func testJoinNotifiesOnceWhenPresenceRefreshIsInvalidated() async throws {
-        let fixture = try await approvedJoin()
+    private func invalidateJoinRefreshes(_ fixture: JoinFixture, count: Int = 1, failAfter: Bool = false) async {
         let engine = fixture.joiner
         let store = await engine.store
         let time = fixture.time
-        let notified = await watchJoinCollections(on: engine)
-        await fixture.relay.onFinalJoinPage {
-            // After this response, member() reads the clock first, then
-            // refreshStates reads it before querying the store again.
+        await fixture.relay.onFinalJoinPage(repeat: count, failAfter: failAfter) {
+            // member() reads the clock first, then refreshStates reads it
+            // before querying the store again. Keep the store busy until
+            // poke has invalidated that refresh's revision.
             time.onNowCall(2) {
                 let entered = DispatchSemaphore(value: 0)
                 let release = DispatchSemaphore(value: 0)
@@ -1001,6 +1013,124 @@ extension DeviceSyncLifecycleTests {
                 }
             }
         }
+    }
+
+    func testJoinNotifiesOnceEvenWhilePresenceRefreshKeepsFailing() async throws {
+        let fixture = try await approvedJoin()
+        let engine = fixture.joiner
+        let notified = await watchJoinCollections(on: engine)
+        await invalidateJoinRefreshes(fixture, count: 3, failAfter: true)
+        do {
+            try await engine.completeJoin()
+            XCTFail("All presence refreshes were invalidated")
+        } catch {
+            XCTAssertEqual(error as? SyncRelayError, .unavailable)
+        }
+        await fulfillment(of: notified, timeout: 2)
+        let end = await fixture.relay.endCursor
+        let cursors = await fixture.relay.joinCursors
+        XCTAssertEqual(cursors, Array(0...end) + [end, end, end])
+        let receipt = try await engine.store.metadata(DeviceSyncEngine.joinDrainCollections)
+        XCTAssertEqual(receipt, .array([]))
+        try await assertVisible(fixture, on: engine)
+        for name in ["device", "quota"] {
+            let revision = await engine.collectionRevision(name)
+            XCTAssertEqual(revision, 1)
+        }
+    }
+
+    private static func blockJoinMarkerDelete(_ store: isolated SyncStore) throws {
+        try store.db().exec("""
+            CREATE TEMP TRIGGER fail_join_marker_delete BEFORE DELETE ON metadata
+            WHEN OLD.key = 'join_drain_collections'
+            BEGIN SELECT RAISE(FAIL, 'test join marker cleanup failure'); END;
+            """)
+    }
+
+    private static func allowJoinMarkerDelete(_ store: isolated SyncStore) throws {
+        try store.db().exec("DROP TRIGGER fail_join_marker_delete")
+    }
+
+    func testJoinDoesNotReplayNotificationAfterMarkerCleanupFails() async throws {
+        let fixture = try await approvedJoin()
+        let engine = fixture.joiner
+        let notified = await watchJoinCollections(on: engine)
+        try await Self.blockJoinMarkerDelete(engine.store)
+        for _ in 0..<2 {
+            do {
+                try await engine.completeJoin()
+                XCTFail("The trigger must refuse the cleanup")
+            } catch {
+                XCTAssertNotNil(error as? SyncStoreError)
+            }
+            let receipt = try await engine.store.metadata(DeviceSyncEngine.joinDrainCollections)
+            XCTAssertEqual(receipt, .array([]))
+            let revision = await engine.collectionRevision("quota")
+            XCTAssertEqual(revision, 1)
+        }
+        await fulfillment(of: notified, timeout: 2)
+        try await Self.allowJoinMarkerDelete(engine.store)
+        try await engine.completeJoin()
+        let revision = await engine.collectionRevision("quota")
+        XCTAssertEqual(revision, 1)
+    }
+
+    func testJoinResetKeepsRevocationWhenRelayReplaysOnlyThroughAdmission() async throws {
+        let fixture = try await approvedJoin()
+        try await fixture.owner.revoke(device: fixture.joinerID)
+        let end = await fixture.relay.endCursor
+        await fixture.relay.overrideJoinPage(at: end - 1, next: end - 1, drained: false)
+        await assertJoinError(fixture.joiner, "feed_not_drained")
+        let pin = try await fixture.joiner.store.pin(genesis: fixture.invitation.genesis)
+        let cursor = try await fixture.joiner.store.cursor()
+        XCTAssertEqual(cursor, "0")
+        XCTAssertEqual(pin.latest?.version, 3)
+        XCTAssertEqual(pin.latest?.devices[fixture.joinerID]?.active, false)
+
+        await fixture.joiner.stop()
+        let restarted = engine(fixture.joinerHome, vault: fixture.vault, relay: fixture.relay, time: fixture.time)
+        await fixture.relay.clearJoinPageOverrides()
+        let admission = await fixture.relay.admissionCursor
+        let admissionCursor = try XCTUnwrap(admission)
+        await fixture.relay.overrideJoinPage(at: admissionCursor, next: admissionCursor, drained: true)
+        await assertJoinError(restarted, "wrong_device")
+        let member = await restarted.membership()
+        let visible = try await restarted.visibleRecords(owner: fixture.ownerID, collection: "quota")
+        XCTAssertNil(member)
+        XCTAssertTrue(visible.isEmpty)
+    }
+
+    func testJoinCheckpointResetBudgetSurvivesRestartAndStopsFourthReset() async throws {
+        let fixture = try await approvedJoin()
+        let admission = await fixture.relay.admissionCursor
+        let stalled = try XCTUnwrap(admission) - 1
+        await fixture.relay.overrideJoinPage(at: stalled, next: stalled, drained: false)
+        for _ in 0..<3 {
+            await assertJoinError(fixture.joiner, "feed_not_drained")
+            let cursor = try await fixture.joiner.store.cursor()
+            XCTAssertEqual(cursor, "0")
+        }
+        await fixture.joiner.stop()
+        let restarted = engine(fixture.joinerHome, vault: fixture.vault, relay: fixture.relay, time: fixture.time)
+        await assertJoinError(restarted, "join_cursor_stalled")
+        let cursor = try await restarted.store.cursor()
+        let resets = try await restarted.store.metadata("join_checkpoint_resets")
+        let before = await fixture.relay.joinCursors
+        XCTAssertEqual(cursor, String(stalled))
+        XCTAssertEqual(resets, .int(3))
+        await assertJoinError(restarted, "join_cursor_stalled")
+        let after = await fixture.relay.joinCursors
+        XCTAssertEqual(after, before + [stalled], "The next attempt never restarts at zero")
+        _ = try await restarted.leave()
+        let cleared = try await restarted.store.metadata("join_checkpoint_resets")
+        XCTAssertNil(cleared)
+    }
+
+    func testJoinNotifiesOnceWhenPresenceRefreshIsInvalidated() async throws {
+        let fixture = try await approvedJoin()
+        let engine = fixture.joiner
+        let notified = await watchJoinCollections(on: engine)
+        await invalidateJoinRefreshes(fixture)
 
         try await engine.completeJoin()
         await fulfillment(of: notified, timeout: 2)

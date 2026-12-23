@@ -316,7 +316,7 @@ extension DeviceSyncEngine {
             (pin, collections) = try await stageJoinFeed(current, genesis: invitation.genesis, device: device)
             try SyncPairing.verifyAcceptance(accept, join: join, pin: pin)
         } catch let error as SyncProtocolError where ["truncated_chain", "broken_chain", "join_cursor_stalled"].contains(error.code) {
-            try await store.resetStagedJoinProgress()
+            guard try await store.resetStagedJoinProgress() else { throw error }
             // The next attempt can replay from genesis with the saved accept.
             // Report a retryable feed error so clients keep the pairing open.
             throw SyncProtocolError("feed_not_drained")
@@ -330,7 +330,7 @@ extension DeviceSyncEngine {
         // Keep the notifications recoverable if the process exits after install,
         // while the records are still staged or before observers are notified.
         try await store.install(pin, metadata: [("configuration", ready.configuration.wire), ("floors", accept["heads"]),
-            ("join", nil), ("accept", nil),
+            ("join", nil), ("accept", nil), (SyncStore.joinCheckpointResets, nil),
             (Self.joinDrainCollections, .array(collections.sorted().map(SyncJSON.string)))])
         context = ready
         _ = try await pruneInvitations(ready)

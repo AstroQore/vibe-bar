@@ -33,7 +33,8 @@ after the app restarts. The device verifies the admission and current
 rosters before installing membership, then drains the feed to make the
 authorized history visible. If the roster adds a read grant during the
 download, the device revisits earlier pages for history it could not yet
-read.
+read. If a device is revoked after a drain has already made records visible,
+those records remain readable until that device clears its local workspace.
 
 ## What happens
 

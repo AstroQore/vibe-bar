@@ -741,25 +741,24 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 pendingCollectionChanges.formUnion(try await store.rereadUnreadable(
                     local: current.device, decode: { [identity = current.identity] in try identity.decrypt($0) }))
                 let joinChanges = try await store.metadata(Self.joinDrainCollections)
-                if let names = joinChanges?.items {
-                    // Leave the durable notification pending if a route or
-                    // sleep transition invalidates this read of device state.
-                    guard try await refreshStates(current, revision: revision) else { return false }
-                    let account = current.configuration.account
-                    if notifiedJoinAccount != account {
-                        noteCollectionChanges(names.compactMap(\.text))
-                        notifiedJoinAccount = account
-                    }
-                    flushCollectionChanges()
-                    // Record delivery in memory before the async cleanup, so a
-                    // failed write cannot replay it to this engine's observers.
-                    // After a process exit, a surviving marker serves new observers.
-                    try await store.setMetadata(Self.joinDrainCollections, nil)
-                    notifiedJoinAccount = nil
-                    return true
+                if let names = joinChanges?.items, !names.isEmpty, notifiedJoinAccount != current.configuration.account {
+                    noteCollectionChanges(names.compactMap(\.text))
+                    notifiedJoinAccount = current.configuration.account
                 }
                 flushCollectionChanges()
-                return try await refreshStates(current, revision: revision)
+                if let names = joinChanges?.items, !names.isEmpty {
+                    // Record delivery after notifying. An empty marker still
+                    // allows completeJoin to resume a failed presence refresh.
+                    // If this write fails, memory suppresses replay in this engine;
+                    // after a crash before this write, a new engine may deliver once.
+                    try await store.setMetadata(Self.joinDrainCollections, .array([]))
+                }
+                let refreshed = try await refreshStates(current, revision: revision)
+                if refreshed, joinChanges != nil {
+                    try await store.setMetadata(Self.joinDrainCollections, nil)
+                    notifiedJoinAccount = nil
+                }
+                return refreshed
             }
         }
         return drained
