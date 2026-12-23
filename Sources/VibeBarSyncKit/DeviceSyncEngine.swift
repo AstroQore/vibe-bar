@@ -927,9 +927,10 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     public func submit(collection: String, changes: [SyncMutation], reset: Bool = false,
                        complete: Bool = true) async throws {
         try await exclusive {
-            _ = try await member(writing: true)
+            let current = try await member(writing: true)
             try await flush(collection)
-            if collection == "usage", !reset, try await store.hasLegacyUsageJournal() {
+            if collection == "usage", !reset, try await store.hasBlockingLegacyUsageJournal(
+                in: SyncScope(workspace: current.workspace, collection: collection, owner: current.device)) {
                 throw SyncProtocolError("legacy_publication_pending")
             }
             let work = Self.plaintext(changes, reset: reset, complete: complete)
@@ -937,6 +938,12 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             try await store.save(pending)
             try await send(pending)
         }
+    }
+
+    package func hasBlockingLegacyUsageJournal() async throws -> Bool {
+        let current = try await member(writing: true)
+        return try await store.hasBlockingLegacyUsageJournal(
+            in: SyncScope(workspace: current.workspace, collection: "usage", owner: current.device))
     }
 
     package static func plaintext(_ changes: [SyncMutation], reset: Bool, complete: Bool) -> SyncJSON {
@@ -1022,7 +1029,16 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                     throw error
                 case .staleGeneration, .rosterConflict:
                     try await catchUp()
-                    pending = try await makeCommit(pending.collection, work: SyncJSON.parse(pending.plaintext))
+                    let work = try SyncJSON.parse(pending.plaintext)
+                    if pending.collection == "usage",
+                       work["changes"]?.items?.contains(where: { $0["payload"]?["kind"] == .string("usage_legacy_hour") }) == true,
+                       try await store.hasLegacyUsageJournal() {
+                        // This envelope was refused. A replacement is a new
+                        // signature and must return through Mac's sharing gate.
+                        try await store.discardRefused(pending)
+                        throw error
+                    }
+                    pending = try await makeCommit(pending.collection, work: work)
                     try await store.save(pending)
                 case let .headConflict(wire):
                     if let wire {

@@ -23,7 +23,8 @@ extension DeviceSyncEngine {
     }
 
     func submitLegacyUsage(_ changes: [SyncMutation], boundTo binding: LegacyUsageForwarding.Binding,
-                           expectedHead: Int64, complete: Bool) async throws {
+                           expectedHead: Int64, complete: Bool, shareEpoch: String? = nil,
+                           forwardingSubject: String? = nil) async throws {
         try await exclusive {
             let current = try await self.legacyForwardingMember()
             try syncRequire(current.workspace == binding.workspace && current.device == binding.owner, "legacy_scope")
@@ -31,6 +32,24 @@ extension DeviceSyncEngine {
             let head = try await self.store.head(.init(workspace: current.workspace, collection: "usage", owner: current.device),
                                                  phase: .writer)
             try syncRequire((head?.base ?? 0) == binding.reset && (head?.number ?? 0) == expectedHead, "legacy_scope")
+            var subjects = Set(changes.compactMap { change -> String? in
+                guard change.payload?["kind"] == .string("usage_legacy_hour") else { return nil }
+                return change.payload?["subject"]?.text
+            })
+            if let forwardingSubject { subjects.insert(forwardingSubject) }
+            if !subjects.isEmpty {
+                // Under the same exclusive section as signing. The already-signed
+                // outbox item above was replayed before this authorization check.
+                let controls = try await self.legacyForwardingControls(now: self.timing.wallSeconds())
+                for subject in subjects {
+                    let currentSubject = controls.subjects[subject]
+                    let chain = controls.chains[subject]
+                    let epoch = chain?.last { !$0.sharing }?.digest ?? chain?.first?.digest
+                    try syncRequire(currentSubject?.importer == binding.owner && currentSubject?.sharing == true
+                                    && !controls.paused.contains(subject)
+                                    && (shareEpoch == nil || epoch == shareEpoch), "legacy_sharing_changed")
+                }
+            }
             let pending = try await self.makeCommit("usage", work: Self.plaintext(changes, reset: false, complete: complete))
             try await self.store.save(pending)
             try await self.send(pending)

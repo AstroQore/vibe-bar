@@ -171,6 +171,26 @@ public actor SyncStore {
         return !(try db.all("SELECT 1 FROM usage_legacy_journal_plan WHERE id=1")).isEmpty
     }
 
+    package func hasBlockingLegacyUsageJournal(in scope: SyncScope) throws -> Bool {
+        guard try hasLegacyUsageJournal() else { return false }
+        let db = try db()
+        let writer = try head(scope, phase: .writer)
+        guard let bytes = try db.all("SELECT body FROM usage_legacy_journal_plan WHERE id=1").first?.first?.bytes else {
+            return false
+        }
+        let plan = try SyncJSON.parse(bytes)
+        let binding: SyncJSON = .array([.string(scope.workspace), .string(scope.owner), .int(writer?.base ?? 0)])
+        if plan["binding"] != binding {
+            try db.transaction {
+                try db.exec("DELETE FROM usage_legacy_journal; DELETE FROM usage_legacy_journal_plan;")
+            }
+            return false
+        }
+        guard plan["parked"] == .bool(true), let parkedHead = plan["parked_head"]?.number,
+              let writer, writer.number >= parkedHead else { return true }
+        return false
+    }
+
     package func metadata(_ key: String) throws -> SyncJSON? {
         try Self.metadata(db(), key)
     }

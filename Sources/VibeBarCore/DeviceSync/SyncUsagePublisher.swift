@@ -159,6 +159,9 @@ public actor SyncUsagePublisher {
             ["legacy_part", "legacy_receipt", "legacy_part_receipt", "legacy_coverage",
              "legacy_unconfirmed_coverage", "legacy_journal"].contains(error.code) {
             try await legacyForwarding.isolateDataError(error.code, now: now)
+        } catch let error as SyncProtocolError where error.code == "legacy_sharing_changed" {
+            // The intact journal lets the next turn take the withdrawal path.
+            return
         } catch is RemoteSyncError {
             try await legacyForwarding.isolateDataError("legacy_ledger", now: now)
         }
@@ -204,9 +207,9 @@ public actor SyncUsagePublisher {
             try await publishLegacyUsage(now: now)
             return
         }
-        if try await engine.store.hasLegacyUsageJournal() {
+        if try await engine.hasBlockingLegacyUsageJournal() {
             try await publishLegacyUsage(now: now)
-            if try await engine.store.hasLegacyUsageJournal() { return }
+            if try await engine.hasBlockingLegacyUsageJournal() { return }
         }
         let state = try await engine.usagePublicationState()
         let floors = try await ledger.syncDetailFloors()
