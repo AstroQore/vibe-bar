@@ -1,0 +1,177 @@
+import Foundation
+
+extension SyncStore {
+    static let legacyUsageIndexSchema = """
+        CREATE TABLE IF NOT EXISTS usage_legacy_index_heads (
+            owner TEXT NOT NULL, collection TEXT NOT NULL, head INTEGER NOT NULL,
+            PRIMARY KEY(owner, collection)
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS usage_legacy_facts (
+            owner TEXT NOT NULL, record_key BLOB NOT NULL, subject TEXT NOT NULL, via TEXT NOT NULL,
+            tool TEXT NOT NULL, hour INTEGER NOT NULL, lid TEXT NOT NULL, fact BLOB NOT NULL,
+            PRIMARY KEY(owner, record_key, lid)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS usage_legacy_facts_subject ON usage_legacy_facts(owner, subject, via, lid);
+        CREATE TABLE IF NOT EXISTS usage_legacy_coverage (
+            owner TEXT NOT NULL, record_key BLOB NOT NULL, subject TEXT NOT NULL, via TEXT NOT NULL, payload BLOB NOT NULL,
+            PRIMARY KEY(owner, record_key)
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS usage_summary_subjects (
+            owner TEXT NOT NULL, record_key BLOB NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(owner, record_key)
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS usage_summary_handoffs (
+            owner TEXT NOT NULL, record_key BLOB NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(owner, record_key)
+        ) WITHOUT ROWID;
+        """
+    private static let legacyTrustSchema = """
+        CREATE TABLE IF NOT EXISTS usage_legacy_trusted (
+            importer TEXT NOT NULL, subject TEXT NOT NULL, head INTEGER NOT NULL, head_hash TEXT NOT NULL,
+            coverage BLOB NOT NULL, facts BLOB NOT NULL, PRIMARY KEY(importer, subject)
+        ) WITHOUT ROWID;
+        """
+
+    struct LegacyUsageIndexSnapshot: Sendable {
+        var feeds: [UsageSummaryInput.LegacyFeed] = []
+        var trusted: [UsageSummaryInput.TrustedLegacySet] = []
+        var subjects: [UsageSummaryInput.SubjectRevision] = []
+        var handoffs: [UsageSummaryInput.HandoffRecord] = []
+    }
+
+    func legacyUsageIndex(usageOwners: Set<String>, summaryOwners: Set<String>) throws -> LegacyUsageIndexSnapshot {
+        let db = try db()
+        try db.exec(Self.legacyTrustSchema)
+        var snapshot = LegacyUsageIndexSnapshot()
+        try db.transaction {
+            for owner in usageOwners.sorted() {
+                guard let head = try Self.advanceLegacyIndex(db, owner: owner, collection: "usage") else { continue }
+                let binding: [SyncDatabase.Value] = [.text(owner)]
+                for row in try db.all("""
+                    SELECT subject,via,payload FROM usage_legacy_coverage WHERE owner=?
+                    """, binding) {
+                    guard let subject = row[0].text, let via = row[1].text, let bytes = row[2].bytes else { continue }
+                    let body = try SyncJSON.parse(bytes)
+                    guard let coverage = UsageSummaryInput.coverage(body) else { continue }
+                    let facts = try db.all("""
+                        SELECT tool,hour,fact FROM usage_legacy_facts WHERE owner=? AND subject=? AND via=? ORDER BY lid
+                        """, binding + [.text(subject), .text(via)]).compactMap(Self.decodeIndexedLegacyFact)
+                    snapshot.feeds.append(.init(importer: owner, subject: subject, via: via, head: head.number,
+                                                headHash: head.checkpoint.hash, coverage: coverage, facts: facts))
+                    _ = try Self.verifyLegacyIndex(db, owner: owner, subject: subject, head: head.number,
+                                                   hash: head.checkpoint.hash, coverage: body, facts: facts)
+                }
+            }
+            for owner in summaryOwners.sorted() {
+                _ = try Self.advanceLegacyIndex(db, owner: owner, collection: SyncCollection.usageSummary)
+                for row in try db.all("SELECT payload FROM usage_summary_subjects WHERE owner=?", [.text(owner)]) {
+                    if let bytes = row[0].bytes, let value = UsageSummaryInput.subjectRevision(try SyncJSON.parse(bytes), owner: owner) {
+                        snapshot.subjects.append(value)
+                    }
+                }
+                for row in try db.all("SELECT payload FROM usage_summary_handoffs WHERE owner=?", [.text(owner)]) {
+                    if let bytes = row[0].bytes, let value = UsageSummaryInput.handoff(try SyncJSON.parse(bytes), owner: owner) {
+                        snapshot.handoffs.append(value)
+                    }
+                }
+            }
+            snapshot.trusted = try Self.loadTrustedLegacyIndex(db)
+        }
+        return snapshot
+    }
+
+    private static func advanceLegacyIndex(_ db: SyncDatabase, owner: String, collection: String) throws -> SyncHead? {
+        let scope: [SyncDatabase.Value] = [.text(owner), .text(collection)]
+        let old = try db.all("SELECT head FROM usage_legacy_index_heads WHERE owner=? AND collection=?", scope)
+            .first?.first?.int ?? 0
+        guard let bytes = try db.all("SELECT visible FROM streams WHERE owner=? AND collection=?", scope)
+            .first?.first?.bytes else { return nil }
+        let head = try SyncHead(SyncJSON.parse(bytes))
+        guard head.number > old else { return head }
+        let usage = collection == "usage"
+        let tables = usage ? ["usage_legacy_facts", "usage_legacy_coverage"] : ["usage_summary_subjects", "usage_summary_handoffs"]
+        if head.base > old {
+            for table in tables { try db.run("DELETE FROM \(table) WHERE owner=?", [.text(owner)]) }
+        }
+        try db.rows("""
+            SELECT key,payload FROM records WHERE owner=? AND collection=? AND phase=? AND head>?
+            """, scope + [.int(Phase.visible.rawValue), .int(old)]) { row in
+            try Task.checkCancellation()
+            guard let key = row[0].bytes else { return }
+            let record: [SyncDatabase.Value] = [.text(owner), .bytes(key)]
+            for table in tables { try db.run("DELETE FROM \(table) WHERE owner=? AND record_key=?", record) }
+            guard let bytes = row[1].bytes, let body = try? SyncJSON.parse(bytes) else { return }
+            switch body["kind"]?.text {
+            case "usage_legacy_hour" where usage:
+                guard let part = UsageSummaryInput.legacyHour(body) else { return }
+                for fact in part.facts {
+                    try db.run("INSERT INTO usage_legacy_facts VALUES (?,?,?,?,?,?,?,?)",
+                               record + [.text(part.subject), .text(part.via), .text(part.tool), .int(part.hour),
+                                         .text(fact.lid), .bytes(fact.json.encoded())])
+                }
+            case "usage_legacy_coverage" where usage:
+                guard let c = UsageSummaryInput.coverage(body) else { return }
+                try db.run("INSERT INTO usage_legacy_coverage VALUES (?,?,?,?,?)",
+                           record + [.text(c.subject), .text(c.via), .bytes(bytes)])
+            case "usage_summary_subject" where !usage:
+                guard UsageSummaryInput.subjectRevision(body, owner: owner) != nil else { return }
+                try db.run("INSERT INTO usage_summary_subjects VALUES (?,?,?)", record + [.bytes(bytes)])
+            case "usage_summary_handoff" where !usage:
+                guard UsageSummaryInput.handoff(body, owner: owner) != nil else { return }
+                try db.run("INSERT INTO usage_summary_handoffs VALUES (?,?,?)", record + [.bytes(bytes)])
+            default: break
+            }
+        }
+        try db.run("INSERT OR REPLACE INTO usage_legacy_index_heads VALUES (?,?,?)", scope + [.int(head.number)])
+        return head
+    }
+
+    private static func decodeIndexedLegacyFact(_ row: [SyncDatabase.Value]) throws -> UsageSummaryInput.LegacyFact? {
+        guard let tool = row[0].text, let hour = row[1].int, let bytes = row[2].bytes else { return nil }
+        return try UsageSummaryInput.legacyFact(SyncJSON.parse(bytes), tool: tool, hour: hour)
+    }
+
+    /// The trusted copy is independent of the rebuildable index.
+    private static func verifyLegacyIndex(_ db: SyncDatabase, owner: String, subject: String, head: Int64,
+                                          hash: String, coverage body: SyncJSON,
+                                          facts: [UsageSummaryInput.LegacyFact]) throws -> Bool {
+        guard let coverage = UsageSummaryInput.coverage(body), coverage.subject == subject,
+              SyncUsageSummary.coverageMatches(coverage, facts: facts) else { return false }
+        let sorted = facts.sorted { $0.lid.utf8.lexicographicallyPrecedes($1.lid.utf8) }
+        let stored = sorted.map { SyncJSON.object(["tool": .string($0.tool), "fact": $0.json]) }
+        try db.run("""
+            INSERT INTO usage_legacy_trusted VALUES (?,?,?,?,?,?)
+            ON CONFLICT(importer,subject) DO UPDATE SET head=excluded.head,head_hash=excluded.head_hash,
+                coverage=excluded.coverage,facts=excluded.facts
+            WHERE excluded.head>usage_legacy_trusted.head
+            """, [.text(owner), .text(subject), .int(head), .text(hash),
+                  .bytes(body.encoded()), .bytes(SyncJSON.array(stored).encoded())])
+        return true
+    }
+
+    private static func loadTrustedLegacyIndex(_ db: SyncDatabase) throws -> [UsageSummaryInput.TrustedLegacySet] {
+        try db.all("SELECT importer,subject,head,head_hash,coverage,facts FROM usage_legacy_trusted").compactMap { row in
+            guard let importer = row[0].text, let subject = row[1].text, let head = row[2].int, let hash = row[3].text,
+                  let body = row[4].bytes, let coverage = UsageSummaryInput.coverage(try SyncJSON.parse(body)),
+                  let bytes = row[5].bytes, let items = try SyncJSON.parse(bytes).items else { return nil }
+            let facts = items.compactMap { item -> UsageSummaryInput.LegacyFact? in
+                guard let tool = item["tool"]?.text, let fact = item["fact"], let t = fact["t"]?.number else { return nil }
+                return UsageSummaryInput.legacyFact(fact, tool: tool, hour: t - ((t % 3600 + 3600) % 3600))
+            }
+            guard SyncUsageSummary.coverageMatches(coverage, facts: facts) else { return nil }
+            return .init(importer: importer, subject: subject, head: head, headHash: hash, coverage: coverage, facts: facts)
+        }
+    }
+
+#if DEBUG
+    func verifyLegacyIndex(owner: String, subject: String, head: Int64, hash: String,
+                           coverage: SyncJSON, parts: [SyncJSON]) throws -> Bool {
+        let db = try db()
+        try db.exec(Self.legacyTrustSchema)
+        return try Self.verifyLegacyIndex(db, owner: owner, subject: subject, head: head, hash: hash, coverage: coverage,
+                                          facts: parts.compactMap(UsageSummaryInput.legacyHour).flatMap(\.facts))
+    }
+
+    func trustedLegacyIndex() throws -> [UsageSummaryInput.TrustedLegacySet] {
+        try Self.loadTrustedLegacyIndex(db())
+    }
+#endif
+}
