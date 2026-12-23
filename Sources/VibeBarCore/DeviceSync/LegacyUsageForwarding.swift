@@ -53,17 +53,10 @@ struct LegacyUsageForwarding: Sendable {
     static let disableWarningFallback = "Turning off usage sync clears this Mac’s published usage, including forwarded Linux history. Shared statistics will show that history as unknown."
     static let clearedHistoryReason = "coverage_missing"
 
-    func recoverBeforeLocalPublication(now: Int64) async throws {
-        guard let intent = try await engine.store.legacyUsageJournal() else { return }
-        let writer = try await engine.legacyForwardingWriter(now: now)
-        guard intent["binding"] == writer.binding.wire else {
-            try await engine.store.clearLegacyUsageJournal()
-            return
-        }
-        try await recover(intent, writer: writer, now: now)
-    }
-
     func run(now: Int64) async throws {
+        if try await engine.store.hasLegacyUsageJournal() {
+            try await engine.exclusive { try await engine.catchUp() }
+        }
         let views = try await engine.legacyForwardingControls(now: now)
         var writer = try await engine.legacyForwardingWriter(now: now)
         var state = try await engine.store.metadata(Self.stateKey) ?? .object([:])
@@ -78,6 +71,22 @@ struct LegacyUsageForwarding: Sendable {
         try await engine.store.setMetadata(Self.stateKey, state)
         if let intent = try await engine.store.legacyUsageJournal() {
             if intent["binding"] == writer.binding.wire {
+                let intendedSubject = intent["coverage"]?["subject"]?.text ?? ""
+                let control = views.subjects[intendedSubject]
+                let latestWithdrawal = views.chains[intendedSubject]?.last { !$0.sharing }
+                let oldEpoch = intent["progress"]?["share_epoch"]?.text
+                let revoked = control?.sharing != true || views.paused.contains(intendedSubject)
+                    || (latestWithdrawal != nil && latestWithdrawal?.digest != oldEpoch)
+                if revoked, intent["coverage"]?["state"] != .string("withdrawn"),
+                   let via = intent["via"]?.text {
+                    if let latestWithdrawal { try await saveWithdrawal(latestWithdrawal.digest, subject: intendedSubject) }
+                    try await withdraw(via: via, subject: intendedSubject,
+                        epoch: latestWithdrawal?.digest ?? control?.digest ?? intendedSubject, writer: writer, now: now,
+                        dropCoverage: control?.sharing == false
+                            && views.subjects.values.filter { $0.legacyProducer == via && $0.importer == writer.binding.owner }.count > 1)
+                    return
+                }
+                guard intent["paused_locally"] != .bool(true) else { return }
                 try await recover(intent, writer: writer, now: now)
                 writer = try await engine.legacyForwardingWriter(now: now)
             } else {
@@ -85,15 +94,24 @@ struct LegacyUsageForwarding: Sendable {
             }
         }
         // Only our own journal may finish an incomplete usage head.
-        guard writer.head == nil || writer.complete else { return }
+        guard writer.head != nil, writer.complete else { return }
+        // A pinned chain can be unavailable even before its root can be read.
+        // In that case the existing coverage tells us which local records to withdraw.
+        for id in writer.receipts.keys.sorted() where id.hasPrefix("v1cov/") {
+            guard let payload = try await engine.usageArchivedPart(id)?.payload,
+                  let previous = UsageSummaryInput.coverage(payload), previous.state != "withdrawn",
+                  views.paused.contains(previous.subject), views.subjects[previous.subject] == nil else { continue }
+            await backfills.set(previous.via, nil)
+            try await withdraw(via: previous.via, subject: previous.subject, epoch: previous.subject, writer: writer, now: now)
+            writer = try await engine.legacyForwardingWriter(now: now)
+        }
         let ownSubjects = views.subjects.values.filter { $0.importer == writer.binding.owner }
         let subjectsByProducer = Dictionary(grouping: ownSubjects.compactMap { subject in
             subject.legacyProducer.map { ($0, subject) }
         }, by: { $0.0 })
         for subject in ownSubjects.sorted(by: { $0.subject < $1.subject }) {
             guard subject.importer == writer.binding.owner, let server = subject.legacyWorkspace.flatMap(UUID.init),
-                  let producer = subject.legacyProducer.flatMap(UUID.init), let via = subject.legacyProducer,
-                  subjectsByProducer[via]?.count == 1 else { continue }
+                  let producer = subject.legacyProducer.flatMap(UUID.init), let via = subject.legacyProducer else { continue }
             try Task.checkCancellation()
             let binding = writer.binding
             state = try await engine.store.metadata(Self.stateKey) ?? state
@@ -113,35 +131,43 @@ struct LegacyUsageForwarding: Sendable {
                     try await saveWithdrawal(subject.digest, subject: subject.subject)
                 }
                 if saved?["withdrawn"] != .bool(true) {
-                    try await withdraw(via: via, subject: subject.subject, epoch: shareEpoch, writer: writer, now: now)
+                    try await withdraw(via: via, subject: subject.subject, epoch: shareEpoch, writer: writer, now: now,
+                        dropCoverage: !subject.sharing && (subjectsByProducer[via]?.count ?? 0) > 1)
                     writer = try await engine.legacyForwardingWriter(now: now)
                 }
                 continue
             }
+            if subjectsByProducer[via]?.count != 1 {
+                try await saveProgress((persisted ?? .object([:])).setting("diagnostic", .string("producer_collision")), via: via)
+                continue
+            }
             if restored { try await saveWithdrawal(nil, subject: subject.subject) }
             if saved?["paused"] == .bool(true) { continue }
-            let revision = try await ledger.forwardingRevision()
+            let revision = try await reader.forwardingRevision(workspace: server, producer: producer)
+            let resetLedger = revision < (saved?["scanned_revision"]?.number ?? saved?["revision"]?.number ?? 0)
+            if resetLedger { await backfills.set(via, nil) }
             let handoff = views.handoffs[via]
             if saved?["revision"] == .int(revision), saved?["withdrawn"] != .bool(true),
                (saved?["next_due"]?.number ?? .max) > now,
+               (saved?["read_time"]?.number ?? 0) <= now,
                saved?["handoff"] == (handoff.map(SyncJSON.int) ?? .null),
                writer.receipts["v1cov/\(via)"]?.digest.isEmpty == false { continue }
 
             let previous = try await engine.usageArchivedPart("v1cov/\(via)")?.payload.flatMap(UsageSummaryInput.coverage)
-            let previousPass = previous.flatMap { $0.state == "withdrawn" || (persisted != nil && freshShare) ? nil : $0 }
+            let previousPass = previous.flatMap { $0.state == "withdrawn" || resetLedger || (persisted != nil && freshShare) ? nil : $0 }
             let cached = await backfills.read(via, binding: binding, shareEpoch: shareEpoch)
             let pass: Backfills.Read
             if let cached {
                 pass = cached
             } else {
                 let snap = try await reader.forwardingSnapshot(workspace: server, producer: producer,
-                    through: saved?["scanned_revision"]?.number ?? saved?["revision"]?.number ?? 0)
+                    through: resetLedger ? 0 : (saved?["scanned_revision"]?.number ?? saved?["revision"]?.number ?? 0))
                 pass = .init(binding: binding, shareEpoch: shareEpoch, snapshot: snap,
                              scan: Scan(snapshot: snap, now: now, handoff: handoff), handoff: handoff)
             }
             let snap = pass.snapshot
             let scan = pass.scan
-            let snapshotSequence = previousPass?.snapshotSequence ?? saved?["snapshot_sequence"]?.number ?? snap.sequence
+            let snapshotSequence = previousPass?.snapshotSequence ?? (resetLedger ? nil : saved?["snapshot_sequence"]?.number) ?? snap.sequence
             if previous?.state == "withdrawn",
                let started = Self.coverage(via: via, subject: subject.subject, state: "backfilling",
                    first: snap.firstSequence, snapshot: snapshotSequence, imported: nil,
@@ -167,10 +193,19 @@ struct LegacyUsageForwarding: Sendable {
             let facts = scan.groups.values.flatMap { $0 }
             let existing = try await existingParts(via: via, writer: writer)
             var groups = Set(scan.groups.keys)
-            groups.formUnion(existing.values.map { Hour(tool: $0.tool, hour: $0.hour) })
+            let existingByGroup = Dictionary(grouping: existing.values) { Hour(tool: $0.tool, hour: $0.hour) }
+            groups.formUnion(existingByGroup.keys)
             if saved?["revision"]?.number != nil, previousPass?.state == "complete" || previousPass?.state == "gap" {
                 let dueHour = saved?["next_due"]?.number.map(Self.hour) ?? .max
-                groups = groups.filter { snap.dirty.contains($0) || $0.hour >= dueHour }
+                let candidates = groups.filter { snap.dirty.contains($0) || $0.hour >= dueHour }
+                // A restored ledger or a backward clock can change the expected
+                // set without leaving a dirty row for every affected group.
+                let unchangedMatches = groups.subtracting(candidates).allSatisfy { group in
+                    let old = (existingByGroup[group] ?? []).flatMap(\.facts)
+                    let expected = scan.groups[group] ?? []
+                    return Self.identities(old) == Self.identities(expected)
+                }
+                if unchangedMatches { groups = candidates }
             }
             var desired: [SyncMutation] = []
             for group in groups.sorted(by: { ($0.hour, $0.tool) < ($1.hour, $1.tool) }) {
@@ -183,7 +218,7 @@ struct LegacyUsageForwarding: Sendable {
             }.keys.sorted()
             let changed = try desired.filter { try SyncCrypto.sha($0.payload!.encoded()) != writer.receipts[$0.identifier]?.digest }
             let progress: SyncJSON = .object([
-                "revision": .int(snap.revision), "next_due": scan.nextDue.map(SyncJSON.int) ?? .null,
+                "revision": .int(snap.revision), "read_time": .int(now), "next_due": scan.nextDue.map(SyncJSON.int) ?? .null,
                 "handoff": pass.handoff.map(SyncJSON.int) ?? .null,
                 "difference": Self.encode(scan.difference), "share_epoch": .string(shareEpoch)
             ])
@@ -197,8 +232,38 @@ struct LegacyUsageForwarding: Sendable {
                 let touchesPast = changed.contains {
                     Self.partHour($0.identifier).map { $0 < firstHour } ?? true
                 } || !removed.isEmpty || (cached == nil && snap.dirty.contains { $0.hour < firstHour })
-                if !touchesPast {
-                    var prefixFacts = existing.values.flatMap(\.facts)
+                if touchesPast, let previousPass, let limit = previousPass.forwardedThrough {
+                    let oldLIDs = Set(existing.values.filter { $0.hour < limit }.flatMap(\.facts).map(\.lid))
+                    let destinations = Set(scan.groups.compactMap { group, facts in
+                        facts.contains { oldLIDs.contains($0.lid) } ? group.hour : nil
+                    })
+                    let correction = try changed.filter { item in
+                        let part = try Self.decodedPart(item)
+                        return part.hour < limit || destinations.contains(part.hour)
+                    }
+                    let deletions = removed.filter { (existing[$0]?.hour ?? .max) < limit }
+                    if !correction.isEmpty || !deletions.isEmpty {
+                        var prefix = existing
+                        for id in deletions { prefix[id] = nil }
+                        for item in correction { prefix[item.identifier] = try Self.decodedPart(item) }
+                        guard let coverage = Self.coverage(via: via, subject: subject.subject, state: "backfilling",
+                            first: snap.firstSequence, snapshot: snapshotSequence, imported: previousPass.importedThrough,
+                            frontier: limit, facts: prefix.values.flatMap(\.facts),
+                            excluded: scan.excluded.filter { $0.key < limit }.values.reduce(0, +),
+                            gaps: gaps.filter { $0.from.map { $0 < limit } ?? true }, now: now) else {
+                            throw SyncProtocolError("legacy_coverage")
+                        }
+                        _ = try await execute(changes: correction + deletions.map { .init(identifier: $0, payload: nil) },
+                            coverage: coverage, writer: writer,
+                            progress: .object(["scanned_revision": .int(snap.revision), "share_epoch": .string(shareEpoch),
+                                               "backfill_pending": .bool(true)]),
+                            source: nil, from: correction.compactMap { Self.partHour($0.identifier) }.min() ?? limit,
+                            previous: previousPass, now: now)
+                        return
+                    }
+                }
+                do {
+                    var prefixParts = existing
                     var prefixExcluded = previousPass?.outOfBounds ?? 0
                     let newGroups = Dictionary(grouping: changed) { Self.partHour($0.identifier) ?? .max }
                     let hours = Set(newGroups.keys).union(scan.excluded.keys.filter { $0 >= firstHour }).sorted()
@@ -212,17 +277,18 @@ struct LegacyUsageForwarding: Sendable {
                             if limit != nil, size + bytes > batchBudget { break }
                             chunk += items
                             size += bytes
-                            prefixFacts += try items.flatMap { try Self.decodedPart($0).facts }
+                            for item in items { prefixParts[item.identifier] = try Self.decodedPart(item) }
                             prefixExcluded += scan.excluded[hour] ?? 0
                             limit = hour + 3600
                         }
                         if let limit, let body = Self.coverage(via: via, subject: subject.subject, state: "backfilling",
                             first: snap.firstSequence, snapshot: snapshotSequence, imported: priorCoverage?.importedThrough,
-                            frontier: limit, facts: prefixFacts, excluded: prefixExcluded,
+                            frontier: limit, facts: prefixParts.values.flatMap(\.facts), excluded: prefixExcluded,
                             gaps: gaps.filter { $0.from.map { $0 < limit } ?? true }, now: now) {
                             await backfills.set(via, pass)
                             let accepted = try await execute(changes: chunk, coverage: body, writer: writer,
-                                progress: .object(["scanned_revision": .int(snap.revision), "share_epoch": .string(shareEpoch)]),
+                                progress: .object(["scanned_revision": .int(snap.revision), "share_epoch": .string(shareEpoch),
+                                                   "backfill_pending": .bool(true)]),
                                 source: nil, from: firstHour == .min ? hours[0] : firstHour, previous: priorCoverage, now: now)
                             guard accepted else { return }
                             // Leave the remaining snapshot work queued for the next
@@ -251,23 +317,30 @@ struct LegacyUsageForwarding: Sendable {
         }
     }
 
-    private func withdraw(via: String, subject: String, epoch: String, writer: Writer, now: Int64) async throws {
-        let deletions = writer.receipts.keys.filter { $0.hasPrefix("v1/\(via)/") && writer.receipts[$0]?.digest.isEmpty == false }
-            .sorted().map { SyncMutation(identifier: $0, payload: nil) }
+    private func withdraw(via: String, subject: String, epoch: String, writer: Writer, now: Int64,
+                          dropCoverage: Bool = false) async throws {
+        let parts = try await existingParts(via: via, writer: writer)
+        let deletions = parts.filter { $0.value.subject == subject }.keys.sorted()
+            .map { SyncMutation(identifier: $0, payload: nil) }
+        let visibleCoverage = try await engine.usageArchivedPart("v1cov/\(via)")?.payload
+        let ownsCoverage = visibleCoverage?["subject"]?.text.map { $0 == subject } ?? true
+        if !ownsCoverage, deletions.isEmpty { return }
         guard let coverage = Self.coverage(via: via, subject: subject, state: "withdrawn", first: nil,
             snapshot: nil, imported: nil, frontier: nil, facts: [], excluded: 0, gaps: [], now: now) else {
             throw SyncProtocolError("legacy_coverage")
         }
         _ = try await execute(changes: deletions, coverage: coverage, writer: writer,
                               progress: .object(["withdrawn": .bool(true), "share_epoch": .string(epoch)]), source: nil,
-                              from: Self.hour(now), previous: nil, now: now)
+                              from: Self.hour(now), previous: nil, now: now,
+                              dropCoverage: dropCoverage && ownsCoverage, keepCoverage: !ownsCoverage)
     }
 
     private func execute(changes: [SyncMutation], coverage: SyncJSON, writer: Writer, progress: SyncJSON?,
-                         source: SyncJSON?, from: Int64, previous: UsageSummaryInput.Coverage?, now: Int64) async throws -> Bool {
+                         source: SyncJSON?, from: Int64, previous: UsageSummaryInput.Coverage?, now: Int64,
+                         dropCoverage: Bool = false, keepCoverage: Bool = false) async throws -> Bool {
         let via = coverage["via"]!.text!
         let id = "v1cov/\(via)"
-        let mutations = changes + [.init(identifier: id, payload: coverage)]
+        let mutations = keepCoverage ? changes : changes + [.init(identifier: id, payload: dropCoverage ? nil : coverage)]
         var chunks: [[SyncMutation]] = [[]]
         var size = 0
         for mutation in mutations {
@@ -283,7 +356,8 @@ struct LegacyUsageForwarding: Sendable {
             "binding": writer.binding.wire, "start": .int(writer.head ?? 0), "via": .string(via),
             "from": .int(from), "coverage": coverage, "previous": Self.checkpoint(previous),
             "chunks": .array(chunks.map { DeviceSyncEngine.plaintext($0, reset: false, complete: false)["changes"]! }),
-            "progress": progress ?? .null, "source": source ?? .null
+            "progress": progress ?? .null, "source": source ?? .null,
+            "drop_coverage": .bool(dropCoverage), "keep_coverage": .bool(keepCoverage)
         ])
         try await engine.store.beginLegacyUsageJournal(intent)
         return try await recover(intent, writer: writer, now: now)
@@ -322,7 +396,10 @@ struct LegacyUsageForwarding: Sendable {
             return false
         }
         let expected = try SyncCrypto.sha(coverage.encoded())
-        guard final.binding == writer.binding, final.complete, final.receipts["v1cov/\(via)"]?.digest == expected else {
+        let receipt = final.receipts["v1cov/\(via)"]?.digest
+        let coverageConfirmed = intent["keep_coverage"] == .bool(true) ||
+            (intent["drop_coverage"] == .bool(true) ? receipt?.isEmpty != false : receipt == expected)
+        guard final.binding == writer.binding, final.complete, coverageConfirmed else {
             throw SyncProtocolError("legacy_unconfirmed_coverage")
         }
         try Self.checkReceipts(chunks[...], against: final.receipts)
@@ -401,22 +478,20 @@ struct LegacyUsageForwarding: Sendable {
                 try await engine.submitLegacyUsage([.init(identifier: "v1cov/\(via)", payload: marker)],
                     boundTo: writer.binding, expectedHead: writer.head ?? 0, complete: true)
             } catch SyncRelayError.storagePressure {
-                try await hideUnverifiableCoverage(via: via, writer: writer)
+                try await engine.store.markLegacyUsageJournalForRepair(intent.setting("paused_locally", .bool(true)))
+                return
             }
         } else {
-            try await hideUnverifiableCoverage(via: via, writer: writer)
+            try await engine.store.markLegacyUsageJournalForRepair(intent.setting("paused_locally", .bool(true)))
+            return
         }
         let progress = try await engine.store.metadata(Self.stateKey)?["progress"]?[via] ?? .object([:])
         let epoch = intent["progress"]?["share_epoch"] ?? progress["share_epoch"]
-        try await saveProgress(progress.setting("paused", .bool(true)).setting("share_epoch", epoch)
+        let resume = intent["resume_after_repair"] == .bool(true)
+        try await saveProgress(progress.setting("paused", resume ? nil : .bool(true)).setting("share_epoch", epoch)
+            .setting("revision", resume ? nil : progress["revision"])
             .setting("snapshot_sequence", intended["snapshot_sequence"]), via: via)
         try await engine.store.clearLegacyUsageJournal()
-    }
-
-    private func hideUnverifiableCoverage(via: String, writer: Writer) async throws {
-        guard !writer.complete, writer.head != nil else { return }
-        try await engine.submitLegacyUsage([.init(identifier: "v1cov/\(via)", payload: nil)],
-            boundTo: writer.binding, expectedHead: writer.head ?? 0, complete: true)
     }
 
     private func existingParts(via: String, writer: Writer) async throws -> [String: UsageSummaryInput.LegacyHourPart] {
@@ -426,6 +501,10 @@ struct LegacyUsageForwarding: Sendable {
             result[id] = try Self.decodedPart(record)
         }
         return result
+    }
+
+    private static func identities(_ facts: [Fact]) -> [String] {
+        facts.map { "\($0.tool):\($0.lid):\($0.hash)" }.sorted()
     }
 
     private static func decodedPart(_ record: SyncMutation) throws -> UsageSummaryInput.LegacyHourPart {
@@ -478,11 +557,37 @@ struct LegacyUsageForwarding: Sendable {
             withdrawals.setting(SyncJSONKey(subject), withdrawal.map(SyncJSON.string))))
     }
 
+    func hasPendingPublication() async -> Bool {
+        guard let state = try? await engine.store.metadata(Self.stateKey),
+              let progress = state["progress"]?.dictionary else { return false }
+        return progress.values.contains { $0["backfill_pending"] == .bool(true) && $0["paused"] != .bool(true) }
+    }
+
+    func isolateDataError(_ code: String, now: Int64) async throws {
+        let intent = try await engine.store.legacyUsageJournal()
+        let writer = try await engine.legacyForwardingWriter(now: now)
+        if let via = intent?["via"]?.text, let state = try await engine.store.metadata(Self.stateKey) {
+            let progress = state["progress"]?[via] ?? .object([:])
+            try await saveProgress(progress.setting("diagnostic", .string(code)).setting("revision", nil), via: via)
+        }
+        if writer.complete || writer.head == nil {
+            try await engine.store.clearLegacyUsageJournal()
+        } else if let intent {
+            // Keep the previous visible head until a repair can account for
+            // the acknowledged staged writes.
+            try await engine.store.markLegacyUsageJournalForRepair(intent.setting("repair", .bool(true)))
+        }
+    }
+
     func differenceReport(producer: UUID) async throws -> SyncJSON? {
         try await engine.store.metadata(Self.stateKey)?["progress"]?[producer.uuidString.lowercased()]?["difference"]
     }
 
     func resume() async throws {
+        if let intent = try await engine.store.legacyUsageJournal(), intent["paused_locally"] == .bool(true) {
+            try await engine.store.markLegacyUsageJournalForRepair(
+                intent.setting("paused_locally", nil).setting("resume_after_repair", .bool(true)))
+        }
         guard let state = try await engine.store.metadata(Self.stateKey),
               let producers = state["progress"]?.dictionary else { return }
         let next = producers.mapValues { $0.setting("paused", nil).setting("revision", nil) }

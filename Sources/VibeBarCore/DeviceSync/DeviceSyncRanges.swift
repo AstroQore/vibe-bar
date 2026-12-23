@@ -96,7 +96,12 @@ extension DeviceSyncEngine {
 
     func clearPublishedCollection(_ name: String) async throws {
         let needsReset = try await exclusive {
-            try await flush(name)
+            do { try await flush(name) }
+            catch SyncRelayError.storagePressure where name == "usage" {
+                guard try await store.hasLegacyUsageJournal(), try await store.pending(name).isEmpty else {
+                    throw SyncRelayError.storagePressure
+                }
+            }
             let current = try await member(writing: true)
             let scope = SyncScope(workspace: current.workspace, collection: name, owner: current.device)
             guard let head = try await store.head(scope, phase: .writer) else { return false }

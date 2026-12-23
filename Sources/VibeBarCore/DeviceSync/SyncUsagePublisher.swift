@@ -142,13 +142,34 @@ public actor SyncUsagePublisher {
         archiveQueue = []
     }
 
-    func hasPendingPublication() -> Bool { retryAt > 0 }
+    func hasPendingPublication() async -> Bool {
+        if retryAt > 0 { return true }
+        return await hasPendingLegacyBackfill()
+    }
+
+    func hasPendingLegacyBackfill() async -> Bool {
+        await legacyForwarding?.hasPendingPublication() ?? false
+    }
+
+    private func publishLegacyUsage(now: Int64) async throws {
+        guard let legacyForwarding else { return }
+        do {
+            try await legacyForwarding.run(now: now)
+        } catch let error as SyncProtocolError where
+            ["legacy_part", "legacy_receipt", "legacy_part_receipt", "legacy_coverage",
+             "legacy_unconfirmed_coverage", "legacy_journal"].contains(error.code) {
+            try await legacyForwarding.isolateDataError(error.code, now: now)
+        } catch is RemoteSyncError {
+            try await legacyForwarding.isolateDataError("legacy_ledger", now: now)
+        }
+    }
 
     func disable() async throws {
         guard !running, !disabled else { return }
         running = true
         defer { running = false }
         try await engine.clearPublishedCollection("usage")
+        try await engine.store.clearLegacyUsageJournal()
         try await ledger.stopTrackingSyncHours()
         disabled = true
         lastInput = nil
@@ -171,7 +192,7 @@ public actor SyncUsagePublisher {
         let changedHours = try await ledger.syncHourRevisions()
         let accounting = try await ledger.syncPricingState()
         guard accounting.ready else {
-            try await legacyForwarding?.run(now: now)
+            try await publishLegacyUsage(now: now)
             return
         }
         let rates = PricingResolver.active
@@ -180,10 +201,13 @@ public actor SyncUsagePublisher {
         let input = Input(revision: revision, hours: changedHours, rules: rules, pricing: priceRevision,
                           costRevision: localCost?.revision)
         if lastInput == input, now < maintenanceAt, retryAt == 0 || now < retryAt {
-            try await legacyForwarding?.run(now: now)
+            try await publishLegacyUsage(now: now)
             return
         }
-        try await legacyForwarding?.recoverBeforeLocalPublication(now: now)
+        if try await engine.store.hasLegacyUsageJournal() {
+            try await publishLegacyUsage(now: now)
+            if try await engine.store.hasLegacyUsageJournal() { return }
+        }
         let state = try await engine.usagePublicationState()
         let floors = try await ledger.syncDetailFloors()
         let currentHour = now - now % Self.hour
@@ -374,10 +398,6 @@ public actor SyncUsagePublisher {
         let aggregate: [SyncMutation]
         let upgrading = localCost != nil && (state.receipts[SyncCostAuthority.coverageID]?.digest.isEmpty != false
             || state.receipts[SyncTokenAuthority.coverageID]?.digest.isEmpty != false)
-        if state.complete, !upgrading, let legacyForwarding {
-            try await flush(&batch, complete: true)
-            try await legacyForwarding.run(now: now)
-        }
         if let localCost {
             let calendar = await ledger.usageCalendar()
             let date = Date(timeIntervalSince1970: Double(now))
@@ -416,7 +436,7 @@ public actor SyncUsagePublisher {
         retryAt = nextRetry
         deferredHour = scheduledHour
         maintenanceAt = nextExpiry
-        if !state.complete || upgrading { try await legacyForwarding?.run(now: now) }
+        try await publishLegacyUsage(now: now)
     }
 
     private func append(_ change: SyncMutation, size: Int, to batch: inout Batch, complete: Bool) async throws {

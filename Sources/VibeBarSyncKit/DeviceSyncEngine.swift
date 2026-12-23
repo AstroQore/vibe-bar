@@ -715,7 +715,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         let previous = current.pin!
         do {
             current.pin = try await store.apply(page, workspace: current.workspace, device: current.device,
-                pin: previous, floors: current.floors, receivedAt: timing.wallSeconds(), decode: { [identity = current.identity] in try identity.decrypt($0) })
+                pin: previous, floors: current.floors, receivedAt: timing.wallSeconds(), decode: { [identity = current.identity] in try identity.decrypt($0, preserveLegacyRejection: true) })
         } catch let error as SyncProtocolError where error.code == "roster_fork" {
             stoppedWriting = true
             publish(.conflict)
@@ -743,9 +743,9 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 try verifyAvailableKeys(current, latest: latest)
                 let empty = try SyncFeedPage(.object(["changes": .array([]), "next_after": .string(cursor), "drained": .bool(true)]))
                 _ = try await store.apply(empty, workspace: current.workspace, device: current.device,
-                    pin: current.pin!, floors: current.floors, receivedAt: timing.wallSeconds(), decode: { [identity = current.identity] in try identity.decrypt($0) })
+                    pin: current.pin!, floors: current.floors, receivedAt: timing.wallSeconds(), decode: { [identity = current.identity] in try identity.decrypt($0, preserveLegacyRejection: true) })
                 pendingCollectionChanges.formUnion(try await store.rereadUnreadable(
-                    local: current.device, decode: { [identity = current.identity] in try identity.decrypt($0) }))
+                    local: current.device, decode: { [identity = current.identity] in try identity.decrypt($0, preserveLegacyRejection: true) }))
                 for name in pendingCollectionChanges { collectionRevisions[name, default: 0] &+= 1 }
                 for observer in collectionObservers.values where !observer.names.isDisjoint(with: pendingCollectionChanges) {
                     observer.continuation.yield(())
@@ -929,6 +929,9 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         try await exclusive {
             _ = try await member(writing: true)
             try await flush(collection)
+            if collection == "usage", !reset, try await store.hasLegacyUsageJournal() {
+                throw SyncProtocolError("legacy_publication_pending")
+            }
             let work = Self.plaintext(changes, reset: reset, complete: complete)
             let pending = try await makeCommit(collection, work: work)
             try await store.save(pending)
