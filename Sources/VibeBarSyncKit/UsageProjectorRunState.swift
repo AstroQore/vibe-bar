@@ -111,14 +111,13 @@ extension SyncStore {
         if let previous = try storedPublication(key), matches(previous, publication) { return }
         let db = try db()
         let bindings = Self.projectorBindings(key)
-        try db.transaction {
-            try db.run("DELETE FROM usage_projector_acknowledged WHERE workspace=? AND device=? AND claim=?", bindings)
-            try db.run("INSERT OR REPLACE INTO usage_projector_publications VALUES (?,?,?,?)",
-                       bindings + [.bytes(JSONEncoder().encode(stored))])
-        }
+        // A new target replans against what the Relay has already confirmed.
+        try db.run("INSERT OR REPLACE INTO usage_projector_publications VALUES (?,?,?,?)",
+                   bindings + [.bytes(JSONEncoder().encode(stored))])
     }
 
-    package func acknowledgeUsageProjectorRecords(_ records: [String: String], publication: UsageProjectorPublication,
+    package func acknowledgeUsageProjectorRecords(_ records: [String: String], removedRecordIDs: Set<String> = [],
+                                                  publication: UsageProjectorPublication,
                                                   for key: UsageProjectorRunKey) throws {
         try validateProjectorKey(key)
         guard let previous = try storedPublication(key), matches(previous, publication) else {
@@ -130,6 +129,11 @@ extension SyncStore {
             for (id, digest) in records {
                 try db.run("INSERT OR REPLACE INTO usage_projector_acknowledged VALUES (?,?,?,?,?)",
                            bindings + [.text(id), .text(digest)])
+            }
+            for id in removedRecordIDs {
+                try db.run("""
+                    DELETE FROM usage_projector_acknowledged WHERE workspace=? AND device=? AND claim=? AND record_id=?
+                    """, bindings + [.text(id)])
             }
         }
     }
