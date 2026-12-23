@@ -496,7 +496,17 @@ public actor DeviceSyncTranscriptService {
                      messages: body.messages, isExcerpt: body.excerpt, coverage: body.coverage)
     }
 
-    private static func localBody(_ summary: SessionSummary, homeDirectory: String) async throws -> TranscriptWindow? {
+    /// How far the check that a log still belongs to the session reads into
+    /// a plain Codex rollout. The adapter defers a read whose ten-line header
+    /// does not fit its budget, and that header opens with a `session_meta`
+    /// carrying the base instructions: hundreds of kilobytes, sometimes
+    /// megabytes. At 64 KiB nearly every current rollout was deferred, which
+    /// the caller reads as no log, so the phone was told `not_found`. The
+    /// reader stops at the tenth line, or at the fortieth when the header
+    /// holds no prompt, so the budget is a ceiling on both reads together.
+    static let codexIdentityHeadByteLimit = 4 << 20
+
+    static func localBody(_ summary: SessionSummary, homeDirectory: String) async throws -> TranscriptWindow? {
         let task = Task.detached(priority: .utility) {
             let registry = SessionProviderRegistry.standard(homeDirectory: homeDirectory)
             guard let adapter = registry.adapter(for: summary.provider) else { return nil as TranscriptWindow? }
@@ -516,7 +526,8 @@ public actor DeviceSyncTranscriptService {
             }
             let metadata: SessionSummary
             switch adapter {
-            case let codex as CodexSessionAdapter: metadata = try codex.extractMetadata(fileURL: url, headByteLimit: 64 << 10)
+            case let codex as CodexSessionAdapter:
+                metadata = try codex.extractMetadata(fileURL: url, headByteLimit: codexIdentityHeadByteLimit)
             case let claude as ClaudeSessionAdapter: metadata = try claude.extractMetadata(fileURL: url, headByteLimit: 64 << 10)
             case let cowork as ClaudeCoworkSessionAdapter: metadata = try cowork.extractMetadata(fileURL: url, headByteLimit: 64 << 10)
             default: metadata = try adapter.extractMetadata(fileURL: url)

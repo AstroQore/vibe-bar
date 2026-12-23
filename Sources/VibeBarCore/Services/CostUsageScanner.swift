@@ -3497,7 +3497,9 @@ public enum CostUsageScanner {
     /// not a running pool to difference.
     /// v6 prefers the matched request step's wall time over a desktop
     /// generation duration previously interpreted as a conversation offset.
-    static let antigravityDBParserVersion = 6
+    /// v7 keeps the routed model id beside the label, so a request whose
+    /// label names no price row is stored under the id that does.
+    static let antigravityDBParserVersion = 7
 
     private static func scanAntigravity(
         homeDirectory: String,
@@ -4056,10 +4058,10 @@ public enum CostUsageScanner {
             // normalizes to `antigravity-default` (Sonnet rate); the
             // resolved label (e.g. "Gemini 3.5 Flash") normalizes to the
             // correct — usually much cheaper — rate.
-            let learnedName = labels.resolve(event.model)
-            let name = learnedName == event.model
-                ? (normalizedNonEmpty(event.modelFallback) ?? learnedName)
-                : learnedName
+            let name = CostUsagePricing.antigravityStoredName(
+                label: labels.resolve(event.model), routed: normalizedNonEmpty(event.modelFallback),
+                dataSet: pricing.dataSet
+            )
             let resolved = name == event.model ? event : CostUsageScanCache.ParsedEvent(
                 date: event.date,
                 model: name,
