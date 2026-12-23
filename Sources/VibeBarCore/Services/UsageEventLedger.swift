@@ -1291,11 +1291,32 @@ public actor UsageEventLedger: CostUsageEventSink {
             """
         // Device IDs in this set come from a verified roster (canonical UUIDs).
         let peerList = peers.map { "'\($0)'" }.joined(separator: ",")
+        // Timing never leaves this Mac, so the synchronized index has none.
+        // While this Mac publishes, its own rows are read from that index
+        // too (the cross-device winner is decided there), and they take
+        // their timing back from the local row with the same request: same
+        // tool, second, model and token counts. A peer's rows have none.
+        let own = syncAttachment!.published ? syncAttachment!.localDevice : nil
+        func timing(_ column: String) -> String {
+            guard let own else { return "NULL" }
+            return """
+                CASE WHEN r.device='\(own)' THEN (SELECT l.\(column) FROM main.usage_events AS l
+                    WHERE l.tool=r.tool AND l.ts=r.ts AND l.model=r.model AND l.output=r.output
+                      AND l.fresh_input=r.fresh_input AND l.cache_read=r.cache_read
+                      AND l.cache_creation=r.cache_creation
+                    ORDER BY l.id LIMIT 1) END
+                """
+        }
+        let remoteColumns = columns.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .map { $0 == "day" ? "viewer_day(r.ts) AS day" : "r.\($0)" }
+            .joined(separator: ",")
         let remote = """
-            SELECT -id AS id,\(columns.replacingOccurrences(of: "ts,day", with: "ts,viewer_day(ts) AS day")),
-                   NULL AS source_key,NULL AS duration_ms,NULL AS first_token_ms,
-                   device AS sync_device,project AS sync_project
-              FROM device_usage.usage_remote_events WHERE winner=1 AND device IN (\(peerList))
+            SELECT -r.id AS id,\(remoteColumns),
+                   NULL AS source_key,\(timing("duration_ms")) AS duration_ms,
+                   \(timing("first_token_ms")) AS first_token_ms,
+                   r.device AS sync_device,r.project AS sync_project
+              FROM device_usage.usage_remote_events AS r WHERE r.winner=1 AND r.device IN (\(peerList))
             """
         guard hasLocal else { return "(\(remote))" }
         let local = syncAttachment!.localDevice
