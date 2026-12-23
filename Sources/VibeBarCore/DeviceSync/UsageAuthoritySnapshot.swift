@@ -1,8 +1,10 @@
+import CryptoKit
 import Foundation
 import SQLite3
 
 package enum UsageAuthoritySnapshotError: Error, Equatable, Sendable {
     case closed, notMember, changing, missingAcceptedState
+    case invalidTrustedHistory(owner: String, subject: String)
     case indexBehind(owner: String, collection: String)
     case revokedOwnerNotDrained(owner: String, collection: String)
 }
@@ -167,30 +169,62 @@ package actor UsageAuthorityFactReader {
         }
     }
 
-    package struct TrustedPage: Sendable {
-        package let facts: [UsageSummaryInput.LegacyFact]
-        package let next: Int64?
+    private let trustedReaderID = UUID()
+
+    package struct TrustedCursor: Sendable {
+        fileprivate let reader: UUID
+        fileprivate let owner: String
+        fileprivate let subject: String
+        fileprivate let head: Int64
+        fileprivate var count: Int64 = 0
+        fileprivate var lastLID: String?
+        fileprivate var digest = SHA256()
     }
 
-    package func trustedPage(owner: String, subject: String, head: Int64, after: Int64? = nil,
+    package struct TrustedPage: Sendable {
+        package let facts: [UsageSummaryInput.LegacyFact]
+        package let next: TrustedCursor?
+    }
+
+    /// A caller may consume a page provisionally, but only the successful
+    /// terminal page authenticates the entire set against its coverage.
+    package func trustedPage(owner: String, subject: String, head: Int64, after: TrustedCursor? = nil,
                              retainPayload: Bool = true) throws -> TrustedPage {
         try read { db in
-            guard owners.contains(owner) else { return TrustedPage(facts: [], next: nil) }
+            let error = UsageAuthoritySnapshotError.invalidTrustedHistory(owner: owner, subject: subject)
+            let bindings: [SyncDatabase.Value] = [.text(owner), .text(subject), .int(head)]
+            guard owners.contains(owner),
+                  let data = try db.all("""
+                    SELECT coverage FROM usage_legacy_trusted WHERE importer=? AND subject=? AND head=?
+                    """, bindings).first?.first?.bytes,
+                  let payload = try? SyncJSON.parse(data), let coverage = UsageSummaryInput.coverage(payload),
+                  coverage.subject == subject, !coverage.hasRejectedPart else { throw error }
+            var cursor = after ?? TrustedCursor(reader: trustedReaderID, owner: owner, subject: subject, head: head)
+            guard cursor.reader == trustedReaderID, cursor.owner == owner, cursor.subject == subject,
+                  cursor.head == head else { throw error }
+
             var facts: [UsageSummaryInput.LegacyFact] = []
-            var last: Int64?
             try db.rows("""
                 SELECT f.tool,f.hour,f.fact,f.ordinal FROM usage_legacy_trusted_facts f
                 JOIN usage_legacy_trusted t ON t.importer=f.importer AND t.subject=f.subject
-                WHERE f.importer=? AND f.subject=? AND t.head=? AND f.ordinal>? ORDER BY f.ordinal LIMIT ?
-                """, [.text(owner), .text(subject), .int(head), .int(after ?? -1), .int(Self.pageSize)]) { row in
+                WHERE f.importer=? AND f.subject=? AND t.head=? AND f.ordinal>=? ORDER BY f.ordinal LIMIT ?
+                """, bindings + [.int(cursor.count), .int(Self.pageSize)]) { row in
                 try Task.checkCancellation()
-                guard let fact = try SyncStore.decodeIndexedLegacyFact(row, retainPayload: retainPayload) else {
-                    throw SyncProtocolError("usage_trusted_fact_row")
-                }
+                guard row[3].int == cursor.count,
+                      let fact = try? SyncStore.decodeIndexedLegacyFact(row, retainPayload: retainPayload),
+                      cursor.lastLID.map({ $0.utf8.lexicographicallyPrecedes(fact.lid.utf8) }) ?? true else { throw error }
+                cursor.count += 1
+                guard cursor.count <= coverage.factCount else { throw error }
+                cursor.lastLID = fact.lid
+                cursor.digest.update(data: SyncCrypto.fields(.text(fact.lid), .text(fact.hash)))
                 facts.append(fact)
-                last = row[3].int
             }
-            return TrustedPage(facts: facts, next: Int64(facts.count) == Self.pageSize ? last : nil)
+            if Int64(facts.count) == Self.pageSize {
+                return TrustedPage(facts: facts, next: cursor)
+            }
+            guard cursor.count == coverage.factCount,
+                  SyncCrypto.b64(Data(cursor.digest.finalize())) == coverage.factsDigest else { throw error }
+            return TrustedPage(facts: facts, next: nil)
         }
     }
 
@@ -210,14 +244,25 @@ package actor UsageAuthorityFactReader {
             if input.full[head.owner] != nil {
                 input.full[head.owner]?.events = events
                 for var trusted in try trustedCoverage(owner: head.owner, before: head.number) {
-                    var cursor: Int64?
-                    repeat {
-                        let page = try trustedPage(owner: head.owner, subject: trusted.subject, head: trusted.head,
-                                                   after: cursor, retainPayload: false)
-                        trusted.facts.append(contentsOf: page.facts)
-                        cursor = page.next
-                    } while cursor != nil
-                    input.trusted.append(trusted)
+                    do {
+                        var cursor: TrustedCursor?
+                        repeat {
+                            let page = try trustedPage(owner: head.owner, subject: trusted.subject, head: trusted.head,
+                                                       after: cursor, retainPayload: false)
+                            trusted.facts.append(contentsOf: page.facts)
+                            cursor = page.next
+                        } while cursor != nil
+                        // A successful terminal page verified the entire set.
+                        input.trusted.append(trusted)
+                    } catch UsageAuthoritySnapshotError.invalidTrustedHistory {
+                        if !input.legacyFeeds.contains(where: { $0.importer == trusted.importer && $0.subject == trusted.subject }) {
+                            var rejected = trusted.coverage
+                            rejected.hasRejectedPart = true
+                            input.legacyFeeds.append(UsageSummaryInput.LegacyFeed(importer: trusted.importer,
+                                subject: trusted.subject, via: rejected.via, head: trusted.head,
+                                headHash: trusted.headHash, coverage: rejected, facts: []))
+                        }
+                    }
                 }
             } else {
                 input.writerEvents[head.owner] = events
@@ -284,7 +329,7 @@ extension DeviceSyncEngine {
                 try Self.checkRevokedOwners(roster: roster, mark: mark)
                 let captured = try await store.captureAuthorityIndex(roster: roster, mark: mark,
                     workspace: current.workspace, device: current.device, now: now, pricing: pricing, scope: scope,
-                    reference: reference, term: term, withdrawals: observedWithdrawals)
+                    reference: reference, term: term, withdrawals: observedWithdrawals, readDisabled: usageReadDisabled)
                 do {
                     let reader = SyncViewer(engine: self)
                     guard let controls = try await reader.usageSummaryControls(pin: pin, mark: mark,
@@ -331,7 +376,8 @@ extension DeviceSyncEngine {
 extension SyncStore {
     fileprivate func captureAuthorityIndex(roster: SyncRoster, mark: UsageSummaryReadMark, workspace: String,
         device: String, now: Int64, pricing: UsageSummaryInput.Pricing, scope: UsageSummaryInput.Scope,
-        reference: UsageSummaryInput.Reference?, term: UsageSummaryInput.Term?, withdrawals: [String: String]) throws
+        reference: UsageSummaryInput.Reference?, term: UsageSummaryInput.Term?, withdrawals: [String: String],
+        readDisabled: @escaping @Sendable () -> Bool) throws
         -> (connection: SyncUsageReadConnection, metadata: UsageAuthorityMetadata,
             heads: [SyncUsageSummary.InputHead], previous: SyncUsageSummary.PublishedResult?) {
         let configuration = try metadata("configuration")
@@ -405,7 +451,7 @@ extension SyncStore {
         let catalogue = UsageAuthorityMetadata(devices: devices, full: full, legacyFeeds: legacyFeeds,
             retentionStart: retention, reference: applied, term: term, now: now, scope: scope, pricing: pricing,
             withdrawals: withdrawals)
-        return (try openUsageReadConnection(), catalogue, heads, previous)
+        return (try openUsageReadConnection(disabled: readDisabled), catalogue, heads, previous)
     }
 
     private static func authorityDayRows(_ db: SyncDatabase, owner: String) throws -> UsageSummaryInput.Full {

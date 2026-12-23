@@ -43,10 +43,13 @@ extension SyncStore {
         """
 
     static func prepareLegacyTrust(_ db: SyncDatabase) throws {
+        try db.exec(legacyTrustSchema)
+        try db.exec(trustedFactsSchema)
+        let marker: [SyncDatabase.Value] = [.text("usage_trusted_facts_v1")]
+        guard try db.all("SELECT 1 FROM metadata WHERE key=?", marker).isEmpty else { return }
         try db.transaction {
-            try db.exec(legacyTrustSchema)
-            try db.exec(trustedFactsSchema)
-            // Upgrade the old aggregate once. Later readers never open it.
+            // Migrate and record completion together so a restart can retry.
+            // Later opens do not scan the trusted payloads.
             try db.exec("""
                 INSERT OR IGNORE INTO usage_legacy_trusted_facts
                 SELECT t.importer,t.subject,CAST(f.key AS INTEGER),json_extract(f.value,'$.tool'),
@@ -55,6 +58,7 @@ extension SyncStore {
                 FROM usage_legacy_trusted t, json_each(CAST(t.facts AS TEXT)) f WHERE length(t.facts)>2;
                 UPDATE usage_legacy_trusted SET facts=X'5B5D' WHERE length(facts)>2;
                 """)
+            try db.run("INSERT INTO metadata VALUES (?,?)", marker + [.bytes(try SyncJSON.bool(true).encoded())])
         }
     }
 

@@ -84,10 +84,11 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
 
     private func configured(_ pin: SyncRosterPin, identity: SyncIdentity, as device: String,
                             relay: CommitRelay, extras: SyncStore.Extras = .init(),
-                            loopback: Bool = false, vault: DeviceSyncTestVault = DeviceSyncTestVault()) async throws -> DeviceSyncEngine {
+                            loopback: Bool = false, vault: DeviceSyncTestVault = DeviceSyncTestVault(),
+                            disabled: @escaping @Sendable () -> Bool = { false }) async throws -> DeviceSyncEngine {
         let store = SyncStore(directory: try root(), extras: extras)
         let engine = DeviceSyncEngine(store: store, vault: SyncIdentityStore(backend: vault.backend),
-                                      allowLoopback: loopback, attempts: 1, transport: { try await relay.send($0) })
+                                      allowLoopback: loopback, attempts: 1, transport: { try await relay.send($0) }, disabled: disabled)
         let config = try DeviceSyncEngine.Configuration(account: UUID().uuidString.lowercased(), workspace: workspace,
             device: device, origin: SyncRelayOrigin(loopback ? "http://127.0.0.1:8765" : "https://relay.example.com",
                                                    allowLoopback: loopback), kind: device == owner ? .full : .source,
@@ -555,6 +556,178 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
             XCTFail("A retired snapshot exposed its database")
         } catch let error as UsageAuthoritySnapshotError {
             XCTAssertEqual(error, .closed)
+        }
+    }
+
+    func testReplayRebuildsEachUsageDerivedTableInIsolation() async throws {
+        let (pin, identity, _) = try roster(["device", "usage", summary])
+        let engine = try await configured(pin, identity: identity, as: owner, relay: CommitRelay(), extras: SyncStore.macExtras)
+        let cursor = SyncLedgerTokenDay(tool: .cursor, day: "2030-01-02", tokens: 5, previousUTC: 2, nextUTC: 1)
+        let event = SyncJSON.object(["id": .null, "t": .int(1_893_553_201), "m": .string("gpt-5.5"),
+                                      "s": .string("test"), "in": .int(20), "out": .int(5),
+                                      "cr": .int(0), "cw": .int(0), "cw1h": .int(0)])
+        let legacyDay = SyncJSON.object(["schema": .int(1), "kind": .string("usage_legacy"),
+            "id": .string("legacy/codex/2030-01-02"), "harness": .string("codex"), "day": .string("2030-01-02"),
+            "totals": .object(["requests": .int(1), "in": .int(2), "out": .int(0), "cr": .int(0), "cw": .int(0),
+                               "cw1h": .int(0), "cost": .int(0), "unpriced": .int(0), "failed": .int(0)])])
+        let legacyPart = try fixture("usage_legacy_hour")
+        let rejected = legacyPart.setting("id", .string(try XCTUnwrap(legacyPart["id"]?.text) + "-bad"))
+            .setting("facts", .array([]))
+        let fixturePayloads = [try XCTUnwrap(SyncTokenAuthority.record(cursor, early: false).payload),
+                               try XCTUnwrap(SyncTokenAuthority.coverage.payload),
+                               try XCTUnwrap(SyncCostAuthority.coverage.payload), try XCTUnwrap(SyncUsage.coverage.payload),
+                               costDay, legacyDay, legacyPart, rejected, try fixture("usage_legacy_coverage"),
+                               usageHour.setting("events", .array([event]))]
+        let batch = try parts("usage", number: 1, payloads: fixturePayloads, pin: pin, identity: identity)
+        try await apply(batch, store: engine.store, pin: pin, sequence: 1, as: owner) {
+            try identity.decrypt($0, preserveLegacyRejection: true)
+        }
+        let controls = try parts(summary, number: 1,
+                                 payloads: [try fixture("usage_summary_subject"), try fixture("usage_summary_handoff")],
+                                 pin: pin, identity: identity)
+        try await apply(controls, store: engine.store, pin: pin, sequence: 2, as: owner) { try identity.decrypt($0) }
+        let device = SyncJSON.object(["id": .string("device"), "name": .string("Fixture"), "platform": .string("mac"),
+            "app_version": .string("1"), "time_zone": .string("UTC"), "sources": .object([:]),
+            "roster": .int(1), "sleep": .bool(false), "interval": .int(60), "heads": .object([:]),
+            "replaces": .object(["via": .string("fixture"), "hour": .string("2030-01-02T03:00:00Z")])])
+        let heartbeat = try parts("device", number: 1, payloads: [device], pin: pin, identity: identity)
+        try await apply(heartbeat, store: engine.store, pin: pin, sequence: 3, as: owner) { try identity.decrypt($0) }
+        let now = Date(timeIntervalSince1970: 1)
+        let local = [SyncLocalUsageID(id: "test", tool: .codex, timestamp: 1)]
+        _ = try await engine.indexVisibleUsage(identityBatch: local, floors: [:], now: now, prepareAuthority: true)
+        let tables = ["usage_index_heads", "usage_remote_events", "usage_remote_slots", "usage_legacy",
+                      "usage_coverage", "usage_cost_coverage", "usage_cost_days", "usage_token_days",
+                      "usage_token_coverage", "usage_cursor_utc", "usage_replacements", "usage_local_ids",
+                      "usage_legacy_index_heads", "usage_legacy_facts", "usage_legacy_rejected_parts",
+                      "usage_legacy_coverage", "usage_summary_subjects", "usage_summary_handoffs"]
+        let baseline = try await engine.store.dumpDerivedRowsForTesting(tables)
+        for table in tables where table != "usage_local_ids" {
+            XCTAssertFalse(baseline[table]?.isEmpty ?? true, "Fixture must populate \(table)")
+        }
+        XCTAssertEqual(baseline["usage_cursor_utc"]?.count, 1)
+        for table in tables {
+            try await engine.store.damageUsageRowsForTesting("DROP TABLE \(table)")
+            await engine.store.close()
+            _ = try await engine.indexVisibleUsage(identityBatch: local, floors: [:], now: now, prepareAuthority: true)
+            let rebuilt = try await engine.store.dumpDerivedRowsForTesting(tables)
+            XCTAssertEqual(rebuilt, baseline, "After replacing \(table)")
+        }
+        // Published usage deliberately ignores the local identity batch.
+        // Exercise this table separately while the local scanner is authoritative.
+        let scanning = try await configured(pin, identity: identity, as: owner, relay: CommitRelay(), extras: SyncStore.macExtras)
+        let unpublished = try parts("usage", number: 1, payloads: [costDay], pin: pin, identity: identity)
+        try await apply(unpublished, store: scanning.store, pin: pin, sequence: 1, as: owner) { try identity.decrypt($0) }
+        _ = try await scanning.indexVisibleUsage(identityBatch: local, floors: [:], now: now, prepareAuthority: true)
+        let ids = try await scanning.store.dumpDerivedRowsForTesting(["usage_local_ids"])
+        XCTAssertEqual(ids["usage_local_ids"]?.count, 1)
+        try await scanning.store.damageUsageRowsForTesting("DROP TABLE usage_local_ids")
+        await scanning.store.close()
+        _ = try await scanning.indexVisibleUsage(identityBatch: local, floors: [:], now: now, prepareAuthority: true)
+        let restored = try await scanning.store.dumpDerivedRowsForTesting(["usage_local_ids"])
+        XCTAssertEqual(restored, ids)
+    }
+
+    func testOutstandingReaderClosesWhenHostDisablesSync() async throws {
+        let gate = TestUsageDisableGate()
+        let (pin, identity, _) = try roster(["device", "usage", summary])
+        let engine = try await configured(pin, identity: identity, as: owner, relay: CommitRelay(),
+                                          extras: SyncStore.macExtras, disabled: { gate.disabled })
+        let batch = try parts("usage", number: 1, payloads: [costDay], pin: pin, identity: identity)
+        try await apply(batch, store: engine.store, pin: pin, sequence: 1, as: owner) { try identity.decrypt($0) }
+        try await indexUsage(engine)
+        let snapshot = try await engine.usageAuthoritySnapshot(now: 1, pricing: .init(revision: "", digest: ""))
+        gate.disable()
+        do {
+            _ = try await snapshot.facts.eventPage(owner: owner)
+            XCTFail("Disabled readers must close before paging")
+        } catch let error as UsageAuthoritySnapshotError {
+            XCTAssertEqual(error, .closed)
+        }
+    }
+
+    func testDashboardPruningAdvancesAuthorityRetentionAtUnchangedHead() async throws {
+        let (pin, identity, _) = try roster(["device", "usage", summary], includeReader: true)
+        let engine = try await configured(pin, identity: identity, as: owner, relay: CommitRelay(), extras: SyncStore.macExtras)
+        let batch = try parts("usage", number: 1, payloads: [costDay], pin: pin, identity: identity)
+        try await apply(batch, store: engine.store, pin: pin, sequence: 1, as: owner) { try identity.decrypt($0) }
+        try await indexUsage(engine)
+        try await engine.store.insertBenchmarkUsageEvents(owner: owner, count: 2)
+        let cutoff: Int64 = 1_893_556_800
+        let now = Date(timeIntervalSince1970: TimeInterval(cutoff + 400 * 86_400))
+        _ = try await engine.indexVisibleUsage(identityBatch: nil, floors: [:], now: now)
+        let snapshot = try await engine.usageAuthoritySnapshot(now: Int64(now.timeIntervalSince1970),
+                                                               pricing: .init(revision: "", digest: ""))
+        let page = try await snapshot.facts.eventPage(owner: owner)
+        XCTAssertTrue(page.events.isEmpty)
+        XCTAssertEqual(snapshot.inputs.first?.number, 1)
+        XCTAssertEqual(snapshot.metadata.retentionStart, cutoff)
+        await snapshot.close()
+    }
+
+    func testBoundedPagesRejectMissingTrustedFactsAndMaterializeUnknownHistory() async throws {
+        let (pin, identity, _) = try roster(["device", "usage", summary])
+        let engine = try await configured(pin, identity: identity, as: owner, relay: CommitRelay(), extras: SyncStore.macExtras)
+        let coverage = try fixture("usage_legacy_coverage")
+        let subject = try XCTUnwrap(coverage["subject"]?.text)
+        let via = try XCTUnwrap(coverage["via"]?.text)
+        let legacy = try fixture("usage_legacy_hour")
+        let fact = try XCTUnwrap(legacy["facts"]?.items?.first)
+        let first = try parts("usage", number: 1, payloads: [], pin: pin, identity: identity)
+        let batch = try parts("usage", number: 2, payloads: [usageHour, coverage], previous: first.0, pin: pin, identity: identity)
+        try await apply(first, store: engine.store, pin: pin, sequence: 1, as: owner) { try identity.decrypt($0) }
+        try await apply(batch, store: engine.store, pin: pin, sequence: 2, as: owner) { try identity.decrypt($0) }
+        let controls = try parts(summary, number: 1, payloads: [try fixture("usage_summary_subject")],
+                                 pin: pin, identity: identity)
+        try await apply(controls, store: engine.store, pin: pin, sequence: 3, as: owner) { try identity.decrypt($0) }
+        try await indexUsage(engine)
+        try await engine.store.insertBenchmarkUsageEvents(owner: owner, count: 513)
+        try await engine.store.insertBenchmarkLegacyFacts(owner: owner, coverage: coverage, fact: fact, count: 513)
+        try await engine.store.seedTrustedPagesForTesting(owner: owner, coverage: coverage)
+        await engine.store.close()
+        let pricing = UPF.pricing
+        let complete = try await engine.usageAuthoritySnapshot(now: 1, pricing: pricing)
+        let e1 = try await complete.facts.eventPage(owner: owner)
+        let e2 = try await complete.facts.eventPage(owner: owner, after: XCTUnwrap(e1.next))
+        XCTAssertEqual([e1.events.count, e2.events.count], [512, 1])
+        let l1 = try await complete.facts.legacyPage(owner: owner, subject: subject, via: via)
+        let l2 = try await complete.facts.legacyPage(owner: owner, subject: subject, via: via, after: XCTUnwrap(l1.next))
+        XCTAssertEqual([l1.facts.count, l2.facts.count], [512, 1])
+        let intact = try await complete.materialize()
+        XCTAssertEqual(intact.trusted.first?.facts.count, 513)
+        await complete.close()
+        let corruptions = [
+            "UPDATE usage_legacy_trusted_facts SET fact=CAST(json_set(CAST(fact AS TEXT),'$.in',456) AS BLOB) WHERE ordinal=512",
+            "DELETE FROM usage_legacy_trusted_facts WHERE ordinal=512",
+            "DROP TABLE usage_legacy_trusted_facts"
+        ]
+        for (index, damage) in corruptions.enumerated() {
+            try await engine.store.damageUsageRowsForTesting(damage)
+            await engine.store.close()
+            let snapshot = try await engine.usageAuthoritySnapshot(now: 1, pricing: pricing)
+            do {
+                let first = try await snapshot.facts.trustedPage(owner: owner, subject: subject, head: 1)
+                if let cursor = first.next {
+                    _ = try await snapshot.facts.trustedPage(owner: owner, subject: subject, head: 1, after: cursor)
+                }
+                XCTFail("A truncated trusted set must fail its terminal page")
+            } catch let error as UsageAuthoritySnapshotError {
+                XCTAssertEqual(error, .invalidTrustedHistory(owner: owner, subject: subject))
+            }
+            let input = try await snapshot.materialize()
+            XCTAssertTrue(input.trusted.isEmpty)
+            XCTAssertFalse(SyncUsageSummary.coverageMatches(try XCTUnwrap(input.legacyFeeds.first?.coverage),
+                                                            facts: try XCTUnwrap(input.legacyFeeds.first?.facts)))
+            let projected = try UsageProjection.run(input).get()
+            XCTAssertEqual(projected.states.first { $0.subject == subject }?.history, "unknown")
+            XCTAssertEqual(projected.states.first { $0.subject == subject }?.historyReason, "coverage_missing")
+            await snapshot.close()
+            if index == 0 {
+                try await engine.store.damageUsageRowsForTesting("""
+                    UPDATE usage_legacy_trusted_facts SET fact=(
+                      SELECT fact FROM usage_legacy_facts ORDER BY lid DESC LIMIT 1
+                    ) WHERE ordinal=512
+                    """)
+            }
         }
     }
 
@@ -1069,5 +1242,45 @@ private extension SyncStore {
     func seedSnapshotStreamForTesting(_ head: SyncHead, state: String) throws {
         try db().run("INSERT OR REPLACE INTO streams(collection,owner,verified,state) VALUES (?,?,?,?)",
                      [.text(head.scope.collection), .text(head.scope.owner), .bytes(try head.wire.encoded()), .text(state)])
+    }
+}
+
+private final class TestUsageDisableGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    var disabled: Bool { lock.withLock { value } }
+    func disable() { lock.withLock { value = true } }
+}
+
+private extension SyncStore {
+    func damageUsageRowsForTesting(_ sql: String) throws { try db().exec(sql) }
+
+    func dumpDerivedRowsForTesting(_ tables: [String]) throws -> [String: [String]] {
+        let database = try db()
+        return try Dictionary(uniqueKeysWithValues: tables.map { table in
+            let columns = try database.all("PRAGMA table_info(\(table))").compactMap { $0[1].text }
+                .filter { !(table == "usage_remote_events" && $0 == "id") }
+            let quoted = columns.map { "quote(\($0))" }.joined(separator: ",")
+            let rows = try database.all("SELECT \(quoted) FROM \(table)").map { row in
+                row.compactMap(\.text).joined(separator: "|")
+            }.sorted()
+            return (table, rows)
+        })
+    }
+
+    func seedTrustedPagesForTesting(owner: String, coverage: SyncJSON) throws {
+        let database = try db()
+        let subject = try XCTUnwrap(coverage["subject"]?.text)
+        let rows = try database.all("SELECT tool,hour,fact FROM usage_legacy_facts ORDER BY lid")
+        let facts = try rows.compactMap { try Self.decodeIndexedLegacyFact($0) }
+        let trusted = coverage.setting("fact_count", .int(Int64(facts.count)))
+            .setting("facts_digest", .string(UsageSummaryInput.factsDigest(facts)))
+        let aggregate = SyncJSON.array(facts.map { fact in
+            .object(["tool": .string(fact.tool), "fact": fact.json])
+        })
+        try database.run("INSERT INTO usage_legacy_trusted VALUES (?,?,1,?,?,?)",
+                         [.text(owner), .text(subject), .text("trusted"), .bytes(try trusted.encoded()),
+                          .bytes(try aggregate.encoded())])
+        try database.run("DELETE FROM metadata WHERE key=?", [.text("usage_trusted_facts_v1")])
     }
 }

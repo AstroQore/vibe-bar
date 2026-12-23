@@ -39,6 +39,7 @@ extension SyncStore {
                 DELETE FROM usage_coverage;
                 DELETE FROM usage_cost_days;
                 DELETE FROM usage_cost_coverage;
+                DELETE FROM usage_cursor_utc;
                 DELETE FROM usage_token_days;
                 DELETE FROM usage_token_coverage;
                 DELETE FROM usage_local_ids;

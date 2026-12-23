@@ -279,8 +279,11 @@ extension SyncStore {
                 try Self.markSlots(db, where: "native_id IN (SELECT id FROM usage_dirty)")
                 try Self.chooseWinners(db, unpublishedLocal: published ? nil : local)
             }
-            if recordAuthorityRetention, try metadata("usage_index_retention_start")?.number != retention {
-                try setMetadata("usage_index_retention_start", .int(retention))
+            if recordAuthorityRetention || !expired.isEmpty {
+                let recorded = try metadata("usage_index_retention_start")?.number
+                if recorded == nil || retention > (recorded ?? .min) {
+                    try setMetadata("usage_index_retention_start", .int(retention))
+                }
             }
             let coldSlots = try metadata("usage_slots_v1") == nil
             if changed || coldSlots {
@@ -384,6 +387,17 @@ extension SyncStore {
         )
     }
 
+    private static func clearRemoteUsageRows(_ db: SyncDatabase, owner: SyncDatabase.Value, key: Data? = nil) throws {
+        let predicate = key == nil ? "device=?" : "device=? AND record_key=?"
+        let bindings = [owner] + (key.map { [SyncDatabase.Value.bytes($0)] } ?? [])
+        // The child may survive a missing parent table; there is no row to
+        // fire clear_cursor_utc for in that case.
+        for table in ["usage_cursor_utc", "usage_remote_events", "usage_legacy", "usage_coverage",
+                      "usage_cost_days", "usage_cost_coverage", "usage_token_days", "usage_token_coverage"] {
+            try db.run("DELETE FROM \(table) WHERE \(predicate)", bindings)
+        }
+    }
+
     private static func updateRemote(owner: String, kind: SyncDeviceKind, db: SyncDatabase) throws -> Bool {
         let ownerValue = SyncDatabase.Value.text(owner)
         let old = try db.all("SELECT head FROM usage_index_heads WHERE owner=?", [ownerValue]).first?.first?.int ?? 0
@@ -397,13 +411,7 @@ extension SyncStore {
                 INSERT OR IGNORE INTO usage_dirty SELECT native_id FROM usage_remote_events
                 WHERE device=? AND native_id IS NOT NULL
                 """, [ownerValue])
-            try db.run("DELETE FROM usage_remote_events WHERE device=?", [ownerValue])
-            try db.run("DELETE FROM usage_legacy WHERE device=?", [ownerValue])
-            try db.run("DELETE FROM usage_coverage WHERE device=?", [ownerValue])
-            try db.run("DELETE FROM usage_cost_days WHERE device=?", [ownerValue])
-            try db.run("DELETE FROM usage_cost_coverage WHERE device=?", [ownerValue])
-            try db.run("DELETE FROM usage_token_days WHERE device=?", [ownerValue])
-            try db.run("DELETE FROM usage_token_coverage WHERE device=?", [ownerValue])
+            try clearRemoteUsageRows(db, owner: ownerValue)
         }
         try db.rows("""
             SELECT key,payload FROM records WHERE phase=? AND collection='usage' AND owner=? AND head>?
@@ -416,13 +424,7 @@ extension SyncStore {
                 INSERT OR IGNORE INTO usage_dirty SELECT native_id FROM usage_remote_events
                 WHERE device=? AND record_key=? AND native_id IS NOT NULL
                 """, binding)
-            try db.run("DELETE FROM usage_remote_events WHERE device=? AND record_key=?", binding)
-            try db.run("DELETE FROM usage_legacy WHERE device=? AND record_key=?", binding)
-            try db.run("DELETE FROM usage_coverage WHERE device=? AND record_key=?", binding)
-            try db.run("DELETE FROM usage_cost_days WHERE device=? AND record_key=?", binding)
-            try db.run("DELETE FROM usage_cost_coverage WHERE device=? AND record_key=?", binding)
-            try db.run("DELETE FROM usage_token_days WHERE device=? AND record_key=?", binding)
-            try db.run("DELETE FROM usage_token_coverage WHERE device=? AND record_key=?", binding)
+            try clearRemoteUsageRows(db, owner: ownerValue, key: key)
             guard let payload = row[1].bytes, let stored = try? SyncJSON.parse(payload) else { return }
             if kind == .full, stored["kind"] == .string(SyncTokenAuthority.coverageKind) {
                 try db.run("INSERT OR REPLACE INTO usage_token_coverage VALUES (?,?)", binding)

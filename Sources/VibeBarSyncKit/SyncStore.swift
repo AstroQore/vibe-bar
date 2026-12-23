@@ -136,8 +136,9 @@ public actor SyncStore {
 
     private var usageReadConnections: [WeakUsageRead] = []
 
-    package func openUsageReadConnection() throws -> SyncUsageReadConnection {
-        let connection = try SyncUsageReadConnection(url: databaseURL)
+    package func openUsageReadConnection(disabled readerDisabled: @escaping @Sendable () -> Bool) throws -> SyncUsageReadConnection {
+        let storeDisabled = disabled
+        let connection = try SyncUsageReadConnection(url: databaseURL, disabled: { storeDisabled() || readerDisabled() })
         usageReadConnections.removeAll { $0.value == nil }
         usageReadConnections.append(WeakUsageRead(value: connection))
         return connection
@@ -1019,7 +1020,10 @@ package final class SyncUsageReadConnection: @unchecked Sendable {
     private let lock = NSLock()
     private var database: SyncDatabase?
 
-    fileprivate init(url: URL) throws {
+    private let disabled: @Sendable () -> Bool
+
+    fileprivate init(url: URL, disabled: @escaping @Sendable () -> Bool) throws {
+        self.disabled = disabled
         let db = try SyncDatabase(url: url, flags: SQLITE_OPEN_READONLY)
         try db.exec("BEGIN")
         _ = try db.all("SELECT 1 FROM streams LIMIT 1")
@@ -1030,6 +1034,7 @@ package final class SyncUsageReadConnection: @unchecked Sendable {
 
     package func read<T>(_ body: (SyncDatabase) throws -> T) throws -> T {
         try lock.withLock {
+            if disabled() { database = nil }
             guard let database else { throw SyncProtocolError("usage_snapshot_closed") }
             return try body(database)
         }

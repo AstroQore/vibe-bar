@@ -883,6 +883,8 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     /// Whether the host's switch has turned every read and write off.
     package func isDisabled() -> Bool { disabled() }
 
+    package var usageReadDisabled: @Sendable () -> Bool { disabled }
+
     /// A read capped in count and payload size, behind the same switch as
     /// `visibleRecords`: nil, not an empty list, when the host turned it off,
     /// so a caller can tell "nothing published" from "not reading".
