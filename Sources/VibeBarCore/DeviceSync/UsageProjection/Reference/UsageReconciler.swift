@@ -431,12 +431,17 @@ private final class Pass {
             let id = device.id
             let ownZone = writerRevision[id]?.timeZone ?? Self.zoneOK(device.timeZone) ?? "UTC"
             var plan = Writer(subject: id, zone: ownZone)
+            let contractVia = viaStates.keys.sorted(by: before).first { viaStates[$0]?.contract?.writer == id }
             if !device.deviceHeadVerified {
                 plan.held = true
+                if let via = contractVia, let contract = viaStates[via]?.contract {
+                    // Bound already: the subject's days from `start` wait.
+                    plan.via = via
+                    plan.heldFrom = contract.start
+                }
                 writerPlans[id] = plan
                 continue
             }
-            let contractVia = viaStates.keys.sorted(by: before).first { viaStates[$0]?.contract?.writer == id }
             if let via = contractVia, let state = viaStates[via], let contract = state.contract {
                 plan.link = "bound"
                 plan.from = contract.start

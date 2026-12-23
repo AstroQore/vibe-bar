@@ -119,6 +119,13 @@ extension UsageProjectionContext {
             guard device.deviceHeadVerified else {
                 plan.held = true
                 diagnostics.append("writer_device_head_missing writer=\(id)")
+                // A contract already names this writer: v1 stays bounded at
+                // H, so the legacy subject's days from the contract start are
+                // unknown until the writer's events can be read.
+                if let via = contracts[id], let state = vias[via] {
+                    plan.via = via
+                    plan.heldFrom = state.contractStart
+                }
                 continue
             }
             if let via = contracts[id], let state = vias[via] {

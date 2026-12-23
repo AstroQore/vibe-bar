@@ -807,6 +807,26 @@ final class UsageProjectionFixtureTests: UsageProjectionTestCase {
         XCTAssertEqual(confirmed.group()?.tokens, 109)
     }
 
+    // 52b: a writer whose contract already exists but whose device head is
+    // not verified yet. v1 stays bounded at H, the writer's events are held,
+    // and the legacy subject's days from the contract start are partial.
+    func testF52bContractWriterWithUnverifiedHeadHeldFromStart() {
+        let events = [UPF.w1: [writerCopy(t: h + 60, tokens: 9, id: "w-1", cost: 90)]]
+        let result = project(linked([UPF.writer(UPF.w1, verified: false)], events: events,
+                                    handoffs: [UPF.handoff(writer: UPF.w1, hour: h)]))
+        // 100 before H counts; the fact at 16:00 is after H; the writer's 9 wait.
+        XCTAssertEqual(result.group()?.tokens, 100)
+        XCTAssertEqual(result.group()?.partial, true)
+        XCTAssertEqual(result.device(UPF.subject)?.tokens, 100)
+        XCTAssertEqual(result.device(UPF.subject)?.partial, true)
+        XCTAssertNil(result.device(UPF.w1))
+        XCTAssertEqual(result.state(UPF.subject)?.partialFrom, "2026-12-20")
+        XCTAssertEqual(result.differenceReport[UPF.subject]?.afterHandoff.facts, 1)
+        XCTAssertNil(result.state(UPF.w1)?.timeZone)
+        XCTAssertTrue(result.writerRevisionDrafts.isEmpty)
+        XCTAssertTrue(result.diagnostics.contains { $0.hasPrefix("writer_device_head_missing") })
+    }
+
     // 53
     func testF53PastHMarker() {
         let facts = [UPF.fact("a", t: h - 60, input: 100), UPF.fact("b", t: h + 60, input: 30), UPF.fact("c", t: h + 120, input: 20)]
