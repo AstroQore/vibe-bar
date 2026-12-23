@@ -82,12 +82,20 @@ public struct SyncRecord: Sendable {
         let header = wire.without(SyncCrypto.sealFields)
         let plaintext = try SyncCrypto.open(recipient, info: Self.info(scope, generation: generation, key: key, number: number),
                                             aad: header.encoded(), sealed: wire.without(Self.fields))
+        let isSummary = scope.collection == SyncCollection.usageSummary
         let raw: Data
         switch plaintext.first {
         case 0: raw = Data(plaintext.dropFirst())
-        case 1: raw = try Self.inflate(Data(plaintext.dropFirst()), limit: Self.payloadLimit(scope.collection))
+        case 1:
+            do {
+                raw = try Self.inflate(Data(plaintext.dropFirst()),
+                                       limit: isSummary ? 1 << 20 : Self.payloadLimit(scope.collection))
+            } catch let error as SyncProtocolError where isSummary && error.code == "inflated_size" {
+                return nil
+            }
         default: throw SyncProtocolError("compression_mode")
         }
+        if isSummary, raw.count > SyncCollection.usageDayPayloadLimit { return nil }
         try syncRequire(raw.count <= Self.payloadLimit(scope.collection), "inflated_size")
         return try Self.validatePayload(SyncJSON.parse(raw), collection: scope.collection, deleted: deleted, owner: scope.owner)
     }

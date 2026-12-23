@@ -46,30 +46,26 @@ extension SyncUsageSummary {
         public let validHandoffs: Set<String>
     }
 
-    public static func selectSubjects(_ input: UsageSummaryInput,
-                                      unavailableSummaryOwners: Set<String> = []) -> SubjectSelection {
-        UsageSummaryDecisions(input, unavailableSummaryOwners: unavailableSummaryOwners).selectSubjects()
+    public static func selectSubjects(_ input: UsageSummaryInput) -> SubjectSelection {
+        UsageSummaryDecisions(input).selectSubjects()
     }
 
-    public static func validHandoffs(_ input: UsageSummaryInput,
-                                     unavailableSummaryOwners: Set<String> = []) -> [String: UsageSummaryInput.HandoffRecord] {
-        UsageSummaryDecisions(input, unavailableSummaryOwners: unavailableSummaryOwners).validHandoffs()
+    public static func validHandoffs(_ input: UsageSummaryInput) -> [String: UsageSummaryInput.HandoffRecord] {
+        UsageSummaryDecisions(input).validHandoffs()
     }
 
     /// Resolve the handoffs after the caller knows whether coverage paused
     /// sharing for any selected subject.
     public static func resolveHandoffs(_ input: UsageSummaryInput, subjects: SubjectSelection,
-                                       coveragePaused: Set<String> = [],
-                                       unavailableSummaryOwners: Set<String> = []) -> ResolvedInput {
-        let rules = UsageSummaryDecisions(input, unavailableSummaryOwners: unavailableSummaryOwners)
+                                       coveragePaused: Set<String> = []) -> ResolvedInput {
+        let rules = UsageSummaryDecisions(input)
         rules.classifyWriters(subjects, coveragePaused: coveragePaused)
         return ResolvedInput(subjects: subjects, writers: rules.writers, vias: rules.vias,
                              handoffDiagnostics: rules.diagnostics, validHandoffs: rules.readableHandoffs)
     }
 
-    public static func resolve(_ input: UsageSummaryInput, unavailableSummaryOwners: Set<String> = []) -> ResolvedInput {
-        resolveHandoffs(input, subjects: selectSubjects(input, unavailableSummaryOwners: unavailableSummaryOwners),
-                        unavailableSummaryOwners: unavailableSummaryOwners)
+    public static func resolve(_ input: UsageSummaryInput) -> ResolvedInput {
+        resolveHandoffs(input, subjects: selectSubjects(input))
     }
 
 }
@@ -90,21 +86,19 @@ private final class UsageSummaryDecisions {
 
     let input: Input
     let devices: [String: Input.Device]
-    let unavailableSummaryOwners: Set<String>
     var diagnostics: [String] = []
     var readableHandoffs = Set<String>()
     var vias: [String: ViaState] = [:]
     var writers: [String: WriterPlan] = [:]
 
-    init(_ input: Input, unavailableSummaryOwners: Set<String>) {
+    init(_ input: Input) {
         self.input = input
-        self.unavailableSummaryOwners = unavailableSummaryOwners
         devices = Dictionary(input.devices.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     }
 
     static func less(_ a: String, _ b: String) -> Bool { SyncUsageSummary.less(a, b) }
 
-    private func ownerIsFull(_ owner: String) -> Bool { devices[owner]?.kind == .full && !unavailableSummaryOwners.contains(owner) }
+    private func ownerIsFull(_ owner: String) -> Bool { devices[owner]?.kind == .full && !input.unavailableSummaryOwners.contains(owner) }
 
     /// § 4.6 chain rules, applied in revision order so a parent is judged first.
     private func validateRevisions() -> (valid: [String: Input.SubjectRevision], orphaned: Set<String>) {
@@ -174,7 +168,7 @@ private final class UsageSummaryDecisions {
             while let revision = current, revision.revision > 1 { current = revision.previous.flatMap { valid[$0] } }
             if let root = current, root.subject == state.subject {
                 pinned[state.subject] = root.digest
-            } else if state.subject.hasPrefix("s-") {
+            } else {
                 missingPinned.insert(state.subject)
             }
         }
@@ -197,8 +191,9 @@ private final class UsageSummaryDecisions {
                 selected = next
                 chain.append(next)
             }
-            if selected.origin == "legacy", selected.sharing, let withdrawal = input.observedWithdrawals[subject],
-               !chain.contains(where: { $0.sharing && $0.previous == withdrawal }) {
+            if let withdrawal = input.observedWithdrawals[subject],
+               valid[withdrawal] == nil || (selected.sharing &&
+                   !chain.contains(where: { $0.sharing && $0.previous == withdrawal })) {
                 paused.insert(subject)
             }
             selectedBySubject[subject] = selected
@@ -214,12 +209,20 @@ private final class UsageSummaryDecisions {
         var valid: [String: Input.HandoffRecord] = [:]
         let ordered = input.handoffs.sorted { ($0.decision, $0.digest) < ($1.decision, $1.digest) }
         for record in ordered {
-            guard !unavailableSummaryOwners.contains(record.owner), input.validClaims[record.owner]?.contains(record.authorityClaim) == true else { continue }
+            guard !input.unavailableSummaryOwners.contains(record.owner), input.validClaims[record.owner]?.contains(record.authorityClaim) == true else { continue }
             if record.decision == 1 {
                 valid[record.digest] = record
                 continue
             }
             let named = record.resolves.compactMap { valid[$0] }
+            let cited = Set(record.resolves)
+            var visited = Set<String>()
+            var parents = named.flatMap(\.resolves)
+            var citesAncestor = false
+            while let parent = parents.popLast() {
+                if cited.contains(parent) { citesAncestor = true; break }
+                if visited.insert(parent).inserted { parents.append(contentsOf: valid[parent]?.resolves ?? []) }
+            }
             guard named.count == record.resolves.count, Set(record.resolves).count == record.resolves.count,
                   record.sequence == 1, named.allSatisfy({ $0.via == record.via && $0.sequence == 1 }),
                   Set(named.map { "\($0.binding)|\($0.writer)|\($0.hour)" }).count >= 2,
@@ -229,9 +232,7 @@ private final class UsageSummaryDecisions {
                           && $0.markerHash == record.markerHash
                   }),
                   record.decision == (named.map(\.decision).max() ?? 0) + 1,
-                  !named.contains(where: { other in
-                      other.decision >= 2 && other.resolves.contains(where: record.resolves.contains)
-                  }) else { continue }
+                  !citesAncestor else { continue }
             valid[record.digest] = record
         }
         return valid
@@ -295,14 +296,12 @@ private final class UsageSummaryDecisions {
                     }
                 } else {
                     state.bound = tips.filter { $0.binding == "bind" }.map(\.hour).min()
-                    // § 9.3(c): an unambiguous reject still stands when
-                    // other writers have an unresolved bind conflict.
-                    for (writer, choices) in byWriter {
-                        guard let reject = choices.first, reject.binding == "reject",
-                              choices.allSatisfy({ $0.binding == "reject" && $0.hour == reject.hour }) else { continue }
-                        state.rejected.insert(writer)
-                        state.rejectHours[writer] = reject.hour
-                    }
+                }
+                for (writer, choices) in byWriter where !state.rejected.contains(writer) {
+                    guard let reject = choices.first, reject.binding == "reject",
+                          choices.allSatisfy({ $0.binding == "reject" && $0.hour == reject.hour }) else { continue }
+                    state.rejected.insert(writer)
+                    state.rejectHours[writer] = reject.hour
                 }
                 diagnostics.append("handoff_conflict via=\(via)")
             }
@@ -319,6 +318,9 @@ private final class UsageSummaryDecisions {
     func classifyWriters(_ selection: SyncUsageSummary.SubjectSelection, coveragePaused: Set<String>) {
         let paused = selection.paused.union(coveragePaused)
         let subjects = selection.selected.mapValues { Subject(revision: $0, paused: paused.contains($0.subject)) }
+        let suspended = input.reference.states.filter {
+            paused.contains($0.subject) && selection.selected[$0.subject] == nil
+        }.sorted { Self.less($0.subject, $1.subject) }
         let valid = validHandoffs()
         readableHandoffs = Set(valid.keys)
         decideVias(valid)
@@ -356,7 +358,9 @@ private final class UsageSummaryDecisions {
         for device in input.devices.sorted(by: { Self.less($0.id, $1.id) })
         where device.kind == .writer && !device.unavailable {
             let id = device.id
-            let ownZone = subjects[id]?.zone ?? Self.validZone(device.timeZone) ?? "UTC"
+            let previousWriter = suspended.first { $0.subject == id }
+            let ownZone = subjects[id]?.zone ?? Self.validZone(previousWriter?.timeZone)
+                ?? Self.validZone(device.timeZone) ?? "UTC"
             var plan = WriterPlan(id: id, link: "none", held: false, lower: nil, subject: id, zone: ownZone)
             defer { writers[id] = plan }
             guard device.deviceHeadVerified else {
@@ -381,6 +385,10 @@ private final class UsageSummaryDecisions {
                     plan.zone = zone
                 } else if let zone = anyByVia[via]?.zone {
                     plan.zone = zone
+                } else if let pinned = suspended.first(where: { previous in
+                    previous.writers.contains(id) && valid.values.contains { $0.subject == previous.subject && $0.via == via }
+                }), let zone = Self.validZone(pinned.timeZone) {
+                    plan.zone = zone
                 }
                 if let marker = device.marker, marker.via != via || marker.hour != state.bound {
                     diagnostics.append("bound_marker_differs writer=\(id)")
@@ -402,6 +410,22 @@ private final class UsageSummaryDecisions {
                     plan.link = "conflict"
                     plan.held = true
                     plan.heldFrom = state.conflictFrom ?? device.marker?.hour
+                }
+                continue
+            }
+            let lostPin = suspended.contains { previous in
+                previous.writers.contains(id) && (previous.link == "confirm_again" ||
+                    (previous.link == "bound" && previous.handoffs.contains { valid[$0] == nil }))
+            }
+            if lostPin {
+                if let via = vias.keys.sorted(by: Self.less).first(where: { vias[$0]?.rejected.contains(id) == true }),
+                   let decision = vias[via] {
+                    plan.via = via
+                    reject(decision)
+                } else {
+                    plan.link = "confirm_again"
+                    plan.held = true
+                    plan.heldFrom = device.marker?.hour ?? firstEvent(id)
                 }
                 continue
             }

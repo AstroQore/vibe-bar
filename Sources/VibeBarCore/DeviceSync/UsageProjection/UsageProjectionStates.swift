@@ -25,6 +25,8 @@ extension UsageProjectionContext {
         let linkOrder = ["conflict", "confirm_again", "needs_recovery", "waiting", "bound", "rejected", "own"]
         for id in legacy.keys.sorted(by: Self.less) {
             guard let subject = legacy[id] else { continue }
+            let pinned = subject.paused && subject.revision == nil
+                ? input.reference.states.first { $0.subject == id && $0.revision != nil } : nil
             let via = subject.via
             let plans = writers.values.filter { $0.via != nil && $0.via == via }
             var link = "none"
@@ -49,22 +51,26 @@ extension UsageProjectionContext {
             let bound = plans.contains { $0.link == "bound" }
             // Keep the adopted pin while sharing is paused, so the next
             // publication still cannot adopt a different revision 1.
-            let pinned = subject.paused ? input.reference.states.first { $0.subject == id }?.revision : nil
             states.append(UsageSummaryState(
                 subject: id,
-                revision: subject.revision.map { .init(number: $0.revision, digest: $0.digest) } ?? pinned,
+                revision: subject.revision.map { .init(number: $0.revision, digest: $0.digest) } ?? pinned?.revision,
                 // § 4.11: null when the subject contributes nothing.
-                timeZone: subject.sharing && contributing.contains(id) ? subject.zone : nil,
-                handoffs: Array((state?.applied ?? []).sorted(by: Self.less).prefix(16)),
+                timeZone: pinned?.timeZone ?? (subject.sharing && contributing.contains(id) ? subject.zone : nil),
+                handoffs: pinned?.handoffs ?? Array((state?.applied ?? []).sorted(by: Self.less).prefix(16)),
                 history: subject.history, historyReason: subject.historyReason,
-                earlierMissing: subject.earlierMissing, link: link,
-                writers: Array(involved.sorted(by: Self.less).prefix(8)),
+                earlierMissing: subject.earlierMissing, link: pinned?.link ?? link,
+                writers: pinned?.writers ?? Array(involved.sorted(by: Self.less).prefix(8)),
                 partialFrom: open, gaps: Self.ranges(Array(closed), cap: 16),
                 requestDetail: bound && subject.sharing ? "partial" : "none",
                 forwardedThrough: subject.sharing ? subject.forwardedThrough : nil))
         }
         for id in writers.keys.sorted(by: Self.less) {
             guard let plan = writers[id] else { continue }
+            if writerRevisions[id] == nil,
+               let prior = input.reference.states.first(where: { $0.subject == id && $0.revision != nil }) {
+                states.append(prior)
+                continue
+            }
             let own = !plan.held && plan.subject == id
             states.append(UsageSummaryState(
                 subject: id,

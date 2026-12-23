@@ -38,7 +38,7 @@ extension SyncUsageSummary {
                             "final_reason")
         case "unavailable":
             try syncRequire(reason == "withdrawn" && partial && micros == 0 && tokens == 0 &&
-                            (ledger ?? 0) == 0 && unpriced == 0 && models.isEmpty, "unavailable_day")
+                            ledger == 0 && unpriced == 0 && models.isEmpty, "unavailable_day")
         default: try syncRequire(reason == nil, "final_reason")
         }
         let result = UsageSummaryDay(scope: scope, subject: subject, tool: tool, day: day, micros: micros,

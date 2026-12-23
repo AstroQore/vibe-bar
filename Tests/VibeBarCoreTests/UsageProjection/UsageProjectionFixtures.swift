@@ -15,9 +15,9 @@ enum UPF {
     static let workspace = "1f000000-0000-4000-8000-000000000001"
     static let producer = "1e000000-0000-4000-8000-000000000002"
     static let producer2 = "1e000000-0000-4000-8000-000000000003"
-    static let claimA = String(repeating: "C", count: 43)
-    static let claimB = String(repeating: "E", count: 43)
-    static let markerHash = String(repeating: "J", count: 43)
+    static let claimA = SyncCrypto.b64(Data(repeating: 1, count: 32))
+    static let claimB = SyncCrypto.b64(Data(repeating: 2, count: 32))
+    static let markerHash = SyncCrypto.b64(Data(repeating: 3, count: 32))
 
     /// 2026-12-23T12:00:00Z.
     static let now: Int64 = 1_798_027_200

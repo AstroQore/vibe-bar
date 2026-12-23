@@ -474,8 +474,7 @@ extension UsageSummaryInput {
     }
 
     package static func isDigest(_ text: String) -> Bool {
-        text.utf8.count == 43 && text.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0)
-            || (97...122).contains($0) || $0 == 45 || $0 == 95 }
+        text.utf8.count == 43 && (try? SyncCrypto.binary(.string(text), 32)) != nil
     }
 
     package static func isSubjectID(_ text: String) -> Bool {
@@ -616,6 +615,7 @@ extension UsageSummaryInput {
             default: return nil
             }
         }
+        let seconds = -SyncJSON.limit...SyncJSON.limit
         let states: Set<String> = ["backfilling", "catching_up", "complete", "gap", "withdrawn"]
         let reasons: Set<String> = ["before_first_sequence", "out_of_bounds", "v1_stuck", "storage_limit"]
         guard value["schema"] == .int(1), value["kind"] == .string("usage_legacy_coverage"),
@@ -624,8 +624,9 @@ extension UsageSummaryInput {
               let state = value["state"]?.text, states.contains(state),
               let firstSequence = optionalInt("first_sequence", 1...SyncJSON.limit),
               let snapshot = optionalInt("snapshot_sequence"), let imported = optionalInt("imported_through"),
-              let firstT = optionalInt("first_t", timestamps), let lastT = optionalInt("last_t", timestamps),
+              let firstT = optionalInt("first_t", seconds), let lastT = optionalInt("last_t", seconds),
               let factCount = try? value["fact_count"]?.integer(),
+              (factCount == 0 ? firstT == nil && lastT == nil : firstT != nil && lastT != nil),
               let digest = value["facts_digest"]?.text, isDigest(digest),
               let outOfBounds = try? value["excluded"]?["out_of_bounds"]?.integer(),
               (try? value["updated_at"]?.integer(-SyncJSON.limit)) != nil,
@@ -642,9 +643,7 @@ extension UsageSummaryInput {
         var pending: [HourRange] = []
         for item in pendingItems {
             guard let from = item["from"]?.number, let to = item["to"]?.number, from < to,
-                  timestamps.contains(from), timestamps.contains(to),
-                  from % 3600 == 0, to % 3600 == 0,
-                  pending.last.map({ $0.to < from }) ?? true else { return nil }
+                  seconds.contains(from), seconds.contains(to) else { return nil }
             pending.append(.init(from: from, to: to))
         }
         var gaps: [Gap] = []
@@ -653,9 +652,9 @@ extension UsageSummaryInput {
             let from = item["from"]?.number
             let to = item["to"]?.number
             guard (from != nil || item["from"] == .null), (to != nil || item["to"] == .null),
-                  (from == nil) == (reason == "before_first_sequence"),
+                  from != nil || reason == "before_first_sequence",
                   to != nil || reason != "out_of_bounds",
-                  from.map(timestamps.contains) ?? true, to.map(timestamps.contains) ?? true else { return nil }
+                  from.map(seconds.contains) ?? true, to.map(seconds.contains) ?? true else { return nil }
             if let from, let to, from >= to { return nil }
             gaps.append(.init(from: from, to: to, reason: reason))
         }

@@ -743,8 +743,6 @@ public actor SyncStore {
         let roster: Data?
         let summary: [String: Data]
         let usage: [String: Data]
-        let reader: String?
-        let cursor: String
     }
 
     package func usageSummaryReadMark() throws -> UsageSummaryReadMark {
@@ -759,8 +757,7 @@ public actor SyncStore {
         }
         return try UsageSummaryReadMark(
             roster: db.all("SELECT body FROM rosters ORDER BY version DESC LIMIT 1").first?.first?.bytes,
-            summary: heads(SyncCollection.usageSummary), usage: heads(SyncCollection.usage),
-            reader: Self.metadata(db, "payload_reader")?.text, cursor: cursor()
+            summary: heads(SyncCollection.usageSummary), usage: heads(SyncCollection.usage)
         )
     }
 

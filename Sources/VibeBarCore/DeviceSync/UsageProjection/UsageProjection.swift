@@ -26,12 +26,11 @@ public enum UsageProjection {
         guard input.pricing.revision == PricingResolver.activeRevision else { return .failure(.pricingMismatch) }
         let context = UsageProjectionContext(input)
         context.verifyCoverage()
-        let subjects = SyncUsageSummary.selectSubjects(input, unavailableSummaryOwners: input.unavailableSummaryOwners)
+        let subjects = SyncUsageSummary.selectSubjects(input)
         context.applySubjects(subjects)
         context.resolveHistory()
         let paused = Set(context.legacy.values.filter(\.paused).map(\.id))
-        context.applyHandoffs(SyncUsageSummary.resolveHandoffs(input, subjects: subjects, coveragePaused: paused,
-                                                              unavailableSummaryOwners: input.unavailableSummaryOwners))
+        context.applyHandoffs(SyncUsageSummary.resolveHandoffs(input, subjects: subjects, coveragePaused: paused))
         context.classifyLegacy()
         #if DEBUG
         afterLegacyPricingForTesting?()

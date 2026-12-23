@@ -20,7 +20,7 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
             XCTAssertEqual(actual, payload, kind.text)
         }
         let cases = try XCTUnwrap(vector["cases"]?.dictionary)
-        XCTAssertEqual(cases.count, 81)
+        XCTAssertEqual(cases.count, 125)
         for (key, item) in cases.sorted(by: { $0.key.text < $1.key.text }) {
             let name = key.text
             let input = try XCTUnwrap(item["input"], name)
@@ -62,6 +62,10 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
                                                  facts: facts))
         case "day_payload":
             return Summary.validate(input, collection: collection) ?? .null
+        case "legacy_coverage_payload":
+            return Summary.validate(input, collection: SyncCollection.usage) ?? .null
+        case "revision_pause_roundtrip":
+            return try pauseRoundtrip(input)
         case "legacy_hour_payload":
             return Summary.validate(input, collection: SyncCollection.usage) ?? .null
         case "handoff_cut":
@@ -186,7 +190,7 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
                                       requestDetail: "none")
         let selected = Summary.selectSubjects(.init(now: 0, pricing: .init(revision: "", digest: ""), devices: devices,
             subjects: revisions, reference: .init(states: [state]),
-            observedWithdrawals: withdrawal.map { [subject: $0] } ?? [:]), unavailableSummaryOwners: unavailable)
+            unavailableSummaryOwners: unavailable, observedWithdrawals: withdrawal.map { [subject: $0] } ?? [:]))
         let tip = selected.selected[subject]
         return .object(["chain": strings(selected.chains[subject, default: []].map(\.digest)),
                         "selected": tip.map { .string($0.digest) } ?? .null, "owner": tip.map { .string($0.owner) } ?? .null,
@@ -220,6 +224,63 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
         return .object(["legacy": .array(countedLegacy), "writer": .array(countedWriter)])
     }
 
+    private func pauseRoundtrip(_ input: SyncJSON) throws -> SyncJSON {
+        let prior = try Summary.state(XCTUnwrap(input["prior_state"]))
+        let writer = try XCTUnwrap(prior.writers.first)
+        let handoff = try XCTUnwrap(input["handoff"])
+        let via = try text(handoff["via"])
+        let records = try items(handoff["records"]).compactMap {
+            UsageSummaryInput.handoff(try XCTUnwrap($0["payload"]), owner: try text($0["owner"]))
+        }
+        var claims: [String: Set<String>] = [:]
+        for (digest, owner) in try XCTUnwrap(handoff["claims"]?.dictionary) {
+            claims[try text(owner), default: []].insert(digest.text)
+        }
+        let roster = try XCTUnwrap(input["owners"]?.dictionary)
+        let times = try items(input["times"])
+        let now = times.compactMap(\.number).max() ?? 0
+        let devices = roster.keys.map { UPF.full($0.text) } + [UPF.writer(writer, marker: .init(via: via, hour: now - now % 3600))]
+        var previous = prior
+        return try .array(items(input["snapshots"]).map { snapshot in
+            let revisions = try items(snapshot).compactMap {
+                UsageSummaryInput.subjectRevision(try XCTUnwrap($0["payload"]), owner: try text($0["owner"]))
+            }
+            let projection = UsageSummaryInput(now: now, pricing: UPF.pricing, devices: devices, subjects: revisions,
+                handoffs: records, validClaims: claims, reference: .init(states: [previous]))
+            let resolved = Summary.resolve(projection)
+            let plan = try XCTUnwrap(resolved.writers[writer])
+            let paused = resolved.subjects.paused.contains(prior.subject)
+            let live = try UsageProjection.run(projection).get()
+            let actual = try XCTUnwrap(live.states.first { $0.subject == prior.subject })
+            XCTAssertEqual(UsageReconciler.reconcile(projection).states.first { $0.subject == prior.subject }, actual)
+            if paused { previous = actual }
+            // This vector supplies a synthetic baseline for state fields
+            // independent of pinning, such as coverage and actual usage.
+            let projected = paused ? actual : prior
+            var state = try XCTUnwrap(input["prior_state"])
+            for key in ["revision", "link", "handoffs", "writers", "time_zone", "history", "history_reason"] {
+                state = state.setting(SyncJSONKey(key), projected.payload[key])
+            }
+            let zone = plan.link == "bound" ? plan.zone : (projected.timeZone ?? prior.timeZone ?? "UTC")
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = try XCTUnwrap(TimeZone(identifier: zone))
+            let labels = try times.map { value in
+                let parts = calendar.dateComponents([.year, .month, .day],
+                    from: Date(timeIntervalSince1970: Double(try XCTUnwrap(value.number))))
+                return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
+            }
+            let bound = resolved.vias[via]?.bound
+            func hour(_ time: Int64?) -> SyncJSON { time.map { .string(UsageSummaryState.hourText($0)) } ?? .null }
+            let eligibleLegacy = times.filter { time in bound.map { (time.number ?? 0) < $0 } ?? true }
+            let eligibleWriter = plan.held ? [] : times.filter { time in plan.lower.map { (time.number ?? 0) >= $0 } ?? true }
+            return .object(["paused": .bool(paused), "sharing": .bool(resolved.subjects.selected[prior.subject]?.sharing == true && !paused),
+                "state": state, "day_labels": strings(labels), "plan": .object([
+                    "legacy_before": hour(bound), "writer_from": hour(plan.lower), "held": .bool(plan.held),
+                    "eligible_by_hour": .object(["legacy": .array(eligibleLegacy), "writer": .array(eligibleWriter)])
+                ])])
+        })
+    }
+
     private func handoffDecisions(_ input: SyncJSON, subjectPayload: SyncJSON) throws -> SyncJSON {
         let via = try text(input["via"])
         let original = try text(subjectPayload["importer"])
@@ -239,9 +300,19 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
         }
         let applied = UsageSummaryState(subject: revision.subject, handoffs: try items(input["applied"]).compactMap(\.text),
                                         requestDetail: "partial")
-        let result = Summary.resolve(.init(now: 0, pricing: .init(revision: "", digest: ""), devices: devices,
-            subjects: [revision], handoffs: decoded, validClaims: digestByOwner, reference: .init(states: [applied])))
-        let state = try XCTUnwrap(result.vias[via])
+        let projection = UsageSummaryInput(now: 0, pricing: UPF.pricing, devices: devices,
+            subjects: [revision], handoffs: decoded, validClaims: digestByOwner, reference: .init(states: [applied]))
+        let result = Summary.resolve(projection)
+        let reference = UsageReconciler.reconcile(projection)
+        for (writer, plan) in result.writers {
+            XCTAssertEqual(reference.states.first { $0.subject == writer }?.link, plan.link, writer)
+        }
+        guard let state = result.vias[via] else {
+            return .object(["applied": .array([]), "tips": .array([]), "conflict": .bool(false),
+                            "decisions": .object([:]), "held": .array([]),
+                            "invalid": strings(all.subtracting(result.validHandoffs).sorted()),
+                            "legacy_before": .null, "partial_from_hour": .null])
+        }
         var decisions: [SyncJSONKey: SyncJSON] = [:]
         func hour(_ value: Int64?) -> SyncJSON { value.map { .string(UsageSummaryState.hourText($0)) } ?? .null }
         if let writer = state.contractWriter {

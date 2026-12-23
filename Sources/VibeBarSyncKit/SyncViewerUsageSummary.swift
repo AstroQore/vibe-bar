@@ -193,8 +193,9 @@ extension SyncViewer {
         }
         let input = UsageSummaryInput(now: 0, pricing: .init(revision: "", digest: ""), devices: devices,
             subjects: revisions, handoffs: handoffs, validClaims: authority.validClaims,
-            reference: .init(states: previous?.states.compactMap { try? SyncUsageSummary.state($0) } ?? []))
-        let subjects = SyncUsageSummary.selectSubjects(input, unavailableSummaryOwners: summaryOwners.unavailable)
+            reference: .init(states: previous?.states.compactMap { try? SyncUsageSummary.state($0) } ?? []),
+            unavailableSummaryOwners: summaryOwners.unavailable)
+        let subjects = SyncUsageSummary.selectSubjects(input)
         var candidate: SyncUsageSummary.PublishedResult?
         if let owner = authority.current?.publisher {
             var manifests: [SyncUsageSummary.Manifest] = []
@@ -216,7 +217,7 @@ extension SyncViewer {
             }
         }
         return SummaryScan(mark: mark, authority: authority, subjects: subjects, candidate: candidate, omittable: omittable,
-                           handoffs: SyncUsageSummary.validHandoffs(input, unavailableSummaryOwners: summaryOwners.unavailable))
+                           handoffs: SyncUsageSummary.validHandoffs(input))
     }
 
     private func eligibleOwners(_ roster: SyncRoster, collection: String, heads: [String: Data]) throws
