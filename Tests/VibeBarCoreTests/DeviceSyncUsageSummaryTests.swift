@@ -450,6 +450,29 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(requests.isEmpty)
     }
 
+    func testAuthorityReferenceKeepsAdoptedRevisionAlongsideCallerStates() async throws {
+        let (pin, identity, _) = try roster(["device", "usage", summary])
+        let engine = try await configured(pin, identity: identity, as: owner, relay: CommitRelay(), extras: SyncStore.macExtras)
+        let claim = try fixture("usage_summary_authority")
+        let state = try fixture("usage_summary_state")
+        let adopted = try SyncUsageSummary.state(state)
+        let manifest = try fixture("usage_summary_manifest").setting("day_count", .int(0)).setting("state_count", .int(1))
+            .setting("summary_digest", .string(SyncUsageSummary.summaryDigest(days: [], states: [state])))
+        let published = try parts(summary, number: 1, payloads: [claim, state, manifest], pin: pin, identity: identity)
+        try await apply(published, store: engine.store, pin: pin, sequence: 1, as: owner) { try identity.decrypt($0) }
+        let result = try await SyncViewer(engine: engine).usageSummary()
+        XCTAssertEqual(result?.status, .current)
+        var conflicting = adopted
+        conflicting.revision = nil
+        let other = UsageSummaryState(subject: reader, requestDetail: "none")
+        let snapshot = try await engine.usageAuthoritySnapshot(now: 1, pricing: .init(revision: "", digest: ""),
+                                                               reference: .init(states: [conflicting, other]))
+        let input = try await snapshot.materialize()
+        XCTAssertEqual(input.reference.states.first { $0.subject == adopted.subject }?.revision, adopted.revision)
+        XCTAssertTrue(input.reference.states.contains(other))
+        await snapshot.close()
+    }
+
     func testAuthoritySnapshotReportsContinuouslyChangingInput() async throws {
         let (pin, identity, _) = try roster(["device", "usage", summary])
         let engine = try await configured(pin, identity: identity, as: owner, relay: CommitRelay(), extras: SyncStore.macExtras)

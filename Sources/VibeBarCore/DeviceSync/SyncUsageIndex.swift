@@ -91,7 +91,9 @@ extension SyncStore {
             try db.exec(SyncTokenAuthority.schema)
             if !nativeTables.isSubset(of: existing) || !existing.contains("usage_index_heads") {
                 try db.exec("DELETE FROM usage_index_heads; DELETE FROM usage_remote_slots;")
-                try db.run("DELETE FROM metadata WHERE key='usage_slots_v1'")
+                if existing.contains("metadata") {
+                    try db.run("DELETE FROM metadata WHERE key='usage_slots_v1'")
+                }
             }
             if !legacyTables.isSubset(of: existing) {
                 try db.exec("DELETE FROM usage_legacy_index_heads")
