@@ -60,6 +60,7 @@ private struct StoredProjectorPublication: Codable {
         let owner: String
         let number: Int64
         let hash: String
+        let observedThrough: Int64?
     }
     var version = 1
     let inputs: [Head]
@@ -67,7 +68,7 @@ private struct StoredProjectorPublication: Codable {
     let configurationDigest: String
 
     init(_ publication: UsageProjectorPublication) {
-        inputs = publication.inputs.map { Head(owner: $0.owner, number: $0.number, hash: $0.hash) }
+        inputs = publication.inputs.map { Head(owner: $0.owner, number: $0.number, hash: $0.hash, observedThrough: $0.observedThrough) }
         summaryDigest = publication.summaryDigest
         configurationDigest = publication.configurationDigest
     }
@@ -93,7 +94,8 @@ extension SyncStore {
     package func usageProjectorPublication(for key: UsageProjectorRunKey) throws -> UsageProjectorPublication? {
         guard exists(), try matchesUsageProjectorIdentity(key), let stored = try storedPublication(key) else { return nil }
         var result = UsageProjectorPublication(inputs: stored.inputs.map {
-            SyncUsageSummary.InputHead(owner: $0.owner, checkpoint: SyncCheckpoint(number: $0.number, hash: $0.hash))
+            SyncUsageSummary.InputHead(owner: $0.owner, checkpoint: SyncCheckpoint(number: $0.number, hash: $0.hash),
+                                       observedThrough: $0.observedThrough)
         }, summaryDigest: stored.summaryDigest, configurationDigest: stored.configurationDigest)
         try db().rows("""
             SELECT record_id,digest FROM usage_projector_acknowledged WHERE workspace=? AND device=? AND claim=?
@@ -160,6 +162,7 @@ extension SyncStore {
             && stored.inputs.count == publication.inputs.count
             && zip(stored.inputs, publication.inputs).allSatisfy {
                 $0.owner == $1.owner && $0.number == $1.number && $0.hash == $1.hash
+                    && $0.observedThrough == $1.observedThrough
             }
     }
 

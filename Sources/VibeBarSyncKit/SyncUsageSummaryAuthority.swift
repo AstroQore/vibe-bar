@@ -7,11 +7,11 @@ extension SyncUsageSummary {
         public let hash: String
         public let observedThrough: Int64?
 
-        package init(owner: String, checkpoint: SyncCheckpoint) {
+        package init(owner: String, checkpoint: SyncCheckpoint, observedThrough: Int64? = nil) {
             self.owner = owner
             number = checkpoint.number
             hash = checkpoint.hash
-            observedThrough = nil
+            self.observedThrough = observedThrough
         }
 
         package init(_ value: SyncJSON, manifest: Bool) throws {

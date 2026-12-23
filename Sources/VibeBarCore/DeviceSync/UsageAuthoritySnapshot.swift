@@ -399,6 +399,9 @@ extension SyncStore {
             }
         }
         let retention = try self.metadata("usage_index_retention_start")?.number
+        if retention == nil, let head = heads.first {
+            throw UsageAuthoritySnapshotError.indexBehind(owner: head.owner, collection: "usage-retention")
+        }
         let catalogue = UsageAuthorityMetadata(devices: devices, full: full, legacyFeeds: legacyFeeds,
             retentionStart: retention, reference: applied, term: term, now: now, scope: scope, pricing: pricing,
             withdrawals: withdrawals)

@@ -596,7 +596,7 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
 
     private func indexUsage(_ engine: DeviceSyncEngine) async throws {
         _ = try await engine.store.updateUsageIndex(local: owner, devices: [owner: .full],
-            identityBatch: nil, floors: [:], now: Date(timeIntervalSince1970: 1))
+            identityBatch: nil, floors: [:], now: Date(timeIntervalSince1970: 1), recordAuthorityRetention: true)
         _ = try await engine.store.legacyUsageIndex(usageOwners: [owner], summaryOwners: [], readHistory: false)
     }
 
@@ -642,7 +642,9 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
             inheritance: .unrecoverable,
             unrecoverableThrough: "2025-01-01")
         try await store.saveUsageProjectorRunState(state, for: firstKey)
-        let publication = UsageProjectorPublication(inputs: [], summaryDigest: first.digest, configurationDigest: next)
+        let head = try SyncUsageSummary.InputHead(.object(["owner": .string(owner), "head": .int(1),
+            "head_hash": .string(next), "observed_through": .int(100)]), manifest: true)
+        let publication = UsageProjectorPublication(inputs: [head], summaryDigest: first.digest, configurationDigest: next)
         try await store.saveUsageProjectorPublication(publication, for: firstKey)
         try await store.acknowledgeUsageProjectorRecords(["day/1": next, "state/1": first.digest],
                                                         publication: publication, for: firstKey)
@@ -655,6 +657,7 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         let second = try await store.usageProjectorRunState(for: nextKey)
         XCTAssertEqual(restored, state)
         let progress = try await store.usageProjectorPublication(for: firstKey)
+        XCTAssertEqual(progress?.inputs, [head])
         XCTAssertEqual(progress?.acknowledgedRecords, ["day/1": next, "state/1": first.digest])
         try await store.deleteUsageProjectorRun(for: firstKey)
         let deleted = try await store.usageProjectorPublication(for: firstKey)
