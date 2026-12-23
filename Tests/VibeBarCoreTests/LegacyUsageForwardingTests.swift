@@ -9,6 +9,101 @@ final class LegacyUsageForwardingTests: XCTestCase {
     private let producer = UUID(uuidString: "00000000-0000-4000-8000-000000000020")!
     private let now = Date(timeIntervalSince1970: 1_786_000_000)
 
+    func testWithdrawalWithOne507StillAllowsNativePublication() async throws {
+        try await checkWithdrawalPressureAllowsNativePublication(refusals: 1)
+    }
+
+    func testWithdrawalWithTwo507sStillAllowsNativePublication() async throws {
+        try await checkWithdrawalPressureAllowsNativePublication(refusals: 2)
+    }
+
+    private func checkWithdrawalPressureAllowsNativePublication(refusals: Int) async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1, count: 8)
+        try await enable(f)
+        try await f.publisher.publish()
+        try await f.engine.debugShareLegacyHistory(workspace: remoteWorkspace, producer: producer,
+            name: "Synthetic Linux", timeZone: "UTC", enabled: false, now: Int64(now.timeIntervalSince1970))
+        await f.transport.inject(.storagePressure(after: 0, count: refusals))
+        // Keep native pricing unready until every injected refusal has
+        // landed on withdrawal, rather than refusing a native commit.
+        for _ in 0..<refusals { try await f.publisher.publish() }
+        try await ingestLocal(f, input: 193, revision: 1)
+        try await f.publisher.publish(localCost: DeviceSyncLocalCost(revision: 1, snapshots: [:]))
+        let native = try await f.records()
+        XCTAssertTrue(native.contains { $0["kind"] == .string("usage_hour") })
+        XCTAssertTrue(native.contains { $0["kind"] == .string(SyncCostAuthority.coverageKind) })
+        XCTAssertTrue(native.contains { $0["kind"] == .string(SyncTokenAuthority.coverageKind) })
+        for _ in 0..<4 { try await f.publisher.publish(localCost: DeviceSyncLocalCost(revision: 1, snapshots: [:])) }
+        let coverage = try await f.coverage()
+        let parts = try await f.parts()
+        XCTAssertEqual(coverage?.state, "withdrawn")
+        XCTAssertTrue(parts.isEmpty)
+        let journal = try await f.engine.store.legacyUsageJournal()
+        XCTAssertNil(journal)
+    }
+
+    func testMoveAcrossBudgetKeepsBothHoursAfterSourceHourUpdatesAgain() async throws {
+        let f = try await fixtureWithOversizedMove()
+        for _ in 0..<4 { try await f.publisher.publish() }
+
+        let parts = try await f.parts()
+        let facts = parts.flatMap(\.facts)
+        XCTAssertEqual(facts.count, 4_003)
+        XCTAssertEqual(Set(facts.map(\.lid)).count, 4_003)
+        XCTAssertEqual(facts.filter { $0.input == 97 }.count, 1)
+        XCTAssertEqual(facts.filter { $0.input == 83 }.count, 1)
+        let coverage = try await f.coverage()
+        XCTAssertEqual(coverage?.state, "complete")
+        XCTAssertEqual(coverage?.importedThrough, 4)
+        XCTAssertEqual(coverage?.factsDigest, UsageSummaryInput.factsDigest(facts))
+    }
+
+    func testDuplicateEvidenceParksTheUnchangedProducerRevision() async throws {
+        let f = try await fixtureWithOversizedMove()
+        let db = try SyncDatabase(url: f.remote.location, flags: SQLITE_OPEN_READWRITE)
+        try db.exec("DELETE FROM remote_forwarding_moves")
+        let before = await f.transport.usageEnvelopes
+        try await f.publisher.publish()
+        let progress = try await f.engine.store.metadata("usage_legacy_forwarding")
+        XCTAssertEqual(progress?["progress"]?[producer.uuidString.lowercased()]?["diagnostic"],
+                       SyncJSON.string("legacy_index_duplicate"))
+        try await f.publisher.publish()
+        let after = await f.transport.usageEnvelopes
+        XCTAssertEqual(after, before)
+    }
+
+    private func fixtureWithOversizedMove() async throws -> Fixture {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1, hour: "04", count: 4_001)
+        try await seed(f.remote, sequence: 2, hour: "05", count: 2, eventOffset: 10_000)
+        try await enable(f)
+        for _ in 0..<4 { try await f.publisher.publish() }
+        let initial = try await f.parts().flatMap(\.facts)
+        XCTAssertEqual(initial.count, 4_003)
+        try await seed(f.remote, sequence: 3, hour: "04", input: 97, eventOffset: 10_000)
+        try await seed(f.remote, sequence: 4, hour: "05", input: 83, eventOffset: 10_001)
+        return f
+    }
+
+    func testWithdrawalClosesStagedHeadAfterTwo507sBeforeNativePublication() async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1, count: 8)
+        try await enable(f, partBudget: 900, batchBudget: 2300)
+        try await interruptLegacyBatch(f)
+        try await f.engine.debugShareLegacyHistory(workspace: remoteWorkspace, producer: producer,
+            name: "Synthetic Linux", timeZone: "UTC", enabled: false, now: Int64(now.timeIntervalSince1970))
+        await f.transport.inject(.storagePressure(after: 0, count: 2))
+        try await ingestLocal(f, input: 194, revision: 1)
+        try await f.publisher.publish()
+        let native = try await f.records()
+        XCTAssertTrue(native.contains { $0["kind"] == .string("usage_hour") })
+        let coverage = try await f.coverage()
+        let parts = try await f.parts()
+        XCTAssertEqual(coverage?.state, "withdrawn")
+        XCTAssertTrue(parts.isEmpty)
+    }
+
     func testWithdrawalBlocksCoverageOnlyRepairAfter507() async throws {
         let f = try await fixture()
         try await seed(f.remote, sequence: 1)
