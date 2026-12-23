@@ -88,11 +88,31 @@ public actor SyncUsagePublisher {
     }
 
 #if DEBUG
+    /// Rehearse registration, explicit consent and all advancing batches on a
+    /// loopback Relay. A pause or the absence of new progress returns the last
+    /// acknowledged coverage to the caller.
+    public func debugForwardLegacyHistory(ledger: RemoteUsageLedger, workspace: UUID, producer: UUID,
+                                          name: String, timeZone: String) async throws -> UsageSummaryInput.Coverage? {
+        try await debugConfigureLegacyForwarding(ledger: ledger)
+        try await debugShareLegacyHistory(workspace: workspace, producer: producer, name: name, timeZone: timeZone, enabled: true)
+        let id = "v1cov/\(producer.uuidString.lowercased())"
+        var last: UsageSummaryInput.Coverage?
+        while true {
+            try await publish()
+            let record = try await engine.usageArchivedPart(id)?.payload.flatMap(UsageSummaryInput.coverage)
+            guard let record, record != last, record.state == "backfilling",
+                  !record.gaps.contains(where: { $0.reason == "storage_limit" }) else { return record }
+            last = record
+        }
+    }
+
     func debugConfigureLegacyForwarding(ledger: RemoteUsageLedger, partBudget: Int = partBudget,
                                         batchBudget: Int = batchBudget) async throws {
         guard !running else { throw SyncProtocolError("usage_publisher_busy") }
+        let reader = try RemoteUsageLedger(url: ledger.location, readOnly: true)
         try await engine.debugEnableLegacyUsage()
-        legacyForwarding = .init(ledger: ledger, engine: engine, partBudget: partBudget, batchBudget: batchBudget)
+        legacyForwarding = .init(ledger: ledger, reader: reader, engine: engine,
+                                 partBudget: partBudget, batchBudget: batchBudget)
     }
 
     func debugShareLegacyHistory(workspace: UUID, producer: UUID, name: String, timeZone: String,
@@ -100,6 +120,10 @@ public actor SyncUsagePublisher {
         guard !running, legacyForwarding != nil else { throw SyncProtocolError("legacy_forwarding_disabled") }
         try await engine.debugShareLegacyHistory(workspace: workspace, producer: producer,
             name: name, timeZone: timeZone, enabled: enabled, now: Int64(clock().timeIntervalSince1970))
+    }
+
+    func debugLegacyDifferenceReport(producer: UUID) async throws -> SyncJSON? {
+        try await legacyForwarding?.differenceReport(producer: producer)
     }
 
     func debugResumeLegacyForwarding() async throws {
@@ -350,6 +374,10 @@ public actor SyncUsagePublisher {
         let aggregate: [SyncMutation]
         let upgrading = localCost != nil && (state.receipts[SyncCostAuthority.coverageID]?.digest.isEmpty != false
             || state.receipts[SyncTokenAuthority.coverageID]?.digest.isEmpty != false)
+        if state.complete, !upgrading, let legacyForwarding {
+            try await flush(&batch, complete: true)
+            try await legacyForwarding.run(now: now)
+        }
         if let localCost {
             let calendar = await ledger.usageCalendar()
             let date = Date(timeIntervalSince1970: Double(now))
@@ -388,7 +416,7 @@ public actor SyncUsagePublisher {
         retryAt = nextRetry
         deferredHour = scheduledHour
         maintenanceAt = nextExpiry
-        try await legacyForwarding?.run(now: now)
+        if !state.complete || upgrading { try await legacyForwarding?.run(now: now) }
     }
 
     private func append(_ change: SyncMutation, size: Int, to batch: inout Batch, complete: Bool) async throws {

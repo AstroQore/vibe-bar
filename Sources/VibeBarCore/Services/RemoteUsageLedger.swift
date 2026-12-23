@@ -3,13 +3,14 @@ import SQLite3
 
 public actor RemoteUsageLedger {
     private var database: OpaquePointer?
+    nonisolated let location: URL
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
     public init(url: URL? = nil, readOnly: Bool = false) throws {
         if url == nil, !readOnly {
             try VibeBarLocalStore.ensureBaseDirectory()
         }
-        let location = url ?? VibeBarLocalStore.remoteUsageLedgerURL
+        location = url ?? VibeBarLocalStore.remoteUsageLedgerURL
         let access = readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
         var handle: OpaquePointer?
         guard sqlite3_open_v2(

@@ -8,12 +8,11 @@ extension LegacyUsageForwarding {
     struct Difference: Sendable, Equatable {
         struct Count: Sendable, Equatable {
             var facts: Int64 = 0
-            var tokens: Int64 = 0
+            var tokens: Int128 = 0
 
             mutating func add(_ tokens: Int64) {
                 facts += 1
-                let (sum, overflow) = self.tokens.addingReportingOverflow(tokens)
-                self.tokens = overflow ? .max : sum
+                self.tokens += Int128(tokens)
             }
         }
         var ledger = Count()
@@ -24,7 +23,7 @@ extension LegacyUsageForwarding {
         var forwarded: Int64 = 0
     }
 
-    struct Scan {
+    struct Scan: Sendable {
         var groups: [Hour: [Fact]] = [:]
         var excluded: [Int64: Int64] = [:]
         var newest: Int64?

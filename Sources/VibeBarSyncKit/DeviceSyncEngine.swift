@@ -89,7 +89,12 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     private let disabled: @Sendable () -> Bool
     private let systemEvents: (@Sendable () -> AsyncStream<SyncSystemEvent>)?
     package var context: Context?
-    package var legacyUsageEnabled = false
+    package var legacyUsageDebugScope: (workspace: String, owner: String)?
+    package var legacyUsageEnabled: Bool {
+        guard let scope = legacyUsageDebugScope, let context,
+              context.configuration.origin.url.host == "127.0.0.1" else { return false }
+        return scope.workspace == context.workspace && scope.owner == context.device
+    }
     package var libraryWriterCache: (owner: String, head: Int64?, records: [String: SyncJSON])?
 
     private struct QueuedOperation {

@@ -84,9 +84,11 @@ extension DeviceSyncEngine {
                                                     roster: pin, unavailableOwners: unavailable, omittableInputs: [])
         let devices = try await legacyForwardingDevices(roster)
         let observed = try await store.legacyObservedWithdrawals(workspace: current.workspace, owner: current.device)
+        let accepted = try await store.acceptedUsageSummary(workspace: current.workspace)
+        let states = accepted?.states.compactMap { try? SyncUsageSummary.state($0) } ?? []
         let input = UsageSummaryInput(now: now, pricing: .init(revision: "", digest: ""),
             devices: devices, subjects: index.subjects, handoffs: index.handoffs, validClaims: authority.validClaims,
-            unavailableSummaryOwners: unavailable, observedWithdrawals: observed)
+            reference: .init(states: states), unavailableSummaryOwners: unavailable, observedWithdrawals: observed)
         let selected = SyncUsageSummary.resolve(input)
         return .init(subjects: selected.subjects.selected, chains: selected.subjects.chains,
                      paused: selected.subjects.paused, handoffs: selected.vias.compactMapValues(\.bound))
@@ -98,10 +100,10 @@ extension DeviceSyncEngine {
         try syncRequire(allowLoopback && current.configuration.origin.url.host == "127.0.0.1",
                         "legacy_forwarding_requires_loopback")
         try Self.requireFull(current)
-        legacyUsageEnabled = true
+        legacyUsageDebugScope = (current.workspace, current.device)
         do { try await ensureCurrentCollections() }
         catch {
-            legacyUsageEnabled = false
+            legacyUsageDebugScope = nil
             throw error
         }
     }

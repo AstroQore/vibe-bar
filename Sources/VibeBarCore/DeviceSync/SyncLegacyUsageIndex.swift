@@ -23,7 +23,7 @@ extension SyncStore {
             owner TEXT NOT NULL, record_key BLOB NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(owner, record_key)
         ) WITHOUT ROWID;
         """
-    private static let legacyTrustSchema = """
+    static let legacyTrustSchema = """
         CREATE TABLE IF NOT EXISTS usage_legacy_trusted (
             importer TEXT NOT NULL, subject TEXT NOT NULL, head INTEGER NOT NULL, head_hash TEXT NOT NULL,
             coverage BLOB NOT NULL, facts BLOB NOT NULL, PRIMARY KEY(importer, subject)
