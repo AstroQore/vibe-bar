@@ -750,6 +750,11 @@ public actor RemoteUsageLedger {
         let stuck: Bool
         let facts: [ForwardingFact]
         let dirty: Set<ForwardingHour>
+        let more: Bool
+        let nextDue: Int64?
+        let readHours: Set<Int64>
+        let isCorrection: Bool
+        let end: Int64?
     }
 
     func forwardingRevision() throws -> Int64 {
@@ -764,7 +769,9 @@ public actor RemoteUsageLedger {
 
     /// All reads share one SQLite snapshot, including when another connection
     /// imports a correction while the publisher is looking at these facts.
-    func forwardingSnapshot(workspace: UUID, producer: UUID, through revision: Int64) throws -> ForwardingSnapshot {
+    func forwardingSnapshot(workspace: UUID, producer: UUID, through revision: Int64,
+                            now: Int64? = nil, frontier: Int64? = nil, backfill: Bool = true,
+                            dueFrom: Int64? = nil, limit: Int = 4_000) throws -> ForwardingSnapshot {
         let workspaceID = workspace.uuidString.lowercased()
         let producerID = producer.uuidString.lowercased()
         let identity: [Binding] = [.text(workspaceID), .text(producerID)]
@@ -798,44 +805,103 @@ public actor RemoteUsageLedger {
                 dirty.insert(.init(tool: tool, hour: sqlite3_column_int64(dirtyRows, 1)))
             }
 
+            var more = false
+            var nextDue: Int64?
+            var readHours: Set<Int64> = []
+            var correction = false
+            var end: Int64?
+            var ranges = [Int64.min..<Int64.max]
+            if let now {
+                nextDue = try scalarInt64("""
+                    SELECT MIN(occurred_at) FROM remote_usage_facts
+                    WHERE workspace_id=? AND producer_id=? AND occurred_at>?
+                    """, identity + [.integer(now)])
+                let dirtyHours = Set(dirty.map(\.hour))
+                correction = !dirtyHours.isEmpty && (!backfill || dirtyHours.contains { $0 < (frontier ?? .min) })
+                if correction {
+                    // Both endpoints of a move are read under the same SQLite
+                    // snapshot, including dirty hours that are now empty.
+                    readHours = dirtyHours
+                    let starts = dirtyHours.filter { $0 <= now }.sorted()
+                    ranges = starts.map { $0..<min($0 + 3600, now + 1) }
+                    if let dueFrom, dueFrom <= now { ranges.append(dueFrom..<(now + 1)) }
+                    var merged: [Range<Int64>] = []
+                    for range in ranges.sorted(by: { $0.lowerBound < $1.lowerBound }) {
+                        if let last = merged.last, last.upperBound >= range.lowerBound {
+                            merged[merged.count - 1] = last.lowerBound..<max(last.upperBound, range.upperBound)
+                        } else {
+                            merged.append(range)
+                        }
+                    }
+                    ranges = merged
+                } else {
+                    let start = backfill ? (frontier ?? .min) : (dueFrom ?? .max)
+                    let boundary = try scalarInt64("""
+                        SELECT occurred_at FROM remote_usage_facts
+                        WHERE workspace_id=? AND producer_id=? AND occurred_at>=? AND occurred_at<=?
+                        ORDER BY occurred_at LIMIT 1 OFFSET ?
+                        """, identity + [.integer(start), .integer(now), .integer(Int64(limit))])
+                    if let boundary {
+                        let hour = boundary - ((boundary % 3600 + 3600) % 3600)
+                        let earliest = try scalarInt64("""
+                            SELECT MIN(occurred_at) FROM remote_usage_facts
+                            WHERE workspace_id=? AND producer_id=? AND occurred_at>=? AND occurred_at<=?
+                            """, identity + [.integer(start), .integer(now)]) ?? boundary
+                        end = earliest >= hour ? hour + 3600 : hour
+                        more = try scalarInt64("""
+                            SELECT 1 FROM remote_usage_facts WHERE workspace_id=? AND producer_id=?
+                            AND occurred_at>=? AND occurred_at<=? LIMIT 1
+                            """, identity + [.integer(end ?? .max), .integer(now)]) != nil
+                    }
+                    let upper = min(now + 1, end ?? .max)
+                    ranges = start < upper ? [start..<upper] : []
+                }
+            }
             let rows = try prepare("""
                 SELECT event_key,tool,occurred_at,model,input_tokens,output_tokens,cache_read_tokens,
                        cache_creation_tokens,reasoning_tokens,tool_tokens,total_only_tokens,
                        request_count,service_tier,accounting,parser_version,source_generation
-                FROM remote_usage_facts WHERE workspace_id=? AND producer_id=? ORDER BY occurred_at
+                FROM remote_usage_facts WHERE workspace_id=? AND producer_id=? AND occurred_at>=? AND occurred_at<?
+                ORDER BY occurred_at
                 """)
             defer { sqlite3_finalize(rows) }
-            for (index, value) in identity.enumerated() { bind(value, at: Int32(index + 1), to: rows) }
             var facts: [ForwardingFact] = []
-            while true {
-                let result = sqlite3_step(rows)
-                if result == SQLITE_DONE { break }
-                guard result == SQLITE_ROW, let key = columnText(rows, 0), let tool = columnText(rows, 1) else {
-                    throw RemoteSyncError.invalidPayload
+            for range in ranges {
+                let bindings = identity + [.integer(range.lowerBound), .integer(range.upperBound)]
+                for (index, value) in bindings.enumerated() { bind(value, at: Int32(index + 1), to: rows) }
+                while true {
+                    let result = sqlite3_step(rows)
+                    if result == SQLITE_DONE { break }
+                    guard result == SQLITE_ROW, let key = columnText(rows, 0), let tool = columnText(rows, 1) else {
+                        throw RemoteSyncError.invalidPayload
+                    }
+                    try Task.checkCancellation()
+                    func number(_ index: Int32) -> Int64 { sqlite3_column_int64(rows, index) }
+                    func text(_ index: Int32) -> SyncJSON {
+                        columnText(rows, index).map(SyncJSON.string) ?? .null
+                    }
+                    let total: SyncJSON = sqlite3_column_type(rows, 10) == SQLITE_NULL ? .null : .int(number(10))
+                    let output = tool == "antigravity" && number(5) > 0
+                        ? number(5) : number(5) + number(8) + number(9)
+                    let time = number(2)
+                    readHours.insert(time - ((time % 3600 + 3600) % 3600))
+                    let wire: SyncJSON = .object([
+                        "lid": .string(UsageSummaryInput.legacyID(workspace: workspaceID, producer: producerID, eventKey: key)),
+                        "t": .int(time), "m": text(3), "in": .int(number(4)), "out": .int(number(5)),
+                        "cr": .int(number(6)), "cw": .int(number(7)), "rs": .int(number(8)), "tl": .int(number(9)),
+                        "total": total, "n": .int(number(11)), "tier": text(12), "acct": text(13),
+                        "p": .int(number(14)), "g": .int(number(15)),
+                        "ex": tool == "grok" && total != .null ? .string("context_size") : .null
+                    ])
+                    facts.append(.init(tool: tool, time: time,
+                                       tokens: total.number ?? (number(4) + number(6) + number(7) + output), wire: wire))
                 }
-                try Task.checkCancellation()
-                func number(_ index: Int32) -> Int64 { sqlite3_column_int64(rows, index) }
-                func text(_ index: Int32) -> SyncJSON {
-                    columnText(rows, index).map(SyncJSON.string) ?? .null
-                }
-                let total: SyncJSON = sqlite3_column_type(rows, 10) == SQLITE_NULL ? .null : .int(number(10))
-                let output = tool == "antigravity" && number(5) > 0
-                    ? number(5) : number(5) + number(8) + number(9)
-                let time = number(2)
-                let wire: SyncJSON = .object([
-                    "lid": .string(UsageSummaryInput.legacyID(workspace: workspaceID, producer: producerID, eventKey: key)),
-                    "t": .int(time), "m": text(3), "in": .int(number(4)), "out": .int(number(5)),
-                    "cr": .int(number(6)), "cw": .int(number(7)), "rs": .int(number(8)), "tl": .int(number(9)),
-                    "total": total, "n": .int(number(11)), "tier": text(12), "acct": text(13),
-                    "p": .int(number(14)), "g": .int(number(15)),
-                    "ex": tool == "grok" && total != .null ? .string("context_size") : .null
-                ])
-                facts.append(.init(tool: tool, time: time,
-                                   tokens: total.number ?? (number(4) + number(6) + number(7) + output), wire: wire))
+                sqlite3_reset(rows)
             }
             try execute("COMMIT")
             return .init(revision: currentRevision, firstSequence: first, sequence: sequence,
-                         stuck: states?.values.contains("stuck") == true, facts: facts, dirty: dirty)
+                         stuck: states?.values.contains("stuck") == true, facts: facts, dirty: dirty,
+                         more: more, nextDue: nextDue, readHours: readHours, isCorrection: correction, end: end)
         } catch {
             try? execute("ROLLBACK")
             throw error

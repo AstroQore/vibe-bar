@@ -109,7 +109,7 @@ public actor SyncUsagePublisher {
     func debugConfigureLegacyForwarding(ledger: RemoteUsageLedger, partBudget: Int = partBudget,
                                         batchBudget: Int = batchBudget) async throws {
         guard !running else { throw SyncProtocolError("usage_publisher_busy") }
-        let reader = try RemoteUsageLedger(url: ledger.location, readOnly: true)
+        let reader = LegacyUsageForwarding.Reader(url: ledger.location)
         try await engine.debugEnableLegacyUsage()
         legacyForwarding = .init(ledger: ledger, reader: reader, engine: engine,
                                  partBudget: partBudget, batchBudget: batchBudget)

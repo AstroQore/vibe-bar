@@ -126,6 +126,15 @@ extension LegacyUsageForwarding {
                          imported: Int64?, frontier: Int64?, facts: [Fact], excluded: Int64,
                          gaps: [Gap], pending: [UsageSummaryInput.HourRange] = [], now: Int64) -> SyncJSON? {
         let times = facts.map(\.t)
+        return coverage(via: via, subject: subject, state: state, first: first, snapshot: snapshot, imported: imported,
+            frontier: frontier, evidence: .init(count: Int64(facts.count), first: times.min(), last: times.max(),
+                                                 digest: UsageSummaryInput.factsDigest(facts)),
+            excluded: excluded, gaps: gaps, pending: pending, now: now)
+    }
+
+    static func coverage(via: String, subject: String, state: String, first: Int64?, snapshot: Int64?,
+                         imported: Int64?, frontier: Int64?, evidence: Evidence, excluded: Int64,
+                         gaps: [Gap], pending: [UsageSummaryInput.HourRange] = [], now: Int64) -> SyncJSON? {
         let wire: SyncJSON = .object([
             "schema": .int(1), "kind": .string("usage_legacy_coverage"), "id": .string("v1cov/\(via)"),
             "subject": .string(subject), "via": .string(via), "state": .string(state),
@@ -133,8 +142,8 @@ extension LegacyUsageForwarding {
             "snapshot_sequence": snapshot.map(SyncJSON.int) ?? .null,
             "imported_through": imported.map(SyncJSON.int) ?? .null,
             "forwarded_through": frontier.map { .string(hourText($0)) } ?? .null,
-            "first_t": times.min().map(SyncJSON.int) ?? .null, "last_t": times.max().map(SyncJSON.int) ?? .null,
-            "fact_count": .int(Int64(facts.count)), "facts_digest": .string(UsageSummaryInput.factsDigest(facts)),
+            "first_t": evidence.first.map(SyncJSON.int) ?? .null, "last_t": evidence.last.map(SyncJSON.int) ?? .null,
+            "fact_count": .int(evidence.count), "facts_digest": .string(evidence.digest),
             "excluded": .object(["out_of_bounds": .int(excluded)]),
             "pending": .array(pending.map { .object(["from": .int($0.from), "to": .int($0.to)]) }),
             "gaps": .array(gaps.map {
