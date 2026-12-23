@@ -61,7 +61,83 @@ private actor InMemoryDeviceSyncRelay {
     private(set) var immediateRequests = 0
     private var heldImmediate: AsyncStream<Void>?
 
-    init(now: @escaping @Sendable () -> Int64) { self.now = now }
+    private let pageSize: Int?
+    private var sealedJoin: SyncJSON?
+    private var sealedAccept: SyncJSON?
+    private var admittedDevice: String?
+    private var joiningTokenHash: String?
+    private var latestRoster: SyncRoster?
+    private var failingCursor: Int?
+    private var drainFromCursor: Int?
+    private(set) var joinCursors: [Int] = []
+    private(set) var deliveredPositions: [Int] = []
+    private(set) var acceptRequests = 0
+
+    var endCursor: Int { feed.count }
+    private(set) var admissionCursor: Int?
+
+    init(now: @escaping @Sendable () -> Int64, pageSize: Int? = nil) {
+        self.now = now
+        self.pageSize = pageSize
+    }
+
+    func interruptJoin(at cursor: Int) { failingCursor = cursor }
+    func drainJoiningFeed(from cursor: Int) { drainFromCursor = cursor }
+
+    private func append(_ kind: SyncFeedPage.Kind, _ object: SyncJSON) {
+        feed.append(.object(["type": .string(kind.rawValue), "sequence": .int(Int64(feed.count + 1)),
+                             "ordinal": .int(0), "object": object]))
+    }
+
+    private func publish(_ body: SyncJSON, admission: Bool = false) throws -> [SyncJSONKey: SyncJSON] {
+        let roster = try SyncRoster(XCTUnwrap(body["roster"]))
+        if pageSize != nil {
+            latestRoster = roster
+            append(.roster, roster.wire)
+            if admission { admissionCursor = endCursor }
+            for packet in body["key_packets"]?.items ?? [] { append(.keyPacket, packet) }
+        }
+        return ["version": .int(roster.version), "hash": .string(roster.hash)]
+    }
+
+    private func page(from start: Int, request: URLRequest) throws -> SyncRelayClient.Response {
+        let bearer = request.value(forHTTPHeaderField: "Authorization")?.dropFirst("Bearer ".count)
+        let tokenHash = try bearer.map { try SyncCrypto.tokenHash(SyncCrypto.binary(.string(String($0)), 32)) }
+        let joining = tokenHash != nil && tokenHash == joiningTokenHash
+        let device = joining ? admittedDevice : latestRoster?.devices.values.first { $0.kind == .full && $0.id != admittedDevice }?.id
+        if joining {
+            joinCursors.append(start)
+            sealedAccept = nil
+            if failingCursor == start {
+                failingCursor = nil
+                return .init(status: 503, body: Data())
+            }
+        }
+        let end = joining && start == drainFromCursor ? feed.count : min(start + (pageSize ?? feed.count), feed.count)
+        var changes: [SyncJSON] = []
+        for index in start..<end {
+            let change = feed[index]
+            guard pageSize != nil else {
+                changes.append(change)
+                continue
+            }
+            let object = change["object"]
+            switch change["type"]?.text {
+            case "key_packet":
+                guard object?["recipient"]?.text == device else { continue }
+            case "head", "record":
+                if joining {
+                    guard let device, let name = object?["collection"]?.text,
+                          latestRoster?.devices[device]?.reads(name) == true else { continue }
+                }
+            default: break
+            }
+            changes.append(change)
+            if joining { deliveredPositions.append(index) }
+        }
+        return try reply(.object(["changes": .array(changes), "drained": .bool(end == feed.count),
+                                  "next_after": .string(String(end))]))
+    }
 
     func respond(status: Int, retryAfter: String? = nil) {
         self.status = status
@@ -74,8 +150,23 @@ private actor InMemoryDeviceSyncRelay {
         switch request.url?.lastPathComponent {
         case "roster":
             let body = try SyncJSON.parse(XCTUnwrap(request.httpBody))
-            let roster = try SyncRoster(XCTUnwrap(body["roster"]))
-            return try reply(.object(["version": .int(roster.version), "hash": .string(roster.hash)]))
+            return try reply(.object(publish(body)))
+        case "approvals":
+            let body = try SyncJSON.parse(XCTUnwrap(request.httpBody))
+            sealedAccept = try XCTUnwrap(body["accept"])
+            admittedDevice = try XCTUnwrap(body["device"]?.text)
+            joiningTokenHash = try XCTUnwrap(body["token"]?.text)
+            var receipt = try publish(body, admission: true)
+            receipt["device"] = body["device"]
+            return try reply(.object(receipt))
+        case "join" where pageSize != nil && request.httpMethod == "PUT":
+            sealedJoin = try SyncJSON.parse(XCTUnwrap(request.httpBody))
+            return try .init(status: 201, body: SyncJSON.object(["accepted": .bool(true)]).encoded())
+        case "join" where pageSize != nil:
+            return try reply(XCTUnwrap(sealedJoin))
+        case "accept" where pageSize != nil:
+            acceptRequests += 1
+            return try reply(XCTUnwrap(sealedAccept))
         case "commits":
             let body = try SyncJSON.parse(XCTUnwrap(request.httpBody))
             let head = try SyncHead(XCTUnwrap(body["head"]))
@@ -100,8 +191,7 @@ private actor InMemoryDeviceSyncRelay {
             } else {
                 immediateRequests += 1
             }
-            let snapshot = try reply(.object(["changes": .array(Array(feed.dropFirst(start))), "drained": .bool(true),
-                                              "next_after": .string(String(feed.count))]))
+            let snapshot = try page(from: start, request: request)
             if wait == "0", let gate = heldImmediate {
                 heldImmediate = nil
                 for await _ in gate { break }
@@ -152,12 +242,12 @@ final class DeviceSyncLifecycleTests: XCTestCase {
                                 timing: time.timing, systemEvents: signal)
     }
 
-    private func bootstrap(_ engine: DeviceSyncEngine) async throws -> String {
+    private func bootstrap(_ engine: DeviceSyncEngine, collections: Set<String> = ["device", "usage"]) async throws -> String {
         let draft = try await engine.prepareBootstrap()
         let id = UUID().uuidString.lowercased()
         let credential = SyncFirstDeviceCredential(workspace: UUID().uuidString.lowercased(), device: id, token: Data(count: 32))
         try await engine.bootstrap(draft, credential: credential, origin: SyncRelayOrigin("https://relay.example.invalid"),
-                                   recoverySaved: true)
+                                   recoverySaved: true, collections: collections)
         return id
     }
 
@@ -478,5 +568,231 @@ final class DeviceSyncLifecycleTests: XCTestCase {
         XCTAssertEqual(liveState, .unknown)
         XCTAssertGreaterThan(requests, 0)
         await injected.stop()
+    }
+}
+
+extension DeviceSyncLifecycleTests {
+    private struct JoinFixture {
+        let owner: DeviceSyncEngine
+        let ownerID: String
+        let joiner: DeviceSyncEngine
+        let joinerID: String
+        let joinerHome: URL
+        let vault: DeviceSyncTestVault
+        let relay: InMemoryDeviceSyncRelay
+        let time: ManualDeviceSyncTime
+    }
+
+    private func approvedJoin(grants: [String: SyncGrant]? = nil) async throws -> JoinFixture {
+        let root = try root()
+        let time = ManualDeviceSyncTime()
+        let relay = InMemoryDeviceSyncRelay(now: { time.wall }, pageSize: 1)
+        let owner = engine(root.appendingPathComponent("owner"), vault: DeviceSyncTestVault(), relay: relay, time: time)
+        let ownerID = try await bootstrap(owner, collections: ["device", "quota"])
+        try await owner.sendHeartbeat(heartbeat(at: time.wall, sleep: false))
+        try await owner.submit(collection: "quota", changes: [
+            .init(identifier: "synthetic", payload: .object(["schema": .int(1), "kind": .string("quota_snapshot")]))
+        ])
+        let code = try await owner.announcePairing()
+        let joinerHome = root.appendingPathComponent("joiner")
+        let vault = DeviceSyncTestVault()
+        let joiner = engine(joinerHome, vault: vault, relay: relay, time: time)
+        let check = try await joiner.join(code: code, name: "Joining device", kind: grants == nil ? .full : .source)
+        let joinerID = try await owner.approvePairing(code: code, matchingCheck: check, sourceGrants: grants)
+        return JoinFixture(owner: owner, ownerID: ownerID, joiner: joiner, joinerID: joinerID,
+                           joinerHome: joinerHome, vault: vault, relay: relay, time: time)
+    }
+
+    private func interrupt(_ fixture: JoinFixture, at cursor: Int) async throws {
+        await fixture.relay.interruptJoin(at: cursor)
+        do {
+            try await fixture.joiner.completeJoin()
+            XCTFail("Expected the feed to fail at cursor \(cursor)")
+        } catch {
+            XCTAssertEqual(error as? SyncRelayError, .unavailable)
+        }
+        let storedCursor = try await fixture.joiner.store.cursor()
+        XCTAssertEqual(storedCursor, String(cursor))
+        fixture.time.advance(.seconds(301))
+    }
+
+    private func assertVisible(_ fixture: JoinFixture, on engine: DeviceSyncEngine,
+                               file: StaticString = #filePath, line: UInt = #line) async throws {
+        let member = await engine.membership()
+        XCTAssertEqual(member?.device, fixture.joinerID, file: file, line: line)
+        for name in ["device", "quota"] {
+            let records = try await engine.visibleRecords(owner: fixture.ownerID, collection: name)
+            XCTAssertEqual(records.count, 1, name, file: file, line: line)
+        }
+    }
+
+    private func assertSinglePass(_ fixture: JoinFixture, retryAt: Int? = nil,
+                                  file: StaticString = #filePath, line: UInt = #line) async {
+        let end = await fixture.relay.endCursor
+        var expected = Array(0...end)
+        if let retryAt { expected.insert(retryAt, at: retryAt) }
+        let cursors = await fixture.relay.joinCursors
+        let delivered = await fixture.relay.deliveredPositions
+        let accepts = await fixture.relay.acceptRequests
+        XCTAssertEqual(cursors, expected, file: file, line: line)
+        XCTAssertEqual(delivered.count, Set(delivered).count, file: file, line: line)
+        XCTAssertEqual(accepts, 1, file: file, line: line)
+    }
+
+    func testJoinDownloadsHistoryOnce() async throws {
+        let fixture = try await approvedJoin()
+        try await fixture.joiner.completeJoin()
+        try await assertVisible(fixture, on: fixture.joiner)
+        await assertSinglePass(fixture)
+    }
+
+    func testJoinResumesWithinSameEngineAfterPartialRoster() async throws {
+        let fixture = try await approvedJoin()
+        try await interrupt(fixture, at: 2)
+        let member = await fixture.joiner.membership()
+        XCTAssertNil(member)
+        try await fixture.joiner.completeJoin()
+        try await assertVisible(fixture, on: fixture.joiner)
+        await assertSinglePass(fixture, retryAt: 2)
+    }
+
+    func testJoinResumesWithinSameEngineAfterEntireRoster() async throws {
+        let fixture = try await approvedJoin()
+        let admission = await fixture.relay.admissionCursor
+        let cursor = try XCTUnwrap(admission)
+        try await interrupt(fixture, at: cursor)
+        let accept = try await fixture.joiner.store.metadata("accept")
+        XCTAssertEqual(accept?["roster"]?.number, 2)
+        let genesis = try await fixture.joiner.store.metadata("configuration")?["genesis"]?.text
+        let pin = try await fixture.joiner.store.pin(genesis: XCTUnwrap(genesis))
+        XCTAssertEqual(pin.latest?.version, 2)
+        let staged = try await fixture.joiner.visibleRecords(owner: fixture.ownerID, collection: "quota")
+        XCTAssertTrue(staged.isEmpty)
+        try await fixture.joiner.completeJoin()
+        try await assertVisible(fixture, on: fixture.joiner)
+        await assertSinglePass(fixture, retryAt: cursor)
+    }
+
+    func testJoinRestartsFromDiskAndAutomaticallyNotifiesForStagedHistory() async throws {
+        let fixture = try await approvedJoin()
+        let admission = await fixture.relay.admissionCursor
+        let cursor = try XCTUnwrap(admission)
+        try await interrupt(fixture, at: cursor)
+        await fixture.joiner.stop()
+        let restarted = engine(fixture.joinerHome, vault: fixture.vault, relay: fixture.relay, time: fixture.time)
+        let notified = await watchJoinCollections(on: restarted)
+        _ = try await restarted.start(automaticPull: false)
+        try await assertVisible(fixture, on: restarted)
+        await fulfillment(of: notified, timeout: 2)
+        await assertSinglePass(fixture, retryAt: cursor)
+    }
+
+    func testJoinRejectsDeviceRevokedAfterAdmissionPage() async throws {
+        let fixture = try await approvedJoin()
+        let admission = await fixture.relay.admissionCursor
+        try await interrupt(fixture, at: XCTUnwrap(admission))
+        try await fixture.owner.revoke(device: fixture.joinerID)
+        // This transport lets an in-flight reader see the revocation roster,
+        // exercising the client's verification even when the token was accepted.
+        do {
+            try await fixture.joiner.completeJoin()
+            XCTFail("A revoked device installed membership")
+        } catch {
+            XCTAssertEqual((error as? SyncProtocolError)?.code, "wrong_device")
+        }
+        let member = await fixture.joiner.membership()
+        let staged = try await fixture.joiner.visibleRecords(owner: fixture.ownerID, collection: "quota")
+        XCTAssertNil(member)
+        XCTAssertTrue(staged.isEmpty)
+    }
+
+    func testJoinDrainsAgainWhenNewReadGrantRewindsCursor() async throws {
+        let fixture = try await approvedJoin(grants: ["device": .readWrite])
+        let end = await fixture.relay.endCursor
+        // Earlier pages excluded quota. Serve the grant roster and key packet
+        // on a drained page so the join must honor the store's rewind.
+        try await interrupt(fixture, at: end - 1)
+        let current = try await fixture.owner.member()
+        let previous = try XCTUnwrap(current.pin?.latest)
+        let devices = try XCTUnwrap(previous.wire["devices"]?.items).map { entry in
+            entry["id"]?.text == fixture.joinerID
+                ? entry.setting("grants", .object(["device": .string("rw"), "quota": .string("r")]))
+                : entry
+        }
+        let roster = try SyncRoster.signed(
+            DeviceSyncEngine.successor(previous, signer: current.device).setting("devices", .array(devices)),
+            by: current.identity.signing)
+        let publication = try DeviceSyncEngine.publication(roster, previous: previous, keys: current.identity.keys)
+        try await fixture.owner.publishRoster(publication, expected: roster, current: current)
+        await fixture.relay.drainJoiningFeed(from: end)
+        await fixture.relay.interruptJoin(at: 0)
+        do {
+            try await fixture.joiner.completeJoin()
+            XCTFail("Expected the permission rewind to hit the simulated outage")
+        } catch {
+            XCTAssertEqual(error as? SyncRelayError, .unavailable)
+        }
+        let member = await fixture.joiner.membership()
+        let cursor = try await fixture.joiner.store.cursor()
+        XCTAssertNil(member)
+        XCTAssertEqual(cursor, "0")
+        fixture.time.advance(.seconds(301))
+        try await fixture.joiner.completeJoin()
+        try await assertVisible(fixture, on: fixture.joiner)
+    }
+
+    private func watchJoinCollections(on engine: DeviceSyncEngine) async -> [XCTestExpectation] {
+        var notifications: [XCTestExpectation] = []
+        for name in ["device", "quota"] {
+            let notification = expectation(description: "\(name) observer")
+            let stream = await engine.collectionChanges(in: [name])
+            let task = Task {
+                var iterator = stream.makeAsyncIterator()
+                if await iterator.next() != nil { notification.fulfill() }
+            }
+            addTeardownBlock { task.cancel() }
+            notifications.append(notification)
+        }
+        return notifications
+    }
+
+    func testJoinNotifiesEachCollectionOnceAfterSuccessfulDrain() async throws {
+        let fixture = try await approvedJoin()
+        let notified = await watchJoinCollections(on: fixture.joiner)
+        try await fixture.joiner.completeJoin()
+        await fulfillment(of: notified, timeout: 2)
+        try await assertVisible(fixture, on: fixture.joiner)
+        for name in ["device", "quota"] {
+            let revision = await fixture.joiner.collectionRevision(name)
+            XCTAssertEqual(revision, 1)
+        }
+    }
+
+    func testJoinRetriesAfterInstallWhenFinalDrainFails() async throws {
+        let fixture = try await approvedJoin()
+        let end = await fixture.relay.endCursor
+        try await interrupt(fixture, at: end)
+        let member = await fixture.joiner.membership()
+        let accept = try await fixture.joiner.store.metadata("accept")
+        let revision = await fixture.joiner.collectionRevision("quota")
+        XCTAssertEqual(member?.device, fixture.joinerID)
+        XCTAssertNil(accept)
+        XCTAssertEqual(revision, 0)
+        try await fixture.joiner.completeJoin()
+        try await assertVisible(fixture, on: fixture.joiner)
+        await assertSinglePass(fixture, retryAt: end)
+    }
+
+    func testInstalledJoinRestartsAndDeliversPendingNotifications() async throws {
+        let fixture = try await approvedJoin()
+        let end = await fixture.relay.endCursor
+        try await interrupt(fixture, at: end)
+        await fixture.joiner.stop()
+        let restarted = engine(fixture.joinerHome, vault: fixture.vault, relay: fixture.relay, time: fixture.time)
+        let notified = await watchJoinCollections(on: restarted)
+        try await restarted.completeJoin()
+        try await assertVisible(fixture, on: restarted)
+        await fulfillment(of: notified, timeout: 2)
+        await assertSinglePass(fixture, retryAt: end)
     }
 }

@@ -27,6 +27,14 @@ Every later device — a Mac, an iPhone, a Linux probe — joins with a pairing
 code from a Mac that is already in the group, on either path. No account is
 involved in joining, and syncing never uses the sign-in.
 
+After approval, the joining device saves each page of history with its
+cursor. An interrupted join resumes from the last committed page, including
+after the app restarts. The device verifies the admission and current
+rosters before installing membership, then drains the feed to make the
+authorized history visible. If the roster adds a read grant during the
+download, the device revisits earlier pages for history it could not yet
+read.
+
 ## What happens
 
 1. **Recovery key.** The sheet first makes this Mac's two key pairs and the

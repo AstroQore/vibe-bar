@@ -716,11 +716,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             throw error
         }
         context = current
-        for change in page.changes where change.kind == .head {
-            if let name = change.object["collection"]?.text, SyncRecord.known(name) {
-                pendingCollectionChanges.insert(name)
-            }
-        }
+        noteCollectionChanges(page.changedCollections)
         let latest = current.pin!.latest!
         if page.changes.contains(where: { $0.kind == .keyPacket || $0.kind == .roster }) {
             try await importPackets(&current, latest: latest)
@@ -740,18 +736,34 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                     pin: current.pin!, floors: current.floors, receivedAt: timing.wallSeconds(), decode: { [identity = current.identity] in try identity.decrypt($0) })
                 pendingCollectionChanges.formUnion(try await store.rereadUnreadable(
                     local: current.device, decode: { [identity = current.identity] in try identity.decrypt($0) }))
-                for name in pendingCollectionChanges { collectionRevisions[name, default: 0] &+= 1 }
-                for observer in collectionObservers.values where !observer.names.isDisjoint(with: pendingCollectionChanges) {
-                    observer.continuation.yield(())
+                let joinChanges = try await store.metadata(Self.joinDrainCollections)
+                if let names = joinChanges?.items {
+                    noteCollectionChanges(names.compactMap(\.text))
                 }
-                pendingCollectionChanges.removeAll(keepingCapacity: true)
+                flushCollectionChanges()
                 // A durable page can finish applying as the Mac sleeps or
                 // the route changes. It cannot begin the new connection's
                 // presence baseline.
-                return try await refreshStates(current, revision: revision)
+                let refreshed = try await refreshStates(current, revision: revision)
+                if refreshed, joinChanges != nil {
+                    try await store.setMetadata(Self.joinDrainCollections, nil)
+                }
+                return refreshed
             }
         }
         return drained
+    }
+
+    package func noteCollectionChanges(_ names: some Sequence<String>) {
+        pendingCollectionChanges.formUnion(names.filter(SyncRecord.known))
+    }
+
+    private func flushCollectionChanges() {
+        for name in pendingCollectionChanges { collectionRevisions[name, default: 0] &+= 1 }
+        for observer in collectionObservers.values where !observer.names.isDisjoint(with: pendingCollectionChanges) {
+            observer.continuation.yield(())
+        }
+        pendingCollectionChanges.removeAll(keepingCapacity: true)
     }
 
     private func importPackets(_ current: inout Context, latest: SyncRoster, onlyIfMissing: Bool = false) async throws {
