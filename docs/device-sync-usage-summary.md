@@ -2794,6 +2794,24 @@ normative until folded into its section.
      importer with no local usage and an unready scan still forwards eligible
      facts when sync and sharing are on.
 
+9. **`legacy_via` on a legacy subject's state (§ 4.11).** Optional lower-case
+   UUID, on legacy subjects only, part of the state hash when present. A
+   paused state keeps the producer it knew even with no writers left, so a
+   writer whose marker has moved to another producer is classified by the new
+   marker (§ 9.2) and leaves the paused subject. A state without the field is
+   backfilled only when the readable revision, the handoff records it names
+   and the coverage all name one producer; a present but malformed field
+   isolates the record.
+10. **Reading before registering (§ 11).** Adding a collection to the roster
+   gives known devices a new read grant, and the store answers a new grant by
+   rewinding its feed cursor to 0, so every Mac and iPhone pulls the group's
+   whole feed again. Support for reading `usage-summary` therefore ships in a
+   release before the one that registers it, and the cost of that full pull
+   on a real group is measured before the gate opens.
+11. **Breakdowns come after the first version.** Per-model, per-project and
+   similar breakdowns for the iPhone are produced by the same projection in a
+   later stage and do not block V1.
+
 ### 13.2 Still open
 
 1. **Revoked inputs past the cap.** Whether to compress revoked devices'
