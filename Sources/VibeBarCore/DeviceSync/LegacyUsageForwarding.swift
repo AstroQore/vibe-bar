@@ -354,7 +354,7 @@ struct LegacyUsageForwarding: Sendable {
 
     private func pause(_ intent: SyncJSON, writer: Writer, now: Int64) async throws {
         guard let via = intent["via"]?.text, let intended = intent["coverage"],
-              let subject = intended["subject"]?.text, let from = intent["from"]?.number else {
+              let subject = intended["subject"]?.text, let attemptedFrom = intent["from"]?.number else {
             throw SyncProtocolError("legacy_journal")
         }
         let prior = intent["previous"]
@@ -379,7 +379,7 @@ struct LegacyUsageForwarding: Sendable {
             writer = try await engine.legacyForwardingWriter(now: now)
         }
         let actual = parts.values.flatMap(\.facts)
-        let from = min(from, damaged.min() ?? from)
+        let from = min(attemptedFrom, damaged.min() ?? attemptedFrom)
         let frontier = prior?["frontier"]?.number
         let phase = prior?["state"]?.text
         let state = phase == nil || phase == "backfilling" ? "backfilling" : "catching_up"
