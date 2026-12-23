@@ -502,7 +502,8 @@ public actor DeviceSyncTranscriptService {
     /// carrying the base instructions: hundreds of kilobytes, sometimes
     /// megabytes. At 64 KiB nearly every current rollout was deferred, which
     /// the caller reads as no log, so the phone was told `not_found`. The
-    /// reader stops at the tenth line, so the budget is a ceiling, not a cost.
+    /// reader stops at the tenth line, or at the fortieth when the header
+    /// holds no prompt, so the budget is a ceiling on both reads together.
     static let codexIdentityHeadByteLimit = 4 << 20
 
     static func localBody(_ summary: SessionSummary, homeDirectory: String) async throws -> TranscriptWindow? {
