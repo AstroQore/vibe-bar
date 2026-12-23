@@ -2808,6 +2808,14 @@ normative until folded into its section.
    whole feed again. Support for reading `usage-summary` therefore ships in a
    release before the one that registers it, and the cost of that full pull
    on a real group is measured before the gate opens.
+11. **Breakdowns come after the first version (AQ, 2026-12-24).** The
+   iPhone's analysis breakdowns (model, project folder, session, hour and
+   weekday, token composition, cache hits, service tier, requests and
+   failures) are produced by the same deduplicated projection and published
+   with the same generation as the totals, in a stage after stage 5. They do
+   not block V1; until they exist a viewer keeps computing them from the
+   usage detail it holds.
+
 ### 13.2 Still open
 
 1. **Revoked inputs past the cap.** Whether to compress revoked devices'
