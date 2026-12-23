@@ -424,9 +424,12 @@ struct LegacyUsageForwarding: Sendable {
         let frontier = prior?["frontier"]?.number
         let phase = prior?["state"]?.text
         let state = phase == nil || phase == "backfilling" ? "backfilling" : "catching_up"
-        let pending: [UsageSummaryInput.HourRange] = frontier.flatMap {
-            from < $0 ? .init(from: from, to: $0) : nil
-        }.map { [$0] } ?? []
+        let pending: [UsageSummaryInput.HourRange]
+        if let frontier, from < frontier {
+            pending = [UsageSummaryInput.HourRange(from: from, to: frontier)]
+        } else {
+            pending = []
+        }
         let imported = prior?["imported"]?.number
         let knownGaps = (prior?["gaps"]?.items ?? []).compactMap { value -> Gap? in
             guard let reason = value["reason"]?.text else { return nil }
