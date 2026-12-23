@@ -498,7 +498,8 @@ private final class Pass {
                     state.rejected = cleared.union(standing.filter { $0.value.rejects }.keys)
                     state.applied = survivors.map(\.digest).sorted(by: before)
                 } else {
-                    state.rejected = cleared
+                    noteRejects(all)
+                    state.rejected = cleared.union(all.filter { $0.value.rejects }.keys)
                     state.legacyBound = live.filter { $0.binding == "bind" }.map(\.hour).min()
                 }
             }

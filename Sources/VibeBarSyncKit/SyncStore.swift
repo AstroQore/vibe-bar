@@ -339,10 +339,13 @@ public actor SyncStore {
                             continue
                         }
                         guard let payload else { continue }
+                        // Session keeps its existing visible-led repair:
+                        // update its corresponding staged copy as well.
+                        let otherPhase = collection == SyncCollection.session ? Value.int(Phase.staged.rawValue) : row[5]
                         try db.run("""
                             UPDATE records SET payload=?
-                            WHERE phase=? AND collection=? AND owner=? AND bucket=? AND key=? AND head=? AND payload IS NULL
-                            """, [.bytes(payload), row[5], .text(collection), row[0], row[1], row[2], row[3]])
+                            WHERE phase IN (?,?) AND collection=? AND owner=? AND bucket=? AND key=? AND head=? AND payload IS NULL
+                            """, [.bytes(payload), row[5], otherPhase, .text(collection), row[0], row[1], row[2], row[3]])
                         if row[5].int == Phase.visible.rawValue { owners.insert(owner) }
                     }
                     for owner in owners {

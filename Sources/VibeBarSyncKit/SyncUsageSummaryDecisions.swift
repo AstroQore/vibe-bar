@@ -292,6 +292,14 @@ private final class UsageSummaryDecisions {
                     }
                 } else {
                     state.bound = tips.filter { $0.binding == "bind" }.map(\.hour).min()
+                    // § 9.3(c): an unambiguous reject still stands when
+                    // other writers have an unresolved bind conflict.
+                    for (writer, choices) in byWriter {
+                        guard let reject = choices.first, reject.binding == "reject",
+                              choices.allSatisfy({ $0.binding == "reject" && $0.hour == reject.hour }) else { continue }
+                        state.rejected.insert(writer)
+                        state.rejectHours[writer] = reject.hour
+                    }
                 }
                 diagnostics.append("handoff_conflict via=\(via)")
             }
@@ -426,14 +434,12 @@ private final class UsageSummaryDecisions {
                 continue
             }
             plan.via = via
-            guard sharedByVia[via] != nil else {
-                plan.link = "own"
-                plan.lower = marker.hour
-                continue
-            }
             let state = vias[via] ?? ViaState()
             if state.rejected.contains(id) {
                 reject(state)
+            } else if sharedByVia[via] == nil {
+                plan.link = "own"
+                plan.lower = marker.hour
             } else if lost[id] == via {
                 // L1: the lost decision still holds a writer whose marker
                 // names its `via`, ahead of the table's general rows.

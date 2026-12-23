@@ -242,7 +242,7 @@ extension SyncUsageSummary {
         case accepted, wrongAuthority, resultMismatch, watermark, checkpointFloor, unsupportedVersion
     }
 
-    /// A8 and the reader's A7 watermark. Pass a nil watermark to verify an
+    /// A8 and the reader's A7 watermark. Pass an empty watermark to verify an
     /// otherwise valid predecessor before taking over.
     public static func acceptance(_ manifest: Manifest, owner: String, authority: Authority,
                                   days: [SyncJSON], states: [SyncJSON], previousInputs: [InputHead] = [],

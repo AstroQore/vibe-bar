@@ -69,12 +69,12 @@ extension SyncViewer {
         }, scan: {
             try await self.scanUsageSummary(pin: pin, previous: previous)
         })
-        guard let scan, !(await engine.isDisabled()),
-              let latest = await engine.context, latest.workspace == workspace,
-              latest.pin?.latest?.hash == pin.latest?.hash else { return nil }
+        guard !(await engine.isDisabled()), let latest = await engine.context,
+              latest.workspace == workspace else { return nil }
         // A result from the last permitted rescan is displayable only as
         // pending. Advancing the watermark requires a stable scan.
-        guard try await store.usageSummaryReadMark() == scan.mark else {
+        guard let scan, latest.pin?.latest?.hash == pin.latest?.hash,
+              try await store.usageSummaryReadMark() == scan.mark else {
             let accepted = try await store.acceptedUsageSummary(workspace: workspace)
             return .init(status: accepted == nil ? .waiting : .updating, accepted: accepted,
                          authority: nil, subjects: nil, droppedOwners: [], handoffs: [:])
