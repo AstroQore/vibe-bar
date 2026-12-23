@@ -162,6 +162,7 @@ MIGRATED = [
     "Sources/VibeBarApp/Views/DeviceSyncDeviceCards.swift",
     "Sources/VibeBarCore/DeviceSync/DeviceSyncDisplay.swift",
     "Sources/VibeBarCore/DeviceSync/DeviceSyncSurfaces.swift",
+    "Sources/VibeBarCore/DeviceSync/OfficialRelay/DeviceSyncOfficialPresentation.swift",
     "Sources/VibeBarApp/Views/DeviceSyncStatusViews.swift",
     "Sources/VibeBarApp/Views/Workbench/DeviceSyncLibraryViews.swift",
     "Sources/VibeBarApp/Views/Workbench/RemoteSessionPane.swift",

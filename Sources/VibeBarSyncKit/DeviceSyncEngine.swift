@@ -7,6 +7,9 @@ public enum SyncDeviceState: String, Sendable, Equatable {
     case identityInUse = "identity_in_use"
     case relayUnreachable = "relay_unreachable"
     case rejected
+    /// The Relay's operator paused the workspace. Nothing is lost: polling
+    /// backs off and resumes on its own when the workspace is resumed.
+    case suspended = "workspace_suspended"
 }
 
 public struct SyncDeviceSnapshot: Sendable, Equatable {
@@ -257,6 +260,13 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 if !wasRejected {
                     try? await store.setMetadata("rejected_until", .int(timing.wallSeconds() + 601))
                 }
+            } else if error == .workspaceSuspended {
+                // Not a revocation: keep the context, keys, outbox and the
+                // running loop, and ask again after a growing delay.
+                retry.deferFailure(at: timing.now(), jitter: timing.jitter(), error: error)
+                disconnect()
+                invalidatePoll()
+                publish(.suspended)
             } else if error == .unavailable || error.rateLimitDelay != nil {
                 retry.deferFailure(at: timing.now(), jitter: timing.jitter(), error: error)
                 disconnect()
@@ -266,6 +276,10 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         default: break
         }
     }
+
+    /// A wait the relay imposed that has not passed yet: a suspension, a
+    /// rate limit or a rejection.
+    package func relayRestriction() -> SyncRelayError? { retry.restriction(at: timing.now()) }
 
     package func restore() async throws -> Context? {
         if let context { return context }
@@ -378,14 +392,16 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 // Restore already-verified device and usage scope even when
                 // the first network request of this launch cannot connect.
                 if snapshot.details.isEmpty, let current = context, current.configuration.phase == .member,
-                   let relay = error as? SyncRelayError, relay == .unavailable || relay.rateLimitDelay != nil {
+                   let relay = error as? SyncRelayError,
+                   relay == .unavailable || relay == .workspaceSuspended || relay.rateLimitDelay != nil {
                     _ = try? await refreshStates(current, revision: pollRevision)
                 }
                 await report(error)
                 if (error as? SyncProtocolError)?.code == "keys_unavailable" {
                     if automaticPull { startPolling() }
                 } else if let relay = error as? SyncRelayError,
-                          relay == .unauthorized || relay == .unavailable || relay.rateLimitDelay != nil {
+                          relay == .unauthorized || relay == .unavailable || relay == .workspaceSuspended
+                            || relay.rateLimitDelay != nil {
                     // The running loop owns the retry.
                 } else if let relay = error as? SyncRelayError, [.notFound, .joinMissing].contains(relay),
                           context?.configuration.phase == .joining {
@@ -543,7 +559,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             if previous == true, !available {
                 disconnect()
                 invalidatePoll()
-                if snapshot.local != .rejected && snapshot.local != .keysUnavailable && snapshot.local != .conflict {
+                if ![.rejected, .keysUnavailable, .conflict, .suspended].contains(snapshot.local) {
                     publish(.relayUnreachable)
                 }
             } else if previous == false, available {
@@ -837,7 +853,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             details.append(SyncDeviceInfo(id: owner.id, name: payload?["name"]?.text, platform: payload?["platform"]?.text,
                 version: payload?["app_version"]?.text, at: payload?["at"]?.number, sources: sources,
                 isLocal: owner.id == current.device, state: state,
-                timeZone: payload?["time_zone"]?.text, usageHead: usageHead))
+                timeZone: payload?["time_zone"]?.text, usageHead: usageHead, role: owner.role))
         }
         guard revision == pollRevision, !sleeping else { return false }
         if observing {

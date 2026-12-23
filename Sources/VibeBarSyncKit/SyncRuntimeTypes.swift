@@ -15,10 +15,12 @@ public struct SyncDeviceInfo: Sendable, Equatable {
     public let sources: [String: SyncDeviceSourceState]
     public let isLocal: Bool
     public let state: SyncDeviceState
+    /// What its roster entry allows; nil where a caller did not say.
+    public let role: SyncDeviceRole?
 
     public init(id: String, name: String? = nil, platform: String? = nil, version: String? = nil, at: Int64? = nil,
                 sources: [String: SyncDeviceSourceState] = [:], isLocal: Bool, state: SyncDeviceState,
-                timeZone: String? = nil, usageHead: Int64? = nil) {
+                timeZone: String? = nil, usageHead: Int64? = nil, role: SyncDeviceRole? = nil) {
         self.id = id
         self.name = name
         self.platform = platform
@@ -29,11 +31,12 @@ public struct SyncDeviceInfo: Sendable, Equatable {
         self.sources = sources
         self.isLocal = isLocal
         self.state = state
+        self.role = role
     }
 
     package func state(_ state: SyncDeviceState) -> Self {
         Self(id: id, name: name, platform: platform, version: version, at: at, sources: sources,
-             isLocal: isLocal, state: state, timeZone: timeZone, usageHead: usageHead)
+             isLocal: isLocal, state: state, timeZone: timeZone, usageHead: usageHead, role: role)
     }
 }
 
@@ -124,7 +127,7 @@ package struct SyncRetrySchedule {
         failures = min(failures + 1, 10)
         let until = now + .seconds(seconds)
         softUntil = until
-        if let error, let minimum = error.rateLimitDelay {
+        if let error, let minimum = error.rateLimitDelay ?? (error == .workspaceSuspended ? SyncRelayError.suspensionRetry : nil) {
             restricted = (max(until, now + minimum), error)
         }
     }

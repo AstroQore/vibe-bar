@@ -20,6 +20,33 @@ public extension SyncRoster.Device {
     var isViewer: Bool {
         kind == .source && reads(SyncCollection.device) && !writes(SyncCollection.usage)
     }
+
+    /// A source entry that publishes usage and reads no collection: a Linux
+    /// probe. Judged by its grants, like `isViewer`.
+    var isWriter: Bool {
+        kind == .source && grants[SyncCollection.usage] == .write && grants.values.allSatisfy { $0 == .write }
+    }
+
+    /// Read from the grants alone, so a revoked entry keeps the role it had.
+    var role: SyncDeviceRole {
+        if kind == .full { return .full }
+        let readsDevice = grants[SyncCollection.device] == .read || grants[SyncCollection.device] == .readWrite
+        let writesUsage = grants[SyncCollection.usage] == .write || grants[SyncCollection.usage] == .readWrite
+        if readsDevice && !writesUsage { return .viewer }
+        return isWriter ? .writer : .source
+    }
+}
+
+/// What a roster entry may do, as a person would put it.
+public enum SyncDeviceRole: String, Sendable, Equatable {
+    /// Reads and writes every collection: a Mac.
+    case full
+    /// Publishes its usage and presence and reads nothing: a Linux probe.
+    case writer
+    /// Reads what a person looks at and writes only its presence and requests: a phone.
+    case viewer
+    /// Some other source grant set.
+    case source
 }
 
 public struct SyncViewQuotaBucket: Sendable, Equatable, Identifiable {

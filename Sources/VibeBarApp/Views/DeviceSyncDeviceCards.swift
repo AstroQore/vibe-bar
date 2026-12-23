@@ -116,6 +116,7 @@ private struct DeviceSyncDeviceCard: View, Equatable {
                         .lineLimit(1)
                         .help(device.name)
                     if device.isLocal { DeviceSyncLocalTag() }
+                    if let role = device.roleLabel { DeviceSyncRoleTag(text: role) }
                 }
                 if let detail = device.detail {
                     Text(detail)
