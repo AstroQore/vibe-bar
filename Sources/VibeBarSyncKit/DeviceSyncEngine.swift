@@ -965,7 +965,11 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         SyncTokenAuthority.kind, SyncTokenAuthority.coverageKind
     ])
 
-    package func makeCommit(_ collection: String, work: SyncJSON) async throws -> SyncStore.Pending {
+    package func makeCommit(_ collection: String, work: SyncJSON,
+                            stageRecord: (String) throws -> Void = { _ in },
+                            authorizeUsageAuthority: (() async throws -> Void)? = nil) async throws -> SyncStore.Pending {
+        try syncRequire(!Self.requiresUsageAuthorityAuthorization(collection, work: work) || authorizeUsageAuthority != nil,
+                        "usage_claim_requires_authorization")
         let current = try await member(writing: true)
         let roster = current.pin!.latest!
         _ = try SyncJSON.string(collection).collection()
@@ -980,6 +984,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         var serializedRecordBytes = 0
         for change in work["changes"]!.items! {
             let id = try change["id"]!.nonempty()
+            try stageRecord(id)
             if collection == "device" { try syncRequire(id == "device", "invalid_identifier") }
             let key = try SyncCrypto.recordKey(current.identity.recordSecret, id)
             try syncRequire(used.insert(Data(id.utf8)).inserted, "duplicate_record")
@@ -1001,6 +1006,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             "previous": old.map { .string($0.checkpoint.hash) } ?? .null, "complete": work["complete"]!,
             "count": .int(Int64(digest.count)), "digest": .string(SyncCrypto.b64(digest.digest)),
             "roster": .int(roster.version), "roster_hash": .string(roster.hash)]))
+        try await authorizeUsageAuthority?()
         let signature = try SyncCrypto.sign(current.identity.signing, label: SyncHead.label, object: unsigned)
         let bytes = try SyncJSON.object(["head": unsigned.setting("signature", signature),
                                          "records": .array(records.map(\.wire))]).encoded()
@@ -1035,6 +1041,12 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 case .staleGeneration, .rosterConflict:
                     try await catchUp()
                     let work = try SyncJSON.parse(pending.plaintext)
+                    if Self.requiresUsageAuthorityAuthorization(pending.collection, work: work) {
+                        // A definite roster refusal invalidates the claim
+                        // preview. Only the explicit claim entry can re-sign.
+                        try await store.discardRefused(pending)
+                        throw error
+                    }
                     if pending.collection == "usage",
                        work["changes"]?.items?.contains(where: { change in
                            guard let id = change["id"]?.text else { return false }
@@ -1077,6 +1089,20 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         guard (path.count == 5 && path[0] == "v1") || (path.count == 2 && path[0] == "v1cov") else { return nil }
         let via = String(path[1])
         return (try? SyncJSON.string(via).uuid()) == via ? via : nil
+    }
+
+    private static func requiresUsageAuthorityAuthorization(_ collection: String, work: SyncJSON) -> Bool {
+        guard collection == SyncCollection.usageSummary else { return false }
+        if work["reset"] == .bool(true) { return true }
+        return work["changes"]?.items?.contains { change in
+            let id = change["id"]?.text ?? ""
+            let kind = change["payload"]?["kind"]?.text
+            return id == "manifest" || id.hasPrefix("day/") || id.hasPrefix("state/")
+                || id.hasPrefix("authority/") || id.hasPrefix("checkpoint/")
+                || [.authority, .checkpoint, .manifest, .day, .state].contains { (protected: SyncUsageSummary.Kind) in
+                    protected.rawValue == kind
+                }
+        } == true
     }
 
     private static func isUsageSummaryPublication(_ pending: SyncStore.Pending) -> Bool {
