@@ -165,15 +165,24 @@ public struct DeviceSyncLocalQuota: Equatable, Sendable {
     public let state: SyncQuotaAccountState?
     /// When this Mac last tried to refresh the account.
     public let lastAttemptAt: Date?
+    /// Local selection only. Even ineligible accounts remain matchable.
+    let isPublishableAccount: Bool
 
     public init(identity: AccountIdentity, snapshot: AccountQuota?, evidence: [String: DeviceSyncQuotaEvidence] = [:],
-                planLabel: String? = nil, state: SyncQuotaAccountState? = nil, lastAttemptAt: Date? = nil) {
+                planLabel: String? = nil, state: SyncQuotaAccountState? = nil, lastAttemptAt: Date? = nil,
+                isPublishableAccount: Bool = true) {
         self.identity = identity
         self.snapshot = snapshot
         self.evidence = evidence
         self.planLabel = planLabel
         self.state = state
         self.lastAttemptAt = lastAttemptAt
+        self.isPublishableAccount = isPublishableAccount
+    }
+
+    public func withPublicationEligibility(_ eligible: Bool) -> Self {
+        .init(identity: identity, snapshot: snapshot, evidence: evidence, planLabel: planLabel,
+              state: state, lastAttemptAt: lastAttemptAt, isPublishableAccount: eligible)
     }
 }
 
@@ -184,6 +193,16 @@ enum SyncQuota {
     static let maximumAccounts = 256
     static let maximumBuckets = 128
     static let minimumInterval: Int64 = 60
+    static let longestPublishedAge: Int64 = 30 * 86_400
+
+    static func isRecent(_ fetchedAt: Int64, now: Int64) -> Bool {
+        now - fetchedAt <= longestPublishedAge
+    }
+
+    /// The boundary is inclusive. Return the first wire second outside it.
+    static func expiresAt(_ fetchedAt: Int64) -> Int64 {
+        fetchedAt + longestPublishedAge + 1
+    }
 
     struct Key: Hashable {
         let tool: ToolType
@@ -364,6 +383,15 @@ enum SyncQuota {
         guard let stand = row(decision.row) else { return nil }
         return SyncQuotaSharedPool(name: decision.name, row: stand, percentFrom: decision.percentFrom.flatMap(row),
                                    members: decision.members.compactMap(row))
+    }
+
+    static func publishableEntry(_ local: DeviceSyncLocalQuota, scalar: Data, device: String, now: Int64) -> Entry? {
+        // Phase one has account-level observation time only. replaceBucket
+        // advances queriedAt for the whole snapshot, including untouched buckets.
+        guard local.isPublishableAccount,
+              let entry = entry(local, scalar: scalar, device: device, now: now),
+              isRecent(entry.fetchedAt, now: now) else { return nil }
+        return entry
     }
 
     static func entry(_ local: DeviceSyncLocalQuota, scalar: Data, device: String, now: Int64) -> Entry? {

@@ -53,8 +53,13 @@ final class AppEnvironment: ObservableObject {
             localQuota: { [weak self] in
                 guard let self else { return [] }
                 let settings = self.settingsStore.settings
-                return self.accountStore.accounts.map {
-                    self.quotaService.localQuotaForSync($0, settings: settings)
+                let accounts = self.accountStore.accounts
+                let grok = accounts.first { $0.tool == .grok }
+                    .flatMap { self.quotaService.localCachedQuota(for: $0.id) }
+                let eligible = QuotaAccountPolicy.publishableAccountIDs(accounts, settings: settings, grok: grok)
+                return accounts.map { account in
+                    self.quotaService.localQuotaForSync(account, settings: settings)
+                        .withPublicationEligibility(eligible.contains(account.id))
                 }
             },
             quotaPresentation: { [weak self] in self?.settingsStore.settings.deviceSyncQuotaPresentation },
@@ -333,25 +338,14 @@ final class AppEnvironment: ObservableObject {
                 if settings.mockEnabled {
                     return MockDataProvider.sampleAccounts()
                 }
-                var visibleAccounts: [AccountIdentity] = []
-                for tool in ToolType.dedicatedCardProviders {
-                    if let account = accounts.accounts(for: tool).first {
-                        visibleAccounts.append(account)
-                    }
-                }
-                for instance in settings.settings.visibleMiscProviderInstances {
-                    if let account = accounts.account(forMiscProviderInstanceID: instance.id) {
-                        visibleAccounts.append(account)
-                    }
-                }
-                return visibleAccounts
+                return QuotaAccountPolicy.candidates(accounts.accounts, settings: settings.settings)
             },
             // Cursor's account reads Grok's pool on The X Subscription: not
             // polled automatically there, still refreshed when a caller names
             // `cursor` (`XSubscriptionPolicy`).
             automaticAccountFilter: { [weak accounts, weak service] candidates in
                 let grokQuota = accounts?.accounts(for: .grok).first.flatMap { service?.localCachedQuota(for: $0.id) }
-                return XSubscriptionPolicy.automaticallyPolledAccounts(candidates, grok: grokQuota)
+                return QuotaAccountPolicy.automaticallyPolled(candidates, grok: grokQuota)
             },
             intervalProvider: { [weak settings] in
                 settings?.refreshIntervalSeconds ?? AppSettings.default.refreshIntervalSeconds
