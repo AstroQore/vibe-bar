@@ -15,12 +15,9 @@ public enum UsageProjection {
     nonisolated(unsafe) static var afterLegacyPricingForTesting: (() -> Void)?
     #endif
 
-    /// The one production entry point. Stage 2 merges before stage 1, so the
-    /// wire decoding, subject revision-chain selection and handoff legality
-    /// and conflict resolution done here are temporary: when stage 1 lands
-    /// they move to VibeBarSyncKit's shared rules, which hand this function
-    /// resolved inputs. Time filtering, winners, pricing, aggregation and
-    /// freezing stay here.
+    /// The one production entry point. The shared kernel adjudicates
+    /// subject revisions and handoffs before the calculator applies time
+    /// bounds, pricing, aggregation and freezing.
     public static func run(_ input: UsageSummaryInput) -> Result<UsageProjectionResult, UsageProjectionFailure> {
         var seen: Set<String> = []
         var duplicates: [String] = []
@@ -29,9 +26,11 @@ public enum UsageProjection {
         guard input.pricing.revision == PricingResolver.activeRevision else { return .failure(.pricingMismatch) }
         let context = UsageProjectionContext(input)
         context.verifyCoverage()
-        context.selectSubjects()
+        let subjects = SyncUsageSummary.selectSubjects(input)
+        context.applySubjects(subjects)
         context.resolveHistory()
-        context.classifyWriters()
+        let paused = Set(context.legacy.values.filter(\.paused).map(\.id))
+        context.applyHandoffs(SyncUsageSummary.resolveHandoffs(input, subjects: subjects, coveragePaused: paused))
         context.classifyLegacy()
         #if DEBUG
         afterLegacyPricingForTesting?()
@@ -92,38 +91,12 @@ final class UsageProjectionContext {
     }
     var legacy: [String: LegacySubject] = [:]
     var writerRevisions: [String: Input.SubjectRevision] = [:]
-    var validRevisions: [String: Input.SubjectRevision] = [:]
 
     // Step 3.
-    struct WriterPlan {
-        var id: String
-        var link: String
-        var held: Bool
-        /// Events count only when `t >= lower`.
-        var lower: Int64?
-        /// The subject the writer's counted events belong to.
-        var subject: String
-        var zone: String
-        var handoffs: [String] = []
-        var heldFrom: Int64?
-        var via: String?
-    }
-    var writers: [String: WriterPlan] = [:]
-    struct ViaState {
-        var contractWriter: String?
-        var contractStart: Int64?
-        /// Legacy facts of the via count only for `t < bound`.
-        var bound: Int64?
-        var applied: [String] = []
-        var conflict = false
-        var conflictFrom: Int64?
-        var involved: Set<String> = []
-        var rejected: Set<String> = []
-        /// The hour of each rejected writer's decision, for a writer whose
-        /// marker no longer names this `via`.
-        var rejectHours: [String: Int64] = [:]
-    }
-    var vias: [String: ViaState] = [:]
+    var writers: [String: SyncUsageSummary.WriterPlan] = [:]
+    var movedWriters: [String: Set<String>] = [:]
+    var suspendedVias: [String: String] = [:]
+    var vias: [String: SyncUsageSummary.ViaState] = [:]
     var drafts: [UsageProjectionWriterDraft] = []
 
     // Step 4.

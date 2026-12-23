@@ -16,6 +16,7 @@ public actor SyncViewer {
     private let wallSeconds: @Sendable () -> Int64
     private var requests: [String: (nonce: String, target: String, expires: Int64)] = [:]
     private var clearedRequests = false
+    package var usageSummaryMismatch: (workspace: String, head: Data, since: Duration)?
     private var forecastLanes: (revision: UInt64, devices: [String], lanes: SyncViewQuotaForecastLanes)?
 
     public init(engine: DeviceSyncEngine,
