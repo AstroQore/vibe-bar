@@ -588,21 +588,29 @@ private final class Pass {
                     plan.held = true
                     plan.heldFrom = state.conflictFrom
                 }
-            } else if let via = lostVia(id), marker == nil || marker?.via == via,
-                      viaStates[via]?.rejected.contains(id) != true {
+            } else if let via = lostVia(id), marker == nil || marker?.via == via {
                 // L1: held only while the marker names the lost `via` or there
-                // is none; L2: a readable reject there decides instead.
-                plan.link = "confirm_again"
-                plan.held = true
+                // is none.
                 plan.via = via
-                // Without a marker H is unknown: the earliest hour it could
-                // have counted is its first event.
-                plan.heldFrom = marker?.via == via ? marker?.hour
-                    : (input.writerEvents[id] ?? []).map(\.t).min()
-            } else if marker == nil, let via = vias.first(where: {
-                legacyOf($0, shared: true) != nil && viaStates[$0]?.rejected.contains(id) == true
-            }), let state = viaStates[via] {
-                // L3: rejected without a marker still counts from the reject.
+                if let state = viaStates[via], state.rejected.contains(id) {
+                    // L2: a readable reject on the lost decision's own `via`
+                    // decides, whatever another `via` holds for the writer.
+                    plan.link = "rejected"
+                    plan.from = state.rejectHour[id]
+                    plan.handoffs = state.applied
+                } else {
+                    plan.link = "confirm_again"
+                    plan.held = true
+                    // Without a marker H is unknown: the earliest hour it could
+                    // have counted is its first event the calculation counts —
+                    // one of its own, on a tool with a token cost.
+                    let countable = (input.writerEvents[id] ?? []).filter { $0.via == nil && $0.tool.supportsTokenCost }
+                    plan.heldFrom = marker?.via == via ? marker?.hour : countable.map(\.t).min()
+                }
+            } else if marker == nil, let via = vias.first(where: { viaStates[$0]?.rejected.contains(id) == true }),
+                      let state = viaStates[via] {
+                // L3: rejected without a marker still counts from the reject,
+                // on whichever `via` holds it, shared or not.
                 plan.link = "rejected"
                 plan.via = via
                 plan.from = state.rejectHour[id]

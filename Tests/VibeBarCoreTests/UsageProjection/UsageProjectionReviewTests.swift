@@ -322,7 +322,9 @@ final class UsageProjectionReviewTests: UsageProjectionTestCase {
     // MARK: C8
 
     /// Value inputs bypass the wire bounds; a sum past `Int64` must come
-    /// back as `amountOverflow` for the record, not trap.
+    /// back as `amountOverflow` for the record, not trap. macA's own device
+    /// record (`Int64.max` tokens, past the limit) offends too, and its id is
+    /// the least in UTF-8 order, ahead of the group's.
     func testC8OverflowIsAFailureNotATrap() {
         func full(_ tokens: Int64) -> In.Full {
             In.Full(costCoverage: true, tokenCoverage: false, costDays: [UPF.cost(tokens: tokens, micros: 0)])
@@ -332,7 +334,7 @@ final class UsageProjectionReviewTests: UsageProjectionTestCase {
         guard case let .failure(.amountOverflow(id)) = UsageProjection.run(input) else {
             return XCTFail("expected amountOverflow")
         }
-        XCTAssertEqual(id, "day/g/-/codex/\(UPF.day)")
+        XCTAssertEqual(id, "day/d/\(UPF.macA)/codex/\(UPF.day)")
     }
 
     /// A null `ledger_tokens` is not published, so its sum is not bounded:

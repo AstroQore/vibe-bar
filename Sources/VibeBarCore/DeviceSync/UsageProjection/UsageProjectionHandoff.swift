@@ -207,11 +207,11 @@ extension UsageProjectionContext {
                 continue
             }
             guard let marker = device.marker, let via = markerVia else {
-                // L3: no marker, but an effective reject on a shared `via`
-                // (the smallest, when there are several).
-                if let via = vias.keys.sorted(by: Self.less).first(where: {
-                    sharedByVia[$0] != nil && vias[$0]?.rejected.contains(id) == true
-                }), let state = vias[via] {
+                // L3: no marker, but an effective reject on some `via`,
+                // shared or not — a reject does not lapse with the legacy
+                // subject's sharing (the smallest, when there are several).
+                if let via = vias.keys.sorted(by: Self.less).first(where: { vias[$0]?.rejected.contains(id) == true }),
+                   let state = vias[via] {
                     plan.via = via
                     reject(state)
                 }

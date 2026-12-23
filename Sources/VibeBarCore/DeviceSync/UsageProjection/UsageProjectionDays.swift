@@ -25,6 +25,14 @@ extension UsageProjectionContext {
             self[keyPath: field] = plus(self[keyPath: field], amount)
         }
 
+        /// The ledger amount, unless `ledger_tokens` is already null: a null
+        /// ledger is not published, so it is not accumulated and cannot
+        /// overflow (§ 4.5).
+        mutating func addLedger(_ amount: Int64) {
+            guard !ledgerNull else { return }
+            add(\.ledger, amount)
+        }
+
         mutating func plus(_ a: Int64, _ b: Int64) -> Int64 {
             if let value = UsageProjectionContext.checked(a, b) { return value }
             overflow = true
@@ -168,6 +176,15 @@ extension UsageProjectionContext {
         let scopeWriters = writerCopies.filter { inScope($0.subject) }
         let scopeFacts = counted.filter { inScope($0.subject) }
         let copies = scopeFullCopies + scopeWriters
+        // § 4.5: a group record's `ledger_tokens` is null when a full device
+        // in the scope has cost coverage and a `usage_cost_day` row for the
+        // tool and day but no token coverage. Known before anything is
+        // summed, so its ledger rows are never accumulated.
+        var nullLedger: Set<String> = []
+        for device in scopeFull {
+            guard let data = input.full[device], data.costCoverage, !data.tokenCoverage else { continue }
+            for row in data.costDays { nullLedger.insert(Self.recordID(nil, row.tool, row.day)) }
+        }
         let cost = axis(copies, ledger: false)
         let ledger = axis(copies, ledger: true)
         let costRows = scopeFull.flatMap { adjustedCostRows($0, losses: cost.losses) }
@@ -179,22 +196,30 @@ extension UsageProjectionContext {
             let key = utc + "|grok"
             let id = Self.recordID(nil, .grok, utc)
             if cost.counts(copy) { costExtra[key] = sum(costExtra[key] ?? 0, copy.tokens, id) }
-            if ledger.counts(copy) { ledgerExtra[key] = sum(ledgerExtra[key] ?? 0, copy.tokens, id) }
+            if ledger.counts(copy) { ledgerExtra[key] = ledgerSum(ledgerExtra[key] ?? 0, copy.tokens, id, nullLedger) }
         }
         for fact in scopeFacts where fact.tool == .grok {
             let utc = Self.utcLabel(fact.fact.t)
             let key = utc + "|grok"
             let id = Self.recordID(nil, .grok, utc)
             costExtra[key] = sum(costExtra[key] ?? 0, fact.tokens, id)
-            ledgerExtra[key] = sum(ledgerExtra[key] ?? 0, fact.tokens, id)
+            ledgerExtra[key] = ledgerSum(ledgerExtra[key] ?? 0, fact.tokens, id, nullLedger)
         }
         let costTable = accountTable(observed: costRows, combine: true, ledger: nil,
                                      counted: scopeFullCopies.filter(cost.counts), covered: costExtra)
-        let ledgerTable = accountTable(observed: costRows, combine: true, ledger: tokenRows,
-                                       counted: scopeFullCopies.filter(ledger.counts), covered: ledgerExtra)
+        let ledgerTable = ledgerOnly(nullLedger) {
+            accountTable(observed: costRows, combine: true, ledger: tokenRows,
+                         counted: scopeFullCopies.filter(ledger.counts), covered: ledgerExtra)
+        }
 
         var group: [String: Accumulator] = [:]
         func key(_ tool: ToolType, _ day: String) -> String { tool.rawValue + "|" + day }
+        for device in scopeFull {
+            guard let data = input.full[device], data.costCoverage, !data.tokenCoverage else { continue }
+            for row in data.costDays {
+                group[key(row.tool, row.day), default: .init()].ledgerNull = true
+            }
+        }
         for row in costTable {
             let k = key(row.tool, row.day)
             group[k, default: .init()].add(\.tokens, row.tokens)
@@ -206,17 +231,9 @@ extension UsageProjectionContext {
         }
         for row in ledgerTable {
             let k = key(row.tool, row.day)
-            group[k, default: .init()].add(\.ledger, row.tokens)
+            group[k, default: .init()].addLedger(row.tokens)
             group[k]?.sources.insert("full_snapshot")
             group[k]?.full[row.device] = fullDigest(row.device, row.tool, row.day)
-        }
-        // § 4.5: null when a full device in the scope has cost coverage and a
-        // `usage_cost_day` row for the tool and day but no token coverage.
-        for device in scopeFull {
-            guard let data = input.full[device], data.costCoverage, !data.tokenCoverage else { continue }
-            for row in data.costDays {
-                group[key(row.tool, row.day), default: .init()].ledgerNull = true
-            }
         }
         for copy in scopeWriters where !copy.failed {
             let inCost = cost.counts(copy)
@@ -230,7 +247,7 @@ extension UsageProjectionContext {
                 if copy.micros == nil { acc.add(\.unpriced, copy.tokens) }
                 acc.model(copy.event.model, copy.tokens, copy.micros ?? 0)
             }
-            if inLedger { acc.add(\.ledger, copy.tokens) }
+            if inLedger { acc.addLedger(copy.tokens) }
             acc.sources.insert("writer_hour")
             acc.writers.insert("\(copy.event.owner)@\(copy.subject)")
             acc.handoffs.formUnion(writers[copy.event.owner]?.handoffs ?? [])
@@ -272,7 +289,7 @@ extension UsageProjectionContext {
                     for row in accountTable(observed: raw, combine: false, ledger: rawTokenRows(id), counted: own,
                                             covered: [:], subject: id) {
                         let k = key(row.tool, row.day)
-                        accs[k, default: .init()].add(\.ledger, row.tokens)
+                        accs[k, default: .init()].addLedger(row.tokens)
                         accs[k]?.sources.insert("full_snapshot")
                     }
                 } else if data.costCoverage {
@@ -335,29 +352,54 @@ extension UsageProjectionContext {
             }
         }
 
-        for k in group.keys.sorted(by: Self.less) where group[k]?.overflow == true {
-            let parts = k.split(separator: "|").map(String.init)
-            if let tool = ToolType(rawValue: parts[0]) { overflowIDs.insert(Self.recordID(nil, tool, parts[1])) }
-        }
-        for id in device.keys.sorted(by: Self.less) {
-            for (k, acc) in device[id] ?? [:] where acc.overflow {
+        // § 4.5: every record that cannot be published is collected first,
+        // device and group alike, and the least id in UTF-8 order is the one
+        // the run fails with.
+        var records: [(subject: String?, accs: [String: Accumulator])] = [(nil, group)]
+        for id in device.keys { records.append((id, device[id] ?? [:])) }
+        for (subject, accs) in records {
+            for (k, acc) in accs where !Self.publishable(acc) {
                 let parts = k.split(separator: "|").map(String.init)
-                if let tool = ToolType(rawValue: parts[0]) { overflowIDs.insert(Self.recordID(id, tool, parts[1])) }
+                if let tool = ToolType(rawValue: parts[0]) { overflowIDs.insert(Self.recordID(subject, tool, parts[1])) }
             }
         }
         if let first = overflowIDs.min(by: Self.less) { throw UsageProjectionFailure.amountOverflow(first) }
 
         for k in group.keys.sorted(by: Self.less) {
-            try store(subject: nil, key: k, group[k]!)
+            store(subject: nil, key: k, group[k]!)
         }
         for id in device.keys.sorted(by: Self.less) {
-            for k in (device[id] ?? [:]).keys.sorted(by: Self.less) { try store(subject: id, key: k, device[id]![k]!) }
+            for k in (device[id] ?? [:]).keys.sorted(by: Self.less) { store(subject: id, key: k, device[id]![k]!) }
         }
+    }
+
+    /// Checked addition into a ledger-only sum feeding record `id`; when that
+    /// record's ledger is null the sum saturates without noting it.
+    private func ledgerSum(_ a: Int64, _ b: Int64, _ id: String, _ nullLedger: Set<String>) -> Int64 {
+        guard nullLedger.contains(id) else { return sum(a, b, id) }
+        return Self.checked(a, b) ?? (b < 0 ? .min : .max)
+    }
+
+    /// Runs a ledger-only computation; an overflow it notes for a record
+    /// whose ledger is null is dropped, since that ledger is never published.
+    private func ledgerOnly<T>(_ nullLedger: Set<String>, _ body: () -> T) -> T {
+        let before = overflowIDs
+        let value = body()
+        overflowIDs = before.union(overflowIDs.subtracting(nullLedger))
+        return value
+    }
+
+    /// § 4.5 bounds: every published amount within `SyncCostAuthority.limit`
+    /// and no sum that left `Int64`. A null ledger is not bounded.
+    private static func publishable(_ acc: Accumulator) -> Bool {
+        let limit = SyncCostAuthority.limit
+        return !acc.overflow && (0...limit).contains(acc.tokens) && (0...limit).contains(acc.micros)
+            && (acc.ledgerNull || (0...limit).contains(acc.ledger)) && acc.unpriced >= 0 && acc.unpriced <= acc.tokens
     }
 
     private func add(_ fact: CountedFact, to acc: inout Accumulator) {
         acc.add(\.tokens, fact.tokens)
-        acc.add(\.ledger, fact.tokens)
+        acc.addLedger(fact.tokens)
         acc.add(\.micros, fact.micros ?? 0)
         if fact.micros == nil { acc.add(\.unpriced, fact.tokens) }
         if let model = fact.fact.m { acc.model(model, fact.tokens, fact.micros ?? 0) }
@@ -368,7 +410,7 @@ extension UsageProjectionContext {
 
     private func addDevice(_ copy: Copy, to acc: inout Accumulator) {
         acc.add(\.tokens, copy.tokens)
-        acc.add(\.ledger, copy.tokens)
+        acc.addLedger(copy.tokens)
         acc.add(\.micros, copy.micros ?? 0)
         if copy.micros == nil { acc.add(\.unpriced, copy.tokens) }
         acc.model(copy.event.model, copy.tokens, copy.micros ?? 0)
@@ -377,15 +419,10 @@ extension UsageProjectionContext {
         acc.handoffs.formUnion(writers[copy.event.owner]?.handoffs ?? [])
     }
 
-    private func store(subject: String?, key: String, _ acc: Accumulator) throws {
+    private func store(subject: String?, key: String, _ acc: Accumulator) {
         let parts = key.split(separator: "|").map(String.init)
         guard parts.count == 2, let tool = ToolType(rawValue: parts[0]) else { return }
         let id = UsageSummaryDay.identifier(subject: subject, tool: tool, day: parts[1])
-        let limit = SyncCostAuthority.limit
-        // A null ledger is not published, so its sum is not bounded.
-        guard !acc.overflow, (0...limit).contains(acc.tokens), (0...limit).contains(acc.micros),
-              acc.ledgerNull || (0...limit).contains(acc.ledger),
-              (0...acc.tokens).contains(acc.unpriced) else { throw UsageProjectionFailure.amountOverflow(id) }
         let sorted = acc.models.values.map { ModelRow(name: $0.name, tokens: $0.tokens, micros: $0.micros) }
             .sorted { a, b in
                 if a.micros != b.micros { return a.micros > b.micros }
