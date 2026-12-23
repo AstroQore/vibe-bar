@@ -160,8 +160,8 @@ public actor SyncUsagePublisher {
              "legacy_unconfirmed_coverage", "legacy_journal"].contains(error.code) {
             try await legacyForwarding.isolateDataError(error.code, now: now)
         } catch let error as SyncProtocolError where error.code == "legacy_sharing_changed" {
-            // The intact journal lets the next turn take the withdrawal path.
-            return
+            // Re-read controls and replace the intact journal with withdrawal.
+            try await legacyForwarding.run(now: now)
         } catch is RemoteSyncError {
             try await legacyForwarding.isolateDataError("legacy_ledger", now: now)
         }

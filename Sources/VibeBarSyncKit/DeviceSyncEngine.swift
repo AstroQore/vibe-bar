@@ -1031,10 +1031,12 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                     try await catchUp()
                     let work = try SyncJSON.parse(pending.plaintext)
                     if pending.collection == "usage",
-                       work["changes"]?.items?.contains(where: { $0["payload"]?["kind"] == .string("usage_legacy_hour") }) == true,
-                       try await store.hasLegacyUsageJournal() {
-                        // This envelope was refused. A replacement is a new
-                        // signature and must return through Mac's sharing gate.
+                       work["changes"]?.items?.contains(where: { change in
+                           guard let id = change["id"]?.text else { return false }
+                           return Self.legacyUsageVia(id) != nil
+                       }) == true {
+                        // A refused envelope may not be re-signed here. Any
+                        // replacement must go through the Mac sharing gate.
                         try await store.discardRefused(pending)
                         throw error
                     }
@@ -1063,6 +1065,13 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             }
         }
         throw SyncRelayError.staleGeneration
+    }
+
+    package static func legacyUsageVia(_ identifier: String) -> String? {
+        let path = identifier.split(separator: "/", omittingEmptySubsequences: false)
+        guard (path.count == 5 && path[0] == "v1") || (path.count == 2 && path[0] == "v1cov") else { return nil }
+        let via = String(path[1])
+        return (try? SyncJSON.string(via).uuid()) == via ? via : nil
     }
 
     private static func isUsageSummaryPublication(_ pending: SyncStore.Pending) -> Bool {

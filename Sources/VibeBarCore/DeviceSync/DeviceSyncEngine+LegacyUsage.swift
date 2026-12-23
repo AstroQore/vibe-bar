@@ -23,8 +23,7 @@ extension DeviceSyncEngine {
     }
 
     func submitLegacyUsage(_ changes: [SyncMutation], boundTo binding: LegacyUsageForwarding.Binding,
-                           expectedHead: Int64, complete: Bool, shareEpoch: String? = nil,
-                           forwardingSubject: String? = nil) async throws {
+                           expectedHead: Int64, complete: Bool, shareEpoch: String? = nil) async throws {
         try await exclusive {
             let current = try await self.legacyForwardingMember()
             try syncRequire(current.workspace == binding.workspace && current.device == binding.owner, "legacy_scope")
@@ -32,27 +31,100 @@ extension DeviceSyncEngine {
             let head = try await self.store.head(.init(workspace: current.workspace, collection: "usage", owner: current.device),
                                                  phase: .writer)
             try syncRequire((head?.base ?? 0) == binding.reset && (head?.number ?? 0) == expectedHead, "legacy_scope")
-            var subjects = Set(changes.compactMap { change -> String? in
-                guard change.payload?["kind"] == .string("usage_legacy_hour") else { return nil }
-                return change.payload?["subject"]?.text
-            })
-            if let forwardingSubject { subjects.insert(forwardingSubject) }
-            if !subjects.isEmpty {
-                // Under the same exclusive section as signing. The already-signed
-                // outbox item above was replayed before this authorization check.
-                let controls = try await self.legacyForwardingControls(now: self.timing.wallSeconds())
-                for subject in subjects {
-                    let currentSubject = controls.subjects[subject]
-                    let chain = controls.chains[subject]
-                    let epoch = chain?.last { !$0.sharing }?.digest ?? chain?.first?.digest
-                    try syncRequire(currentSubject?.importer == binding.owner && currentSubject?.sharing == true
-                                    && !controls.paused.contains(subject)
-                                    && (shareEpoch == nil || epoch == shareEpoch), "legacy_sharing_changed")
-                }
-            }
+            // Flush only replays an already-signed envelope. Everything
+            // below this point would create a new signature.
+            try await self.authorizeLegacyUsage(changes, current: current, complete: complete, shareEpoch: shareEpoch)
             let pending = try await self.makeCommit("usage", work: Self.plaintext(changes, reset: false, complete: complete))
             try await self.store.save(pending)
             try await self.send(pending)
+        }
+    }
+
+    private func authorizeLegacyUsage(_ changes: [SyncMutation], current: Context, complete: Bool,
+                                      shareEpoch: String?) async throws {
+        let controls = try await legacyForwardingControls(now: timing.wallSeconds())
+        let journal = try await store.legacyUsageJournal()
+        let planned = journal?["coverage"]
+        let cleanupPlan = planned.flatMap(UsageSummaryInput.coverage)
+        var withdrawalChanges: [String: SyncJSON] = [:]
+        if let cleanupPlan, cleanupPlan.state == "withdrawn", cleanupPlan.factCount == 0 {
+            let coverageID = "v1cov/\(cleanupPlan.via)"
+            for row in journal?["chunks"]?.items?.flatMap({ $0.items ?? [] }) ?? [] {
+                guard let id = row["id"]?.text, Self.legacyUsageVia(id) == cleanupPlan.via,
+                      withdrawalChanges[id] == nil else { throw SyncProtocolError("legacy_sharing_changed") }
+                let allowed = id == coverageID
+                    ? row["deleted"] == .bool(false) && row["payload"] == planned
+                    : row["deleted"] == .bool(true)
+                try syncRequire(allowed, "legacy_sharing_changed")
+                withdrawalChanges[id] = row
+            }
+        }
+        var closingVia: String?
+        for change in changes {
+            guard let via = Self.legacyUsageVia(change.identifier) else { throw SyncProtocolError("legacy_scope") }
+            let coverageID = "v1cov/\(via)"
+            if let payload = change.payload {
+                let kind = change.identifier == coverageID ? "usage_legacy_coverage" : "usage_legacy_hour"
+                try syncRequire(payload["id"] == .string(change.identifier) && payload["kind"] == .string(kind)
+                                && payload["via"] == .string(via) && payload["subject"]?.text != nil,
+                                "legacy_scope")
+            }
+            let archived: SyncJSON?
+            if change.payload == nil {
+                let key = try SyncCrypto.binary(.string(SyncCrypto.recordKey(current.identity.recordSecret, change.identifier)), 32)
+                if let (record, _) = try await store.usageArchivePart(id: change.identifier, key: key, owner: current.device) {
+                    archived = try current.identity.decrypt(record)
+                } else {
+                    archived = nil
+                }
+            } else {
+                archived = nil
+            }
+            let candidates = controls.subjects.values.filter { $0.importer == current.device && $0.legacyProducer == via }
+            let uniqueSubject = candidates.count == 1 ? candidates.first?.subject : nil
+            guard let subject = change.payload?["subject"]?.text ?? archived?["subject"]?.text
+                    ?? (cleanupPlan?.via == via ? cleanupPlan?.subject : nil) ?? uniqueSubject,
+                  ((change.payload ?? archived)?["via"]?.text ?? via) == via else {
+                throw SyncProtocolError("legacy_sharing_changed")
+            }
+            let selected = controls.subjects[subject]
+            let chain = controls.chains[subject]
+            let epoch = chain?.last { !$0.sharing }?.digest ?? chain?.first?.digest
+            if selected?.importer == current.device, selected?.legacyProducer == via, selected?.sharing == true,
+               !controls.paused.contains(subject), shareEpoch == nil || epoch == shareEpoch { continue }
+
+            // A withdrawn publication can have staged tombstone batches.
+            // Authorize only members of the persisted withdrawal plan, and
+            // require the completed head to carry its withdrawn coverage.
+            guard (selected?.importer == current.device && selected?.legacyProducer == via && selected?.sharing == false)
+                    || (controls.paused.contains(subject) && (archived != nil || cleanupPlan?.subject == subject)),
+                  let cleanupPlan, cleanupPlan.via == via, cleanupPlan.subject == subject,
+                  withdrawalChanges[coverageID] != nil, let allowed = withdrawalChanges[change.identifier],
+                  change.payload == nil ? allowed["deleted"] == .bool(true) : allowed["payload"] == change.payload,
+                  !complete || changes.contains(where: { $0.identifier == coverageID && $0.payload == planned }) else {
+                throw SyncProtocolError("legacy_sharing_changed")
+            }
+            closingVia = via
+        }
+        if complete, let via = closingVia {
+            let deleting = Set(changes.filter { $0.payload == nil }.map(\.identifier))
+            let receipts = try await store.publishedUsage(now: timing.wallSeconds())
+            let remaining = receipts.contains { id, receipt in
+                id.hasPrefix("v1/\(via)/") && !receipt.digest.isEmpty && !deleting.contains(id)
+            }
+            try syncRequire(!remaining, "legacy_sharing_changed")
+        }
+        if changes.isEmpty, try await store.hasLegacyUsageJournal() {
+            // A rollback may seal with an empty final chunk only while its
+            // originating subject still shares. An empty batch cannot withdraw.
+            guard let cleanupPlan, let selected = controls.subjects[cleanupPlan.subject],
+                  selected.importer == current.device, selected.legacyProducer == cleanupPlan.via,
+                  selected.sharing, !controls.paused.contains(selected.subject) else {
+                throw SyncProtocolError("legacy_sharing_changed")
+            }
+            let chain = controls.chains[selected.subject]
+            let epoch = chain?.last { !$0.sharing }?.digest ?? chain?.first?.digest
+            try syncRequire(shareEpoch == nil || epoch == shareEpoch, "legacy_sharing_changed")
         }
     }
 
