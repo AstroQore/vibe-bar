@@ -514,7 +514,7 @@ Identifier `day/g/-/<tool>/<day>` for the group view and
 | `models` | array of at most 20 `[name, tokens, micros]` | Sorted by micros descending, then tokens descending, then name ascending by UTF-8 bytes; each row bounded by the day's totals, as in `usage_cost_day` |
 | `models_truncated` | boolean | True when more models existed or a full device's own rows were already truncated; the remainder is unattributed |
 | `sources` | array of distinct strings, ascending | Which contributions are in the figure: `full_snapshot`, `writer_hour`, `legacy_hour` |
-| `partial` | boolean | True when a subject in this record's scope has an unknown contribution on this day: history not yet forwarded, a known gap, a failed coverage check, or a writer waiting for a link decision or held by a conflict (§ 6 step 11, § 8.7); always true when `final` is `"unavailable"`. A marking on records that exist for a determinable tool; the unknown range itself is stated by the state record (§ 4.11) |
+| `partial` | boolean | True when a subject in this record's scope has an unknown contribution on this day: history not yet forwarded, a known gap, a failed coverage check, or a writer waiting for a link decision or held by a conflict (§ 6 step 11, § 8.7); always true when `final` is `"unavailable"`. A marking only on records for a tool and day on which that subject has usage; the unknown range itself is stated by the state record (§ 4.11) |
 | `final` | `null`, `"frozen"`, `"regenerate"` or `"unavailable"` | `null`: not final, recomputed each run. `frozen`: final, carried exactly as published (§ 6 step 12). `regenerate`: final, and a later change would alter it; the amounts stay as frozen and `final_reason` says what changed. `unavailable`: final and including history whose sharing was withdrawn; amounts 0, `models` empty |
 | `final_reason` | `null` or one of `"late"`, `"new_history"`, `"correction"`, `"scope_change"`, `"awaiting_link"`, `"withdrawn"` | `late` only with `frozen` (first computed after its detail could have begun to expire); `withdrawn` only with `unavailable`; the other four only with `regenerate`. Required for `regenerate` and `unavailable`, otherwise `null` or `late` |
 
@@ -523,15 +523,16 @@ to get a group figure. A day with no usage in a scope and no unknown
 contribution has no record. An unknown day always has a definite state
 recoverable from the state record: the subject's `partial_from` and `gaps`
 (§ 4.11) are authoritative for which days are unknown (§ 8.7 says which).
-Where a tool can be determined (the subject has usage, or the scope has
-another record, for that tool and day), the day records are also marked
-`partial: true`; no record is created for a tool that cannot be determined,
-so there are no synthetic tool records. Two reader rules follow:
+Partial is per day: where the subject itself has usage for a tool and day,
+its device record and the group record for that tool and day are also
+marked `partial: true`; no record is created for any other tool or day of
+an unknown range, so there are no synthetic tool records and no zero-amount
+partial records. Two reader rules follow:
 
 - A reader does not judge group completeness from the group day record's
   `partial` flag alone; it also reads the state records of the subjects in
   scope. A group record can read `partial: false` on a day that a subject
-  with no determinable tool leaves unknown.
+  with no usage for that tool and day leaves unknown.
 - A query range with no day records that intersects a state's unknown range
   reads as "no known usage yet, history incomplete", never as 0 tokens and
   $0.
@@ -541,9 +542,12 @@ can be marked; the subject's state record says so instead (§ 4.11). Days on
 or before the manifest's `unrecoverable_through` have no record and are shown
 as unrecoverable (§ 4.4).
 
-The validator also checks that the sum of a day's inputs fits: a projector
-whose day total would exceed the amount bound does not publish that record;
-it keeps the previous result and reports the overflow, like a size bound.
+The validator also checks that the sum of a day's inputs fits. Every
+accumulation (`micros`, `tokens`, `ledger_tokens`, `unpriced_tokens` and
+each model row) is checked; an overflow is a failure of the run that names
+the overflowing record with the least id, and the projector publishes
+nothing, keeps the previous result and reports it, like a size bound. The
+`ledger_tokens` bound is not checked when it is `null`.
 
 ```json
 {
@@ -604,7 +608,13 @@ sharing, because it cannot change `sharing`. No revision is written
 automatically after revision 1. Changing the importer is deferred to P2: the
 field stays, and no reader falls back to another Mac's forwarded copy.
 
-Selecting a revision. A reader collects the valid revisions of a subject and
+Selecting a revision. A reader first discards revisions whose owner is not a
+full device, and skips the feeds of unavailable importers (A6). For one
+revision digest, the copy of the lowest valid full owner is the record. A
+revision's parent counts as known only when a valid copy of it published by
+a full owner exists; a full owner's child whose parent exists only as a
+copy from a non-full owner is an orphan, and its chain cannot be verified
+(below). The reader then collects the valid revisions of a subject and
 walks from the selected revision 1 through selected children; the last one
 is the selected revision. Among children of one parent, a withdrawal wins over
 every other child (the lowest owner UUID among withdrawals if several);
@@ -616,7 +626,7 @@ last acted on in its sync database. Once it has observed an effective
 withdrawal it keeps sharing off, whatever the visible chain shows later, until
 a restore written on the user's explicit action names that withdrawal. When
 the chain cannot be verified (an observed withdrawal is no longer readable,
-or a revision names a parent nobody can read), sharing is paused: the
+or a revision is an orphan as defined above), sharing is paused: the
 importer does not forward and keeps its coverage `withdrawn`, the projector
 counts none of the subject's legacy facts (`history: "withdrawn"`, reason
 `sharing_paused`, § 4.11), and the importer asks the user.
@@ -891,7 +901,7 @@ produced them.
 | --- | --- | --- |
 | `subject` | subject id or writer UUID | Matches the identifier |
 | `revision` | `[number, subject revision digest]` or `null` | The selected subject revision the result applied (§ 4.6); `null` for a writer with no subject record or a subject known only from coverage |
-| `time_zone` | IANA identifier, 1–64 bytes, or `null` | The zone this subject's writer or legacy facts were bucketed in: its selected revision's `time_zone`, except that a writer bound by an effective contract and counted under its own UUID because its legacy subject's selected revision has `sharing: false` states the legacy subject's zone, so its day labels never move again (§ 6 step 11). `null` when the subject contributes nothing |
+| `time_zone` | IANA identifier, 1–64 bytes, or `null` | The zone this subject's writer or legacy facts were bucketed in: its selected revision's `time_zone`, except that a writer bound by an effective contract and counted under its own UUID because its legacy subject's selected revision has `sharing: false` states the legacy subject's zone, so its day labels never move again (§ 6 step 11). `null` when the subject contributes nothing, a legacy subject with a selected revision included |
 | `handoffs` | array of at most 16 handoff record digests, ascending | The handoff records whose decision this result applied for this subject: the applied set of § 9.3. Empty when none |
 | `history` | `null` or one of `"complete"`, `"importing"`, `"gap"`, `"unknown"`, `"check_failed"`, `"withdrawn"` | Legacy subjects only (§ 8.7); `null` for a writer |
 | `history_reason` | `null` or one of `"importer_unavailable"`, `"revision_missing"`, `"coverage_missing"`, `"not_started"` (for `unknown`), `"storage_limit"` (for a paused `importing`), `"importer_revoked"`, `"v1_stuck"`, `"out_of_bounds"` (for `gap`), `"sharing_paused"` (for `withdrawn`) | Why, the first that applies in this order; `null` otherwise. § 8.7 and § 4.6 define each. Readers show it without reading coverage or the roster |
@@ -1162,11 +1172,11 @@ receives as an input.
 3. **Handoff bounds.** Classify every writer by § 9.2. A legacy fact of `via`
    counts only when `t < H` of its effective contract; a bound writer's event
    counts only when `t ≥` its record's `start`; a writer counted as its own
-   subject because of an unlinked or rejected marker counts from its marker
-   hour; writers that are waiting, conflicting (other than a writer whose
-   applied decision § 9.3 keeps), need recovery or must be confirmed again
-   are held and do not count, and their subjects get partial days
-   (step 11). A writer's
+   subject because of an unlinked marker counts from its marker hour, and a
+   rejected writer from its reject record's hour (§ 9.2); writers that are
+   waiting, conflicting (other than a writer whose applied decision § 9.3
+   keeps), need recovery or must be confirmed again are held and do not
+   count, and their subjects get partial days (step 11). A writer's
    `usage` counts only once the projector has verified a `device` head for
    that writer: `device` and `usage` are separate heads, and the marker's
    ordering before v2 usage holds within the writer's feed, not across
@@ -1256,7 +1266,11 @@ receives as an input.
    including the AntiGravity output rule (`:698–706`), moved into a shared
    function that returns `nil` instead of `0` for an unknown model, then
    converted with `SyncCostAuthority.micros`. A legacy fact's tokens are
-   `tokenTotal` (`RemoteUsageLedger.swift:691–696`).
+   `tokenTotal` (`RemoteUsageLedger.swift:691–696`). The pricing functions
+   read the active table, so the calculator checks the pricing revision at
+   entry and again after the last priced amount; if it moved, the run fails
+   with a pricing mismatch and publishes nothing. A true one-shot price
+   snapshot needs the pricing functions to accept a table (§ 13.2).
 9. **Unpriced tokens.** A priced-by-projector fact with no price adds its
    tokens to `tokens`, `ledger_tokens` and `unpriced_tokens`, and 0 to
    `micros`. A non-Grok `total` fact is always unpriced.
@@ -1291,7 +1305,8 @@ receives as an input.
     `ledger_tokens` equals `tokens`. A device view therefore shows what that
     device logged, and device views do not sum to the group view (§ 3).
 
-    Models merge by name; the top 20 by § 4.5's order are kept and
+    Models merge by name, a model's identity being the UTF-8 byte sequence
+    of its name; the top 20 by § 4.5's order are kept and
     `models_truncated` is set when any were dropped or a full row set was
     already capped at 20.
 
@@ -1316,14 +1331,15 @@ receives as an input.
     Partial days: for each subject whose contribution is unknown on some
     days (§ 8.7 for legacy history; § 9.2 for held writers), the state
     record's `partial_from` and `gaps` state the unknown range; that is the
-    authoritative statement. Where a tool can be determined for such a day,
-    the projector also writes the subject's device record and the group
-    record for that tool and day with `partial: true`, with zero amounts when
-    nothing else is known. It never writes a record for a tool it cannot
-    determine (for example a subject still backfilling with no fact
-    forwarded yet): that subject has a state record carrying the range and no
-    day record, and another device's complete record on the same day keeps
-    `partial: false` in its device scope (§ 4.5's reader rules).
+    authoritative statement. Partial is per day: only for a tool and day on
+    which the subject itself has usage does the projector mark the subject's
+    device record and the group record for that tool and day
+    `partial: true`. It writes no zero-amount partial record for any other
+    day or tool of an unknown range (for example a subject still backfilling
+    with no fact forwarded yet): that subject has a state record carrying
+    the range and no day record, and another device's complete record on the
+    same day keeps `partial: false` in its device scope (§ 4.5's reader
+    rules).
 12. **Final days.** Let R be the index retention instant, the start of the
     current UTC hour minus 400 days (`SyncUsageIndex.swift:194`); the index
     deletes request detail with `ts < R` (`:248–257`). The earliest instant a
@@ -1387,12 +1403,18 @@ receives as an input.
     - `scope_change`: a legacy subject or full device that was not a member
       of the scope snapshot now contributes, a member leaves the scope, a
       writer's counted events enter or leave, or a handoff decision covering
-      that day changes;
+      that day changes. Both directions are compared: a counted writer or
+      applied handoff record that is new, and one that has departed. A
+      writer has departed only when it is gone from the roster, unavailable
+      or held; a handoff record has departed when it is in no current
+      applied set. Ordinary detail expiry is not a departure, and neither is
+      a writer that only moved subject;
     - `new_history`: a subject that was already a member of the scope
       snapshot gets its first facts for that day later (a forwarded legacy
       fact that appears);
-    - `correction`: changed rows of a device already in the fingerprint, or a
-      changed forwarded legacy fact.
+    - `correction`: changed rows of a device already in the fingerprint, a
+      changed forwarded legacy fact, or a member's fact moved off the frozen
+      day.
 
     Two exceptions:
 
@@ -1401,7 +1423,9 @@ receives as an input.
       withdrawn subject's frozen device records that list `legacy_hour`, and
       the group records of the same tool and day, become
       `final: "unavailable"` with reason `withdrawn`, zero amounts, no models
-      and `partial: true`.
+      and `partial: true`. The check covers records already final and
+      records that become final in this run from the reference result (a
+      late freeze, and the first run after a takeover).
     - Waiting writers (§ 9.2). A frozen day that counts a writer's usage
       keeps that snapshot while the writer waits for a link decision and is
       never combined with newly forwarded legacy facts for the same hours;
@@ -1941,7 +1965,7 @@ result does not depend on arrival order:
 | Case | `link` state | What counts |
 | --- | --- | --- |
 | No legacy subject of `v` with `sharing: true` in the group scope | `own` | `w` is its own writer subject from `h` (`t ≥ h`); `v`'s legacy facts are in no shared result. A writer that names a v1 producer nobody shares is never held forever |
-| Effective `reject` for `(v, w)` | `rejected` | `w` is its own writer subject from `h`; the marker does not bound `v` |
+| Effective `reject` for `(v, w)` | `rejected` | `w` is its own writer subject from the reject record's hour; the marker does not bound `v` |
 | A legacy subject of `v` with sharing on, no effective decision for `(v, w)`, no contract for `v` | `waiting` | `w` is held; legacy facts of `v` count without an upper bound; days from `h` on are partial for the subject |
 | A contract for `v` with another writer that is active | `conflict` | `w` is held while its marker names `v`; the bound writer keeps counting. Reject writes a `reject` for `(v, w)` (`w` becomes `rejected`); Confirm writes a `bind`, which puts `v` in conflict (§ 9.3) |
 | A contract for `v` whose writer is revoked, and `w` is a different writer | `needs_recovery` | `w` is held (§ 9.4) |
@@ -1949,6 +1973,13 @@ result does not depend on arrival order:
 
 Confirm and Reject are offered only for an active writer; a revoked writer
 with an undecided marker stays held.
+
+A rejected writer always counts as its own device from its reject record's
+hour, whether or not it still has a marker and whether or not the `via` is
+in conflict; its events before that hour are not counted. A rejected writer
+is one with an effective `reject` for `(v, w)`, or one whose `reject` § 9.3
+keeps applied. A writer with no marker and such a record is therefore not
+`none` with no lower bound: it is `rejected`, bounded below at that hour.
 
 Decisions. In V1 every binding is confirmed by the user, because no writer
 has pairing-time approval until P2: the projector writes a `bind` or `reject`
@@ -1960,11 +1991,26 @@ statistics Mac. Once bound, the writer moves under the legacy subject with
 the same H, its marker hour, so nothing is counted twice and nothing before H
 is taken from the legacy history.
 
-Lost decisions are not recovered automatically. If a handoff record that the
-accepted result applied (a state record's `handoffs`, § 4.11) is no longer
-readable, the writer is held (`link: "confirm_again"`), its subject's days
-from `h` are partial, and the statistics Mac asks the user to confirm again,
-which writes a new `decision` 1 record with the same hour.
+Lost decisions are not recovered automatically. A decision for writer `w`
+in subject S is lost when the reference result's state record for S says
+`link: "confirm_again"`, or names in its `handoffs` (§ 4.11) a record that
+is no longer readable. The lost state applies by these rules, in order:
+
+1. A readable, valid decision for `w` on S's `via` always wins over the lost
+   state. For example, the `bind` that was applied is unreadable but a valid
+   `reject` of `w` at hour h is present and the `via` is not in conflict:
+   `w` is `rejected`, counted from h, with or without a marker.
+2. Otherwise, the lost state holds `w` only while `w`'s current marker still
+   names S's `via`, or `w` has no marker. If the marker now names another
+   `via`, the marker decides: `w` is classified as for any marker on that
+   `via`.
+3. A held writer is `confirm_again`: its subject's days from `h` are
+   partial, and the statistics Mac asks the user to confirm again, which
+   writes a new `decision` 1 record with the same hour. A lost writer with
+   no marker and no readable record starts its partial range at its first
+   event, because H is in no record it still has (§ 13.2).
+4. When one writer is lost in two subjects, the subject whose `via` is
+   smallest in UTF-8 byte order is used.
 
 Waiting retracts. While the writer is `waiting`, its usage, which the group
 total already counted under its writer subject, leaves the group total and
@@ -2006,13 +2052,14 @@ set's still-valid records of `v` that are among the conflicting tips:
 
 | Surviving applied set | `v`'s legacy facts | Writers |
 | --- | --- | --- |
-| (a) Coherent and contains a `bind` | Bounded at that confirmed H (`t < H`) | The bound writer counted from `start`; an applied `reject` keeps its writer counted as its own subject; every other writer in the conflict held |
-| (b) Coherent and contains only `reject`s | No upper bound | The rejected writers counted as their own subjects from their marker hours; every other writer in the conflict held |
-| (c) Empty, or its records disagree | Bounded at the earliest disputed `bind` hour when any `bind` tip exists; no bound when the conflict is between `reject`s only | Every writer in the conflict held |
+| (a) Coherent and contains a `bind` | Bounded at that confirmed H (`t < H`) | The bound writer counted from `start`; an applied `reject` keeps its writer counted as its own subject from that record's hour; every other writer in the conflict held |
+| (b) Coherent and contains only `reject`s | No upper bound | The rejected writers counted as their own subjects from their reject records' hours; every other writer in the conflict held |
+| (c) Empty, or its records disagree | Bounded at the earliest disputed `bind` hour when any `bind` tip exists; no bound when the conflict is between `reject`s only | A writer with an effective `reject` counted as its own subject from that record's hour (§ 9.2); every other writer in the conflict held |
 
 A conflict between `reject`s only arises when one writer's `reject` tips
 disagree on `hour`: no tip moves `v`'s history, so in (c) it stays unbounded,
-and the writer is held until a resolution. In all three rows, every day from
+and the writer, which has no effective decision, is held until a
+resolution. In all three rows, every day from
 the earliest conflict hour through the current day is partial for the
 subject and the group, and the subject shows "Move conflict" with the
 writers and hours involved. Two paths with the same records and the same
@@ -2052,7 +2099,7 @@ probe's replay floor plus a check that the replayed range is covered.
 | Probe, v1 upload | Keeps uploading during grace, including late facts before H (P2 behaviour of the probe, already implemented) |
 | Importer, v1 import | Imports everything idempotently, unchanged |
 | Importer, forwarding | Forwards every eligible fact regardless of H. It never deletes forwarded facts because of a contract in V1, so a wrong or contested H loses nothing; the difference report counts facts at or after H as `after_handoff` (§ 8.6). Deleting them is P2 clean-up after end-to-end evidence |
-| Mac index | Applies § 9.2 from the records it holds: `via` records and legacy facts only `t < H` of an effective contract, a bound writer only `t ≥ start`, an `own` or `rejected` writer from its marker hour, `waiting`, `confirm_again` and `needs_recovery` writers held, a conflicted `via` by § 9.3's rule with this Mac's applied set, and v1 unbounded where no contract applies. The result does not depend on arrival order. This replaces the `min()` at `SyncUsageIndex.swift:211` and adds the writer lower bound beside `eligible` (`:185–187`). Built in the background before adoption; request lists use it from adoption on (§ 7.1) |
+| Mac index | Applies § 9.2 from the records it holds: `via` records and legacy facts only `t < H` of an effective contract, a bound writer only `t ≥ start`, an `own` writer from its marker hour, a `rejected` writer from its reject record's hour, `waiting`, `confirm_again` and `needs_recovery` writers held, a conflicted `via` by § 9.3's rule with this Mac's applied set, and v1 unbounded where no contract applies. The result does not depend on arrival order. This replaces the `min()` at `SyncUsageIndex.swift:211` and adds the writer lower bound beside `eligible` (`:185–187`). Built in the background before adoption; request lists use it from adoption on (§ 7.1) |
 | Mac old local path | From adoption, `costContribution` returns replacements from effective contracts on both branches, read from the index independently of cost authority, so `RemoteUsageLedger.costSnapshots` cuts the v1 copy at H (`:551–552`) in the same step that starts counting the writer (§ 7.1). Before adoption it is unchanged |
 | Projector | Re-checks every bound in § 6 step 3 regardless of what publishers did |
 | Viewer | Applies nothing itself; it accepts only results whose manifest passes A8, and the state records name the contracts applied |
@@ -2194,7 +2241,10 @@ There is exactly one production entry point, `UsageProjection.run`; the
 projector, custom selections and the debug entry all go through it. The
 reconciler is internal to VibeBarCore and reachable only from tests; the
 debug comparison of § 12.1 arrives in stage 5 as a Core-side function that
-returns the differences, so the app never calls the reconciler itself. Every new
+returns the differences, so the app never calls the reconciler itself. The
+calculator's input checks: a device id that appears twice in the input is a
+failure of the run; two trusted legacy sets for the same importer and subject
+resolve to the one with the higher head. Every new
 digest input is an object at the top level (a list goes inside a named
 field, never hashed as a bare array). `SyncCrypto.hash` today turns any
 non-object value into the hash of an empty object, so all bare arrays
@@ -2383,7 +2433,10 @@ and `usage_hour` records, writer `usage_hour`, `usage_legacy_hour`,
 reference result's state records (the applied set, § 9.3), the frozen day
 records, `unrecoverable_through`, fingerprints and scope snapshots the
 projector holds or inherited (§ 6 step 12), the trusted legacy sets
-(`usage_legacy_trusted`, § 6 step 1), `now` and a fixed price table. It may
+(`usage_legacy_trusted`, § 6 step 1), `now` and the pricing revision. The
+per-model price functions read the active table, so the reconciler checks
+the revision at entry and after its last priced amount, as the calculator
+does (§ 6 step 8); a fixed price table input waits on § 13.2. It may
 reuse wire DTOs, day formatting and the per-model price functions (themselves
 checked against hand-computed amounts); it must not reuse the index's winner
 columns, the `usage_*_adjusted` views, `SyncCostAuthority.table` or the
@@ -2450,21 +2503,29 @@ revision drafts and diagnostics.
 | Writer with `replaces` whose producer has no legacy subject | Counted as its own subject from the marker hour |
 | Sharing enabled later for that producer | Writer `waiting` until confirmed; then bound with the same H; no hour counted twice |
 | Marker for a shared producer, no decision | Writer held; v1 unbounded; days from the marker hour partial; state `waiting` |
-| Reject decision | Writer counted as its own subject from its marker hour |
+| Reject decision | Writer counted as its own subject from the reject record's hour |
 | Conflicting markers | Held, no contract, conflict reported; Mac index result identical whichever marker arrives first |
 | Two partitions bind the same producer at different hours | After convergence the `via` is in conflict; the projector keeps its applied decision; days from the earlier hour partial; a resolution naming both settles it |
 | A resolution that names the record it sets aside but not the one it keeps | Invalid; the `via` stays in conflict |
 | A resolution whose hour no conflicting record had | Invalid; H unchanged |
 | A resolution naming a record together with the resolution that already superseded it | Invalid |
 | Two disagreeing resolutions of the same conflict written in two partitions | Both tips; the `via` in conflict again until one resolution names both |
-| Two writers bind one `via`; the resolution keeps the first | First writer bound; the second `rejected`, counted as its own subject from its marker hour |
-| Writer w1 bound to `v`, then w2's marker names `v` | w2 `conflict` and held, w1 counting, no Resolve; Reject makes w2 `rejected`, its own subject from its marker hour; Confirm puts `v` in conflict, w1's decision stays applied, Resolve offered |
+| Two writers bind one `via`; the resolution keeps the first | First writer bound; the second `rejected`, counted as its own subject from the hour of its superseded record, the hour of its effective `reject` (§ 9.2) |
+| Writer w1 bound to `v`, then w2's marker names `v` | w2 `conflict` and held, w1 counting, no Resolve; Reject makes w2 `rejected`, its own subject from the reject record's hour; Confirm puts `v` in conflict, w1's decision stays applied, Resolve offered |
 | A bound writer is revoked, then a new Mac rebuilds its index from the sync database | The contract is restored in step 1; legacy facts count only `t < H`; no v1 fact at or after H returns |
 | A bound writer's later `device` record without `replaces`, or naming another hour | H unchanged; diagnostic |
 | Writer's `usage` head verified before its `device` head carrying `replaces` | Writer events held, no writer-subject record written; once the marker arrives and is confirmed, v1 is bounded at H, with no double count in any published result |
 | Past-H marker (manual path) arriving after the v1 facts for those hours were forwarded | Forwarded facts with `t ≥ H` stay forwarded and are excluded by the projector at once; `after_handoff` in the report equals them; writer counted from H |
 | New writer for a producer whose bound writer is revoked | `needs_recovery`; events held; no record written |
 | A handoff record the accepted result applied is no longer readable | Writer held, `confirm_again`; confirming writes a `decision` 1 record with the same H |
+| Lost decision for w in S, w's marker now names another `via` | The lost state does not hold w; w classified as for any marker on that `via` (§ 9.2 lost rule 2) |
+| Lost decision for w in S, w's marker still names S's `via`, and separately w with no marker | w held, `confirm_again`, in both; with no marker and no readable record its partial range starts at its first event |
+| Applied `bind` for w on `v` unreadable, a valid `reject` of w at hour h present, no conflict, with and without a marker | w `rejected`, counted as its own subject from h; the lost state ignored |
+| A `rejected` writer with no marker, with no conflict and with `v` in conflict | Counted as its own subject from the reject record's hour h in both; events before h not counted; never `none` without a lower bound |
+| One writer lost in two subjects | The subject with the smaller `via` in UTF-8 byte order decides; identical on projector, Mac index and reconciler |
+| A full owner's subject revision whose parent exists only as a copy from a viewer or writer | Orphan; that copy discarded before orphan detection; sharing paused (§ 4.6) |
+| The same subject revision digest published by two full Macs | The lower valid full owner's copy is the record; a verbatim replay by a lower-owner full Mac changes the selected child (§ 13.2) |
+| Subject revisions in the feed of an unavailable importer | Skipped (A6) |
 | A conflicted `via` with an applied set naming one of the conflicting records, versus an empty applied set | With it: that decision applied; without: legacy facts before the earliest conflicting hour, writers held; identical on projector, Mac index and reconciler for the same state records |
 | An applied `reject` for w2, then a conflicting w2 `bind` at H = 12:00; `v` has 100 tokens after 12:00, w2 has 200 after 12:00 | § 9.3 row (b): `v` unbounded, w2 still `rejected` and counted as its own subject; group 300 tokens; days from the earliest conflict hour partial |
 | One writer's two `reject` tips for `v` at different hours, no `bind` tip, empty applied set | § 9.3 row (c) between rejects: `v` unbounded; the writer held; days from the earlier hour partial; "Move conflict" |
@@ -2501,6 +2562,15 @@ revision drafts and diagnostics.
 | A producer whose ledger holds no due facts, or only `out_of_bounds` ones | Backfill finishes with `forwarded_through` set; history `complete` or `gap`, never unknown |
 | A ledger fact dated two hours ahead of the forwarder's clock, nothing else changing | Forwarded on the first publisher run after it becomes due |
 | A forwarding `507` during backfill, then resume | Coverage stays `backfilling` with a `storage_limit` gap (`history_reason` `storage_limit`), never `gap`; after resume the same `snapshot_sequence` and `forwarded_through`, the gap removed in the first accepted commit, no fact skipped |
+| A subject with an unknown range of five days and usage on two of them | Partial device and group records only for those two tools and days; no zero-amount record for the other days; the state record carries the range |
+| A legacy subject with a selected revision that contributes nothing | State `time_zone` `null` |
+| The active price table changes between the calculator's entry and its last priced amount | Run fails with a pricing mismatch; nothing published; the previous result stays |
+| A frozen day whose counted writer leaves the roster, becomes unavailable, is held, or only moves subject; an applied handoff that leaves every current applied set; detail that expires | `scope_change` for the writer gone from the roster, the unavailable and the held writer and for the departed handoff; nothing for the move or the expiry; a newly counted writer or handoff is also `scope_change` |
+| Two model names that differ only in Unicode normalisation | Two models, ordered and merged by UTF-8 bytes |
+| A day whose `tokens` sum overflows, and one whose `ledger_tokens` would overflow but is `null` | First: run fails naming the overflowing record with the least id; second: no failure |
+| A frozen day on which a member's fact moves to another hour off that day | `regenerate` with `correction` |
+| A withdrawal that lands on a late freeze, and on the first run after a takeover | Records that become final in that run from the reference are `unavailable` with `withdrawn`, as already-final ones are |
+| A device id twice in the calculator input; two trusted sets for one importer and subject | First: run fails; second: the higher head's set is used |
 
 ### 12.3 Fault injection
 
@@ -2626,8 +2696,10 @@ Each was an open question; V1 implements the answer.
     surviving set of `reject`s leaves v1 unbounded with the rejected writers
     counted as their own subjects; otherwise v1 is bounded at the earliest
     disputed `bind` hour (unbounded between rejects only) and every writer
-    in the conflict is held. Days from the earliest conflict hour are
-    partial in all three (§ 9.3).
+    in the conflict is held except one with an effective `reject`. A
+    rejected writer always counts as its own subject from its reject
+    record's hour. Days from the earliest conflict hour are partial in all
+    three (§ 9.3).
 12. **What freezing covers.** Freezing applies to existing day record ids. A
     record that did not exist at the freeze is generated by the
     first-finalisation rules, never on or before `unrecoverable_through`,
@@ -2636,9 +2708,11 @@ Each was an open question; V1 implements the answer.
     `scope_change` for a non-member that now contributes, `new_history` for
     a member's first facts, `correction` for changed rows already in the
     fingerprint (§ 6 step 12).
-13. **Unknown days without a tool.** No synthetic tool records. The state
-    record's `partial_from` and `gaps` are authoritative; `partial` is set
-    only on day records with a determinable tool, and readers never judge
+13. **Unknown days without a tool.** No synthetic tool records and no
+    zero-amount partial records. The state record's `partial_from` and
+    `gaps` are authoritative; `partial` is set per day, only on the
+    subject's device record and the group record for a tool and day on
+    which the subject itself has usage, and readers never judge
     completeness from a group record's flag alone or read an unknown range
     with no records as zero (§ 4.5).
 14. **Stage order and ownership.** Stage 2 merges before stage 1. The
@@ -2670,3 +2744,15 @@ Each was an open question; V1 implements the answer.
 6. **Document split.** Whether to split this page during implementation into
    product and architecture, wire format, recovery, and verification pages,
    so each behaviour has one normative place.
+7. **One-shot price snapshot.** V1 checks the pricing revision at the
+   calculator's entry and after its last priced amount (§ 6 step 8). A true
+   snapshot, and a fixed price table input for the reference reconciler
+   (§ 12.1), need the pricing functions to accept a table.
+8. **H for a lost writer.** A lost writer with no marker and no readable
+   record starts its partial range at its first event (§ 9.2). Whether to
+   record H somewhere that survives the loss so the range can start there.
+9. **Verbatim replay by a lower-owner full Mac.** Because the lowest valid
+   full owner's copy is the record for one digest (§ 4.6), a full Mac with a
+   lower UUID that republishes an existing revision verbatim changes the
+   selected child. Accepted in V1; whether a later version should pin the
+   first copy.
