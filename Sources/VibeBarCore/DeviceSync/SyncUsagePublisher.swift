@@ -74,6 +74,7 @@ public actor SyncUsagePublisher {
     private var archiveRevision: String?
     private var archiveQueue: [String] = []
     private var archiveRepricing = false
+    private var legacyForwarding: LegacyUsageForwarding?
 
     public init(ledger: UsageEventLedger, engine: DeviceSyncEngine,
                 homeDirectory: String = RealHomeDirectory.path, clock: @escaping @Sendable () -> Date = { Date() }) {
@@ -85,6 +86,27 @@ public actor SyncUsagePublisher {
                 .appendingPathComponent("cost_history.json"))
         self.clock = clock
     }
+
+#if DEBUG
+    func debugConfigureLegacyForwarding(ledger: RemoteUsageLedger, partBudget: Int = partBudget,
+                                        batchBudget: Int = batchBudget) async throws {
+        guard !running else { throw SyncProtocolError("usage_publisher_busy") }
+        try await engine.debugEnableLegacyUsage()
+        legacyForwarding = .init(ledger: ledger, engine: engine, partBudget: partBudget, batchBudget: batchBudget)
+    }
+
+    func debugShareLegacyHistory(workspace: UUID, producer: UUID, name: String, timeZone: String,
+                                 enabled: Bool) async throws {
+        guard !running, legacyForwarding != nil else { throw SyncProtocolError("legacy_forwarding_disabled") }
+        try await engine.debugShareLegacyHistory(workspace: workspace, producer: producer,
+            name: name, timeZone: timeZone, enabled: enabled, now: Int64(clock().timeIntervalSince1970))
+    }
+
+    func debugResumeLegacyForwarding() async throws {
+        guard !running, let legacyForwarding else { throw SyncProtocolError("legacy_forwarding_disabled") }
+        try await legacyForwarding.resume()
+    }
+#endif
 
     func pause() async {
         try? await ledger.stopTrackingSyncHours()
@@ -124,13 +146,20 @@ public actor SyncUsagePublisher {
         let revision = await ledger.localContentRevision()
         let changedHours = try await ledger.syncHourRevisions()
         let accounting = try await ledger.syncPricingState()
-        guard accounting.ready else { return }
+        guard accounting.ready else {
+            try await legacyForwarding?.run(now: now)
+            return
+        }
         let rates = PricingResolver.active
         if pricing?.data != rates { pricing = (rates, PricingResolver.activeRevision) }
         let priceRevision = pricing!.revision
         let input = Input(revision: revision, hours: changedHours, rules: rules, pricing: priceRevision,
                           costRevision: localCost?.revision)
-        if lastInput == input, now < maintenanceAt, retryAt == 0 || now < retryAt { return }
+        if lastInput == input, now < maintenanceAt, retryAt == 0 || now < retryAt {
+            try await legacyForwarding?.run(now: now)
+            return
+        }
+        try await legacyForwarding?.recoverBeforeLocalPublication(now: now)
         let state = try await engine.usagePublicationState()
         let floors = try await ledger.syncDetailFloors()
         let currentHour = now - now % Self.hour
@@ -359,6 +388,7 @@ public actor SyncUsagePublisher {
         retryAt = nextRetry
         deferredHour = scheduledHour
         maintenanceAt = nextExpiry
+        try await legacyForwarding?.run(now: now)
     }
 
     private func append(_ change: SyncMutation, size: Int, to batch: inout Batch, complete: Bool) async throws {
