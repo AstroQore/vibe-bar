@@ -1965,7 +1965,7 @@ result does not depend on arrival order:
 | Case | `link` state | What counts |
 | --- | --- | --- |
 | No legacy subject of `v` with `sharing: true` in the group scope | `own` | `w` is its own writer subject from `h` (`t ≥ h`); `v`'s legacy facts are in no shared result. A writer that names a v1 producer nobody shares is never held forever |
-| Effective `reject` for `(v, w)` | `rejected` | `w` is its own writer subject from the reject record's hour; the marker does not bound `v` |
+| Effective `reject` for `(v, w)` | `rejected` | `w` is its own writer subject from the reject record's hour; the marker does not bound `v`. This holds whether or not `w` still has a marker and whether or not `v`'s legacy subject is still shared (a withdrawal does not undo a reject). With no marker and rejects on several vias, the lost decision's own via decides if one of them is that via, else the smallest via in UTF-8 order |
 | A legacy subject of `v` with sharing on, no effective decision for `(v, w)`, no contract for `v` | `waiting` | `w` is held; legacy facts of `v` count without an upper bound; days from `h` on are partial for the subject |
 | A contract for `v` with another writer that is active | `conflict` | `w` is held while its marker names `v`; the bound writer keeps counting. Reject writes a `reject` for `(v, w)` (`w` becomes `rejected`); Confirm writes a `bind`, which puts `v` in conflict (§ 9.3) |
 | A contract for `v` whose writer is revoked, and `w` is a different writer | `needs_recovery` | `w` is held (§ 9.4) |
@@ -2519,9 +2519,11 @@ revision drafts and diagnostics.
 | New writer for a producer whose bound writer is revoked | `needs_recovery`; events held; no record written |
 | A handoff record the accepted result applied is no longer readable | Writer held, `confirm_again`; confirming writes a `decision` 1 record with the same H |
 | Lost decision for w in S, w's marker now names another `via` | The lost state does not hold w; w classified as for any marker on that `via` (§ 9.2 lost rule 2) |
-| Lost decision for w in S, w's marker still names S's `via`, and separately w with no marker | w held, `confirm_again`, in both; with no marker and no readable record its partial range starts at its first event |
+| Lost decision for w in S, w's marker still names S's `via`, and separately w with no marker | w held, `confirm_again`, in both; with no marker and no readable record its partial range starts at its first countable event (a token-cost tool, no `via`) |
 | Applied `bind` for w on `v` unreadable, a valid `reject` of w at hour h present, no conflict, with and without a marker | w `rejected`, counted as its own subject from h; the lost state ignored |
 | A `rejected` writer with no marker, with no conflict and with `v` in conflict | Counted as its own subject from the reject record's hour h in both; events before h not counted; never `none` without a lower bound |
+| Reject at 12:00, marker removed, sharing withdrawn, 9 tokens at 11:00 and at 13:00 | `rejected`; 9 counted |
+| Lost bind on via B with a readable reject there at 12:00, and a reject on a smaller via A at 10:00; 9 tokens at 11:00 | B's reject decides; 0 counted |
 | One writer lost in two subjects | The subject with the smaller `via` in UTF-8 byte order decides; identical on projector, Mac index and reconciler |
 | A full owner's subject revision whose parent exists only as a copy from a viewer or writer | Orphan; that copy discarded before orphan detection; sharing paused (§ 4.6) |
 | The same subject revision digest published by two full Macs | The lower valid full owner's copy is the record; a verbatim replay by a lower-owner full Mac changes the selected child (§ 13.2) |
@@ -2567,7 +2569,7 @@ revision drafts and diagnostics.
 | The active price table changes between the calculator's entry and its last priced amount | Run fails with a pricing mismatch; nothing published; the previous result stays |
 | A frozen day whose counted writer leaves the roster, becomes unavailable, is held, or only moves subject; an applied handoff that leaves every current applied set; detail that expires | `scope_change` for the writer gone from the roster, the unavailable and the held writer and for the departed handoff; nothing for the move or the expiry; a newly counted writer or handoff is also `scope_change` |
 | Two model names that differ only in Unicode normalisation | Two models, ordered and merged by UTF-8 bytes |
-| A day whose `tokens` sum overflows, and one whose `ledger_tokens` would overflow but is `null` | First: run fails naming the overflowing record with the least id; second: no failure |
+| A day whose `tokens` sum overflows, and one whose `ledger_tokens` would overflow but is `null` | First: run fails naming, among all offending records, the one with the least id in UTF-8 order (a device record before the group record); second: no failure, because the rows of a ledger already known to be `null` are not accumulated |
 | A frozen day on which a member's fact moves to another hour off that day | `regenerate` with `correction` |
 | A withdrawal that lands on a late freeze, and on the first run after a takeover | Records that become final in that run from the reference are `unavailable` with `withdrawn`, as already-final ones are |
 | A device id twice in the calculator input; two trusted sets for one importer and subject | First: run fails; second: the higher head's set is used |
