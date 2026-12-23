@@ -1,23 +1,27 @@
-extension SyncStore {
-    static let joinCheckpointResets = "join_checkpoint_resets"
-    private static let maximumJoinCheckpointResets: Int64 = 3
+/// Keep Relay response errors distinct from the same public error returned
+/// when a join request ended without a response.
+enum SyncJoinRequest {
+    @TaskLocal static var distinguishInterruption = false
 
-    /// A replay discards staged data but retains the verified roster as
-    /// a trust floor, along with the redeemed pairing and its credentials.
-    func resetStagedJoinProgress() throws -> Bool {
+    struct Interrupted: Error {
+        let underlying: SyncRelayError
+    }
+}
+
+extension SyncStore {
+    /// Roll back staged feed data while retaining the verified roster,
+    /// redeemed accept and local identity.
+    func resetStagedJoinProgress() throws {
         let db = try db()
-        return try db.transaction {
+        try db.transaction {
             try syncRequire(try metadata("configuration")?["phase"] == .string("joining"), "not_configured")
-            let resets = try metadata(Self.joinCheckpointResets)?.integer() ?? 0
-            guard resets < Self.maximumJoinCheckpointResets else { return false }
             try db.exec("""
                 DELETE FROM packets;
-                DELETE FROM streams;
+                DELETE FROM streams WHERE verified IS NULL AND visible IS NULL;
+                UPDATE streams SET candidate = verified, dirty = 0 WHERE dirty != 0;
                 DELETE FROM records WHERE phase = \(Phase.staged.rawValue);
-                DELETE FROM metadata WHERE key = 'cursor';
+                DELETE FROM metadata WHERE key IN ('cursor', 'join_checkpoint_resets');
                 """)
-            try setMetadata(Self.joinCheckpointResets, .int(resets + 1))
-            return true
         }
     }
 }

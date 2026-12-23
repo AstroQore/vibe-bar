@@ -28,8 +28,11 @@ code from a Mac that is already in the group, on either path. No account is
 involved in joining, and syncing never uses the sign-in.
 
 After approval, the joining device saves each page of history with its
-cursor. An interrupted join resumes from the last committed page, including
-after the app restarts. The device verifies the admission and current
+cursor. A lost connection or app restart resumes from the last committed
+page. If the relay rejects a request or the device rejects a page, the next
+attempt starts at the beginning with the verified roster chain retained.
+A detected roster fork requires leaving the local workspace before pairing
+again. The device verifies the admission and current
 rosters before installing membership, then drains the feed to make the
 authorized history visible. If the roster adds a read grant during the
 download, the device revisits earlier pages for history it could not yet

@@ -301,36 +301,41 @@ extension DeviceSyncEngine {
               let join = try await store.metadata("join")?["join"] else { throw SyncProtocolError("missing_pairing") }
         let invitation = try SyncInvitation(text: code, allowLoopback: allowLoopback)
         let accept: SyncJSON
-        if let saved = try await store.metadata("accept") { accept = saved }
-        else {
-            let sealed = try await current.relay.slot(invitation.pairingID, .accept)
-            accept = try SyncPairing.open(sealed, slot: .accept, invitation: invitation)
-            // Fetching authenticated changes consumes the accept slot.
-            try await store.setMetadata("accept", accept)
-        }
-        try SyncPairing.validate(accept, slot: .accept)
-        let device = accept["device"]!.text!
         let pin: SyncRosterPin
         let collections: Set<String>
         do {
-            (pin, collections) = try await stageJoinFeed(current, genesis: invitation.genesis, device: device)
-            try SyncPairing.verifyAcceptance(accept, join: join, pin: pin)
-        } catch let error as SyncProtocolError where ["truncated_chain", "broken_chain", "join_cursor_stalled"].contains(error.code) {
-            guard try await store.resetStagedJoinProgress() else { throw error }
-            // The next attempt can replay from genesis with the saved accept.
-            // Report a retryable feed error so clients keep the pairing open.
-            throw SyncProtocolError("feed_not_drained")
+            (accept, pin, collections) = try await SyncJoinRequest.$distinguishInterruption.withValue(true) {
+                let accept: SyncJSON
+                if let saved = try await store.metadata("accept") { accept = saved }
+                else {
+                    let sealed = try await current.relay.slot(invitation.pairingID, .accept)
+                    accept = try SyncPairing.open(sealed, slot: .accept, invitation: invitation)
+                    // Fetching authenticated changes consumes the accept slot.
+                    try await store.setMetadata("accept", accept)
+                }
+                try SyncPairing.validate(accept, slot: .accept)
+                let (pin, collections) = try await stageJoinFeed(current, genesis: invitation.genesis, device: accept["device"]!.text!)
+                try SyncPairing.verifyAcceptance(accept, join: join, pin: pin)
+                return (accept, pin, collections)
+            }
+        } catch let interruption as SyncJoinRequest.Interrupted {
+            throw interruption.underlying
+        } catch {
+            if error is SyncRelayError || error is SyncProtocolError {
+                try await store.resetStagedJoinProgress()
+            }
+            throw error
         }
         let floors = try SyncPairing.floors(accept["heads"]!)
         var ready = current
         ready.pin = pin
         ready.floors = floors
-        ready.configuration.device = device
+        ready.configuration.device = accept["device"]!.text!
         ready.configuration.phase = .member
         // Keep the notifications recoverable if the process exits after install,
         // while the records are still staged or before observers are notified.
         try await store.install(pin, metadata: [("configuration", ready.configuration.wire), ("floors", accept["heads"]),
-            ("join", nil), ("accept", nil), (SyncStore.joinCheckpointResets, nil),
+            ("join", nil), ("accept", nil), ("join_checkpoint_resets", nil),
             (Self.joinDrainCollections, .array(collections.sorted().map(SyncJSON.string)))])
         context = ready
         _ = try await pruneInvitations(ready)
@@ -347,7 +352,7 @@ extension DeviceSyncEngine {
         for _ in 0..<10_000 {
             let page = try await current.relay.changes(current.workspace, token: current.identity.token, after: cursor, wait: 0)
             try Task.checkCancellation()
-            try syncRequire(page.drained || page.next != cursor, "join_cursor_stalled")
+            try syncRequire(page.drained || page.next != cursor, "feed_not_drained")
             // Defer judging the staged history until admission and its floors
             // have been verified and the member can import the keys.
             pin = try await store.apply(SyncFeedPage(holding: page), workspace: current.workspace,

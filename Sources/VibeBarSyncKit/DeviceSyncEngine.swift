@@ -823,8 +823,11 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     ///   freshness baseline is set, so the next synchronization classifies
     ///   every device exactly as if this call had not happened. Nothing is
     ///   counted as fresh in this mode.
+    @TaskLocal package static var beforePresenceRefresh: (@Sendable () async -> Void)?
+
     private func refreshStates(_ current: Context, revision: UInt64, observing: Bool = true) async throws -> Bool {
         guard revision == pollRevision, !sleeping else { return false }
+        if let hook = Self.beforePresenceRefresh { await hook() }
         let baseline = awakeSince == nil || !observing
         var nextObserved = observed
         let latest = current.pin!.latest!
