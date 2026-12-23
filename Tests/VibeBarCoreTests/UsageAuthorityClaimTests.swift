@@ -434,4 +434,3 @@ extension UsageAuthorityClaimTests {
         try await assertNoClaim(nodes[0], observer: nodes[1])
     }
 }
-
