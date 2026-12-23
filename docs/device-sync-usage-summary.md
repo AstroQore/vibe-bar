@@ -514,20 +514,32 @@ Identifier `day/g/-/<tool>/<day>` for the group view and
 | `models` | array of at most 20 `[name, tokens, micros]` | Sorted by micros descending, then tokens descending, then name ascending by UTF-8 bytes; each row bounded by the day's totals, as in `usage_cost_day` |
 | `models_truncated` | boolean | True when more models existed or a full device's own rows were already truncated; the remainder is unattributed |
 | `sources` | array of distinct strings, ascending | Which contributions are in the figure: `full_snapshot`, `writer_hour`, `legacy_hour` |
-| `partial` | boolean | True when a subject in this record's scope has an unknown contribution on this day: history not yet forwarded, a known gap, a failed coverage check, or a writer waiting for a link decision or held by a conflict (§ 6 step 11, § 8.7); always true when `final` is `"unavailable"` |
+| `partial` | boolean | True when a subject in this record's scope has an unknown contribution on this day: history not yet forwarded, a known gap, a failed coverage check, or a writer waiting for a link decision or held by a conflict (§ 6 step 11, § 8.7); always true when `final` is `"unavailable"`. A marking on records that exist for a determinable tool; the unknown range itself is stated by the state record (§ 4.11) |
 | `final` | `null`, `"frozen"`, `"regenerate"` or `"unavailable"` | `null`: not final, recomputed each run. `frozen`: final, carried exactly as published (§ 6 step 12). `regenerate`: final, and a later change would alter it; the amounts stay as frozen and `final_reason` says what changed. `unavailable`: final and including history whose sharing was withdrawn; amounts 0, `models` empty |
 | `final_reason` | `null` or one of `"late"`, `"new_history"`, `"correction"`, `"scope_change"`, `"awaiting_link"`, `"withdrawn"` | `late` only with `frozen` (first computed after its detail could have begun to expire); `withdrawn` only with `unavailable`; the other four only with `regenerate`. Required for `regenerate` and `unavailable`, otherwise `null` or `late` |
 
 Group totals are read from group records. A reader never adds device records
 to get a group figure. A day with no usage in a scope and no unknown
-contribution has no record. A day on which a subject's contribution is
-unknown always has a record in that subject's device scope and in the group
-scope, with zero amounts if nothing is known yet and `partial: true`, so an
-unknown day is never shown as a zero or as an absent day (§ 8.7 says which
-days). Where the unknown range itself is unknown (history unknown, § 8.7), no
-day can be marked; the subject's state record says so instead (§ 4.11). Days
-on or before the manifest's `unrecoverable_through` have no record and are
-shown as unrecoverable (§ 4.4).
+contribution has no record. An unknown day always has a definite state
+recoverable from the state record: the subject's `partial_from` and `gaps`
+(§ 4.11) are authoritative for which days are unknown (§ 8.7 says which).
+Where a tool can be determined (the subject has usage, or the scope has
+another record, for that tool and day), the day records are also marked
+`partial: true`; no record is created for a tool that cannot be determined,
+so there are no synthetic tool records. Two reader rules follow:
+
+- A reader does not judge group completeness from the group day record's
+  `partial` flag alone; it also reads the state records of the subjects in
+  scope. A group record can read `partial: false` on a day that a subject
+  with no determinable tool leaves unknown.
+- A query range with no day records that intersects a state's unknown range
+  reads as "no known usage yet, history incomplete", never as 0 tokens and
+  $0.
+
+Where the unknown range itself is unknown (history unknown, § 8.7), no day
+can be marked; the subject's state record says so instead (§ 4.11). Days on
+or before the manifest's `unrecoverable_through` have no record and are shown
+as unrecoverable (§ 4.4).
 
 The validator also checks that the sum of a day's inputs fits: a projector
 whose day total would exceed the amount bound does not publish that record;
@@ -1121,8 +1133,9 @@ receives as an input.
    the store keeps only an owner's newest visible state. The projector
    therefore keeps it in its own table, `usage_legacy_trusted(importer,
    subject, head, head_hash, coverage, facts)`, in its sync database, not in
-   the derived index. Each match replaces the row with the facts as decoded
-   (the forwarded objects, which step 3 onwards need for H, bucketing and
+   the derived index. Each match replaces the row with the facts as decoded,
+   sorted by `lid` in UTF-8 byte order when the set is built (the forwarded
+   objects, which step 3 onwards need for H, bucketing and
    pricing) and the coverage payload. The table survives a deletion and
    rebuild of the derived index (§ 12.3) and is lost only with the sync
    database itself (leaving the group, a reset of this Mac's sync state). A
@@ -1150,14 +1163,18 @@ receives as an input.
    counts only when `t < H` of its effective contract; a bound writer's event
    counts only when `t ≥` its record's `start`; a writer counted as its own
    subject because of an unlinked or rejected marker counts from its marker
-   hour; writers that are waiting, conflicting, need recovery or must be
-   confirmed again are held and do not count, and their subjects get partial
-   days (step 11). A writer's
+   hour; writers that are waiting, conflicting (other than a writer whose
+   applied decision § 9.3 keeps), need recovery or must be confirmed again
+   are held and do not count, and their subjects get partial days
+   (step 11). A writer's
    `usage` counts only once the projector has verified a `device` head for
    that writer: `device` and `usage` are separate heads, and the marker's
    ordering before v2 usage holds within the writer's feed, not across
    collections at a reader. No writer-subject record (§ 4.6) is created
-   before this check. Excluded counts go to the difference report.
+   before this check. A writer bound by a contract but held because its
+   `device` head is not verified yet is held from its contract's `start`,
+   and the days from H of the legacy subject it is bound to are partial.
+   Excluded counts go to the difference report.
 4. **Exclude non-usage.** Each legacy fact is put in exactly one class, in
    this priority: `after_handoff` (`t ≥ H` of an effective contract),
    `out_of_bounds` (never forwarded; counted by the importer, § 4.9),
@@ -1297,9 +1314,16 @@ receives as an input.
     `DeviceSyncPreferences.swift:7–8`) do not change the group scope.
 
     Partial days: for each subject whose contribution is unknown on some
-    days (§ 8.7 for legacy history; § 9.2 for held writers), the projector
-    writes a device record and a group record for each such day, with zero
-    amounts when nothing else is known and `partial: true`.
+    days (§ 8.7 for legacy history; § 9.2 for held writers), the state
+    record's `partial_from` and `gaps` state the unknown range; that is the
+    authoritative statement. Where a tool can be determined for such a day,
+    the projector also writes the subject's device record and the group
+    record for that tool and day with `partial: true`, with zero amounts when
+    nothing else is known. It never writes a record for a tool it cannot
+    determine (for example a subject still backfilling with no fact
+    forwarded yet): that subject has a state record carrying the range and no
+    day record, and another device's complete record on the same day keeps
+    `partial: false` in its device scope (§ 4.5's reader rules).
 12. **Final days.** Let R be the index retention instant, the start of the
     current UTC hour minus 400 days (`SyncUsageIndex.swift:194`); the index
     deletes request detail with `ts < R` (`:248–257`). The earliest instant a
@@ -1320,14 +1344,45 @@ receives as an input.
     earliest instant of the oldest day label not yet frozen, so its own index
     never expires detail first; other Macs keep today's retention.
 
-    Later changes are reported, not applied. When, after the freeze, an
-    indexed input that falls on a frozen day changes (a full device's day
-    row: `correction`; a forwarded legacy fact that appears: `new_history`,
-    or changes: `correction`; a subject entering or leaving the scope, or a
-    handoff decision covering that day: `scope_change`), the projector sets
-    `final: "regenerate"` with that reason on the group record and the
-    affected subject's device records and changes nothing else. Two
-    exceptions:
+    The freezing unit is a record id. Freezing applies to the
+    `usage_summary_day` record ids that exist when the day becomes final. A
+    frozen record does not stop a record with another scope or subject that
+    did not exist before from being generated for the same day: the new
+    record follows the first-finalisation rules above (frozen, or frozen
+    with `late` when its detail may be gone), and the existing frozen
+    records keep their amounts, tokens and models. `unrecoverable_through`
+    still wins: no first generation fills a day on or before it. A newly
+    created device record is never a reason to recompute an existing frozen
+    group record, after a takeover as well.
+
+    Later changes are reported, not applied. For each frozen record the
+    projector keeps a fingerprint of what it was computed from: per full
+    device a digest of its raw rows for that tool and day, per legacy
+    subject the `lid` and fact hash of each counted fact, the counted
+    writers, the applied handoff records, and a scope snapshot reference.
+    The scope snapshot is the sorted member ids of the legacy subjects and
+    full devices in the record's scope at freeze; the fingerprint holds only
+    its digest (taken over an object holding the list, never over a bare
+    array, § 11), and the calculator returns the snapshots (digest → member
+    ids) once, beside the fingerprints, rather than a member list per frozen
+    day. Fingerprints and snapshots are local evidence, kept beside the
+    result the projector holds and passed back in its reference input; no
+    record of § 4 carries them. When, after the freeze, an indexed input that
+    falls on a frozen day changes, the projector compares it with the
+    fingerprint and sets `final: "regenerate"` on the group record and the
+    affected subject's device records, changing nothing else, with:
+
+    - `scope_change`: a legacy subject or full device that was not a member
+      of the scope snapshot now contributes, a member leaves the scope, a
+      writer's counted events enter or leave, or a handoff decision covering
+      that day changes;
+    - `new_history`: a subject that was already a member of the scope
+      snapshot gets its first facts for that day later (a forwarded legacy
+      fact that appears);
+    - `correction`: changed rows of a device already in the fingerprint, or a
+      changed forwarded legacy fact.
+
+    Two exceptions:
 
     - Withdrawal (§ 8.8). A frozen figure that includes withdrawn legacy
       history is not shown as current, and V1 does not split one: the
@@ -1418,9 +1473,9 @@ Adoption is the one activation point:
    request lists, and the cut of the old local path at H (§ 9.5), so a bound
    machine's v1 copy is cut in the same step that starts counting its writer.
    Group figures come from group records, device cards from device records,
-   subject labels from state records. The last accepted manifest, day and
-   state payloads live in the kernel store, so a relaunch shows them before
-   the network answers.
+   subject labels and history completeness from state records (§ 4.5's
+   reader rules). The last accepted manifest, day and state payloads live in
+   the kernel store, so a relaunch shows them before the network answers.
 3. After adoption it never falls back automatically: whatever goes wrong, it
    keeps the last accepted result as A12 (a) says. Leaving the group clears
    adoption.
@@ -1456,9 +1511,10 @@ owner rules, each kind paged within 32 KiB (§ 4.2), and keeps no request
 index and no price table. Before adoption it uses `SyncViewer.usageDays()` as
 today; the first accepted manifest switches it, and adoption and the last
 accepted result live in the kernel store. Totals, trend, heatmap, tool and
-model lists come from group records; the device list comes from device
-records, one card per logical device by § 7.1, labelled per device and not as
-shares of the total (`UsageReport.swift:177–188` computes `byDevice`
+model lists come from group records, completeness from state records by
+§ 4.5's reader rules; the device list comes from device records, one card
+per logical device by § 7.1, labelled per device and not as shares of the
+total (`UsageReport.swift:177–188` computes `byDevice`
 fractions of the range total today and must change). Subject names come from
 subject records, statuses from state records, and § 7.1 item 6 applies.
 Widgets keep reading the snapshot; a subject name in a widget is
@@ -1470,7 +1526,10 @@ Four things are shown separately: when the statistics were generated
 ("Updated <time>", from `generated_at`); whether they are updating or catching
 up (§ 7.4, hints, not completeness claims); source health (from device state,
 V2 § 9); and history completeness (state records and `final` markings).
-Device views are independent per-device figures, never drawn as parts of a
+Completeness comes from the state records' unknown ranges (`partial_from`,
+`gaps`), not from a group day record's `partial` flag alone, and a range with
+no day records that intersects an unknown range reads "No known usage yet:
+history incomplete", never 0 tokens and $0 (§ 4.5). Device views are independent per-device figures, never drawn as parts of a
 whole. The iPhone shows the same text from the same records, except that
 actions (turn on, take over, confirm, resolve) exist only on Macs and the two
 reasons only the statistics Mac knows ("storage full", "group too large").
@@ -1484,8 +1543,8 @@ reasons only the statistics Mac knows ("storage full", "group too large").
 | Updating (A8) | Last accepted figures, "Updating statistics" |
 | Catching up | Unified figures, "Catching up with newer device data" |
 | Stale | Last accepted figures, "Not updated since <time>" and why: statistics Mac offline or revoked, a newer manifest rejected (waiting for inputs, could not be verified, newer format); on the statistics Mac also storage full or group too large |
-| History importing | "Importing history through <forwarded_through>"; unknown days partial; with `storage_limit`, "History sharing paused: shared storage is full" |
-| History gap | Partial days marked; "History incomplete" with the ranges and the reason |
+| History importing | "Importing history through <forwarded_through>"; unknown days from the state record, their day records partial where a tool is known; with `storage_limit`, "History sharing paused: shared storage is full" |
+| History gap | "History incomplete" with the state record's ranges and the reason; day records in those ranges partial where a tool is known |
 | Earlier history missing | "History before <first import> is not held by the importing Mac"; no day marked |
 | History unknown | "History not available yet" with the reason (`not_started`, `coverage_missing`, `importer_unavailable`, `revision_missing`); no day marked; the group total labelled "Does not include all history of <name>" |
 | History check failed | "History could not be verified"; last trusted history kept, later days partial |
@@ -1917,29 +1976,36 @@ candidates (§ 4.7).
 
 ### 9.3 Conflicts
 
-A conflict never takes the minimum or the maximum. It freezes and asks
-(A12 (c)). Handoff records are evidence that stays: a record written on a
-claim branch that later loses is still valid (§ 4.7), so decisions advanced
-on different branches meet as a conflict and stay frozen until the statistics
-Mac resolves it; a late branch never silently replaces a fixed H.
+A conflict never settles H at the minimum or the maximum. It freezes what
+was applied and asks (A12 (c)); the provisional bound of row (c) below holds
+writers back and decides nothing. Handoff records are evidence that stays: a
+record written on a claim branch that later loses is still valid (§ 4.7), so
+decisions advanced on different branches meet as a conflict and stay frozen
+until the statistics Mac resolves it; a late branch never silently replaces a
+fixed H.
 
 The applied set is the set of handoff records a reference result applied,
 read from its state records (§ 4.11). For the projector the reference is its
 own last published result, or after a takeover the result it inherited
 (§ 6 step 12); for a Mac reader, its index and its custom selections, the
-result it accepted; nothing before adoption. While `v` is in conflict:
+result it accepted; nothing before adoption. While `v` is in conflict,
+applied decisions stay applied. The surviving applied set is the applied
+set's still-valid records of `v` that are among the conflicting tips:
 
-- if the applied set contains a still-valid record of `v` among the
-  conflicting tips, that record's decision stays applied, unchanged;
-- otherwise no decision is applied: `v`'s legacy facts count for `t` before
-  the earliest `hour` among the conflicting `bind` tips, and every writer
-  involved is held.
+| Surviving applied set | `v`'s legacy facts | Writers |
+| --- | --- | --- |
+| (a) Coherent and contains a `bind` | Bounded at that confirmed H (`t < H`) | The bound writer counted from `start`; an applied `reject` keeps its writer counted as its own subject; every other writer in the conflict held |
+| (b) Coherent and contains only `reject`s | No upper bound | The rejected writers counted as their own subjects from their marker hours; every other writer in the conflict held |
+| (c) Empty, or its records disagree | Bounded at the earliest disputed `bind` hour when any `bind` tip exists; no bound when the conflict is between `reject`s only | Every writer in the conflict held |
 
-Either way, every day from the earliest conflicting hour through the current
-day is partial for the subject and the group, and the subject shows "Move
-conflict" with the writers and hours involved. Two paths with the same
-records and the same applied set give the same result whatever the arrival
-order (§ 12.2). Nothing is deleted (§ 9.5), so the resolution loses no data.
+A conflict between `reject`s only arises when one writer's `reject` tips
+disagree on `hour`: no tip moves `v`'s history, so in (c) it stays unbounded,
+and the writer is held until a resolution. In all three rows, every day from
+the earliest conflict hour through the current day is partial for the
+subject and the group, and the subject shows "Move conflict" with the
+writers and hours involved. Two paths with the same records and the same
+applied set give the same result whatever the arrival order (§ 12.2).
+Nothing is deleted (§ 9.5), so the resolution loses no data.
 
 Resolving. The user resolves on the statistics Mac by choosing one of the
 conflicting decisions. The projector writes a resolution (§ 4.7) that names
@@ -2100,6 +2166,25 @@ manifest (§ 7.1) decides when a device switches. With the gate off no new
 collection, roster version or network write appears and nothing a user sees
 changes.
 
+Order. Stage 2 merges before stage 1: the calculator is offline and needs no
+kernel change, so it carries temporary decoders, subject revision selection
+and handoff validation of its own until stage 1 lands, and then hands them to
+the kernel (`VibeBarSyncKit`) as the table below says. Stages 3–5 follow
+stage 1.
+
+| Layer | Owns |
+| --- | --- |
+| `VibeBarSyncKit` shared rules (from stage 1) | Wire validation, decoding of verified payloads, subject revision-chain selection (§ 4.6), handoff legality and conflict resolution (§ 9.2–9.3). They hand the calculator resolved inputs, the same on Mac and iPhone |
+| Core calculator (`UsageProjection`) | Time filtering and handoff bounds on resolved decisions, per-axis winners, pricing, aggregation, final days and freezing (§ 6 steps 3–13) |
+| Reference reconciler (§ 12.1) | Its own independent business decisions (handoff outcomes, winners, bounds, pricing totals, markings), reached by its own route; it never calls the calculator |
+
+There is exactly one production entry point, `UsageProjection.run`; the
+projector, custom selections and the debug entry all go through it, and the
+reconciler is reachable only from tests and the debug comparison. Every new
+digest input is an object at the top level (a list goes inside a named
+field, never hashed as a bare array), and the public digest entry used for
+the records of this page rejects a non-object top-level value.
+
 ### Stage 1: protocol and kernel compatibility
 
 Goal: every new record can be stored, parsed, validated and read safely.
@@ -2156,8 +2241,10 @@ per-axis winners with scope-parameterised views beside today's, account
 rules with the Grok remainder, pricing moved out of `RemoteUsageLedger` into
 a shared function returning `nil` when unpriced, group, device and state
 records, final days with their markings, inheritance and
-`unrecoverable_through`), and the reference reconciler (§ 12.1). No Relay,
-no user interface.
+`unrecoverable_through`), with the temporary decoders, revision selection and
+handoff validation that move to `VibeBarSyncKit` when stage 1 lands (see
+Order above), and the reference reconciler (§ 12.1). No Relay, no user
+interface.
 
 Acceptance: every § 12.2 fixture that needs no Relay passes; the
 three-device coverage case counts once; winners follow a changed selection;
@@ -2166,7 +2253,9 @@ negative deduction (two fulls at 100, a deduction of 100, a writer at 20:
 120) is inherited at 120 by a takeover whose full baseline has moved to 230;
 shuffled order, splitting and paging leave the output unchanged; model ties
 are deterministic; two Macs in different zones produce byte-identical
-records; the reconciler agrees independently.
+records; the reconciler agrees independently, on records and fingerprints,
+and a mutated day or fingerprint makes the comparison fail;
+`UsageProjection.run` is the only production entry point.
 
 ### Stage 3: v1 history forwarding and the Mac's raw index
 
@@ -2276,14 +2365,21 @@ and states. Its inputs are the raw full `usage_cost_day`, `usage_token_day`
 and `usage_hour` records, writer `usage_hour`, `usage_legacy_hour`,
 `usage_legacy_coverage`, subject and handoff records, the group scope, the
 reference result's state records (the applied set, § 9.3), the frozen day
-records and `unrecoverable_through` the projector holds or inherited (§ 6
-step 12), the trusted legacy sets (`usage_legacy_trusted`, § 6 step 1), `now`
-and a fixed price table. It may reuse wire DTOs, day formatting and the
-per-model price functions (themselves checked against hand-computed amounts);
-it must not reuse the index's winner columns, the `usage_*_adjusted` views,
-`SyncCostAuthority.table` or the projector's aggregation. It compares its
-expected group, device and state records with the published ones per day, tool
-and model, in integer micros and tokens. The debug entry asks for a closed day
+records, `unrecoverable_through`, fingerprints and scope snapshots the
+projector holds or inherited (§ 6 step 12), the trusted legacy sets
+(`usage_legacy_trusted`, § 6 step 1), `now` and a fixed price table. It may
+reuse wire DTOs, day formatting and the per-model price functions (themselves
+checked against hand-computed amounts); it must not reuse the index's winner
+columns, the `usage_*_adjusted` views, `SyncCostAuthority.table` or the
+projector's aggregation, and it reaches handoff decisions by a route that is
+not a restatement of the calculator's: a different data shape and a different
+order of evaluation. It is internal to `VibeBarCore` (tests reach it with
+`@testable import`), so the calculator stays the only production entry point
+(§ 11). It returns its expected group, device and state records with their
+fingerprints (and, for a custom scope, the days that cannot be computed), and
+compares them with the published ones per day, tool and model, in integer
+micros and tokens; a mutation test shows the comparison fails on an altered
+day and on an altered fingerprint. The debug entry asks for a closed day
 window on large groups and reports how many records it loaded.
 
 ### 12.2 Fixtures
@@ -2291,8 +2387,10 @@ window on large groups and reports how many records it loaded.
 Each fixture is a fixed set of synthetic records with a hand-written expected
 result. Each runs with arrival order, commit splitting and page boundaries
 shuffled; for the same final roster, inputs, claim chain, decisions, reference
-state records, frozen records, trusted legacy sets, `now` and rules, the
-published result must be identical.
+state records, frozen records, fingerprints, trusted legacy sets, `now` and
+rules, the published result must be identical, and so must the calculator's
+other outputs: trusted sets, fingerprints and scope snapshots, writer
+revision drafts and diagnostics.
 
 | Fixture | Expectation |
 | --- | --- |
@@ -2352,12 +2450,16 @@ published result must be identical.
 | New writer for a producer whose bound writer is revoked | `needs_recovery`; events held; no record written |
 | A handoff record the accepted result applied is no longer readable | Writer held, `confirm_again`; confirming writes a `decision` 1 record with the same H |
 | A conflicted `via` with an applied set naming one of the conflicting records, versus an empty applied set | With it: that decision applied; without: legacy facts before the earliest conflicting hour, writers held; identical on projector, Mac index and reconciler for the same state records |
+| An applied `reject` for w2, then a conflicting w2 `bind` at H = 12:00; `v` has 100 tokens after 12:00, w2 has 200 after 12:00 | § 9.3 row (b): `v` unbounded, w2 still `rejected` and counted as its own subject; group 300 tokens; days from the earliest conflict hour partial |
+| One writer's two `reject` tips for `v` at different hours, no `bind` tip, empty applied set | § 9.3 row (c) between rejects: `v` unbounded; the writer held; days from the earlier hour partial; "Move conflict" |
+| A writer bound by a contract whose `device` head is not verified at this snapshot | Its events held from the contract's `start`; the legacy subject's days from H partial; no writer-subject record written |
 | Legacy subject withdrawn after a contract | Legacy facts drop out of non-final days; the writer's events from `start` stay in the group under the writer's UUID, bucketed in the legacy zone its state record states |
 | Bound writer with sharing on | Writer not a separate subject in the group scope; counted once; one device card |
-| A writer that appeared as its own device and was bound later | One card: the legacy subject's records plus the writer's earlier records, labelled |
+| A writer that appeared as its own device and was bound later, some of its days already final | Frozen device records stay under its UUID; non-final days move under the legacy subject; one card: the legacy subject's records plus the writer's earlier records, labelled |
 | One malformed `usage_legacy_hour` in a head | That record ignored; the rest of the head visible; stream `current`; coverage check fails for that subject |
 | One malformed `usage_summary_day` in a head | Stream `current`; the manifest never matches; readers show "Updating", then stale after 1,200 s at that head; the previous result stays |
 | Backfill half done | Each batch visible as it lands; the importer's own usage keeps updating; days from `forwarded_through` to today `partial` |
+| Coverage `backfilling` with `forwarded_through` set and `fact_count` 0; another device has a complete day on the same day | The state record carries the unknown range; no day record for that subject; the other device's record stays `partial: false` in its device scope; a range with no day records reads as no known usage, history incomplete |
 | Sharing on, coverage not yet visible (or both times `null` while `backfilling`) | History unknown (`not_started`); no figure presented as complete or zero; group total labelled |
 | Coverage visible, revision 1 not yet | History unknown (`revision_missing`); state record written; group total labelled |
 | A correction to an old hour during catch-up | `pending` covers it; those days partial until forwarded |
@@ -2366,6 +2468,8 @@ published result must be identical.
 | A day becomes final | Frozen while all its detail is in the index; `final: "frozen"`; the index then expires its detail and nothing changes |
 | The projector Mac is off for a week across a day's freeze point | Its index keeps the detail until the day is frozen; a day it had published is frozen unchanged; a day it never published is computed from what remains with `late` |
 | A frozen day gains forwarded legacy facts, or a full device corrects its row for it | Amounts unchanged; `regenerate` with `new_history` or `correction` |
+| A frozen day gains facts from a subject that was not in its scope snapshot, and separately from one that was | Group record `regenerate` with `scope_change` for the first, `new_history` for the second; amounts unchanged |
+| A device record that did not exist when the day froze is generated for it (also after a takeover) | The new record frozen by the first-finalisation rules (`late` when its detail may be gone); the existing frozen group record unchanged and not recomputed; nothing generated on or before `unrecoverable_through` |
 | A subject whose legacy history is in frozen days is withdrawn | Those device records and the group records of the same tool and day `unavailable`, zero, partial; non-final days recomputed without it |
 | A writer `own` with events, then sharing enabled for its producer, one of its counted days already final, the two subjects in different zones | Non-final days: writer held, days partial; the frozen day keeps its snapshot with `regenerate` and `awaiting_link`, never combined with legacy facts; after confirmation non-final days are counted under the legacy subject with the same H and relabelled in its zone |
 | A custom selection over final days | "Cannot be computed", never zero |
@@ -2501,6 +2605,33 @@ Each was an open question; V1 implements the answer.
     for the catching-up hint (§ 7.4) and for "Updating" to turn stale (A8),
     matching the viewer's default quota stale bound
     (`docs/device-sync-collections.md` lines 147–149).
+11. **A conflicted `via`.** Applied decisions stay applied: a coherent
+    surviving `bind` keeps v1 bounded at its confirmed H; a coherent
+    surviving set of `reject`s leaves v1 unbounded with the rejected writers
+    counted as their own subjects; otherwise v1 is bounded at the earliest
+    disputed `bind` hour (unbounded between rejects only) and every writer
+    in the conflict is held. Days from the earliest conflict hour are
+    partial in all three (§ 9.3).
+12. **What freezing covers.** Freezing applies to existing day record ids. A
+    record that did not exist at the freeze is generated by the
+    first-finalisation rules, never on or before `unrecoverable_through`,
+    and never makes an existing frozen group record recompute. Later changes
+    are told apart by a scope snapshot reference in the fingerprint:
+    `scope_change` for a non-member that now contributes, `new_history` for
+    a member's first facts, `correction` for changed rows already in the
+    fingerprint (§ 6 step 12).
+13. **Unknown days without a tool.** No synthetic tool records. The state
+    record's `partial_from` and `gaps` are authoritative; `partial` is set
+    only on day records with a determinable tool, and readers never judge
+    completeness from a group record's flag alone or read an unknown range
+    with no records as zero (§ 4.5).
+14. **Stage order and ownership.** Stage 2 merges before stage 1. The
+    calculator's decoders, revision selection and handoff validation are
+    temporary and move to `VibeBarSyncKit` shared rules when stage 1 lands;
+    the calculator keeps time filtering, winners, pricing, aggregation and
+    freezing; the reconciler keeps its own independent decisions. One
+    production entry point, `UsageProjection.run`; every new digest input is
+    an object at the top level (§ 11).
 
 ### 13.2 Still open
 
