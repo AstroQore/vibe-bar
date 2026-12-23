@@ -791,15 +791,15 @@ Identifier `v1cov/<via>`.
 | `subject`, `via` | as above | |
 | `state` | `"backfilling"`, `"catching_up"`, `"complete"`, `"gap"`, `"withdrawn"` | § 8.7 |
 | `first_sequence` | integer ≥ 1 or `null` | Lowest v1 batch sequence in the importer's ledger (`remote_imported_batches`); above 1 means earlier history is not held |
-| `snapshot_sequence` | integer or `null` | The ledger's `last_sequence` when the current backfill began (the first one, or the one after a restore, § 8.8) |
-| `imported_through` | integer or `null` | The `last_sequence` whose facts are all forwarded or excluded |
+| `snapshot_sequence` | integer ≥ 0 or `null` | The ledger's `last_sequence` when the current backfill began (the first one, or the one after a restore, § 8.8) |
+| `imported_through` | integer ≥ 0 or `null` | The `last_sequence` whose facts are all forwarded or excluded |
 | `forwarded_through` | UTC hour or `null` | Defined from the ledger scan, not from forwarded facts. During `backfilling`: every due ledger fact with `t` before this hour is forwarded or counted as excluded; facts at or after it may not be forwarded yet. Backfill runs in hour order, so this advances with each commit, whether the hours examined held eligible facts, only `out_of_bounds` facts or none. `null` before the first commit. When the backfill finishes it is the hour after the newest due ledger fact examined (forwarded or excluded), or the hour after the forwarder's clock at that moment if the ledger held no due fact for this producer; afterwards it only moves forward, to the hour after the newest due fact forwarded or excluded |
 | `pending` | array of at most 16 `{"from", "to"}` | Hour ranges (Unix seconds, `from` inclusive, `to` exclusive) in which the ledger holds new or corrected facts not yet forwarded, below `forwarded_through`. Adjacent ranges merge; past 16 entries the last widens to cover the rest. Empty when none |
-| `first_t`, `last_t` | integers or `null` | Earliest and latest forwarded `t` |
-| `fact_count` | integer ≥ 0 | Facts currently forwarded for this producer, `context_size` facts included and `out_of_bounds` facts not (they are never forwarded). `fact_count + excluded.out_of_bounds` = the ledger's due facts for this producer. V1 never deletes forwarded facts because of a handoff (§ 9.5), so no handoff term enters this identity |
+| `first_t`, `last_t` | integers or `null` | Earliest and latest forwarded `t`; both `null` exactly when `fact_count` is 0 |
+| `fact_count` | integer ≥ 0 | Facts currently forwarded for this producer, `context_size` facts included and `out_of_bounds` facts not (they are never forwarded). `fact_count + excluded.out_of_bounds` = the ledger's due facts for this producer, over the range the state covers (§ 8.7): in `complete`, every due fact up to `imported_through`; in `backfilling`, the due facts before `forwarded_through`; in `catching_up`, the same less the facts inside `pending`; in `gap`, the due facts the ledger holds outside the listed gaps; `withdrawn` claims none. V1 never deletes forwarded facts because of a handoff (§ 9.5), so no handoff term enters this identity |
 | `facts_digest` | 43-char digest | § 4.1, over exactly the `fact_count` forwarded facts |
 | `excluded` | `{"out_of_bounds": n}` | Ledger facts not forwarded. Classes decided from the facts themselves (`context_size`) or from a contract (`after_handoff`) are not counted here; the difference report computes them (§ 8.6) |
-| `gaps` | array of at most 16 `{"from", "to", "reason"}` | Known missing ranges. `from` and `to` are Unix seconds, `from` inclusive and `to` exclusive; `from` is `null` only for `before_first_sequence` (start unknown), `to` is `null` only for an open-ended gap (`storage_limit` while forwarding is paused, § 8.5; `v1_stuck` while ongoing). Reasons `before_first_sequence`, `out_of_bounds` (the hour of each excluded fact; adjacent hours merge, and past 16 entries the last entry widens to cover the rest), `v1_stuck`, `storage_limit` (§ 8.5) |
+| `gaps` | array of at most 16 `{"from", "to", "reason"}` | Known missing ranges. `from` and `to` are Unix seconds, `from` inclusive and `to` exclusive; `from` is `null` only for `before_first_sequence` (start unknown), `to` is `null` only for an open-ended gap (`storage_limit` while forwarding is paused, § 8.5; `v1_stuck` while ongoing) or for a `before_first_sequence` gap whose end no held fact bounds. Reasons `before_first_sequence`, `out_of_bounds` (the hour of each excluded fact; adjacent hours merge, and past 16 entries the last entry widens to cover the rest), `v1_stuck`, `storage_limit` (§ 8.5) |
 | `updated_at` | integer | Display only |
 
 ```json
@@ -2052,14 +2052,16 @@ set's still-valid records of `v` that are among the conflicting tips:
 
 | Surviving applied set | `v`'s legacy facts | Writers |
 | --- | --- | --- |
-| (a) Coherent and contains a `bind` | Bounded at that confirmed H (`t < H`) | The bound writer counted from `start`; an applied `reject` keeps its writer counted as its own subject from that record's hour; every other writer in the conflict held |
-| (b) Coherent and contains only `reject`s | No upper bound | The rejected writers counted as their own subjects from their reject records' hours; every other writer in the conflict held |
+| (a) Coherent and contains a `bind` | Bounded at that confirmed H (`t < H`) | The bound writer counted from `start`; an applied `reject`, or an effective `reject` outside the applied set (§ 9.2), keeps its writer counted as its own subject from that record's hour; every other writer in the conflict held |
+| (b) Coherent and contains only `reject`s | No upper bound | The rejected writers, and any writer with an effective `reject` outside the applied set (§ 9.2), counted as their own subjects from their reject records' hours; every other writer in the conflict held |
 | (c) Empty, or its records disagree | Bounded at the earliest disputed `bind` hour when any `bind` tip exists; no bound when the conflict is between `reject`s only | A writer with an effective `reject` counted as its own subject from that record's hour (§ 9.2); every other writer in the conflict held |
 
 A conflict between `reject`s only arises when one writer's `reject` tips
 disagree on `hour`: no tip moves `v`'s history, so in (c) it stays unbounded,
 and the writer, which has no effective decision, is held until a
-resolution. In all three rows, every day from
+resolution. An effective `reject` that a row counts without its being in the
+applied set does not join the applied set by being counted: effective
+decisions and previously applied decisions are kept apart. In all three rows, every day from
 the earliest conflict hour through the current day is partial for the
 subject and the group, and the subject shows "Move conflict" with the
 writers and hours involved. Two paths with the same records and the same
@@ -2725,6 +2727,73 @@ Each was an open question; V1 implements the answer.
     production entry point, `UsageProjection.run`; every new digest input is
     an object at the top level (§ 11).
 
+### 13.3 Rulings after the stage 1 review (2026-12-24)
+
+Settled with the three review seats and the design discussion; each is
+normative until folded into its section.
+
+1. **Superseded records, transitively (§ 4.7).** No two records a resolution
+   names may be ancestor and descendant, where a resolution's ancestors are
+   the records it names and their ancestors. Concurrent resolutions that
+   share an ancestor and are not each other's ancestor may be named together.
+2. **A pinned revision that cannot be read (§ 4.6).** Once a state record
+   names a subject revision, a reader that cannot trace that revision to its
+   root pauses the subject (`sharing_paused`) and keeps the stated revision,
+   link, handoffs, writers and time zone in the state record; it never falls
+   back to another visible root, for legacy and writer subjects alike. The
+   subject resumes when the chain is readable again. Frozen days are left as
+   they are while paused: a pause is not a withdrawal. A root lost for good
+   stays paused in V1; replacing the importer is an explicit later operation.
+3. **Oversized records (§ 4.1).** A `usage-summary` record that inflates past
+   32 KiB is isolated like any malformed record; only the protocol's 1 MiB
+   bound fails the head.
+4. **A definite `507` (§ 8.5).** Only a `507` whose error body is
+   `storage_pressure` says nothing was stored. A `507` with an empty or other
+   body is an unknown outcome: the commit stays in the outbox and is resent
+   byte-identical.
+5. **Takeover without a verifiable predecessor (§ 4.3, § 5).** A takeover
+   that cannot verify the parent's last result goes through recovery with the
+   user's confirmation, and its final days are marked unrecoverable through
+   the takeover; V1 does not try to prove that the parent never published.
+   `required_inputs` is the per-owner maximum over the parent checkpoint's
+   `required_inputs`, the verifiable predecessor manifest's inputs and the
+   claimant's last accepted manifest's inputs, so a term that published
+   nothing cannot lower the floor; the same head with a different hash stops
+   the takeover.
+6. **Fingerprints across a takeover (§ 6 step 12).** V1 publishes none. Days
+   a successor inherits read as inherited and not checked against changes
+   that landed between the freeze and the takeover. A per-day digest can be
+   added later as an optional field.
+7. **Stage 4 split.** Five pull requests: (A) input snapshot, accepted
+   result and run-state persistence, with the manifest, its records and the
+   adoption mark written in one local transaction; (B) claims, checkpoints,
+   the takeover floor and price confirmation, claim and checkpoint in one
+   remote commit; (C) subject revisions, sharing state and handoff decisions;
+   (D) batched publication, progress, acceptance and invalidation, landed
+   together; (E) inheritance, cold start, recovery and the loopback run.
+8. **Stage 3 additions (§ 8).**
+   - The ledger records, in the transaction that upserts a fact, the tool and
+     hour it left and the tool and hour it entered, with the ledger revision;
+     the forwarder catches up from these dirty ranges after a backfill and
+     clears a range only up to the revision it actually read. The revision
+     counter alone only wakes the forwarder.
+   - A part's receipt is not visibility: `imported_through`,
+     `forwarded_through` and the clearing of a dirty range move only when the
+     commit that completes the publication, coverage included, is
+     acknowledged.
+   - A `507` in the middle of re-splitting an hour whose earlier parts were
+     already replaced cannot be undone by deleting the new parts. The
+     forwarder rebuilds the coverage from the records the Relay confirmed,
+     and where it cannot, marks the range a gap; it never leaves a `complete`
+     coverage over facts that do not match its digest.
+   - The journal is bound to the workspace, the publishing owner and the
+     `usage` collection's reset generation. A reset collection, a left and
+     rejoined workspace or a restored share starts coverage again; pausing
+     sync and rebuilding the derived index do not.
+   - Forwarding does not wait for the importer's own pricing scan: an
+     importer with no local usage and an unready scan still forwards eligible
+     facts when sync and sharing are on.
+
 ### 13.2 Still open
 
 1. **Revoked inputs past the cap.** Whether to compress revoked devices'
@@ -2742,7 +2811,8 @@ Each was an open question; V1 implements the answer.
 5. **Fingerprints across a takeover.** Whether a later version publishes
    enough of the fingerprint for a successor to report changes that landed
    between a freeze and the takeover (§ 6 step 12). Stage 4 decides this
-   together with the null `predecessor_manifest` case.
+   together with the null `predecessor_manifest` case. Decided for V1 in
+   § 13.3 items 5 and 6.
 6. **Document split.** Whether to split this page during implementation into
    product and architecture, wire format, recovery, and verification pages,
    so each behaviour has one normative place.
