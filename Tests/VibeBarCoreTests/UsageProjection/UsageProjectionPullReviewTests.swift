@@ -208,6 +208,18 @@ final class UsageProjectionPullReviewTests: UsageProjectionTestCase {
         XCTAssertEqual(withGap(lastInstant - 1, lastInstant, zone: "Pacific/Kiritimati").state?.gaps, [])
     }
 
+    /// East of UTC a bound past the domain clamps into year 10000, a label
+    /// one character longer that must still order after every valid one.
+    func testBoundPastTheDomainEastOfUTCStillOrdersLast() {
+        let zone = "Pacific/Kiritimati"
+        XCTAssertEqual(withGap(253_402_128_000, .max, zone: zone).state?.gaps,
+                       [.init(first: "9999-12-30", last: "9999-12-30")])
+        XCTAssertEqual(withGap(.max - 1, .max, zone: zone).state?.gaps, [])
+        let open = withGap(.max, nil, zone: zone)
+        XCTAssertNil(open.state?.partialFrom)
+        XCTAssertEqual(open.state?.gaps, [])
+    }
+
     /// The open range of an importing coverage starts at `forwarded_through`,
     /// a value here too.
     func testOpenRangeFromAnyForwardedThroughNeverTraps() {

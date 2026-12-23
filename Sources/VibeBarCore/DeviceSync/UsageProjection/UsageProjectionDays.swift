@@ -137,6 +137,11 @@ extension UsageProjectionContext {
         }
         let firstValid = Self.utcLabel(Input.timestamps.lowerBound)
         let lastValid = Self.utcLabel(Input.timestamps.upperBound)
+        // A clamped instant can fall in year 10000 east of UTC; a longer
+        // label is the later one, which byte order alone gets wrong.
+        func earlier(_ a: String, _ b: String) -> Bool {
+            a.utf8.count == b.utf8.count ? Self.less(a, b) : a.utf8.count < b.utf8.count
+        }
         var open: String?
         var all: Set<String> = []
         for range in subject.unknown {
@@ -145,10 +150,10 @@ extension UsageProjectionContext {
             if let to = range.to, to <= range.from { continue }
             var first = dayLabel(range.from)
             var last = dayLabel(range.to.map { $0 - 1 } ?? now)
-            if Self.less(first, firstValid) { first = firstValid }
-            if Self.less(lastValid, last) { last = lastValid }
-            guard !Self.less(last, first) else { continue }
-            if range.to == nil, open.map({ Self.less(first, $0) }) ?? true { open = first }
+            if earlier(first, firstValid) { first = firstValid }
+            if earlier(lastValid, last) { last = lastValid }
+            guard !earlier(last, first) else { continue }
+            if range.to == nil, open.map({ earlier(first, $0) }) ?? true { open = first }
             all.formUnion(labels(from: first, through: last))
         }
         return (open, all)
