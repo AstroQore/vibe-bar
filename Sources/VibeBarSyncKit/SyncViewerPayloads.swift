@@ -9,6 +9,7 @@ public enum SyncJoinRole: String, Sendable, Equatable {
     public var deviceKind: SyncDeviceKind { self == .full ? .full : .source }
 
     public static let viewerGrants: [String: SyncGrant] = [
+        SyncCollection.usageSummary: .read,
         SyncCollection.device: .readWrite, SyncCollection.request: .readWrite,
         SyncCollection.quota: .read, SyncCollection.quotaForecast: .read, SyncCollection.usage: .read,
         SyncCollection.session: .read, SyncCollection.transcript: .read

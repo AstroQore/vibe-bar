@@ -420,7 +420,7 @@ final class UsageProjectionReviewTests: UsageProjectionTestCase {
     /// A revision published by a writer is not a valid subject revision
     /// (§ 4.6), orphaned or not: it cannot pause the subject.
     func testC11OrphanFromAWriterIsIgnored() {
-        let orphan = UPF.revision(owner: UPF.w1, revision: 2, previous: String(repeating: "Q", count: 43),
+        let orphan = UPF.revision(owner: UPF.w1, revision: 2, previous: SyncCrypto.b64(Data(repeating: 4, count: 32)),
                                   importer: UPF.macA, sharing: false)
         let result = project(UPF.input(devices: legacyDevices + [UPF.writer(UPF.w1)], feeds: [UPF.feed([fact20])],
                                        subjects: [UPF.revision(), orphan]))

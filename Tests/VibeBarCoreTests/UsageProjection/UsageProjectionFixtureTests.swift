@@ -405,7 +405,7 @@ final class UsageProjectionFixtureTests: UsageProjectionTestCase {
     // 27
     func testF27SharingPaused() {
         let root = UPF.revision()
-        let orphan = UPF.revision(revision: 2, previous: String(repeating: "Q", count: 43), sharing: false)
+        let orphan = UPF.revision(revision: 2, previous: SyncCrypto.b64(Data(repeating: 4, count: 32)), sharing: false)
         let feeds = [UPF.feed([UPF.fact("a", t: UPF.at("2026-12-20T03"), input: 100)])]
         let paused = project(UPF.input(devices: legacyDevices, feeds: feeds, subjects: [root, orphan]))
         XCTAssertEqual(paused.state(UPF.subject)?.history, "withdrawn")

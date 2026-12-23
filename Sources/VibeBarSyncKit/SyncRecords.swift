@@ -68,9 +68,9 @@ public struct SyncRecord: Sendable {
         let number = try header["head"]!.integer(1)
         let key = try SyncCrypto.binary(header["key"], 32)
         guard let deleted = header["deleted"]!.boolean else { throw SyncProtocolError("invalid_boolean") }
-        _ = try validatePayload(payload, collection: scope.collection, deleted: deleted)
+        _ = try validatePayload(payload, collection: scope.collection, deleted: deleted, owner: scope.owner)
         let raw = try payload.encoded()
-        try syncRequire(raw.count <= inflatedLimit, "inflated_size")
+        try syncRequire(raw.count <= (scope.collection == SyncCollection.usageSummary ? payloadLimit(scope.collection) : inflatedLimit), "inflated_size")
         let plaintext = compress ? Data([1]) + (try deflate(raw)) : Data([0]) + raw
         let sealed = try SyncCrypto.seal(recipient, info: info(scope, generation: generation, key: key, number: number),
                                          aad: header.encoded(), plaintext: plaintext, ephemeral: ephemeral, nonce: nonce)
@@ -82,19 +82,27 @@ public struct SyncRecord: Sendable {
         let header = wire.without(SyncCrypto.sealFields)
         let plaintext = try SyncCrypto.open(recipient, info: Self.info(scope, generation: generation, key: key, number: number),
                                             aad: header.encoded(), sealed: wire.without(Self.fields))
+        let isSummary = scope.collection == SyncCollection.usageSummary
         let raw: Data
         switch plaintext.first {
         case 0: raw = Data(plaintext.dropFirst())
-        case 1: raw = try Self.inflate(Data(plaintext.dropFirst()), limit: Self.payloadLimit(scope.collection))
+        case 1:
+            do {
+                raw = try Self.inflate(Data(plaintext.dropFirst()),
+                                       limit: isSummary ? 1 << 20 : Self.payloadLimit(scope.collection))
+            } catch let error as SyncProtocolError where isSummary && error.code == "inflated_size" {
+                return nil
+            }
         default: throw SyncProtocolError("compression_mode")
         }
+        if isSummary, raw.count > SyncCollection.usageDayPayloadLimit { return nil }
         try syncRequire(raw.count <= Self.payloadLimit(scope.collection), "inflated_size")
-        return try Self.validatePayload(SyncJSON.parse(raw), collection: scope.collection, deleted: deleted)
+        return try Self.validatePayload(SyncJSON.parse(raw), collection: scope.collection, deleted: deleted, owner: scope.owner)
     }
 
-    public static func known(_ collection: String) -> Bool { ["device", "usage", "quota", SyncCollection.quotaForecast, "session", "transcript", "request", SyncCollection.library].contains(collection) }
+    public static func known(_ collection: String) -> Bool { ["device", "usage", "quota", SyncCollection.quotaForecast, SyncCollection.usageSummary, "session", "transcript", "request", SyncCollection.library].contains(collection) }
 
-    private static func validatePayload(_ value: SyncJSON, collection: String, deleted: Bool) throws -> SyncJSON? {
+    private static func validatePayload(_ value: SyncJSON, collection: String, deleted: Bool, owner: String) throws -> SyncJSON? {
         if deleted {
             try value.shape([])
             return value
@@ -102,6 +110,7 @@ public struct SyncRecord: Sendable {
         switch collection {
         case "device": return try SyncUsage.validateDevice(value)
         case "usage": return try SyncUsage.validatePayload(value)
+        case SyncCollection.usageSummary: return SyncUsageSummary.validate(value, collection: collection, owner: owner)
         case "quota": return value["kind"] == .string("quota_snapshot") && value["schema"] == .int(1) ? value : nil
         case SyncCollection.quotaForecast:
             return value["kind"] == .string("quota_forecast_lane") && value["schema"] == .int(1) ? value : nil
@@ -131,6 +140,7 @@ public struct SyncRecord: Sendable {
 
     private static func payloadLimit(_ collection: String) -> Int {
         switch collection {
+        case SyncCollection.usageSummary: SyncCollection.usageDayPayloadLimit
         case "quota": SyncCollection.quotaPayloadLimit
         case "session": SyncCollection.sessionBlockLimit
         case "transcript": SyncCollection.transcriptPayloadLimit

@@ -175,7 +175,7 @@ final class UsageProjectionParityTests: UsageProjectionTestCase {
             "subject": .string(UPF.subject), "via": .string(UPF.producer), "state": .string("gap"),
             "first_sequence": .int(3), "snapshot_sequence": .int(9), "imported_through": .int(9),
             "forwarded_through": .string("2026-12-23T04:00:00Z"), "pending": .array([]), "first_t": .null, "last_t": .null,
-            "fact_count": .int(0), "facts_digest": .string(String(repeating: "L", count: 43)),
+            "fact_count": .int(0), "facts_digest": .string(In.factsDigest([])),
             "excluded": .object(["out_of_bounds": .int(0)]),
             "gaps": .array([.object(["from": .null, "to": .int(100), "reason": .string("before_first_sequence")])]),
             "updated_at": .int(1)

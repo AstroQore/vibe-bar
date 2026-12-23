@@ -100,6 +100,11 @@ public actor SyncStore {
               id TEXT PRIMARY KEY, body BLOB NOT NULL
             ) WITHOUT ROWID
             """)
+        try db.exec("""
+            CREATE TABLE IF NOT EXISTS usage_summary_accepted (
+              workspace TEXT PRIMARY KEY, body BLOB NOT NULL
+            ) WITHOUT ROWID
+            """)
         try db.exec("CREATE TABLE IF NOT EXISTS library_state (key TEXT PRIMARY KEY, bytes BLOB NOT NULL) WITHOUT ROWID")
         self.lock = lock
         database = db
@@ -241,6 +246,7 @@ public actor SyncStore {
                 DELETE FROM outbox;
                 DELETE FROM usage_published;
                 DELETE FROM usage_published_projects;
+                DELETE FROM usage_summary_accepted;
                 DELETE FROM sync_range_times;
                 """)
             if !extras.leave.isEmpty { try db.exec(extras.leave) }
@@ -297,7 +303,7 @@ public actor SyncStore {
 
     /// Bump when this build starts reading a payload an earlier build stored
     /// as unreadable.
-    package static let payloadReaderFormat = 2
+    package static let payloadReaderFormat = 3
     package static var payloadReader: String {
         "\(payloadReaderFormat)/\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "")"
     }
@@ -313,11 +319,12 @@ public actor SyncStore {
         var changed = Set<String>()
         do {
             try db.transaction {
-                for collection in ["usage", SyncCollection.session] {
+                for collection in [SyncCollection.usage, SyncCollection.usageSummary, SyncCollection.session] {
+                    let staged = collection == SyncCollection.session ? Phase.visible : .staged
                     let rows = try db.all("""
-                        SELECT owner,bucket,key,head,body FROM records
-                        WHERE phase=? AND collection=? AND owner<>? AND payload IS NULL
-                        """, [.int(Phase.visible.rawValue), .text(collection), .text(local)])
+                        SELECT owner,bucket,key,head,body,phase FROM records
+                        WHERE phase IN (?,?) AND collection=? AND owner<>? AND payload IS NULL
+                        """, [.int(Phase.visible.rawValue), .int(staged.rawValue), .text(collection), .text(local)])
                     var owners = Set<String>()
                     for row in rows {
                         try Task.checkCancellation()
@@ -332,12 +339,14 @@ public actor SyncStore {
                             continue
                         }
                         guard let payload else { continue }
+                        // Session keeps its existing visible-led repair:
+                        // update its corresponding staged copy as well.
+                        let otherPhase = collection == SyncCollection.session ? Value.int(Phase.staged.rawValue) : row[5]
                         try db.run("""
                             UPDATE records SET payload=?
                             WHERE phase IN (?,?) AND collection=? AND owner=? AND bucket=? AND key=? AND head=? AND payload IS NULL
-                            """, [.bytes(payload), .int(Phase.staged.rawValue), .int(Phase.visible.rawValue),
-                                  .text(collection), row[0], row[1], row[2], row[3]])
-                        owners.insert(owner)
+                            """, [.bytes(payload), row[5], otherPhase, .text(collection), row[0], row[1], row[2], row[3]])
+                        if row[5].int == Phase.visible.rawValue { owners.insert(owner) }
                     }
                     for owner in owners {
                         guard let table = extras.rereadIndexes[collection] else { continue }
@@ -707,6 +716,51 @@ public actor SyncStore {
         return VisiblePage(payloads: payloads, next: next)
     }
 
+    package func acceptedUsageSummary(workspace: String) throws -> SyncUsageSummary.PublishedResult? {
+        let db = try db()
+        guard let bytes = try db.all("SELECT body FROM usage_summary_accepted WHERE workspace=?", [.text(workspace)])
+            .first?.first?.bytes else { return nil }
+        return try SyncUsageSummary.PublishedResult(SyncJSON.parse(bytes))
+    }
+
+    package func acceptUsageSummary(_ result: SyncUsageSummary.PublishedResult, mark: UsageSummaryReadMark,
+                                    workspace: String, previous: String?) throws -> Bool {
+        let db = try db()
+        // No suspension between final verification and the transaction. A
+        // concurrent viewer cannot overwrite a newer accepted watermark.
+        guard try usageSummaryReadMark() == mark,
+              try Self.metadata(db, "configuration")?["workspace"] == .string(workspace),
+              try acceptedUsageSummary(workspace: workspace)?.manifest.digest == previous else { return false }
+        try db.transaction {
+            try db.run("INSERT OR REPLACE INTO usage_summary_accepted VALUES (?,?)",
+                       [.text(workspace), .bytes(result.payload.encoded())])
+            try Self.setMetadata(db, "usage_summary_adopted", .string(workspace))
+        }
+        return true
+    }
+
+    package struct UsageSummaryReadMark: Equatable, Sendable {
+        let roster: Data?
+        let summary: [String: Data]
+        let usage: [String: Data]
+    }
+
+    package func usageSummaryReadMark() throws -> UsageSummaryReadMark {
+        let db = try db()
+        func heads(_ collection: String) throws -> [String: Data] {
+            try Dictionary(uniqueKeysWithValues: db.all("""
+                SELECT owner,verified FROM streams WHERE collection=? AND verified IS NOT NULL
+                """, [.text(collection)]).compactMap { row in
+                    guard let owner = row[0].text, let bytes = row[1].bytes else { return nil }
+                    return (owner, bytes)
+                })
+        }
+        return try UsageSummaryReadMark(
+            roster: db.all("SELECT body FROM rosters ORDER BY version DESC LIMIT 1").first?.first?.bytes,
+            summary: heads(SyncCollection.usageSummary), usage: heads(SyncCollection.usage)
+        )
+    }
+
     package func libraryState(_ key: String) throws -> Data? {
         try db().all("SELECT bytes FROM library_state WHERE key=?", [.text(key)]).first?.first?.bytes
     }
@@ -750,6 +804,11 @@ public actor SyncStore {
     package func save(_ pending: Pending) throws {
         try db().run("INSERT OR REPLACE INTO outbox VALUES (?,?,?)",
                      [.text(pending.collection), .bytes(pending.body), .bytes(pending.plaintext)])
+    }
+
+    package func discardRefused(_ pending: Pending) throws {
+        try db().run("DELETE FROM outbox WHERE collection=? AND body=?",
+                     [.text(pending.collection), .bytes(pending.body)])
     }
 
     package func publishedUsage(now: Int64) throws -> [String: SyncUsageReceipt] {
@@ -796,6 +855,11 @@ public actor SyncStore {
         }
     }
 
+    private static let receiptedUsageKinds: Set<String> = SyncUsageSummary.legacyKinds.union([
+        "usage_hour", "usage_legacy", "usage_coverage", SyncCostAuthority.kind, SyncCostAuthority.coverageKind,
+        SyncTokenAuthority.kind, SyncTokenAuthority.coverageKind
+    ])
+
     package func acknowledge(_ pending: Pending, head: SyncHead, records: [SyncRecord], at: Int64 = 0) throws {
         let db = try db()
         try db.transaction {
@@ -818,7 +882,7 @@ public actor SyncStore {
                         try db.run("UPDATE usage_published SET digest=X'',acknowledged_at=? WHERE id=?",
                                    [.int(at), .text(id)])
                         try Self.writeProjects(db, id: id, projects: nil)
-                    } else if let payload = change["payload"], ["usage_hour", "usage_legacy", "usage_coverage", SyncCostAuthority.kind, SyncCostAuthority.coverageKind, SyncTokenAuthority.kind, SyncTokenAuthority.coverageKind].contains(payload["kind"]?.text ?? "") {
+                    } else if let payload = change["payload"], Self.receiptedUsageKinds.contains(payload["kind"]?.text ?? "") {
                         let digest = try SyncCrypto.sha(payload.encoded())
                         try db.run("INSERT OR REPLACE INTO usage_published VALUES (?,?,?)",
                                    [.text(id), .bytes(digest), .int(at)])
