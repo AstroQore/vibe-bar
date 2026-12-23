@@ -1430,6 +1430,44 @@ final class AntigravityCostScannerTests: XCTestCase {
             cacheCreationInputTokens: 0, outputTokens: 0, dataSet: prices))
     }
 
+    /// A ledger written before requests took their routed model's name holds
+    /// rows under the label that no longer prices. An unchanged database is
+    /// ingested once more, and the row is replaced, not doubled.
+    func testUnchangedDatabaseIsReingestedUnderTheExactModelName() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("usage_events.sqlite3")
+        let now = Date(timeIntervalSince1970: 1_798_000_000)
+        let path = folder.appendingPathComponent("conversation.db").path
+        func batch(model: String, cost: Int64?) -> UsageEventFileBatch {
+            let event = UsageLedgerFixtures.event(date: now.addingTimeInterval(-3_600), model: model, input: 11, output: 7,
+                                                  sessionId: "conversation", messageId: "response", harness: .antigravity)
+            return UsageEventFileBatch(tool: .antigravity, filePath: path, mtime: now, size: 4_096,
+                                       events: [PricedUsageEvent(event: event, costMicros: cost)])
+        }
+        let filter = UsageLedgerFixtures.wideFilter(around: now)
+        do {
+            let ledger = try UsageEventLedger(url: url)
+            try await ledger.ingest(batch(model: "Gemini Neon (Medium)", cost: nil))
+            // Same fingerprint, so a second ingest is skipped: the old name stays.
+            try await ledger.ingest(batch(model: "Gemini 4 Neon (Medium)", cost: 60))
+            let stale = try await ledger.requestPage(filter, after: nil, pageSize: 10, includeTotal: false)
+            XCTAssertEqual(stale.rows.map(\.model), ["Gemini Neon (Medium)"])
+        }
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
+        sqlite3_busy_timeout(db, 5_000)
+        XCTAssertEqual(sqlite3_exec(db, "DELETE FROM ledger_meta WHERE key = 'antigravity_routed_model_v1'", nil, nil, nil), SQLITE_OK)
+        sqlite3_close(db)
+
+        let reopened = try UsageEventLedger(url: url)
+        try await reopened.ingest(batch(model: "Gemini 4 Neon (Medium)", cost: 60))
+        let page = try await reopened.requestPage(filter, after: nil, pageSize: 10, includeTotal: false)
+        XCTAssertEqual(page.rows.map(\.model), ["Gemini 4 Neon (Medium)"])
+        XCTAssertEqual(page.rows.first?.costMicros, 60)
+    }
+
     /// The live reader keeps the routed id the decoder drops beside a label.
     func testLiveReaderKeepsTheRoutedIDBesideALabel() throws {
         let blob = encodeTurnBlob(seconds: 1_779_434_426, input: 1_000, output: 200, cumulativeCache: 0,

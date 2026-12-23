@@ -1990,6 +1990,12 @@ public actor UsageEventLedger: CostUsageEventSink {
     static let antigravityFieldsReingestKey = "antigravity_fields_v1"
     /// Re-read unchanged databases once. Only replace rows for readable sources.
     static let antigravityStepDateReingestKey = "antigravity_model_step_clock_v1"
+    /// AntiGravity requests are named by their routed model id when the
+    /// label names no price row (`CostUsageScanner.antigravityDBParserVersion`
+    /// 7). The name is part of a row's identity, so unchanged databases are
+    /// read once more: each row the parse still produces is written under
+    /// its exact name and the row it replaces is removed with its source.
+    static let antigravityRoutedModelReingestKey = "antigravity_routed_model_v1"
     /// Muse Code, Devin and Gemini CLI join source replacement with their
     /// numbers unchanged: dropping their fingerprints makes the next scan
     /// re-ingest each source, and every row the parse still produces
@@ -2054,6 +2060,8 @@ public actor UsageEventLedger: CostUsageEventSink {
         ReingestMigration(key: antigravityFieldsReingestKey, tool: .antigravity,
                           dropsUnsourcedRows: true, rebuildsRollups: false),
         ReingestMigration(key: antigravityStepDateReingestKey, tool: .antigravity,
+                          dropsUnsourcedRows: false, rebuildsRollups: false),
+        ReingestMigration(key: antigravityRoutedModelReingestKey, tool: .antigravity,
                           dropsUnsourcedRows: false, rebuildsRollups: false),
         ReingestMigration(key: sourceKeyBackfillKey + ":muse", tool: .muse,
                           dropsUnsourcedRows: false, rebuildsRollups: false),
