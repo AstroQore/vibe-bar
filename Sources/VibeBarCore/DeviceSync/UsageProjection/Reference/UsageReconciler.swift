@@ -584,14 +584,18 @@ private final class Pass {
                 continue
             }
             var producers = Set<String>()
-            for rev in input.subjects where rev.subject == previous.subject {
+            for rev in input.subjects where rev.subject == previous.subject &&
+                !input.unavailableSummaryOwners.contains(rev.owner) {
                 if let via = rev.legacyProducer { producers.insert(via) }
             }
-            for record in input.handoffs where record.subject == previous.subject && previous.handoffs.contains(record.digest) {
+            for record in input.handoffs where record.subject == previous.subject &&
+                previous.handoffs.contains(record.digest) && !input.unavailableSummaryOwners.contains(record.owner) {
                 producers.insert(record.via)
             }
-            for feed in input.legacyFeeds where feed.subject == previous.subject && feed.coverage?.via == feed.via {
-                producers.insert(feed.via)
+            for feed in input.legacyFeeds where feed.subject == previous.subject && usable(feed.importer) {
+                if let coverage = feed.coverage, coverage.subject == previous.subject, coverage.via == feed.via {
+                    producers.insert(coverage.via)
+                }
             }
             for copy in input.trusted where copy.subject == previous.subject && copy.coverage.subject == previous.subject {
                 producers.insert(copy.coverage.via)

@@ -519,6 +519,7 @@ final class DeviceSyncUsageSummaryTests: XCTestCase {
                 XCTAssertEqual(prior.handoffs, [contract.digest])
                 if round >= 2 {
                     XCTAssertEqual(prior.writers, [])
+                    XCTAssertEqual(prior.legacyVia, UPF.producer)
                     XCTAssertEqual(states.first { $0.subject == UPF.w1 }?.link, "own")
                 }
             }
@@ -539,6 +540,59 @@ final class DeviceSyncUsageSummaryTests: XCTestCase {
             XCTAssertNil(UsageSummaryInput.coverage(coverage.setting("pending", .array(pending))), "\(pending)")
         }
         XCTAssertNotNil(UsageSummaryInput.coverage(coverage.setting("pending", .array([range(0, 3600), range(7200, 10800)]))))
+    }
+
+    func testLegacyViaFieldRejectsInvalidStateButAllowsOmission() throws {
+        let legacy = try fixture("usage_summary_state")
+        let writer = UsageSummaryState(subject: UPF.w1, requestDetail: "full").payload
+        XCTAssertEqual(SyncUsageSummary.validate(legacy.setting("legacy_via", nil), collection: summary),
+                       legacy.setting("legacy_via", nil))
+        for payload in [
+            legacy.setting("legacy_via", .null),
+            legacy.setting("legacy_via", .string("not-a-uuid")),
+            legacy.setting("legacy_via", .string("A0000000-0000-4000-8000-000000000001")),
+            writer.setting("legacy_via", .string(UPF.producer))
+        ] {
+            XCTAssertNil(SyncUsageSummary.validate(payload, collection: summary))
+        }
+        let known = legacy.setting("legacy_via", .string(UPF.producer))
+        XCTAssertEqual(SyncUsageSummary.validate(known, collection: summary), known)
+    }
+
+    func testBackfillLegacyViaUsesOnlyUnambiguousReadableEvidence() throws {
+        let hour = UPF.at("2026-12-20T12")
+        let root = UPF.revision()
+        let previous = UsageSummaryState(subject: root.subject,
+            revision: .init(number: 1, digest: root.digest), link: "confirm_again", writers: [UPF.w1],
+            requestDetail: "partial")
+        let devices = [UPF.full(UPF.macA), UPF.full(UPF.macB),
+                       UPF.writer(UPF.w1, marker: .init(via: UPF.producer2, hour: hour))]
+        let known = UPF.feed([], subject: root.subject, via: UPF.producer)
+        let conflict = UPF.feed([], importer: UPF.macB, subject: root.subject, via: UPF.producer2)
+        var otherRevision = root
+        otherRevision.owner = UPF.macB
+        otherRevision.legacyProducer = UPF.producer2
+        otherRevision.digest = SyncCrypto.b64(Data(repeating: 11, count: 32))
+
+        let scenarios: [([UsageSummaryInput.LegacyFeed], [UsageSummaryInput.SubjectRevision], Set<String>, Bool)] = [
+            ([known], [], [], true),
+            ([known, conflict], [], [], false),
+            ([], [], [], false),
+            ([known], [otherRevision], [], false),
+            ([known], [otherRevision], [UPF.macB], true)
+        ]
+        for (feeds, revisions, unavailable, resolved) in scenarios {
+            var input = UPF.input(devices: devices, feeds: feeds, subjects: revisions, reference: .init(states: [previous]))
+            input.unavailableSummaryOwners = unavailable
+            let actual = try UsageProjection.run(input).get()
+            let reference = UsageReconciler.reconcile(input)
+            for states in [actual.states, reference.states] {
+                let paused = try XCTUnwrap(states.first { $0.subject == root.subject })
+                XCTAssertEqual(paused.legacyVia, resolved ? UPF.producer : nil)
+                XCTAssertEqual(paused.writers, resolved ? [] : [UPF.w1])
+                XCTAssertEqual(states.first { $0.subject == UPF.w1 }?.link, resolved ? "own" : "confirm_again")
+            }
+        }
     }
 
     func testDisabledPublicationDoesNotRegisterGrantOrWrite() async throws {

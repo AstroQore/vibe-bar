@@ -20,7 +20,7 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
             XCTAssertEqual(actual, payload, kind.text)
         }
         let cases = try XCTUnwrap(vector["cases"]?.dictionary)
-        XCTAssertEqual(cases.count, 133)
+        XCTAssertEqual(cases.count, 139)
         for (key, item) in cases.sorted(by: { $0.key.text < $1.key.text }) {
             let name = key.text
             let input = try XCTUnwrap(item["input"], name)
@@ -60,7 +60,7 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
             if operation == "facts_digest" { return .string(Summary.factsDigest(facts)) }
             return .bool(Summary.coverageMatches(try XCTUnwrap(input["coverage"].flatMap(UsageSummaryInput.coverage)),
                                                  facts: facts))
-        case "day_payload":
+        case "day_payload", "state_payload":
             return Summary.validate(input, collection: collection) ?? .null
         case "legacy_coverage_payload":
             return Summary.validate(input, collection: SyncCollection.usage) ?? .null
@@ -229,7 +229,6 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
     private func pauseMarkerRounds(_ input: SyncJSON) throws -> SyncJSON {
         let rawPrior = try XCTUnwrap(input["prior_state"])
         var prior = try Summary.state(rawPrior)
-        prior.legacyVia = try text(input["via"])
         var refPrior = prior
         let writer = try text(input["writer"])
         let roster = try XCTUnwrap(input["owners"]?.dictionary)
@@ -258,7 +257,7 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
             let counted = times.enumerated().compactMap { index, value in tokens & (1 << index) != 0 ? value : nil }
             // Python's fixture leaves unrelated projected fields as supplied by its baseline.
             var state = rawPrior
-            for key in ["revision", "link", "writers", "handoffs", "time_zone", "history", "history_reason"] {
+            for key in ["revision", "link", "writers", "handoffs", "time_zone", "history", "history_reason", "legacy_via"] {
                 state = state.setting(SyncJSONKey(key), prior.payload[key])
             }
             return .object(["paused_state": state, "writer_link": .string(plan.link),
@@ -299,9 +298,12 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
             if paused { previous = actual }
             // This vector supplies a synthetic baseline for state fields
             // independent of pinning, such as coverage and actual usage.
-            let projected = paused ? actual : prior
+            var projected = paused ? actual : prior
+            // On recovery the vector retains its synthetic baseline authorship
+            // and uses the producer hint emitted by the Swift projection.
+            projected.legacyVia = actual.legacyVia
             var state = try XCTUnwrap(input["prior_state"])
-            for key in ["revision", "link", "handoffs", "writers", "time_zone", "history", "history_reason"] {
+            for key in ["revision", "link", "handoffs", "writers", "time_zone", "history", "history_reason", "legacy_via"] {
                 state = state.setting(SyncJSONKey(key), projected.payload[key])
             }
             let zone = plan.link == "bound" ? plan.zone : (projected.timeZone ?? prior.timeZone ?? "UTC")

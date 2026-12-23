@@ -324,18 +324,29 @@ private final class UsageSummaryDecisions {
         let paused = selection.paused.union(coveragePaused)
         let subjects = selection.selected.mapValues { Subject(revision: $0, paused: paused.contains($0.subject)) }
         let suspended = input.reference.states.filter {
-            paused.contains($0.subject) && selection.selected[$0.subject] == nil
+            $0.revision != nil && paused.contains($0.subject) && selection.selected[$0.subject] == nil
         }.sorted { Self.less($0.subject, $1.subject) }
         for state in suspended where state.subject.hasPrefix("s-") {
             if let via = state.legacyVia {
                 suspendedVias[state.subject] = via
             } else {
-                // Older snapshots may still have identity evidence even
-                // when the adopted revision cannot be selected.
-                let candidates = Set(input.subjects.filter { $0.subject == state.subject }.compactMap(\.legacyProducer)
-                    + input.handoffs.filter { $0.subject == state.subject && state.handoffs.contains($0.digest) }.map(\.via)
-                    + input.legacyFeeds.filter { $0.subject == state.subject && $0.coverage?.via == $0.via }.map(\.via)
-                    + input.trusted.filter { $0.subject == state.subject && $0.coverage.subject == state.subject }.map { $0.coverage.via })
+                // Use all readable evidence, including revisions from a
+                // chain other than the unreadable adopted root.
+                let revisions = input.subjects.filter {
+                    $0.subject == state.subject && !input.unavailableSummaryOwners.contains($0.owner)
+                }
+                let handoffs = input.handoffs.filter {
+                    $0.subject == state.subject && state.handoffs.contains($0.digest)
+                        && !input.unavailableSummaryOwners.contains($0.owner)
+                }
+                let coverage = input.legacyFeeds.compactMap { feed -> Input.Coverage? in
+                    guard feed.subject == state.subject, devices[feed.importer]?.unavailable != true,
+                          let record = feed.coverage, record.subject == state.subject, record.via == feed.via else { return nil }
+                    return record
+                }
+                let trusted = input.trusted.filter { $0.subject == state.subject && $0.coverage.subject == state.subject }
+                let candidates = Set(revisions.compactMap(\.legacyProducer) + handoffs.map(\.via)
+                    + coverage.map(\.via) + trusted.map(\.coverage.via))
                 if candidates.count == 1 { suspendedVias[state.subject] = candidates.first }
             }
         }
