@@ -224,6 +224,26 @@ final class LegacyUsageForwardingTests: XCTestCase {
         XCTAssertTrue(parts.flatMap(\.facts).contains { $0.input == 59 })
     }
 
+    func testNewlyDueFactRebuildsItsWholePreviouslyPublishedHour() async throws {
+        let f = try await fixture()
+        let clock = TestClock(ISO8601DateFormatter().date(from: "2026-08-03T06:10:00Z")!)
+        try await seed(f.remote, sequence: 1, hour: "06")
+        let second = try Self.body(workspace: remoteWorkspace, producer: producer, sequence: 2,
+                                   hour: "06", input: 29, eventOffset: 500, minute: "30")
+        _ = try await f.remote.importBatch(second, sequence: 2, receivedAt: now)
+        let publisher = SyncUsagePublisher(ledger: f.local, engine: f.engine, homeDirectory: f.home, clock: { clock.read() })
+        try await publisher.debugConfigureLegacyForwarding(ledger: f.remote)
+        try await publisher.debugShareLegacyHistory(workspace: remoteWorkspace, producer: producer,
+            name: "Synthetic Linux", timeZone: "UTC", enabled: true)
+        try await publisher.publish()
+        let first = try await f.parts()
+        XCTAssertEqual(first.flatMap(\.facts).map(\.input), [13])
+        clock.set(ISO8601DateFormatter().date(from: "2026-08-03T06:31:00Z")!)
+        try await publisher.publish()
+        let final = try await f.parts()
+        XCTAssertEqual(final.flatMap(\.facts).map(\.input).sorted(), [13, 29])
+    }
+
     func testFutureFactWakesOnClockWithoutLedgerWrite() async throws {
         let f = try await fixture()
         try await seed(f.remote, sequence: 1, hour: "07")
@@ -843,8 +863,9 @@ final class LegacyUsageForwardingTests: XCTestCase {
     }
 
     private static func body(workspace: UUID, producer: UUID, sequence: Int, tool: String = "codex", hour: String = "06",
-                             input: Int64 = 13, count: Int = 1, eventOffset: Int = 0, totalOnly: Int64? = nil) throws -> RemoteIngestPayload {
-        let instant = "2026-08-03T\(hour):00:00Z"
+                             input: Int64 = 13, count: Int = 1, eventOffset: Int = 0, totalOnly: Int64? = nil,
+                             minute: String = "00") throws -> RemoteIngestPayload {
+        let instant = "2026-08-03T\(hour):\(minute):00Z"
         let operations: [[String: Any]] = (0..<count).map { index in
             [
                 "op": "usage_upsert", "source_key": String(repeating: "s", count: 43),

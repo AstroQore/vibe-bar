@@ -817,14 +817,19 @@ public actor RemoteUsageLedger {
                     WHERE workspace_id=? AND producer_id=? AND occurred_at>?
                     """, identity + [.integer(now)])
                 let dirtyHours = Set(dirty.map(\.hour))
-                correction = !dirtyHours.isEmpty && (!backfill || dirtyHours.contains { $0 < (frontier ?? .min) })
+                let dueHour = dueFrom.flatMap { due in
+                    due <= now ? due - ((due % 3600 + 3600) % 3600) : nil
+                }
+                let revisitsPrefix = dueHour.map { $0 < (frontier ?? .min) } == true
+                correction = revisitsPrefix || (!dirtyHours.isEmpty &&
+                    (!backfill || dirtyHours.contains { $0 < (frontier ?? .min) }))
                 if correction {
                     // Both endpoints of a move are read under the same SQLite
                     // snapshot, including dirty hours that are now empty.
                     readHours = dirtyHours
                     let starts = dirtyHours.filter { $0 <= now }.sorted()
                     ranges = starts.map { $0..<min($0 + 3600, now + 1) }
-                    if let dueFrom, dueFrom <= now { ranges.append(dueFrom..<(now + 1)) }
+                    if let dueHour { ranges.append(dueHour..<(now + 1)) }
                     var merged: [Range<Int64>] = []
                     for range in ranges.sorted(by: { $0.lowerBound < $1.lowerBound }) {
                         if let last = merged.last, last.upperBound >= range.lowerBound {
@@ -835,7 +840,7 @@ public actor RemoteUsageLedger {
                     }
                     ranges = merged
                 } else {
-                    let start = backfill ? (frontier ?? .min) : (dueFrom ?? .max)
+                    let start = backfill ? (frontier ?? .min) : (dueHour ?? .max)
                     let boundary = try scalarInt64("""
                         SELECT occurred_at FROM remote_usage_facts
                         WHERE workspace_id=? AND producer_id=? AND occurred_at>=? AND occurred_at<=?
