@@ -782,6 +782,8 @@ public actor SyncStore {
 
     package struct UsageSummaryReadMark: Equatable, Sendable {
         package let roster: Data?
+        // An upgrade can fill payloads at the same signed head.
+        let payloadReader: String?
         package let summary: [String: Data]
         package let usage: [String: Data]
         package let device: [String: Data]
@@ -802,6 +804,7 @@ public actor SyncStore {
         }
         return try UsageSummaryReadMark(
             roster: db.all("SELECT body FROM rosters ORDER BY version DESC LIMIT 1").first?.first?.bytes,
+            payloadReader: Self.metadata(db, "payload_reader")?.text,
             summary: heads(SyncCollection.usageSummary), usage: heads(SyncCollection.usage), device: heads("device"),
             visibleSummary: visibleHeads(collection: SyncCollection.usageSummary),
             visibleUsage: visibleHeads(collection: SyncCollection.usage), visibleDevice: visibleHeads(collection: "device")

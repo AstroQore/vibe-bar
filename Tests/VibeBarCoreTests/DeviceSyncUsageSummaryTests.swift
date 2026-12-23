@@ -202,8 +202,13 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         try await apply(complete, store: store, pin: pin, sequence: 2) { _ in nil }
         try await apply(staged, store: store, pin: pin, sequence: 3) { _ in nil }
         try await store.setMetadata("payload_reader", .string("2/synthetic"))
+        let markBeforeDecode = try await store.usageSummaryReadMark()
         let changed = try await store.rereadUnreadable(local: reader) { try receiver.decrypt($0) }
         XCTAssertEqual(changed, ["usage", summary])
+        let markAfterDecode = try await store.usageSummaryReadMark()
+        XCTAssertEqual(markBeforeDecode.visibleUsage, markAfterDecode.visibleUsage)
+        XCTAssertEqual(markBeforeDecode.visibleSummary, markAfterDecode.visibleSummary)
+        XCTAssertNotEqual(markBeforeDecode, markAfterDecode)
         let visible = try await store.visible(owner: owner, collection: "usage")
         let visibleClaims = try await store.visible(owner: owner, collection: summary)
         XCTAssertEqual(visible, [hour])
