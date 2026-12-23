@@ -60,7 +60,6 @@ extension UsageProjectionContext {
     private func validateRevisions() -> (valid: [String: Input.SubjectRevision], orphaned: Set<String>) {
         var valid: [String: Input.SubjectRevision] = [:]
         var orphaned: Set<String> = []
-        let known = Set(input.subjects.filter { ownerIsFull($0.owner) }.map { $0.subject + "|" + $0.digest })
         let ordered = input.subjects.sorted {
             ($0.revision, $0.subject, $0.owner, $0.digest) < ($1.revision, $1.subject, $1.owner, $1.digest)
         }
@@ -72,9 +71,6 @@ extension UsageProjectionContext {
             // Records that fail § 4 (here: not written by a full Mac) are
             // ignored before anything else, an orphaned parent included.
             guard ownerIsFull(revision.owner) else { continue }
-            if let previous = revision.previous, !known.contains(revision.subject + "|" + previous) {
-                orphaned.insert(revision.subject)
-            }
             guard valid[revision.digest] == nil else { continue }
             if revision.revision == 1 {
                 if revision.origin == "legacy", revision.importer != revision.owner { continue }
@@ -102,6 +98,12 @@ extension UsageProjectionContext {
                       valid[grand]?.sharing == true else { continue }
             }
             valid[revision.digest] = revision
+        }
+        // L4: a parent is known only through a valid copy a full Mac
+        // published; a full Mac's child of anything else is an orphan.
+        for revision in input.subjects where ownerIsFull(revision.owner) {
+            guard let previous = revision.previous, valid[previous]?.subject != revision.subject else { continue }
+            orphaned.insert(revision.subject)
         }
         return (valid, orphaned)
     }

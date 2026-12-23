@@ -168,12 +168,17 @@ extension UsageProjectionContext {
                 }
                 continue
             }
+            // L3: a rejected writer counts as its own device from the reject
+            // record's hour, marker or not, conflict or not.
+            func reject(_ state: ViaState) {
+                plan.link = "rejected"
+                plan.lower = state.rejectHours[id]
+                plan.handoffs = state.applied
+            }
             if let via = participant[id], let state = vias[via] {
                 plan.via = via
                 if state.rejected.contains(id) {
-                    plan.link = "rejected"
-                    plan.lower = device.marker.flatMap { $0.via == via ? $0.hour : nil } ?? state.rejectHours[id]
-                    plan.handoffs = state.applied
+                    reject(state)
                 } else {
                     plan.link = "conflict"
                     plan.held = true
@@ -182,16 +187,18 @@ extension UsageProjectionContext {
                 continue
             }
             let markerVia = device.marker.flatMap { Input.isUUID($0.via) ? $0.via : nil }
+            // L1: a lost decision holds the writer only while its marker
+            // still names that `via` or it has none; a marker naming another
+            // `via` decides below like any other.
             if markerVia == nil, let via = lost[id], sharedByVia[via] != nil {
                 // The lost decision's writer no longer carries a marker (a
                 // bound writer may drop it): still held, from its first
-                // event, the earliest hour it could have counted.
+                // event, the earliest hour it could have counted — unless a
+                // readable reject for it on that `via` decides (L2).
                 let state = vias[via] ?? ViaState()
                 plan.via = via
                 if state.rejected.contains(id) {
-                    plan.link = "rejected"
-                    plan.lower = state.rejectHours[id]
-                    plan.handoffs = state.applied
+                    reject(state)
                 } else {
                     plan.link = "confirm_again"
                     plan.held = true
@@ -199,7 +206,17 @@ extension UsageProjectionContext {
                 }
                 continue
             }
-            guard let marker = device.marker, let via = markerVia else { continue }
+            guard let marker = device.marker, let via = markerVia else {
+                // L3: no marker, but an effective reject on a shared `via`
+                // (the smallest, when there are several).
+                if let via = vias.keys.sorted(by: Self.less).first(where: {
+                    sharedByVia[$0] != nil && vias[$0]?.rejected.contains(id) == true
+                }), let state = vias[via] {
+                    plan.via = via
+                    reject(state)
+                }
+                continue
+            }
             plan.via = via
             guard sharedByVia[via] != nil else {
                 plan.link = "own"
@@ -208,9 +225,7 @@ extension UsageProjectionContext {
             }
             let state = vias[via] ?? ViaState()
             if state.rejected.contains(id) {
-                plan.link = "rejected"
-                plan.lower = marker.hour
-                plan.handoffs = state.applied
+                reject(state)
             } else if state.conflict {
                 plan.link = "conflict"
                 plan.held = true

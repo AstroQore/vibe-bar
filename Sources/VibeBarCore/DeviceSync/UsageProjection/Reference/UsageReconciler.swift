@@ -278,9 +278,12 @@ private final class Pass {
                 // A parent nobody can read pauses sharing (§ 4.6), but only a
                 // revision a full Mac published can name one: anything else
                 // is not a subject revision at all.
+                // L4: the parent must exist as a valid copy from a full Mac.
                 let orphan = input.subjects.contains { rev in
                     rev.subject == subject && rev.previous != nil && roster[rev.owner]?.kind == .full
-                        && !input.subjects.contains { $0.subject == subject && $0.digest == rev.previous }
+                        && !input.subjects.contains {
+                            $0.subject == subject && $0.digest == rev.previous && revisionValid($0)
+                        }
                 }
                 legacies[subject] = Legacy(id: subject, revision: at, paused: orphan)
             }
@@ -379,6 +382,9 @@ private final class Pass {
         var conflictFrom: Int64?
         var involved: Set<String> = []
         var rejected: Set<String> = []
+        /// L3: the hour a rejected writer counts from — its reject record's,
+        /// or for a writer a resolution set aside, its earliest record's.
+        var rejectHour: [String: Int64] = [:]
     }
 
     var viaStates: [String: Via] = [:]
@@ -462,9 +468,16 @@ private final class Pass {
             let all = Self.standings(mine, setAside: setAside)
             var state = Via()
             let cleared = Set(all.filter { $0.value.setAside }.keys)
+            for writer in cleared {
+                state.rejectHour[writer] = mine.filter { $0.writer == writer }.map(\.hour).min()
+            }
+            func noteRejects(_ standings: [String: Standing]) {
+                for (writer, standing) in standings where standing.rejects { state.rejectHour[writer] = standing.agreed?.hour }
+            }
             if Self.coherent(all) {
                 state.contract = Self.contract(all)
                 state.legacyBound = state.contract?.hour
+                noteRejects(all)
                 state.rejected = cleared.union(all.filter { $0.value.rejects }.keys)
                 state.applied = all.values.flatMap { $0.live.map(\.digest) }.sorted(by: before)
             } else {
@@ -478,6 +491,7 @@ private final class Pass {
                 if !survivors.isEmpty && Self.coherent(standing) {
                     state.contract = Self.contract(standing)
                     state.legacyBound = state.contract?.hour
+                    noteRejects(standing)
                     state.rejected = cleared.union(standing.filter { $0.value.rejects }.keys)
                     state.applied = survivors.map(\.digest).sorted(by: before)
                 } else {
@@ -513,15 +527,18 @@ private final class Pass {
             .min { before($0.id, $1.id) }
     }
 
-    /// The shared legacy subject whose reference state names `writer` with a
-    /// decision that is gone: `confirm_again` already, or an applied record
-    /// no longer readable (§ 9.2, lost decisions).
-    func lostDecision(_ writer: String) -> Legacy? {
-        let holding = input.reference.states.filter { state in
-            state.subject.hasPrefix("s-") && state.writers.contains(writer)
-                && (state.link == "confirm_again" || state.handoffs.contains { !readable.contains($0) })
+    /// The `via` of the shared legacy subject whose reference state names
+    /// `writer` with a decision that is gone: `confirm_again` already, or an
+    /// applied record no longer readable (§ 9.2, lost decisions). Lost in
+    /// several, the smallest `via` (L5).
+    func lostVia(_ writer: String) -> String? {
+        var found: String?
+        for state in input.reference.states where state.subject.hasPrefix("s-") && state.writers.contains(writer) {
+            guard state.link == "confirm_again" || state.handoffs.contains(where: { !readable.contains($0) }),
+                  let legacy = legacies[state.subject], legacy.on, let via = legacy.revision?.legacyProducer else { continue }
+            if found.map({ before(via, $0) }) ?? true { found = via }
         }
-        return holding.compactMap { legacies[$0.subject] }.filter(\.on).min { before($0.id, $1.id) }
+        return found
     }
 
     func classify() {
@@ -564,8 +581,10 @@ private final class Pass {
                 plan.held = true
                 plan.via = via
                 plan.heldFrom = state.conflictFrom
-            } else if let lost = lostDecision(id), let via = lost.revision?.legacyProducer,
-                      !(viaStates[via]?.rejected.contains(id) == true && marker?.via == via) {
+            } else if let via = lostVia(id), marker == nil || marker?.via == via,
+                      viaStates[via]?.rejected.contains(id) != true {
+                // L1: held only while the marker names the lost `via` or there
+                // is none; L2: a readable reject there decides instead.
                 plan.link = "confirm_again"
                 plan.held = true
                 plan.via = via
@@ -573,6 +592,14 @@ private final class Pass {
                 // have counted is its first event.
                 plan.heldFrom = marker?.via == via ? marker?.hour
                     : (input.writerEvents[id] ?? []).map(\.t).min()
+            } else if marker == nil, let via = vias.first(where: {
+                legacyOf($0, shared: true) != nil && viaStates[$0]?.rejected.contains(id) == true
+            }), let state = viaStates[via] {
+                // L3: rejected without a marker still counts from the reject.
+                plan.link = "rejected"
+                plan.via = via
+                plan.from = state.rejectHour[id]
+                plan.handoffs = state.applied
             } else if let marker {
                 plan.via = marker.via
                 if legacyOf(marker.via, shared: true) == nil {
@@ -582,7 +609,7 @@ private final class Pass {
                     let state = viaStates[marker.via] ?? Via()
                     if state.rejected.contains(id) {
                         plan.link = "rejected"
-                        plan.from = marker.hour
+                        plan.from = state.rejectHour[id]
                         plan.handoffs = state.applied
                     } else {
                         plan.held = true
