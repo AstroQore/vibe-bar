@@ -643,7 +643,8 @@ extension UsageSummaryInput {
         var pending: [HourRange] = []
         for item in pendingItems {
             guard let from = item["from"]?.number, let to = item["to"]?.number, from < to,
-                  seconds.contains(from), seconds.contains(to) else { return nil }
+                  seconds.contains(from), seconds.contains(to), from % 3600 == 0, to % 3600 == 0,
+                  pending.last.map({ $0.to < from }) ?? true else { return nil }
             pending.append(.init(from: from, to: to))
         }
         var gaps: [Gap] = []

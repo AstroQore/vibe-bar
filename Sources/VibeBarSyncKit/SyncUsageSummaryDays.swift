@@ -82,8 +82,11 @@ extension SyncUsageSummary {
         }
         let detail = try f.text("request_detail") { ["full", "partial", "none"].contains($0) }
         let forwarded = try f.optional("forwarded_through") { $0.text.flatMap(UsageSummaryInput.hourValue) }
+        // An optional § 4.1 extension. Ignore an unreadable hint so that
+        // it cannot discard the rest of the recovery context.
+        let legacyVia = value["legacy_via"]?.text.flatMap { id.hasPrefix("s-") && uuid($0) ? $0 : nil }
         return .init(subject: id, revision: revision, timeZone: timeZone, handoffs: handoffs, history: history,
                      historyReason: historyReason, earlierMissing: earlierMissing, link: link, writers: writers,
-                     partialFrom: partialFrom, gaps: gaps, requestDetail: detail, forwardedThrough: forwarded)
+                     partialFrom: partialFrom, gaps: gaps, requestDetail: detail, forwardedThrough: forwarded, legacyVia: legacyVia)
     }
 }

@@ -94,6 +94,8 @@ final class UsageProjectionContext {
 
     // Step 3.
     var writers: [String: SyncUsageSummary.WriterPlan] = [:]
+    var movedWriters: [String: Set<String>] = [:]
+    var suspendedVias: [String: String] = [:]
     var vias: [String: SyncUsageSummary.ViaState] = [:]
     var drafts: [UsageProjectionWriterDraft] = []
 

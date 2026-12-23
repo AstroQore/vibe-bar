@@ -44,6 +44,8 @@ extension SyncUsageSummary {
         public let vias: [String: ViaState]
         public let handoffDiagnostics: [String]
         public let validHandoffs: Set<String>
+        public let movedWriters: [String: Set<String>]
+        public let suspendedVias: [String: String]
     }
 
     public static func selectSubjects(_ input: UsageSummaryInput) -> SubjectSelection {
@@ -61,7 +63,8 @@ extension SyncUsageSummary {
         let rules = UsageSummaryDecisions(input)
         rules.classifyWriters(subjects, coveragePaused: coveragePaused)
         return ResolvedInput(subjects: subjects, writers: rules.writers, vias: rules.vias,
-                             handoffDiagnostics: rules.diagnostics, validHandoffs: rules.readableHandoffs)
+                             handoffDiagnostics: rules.diagnostics, validHandoffs: rules.readableHandoffs,
+                             movedWriters: rules.movedWriters, suspendedVias: rules.suspendedVias)
     }
 
     public static func resolve(_ input: UsageSummaryInput) -> ResolvedInput {
@@ -90,6 +93,8 @@ private final class UsageSummaryDecisions {
     var readableHandoffs = Set<String>()
     var vias: [String: ViaState] = [:]
     var writers: [String: WriterPlan] = [:]
+    var movedWriters: [String: Set<String>] = [:]
+    var suspendedVias: [String: String] = [:]
 
     init(_ input: Input) {
         self.input = input
@@ -321,6 +326,19 @@ private final class UsageSummaryDecisions {
         let suspended = input.reference.states.filter {
             paused.contains($0.subject) && selection.selected[$0.subject] == nil
         }.sorted { Self.less($0.subject, $1.subject) }
+        for state in suspended where state.subject.hasPrefix("s-") {
+            if let via = state.legacyVia {
+                suspendedVias[state.subject] = via
+            } else {
+                // Older snapshots may still have identity evidence even
+                // when the adopted revision cannot be selected.
+                let candidates = Set(input.subjects.filter { $0.subject == state.subject }.compactMap(\.legacyProducer)
+                    + input.handoffs.filter { $0.subject == state.subject && state.handoffs.contains($0.digest) }.map(\.via)
+                    + input.legacyFeeds.filter { $0.subject == state.subject && $0.coverage?.via == $0.via }.map(\.via)
+                    + input.trusted.filter { $0.subject == state.subject && $0.coverage.subject == state.subject }.map { $0.coverage.via })
+                if candidates.count == 1 { suspendedVias[state.subject] = candidates.first }
+            }
+        }
         let valid = validHandoffs()
         readableHandoffs = Set(valid.keys)
         decideVias(valid)
@@ -413,9 +431,16 @@ private final class UsageSummaryDecisions {
                 }
                 continue
             }
-            let lostPin = suspended.contains { previous in
-                previous.writers.contains(id) && (previous.link == "confirm_again" ||
-                    (previous.link == "bound" && previous.handoffs.contains { valid[$0] == nil }))
+            let markerVia = device.marker.flatMap { Input.isUUID($0.via) ? $0.via : nil }
+            var lostPin = false
+            for previous in suspended where previous.writers.contains(id) &&
+                (previous.link == "confirm_again" ||
+                 (previous.link == "bound" && previous.handoffs.contains { valid[$0] == nil })) {
+                if let markerVia, let oldVia = suspendedVias[previous.subject], markerVia != oldVia {
+                    movedWriters[previous.subject, default: []].insert(id)
+                } else {
+                    lostPin = true
+                }
             }
             if lostPin {
                 if let via = vias.keys.sorted(by: Self.less).first(where: { vias[$0]?.rejected.contains(id) == true }),
@@ -429,7 +454,6 @@ private final class UsageSummaryDecisions {
                 }
                 continue
             }
-            let markerVia = device.marker.flatMap { Input.isUUID($0.via) ? $0.via : nil }
             // L1: a lost decision holds the writer only while its marker
             // still names that `via` or it has none; a marker naming another
             // `via` decides below like any other.

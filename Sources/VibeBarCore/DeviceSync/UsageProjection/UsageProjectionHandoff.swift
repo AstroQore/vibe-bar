@@ -1,6 +1,8 @@
 extension UsageProjectionContext {
     func applyHandoffs(_ decisions: SyncUsageSummary.ResolvedInput) {
         writers = decisions.writers
+        movedWriters = decisions.movedWriters
+        suspendedVias = decisions.suspendedVias
         vias = decisions.vias
         diagnostics.append(contentsOf: decisions.handoffDiagnostics)
         var sharedByVia: [String: LegacySubject] = [:]

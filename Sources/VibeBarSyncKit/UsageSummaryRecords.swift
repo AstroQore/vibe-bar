@@ -91,11 +91,13 @@ public struct UsageSummaryState: Sendable, Equatable {
     public var gaps: [DayRange]
     public var requestDetail: String
     public var forwardedThrough: Int64?
+    /// Recovery context when the subject revision and its handoffs are unavailable.
+    public var legacyVia: String?
 
     public init(subject: String, revision: Revision? = nil, timeZone: String? = nil, handoffs: [String] = [],
                 history: String? = nil, historyReason: String? = nil, earlierMissing: Bool = false,
                 link: String = "none", writers: [String] = [], partialFrom: String? = nil, gaps: [DayRange] = [],
-                requestDetail: String, forwardedThrough: Int64? = nil) {
+                requestDetail: String, forwardedThrough: Int64? = nil, legacyVia: String? = nil) {
         self.subject = subject
         self.revision = revision
         self.timeZone = timeZone
@@ -109,6 +111,7 @@ public struct UsageSummaryState: Sendable, Equatable {
         self.gaps = gaps
         self.requestDetail = requestDetail
         self.forwardedThrough = forwardedThrough
+        self.legacyVia = legacyVia
     }
 
     public var id: String { "state/\(subject)" }
@@ -134,6 +137,6 @@ public struct UsageSummaryState: Sendable, Equatable {
             "gaps": .array(gaps.map { .array([.string($0.first), .string($0.last)]) }),
             "request_detail": .string(requestDetail),
             "forwarded_through": forwardedThrough.map { .string(Self.hourText($0)) } ?? .null
-        ])
+        ]).setting("legacy_via", legacyVia.map(SyncJSON.string))
     }
 }

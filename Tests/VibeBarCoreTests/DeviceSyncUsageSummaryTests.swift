@@ -491,6 +491,56 @@ final class DeviceSyncUsageSummaryTests: XCTestCase {
         XCTAssertEqual(UsageReconciler.reconcile(input).states.first?.historyReason, "sharing_paused")
     }
 
+    func testMovedMarkerEscapesMissingPinAcrossThreePublications() throws {
+        let hour = UPF.at("2026-12-20T12")
+        let root = UPF.revision()
+        let contract = UPF.handoff(writer: UPF.w1, hour: hour)
+        let own = UPF.event(UPF.w1, id: nil, t: hour, tokens: 9, cost: 1)
+        var input = UPF.input(devices: [UPF.full(UPF.macA), UPF.writer(UPF.w1, marker: .init(via: UPF.producer, hour: hour))],
+                              writers: [UPF.w1: [own]], subjects: [root], handoffs: [contract])
+        var comparison = input
+        for round in 1...3 {
+            if round == 2 {
+                let moved = UPF.writer(UPF.w1, marker: .init(via: UPF.producer2, hour: hour))
+                input.devices[1] = moved
+                comparison.devices[1] = moved
+                input.subjects = []
+                comparison.subjects = []
+                input.handoffs = []
+                comparison.handoffs = []
+            }
+            let projected = try UsageProjection.run(input).get()
+            let reconciled = UsageReconciler.reconcile(comparison)
+            XCTAssertEqual(projected.days.first { $0.subject == nil }?.tokens, 9, "projection round \(round)")
+            XCTAssertEqual(reconciled.days.first { $0.subject == nil }?.tokens, 9, "reference round \(round)")
+            for states in [projected.states, reconciled.states] {
+                let prior = try XCTUnwrap(states.first { $0.subject == root.subject })
+                XCTAssertEqual(prior.revision?.digest, root.digest)
+                XCTAssertEqual(prior.handoffs, [contract.digest])
+                if round >= 2 {
+                    XCTAssertEqual(prior.writers, [])
+                    XCTAssertEqual(states.first { $0.subject == UPF.w1 }?.link, "own")
+                }
+            }
+            input.reference = .init(states: try projected.states.map { try SyncUsageSummary.state($0.payload) })
+            comparison.reference = .init(states: try reconciled.states.map { try SyncUsageSummary.state($0.payload) })
+        }
+    }
+
+    func testPendingCoverageRequiresOrderedMergedWholeHours() throws {
+        let coverage = try fixture("usage_legacy_coverage")
+        func range(_ from: Int64, _ to: Int64) -> SyncJSON { .object(["from": .int(from), "to": .int(to)]) }
+        let invalid: [[SyncJSON]] = [
+            [range(1, 3600)], [range(0, 3601)], [range(7200, 10800), range(0, 3600)],
+            [range(0, 7200), range(3600, 10800)], [range(0, 3600), range(3600, 7200)],
+            [range(3600, 3600)]
+        ]
+        for pending in invalid {
+            XCTAssertNil(UsageSummaryInput.coverage(coverage.setting("pending", .array(pending))), "\(pending)")
+        }
+        XCTAssertNotNil(UsageSummaryInput.coverage(coverage.setting("pending", .array([range(0, 3600), range(7200, 10800)]))))
+    }
+
     func testDisabledPublicationDoesNotRegisterGrantOrWrite() async throws {
         let (pin, identity, _) = try roster(["device", "usage"])
         let relay = CommitRelay()

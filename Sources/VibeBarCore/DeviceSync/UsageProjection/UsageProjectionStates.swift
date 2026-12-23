@@ -59,10 +59,12 @@ extension UsageProjectionContext {
                 handoffs: pinned?.handoffs ?? Array((state?.applied ?? []).sorted(by: Self.less).prefix(16)),
                 history: subject.history, historyReason: subject.historyReason,
                 earlierMissing: subject.earlierMissing, link: pinned?.link ?? link,
-                writers: pinned?.writers ?? Array(involved.sorted(by: Self.less).prefix(8)),
+                writers: pinned?.writers.filter { !movedWriters[id, default: []].contains($0) }
+                    ?? Array(involved.sorted(by: Self.less).prefix(8)),
                 partialFrom: open, gaps: Self.ranges(Array(closed), cap: 16),
                 requestDetail: bound && subject.sharing ? "partial" : "none",
-                forwardedThrough: subject.sharing ? subject.forwardedThrough : nil))
+                forwardedThrough: subject.sharing ? subject.forwardedThrough : nil,
+                legacyVia: suspendedVias[id] ?? (involved.isEmpty ? nil : subject.via)))
         }
         for id in writers.keys.sorted(by: Self.less) {
             guard let plan = writers[id] else { continue }

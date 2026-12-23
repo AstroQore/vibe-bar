@@ -546,6 +546,8 @@ private final class Pass {
     }
 
     var writerPlans: [String: Writer] = [:]
+    var departedWriters: [String: Set<String>] = [:]
+    var pausedProducers: [String: String] = [:]
 
     static func zoneOK(_ zone: String?) -> String? {
         guard let zone, !zone.isEmpty, zone.utf8.count <= 64, TimeZone(identifier: zone) != nil else { return nil }
@@ -576,6 +578,26 @@ private final class Pass {
         let vias = viaStates.keys.sorted(by: before)
         let suspended = input.reference.states.filter { missingSubjectPins.contains($0.subject) }
             .sorted { before($0.subject, $1.subject) }
+        for previous in suspended where previous.subject.hasPrefix("s-") {
+            if let via = previous.legacyVia {
+                pausedProducers[previous.subject] = via
+                continue
+            }
+            var producers = Set<String>()
+            for rev in input.subjects where rev.subject == previous.subject {
+                if let via = rev.legacyProducer { producers.insert(via) }
+            }
+            for record in input.handoffs where record.subject == previous.subject && previous.handoffs.contains(record.digest) {
+                producers.insert(record.via)
+            }
+            for feed in input.legacyFeeds where feed.subject == previous.subject && feed.coverage?.via == feed.via {
+                producers.insert(feed.via)
+            }
+            for copy in input.trusted where copy.subject == previous.subject && copy.coverage.subject == previous.subject {
+                producers.insert(copy.coverage.via)
+            }
+            if producers.count == 1 { pausedProducers[previous.subject] = producers.first }
+        }
         for device in input.devices where device.kind == .writer && usable(device.id) && writerPlans[device.id] == nil {
             let id = device.id
             let prior = suspended.first { $0.subject == id }
@@ -590,10 +612,18 @@ private final class Pass {
                 return state.conflict && state.involved.contains(id)
             }
             let marker = device.marker.flatMap { In.isUUID($0.via) ? $0 : nil }
-            let lostPin = suspended.contains { previous in
-                guard previous.writers.contains(id) else { return false }
-                return previous.link == "confirm_again" ||
-                    (previous.link == "bound" && previous.handoffs.contains { !readable.contains($0) })
+            var lostPin = false
+            if device.deviceHeadVerified && bound == nil && contested == nil {
+                for previous in suspended where previous.writers.contains(id) {
+                    let lost = previous.link == "confirm_again" ||
+                        (previous.link == "bound" && previous.handoffs.contains { !readable.contains($0) })
+                    guard lost else { continue }
+                    if let marker, let producer = pausedProducers[previous.subject], marker.via != producer {
+                        departedWriters[previous.subject, default: []].insert(id)
+                    } else {
+                        lostPin = true
+                    }
+                }
             }
             if !device.deviceHeadVerified {
                 plan.held = true
@@ -1623,9 +1653,11 @@ private final class Pass {
                 timeZone: pinned?.timeZone ?? (contributes ? s.revision?.timeZone : nil),
                 handoffs: pinned?.handoffs ?? Array((vstate?.applied ?? []).sorted(by: before).prefix(16)),
                 history: s.history, historyReason: s.reason, earlierMissing: s.earlier, link: pinned?.link ?? link,
-                writers: pinned?.writers ?? Array(who.sorted(by: before).prefix(8)), partialFrom: m.open, gaps: spans,
+                writers: pinned?.writers.filter { !departedWriters[id, default: []].contains($0) }
+                    ?? Array(who.sorted(by: before).prefix(8)), partialFrom: m.open, gaps: spans,
                 requestDetail: plans.contains { $0.value.link == "bound" } && s.on ? "partial" : "none",
-                forwardedThrough: s.on ? s.forwarded : nil))
+                forwardedThrough: s.on ? s.forwarded : nil,
+                legacyVia: pausedProducers[id] ?? (who.isEmpty ? nil : via)))
         }
         for (id, plan) in writerPlans {
             if missingSubjectPins.contains(id), let prior = input.reference.states.first(where: { $0.subject == id }) {

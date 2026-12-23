@@ -20,7 +20,7 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
             XCTAssertEqual(actual, payload, kind.text)
         }
         let cases = try XCTUnwrap(vector["cases"]?.dictionary)
-        XCTAssertEqual(cases.count, 125)
+        XCTAssertEqual(cases.count, 133)
         for (key, item) in cases.sorted(by: { $0.key.text < $1.key.text }) {
             let name = key.text
             let input = try XCTUnwrap(item["input"], name)
@@ -64,6 +64,8 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
             return Summary.validate(input, collection: collection) ?? .null
         case "legacy_coverage_payload":
             return Summary.validate(input, collection: SyncCollection.usage) ?? .null
+        case "revision_pause_marker_rounds":
+            return try pauseMarkerRounds(input)
         case "revision_pause_roundtrip":
             return try pauseRoundtrip(input)
         case "legacy_hour_payload":
@@ -222,6 +224,47 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
             return try project(facts: [], events: [UPF.event(handoff.writer, id: nil, t: t, tokens: 1, cost: 1)])
         }
         return .object(["legacy": .array(countedLegacy), "writer": .array(countedWriter)])
+    }
+
+    private func pauseMarkerRounds(_ input: SyncJSON) throws -> SyncJSON {
+        let rawPrior = try XCTUnwrap(input["prior_state"])
+        var prior = try Summary.state(rawPrior)
+        prior.legacyVia = try text(input["via"])
+        var refPrior = prior
+        let writer = try text(input["writer"])
+        let roster = try XCTUnwrap(input["owners"]?.dictionary)
+        let times = try items(input["times"])
+        let events = try times.enumerated().map { index, time in
+            UPF.event(writer, id: nil, t: try XCTUnwrap(time.number), tokens: 1 << index, cost: 1)
+        }
+        return try .array(items(input["snapshots"]).map { snapshot in
+            let revisions = try items(snapshot["revisions"]).compactMap {
+                UsageSummaryInput.subjectRevision(try XCTUnwrap($0["payload"]), owner: try text($0["owner"]))
+            }
+            let markerVia = try text(snapshot["marker"]?["via"])
+            let hour = try XCTUnwrap(UsageSummaryInput.hourValue(text(snapshot["marker"]?["hour"])))
+            let devices = roster.keys.map { UPF.full($0.text) } + [UPF.writer(writer, marker: .init(via: markerVia, hour: hour))]
+            var projection = UsageSummaryInput(now: events.map(\.t).max() ?? hour, pricing: UPF.pricing,
+                devices: devices, writerEvents: [writer: events], subjects: revisions, reference: .init(states: [prior]))
+            let plan = try XCTUnwrap(Summary.resolve(projection).writers[writer])
+            let projected = try UsageProjection.run(projection).get()
+            projection.reference = .init(states: [refPrior])
+            let reference = UsageReconciler.reconcile(projection)
+            XCTAssertEqual(projected.states, reference.states)
+            XCTAssertEqual(projected.days, reference.days)
+            prior = try Summary.state(XCTUnwrap(projected.states.first { $0.subject == prior.subject }).payload)
+            refPrior = try Summary.state(XCTUnwrap(reference.states.first { $0.subject == refPrior.subject }).payload)
+            let tokens = projected.days.filter { $0.subject == nil }.reduce(Int64(0)) { $0 + $1.tokens }
+            let counted = times.enumerated().compactMap { index, value in tokens & (1 << index) != 0 ? value : nil }
+            // Python's fixture leaves unrelated projected fields as supplied by its baseline.
+            var state = rawPrior
+            for key in ["revision", "link", "writers", "handoffs", "time_zone", "history", "history_reason"] {
+                state = state.setting(SyncJSONKey(key), prior.payload[key])
+            }
+            return .object(["paused_state": state, "writer_link": .string(plan.link),
+                            "writer_from": plan.lower.map { .string(UsageSummaryState.hourText($0)) } ?? .null,
+                            "counted": .array(counted)])
+        })
     }
 
     private func pauseRoundtrip(_ input: SyncJSON) throws -> SyncJSON {
