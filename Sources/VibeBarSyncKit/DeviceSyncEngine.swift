@@ -89,6 +89,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     private let disabled: @Sendable () -> Bool
     private let systemEvents: (@Sendable () -> AsyncStream<SyncSystemEvent>)?
     package var context: Context?
+    package var legacyUsageEnabled = false
     package var libraryWriterCache: (owner: String, head: Int64?, records: [String: SyncJSON])?
 
     private struct QueuedOperation {

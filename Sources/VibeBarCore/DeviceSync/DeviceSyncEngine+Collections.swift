@@ -2,12 +2,14 @@ extension DeviceSyncEngine: DeviceSyncLibraryCollectionEnsuring {
     public static let currentCollections: Set<String> = ["quota", "session", "transcript", "request", "library", SyncQuotaForecast.collection]
 
     public func ensureCurrentCollections() async throws {
-        try await ensureCollections(Self.currentCollections)
+        let names = legacyUsageEnabled ? Self.currentCollections.union([SyncCollection.usageSummary]) : Self.currentCollections
+        try await ensureCollections(names)
     }
 
     /// Add missing v2 collections with historical grants and keys intact.
     /// A competing roster publication is resolved against the verified feed.
     public func ensureCollections(_ names: Set<String>) async throws {
+        let names = legacyUsageEnabled ? names : names.subtracting([SyncCollection.usageSummary])
         guard !names.isEmpty else { return }
         for name in names { _ = try SyncJSON.string(name).collection() }
         try await exclusive {

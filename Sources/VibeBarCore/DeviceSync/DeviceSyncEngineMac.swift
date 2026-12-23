@@ -23,6 +23,20 @@ extension DeviceSyncEngine {
               let latest = current.pin?.latest,
               latest.devices[current.device]?.reads("usage") == true else { return (nil, false) }
         let devices = latest.devices.mapValues(\.kind)
+        if legacyUsageEnabled {
+            let usageHeads = try await store.visibleHeads(collection: "usage")
+            let summaryHeads = try await store.visibleHeads(collection: SyncCollection.usageSummary)
+            func readable(_ entry: SyncRoster.Device, collection: String, heads: [String: Data]) throws -> Bool {
+                if entry.active { return true }
+                guard let bytes = heads[entry.id] else { return false }
+                let head = try SyncHead(SyncJSON.parse(bytes))
+                return head.complete && entry.last?[collection] == head.checkpoint
+            }
+            let full = latest.devices.values.filter { $0.kind == .full }
+            let usage = try Set(full.filter { try readable($0, collection: "usage", heads: usageHeads) }.map(\.id))
+            let summary = try Set(full.filter { try readable($0, collection: SyncCollection.usageSummary, heads: summaryHeads) }.map(\.id))
+            _ = try await store.legacyUsageIndex(usageOwners: usage, summaryOwners: summary)
+        }
         let peers = Set(devices.keys).subtracting([current.device])
         guard !peers.isEmpty else { return (nil, false) }
         let changed = try await store.updateUsageIndex(local: current.device, devices: devices, identityBatch: identityBatch,

@@ -21,6 +21,7 @@ struct LegacyUsageForwarding: Sendable {
         let head: Int64?
         let complete: Bool
         let receipts: [String: SyncUsageReceipt]
+        let refused: Bool
     }
 
     private static let stateKey = "usage_legacy_forwarding"
@@ -128,7 +129,7 @@ struct LegacyUsageForwarding: Sendable {
             // During the first pass, give readers bounded, whole-hour batches.
             // A changed set that reaches back through the frontier is one
             // logical correction so the moving fact never appears twice.
-            var priorCoverage = previousPass
+            let priorCoverage = previousPass
             if previousPass == nil || previousPass?.state == "backfilling" {
                 let firstHour = previousPass?.forwardedThrough ?? .min
                 let touchesPast = changed.contains {
@@ -167,7 +168,6 @@ struct LegacyUsageForwarding: Sendable {
                     }
                 }
             }
-            priorCoverage = previousPass
             guard let coverage = Self.coverage(via: via, subject: subject.subject,
                 state: gaps.isEmpty ? "complete" : "gap", first: snap.firstSequence,
                 snapshot: snapshotSequence, imported: snap.sequence, frontier: frontier, facts: facts,
@@ -235,6 +235,7 @@ struct LegacyUsageForwarding: Sendable {
         }
         var final = writer
         do {
+            if writer.refused { throw SyncRelayError.storagePressure }
             let acknowledged = max(0, min(Int64(chunks.count), (writer.head ?? 0) - base))
             for (index, chunk) in chunks.enumerated() where Int64(index) >= acknowledged {
                 guard let changes = chunk.items else { throw SyncProtocolError("legacy_journal") }
@@ -371,8 +372,11 @@ struct LegacyUsageForwarding: Sendable {
         try await engine.store.setMetadata(Self.stateKey, state.setting("progress", .object(next)))
     }
 
-    func observedWithdrawals(workspace: String, owner: String) async throws -> [String: String] {
-        guard let state = try await engine.store.metadata(Self.stateKey),
+}
+
+extension SyncStore {
+    func legacyObservedWithdrawals(workspace: String, owner: String) throws -> [String: String] {
+        guard let state = try metadata("usage_legacy_forwarding"),
               state["workspace"] == .string(workspace), state["owner"] == .string(owner) else { return [:] }
         return state["withdrawals"]?.dictionary?.reduce(into: [:]) { result, row in
             result[row.key.text] = row.value.text
