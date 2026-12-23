@@ -45,10 +45,30 @@ public enum PricingResolver {
     private static let stateLock = NSLock()
     private static var loadedState: PricingDataSet?
 
+    #if DEBUG
+    private static var authorityPriceGeneration: UInt64 = 0
+
+    static func authorityPriceSnapshot() -> (table: PricingDataSet, generation: UInt64) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return (testOverride ?? loadActiveUnderLock(), authorityPriceGeneration)
+    }
+
+    static func matchesAuthorityPriceGeneration(_ generation: UInt64) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return authorityPriceGeneration == generation
+    }
+    #endif
+
     public static var active: PricingDataSet {
         if let testOverride { return testOverride }
         stateLock.lock()
         defer { stateLock.unlock() }
+        return loadActiveUnderLock()
+    }
+
+    private static func loadActiveUnderLock() -> PricingDataSet {
         if let loadedState { return loadedState }
         let resolved = resolveForProcess(homeDirectory: RealHomeDirectory.path)
         loadedState = resolved
@@ -79,8 +99,9 @@ public enum PricingResolver {
     /// therefore be byte-identical while its correct cost changes after a
     /// catalog refresh or local override. The ledger records this revision
     /// and retries previously unpriced rows when it changes.
-    static var activeRevision: String {
-        let dataSet = active
+    static var activeRevision: String { revision(of: active) }
+
+    static func revision(of dataSet: PricingDataSet) -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         guard let encoded = try? encoder.encode(dataSet),
@@ -143,6 +164,9 @@ public enum PricingResolver {
         stateLock.lock()
         defer { stateLock.unlock() }
         let changed = loadedState != nil && loadedState != fresh
+        #if DEBUG
+        if changed { authorityPriceGeneration &+= 1 }
+        #endif
         loadedState = fresh
         return changed
     }
