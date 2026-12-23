@@ -9,6 +9,98 @@ final class LegacyUsageForwardingTests: XCTestCase {
     private let producer = UUID(uuidString: "00000000-0000-4000-8000-000000000020")!
     private let now = Date(timeIntervalSince1970: 1_786_000_000)
 
+    func testWithdrawalBlocksCoverageOnlyRepairAfter507() async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1)
+        try await enable(f)
+        try await f.publisher.publish()
+        let records = try await f.records()
+        let part = try XCTUnwrap(records.first { $0["kind"] == .string("usage_legacy_hour") })
+        let partID = try XCTUnwrap(part["id"]?.text)
+        let coverage = try XCTUnwrap(records.first { $0["kind"] == .string("usage_legacy_coverage") })
+        let id = try XCTUnwrap(coverage["id"]?.text)
+        let writer = try await f.engine.legacyForwardingWriter(now: Int64(now.timeIntervalSince1970))
+        let head = try XCTUnwrap(writer.head)
+        await f.transport.inject(.storagePressure(after: 0))
+        do {
+            try await f.engine.submitLegacyUsage([SyncMutation(identifier: partID, payload: part)],
+                boundTo: writer.binding, expectedHead: head, complete: false)
+            XCTFail("Expected 507 before constructing the repair marker")
+        } catch SyncRelayError.storagePressure {}
+        try await f.engine.debugShareLegacyHistory(workspace: remoteWorkspace, producer: producer,
+            name: "Synthetic Linux", timeZone: "UTC", enabled: false, now: Int64(now.timeIntervalSince1970))
+        let before = await f.transport.usageEnvelopes
+        let marker = coverage.setting("state", .string("catching_up"))
+        do {
+            try await f.engine.submitLegacyUsage([SyncMutation(identifier: id, payload: marker)],
+                boundTo: writer.binding, expectedHead: head, complete: true)
+            XCTFail("Signed a coverage repair after applying withdrawal")
+        } catch let error as SyncProtocolError {
+            XCTAssertEqual(error.code, "legacy_sharing_changed")
+        }
+        let after = await f.transport.usageEnvelopes
+        XCTAssertEqual(after, before)
+        try await f.publisher.publish()
+        let withdrawn = try await f.coverage()
+        XCTAssertEqual(withdrawn?.state, "withdrawn")
+    }
+
+    func testWithdrawalPreventsResigningRefusedCoverageOnlyCommit() async throws {
+        try await checkWithdrawalDuringRefusedRetry(tombstone: false)
+    }
+
+    func testWithdrawalPreventsResigningRefusedTombstoneOnlyCommit() async throws {
+        try await checkWithdrawalDuringRefusedRetry(tombstone: true)
+    }
+
+    private func checkWithdrawalDuringRefusedRetry(tombstone: Bool) async throws {
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1)
+        try await enable(f)
+        try await f.publisher.publish()
+
+        let vault = DeviceSyncTestVault()
+        let peer = DeviceSyncEngine(store: SyncStore(homeDirectory: f.home + "-peer"),
+            vault: SyncIdentityStore(backend: vault.backend), allowLoopback: true, attempts: 1)
+        let pair = try await f.engine.announcePairing()
+        let check = try await peer.join(code: pair, name: "Withdrawal peer")
+        _ = try await f.engine.approvePairing(code: pair, matchingCheck: check)
+        try await peer.completeJoin()
+        try await peer.debugEnableLegacyUsage()
+        addTeardownBlock { await peer.stop() }
+
+        let records = try await f.records()
+        let kind = tombstone ? "usage_legacy_hour" : "usage_legacy_coverage"
+        let record = try XCTUnwrap(records.first { $0["kind"] == .string(kind) })
+        let id = try XCTUnwrap(record["id"]?.text)
+        let coverage = try XCTUnwrap(records.first { $0["kind"] == .string("usage_legacy_coverage") })
+        let writer = try await f.engine.legacyForwardingWriter(now: Int64(now.timeIntervalSince1970))
+        let head = try XCTUnwrap(writer.head)
+        // Leave a real plan for the publisher to replace with withdrawal.
+        let mutation = SyncMutation(identifier: id, payload: tombstone ? nil : record)
+        let changes = try XCTUnwrap(DeviceSyncEngine.plaintext([mutation], reset: false, complete: true)["changes"])
+        try await f.engine.store.beginLegacyUsageJournal(.object([
+            "binding": writer.binding.wire, "start": .int(head), "coverage": coverage,
+            "via": .string(producer.uuidString.lowercased()), "from": .int(0), "chunks": .array([changes])
+        ]))
+        let before = await f.transport.usageEnvelopes
+        await f.transport.refuseNextUsageAfter {
+            try await peer.debugShareLegacyHistory(workspace: self.remoteWorkspace, producer: self.producer,
+                name: "Synthetic Linux", timeZone: "UTC", enabled: false, now: Int64(self.now.timeIntervalSince1970))
+        }
+        do {
+            try await f.engine.submitLegacyUsage([mutation], boundTo: writer.binding, expectedHead: head, complete: true)
+            XCTFail("Re-signed a refused legacy mutation after catch-up")
+        } catch SyncRelayError.rosterConflict {}
+        let after = await f.transport.usageEnvelopes
+        XCTAssertEqual(after, before + 1)
+        try await f.publisher.publish()
+        let withdrawn = try await f.coverage()
+        let parts = try await f.parts()
+        XCTAssertEqual(withdrawn?.state, "withdrawn")
+        XCTAssertTrue(parts.isEmpty)
+    }
+
     func testAppliedWithdrawalRejectsNextUnsignedLegacyBatch() async throws {
         let f = try await fixture()
         try await seed(f.remote, sequence: 1)
@@ -132,7 +224,7 @@ final class LegacyUsageForwardingTests: XCTestCase {
         let parts = try await f.parts()
         let coverage = try await f.coverage()
         XCTAssertTrue(parts.isEmpty)
-        XCTAssertNil(coverage)
+        XCTAssertEqual(coverage?.state, "withdrawn")
     }
 
     func testFirstHeadWaitsForNativePublisherWhenPricingIsUnready() async throws {
@@ -986,6 +1078,7 @@ final class LegacyUsageForwardingTests: XCTestCase {
     private actor Transport {
         enum Fault { case loseReceipt(complete: Bool), storagePressure(after: Int, count: Int = 1), ambiguousStoragePressure, stopBeforeSend }
         private var fault: Fault?
+        private var refuseUsage: (@Sendable () async throws -> Void)?
         private var acceptedPart: (@Sendable () async throws -> Void)?
         private(set) var writes = 0
         private(set) var usageEnvelopes = 0
@@ -997,6 +1090,10 @@ final class LegacyUsageForwardingTests: XCTestCase {
         func discardCapturedBodies() { captureBodies = false; usageBodies.removeAll() }
 
         func inject(_ fault: Fault) { self.fault = fault }
+
+        func refuseNextUsageAfter(_ operation: @escaping @Sendable () async throws -> Void) {
+            refuseUsage = operation
+        }
 
         func afterNextAcceptedPart(_ operation: @escaping @Sendable () async throws -> Void) {
             acceptedPart = operation
@@ -1010,6 +1107,11 @@ final class LegacyUsageForwardingTests: XCTestCase {
                 usageEnvelopes += 1
                 usageSendTimes.append(ContinuousClock().now)
                 if captureBodies, let body = request.httpBody { usageBodies.append(body) }
+                if let operation = refuseUsage {
+                    refuseUsage = nil
+                    try await operation()
+                    return .init(status: 409, body: Data(#"{"error":"roster_conflict"}"#.utf8), retryAfter: nil)
+                }
                 if case .stopBeforeSend = fault {
                     fault = nil
                     throw CancellationError()
