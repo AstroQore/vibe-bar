@@ -86,6 +86,27 @@ extension SyncStore {
         return snapshot
     }
 
+    /// Coverage metadata for the snapshot. The matching facts remain in
+    /// the pinned reader and are addressed by importer, subject and via.
+    static func authorityLegacyCoverage(_ db: SyncDatabase, owner: String, head: SyncHead)
+        throws -> [UsageSummaryInput.LegacyFeed] {
+        let binding: [SyncDatabase.Value] = [.text(owner)]
+        var feeds: [UsageSummaryInput.LegacyFeed] = []
+        try db.rows("SELECT subject,via,payload FROM usage_legacy_coverage WHERE owner=?", binding) { row in
+            try Task.checkCancellation()
+            guard let subject = row[0].text, let via = row[1].text, let bytes = row[2].bytes,
+                  var coverage = UsageSummaryInput.coverage(try SyncJSON.parse(bytes)) else {
+                throw SyncProtocolError("usage_legacy_index_row")
+            }
+            coverage.hasRejectedPart = !(try db.all("""
+                SELECT 1 FROM usage_legacy_rejected_parts WHERE owner=? AND subject=? LIMIT 1
+                """, binding + [.text(subject)])).isEmpty
+            feeds.append(.init(importer: owner, subject: subject, via: via, head: head.number,
+                               headHash: head.checkpoint.hash, coverage: coverage, facts: []))
+        }
+        return feeds
+    }
+
     private static func advanceLegacyIndex(_ db: SyncDatabase, owner: String, collection: String) throws -> (SyncHead, Bool)? {
         let scope: [SyncDatabase.Value] = [.text(owner), .text(collection)]
         let old = try db.all("SELECT head FROM usage_legacy_index_heads WHERE owner=? AND collection=?", scope)
@@ -136,7 +157,7 @@ extension SyncStore {
         return (head, true)
     }
 
-    private static func decodeIndexedLegacyFact(_ row: [SyncDatabase.Value]) throws -> UsageSummaryInput.LegacyFact? {
+    static func decodeIndexedLegacyFact(_ row: [SyncDatabase.Value]) throws -> UsageSummaryInput.LegacyFact? {
         guard let tool = row[0].text, let hour = row[1].int, let bytes = row[2].bytes else { return nil }
         return try UsageSummaryInput.legacyFact(SyncJSON.parse(bytes), tool: tool, hour: hour)
     }
@@ -159,8 +180,12 @@ extension SyncStore {
         return true
     }
 
-    private static func loadTrustedLegacyIndex(_ db: SyncDatabase) throws -> [UsageSummaryInput.TrustedLegacySet] {
-        try db.all("SELECT importer,subject,head,head_hash,coverage,facts FROM usage_legacy_trusted").compactMap { row in
+    static func loadTrustedLegacyIndex(_ db: SyncDatabase, owner: String? = nil, before head: Int64 = 0)
+        throws -> [UsageSummaryInput.TrustedLegacySet] {
+        let sql = "SELECT importer,subject,head,head_hash,coverage,facts FROM usage_legacy_trusted"
+        let rows = try owner.map { try db.all(sql + " WHERE importer=? AND head<?", [.text($0), .int(head)]) }
+            ?? db.all(sql)
+        return try rows.compactMap { row in
             guard let importer = row[0].text, let subject = row[1].text, let head = row[2].int, let hash = row[3].text,
                   let body = row[4].bytes, let coverage = UsageSummaryInput.coverage(try SyncJSON.parse(body)),
                   let bytes = row[5].bytes, let items = try SyncJSON.parse(bytes).items else { return nil }
