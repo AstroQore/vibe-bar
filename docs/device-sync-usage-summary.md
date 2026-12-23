@@ -2816,6 +2816,19 @@ normative until folded into its section.
    not block V1; until they exist a viewer keeps computing them from the
    usage detail it holds.
 
+12. **Stage 3 as built (2026-12-24).** Forwarding waits for the importer's
+   own pass to finish instead of sharing one group of `complete: false`
+   commits with it (§ 8.4): nothing is exposed early, only later. On v1 a
+   probe session that was already uploaded from the old Grok store keeps that
+   store as its only source, because v1 cannot withdraw a fact. Two v1
+   workspaces that reuse one producer id stop new forwarding for it and leave
+   a diagnostic; withdrawal still works. Known limits, to measure on real
+   data before the gate opens: the coverage digest reads a producer's whole
+   acknowledged index, so a round grows slowly with history (0.14 s at 24,000
+   facts, 0.64 s at 300,000, debug build); one UTC hour is read whole (24,000
+   facts in an hour took one 15.9 s round); a correction that moves facts
+   across several hours is one group and can exceed the page budget.
+
 ### 13.2 Still open
 
 1. **Revoked inputs past the cap.** Whether to compress revoked devices'
