@@ -1402,6 +1402,26 @@ final class AntigravityCostScannerTests: XCTestCase {
         ))
     }
 
+    /// A label that names the family without its generation prices through
+    /// that family's one row, and stays unpriced when two generations exist.
+    func testGenerationlessFamilyLabelPricesThroughItsOnlyRow() throws {
+        let neon = PricingDataSet.GeminiEntry(input: 3e-6, output: 9e-6, cacheRead: 3e-7)
+        let one = Self.pricingWithGemini(["gemini-4-neon": neon])
+        for label in ["Gemini Neon (Medium)", "gemini-neon-medium", "Gemini Neon", "Gemini 4 Neon (Medium)"] {
+            let cost = try XCTUnwrap(CostUsagePricing.antigravityCostUSD(
+                model: label, inputTokens: 1_000_000, cacheReadInputTokens: 0,
+                cacheCreationInputTokens: 0, outputTokens: 0, dataSet: one), label)
+            XCTAssertEqual(cost, 3, accuracy: 1e-9, label)
+        }
+        let two = Self.pricingWithGemini(["gemini-4-neon": neon, "gemini-5-neon": neon])
+        XCTAssertNil(CostUsagePricing.antigravityCostUSD(
+            model: "Gemini Neon (Medium)", inputTokens: 1_000_000, cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0, outputTokens: 0, dataSet: two))
+        XCTAssertNil(CostUsagePricing.antigravityCostUSD(
+            model: "Gemini Krypton (Medium)", inputTokens: 1_000_000, cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0, outputTokens: 0, dataSet: one))
+    }
+
     /// The bundled table plus Gemini rows the bundle may not have yet, at
     /// fixed synthetic rates, so a test never depends on this machine's
     /// refreshed pricing cache.

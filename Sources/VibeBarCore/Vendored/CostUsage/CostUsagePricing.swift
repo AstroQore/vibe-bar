@@ -933,7 +933,8 @@ public enum CostUsagePricing {
         name = name.split(whereSeparator: { $0 == " " || $0 == "_" }).joined(separator: "-")
         if name.hasPrefix("gemini") {
             let models = dataSet.providers.gemini.models
-            return models[normalizeGeminiModel(name, models: models)].map(AntigravityPricing.gemini)
+            if let entry = models[normalizeGeminiModel(name, models: models)] { return .gemini(entry) }
+            return generationlessGeminiRow(name, models: models).map(AntigravityPricing.gemini)
         }
         if name.hasPrefix("claude") {
             let models = dataSet.providers.claude.models
@@ -942,6 +943,27 @@ public enum CostUsagePricing {
             return models[normalizeClaudeModel(dashed, models: models)].map(AntigravityPricing.claude)
         }
         return nil
+    }
+
+    /// AntiGravity sometimes labels a model by family alone — "Gemini Neon
+    /// (Medium)", or `gemini-neon-medium` once written as an id — where the
+    /// price list names the generation (`gemini-4-neon`). The label prices
+    /// through the one row of that family; with several generations listed
+    /// the label does not say which, and it stays unpriced.
+    private static func generationlessGeminiRow(
+        _ name: String, models: [String: PricingDataSet.GeminiEntry]
+    ) -> PricingDataSet.GeminiEntry? {
+        var segments = name.split(separator: "-").map(String.init)
+        if let last = segments.last, ["minimal", "low", "medium", "high", "xhigh"].contains(last) { segments.removeLast() }
+        guard segments.count >= 2, segments[0] == "gemini" else { return nil }
+        let family = segments.dropFirst().joined(separator: "-")
+        guard family.first?.isLetter == true else { return nil }
+        let rows = models.filter { id, _ in
+            let parts = id.split(separator: "-", maxSplits: 2).map(String.init)
+            return parts.count == 3 && parts[0] == "gemini" && parts[2] == family
+                && parts[1].first?.isNumber == true && parts[1].allSatisfy { $0.isNumber || $0 == "." }
+        }
+        return rows.count == 1 ? rows.first?.value : nil
     }
 
     /// `inputTokens` is the fresh prompt (no cache reads in it).
