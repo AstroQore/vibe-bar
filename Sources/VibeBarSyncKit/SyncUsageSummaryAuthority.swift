@@ -1,7 +1,7 @@
 import Foundation
 
 extension SyncUsageSummary {
-    public struct InputHead: Sendable, Equatable, Codable {
+    public struct InputHead: Sendable, Equatable {
         public let owner: String
         public let number: Int64
         public let hash: String

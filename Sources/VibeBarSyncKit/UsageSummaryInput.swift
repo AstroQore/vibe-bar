@@ -532,7 +532,7 @@ extension UsageSummaryInput {
     }
 
     /// Decodes one fact object; nil on any field error (§ 4.8).
-    package static func legacyFact(_ value: SyncJSON, tool: String, hour: Int64) -> LegacyFact? {
+    package static func legacyFact(_ value: SyncJSON, tool: String, hour: Int64, retainPayload: Bool = true) -> LegacyFact? {
         func count(_ key: String, _ maximum: Int64 = 1_000_000_000) -> Int64? {
             guard let number = value[key]?.number, (0...maximum).contains(number) else { return nil }
             return number
@@ -575,7 +575,7 @@ extension UsageSummaryInput {
         return LegacyFact(lid: lid, tool: tool, t: t, m: model, input: input, output: output, cacheRead: cacheRead,
                           cacheWrite: cacheWrite, reasoning: reasoning, toolTokens: toolTokens, total: total, n: n,
                           tier: tier, acct: acct, parser: parser, generation: generation,
-                          ex: total != nil && tool == "grok" ? "context_size" : nil, hash: hash, json: value)
+                          ex: total != nil && tool == "grok" ? "context_size" : nil, hash: hash, json: retainPayload ? value : .null)
     }
 
     /// A decoded `usage_legacy_hour` part, or nil when any field fails

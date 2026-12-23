@@ -64,6 +64,16 @@ extension SyncViewer {
     /// unified statistics. Reading neither registers collections nor sends
     /// anything to the Relay.
     public func usageSummary() async throws -> SyncUsageSummary.ReadResult? {
+        try await readUsageSummary(afterScan: {})
+    }
+
+    #if DEBUG
+    package func usageSummary(afterScan: @Sendable () async throws -> Void) async throws -> SyncUsageSummary.ReadResult? {
+        try await readUsageSummary(afterScan: afterScan)
+    }
+    #endif
+
+    private func readUsageSummary(afterScan: () async throws -> Void) async throws -> SyncUsageSummary.ReadResult? {
         guard !(await engine.isDisabled()),
               let context = await engine.context, let pin = context.pin,
               pin.latest?.devices[context.device]?.reads(SyncCollection.usageSummary) == true else { return nil }
@@ -74,7 +84,9 @@ extension SyncViewer {
             guard !(await self.engine.isDisabled()) else { return nil as SyncStore.UsageSummaryReadMark? }
             return try await store.usageSummaryReadMark()
         }, scan: {
-            try await self.scanUsageSummary(pin: pin, previous: previous)
+            let scan = try await self.scanUsageSummary(pin: pin, previous: previous)
+            try await afterScan()
+            return scan
         })
         guard !(await engine.isDisabled()), let latest = await engine.context,
               latest.workspace == workspace else { return nil }
@@ -184,8 +196,28 @@ extension SyncViewer {
     }
 
     package func usageSummaryControls(pin: SyncRosterPin, mark: SyncStore.UsageSummaryReadMark,
-                                      previous: SyncUsageSummary.PublishedResult?) async throws -> UsageSummaryControls? {
+                                      previous: SyncUsageSummary.PublishedResult?,
+                                      connection: SyncUsageReadConnection? = nil) async throws -> UsageSummaryControls? {
         guard let roster = pin.latest, try roster.wire.encoded() == mark.roster else { return nil }
+        func page(_ owner: String, _ collection: String, _ kinds: [String], _ maximum: Int,
+                  _ cursor: SyncStore.VisibleCursor?, _ limit: Int) async throws -> SyncStore.VisiblePage? {
+            if let connection {
+                return try connection.read {
+                    try SyncStore.visiblePage($0, owner: owner, collection: collection, kinds: kinds,
+                                              maximumPayloadBytes: maximum, after: cursor, limit: limit)
+                }
+            }
+            return try await engine.visibleRecordPage(owner: owner, collection: collection, kinds: kinds,
+                                                       maximumPayloadBytes: maximum, after: cursor, limit: limit)
+        }
+        func controlsPages(_ owners: [String], kinds: [SyncUsageSummary.Kind],
+                           consume: (String, SyncJSON) -> Void) async throws -> Bool {
+            let names = kinds.map(\.rawValue)
+            return try await Self.readPages(owners: owners, kinds: names, pageSize: 32, fetch: { owner, cursor, limit in
+                try await page(owner, SyncCollection.usageSummary, names,
+                               SyncCollection.usageDayPayloadLimit, cursor, limit)
+            }, consume: consume)
+        }
         let summaryOwners = try eligibleOwners(roster, collection: SyncCollection.usageSummary, heads: mark.summary, visible: mark.visibleSummary)
         let usageOwners = try eligibleOwners(roster, collection: SyncCollection.usage, heads: mark.usage, visible: mark.visibleUsage)
         var omittable = usageOwners.unavailable
@@ -203,8 +235,7 @@ extension SyncViewer {
             var contributes = false
             repeat {
                 try Task.checkCancellation()
-                guard let page = try await engine.visibleRecordPage(owner: owner, collection: SyncCollection.usage,
-                    kinds: contributionKinds, maximumPayloadBytes: SyncRecord.inflatedLimit, after: cursor, limit: 1)
+                guard let page = try await page(owner, SyncCollection.usage, contributionKinds, SyncRecord.inflatedLimit, cursor, 1)
                 else { return nil }
                 contributes = !page.payloads.isEmpty
                 cursor = page.next
@@ -214,7 +245,7 @@ extension SyncViewer {
         var claims: [SyncUsageSummary.Claim] = []
         var checkpoints: [String: [SyncUsageSummary.Checkpoint]] = [:]
         var revisions: [UsageSummaryInput.SubjectRevision] = []
-        guard try await summaryPages(summaryOwners.readable, kinds: [.authority, .checkpoint, .subject], consume: { owner, payload in
+        guard try await controlsPages(summaryOwners.readable, kinds: [.authority, .checkpoint, .subject], consume: { owner, payload in
             switch payload["kind"]?.text {
             case SyncUsageSummary.Kind.authority.rawValue:
                 if let claim = try? SyncUsageSummary.Claim(payload, owner: owner) { claims.append(claim) }
@@ -233,7 +264,7 @@ extension SyncViewer {
         let predecessorOwners = claims.contains { $0.reason == "restart" && $0.predecessorManifest != nil }
             ? summaryOwners.readable : Array(parentOwners)
         if !predecessorDigests.isEmpty {
-            guard try await summaryPages(predecessorOwners, kinds: [.manifest], consume: { _, payload in
+            guard try await controlsPages(predecessorOwners, kinds: [.manifest], consume: { _, payload in
                 if let manifest = try? SyncUsageSummary.Manifest(payload), predecessorDigests.contains(manifest.digest) {
                     predecessors.append(manifest)
                 }
@@ -243,7 +274,7 @@ extension SyncViewer {
             manifests: predecessors, roster: pin,
             unavailableOwners: summaryOwners.unavailable, omittableInputs: omittable)
         var handoffs: [UsageSummaryInput.HandoffRecord] = []
-        guard try await summaryPages(Array(authority.validClaims.keys), kinds: [.handoff], consume: { owner, payload in
+        guard try await controlsPages(Array(authority.validClaims.keys), kinds: [.handoff], consume: { owner, payload in
             if let handoff = UsageSummaryInput.handoff(payload, owner: owner) { handoffs.append(handoff) }
         }) else { return nil }
         return .init(authority: authority, claims: claims, checkpoints: checkpoints, revisions: revisions,

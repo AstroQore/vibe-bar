@@ -433,6 +433,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     }
 
     private func pause() async {
+        await engine?.closeUsageAuthorityReads()
         let tasks = [operationTask, startup, observations, refreshLoop, refreshTask, transcriptLoop]
         for task in tasks { task?.cancel() }
         for task in tasks { await task?.value }

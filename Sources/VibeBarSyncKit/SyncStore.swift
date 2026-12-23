@@ -107,6 +107,14 @@ public actor SyncStore {
             CREATE TABLE IF NOT EXISTS usage_projector_runs (
               workspace TEXT NOT NULL, device TEXT NOT NULL, claim TEXT NOT NULL, body BLOB NOT NULL,
               PRIMARY KEY(workspace,device,claim)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS usage_projector_publications (
+              workspace TEXT NOT NULL, device TEXT NOT NULL, claim TEXT NOT NULL, body BLOB NOT NULL,
+              PRIMARY KEY(workspace,device,claim)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS usage_projector_acknowledged (
+              workspace TEXT NOT NULL, device TEXT NOT NULL, claim TEXT NOT NULL,
+              record_id TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(workspace,device,claim,record_id)
             ) WITHOUT ROWID
             """)
         try db.exec("CREATE TABLE IF NOT EXISTS library_state (key TEXT PRIMARY KEY, bytes BLOB NOT NULL) WITHOUT ROWID")
@@ -126,7 +134,22 @@ public actor SyncStore {
         guard fchmod(descriptor, mode) == 0 else { throw SyncStoreError.sqlite(errno) }
     }
 
+    private var usageReadConnections: [WeakUsageRead] = []
+
+    package func openUsageReadConnection() throws -> SyncUsageReadConnection {
+        let connection = try SyncUsageReadConnection(url: databaseURL)
+        usageReadConnections.removeAll { $0.value == nil }
+        usageReadConnections.append(WeakUsageRead(value: connection))
+        return connection
+    }
+
+    package func closeUsageReadConnections() {
+        for entry in usageReadConnections { entry.value?.close() }
+        usageReadConnections.removeAll()
+    }
+
     package func close() {
+        closeUsageReadConnections()
         database = nil
         lock = nil
     }
@@ -260,6 +283,7 @@ public actor SyncStore {
     /// The old account is unreachable from this store after a single
     /// transaction, even if the vault is locked or the process exits.
     package func leaveWorkspace() throws {
+        closeUsageReadConnections()
         let db = try db()
         try db.transaction {
             var retired = try Self.retiredAccounts(db)
@@ -280,6 +304,8 @@ public actor SyncStore {
                 DELETE FROM usage_published_projects;
                 DELETE FROM usage_summary_accepted;
                 DELETE FROM usage_projector_runs;
+                DELETE FROM usage_projector_publications;
+                DELETE FROM usage_projector_acknowledged;
                 DELETE FROM sync_range_times;
                 """)
             if !extras.leave.isEmpty { try db.exec(extras.leave) }
@@ -714,6 +740,13 @@ public actor SyncStore {
     /// back short or empty while `next` still points further on.
     package func visiblePage(owner: String, collection: String, kinds: [String], maximumPayloadBytes: Int,
                              after: VisibleCursor?, limit: Int, containing: Data? = nil) throws -> VisiblePage {
+        try Self.visiblePage(db(), owner: owner, collection: collection, kinds: kinds,
+                             maximumPayloadBytes: maximumPayloadBytes, after: after, limit: limit, containing: containing)
+    }
+
+    package static func visiblePage(_ db: SyncDatabase, owner: String, collection: String, kinds: [String],
+                                    maximumPayloadBytes: Int, after: VisibleCursor?, limit: Int,
+                                    containing: Data? = nil) throws -> VisiblePage {
         precondition(!kinds.isEmpty && limit > 0, "a paged read names its kinds and a positive page size")
         var sql = """
             SELECT bucket,key,payload FROM records
@@ -734,7 +767,7 @@ public actor SyncStore {
             sql += " AND (bucket,key)>(?,?)"
             values += [.int(after.bucket), .bytes(after.key)]
         }
-        let rows = try db().all(sql + " ORDER BY bucket,key LIMIT ?", values + [.int(Int64(limit))])
+        let rows = try db.all(sql + " ORDER BY bucket,key LIMIT ?", values + [.int(Int64(limit))])
         var payloads: [SyncJSON] = []
         for row in rows {
             guard let data = row[2].bytes else { continue }
@@ -792,7 +825,7 @@ public actor SyncStore {
         package let visibleDevice: [String: Data]
     }
 
-    package func usageSummaryReadMark() throws -> UsageSummaryReadMark {
+    package func usageSummaryReadMark(includeDevice: Bool = false) throws -> UsageSummaryReadMark {
         let db = try db()
         func heads(_ collection: String) throws -> [String: Data] {
             try Dictionary(uniqueKeysWithValues: db.all("""
@@ -805,9 +838,9 @@ public actor SyncStore {
         return try UsageSummaryReadMark(
             roster: db.all("SELECT body FROM rosters ORDER BY version DESC LIMIT 1").first?.first?.bytes,
             payloadReader: Self.metadata(db, "payload_reader")?.text,
-            summary: heads(SyncCollection.usageSummary), usage: heads(SyncCollection.usage), device: heads("device"),
+            summary: heads(SyncCollection.usageSummary), usage: heads(SyncCollection.usage), device: includeDevice ? heads("device") : [:],
             visibleSummary: visibleHeads(collection: SyncCollection.usageSummary),
-            visibleUsage: visibleHeads(collection: SyncCollection.usage), visibleDevice: visibleHeads(collection: "device")
+            visibleUsage: visibleHeads(collection: SyncCollection.usage), visibleDevice: includeDevice ? visibleHeads(collection: "device") : [:]
         )
     }
 
@@ -974,4 +1007,31 @@ public actor SyncStore {
 package struct SyncUsageReceipt: Sendable {
     package let digest: Data
     package let acknowledgedAt: Int64
+}
+
+private struct WeakUsageRead {
+    weak var value: SyncUsageReadConnection?
+}
+
+/// A pinned WAL read registered with its owning store. Closing waits only
+/// for the current page and invalidates every later read.
+package final class SyncUsageReadConnection: @unchecked Sendable {
+    private let lock = NSLock()
+    private var database: SyncDatabase?
+
+    fileprivate init(url: URL) throws {
+        let db = try SyncDatabase(url: url, flags: SQLITE_OPEN_READONLY)
+        try db.exec("BEGIN")
+        _ = try db.all("SELECT 1 FROM streams LIMIT 1")
+        database = db
+    }
+
+    package func close() { lock.withLock { database = nil } }
+
+    package func read<T>(_ body: (SyncDatabase) throws -> T) throws -> T {
+        try lock.withLock {
+            guard let database else { throw SyncProtocolError("usage_snapshot_closed") }
+            return try body(database)
+        }
+    }
 }
