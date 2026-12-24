@@ -141,6 +141,70 @@ final class LegacyUsageForwardingTests: XCTestCase {
         }
     }
 
+    func testReferenceCrossesWithdrawalPressurePaginationAndColdRestart() async throws {
+        typealias Model = LegacyForwardingReferenceModel
+        let trace: [Model.Event] = [
+            .plan, .send, .timeoutAfterAcceptance, .send, .ack, .withdraw, .pull,
+            .crash, .restart, .nativeUpdate, .plan, .send, .definite507,
+            .plan, .send, .ack, .plan, .send, .ack, .send, .ack, .pull
+        ]
+        let label = trace.map(\.rawValue).joined(separator: " → ")
+        var model = Model.State()
+        var expectedClosures = 0
+        for event in trace {
+            let step = try XCTUnwrap(Model.transition(model, event), label)
+            if step.signed?.plan.kind == .withdrawal { expectedClosures += 1 }
+            model = step.state
+        }
+
+        let f = try await fixture()
+        try await seed(f.remote, sequence: 1, count: 8)
+        try await enable(f, partBudget: 900, batchBudget: 2300)
+        try await interruptLegacyBatch(f)
+        let seconds = Int64(now.timeIntervalSince1970)
+        try await f.engine.debugShareLegacyHistory(workspace: remoteWorkspace, producer: producer,
+            name: "Synthetic Linux", timeZone: "UTC", enabled: false, now: seconds)
+        let previous = try await f.engine.usagePublicationState()
+        XCTAssertFalse(previous.complete, label)
+        await f.engine.stop()
+
+        let store = SyncStore(homeDirectory: f.home)
+        let engine = DeviceSyncEngine(store: store, vault: SyncIdentityStore(backend: f.vault.backend),
+            allowLoopback: true, attempts: 1, transport: { try await f.transport.send($0) })
+        _ = try await engine.restoreFromDisk()
+        let publisher = SyncUsagePublisher(ledger: f.local, engine: engine, homeDirectory: f.home, clock: { [now] in now })
+        try await publisher.debugConfigureLegacyForwarding(ledger: f.remote, partBudget: 900, batchBudget: 2300)
+        try await ingestLocal(f, input: 199, revision: 1)
+        await f.transport.inject(.storagePressure(after: 0))
+        let before = await f.transport.usageBodies.count
+        try await publisher.publish()
+        let envelopes = await f.transport.usageBodies
+        let context = await engine.context
+        let identity = try XCTUnwrap(context?.identity, label)
+        var closures = 0
+        for envelope in envelopes.dropFirst(before) {
+            let rows = try XCTUnwrap(SyncJSON.parse(envelope)["records"]?.items, label)
+            for row in rows {
+                let payload = try identity.decrypt(SyncRecord(row))
+                XCTAssertNotEqual(payload?["kind"], .string("usage_legacy_hour"), label)
+                if payload?["kind"] == .string("usage_legacy_coverage") {
+                    XCTAssertEqual(payload?["state"], .string("withdrawn"), label)
+                    closures += 1
+                }
+            }
+        }
+        XCTAssertEqual(closures, expectedClosures, label)
+        let outbox = try await store.pending("usage")
+        XCTAssertEqual(!outbox.isEmpty, model.outbox != nil, label)
+        try await engine.pull()
+        let visible = try await engine.visibleRecords(owner: f.owner, collection: "usage")
+        XCTAssertEqual(visible.contains { $0["kind"] == .string("usage_hour") }, model.nativePublished, label)
+        XCTAssertEqual(visible.compactMap(UsageSummaryInput.coverage).first?.state == "withdrawn",
+                       model.coverage == .withdrawn, label)
+        XCTAssertTrue(visible.compactMap(UsageSummaryInput.legacyHour).isEmpty, label)
+        await engine.stop()
+    }
+
     func testReferenceNativeHeadTracePreventsForwarderCompletion() async throws {
         typealias Model = LegacyForwardingReferenceModel
         let prefix: [Model.Event] = [.nativeUpdate, .plan, .send, .ack]
