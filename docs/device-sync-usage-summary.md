@@ -2916,8 +2916,11 @@ normative until folded into its section.
    whose named withdrawal cannot be read is not accepted: sharing stays
    paused for missing evidence. A late withdrawal of G does not touch a later
    generation. A reader that receives the whole chain at once adopts the
-   latest valid generation directly. While G is closed, a subject edit is
-   invalid on both ends.
+   latest valid generation directly. While G is closed, the writing side
+   refuses a subject edit. A reader rejects an edit only on evidence it can
+   check: the edit's own owner had already published a withdrawal of G
+   earlier in its stream. Any other edit that arrives late is ordinary
+   configuration; no edit ever reopens sharing.
 20. **A withdrawal takes effect locally first.** On confirmation the Mac
    writes the withdrawal intent and the closed latch for (workspace, device,
    subject, root, grant, operation) in one local transaction, before any
@@ -2958,7 +2961,11 @@ normative until folded into its section.
    an immutable `binding/<subject>/<decision-digest>` receipt, published by
    the projector that applied the contract, lets a new device reach the same
    (writer, H). Reconfirming a lost decision creates such a receipt for the
-   same writer, H and kind and nothing else. With no decision, receipt or
+   same writer, H and kind and nothing else. A receipt also carries the
+   decision's depth and the tips it superseded, so a later resolution may
+   cite the receipt where the decision itself is unreadable. The state keeps
+   a list, ordered by writer: at most one bind and one reject boundary per
+   writer, within the existing writer cap. With no decision, receipt or
    verifiable state the answer is recovery, not a guess. A conflict exists
    only when one writer's tips disagree on binding or hour, or two writers
    hold valid binds; a resolution must cite a set that meets this, and may
