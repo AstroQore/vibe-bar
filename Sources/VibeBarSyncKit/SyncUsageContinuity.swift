@@ -22,17 +22,24 @@ extension SyncUsageSummary {
     }
 
     package static func continuePins(_ prior: [AdoptionPin], states: [UsageSummaryState],
-                                    roots: [String: String], grants: [String: Grant], closed: Set<String>,
+                                    roots: [String: String], ancestors: [String: Set<String>],
+                                    grants: [String: Grant], closed: Set<String>,
                                     validResolutions: [String: UsageSummaryInput.HandoffRecord]) -> [AdoptionPin]? {
         var proof: [SyncJSONKey: SyncJSON] = [:]
         let oldBySubject = Dictionary(prior.map { ($0.state.subject, $0) }, uniquingKeysWith: { first, _ in first })
         for state in states {
             let old = oldBySubject[state.subject]?.state
             let root = state.revision.flatMap { roots[$0.digest] }
+            let continues: Bool
+            if let priorRevision = old?.revision?.digest, let candidateRevision = state.revision?.digest {
+                continues = ancestors[candidateRevision]?.contains(priorRevision) == true
+            } else {
+                continues = false
+            }
             var proofRow: SyncJSON = .object(["root": root.map(SyncJSON.string) ?? .null,
                 "root_unread": .bool(oldBySubject[state.subject]?.root != nil && root == nil),
                 "revision": state.payload["revision"] ?? .null,
-                "continues_revision": .bool(root != nil && root == oldBySubject[state.subject]?.root)])
+                "continues_revision": .bool(continues && root != nil && root == oldBySubject[state.subject]?.root)])
             if let previous = old?.bindingEvidence, let evidence = state.bindingEvidence,
                let resolution = validResolutions[evidence.decisionDigest], resolution.resolves.contains(previous.decisionDigest),
                BindingEvidence(resolution) == evidence {

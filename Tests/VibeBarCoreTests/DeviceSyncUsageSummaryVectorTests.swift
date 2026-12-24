@@ -518,3 +518,21 @@ extension DeviceSyncUsageSummaryVectorTests {
         XCTAssertEqual(result, .checkpointFloor)
     }
 }
+
+extension DeviceSyncUsageSummaryVectorTests {
+    func testAdoptionRefusesSiblingRevisionEvenWhenRootMatches() {
+        let subject = "fixture"
+        let root = "root"
+        let before = UsageSummaryState(subject: subject, revision: .init(number: 2, digest: "old"),
+                                      timeZone: "UTC", requestDetail: "none")
+        var after = before
+        after.revision = .init(number: 2, digest: "sibling")
+        let pins = [Summary.AdoptionPin(state: before, root: root)]
+        let roots = ["old": root, "sibling": root]
+        XCTAssertNil(Summary.continuePins(pins, states: [after], roots: roots, ancestors: ["sibling": [root]],
+                                          grants: [:], closed: [], validResolutions: [:]))
+        after.revision = .init(number: 3, digest: "child")
+        XCTAssertNotNil(Summary.continuePins(pins, states: [after], roots: ["child": root], ancestors: ["child": ["old", root]],
+                                             grants: [:], closed: [], validResolutions: [:]))
+    }
+}

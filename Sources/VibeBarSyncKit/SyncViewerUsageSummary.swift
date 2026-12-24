@@ -197,10 +197,16 @@ extension SyncViewer {
         pinned: [SyncUsageSummary.AdoptionPin], selection: SyncUsageSummary.SubjectSelection,
         handoffs: [String: UsageSummaryInput.HandoffRecord], closed: Set<String>) throws -> [SyncUsageSummary.AdoptionPin]? {
         var roots: [String: String] = [:]
+        var ancestors: [String: Set<String>] = [:]
         for (digest, initial) in selection.valid {
             var revision = initial
-            while let parent = revision.previous, let next = selection.valid[parent] { revision = next }
+            var path = Set<String>()
+            while let parent = revision.previous, let next = selection.valid[parent] {
+                path.insert(parent)
+                revision = next
+            }
             if revision.revision == 1 { roots[digest] = revision.digest }
+            ancestors[digest] = path
         }
         let prior: [SyncUsageSummary.AdoptionPin]
         if pinned.isEmpty {
@@ -212,7 +218,7 @@ extension SyncViewer {
             prior = pinned
         }
         let states = try candidate.states.map { try SyncUsageSummary.state($0) }
-        return SyncUsageSummary.continuePins(prior, states: states, roots: roots,
+        return SyncUsageSummary.continuePins(prior, states: states, roots: roots, ancestors: ancestors,
             grants: selection.grants, closed: closed, validResolutions: handoffs)
     }
 
