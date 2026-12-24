@@ -8,7 +8,7 @@ enum UsagePublicationReferenceModel {
         case lateAcceptance, definite507, ambiguous507, staleGeneration, displaced
         case changeAuthority, revokePublisher, withdraw, restore, changeHandoff, reloadSamePrice, reloadChangedPrice
         case nativeUsage, remoteUsage, resetUsage, pull
-        case crash, restart, failJournalWrite, failAcceptance, retryVerification, disable, enable
+        case crash, restart, failJournalWrite, failAcceptance, readerAdopt, retryVerification, disable, enable
         case otherCollection, restoreLocalWrites, beginNewTerm, rebuildOwnerMirror
     }
 
@@ -63,6 +63,7 @@ enum UsagePublicationReferenceModel {
         var manifest: Target?
         var receipt = 0
         var visible: Target?
+        var readerAccepted: Target?
         var accepted: Target?
         var fingerprints: Target?
         var otherPublished = false
@@ -205,9 +206,16 @@ enum UsagePublicationReferenceModel {
                 s.mirrorBatchTwo = s.batchTwo
                 s.mirrorReady = true
             }
+        case .readerAdopt:
+            if s.valid, !s.acceptanceBlocked, let plan = s.plan,
+               (plan.phase == .manifest || plan.phase == .verifying),
+               s.visible == plan.target, plan.target.continues(s.readerAccepted) {
+                s.readerAccepted = plan.target
+            }
         case .retryVerification:
             if s.valid, !s.acceptanceBlocked, let plan = s.plan, s.pending == nil, plan.phase == .verifying, s.visible == plan.target,
                plan.target.continues(s.accepted) {
+                s.readerAccepted = plan.target
                 s.accepted = plan.target
                 s.fingerprints = plan.target
                 s.plan?.phase = .adopted
@@ -231,13 +239,16 @@ enum UsagePublicationReferenceModel {
         if new.receipt > old.receipt && old.pending?.landed != true { return "S5" }
         if old.journalBlocked && event == .ack && new != old { return "S5 failed transaction" }
         if old.acceptanceBlocked && event == .retryVerification && new.accepted != old.accepted { return "S1 failed adoption" }
-        if event == .rebuildOwnerMirror && new.mirrorReady &&
-            (new.mirrorDayA != old.dayA || new.mirrorBatchTwo != old.batchTwo) { return "owner mirror" }
+        if event == .rebuildOwnerMirror && old.running && old.observed.secondTerm &&
+            old.eligible && old.pending == nil && old.plan == nil &&
+            (!new.mirrorReady || new.mirrorDayA != old.dayA || new.mirrorBatchTwo != old.batchTwo) { return "owner mirror" }
         if new.plan?.phase == .verifying && (new.receipt != 3 || new.pending != nil) { return "S5 manifest" }
         if new.accepted != old.accepted {
             if new.accepted != old.visible || !old.valid || old.plan?.phase != .verifying { return "S1" }
             if new.accepted?.continues(old.accepted) != true { return "S6" }
         }
+        if new.readerAccepted != old.readerAccepted &&
+            (new.readerAccepted != old.visible || new.readerAccepted?.continues(old.readerAccepted) != true) { return "reader adoption" }
         if new.accepted != new.fingerprints { return "S9" }
         if event == .restart && !old.running && step(step(new, .crash), .restart) != new { return "S7" }
         if old.running && event == .otherCollection && !new.otherPublished { return "S10" }
