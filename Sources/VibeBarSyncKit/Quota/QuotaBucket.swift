@@ -29,6 +29,11 @@ public struct QuotaBucket: Codable, Identifiable, Hashable, Sendable {
     /// The absolute figures behind `usedPercent`, when the provider reports
     /// them. A locally counted or learned allowance stays in `quantity`.
     public var amount: QuotaAmount?
+    /// True once another device's reading supplied the percentage this value
+    /// draws (`dropLocalFigures`). It travels with the bucket so whatever is
+    /// written under the bar asks the row itself, not which reading some
+    /// selection would pick. Never stored: a decoded bucket is a reading.
+    public internal(set) var showsAnotherDevicesReading = false
     /// True when `resetAt` is the moment this bucket's count next *falls*
     /// rather than the moment its cycle ends.
     ///

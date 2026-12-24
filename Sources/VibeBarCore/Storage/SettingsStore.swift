@@ -27,7 +27,6 @@ public final class SettingsStore: ObservableObject {
     /// redraws the picker redraws the labels around it. No relaunch.
     private func applyLanguage() {
         AppLocalization.languageOverride = settings.language
-        QuotaAmountText.languageDidChange()
     }
 
     /// Set when a setting this process had changed was replaced by another

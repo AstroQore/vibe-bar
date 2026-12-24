@@ -60,8 +60,8 @@ struct SubscriptionCreditRows: View {
 }
 
 /// "Remaining / total" under a quota bar, for a bucket whose provider reports
-/// absolute figures; nothing for a percentage-only one. The sentence is
-/// prepared when the reading is stored (`QuotaAmountText`).
+/// absolute figures; nothing for a percentage-only one. The sentence
+/// is derived on each draw (`QuotaAmountText`), so it follows the language.
 struct QuotaAmountCaption: View {
     let bucket: QuotaBucket
     let mode: DisplayMode
@@ -95,7 +95,7 @@ struct QuotaCreditCaption: View {
     var body: some View {
         if !settingsStore.settings.costData.privacyModeEnabled, let accountId,
            let credit = quotaService.cachedQuota(for: accountId)?.providerExtras?.subscriptionCredits?
-               .promotion(for: bucket, at: now, synced: quotaService.selectedSyncSnapshot(for: accountId)) {
+               .promotion(for: bucket, at: now) {
             HStack(spacing: 4) {
                 if let amount = credit.amount {
                     Text(QuotaAmountText.text(amount, mode: mode))

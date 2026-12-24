@@ -16,15 +16,11 @@ public enum SubscriptionCredits: Codable, Hashable, Sendable {
         return current.filter { $0.kind != .duetDaily }
     }
 
-    /// The grant whose dollars belong under `bucket`. None once `synced`,
-    /// another device's reading, supplies the bucket's percentage: these are
-    /// this Mac's dollars, and an equal percentage does not make them the same.
-    public func promotion(
-        for bucket: QuotaBucket, at now: Date, synced: DeviceSyncQuotaSnapshot?
-    ) -> Promotion? {
-        guard case let .claude(_, promotions) = self else { return nil }
-        if let synced, synced.source.isRemote,
-           synced.buckets.contains(where: { $0.id == bucket.id && $0.usedPercent != nil }) { return nil }
+    /// The grant whose dollars belong under `bucket`. None when the drawn
+    /// percentage is another device's reading: these are this Mac's dollars,
+    /// and an equal percentage does not make them the same.
+    public func promotion(for bucket: QuotaBucket, at now: Date) -> Promotion? {
+        guard case let .claude(_, promotions) = self, !bucket.showsAnotherDevicesReading else { return nil }
         return Self.currentPromotions(promotions, at: now).first { $0.matches(bucket) }
     }
 

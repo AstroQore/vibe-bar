@@ -88,6 +88,7 @@ extension QuotaBucket {
     /// not the amount, not the count, not the ones in its group title, which
     /// gives way to the title published with the percentage.
     public mutating func dropLocalFigures(publishedGroupTitle: String?) {
+        showsAnotherDevicesReading = true
         amount = nil
         quantity = nil
         if let title = groupTitle, QuotaFigureTitle.carriesFigures(title) { groupTitle = publishedGroupTitle }

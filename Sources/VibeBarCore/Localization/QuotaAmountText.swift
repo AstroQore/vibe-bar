@@ -3,10 +3,12 @@ import Foundation
 /// The "remaining / total" sentence under a quota bar, and the group line below
 /// it.
 ///
-/// `QuotaService` prepares both as a reading is stored or another device's
-/// replaces it, and `SettingsStore` renders the sentences again when the
-/// language changes, so a view body does dictionary lookups. A miss — a figure
-/// drawn before anything prepared it — is worked out once and remembered.
+/// The sentence is never stored. `QuotaBucket.amount` already is the settled
+/// data behind it, and the words are derived from that on each read with the
+/// format styles `AppLocale` keeps per language, so a language change needs
+/// nothing here. What is remembered is the title work: a pure function of the
+/// provider's own text, the same in every language, which `QuotaService`
+/// prepares as a reading is stored or another device's replaces it.
 public enum QuotaAmountText {
     /// `hidesMoney` is the cost-privacy switch: it withholds currency
     /// amounts, never request or token counts.
@@ -16,9 +18,17 @@ public enum QuotaAmountText {
     }
 
     public static func text(_ amount: QuotaAmount, mode: DisplayMode) -> String {
-        let key = Key(amount: amount, mode: mode)
-        let code = AppLocalization.resolvedLanguageCode
-        return cache.withLock { $0.text(key, code: code) }
+        func figure(_ value: Double) -> String {
+            amount.currencyCode.map { AppLocale.currency(value, code: $0) } ?? AppLocale.quantity(value)
+        }
+        let value = (amount.isEstimated ? "≈" : "") + figure(amount.value(mode)) + " / " + figure(amount.limit)
+        // The catalogue's string-typed "{label} {value} remaining" is the
+        // closest existing sentence, and both languages stay in their own
+        // word order when it has no label. `quota.amount.*` should replace it.
+        let sentence = mode == .used
+            ? L10n.MenuBar.Spoken.used(label: "", value: value)
+            : L10n.MenuBar.Spoken.remaining(label: "", value: value)
+        return sentence.trimmingCharacters(in: .whitespaces)
     }
 
     /// The bucket's group title once the figures the caption already shows,
@@ -34,59 +44,24 @@ public enum QuotaAmountText {
         return detail(plan, repeating: nil, hidesMoney: true)
     }
 
+    /// Work out the title details ahead of the first draw.
     public static func prepare(_ quota: AccountQuota) {
         for bucket in quota.buckets {
-            if let amount = bucket.amount { prepare(amount) }
             for hidesMoney in [false, true] { _ = groupDetail(for: bucket, hidesMoney: hidesMoney) }
         }
         _ = planLabel(quota.plan, hidesMoney: true)
-        if case let .claude(_, promotions) = quota.providerExtras?.subscriptionCredits {
-            for amount in promotions.compactMap(\.amount) { prepare(amount) }
-        }
-    }
-
-    private static func prepare(_ amount: QuotaAmount) {
-        for mode in DisplayMode.allCases { _ = text(amount, mode: mode) }
     }
 
     private static func detail(_ title: String, repeating amount: QuotaAmount?, hidesMoney: Bool) -> String? {
         let key = DetailKey(title: title, amount: amount, hidesMoney: hidesMoney)
-        return cache.withLock { storage in
-            storage.details.value(for: key) {
+        return details.withLock { known in
+            known.value(for: key) {
                 QuotaFigureTitle.detail(title, repeating: amount, hidesMoney: hidesMoney)
             }
         }
     }
 
-    /// Re-render every known figure in the language now in force.
-    static func languageDidChange() {
-        let code = AppLocalization.resolvedLanguageCode
-        cache.withLock { $0.adopt(code: code) }
-    }
-
-    // MARK: - Rendering
-
-    private static func render(_ key: Key) -> String {
-        let amount = key.amount
-        func figure(_ value: Double) -> String {
-            amount.currencyCode.map { AppLocale.currency(value, code: $0) } ?? AppLocale.quantity(value)
-        }
-        let value = (amount.isEstimated ? "≈" : "") + figure(amount.value(key.mode)) + " / " + figure(amount.limit)
-        // The catalogue's string-typed "{label} {value} remaining" is the
-        // closest existing sentence, and both languages stay in their own
-        // word order when it has no label. `quota.amount.*` should replace it.
-        let sentence = key.mode == .used
-            ? L10n.MenuBar.Spoken.used(label: "", value: value)
-            : L10n.MenuBar.Spoken.remaining(label: "", value: value)
-        return sentence.trimmingCharacters(in: .whitespaces)
-    }
-
     // MARK: - Storage
-
-    private struct Key: Hashable {
-        let amount: QuotaAmount
-        let mode: DisplayMode
-    }
 
     private struct DetailKey: Hashable {
         let title: String
@@ -94,34 +69,17 @@ public enum QuotaAmountText {
         let hidesMoney: Bool
     }
 
-    private struct Storage {
-        var code = ""
-        var texts = RecentValues<Key, String>(limit: 512)
-        var details = RecentValues<DetailKey, String?>(limit: 1_024)
-
-        mutating func adopt(code: String) {
-            guard code != self.code else { return }
-            self.code = code
-            texts.refresh(QuotaAmountText.render)
-        }
-
-        mutating func text(_ key: Key, code: String) -> String {
-            adopt(code: code)
-            return texts.value(for: key) { QuotaAmountText.render(key) }
-        }
-    }
-
     private final class Box: @unchecked Sendable {
-        private var storage = Storage()
+        private var details = RecentValues<DetailKey, String?>(limit: 1_024)
         private let lock = NSLock()
-        func withLock<R>(_ body: (inout Storage) -> R) -> R {
+        func withLock<R>(_ body: (inout RecentValues<DetailKey, String?>) -> R) -> R {
             lock.lock()
             defer { lock.unlock() }
-            return body(&storage)
+            return body(&details)
         }
     }
 
-    private static let cache = Box()
+    private static let details = Box()
 }
 
 /// A bounded memo in two generations. When the recent one fills up it becomes
@@ -143,10 +101,5 @@ struct RecentValues<Key: Hashable, Value> {
         }
         recent[key] = value
         return value
-    }
-
-    mutating func refresh(_ make: (Key) -> Value) {
-        for key in recent.keys { recent[key] = make(key) }
-        for key in older.keys { older[key] = make(key) }
     }
 }

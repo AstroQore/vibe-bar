@@ -86,14 +86,25 @@ final class QuotaAmountTextTests: XCTestCase {
         XCTAssertEqual(caption(bucket(QuotaAmount(used: 1, limit: 5)), .used, hidesMoney: true), "1 / 5 used")
     }
 
-    @MainActor
-    func testLanguageSwitchRerendersPreparedCaptions() {
-        let row = bucket(QuotaAmount(used: 3, limit: 8))
-        QuotaAmountText.prepare(AccountQuota(accountId: "a", tool: .kimi, buckets: [row]))
-        XCTAssertEqual(caption(row, .remaining), "5 / 8 remaining")
-        AppLocalization.languageOverride = .simplifiedChinese
-        QuotaAmountText.languageDidChange()
-        XCTAssertEqual(caption(row, .remaining), "剩余 5 / 8")
+    /// Nothing but the language moves here: no notification, no new reading.
+    func testCaptionsFollowTheLanguageWithNothingToInvalidate() throws {
+        let count = bucket(QuotaAmount(used: 3, limit: 8))
+        let money = try XCTUnwrap(QuotaAmount(used: 1, limit: 5, currencyCode: "USD"))
+        QuotaAmountText.prepare(AccountQuota(accountId: "a", tool: .kimi, buckets: [count, bucket(money)]))
+        for _ in 0..<2 {
+            AppLocalization.languageOverride = .english
+            XCTAssertEqual(caption(count, .remaining), "5 / 8 remaining")
+            XCTAssertEqual(QuotaAmountText.text(money, mode: .used), "$1.00 / $5.00 used")
+            XCTAssertEqual(AppLocale.quantity(4_100_000_000), "4.1B")
+            AppLocalization.languageOverride = .simplifiedChinese
+            XCTAssertEqual(caption(count, .remaining), "剩余 5 / 8")
+            XCTAssertTrue(QuotaAmountText.text(money, mode: .used).hasPrefix("已用 "))
+            XCTAssertEqual(AppLocale.quantity(4_100_000_000), "41亿")
+        }
+    }
+
+    func testFormatStylesAreKeptApartByCurrency() {
+        XCTAssertEqual(["USD", "EUR", "USD"].map { AppLocale.currency(2, code: $0) }, ["$2.00", "€2.00", "$2.00"])
     }
 
     // MARK: Group titles
@@ -222,20 +233,54 @@ final class QuotaAmountTextTests: XCTestCase {
         XCTAssertNil(try amount(40))
     }
 
+    /// The popover and the provider page draw `DeviceSyncQuotaOverlay`'s
+    /// buckets, everything else the quota service's; the row decides, however
+    /// the reading reached it.
     func testDuetDollarsAreNotShownUnderAnotherDevicesPercentage() throws {
         let weekly = SubscriptionCredits.Promotion(kind: .duetWeekly, limitUSD: 100, remainingUSD: 50,
                                                    resetsAt: now.addingTimeInterval(86_400), expiresAt: nil)
         let credits = SubscriptionCredits.claude(prepaidUSD: nil, promotions: [weekly])
         let row = try XCTUnwrap(weekly.bucket)
-        func synced(_ id: String, remote: Bool = true) -> DeviceSyncQuotaSnapshot {
+        let mine = AccountQuota(accountId: "a", tool: .claude, buckets: [row], queriedAt: now)
+        func synced(_ id: String, percent: Double? = 50, remote: Bool = true) -> DeviceSyncQuotaSnapshot {
             .init(accountHash: "h", tool: .claude, plan: nil, buckets: [
-                .init(id: id, title: "Weekly", shortLabel: "W", usedPercent: 50, resetAt: row.resetAt)
+                .init(id: id, title: "Weekly", shortLabel: "W", usedPercent: percent, resetAt: row.resetAt)
             ], fetchedAt: now, source: .init(deviceID: "d", isRemote: remote))
         }
-        XCTAssertEqual(credits.promotion(for: row, at: now, synced: nil), weekly)
-        XCTAssertEqual(credits.promotion(for: row, at: now, synced: synced("duet_weekly", remote: false)), weekly)
-        XCTAssertEqual(credits.promotion(for: row, at: now, synced: synced("weekly")), weekly, "An older peer has no Duet")
-        XCTAssertNil(credits.promotion(for: row, at: now, synced: synced("duet_weekly")))
+        func drawnByService(_ snapshot: DeviceSyncQuotaSnapshot) throws -> QuotaBucket {
+            try XCTUnwrap(snapshot.overlay(on: mine, accountID: "a").buckets.first { $0.id == row.id })
+        }
+        func drawnByCard(_ snapshot: DeviceSyncQuotaSnapshot, over buckets: [QuotaBucket]) throws -> QuotaBucket {
+            try XCTUnwrap(DeviceSyncQuotaOverlay.buckets(buckets, remote: snapshot).first { $0.id == row.id })
+        }
+        XCTAssertEqual(credits.promotion(for: row, at: now), weekly)
+
+        // The same 50% in the same cycle, so only its origin tells them apart.
+        let theirs = synced("duet_weekly")
+        for drawn in [try drawnByService(theirs), try drawnByCard(theirs, over: [row])] {
+            XCTAssertEqual(drawn.usedPercent, row.usedPercent)
+            XCTAssertTrue(drawn.showsAnotherDevicesReading)
+            XCTAssertNil(credits.promotion(for: drawn, at: now))
+        }
+
+        // The service drew this Mac's own reading, the card another device's.
+        let own = try drawnByService(synced("duet_weekly", remote: false))
+        XCTAssertEqual(credits.promotion(for: own, at: now), weekly)
+        XCTAssertNil(credits.promotion(for: try drawnByCard(theirs, over: [own]), at: now))
+
+        // A peer without Duet, or without a figure for it, leaves this Mac's row.
+        for snapshot in [synced("weekly"), synced("duet_weekly", percent: nil)] {
+            XCTAssertEqual(credits.promotion(for: try drawnByService(snapshot), at: now), weekly)
+            XCTAssertEqual(credits.promotion(for: try drawnByCard(snapshot, over: [row]), at: now), weekly)
+        }
+    }
+
+    func testTheReadingsOriginIsNotStored() throws {
+        var row = bucket(nil)
+        row.dropLocalFigures(publishedGroupTitle: nil)
+        let data = try JSONEncoder().encode(row)
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("AnotherDevice"))
+        XCTAssertFalse(try JSONDecoder().decode(QuotaBucket.self, from: data).showsAnotherDevicesReading)
     }
 
     func testAmountStaysOffTheSyncWireAndOutOfMCP() throws {
