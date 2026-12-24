@@ -3,13 +3,14 @@ import SQLite3
 
 public actor RemoteUsageLedger {
     private var database: OpaquePointer?
+    nonisolated let location: URL
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
     public init(url: URL? = nil, readOnly: Bool = false) throws {
         if url == nil, !readOnly {
             try VibeBarLocalStore.ensureBaseDirectory()
         }
-        let location = url ?? VibeBarLocalStore.remoteUsageLedgerURL
+        location = url ?? VibeBarLocalStore.remoteUsageLedgerURL
         let access = readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
         var handle: OpaquePointer?
         guard sqlite3_open_v2(
@@ -95,6 +96,70 @@ public actor RemoteUsageLedger {
                 imported_at INTEGER NOT NULL,
                 PRIMARY KEY(workspace_id, producer_id, sequence)
             );
+            CREATE TABLE IF NOT EXISTS remote_forwarding_revision (
+                id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL
+            );
+            INSERT OR IGNORE INTO remote_forwarding_revision VALUES (1, 0);
+            CREATE TABLE IF NOT EXISTS remote_forwarding_dirty (
+                workspace TEXT NOT NULL, producer TEXT NOT NULL, tool TEXT NOT NULL,
+                hour INTEGER NOT NULL, revision INTEGER NOT NULL,
+                PRIMARY KEY(workspace, producer, tool, hour)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS remote_forwarding_moves (
+                workspace TEXT NOT NULL, producer TEXT NOT NULL,
+                first_hour INTEGER NOT NULL, second_hour INTEGER NOT NULL,
+                PRIMARY KEY(workspace, producer, first_hour, second_hour)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS remote_forwarding_producer_revision (
+                workspace TEXT NOT NULL, producer TEXT NOT NULL, revision INTEGER NOT NULL,
+                PRIMARY KEY(workspace,producer)
+            ) WITHOUT ROWID;
+            BEGIN IMMEDIATE;
+            DROP TRIGGER IF EXISTS remote_forwarding_insert;
+            DROP TRIGGER IF EXISTS remote_forwarding_update;
+            CREATE TRIGGER IF NOT EXISTS remote_forwarding_batch
+            AFTER INSERT ON remote_imported_batches BEGIN
+                UPDATE remote_forwarding_revision SET revision=revision+1 WHERE id=1;
+                INSERT INTO remote_forwarding_producer_revision
+                VALUES (NEW.workspace_id,NEW.producer_id,(SELECT revision FROM remote_forwarding_revision WHERE id=1))
+                ON CONFLICT(workspace,producer) DO UPDATE SET revision=excluded.revision;
+            END;
+            CREATE TRIGGER IF NOT EXISTS remote_forwarding_insert
+            AFTER INSERT ON remote_usage_facts BEGIN
+                UPDATE remote_forwarding_revision SET revision=revision+1 WHERE id=1;
+                INSERT INTO remote_forwarding_producer_revision
+                VALUES (NEW.workspace_id,NEW.producer_id,(SELECT revision FROM remote_forwarding_revision WHERE id=1))
+                ON CONFLICT(workspace,producer) DO UPDATE SET revision=excluded.revision;
+                INSERT INTO remote_forwarding_dirty
+                VALUES (NEW.workspace_id, NEW.producer_id, NEW.tool,
+                        NEW.occurred_at - ((NEW.occurred_at % 3600 + 3600) % 3600),
+                        (SELECT revision FROM remote_forwarding_revision WHERE id=1))
+                ON CONFLICT(workspace, producer, tool, hour) DO UPDATE SET revision=excluded.revision;
+            END;
+            CREATE TRIGGER IF NOT EXISTS remote_forwarding_update
+            AFTER UPDATE ON remote_usage_facts BEGIN
+                UPDATE remote_forwarding_revision SET revision=revision+1 WHERE id=1;
+                INSERT INTO remote_forwarding_producer_revision
+                VALUES (NEW.workspace_id,NEW.producer_id,(SELECT revision FROM remote_forwarding_revision WHERE id=1))
+                ON CONFLICT(workspace,producer) DO UPDATE SET revision=excluded.revision;
+                INSERT INTO remote_forwarding_dirty
+                VALUES (OLD.workspace_id, OLD.producer_id, OLD.tool,
+                        OLD.occurred_at - ((OLD.occurred_at % 3600 + 3600) % 3600),
+                        (SELECT revision FROM remote_forwarding_revision WHERE id=1))
+                ON CONFLICT(workspace, producer, tool, hour) DO UPDATE SET revision=excluded.revision;
+                INSERT INTO remote_forwarding_dirty
+                VALUES (NEW.workspace_id, NEW.producer_id, NEW.tool,
+                        NEW.occurred_at - ((NEW.occurred_at % 3600 + 3600) % 3600),
+                        (SELECT revision FROM remote_forwarding_revision WHERE id=1))
+                ON CONFLICT(workspace, producer, tool, hour) DO UPDATE SET revision=excluded.revision;
+                INSERT OR IGNORE INTO remote_forwarding_moves
+                SELECT NEW.workspace_id,NEW.producer_id,MIN(old_hour,new_hour),MAX(old_hour,new_hour)
+                FROM (
+                    SELECT OLD.occurred_at - ((OLD.occurred_at % 3600 + 3600) % 3600) AS old_hour,
+                           NEW.occurred_at - ((NEW.occurred_at % 3600 + 3600) % 3600) AS new_hour
+                ) WHERE old_hour <> new_hour;
+            END;
+            COMMIT;
             CREATE TABLE IF NOT EXISTS remote_sync_state (
                 workspace_id TEXT PRIMARY KEY,
                 relay_cursor TEXT,
@@ -675,6 +740,286 @@ public actor RemoteUsageLedger {
     private func clampedAdd(_ lhs: Int, _ rhs: Int) -> Int {
         let (sum, overflow) = lhs.addingReportingOverflow(rhs)
         return overflow ? Int.max : sum
+    }
+
+    struct ForwardingHour: Hashable, Sendable {
+        let tool: String
+        let hour: Int64
+    }
+
+    struct ForwardingFact: Sendable {
+        let tool: String
+        let time: Int64
+        let tokens: Int64
+        let wire: SyncJSON
+    }
+
+    struct ForwardingSnapshot: Sendable {
+        let revision: Int64
+        let firstSequence: Int64?
+        let sequence: Int64
+        let stuck: Bool
+        let facts: [ForwardingFact]
+        let dirty: Set<ForwardingHour>
+        let more: Bool
+        let nextDue: Int64?
+        let readHours: Set<Int64>
+        let isCorrection: Bool
+        let end: Int64?
+    }
+
+    func forwardingRevision() throws -> Int64 {
+        try scalarInt64("SELECT revision FROM remote_forwarding_revision WHERE id=1", []) ?? 0
+    }
+
+    func forwardingRevision(workspace: UUID, producer: UUID) throws -> Int64 {
+        try scalarInt64("""
+            SELECT revision FROM remote_forwarding_producer_revision WHERE workspace=? AND producer=?
+            """, [.text(workspace.uuidString.lowercased()), .text(producer.uuidString.lowercased())]) ?? 0
+    }
+
+    /// All reads share one SQLite snapshot, including when another connection
+    /// imports a correction while the publisher is looking at these facts.
+    func forwardingSnapshot(workspace: UUID, producer: UUID, through revision: Int64,
+                            now: Int64? = nil, frontier: Int64? = nil, backfill: Bool = true,
+                            dueFrom: Int64? = nil, limit: Int = 4_000) throws -> ForwardingSnapshot {
+        let workspaceID = workspace.uuidString.lowercased()
+        let producerID = producer.uuidString.lowercased()
+        let identity: [Binding] = [.text(workspaceID), .text(producerID)]
+        try execute("BEGIN")
+        do {
+            let currentRevision = try forwardingRevision(workspace: workspace, producer: producer)
+            let first = try scalarInt64("""
+                SELECT MIN(sequence) FROM remote_imported_batches WHERE workspace_id=? AND producer_id=?
+                """, identity)
+            let sequence = try scalarInt64("""
+                SELECT last_sequence FROM remote_machines WHERE workspace_id=? AND producer_id=?
+                """, identity) ?? 0
+            let sources = try scalarText("""
+                SELECT source_status_json FROM remote_machines WHERE workspace_id=? AND producer_id=?
+                """, identity)
+            let states = sources.flatMap { try? JSONDecoder().decode([String: String].self, from: Data($0.utf8)) }
+            let dirtyRows = try prepare("""
+                SELECT tool,hour,revision FROM remote_forwarding_dirty WHERE workspace=? AND producer=? AND revision>?
+                """)
+            defer { sqlite3_finalize(dirtyRows) }
+            for (index, value) in (identity + [.integer(revision)]).enumerated() {
+                bind(value, at: Int32(index + 1), to: dirtyRows)
+            }
+            var dirty: Set<ForwardingHour> = []
+            var revisionsByHour: [Int64: Set<Int64>] = [:]
+            while true {
+                let result = sqlite3_step(dirtyRows)
+                if result == SQLITE_DONE { break }
+                guard result == SQLITE_ROW, let tool = columnText(dirtyRows, 0) else {
+                    throw RemoteSyncError.invalidPayload
+                }
+                let hour = sqlite3_column_int64(dirtyRows, 1)
+                dirty.insert(.init(tool: tool, hour: hour))
+                revisionsByHour[hour, default: []].insert(sqlite3_column_int64(dirtyRows, 2))
+            }
+
+            var more = false
+            var nextDue: Int64?
+            var readHours: Set<Int64> = []
+            var correction = false
+            var end: Int64?
+            var ranges = [Int64.min..<Int64.max]
+            if let now {
+                nextDue = try scalarInt64("""
+                    SELECT MIN(occurred_at) FROM remote_usage_facts
+                    WHERE workspace_id=? AND producer_id=? AND occurred_at>?
+                    """, identity + [.integer(now)])
+                let dirtyHours = Set(dirty.map(\.hour))
+                let dueHour = dueFrom.flatMap { due in
+                    due <= now ? due - ((due % 3600 + 3600) % 3600) : nil
+                }
+                let revisitsPrefix = dueHour.map { $0 < (frontier ?? .min) } == true
+                correction = revisitsPrefix || (!dirtyHours.isEmpty &&
+                    (!backfill || dirtyHours.contains { $0 < (frontier ?? .min) }))
+                if correction {
+                    // Keep hours touched by the same write together. Distinct
+                    // groups and the due range share the chronological page budget.
+                    var byRevision: [Int64: Set<Int64>] = [:]
+                    for (hour, revisions) in revisionsByHour {
+                        for revision in revisions { byRevision[revision, default: []].insert(hour) }
+                    }
+                    // A later write can replace an hour's latest dirty revision.
+                    // Move edges outlive that revision until both ends are clean.
+                    let moves = try prepare("""
+                        SELECT first_hour,second_hour FROM remote_forwarding_moves WHERE workspace=? AND producer=?
+                        """)
+                    defer { sqlite3_finalize(moves) }
+                    for (index, value) in identity.enumerated() {
+                        bind(value, at: Int32(index + 1), to: moves)
+                    }
+                    var links: [Int64: Set<Int64>] = [:]
+                    while true {
+                        let status = sqlite3_step(moves)
+                        if status == SQLITE_DONE { break }
+                        guard status == SQLITE_ROW else { throw RemoteSyncError.invalidPayload }
+                        let first = sqlite3_column_int64(moves, 0)
+                        let second = sqlite3_column_int64(moves, 1)
+                        links[first, default: []].insert(second)
+                        links[second, default: []].insert(first)
+                    }
+                    var selected: Set<Int64> = []
+                    var used = 0
+                    for revision in byRevision.keys.sorted() {
+                        guard let seed = byRevision[revision], !seed.isSubset(of: selected) else { continue }
+                        var linked = seed
+                        var queue = Array(seed)
+                        while let hour = queue.popLast() {
+                            for neighbor in links[hour] ?? [] where linked.insert(neighbor).inserted {
+                                queue.append(neighbor)
+                            }
+                            for sibling in revisionsByHour[hour] ?? [] {
+                                for other in byRevision[sibling] ?? [] where linked.insert(other).inserted {
+                                    queue.append(other)
+                                }
+                            }
+                        }
+                        let group = linked.subtracting(selected)
+                        var rows = 0
+                        for hour in group where hour <= now {
+                            rows += Int(try scalarInt64("""
+                                SELECT COUNT(*) FROM remote_usage_facts WHERE workspace_id=? AND producer_id=?
+                                AND occurred_at>=? AND occurred_at<?
+                                """, identity + [.integer(hour), .integer(min(hour + 3600, now + 1))]) ?? 0)
+                        }
+                        if !selected.isEmpty, used + rows > limit || selected.count + group.count > 24 { break }
+                        selected.formUnion(group)
+                        used += rows
+                    }
+                    more = !dirtyHours.isSubset(of: selected)
+                    readHours = selected
+                    ranges = selected.filter { $0 <= now }.sorted().map { $0..<min($0 + 3600, now + 1) }
+                    if let dueHour {
+                        if more || used >= limit {
+                            end = dueHour
+                            more = true
+                        } else {
+                            let page = try dueHourPage(identity: identity, start: dueHour, now: now,
+                                                       limit: max(1, limit - used))
+                            ranges.append(dueHour..<page.upper)
+                            end = page.end
+                            more = page.more
+                        }
+                    }
+                    var merged: [Range<Int64>] = []
+                    for range in ranges.sorted(by: { $0.lowerBound < $1.lowerBound }) {
+                        if let last = merged.last, last.upperBound >= range.lowerBound {
+                            merged[merged.count - 1] = last.lowerBound..<max(last.upperBound, range.upperBound)
+                        } else {
+                            merged.append(range)
+                        }
+                    }
+                    ranges = merged
+                } else {
+                    let start = backfill ? (frontier ?? .min) : (dueHour ?? .max)
+                    let page = try dueHourPage(identity: identity, start: start, now: now, limit: limit)
+                    end = page.end
+                    more = page.more
+                    ranges = start < page.upper ? [start..<page.upper] : []
+                }
+            }
+            let rows = try prepare("""
+                SELECT event_key,tool,occurred_at,model,input_tokens,output_tokens,cache_read_tokens,
+                       cache_creation_tokens,reasoning_tokens,tool_tokens,total_only_tokens,
+                       request_count,service_tier,accounting,parser_version,source_generation
+                FROM remote_usage_facts WHERE workspace_id=? AND producer_id=? AND occurred_at>=? AND occurred_at<?
+                ORDER BY occurred_at
+                """)
+            defer { sqlite3_finalize(rows) }
+            var facts: [ForwardingFact] = []
+            for range in ranges {
+                let bindings = identity + [.integer(range.lowerBound), .integer(range.upperBound)]
+                for (index, value) in bindings.enumerated() { bind(value, at: Int32(index + 1), to: rows) }
+                while true {
+                    let result = sqlite3_step(rows)
+                    if result == SQLITE_DONE { break }
+                    guard result == SQLITE_ROW, let key = columnText(rows, 0), let tool = columnText(rows, 1) else {
+                        throw RemoteSyncError.invalidPayload
+                    }
+                    try Task.checkCancellation()
+                    func number(_ index: Int32) -> Int64 { sqlite3_column_int64(rows, index) }
+                    func text(_ index: Int32) -> SyncJSON {
+                        columnText(rows, index).map(SyncJSON.string) ?? .null
+                    }
+                    let total: SyncJSON = sqlite3_column_type(rows, 10) == SQLITE_NULL ? .null : .int(number(10))
+                    let output = tool == "antigravity" && number(5) > 0
+                        ? number(5) : number(5) + number(8) + number(9)
+                    let time = number(2)
+                    readHours.insert(time - ((time % 3600 + 3600) % 3600))
+                    let wire: SyncJSON = .object([
+                        "lid": .string(UsageSummaryInput.legacyID(workspace: workspaceID, producer: producerID, eventKey: key)),
+                        "t": .int(time), "m": text(3), "in": .int(number(4)), "out": .int(number(5)),
+                        "cr": .int(number(6)), "cw": .int(number(7)), "rs": .int(number(8)), "tl": .int(number(9)),
+                        "total": total, "n": .int(number(11)), "tier": text(12), "acct": text(13),
+                        "p": .int(number(14)), "g": .int(number(15)),
+                        "ex": tool == "grok" && total != .null ? .string("context_size") : .null
+                    ])
+                    facts.append(.init(tool: tool, time: time,
+                                       tokens: total.number ?? (number(4) + number(6) + number(7) + output), wire: wire))
+                }
+                sqlite3_reset(rows)
+            }
+            try execute("COMMIT")
+            return .init(revision: currentRevision, firstSequence: first, sequence: sequence,
+                         stuck: states?.values.contains("stuck") == true, facts: facts, dirty: dirty,
+                         more: more, nextDue: nextDue, readHours: readHours, isCorrection: correction, end: end)
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
+    }
+
+    private func dueHourPage(identity: [Binding], start: Int64, now: Int64, limit: Int) throws
+        -> (upper: Int64, end: Int64?, more: Bool) {
+        guard let boundary = try scalarInt64("""
+            SELECT occurred_at FROM remote_usage_facts
+            WHERE workspace_id=? AND producer_id=? AND occurred_at>=? AND occurred_at<=?
+            ORDER BY occurred_at LIMIT 1 OFFSET ?
+            """, identity + [.integer(start), .integer(now), .integer(Int64(limit))]) else {
+            return (now + 1, nil, false)
+        }
+        let hour = boundary - ((boundary % 3600 + 3600) % 3600)
+        let earliest = try scalarInt64("""
+            SELECT MIN(occurred_at) FROM remote_usage_facts
+            WHERE workspace_id=? AND producer_id=? AND occurred_at>=? AND occurred_at<=?
+            """, identity + [.integer(start), .integer(now)]) ?? boundary
+        let end = earliest >= hour ? hour + 3600 : hour
+        let more = try scalarInt64("""
+            SELECT 1 FROM remote_usage_facts WHERE workspace_id=? AND producer_id=?
+            AND occurred_at>=? AND occurred_at<=? LIMIT 1
+            """, identity + [.integer(end), .integer(now)]) != nil
+        return (min(now + 1, end), end, more)
+    }
+
+    func confirmForwardingSnapshot(workspace: UUID, producer: UUID, revision: Int64,
+                                   hours: [Int64]? = nil) throws {
+        let identity: [Binding] = [.text(workspace.uuidString.lowercased()), .text(producer.uuidString.lowercased()), .integer(revision)]
+        let delete = "DELETE FROM remote_forwarding_dirty WHERE workspace=? AND producer=? AND revision<=?"
+        try execute("BEGIN IMMEDIATE")
+        do {
+            if let hours {
+                for hour in hours { try run(delete + " AND hour=?", identity + [.integer(hour)]) }
+            } else {
+                try run(delete, identity)
+            }
+            try run("""
+                DELETE FROM remote_forwarding_moves AS m WHERE workspace=? AND producer=?
+                AND NOT EXISTS (
+                    SELECT 1 FROM remote_forwarding_dirty AS d
+                    WHERE d.workspace=m.workspace AND d.producer=m.producer
+                    AND d.hour IN (m.first_hour,m.second_hour)
+                )
+                """, Array(identity.prefix(2)))
+            try execute("COMMIT")
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
     }
 
     private struct UsageRow {

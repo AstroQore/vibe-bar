@@ -18,6 +18,56 @@ final class RemoteSupersededSequenceTests: XCTestCase {
     private let workspace = UUID(uuidString: "11111111-1111-4111-8111-111111111111")!
     private let producer = UUID(uuidString: "22222222-2222-4222-8222-222222222222")!
 
+    func testLegacySQLWriterAdvancesForwardingRevisionWhenUpdatingAFact() async throws {
+        let (ledger, url) = try makeLedger()
+        let first = try RemotePayloadDecoder.decode(payload(sequence: 1, previous: nil))
+        _ = try await ledger.importBatch(first, sequence: 1, receivedAt: Date())
+        let before = try await ledger.forwardingRevision()
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_exec(db, "UPDATE remote_usage_facts SET input_tokens=input_tokens+1",
+                                    nil, nil, nil), SQLITE_OK)
+        let after = try await ledger.forwardingRevision()
+        XCTAssertGreaterThan(after, before)
+        let snapshot = try await ledger.forwardingSnapshot(workspace: workspace, producer: producer, through: before)
+        XCTAssertFalse(snapshot.dirty.isEmpty)
+    }
+
+    func testFrozenForwardingSnapshotRetainsNewerDirtyHourAndTracksBothPositions() async throws {
+        let (ledger, _) = try makeLedger()
+        let now = Date(timeIntervalSince1970: 1_786_000_000)
+        let first = try RemotePayloadDecoder.decode(payload(sequence: 1, previous: nil))
+        _ = try await ledger.importBatch(first, sequence: 1, receivedAt: now)
+        let frozen = try await ledger.forwardingSnapshot(workspace: workspace, producer: producer, through: 0)
+        XCTAssertEqual(frozen.sequence, 1)
+        XCTAssertEqual(frozen.facts.first?.tool, "codex")
+
+        let moved = try RemotePayloadDecoder.decode(payload(sequence: 2, previous: 1, event: 1,
+                                                           tool: "claude", hour: "07"))
+        _ = try await ledger.importBatch(moved, sequence: 2, receivedAt: now)
+        try await ledger.confirmForwardingSnapshot(workspace: workspace, producer: producer, revision: frozen.revision)
+        let catchUp = try await ledger.forwardingSnapshot(workspace: workspace, producer: producer, through: frozen.revision)
+        XCTAssertEqual(catchUp.sequence, 2)
+        XCTAssertEqual(catchUp.facts.map(\.tool), ["claude"])
+        XCTAssertEqual(Set(catchUp.dirty.map(\.tool)), ["codex", "claude"])
+        XCTAssertEqual(Set(catchUp.dirty.map(\.hour)).count, 2)
+        XCTAssertEqual(frozen.facts.first?.tool, "codex")
+    }
+
+    func testForwardingRevisionIgnoresRedeliveryAndWakesOnSupersededSequence() async throws {
+        let (ledger, _) = try makeLedger()
+        let first = try RemotePayloadDecoder.decode(payload(sequence: 1, previous: nil))
+        _ = try await ledger.importBatch(first, sequence: 1, receivedAt: Date())
+        let firstRevision = try await ledger.forwardingRevision()
+        _ = try await ledger.importBatch(first, sequence: 1, receivedAt: Date())
+        let duplicateRevision = try await ledger.forwardingRevision()
+        XCTAssertEqual(duplicateRevision, firstRevision)
+        try await ledger.noteSupersededBatch(workspaceID: workspace, producerID: producer, sequence: 2, receivedAt: Date())
+        let nextRevision = try await ledger.forwardingRevision()
+        XCTAssertGreaterThan(nextRevision, firstRevision)
+    }
+
     // MARK: - noteSupersededBatch
 
     func testNoteSupersededBatchAdvancesWatermarkAndDedupsARedelivery() async throws {
@@ -206,14 +256,15 @@ final class RemoteSupersededSequenceTests: XCTestCase {
         return sqlite3_column_int64(statement, 0)
     }
 
-    private func payload(sequence: Int, previous: Int?) throws -> Data {
+    private func payload(sequence: Int, previous: Int?, event: Int? = nil,
+                         tool: String = "codex", hour: String = "06") throws -> Data {
         let operation: [String: Any] = [
             "op": "usage_upsert",
             "source_key": String(repeating: "s", count: 43),
             "source_generation": 1,
-            "event_key": String(repeating: "e", count: 42) + String(sequence),
-            "tool": "codex",
-            "occurred_at": "2026-08-03T06:00:00Z",
+            "event_key": String(repeating: "e", count: 42) + String(event ?? sequence),
+            "tool": tool,
+            "occurred_at": "2026-08-03T\(hour):00:00Z",
             "observed_at": "2026-08-03T06:01:00Z",
             "model": "example-model",
             "tokens": [

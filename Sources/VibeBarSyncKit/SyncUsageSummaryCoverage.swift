@@ -1,7 +1,7 @@
 extension SyncUsageSummary {
     /// A legacy feed is trusted only as a whole, at one verified visible head.
     public static func coverageMatches(_ coverage: UsageSummaryInput.Coverage, facts: [UsageSummaryInput.LegacyFact]) -> Bool {
-        facts.count == coverage.factCount && Set(facts.map(\.lid)).count == facts.count &&
+        !coverage.hasRejectedPart && facts.count == coverage.factCount && Set(facts.map(\.lid)).count == facts.count &&
             factsDigest(facts) == coverage.factsDigest
     }
 

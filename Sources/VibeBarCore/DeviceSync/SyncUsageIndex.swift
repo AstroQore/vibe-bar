@@ -76,10 +76,11 @@ extension SyncStore {
         """
 
     /// Raise when the index learns a record kind or a field it used to skip.
-    static let usageIndexFormat: Int64 = 3
+    static let usageIndexFormat: Int64 = 4
 
     static func prepareUsageIndex(_ db: SyncDatabase) throws {
         try db.exec(usageIndexSchema)
+        try db.exec(legacyUsageIndexSchema)
         // A build that reads more record kinds than the one before it must
         // read every other device's usage again: the per-owner head says how
         // far the old build got, not what it understood. Local rows stay.

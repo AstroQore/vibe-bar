@@ -78,6 +78,10 @@ public struct SyncRecord: Sendable {
     }
 
     public func open(_ recipient: P256.KeyAgreement.PrivateKey) throws -> SyncJSON? {
+        try open(recipient, preserveLegacyRejection: false)
+    }
+
+    package func open(_ recipient: P256.KeyAgreement.PrivateKey, preserveLegacyRejection: Bool) throws -> SyncJSON? {
         guard Self.known(scope.collection) else { return nil }
         let header = wire.without(SyncCrypto.sealFields)
         let plaintext = try SyncCrypto.open(recipient, info: Self.info(scope, generation: generation, key: key, number: number),
@@ -97,7 +101,15 @@ public struct SyncRecord: Sendable {
         }
         if isSummary, raw.count > SyncCollection.usageDayPayloadLimit { return nil }
         try syncRequire(raw.count <= Self.payloadLimit(scope.collection), "inflated_size")
-        return try Self.validatePayload(SyncJSON.parse(raw), collection: scope.collection, deleted: deleted, owner: scope.owner)
+        let value = try SyncJSON.parse(raw)
+        let validated = try Self.validatePayload(value, collection: scope.collection, deleted: deleted, owner: scope.owner)
+        if validated == nil, preserveLegacyRejection, !deleted, scope.collection == "usage",
+           value["kind"] == .string("usage_legacy_hour"), let subject = value["subject"]?.text,
+           subject.hasPrefix("s-"), UsageSummaryInput.isSubjectID(subject) {
+            // Keep only the identity needed by the Mac index. This marker is local.
+            return .object(["kind": .string("local_legacy_part_rejected"), "subject": .string(subject)])
+        }
+        return validated
     }
 
     public static func known(_ collection: String) -> Bool { ["device", "usage", "quota", SyncCollection.quotaForecast, SyncCollection.usageSummary, "session", "transcript", "request", SyncCollection.library].contains(collection) }

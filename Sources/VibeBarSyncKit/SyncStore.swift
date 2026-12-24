@@ -163,6 +163,34 @@ public actor SyncStore {
         CREATE TABLE outbox (collection TEXT PRIMARY KEY, body BLOB NOT NULL, plaintext BLOB NOT NULL) WITHOUT ROWID;
         """
 
+    package func hasLegacyUsageJournal() throws -> Bool {
+        let db = try db()
+        guard !(try db.all("SELECT 1 FROM sqlite_master WHERE name='usage_legacy_journal_plan'")).isEmpty else {
+            return false
+        }
+        return !(try db.all("SELECT 1 FROM usage_legacy_journal_plan WHERE id=1")).isEmpty
+    }
+
+    package func hasBlockingLegacyUsageJournal(in scope: SyncScope) throws -> Bool {
+        guard try hasLegacyUsageJournal() else { return false }
+        let db = try db()
+        let writer = try head(scope, phase: .writer)
+        guard let bytes = try db.all("SELECT body FROM usage_legacy_journal_plan WHERE id=1").first?.first?.bytes else {
+            return false
+        }
+        let plan = try SyncJSON.parse(bytes)
+        let binding: SyncJSON = .array([.string(scope.workspace), .string(scope.owner), .int(writer?.base ?? 0)])
+        if plan["binding"] != binding {
+            try db.transaction {
+                try db.exec("DELETE FROM usage_legacy_journal; DELETE FROM usage_legacy_journal_plan;")
+            }
+            return false
+        }
+        guard plan["parked"] == .bool(true), let parkedHead = plan["parked_head"]?.number,
+              let writer, writer.number >= parkedHead else { return true }
+        return false
+    }
+
     package func metadata(_ key: String) throws -> SyncJSON? {
         try Self.metadata(db(), key)
     }
@@ -303,7 +331,7 @@ public actor SyncStore {
 
     /// Bump when this build starts reading a payload an earlier build stored
     /// as unreadable.
-    package static let payloadReaderFormat = 3
+    package static let payloadReaderFormat = 4
     package static var payloadReader: String {
         "\(payloadReaderFormat)/\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "")"
     }

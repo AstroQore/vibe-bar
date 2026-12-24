@@ -238,6 +238,7 @@ public struct UsageSummaryInput: Sendable {
         public var pending: [HourRange]
         public var firstT: Int64?
         public var lastT: Int64?
+        package var hasRejectedPart = false
         public var factCount: Int64
         public var factsDigest: String
         public var outOfBounds: Int64
