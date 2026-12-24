@@ -333,6 +333,13 @@ struct MiscProviderCredentialRows: View {
                 )
                 EnterpriseHostField(tool: .openRouter, instanceID: instanceID, prompt: L10n.Settings.Misc.Prompt.openRouterHost)
             }
+        case .deepSeek:
+            ApiKeyField(
+                tool: .deepSeek,
+                instanceID: instanceID,
+                prompt: L10n.Settings.Models.Field.apiKey,
+                helpText: L10n.Settings.Misc.apiKeyStorageNote
+            )
         case .warp:
             ApiKeyField(
                 tool: .warp,
@@ -442,6 +449,8 @@ extension ToolType {
             return "The key comes from openrouter.ai → Keys and only needs to read credits. Set the API URL when you route OpenRouter through a proxy."
         case .warp:
             return "The key is minted inside Warp itself: Warp → Settings → AI → API Keys."
+        case .deepSeek:
+            return nil
         case .chatgptChat, .codex, .claude, .gemini, .antigravity, .grok, .cursor, .muse, .museAgent, .devin, .mistralVibe, .noQuotaHarness:
             return nil
         }
@@ -557,8 +566,12 @@ struct ApiKeyField: View {
 
     private var accountID: String { AccountStore.miscAccountId(forInstanceID: instanceID) }
 
+    private var usesAccountScopedQuotaCache: Bool {
+        tool == .openCodeGo || tool == .vercelTokenPass || tool == .deepSeek
+    }
+
     private var isQuotaKeyRefreshing: Bool {
-        (tool == .openCodeGo || tool == .vercelTokenPass) && quotaService.inFlightAccountIds.contains(accountID)
+        usesAccountScopedQuotaCache && quotaService.inFlightAccountIds.contains(accountID)
     }
 
     var body: some View {
@@ -629,7 +642,7 @@ struct ApiKeyField: View {
     private func clear() {
         guard !isQuotaKeyRefreshing else { return }
         let removed = MiscCredentialStore.delete(tool: tool, kind: .apiKey, instanceID: instanceID)
-        if (tool == .openCodeGo || tool == .vercelTokenPass), !removed {
+        if usesAccountScopedQuotaCache, !removed {
             saveError = .keychainRemove
             return
         }
@@ -640,11 +653,11 @@ struct ApiKeyField: View {
     }
 
     private func triggerRefresh() {
-        if (tool == .openCodeGo || tool == .vercelTokenPass) {
+        if usesAccountScopedQuotaCache {
             quotaService.clear(accountId: accountID)
         }
         Task {
-            if (tool == .openCodeGo || tool == .vercelTokenPass) {
+            if usesAccountScopedQuotaCache {
                 await environment.reloadAccounts()
             }
             guard let account = environment.accountStore.account(forMiscProviderInstanceID: instanceID) else { return }

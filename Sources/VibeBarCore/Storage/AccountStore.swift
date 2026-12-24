@@ -183,6 +183,7 @@ public final class AccountStore: ObservableObject {
         for instances: [MiscProviderInstance],
         now: Date = Date(),
         hasVercelAPIKey: (String) -> Bool = { _ in false },
+        hasDeepSeekAPIKey: (String) -> Bool = { _ in false },
         hasOpenCodeGoAPIKey: (String) -> Bool = { _ in false }
     ) -> [AccountIdentity] {
         instances.map { instance in
@@ -191,7 +192,8 @@ public final class AccountStore: ObservableObject {
                 tool: instance.tool,
                 alias: instance.displayName ?? instance.tool.menuTitle,
                 source: (instance.tool == .openCodeGo && hasOpenCodeGoAPIKey(instance.id))
-                    || (instance.tool == .vercelTokenPass && hasVercelAPIKey(instance.id)) ? .apiToken : .notConfigured,
+                    || (instance.tool == .vercelTokenPass && hasVercelAPIKey(instance.id))
+                    || (instance.tool == .deepSeek && hasDeepSeekAPIKey(instance.id)) ? .apiToken : .notConfigured,
                 createdAt: now,
                 updatedAt: now
             )
@@ -273,6 +275,7 @@ enum AccountDetector {
         detected.append(contentsOf: AccountStore.miscAccounts(
             for: request.miscProviderInstances,
             hasVercelAPIKey: { VercelTokenPassQuotaAdapter.storedKey($0) != nil },
+            hasDeepSeekAPIKey: { MiscCredentialStore.hasValue(tool: .deepSeek, kind: .apiKey, instanceID: $0) },
             hasOpenCodeGoAPIKey: { OpenCodeGoQuotaAdapter.resolveAPIKey(for: $0) != nil }
         ))
 
