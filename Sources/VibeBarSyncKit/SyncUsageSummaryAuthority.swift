@@ -7,6 +7,13 @@ extension SyncUsageSummary {
         public let hash: String
         public let observedThrough: Int64?
 
+        package init(owner: String, checkpoint: SyncCheckpoint, observedThrough: Int64? = nil) {
+            self.owner = owner
+            number = checkpoint.number
+            hash = checkpoint.hash
+            self.observedThrough = observedThrough
+        }
+
         package init(_ value: SyncJSON, manifest: Bool) throws {
             let f = Fields(value)
             owner = try f.text("owner", uuid)

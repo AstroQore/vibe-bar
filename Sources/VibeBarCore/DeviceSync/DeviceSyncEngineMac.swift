@@ -18,12 +18,12 @@ extension DeviceSyncEngine {
     }
 
     func indexVisibleUsage(identityBatch: [SyncLocalUsageID]?, floors: [ToolType: Date],
-                           now: Date) async throws -> (SyncUsageAttachment?, Bool) {
+                           now: Date, prepareAuthority: Bool = false) async throws -> (SyncUsageAttachment?, Bool) {
         guard let current = context, current.configuration.phase == .member,
               let latest = current.pin?.latest,
               latest.devices[current.device]?.reads("usage") == true else { return (nil, false) }
         let devices = latest.devices.mapValues(\.kind)
-        if legacyUsageEnabled {
+        if legacyUsageEnabled || prepareAuthority {
             let usageHeads = try await store.visibleHeads(collection: "usage")
             let summaryHeads = try await store.visibleHeads(collection: SyncCollection.usageSummary)
             func readable(_ entry: SyncRoster.Device, collection: String, heads: [String: Data]) throws -> Bool {
@@ -38,9 +38,10 @@ extension DeviceSyncEngine {
             _ = try await store.legacyUsageIndex(usageOwners: usage, summaryOwners: summary, readHistory: false)
         }
         let peers = Set(devices.keys).subtracting([current.device])
-        guard !peers.isEmpty else { return (nil, false) }
+        guard !peers.isEmpty || prepareAuthority else { return (nil, false) }
         let changed = try await store.updateUsageIndex(local: current.device, devices: devices, identityBatch: identityBatch,
-                                                      floors: floors, now: now)
+                                                      floors: floors, now: now, recordAuthorityRetention: prepareAuthority)
+        guard !peers.isEmpty else { return (nil, changed) }
         let published = try await store.usesPublishedUsage(local: current.device)
         return (SyncUsageAttachment(url: await store.databaseURL, localDevice: current.device,
                                     devices: peers, published: published, authoritative: try await store.hasCostAuthority(local: current.device)), changed)
