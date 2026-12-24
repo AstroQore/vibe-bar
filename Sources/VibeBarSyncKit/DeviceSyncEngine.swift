@@ -577,7 +577,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 if ![.rejected, .keysUnavailable, .conflict, .suspended].contains(snapshot.local) {
                     publish(.relayUnreachable)
                 }
-            } else if previous == false, available {
+            } else if available, previous != nil || snapshot.local == .relayUnreachable {
                 disconnect()
                 poke()
             }

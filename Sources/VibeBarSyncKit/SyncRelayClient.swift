@@ -121,15 +121,19 @@ public struct SyncRelayClient: Sendable {
             self.transport = transport
             return
         }
+        self.transport = Self.liveTransport()
+    }
+
+    package static func liveTransport(resourceTimeout: TimeInterval = 60) -> Transport {
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil
         config.urlCredentialStorage = nil
         config.urlCache = nil
         config.httpShouldSetCookies = false
         config.timeoutIntervalForRequest = 35
-        config.timeoutIntervalForResource = 60
+        config.timeoutIntervalForResource = resourceTimeout
         let session = URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
-        self.transport = { try await Self.receive($0, session: session) }
+        return { try await Self.receive($0, session: session) }
     }
 
     public func changes(_ workspace: String, token: Data, after: String, wait: Int = 25, limit: Int = 200) async throws -> SyncFeedPage {
@@ -219,7 +223,10 @@ public struct SyncRelayClient: Sendable {
             }
         }
         guard let url = components.url else { throw SyncRelayError.invalidRequest }
-        var request = URLRequest(url: url)
+        // Allow the normal 25 s long poll. Catch-up asks for no wait
+        // and holds the engine permit, so bound its idle time more tightly.
+        let immediate = query.contains(URLQueryItem(name: "wait", value: "0"))
+        var request = URLRequest(url: url, timeoutInterval: immediate ? 15 : 35)
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let token {

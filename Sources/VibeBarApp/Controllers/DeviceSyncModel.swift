@@ -161,6 +161,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     }
     private var recovery: SyncRecoverySession?
     private var operationTask: Task<Void, Never>?
+    private let startupRetry = DeviceSyncStartupRetry()
     private var startup: Task<Void, Never>?
     private var privacyPause: Task<Void, Never>?
     private var observations: Task<Void, Never>?
@@ -236,6 +237,12 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
 
     var isRunning: Bool { startup != nil || refreshLoop != nil || operationTask != nil }
 
+    func syncPageOpened() {
+        guard !privacyMode, !stopped, !isLeaving, presentation.operation != .leaving else { return }
+        startupRetry.poke()
+        if refreshLoop != nil { Task { await engine?.poke() } }
+    }
+
     func startWhenConfigured() {
         guard let engine, !privacyMode, !stopped, startup == nil, refreshLoop == nil else { return }
         startup = Task { [weak self] in
@@ -249,11 +256,25 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                 if case let .finish(group) = DeviceSyncFirstMacStart(unfinished: (try? await engine.unfinishedBootstrap()) ?? nil) {
                     presentation.finishing = group
                 }
-                _ = try await engine.start()
+                _ = try await startupRetry.start {
+                    try Task.checkCancellation()
+                    guard !self.privacyMode, !self.stopped, !self.isLeaving, self.presentation.operation != .leaving else {
+                        throw CancellationError()
+                    }
+                    return try await engine.start()
+                } status: {
+                    await engine.snapshot.local
+                } offline: {
+                    let prior = self.presentation.status
+                    self.presentation.status = SyncDeviceSnapshot(local: .relayUnreachable,
+                                                                  devices: prior.devices, details: prior.details)
+                }
                 try Task.checkCancellation()
                 let state = await engine.snapshot
                 if state.local == .notConfigured, presentation.finishing == nil { await engine.stop(); return }
-                presentation.verification = try? await engine.pendingJoinVerification()
+                let verification = try? await engine.pendingJoinVerification()
+                try Task.checkCancellation()
+                presentation.verification = verification
                 activate(engine)
                 await settleFinishing(engine)
             } catch {
@@ -369,10 +390,13 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     func leave() {
         guard !DemoMode.isEnabled, !isLeaving else { return }
         isLeaving = true
+        let starting = startup
+        starting?.cancel()
         let running = operationTask
         running?.cancel()
         Task {
             await running?.value
+            await starting?.value
             isLeaving = false
             perform(.leave)
         }

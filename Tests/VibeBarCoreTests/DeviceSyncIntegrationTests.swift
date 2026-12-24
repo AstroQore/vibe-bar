@@ -2536,6 +2536,30 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         await rescue.stop()
     }
 
+    func testSilentLoopbackLongPollHitsResourceTimeout() async throws {
+        let root = try temporaryRoot()
+        let relay = try LocalDeviceSyncRelay(root: root)
+        try relay.start()
+        defer { relay.kill() }
+        let original = engine(root, "first", vault: DeviceSyncTestVault())
+        let draft = try await original.prepareBootstrap()
+        let credential = try await relay.provision(draft)
+        try await original.bootstrap(draft, credential: credential, origin: relay.origin, recoverySaved: true)
+        await original.stop()
+        let client = try SyncRelayClient(origin: relay.origin, transport: SyncRelayClient.liveTransport(resourceTimeout: 1))
+        let page = try await client.changes(relay.workspace, token: credential.token, after: "0", wait: 0)
+        XCTAssertTrue(page.drained)
+        let clock = ContinuousClock()
+        let start = clock.now
+        do {
+            _ = try await client.changes(relay.workspace, token: credential.token, after: page.next)
+            XCTFail("The idle 25-second poll should have timed out")
+        } catch { XCTAssertEqual(error as? SyncRelayError, .unavailable) }
+        let elapsed = start.duration(to: clock.now)
+        XCTAssertGreaterThanOrEqual(elapsed, .milliseconds(500))
+        XCTAssertLessThan(elapsed, .seconds(5))
+    }
+
     func testOfflineStartupResumesAgainstRestartedRelay() async throws {
         let root = try temporaryRoot()
         let relay = try LocalDeviceSyncRelay(root: root)
