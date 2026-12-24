@@ -138,7 +138,11 @@ public struct SyncRelayClient: Sendable {
     }
 
     public func commits(_ workspace: String, token: Data, bytes: Data) async throws -> SyncJSON {
-        try await workspaceRequest(workspace, "commits", token: token, body: bytes)
+        try await commits(workspace, token: token, bytes: bytes, retry: true)
+    }
+
+    package func commits(_ workspace: String, token: Data, bytes: Data, retry: Bool) async throws -> SyncJSON {
+        try await workspaceRequest(workspace, "commits", token: token, body: bytes, retry: retry)
     }
 
     public func roster(_ workspace: String, token: Data, bytes: Data) async throws -> SyncJSON {

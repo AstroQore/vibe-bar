@@ -1332,7 +1332,10 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             let summary = pending.collection == SyncCollection.usageSummary
             let earlierAttempt = summary ? try await store.markUsageTransportAttempt(pending) : false
             do {
-                let receipt = try await current.relay.commits(current.workspace, token: current.identity.token, bytes: pending.body)
+                // Summary retries must re-enter settlement so a later refusal
+                // cannot hide an earlier request whose result is still unknown.
+                let receipt = try await current.relay.commits(current.workspace, token: current.identity.token,
+                                                              bytes: pending.body, retry: !summary)
                 try receipt.shape(["head", "hash", "duplicate"])
                 try syncRequire(receipt["head"] == .int(head.number) &&
                     receipt["hash"] == .string(head.checkpoint.hash) &&
@@ -1346,7 +1349,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                         successorPrevious: nil, last: nil, incomplete: false, refused: !earlierAttempt && !replaying)
                     if outcome == .definitelyRefused { try await store.discardRefused(pending) }
                     throw error
-                case .storagePressure where Self.isUsageSummaryPublication(pending):
+                case .storagePressure where Self.isLegacyUsagePublication(pending):
                     try await store.discardRefused(pending)
                     throw error
                 case .staleGeneration, .rosterConflict:
@@ -1374,9 +1377,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                             try await store.acknowledge(pending, head: head, records: records, at: timing.wallSeconds())
                             return
                         }
-                        let work = try SyncJSON.parse(pending.plaintext)
-                        if Self.requiresUsageAuthorityAuthorization(pending.collection, work: work),
-                           conflicting.number == head.number {
+                        if summary, conflicting.number == head.number {
                             try await store.discardRefused(pending)
                             throw SyncProtocolError("usage_claim_restart_required")
                         }
@@ -1417,8 +1418,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         } == true
     }
 
-    private static func isUsageSummaryPublication(_ pending: SyncStore.Pending) -> Bool {
-        if pending.collection == SyncCollection.usageSummary { return true }
+    private static func isLegacyUsagePublication(_ pending: SyncStore.Pending) -> Bool {
         guard pending.collection == SyncCollection.usage,
               let changes = (try? SyncJSON.parse(pending.plaintext))?["changes"]?.items else { return false }
         return changes.contains { change in
