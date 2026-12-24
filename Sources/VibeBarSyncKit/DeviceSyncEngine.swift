@@ -94,7 +94,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     package var usageClaimRetry: (body: Data, validate: @Sendable () async throws -> Bool)?
 
     var usagePublicationSuspended: Bool {
-        !legacyUsageEnabled || usageAuthorityReadsPaused || stoppedWriting || sleeping
+        !legacyUsageEnabled || usageAuthorityReadsPaused || stoppedWriting || rosterForked || sleeping
     }
     #endif
     package var legacyUsageDebugScope: (workspace: String, owner: String)?
@@ -1478,7 +1478,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             throw SyncStore.UsageSettlementError.retryInvalidated
         }
         guard allowLoopback, current.configuration.origin.url.host == "127.0.0.1",
-              !stoppedWriting, current.pin?.forked == false,
+              !stoppedWriting, !rosterForked, current.pin?.forked == false,
               (verified?.number ?? 0) == head.number - 1,
               ((verified?.checkpoint.hash).map(SyncJSON.string) ?? .null) == head.wire["previous"] else {
             throw SyncProtocolError("usage_authority_outcome_pending")

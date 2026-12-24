@@ -1290,6 +1290,28 @@ extension DeviceSyncLifecycleTests {
         await f.owner.stop()
     }
 
+    func testVerifiedRosterForkStopsPollingAndPublication() async throws {
+        let time = ManualDeviceSyncTime()
+        let relay = InMemoryDeviceSyncRelay(now: { time.wall })
+        let client = engine(try root(), vault: DeviceSyncTestVault(), relay: relay, time: time)
+        _ = try await bootstrap(client)
+        try await client.start()
+        try await eventually { await relay.longPolls > 0 }
+        do {
+            try await client.exclusive { throw SyncProtocolError("roster_fork") }
+        } catch let error as SyncProtocolError { XCTAssertEqual(error.code, "roster_fork") }
+        let stopped = await client.pollingTerminated
+        XCTAssertTrue(stopped)
+        let before = await relay.endCursor
+        do {
+            try await client.sendHeartbeat(heartbeat(at: time.wall, sleep: false))
+            XCTFail("Published after roster fork")
+        } catch let error as SyncProtocolError { XCTAssertEqual(error.code, "roster_fork") }
+        let after = await relay.endCursor
+        XCTAssertEqual(after, before)
+        await client.stop()
+    }
+
     func testLocalStreamConflictDoesNotStopFeed() async throws {
         let f = try await approvedJoin()
         try await f.owner.pull()
