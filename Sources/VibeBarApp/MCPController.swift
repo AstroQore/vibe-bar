@@ -178,7 +178,7 @@ final class MCPController: ObservableObject, MCPDataSource {
                 // refresh; never a ledger query on the request path.
                 for bucket in quota.buckets {
                     let key = SubscriptionHistoryKey(accountId: quota.accountId, bucketId: bucket.id)
-                    if selected?.source.isRemote != true, let estimate = environment.capacityEstimates[key] {
+                    if let estimate = environment.currentCapacityEstimate(for: key, bucket: bucket, readingAt: quota.queriedAt) {
                         capacity[bucket.id] = estimate
                     }
                 }

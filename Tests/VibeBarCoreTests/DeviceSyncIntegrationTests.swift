@@ -988,6 +988,9 @@ final class DeviceSyncIntegrationTests: XCTestCase {
             identity: .init(id: "second-local", tool: .codex, accountId: "synthetic-portable-account", source: .oauthCLI),
             snapshot: .init(accountId: "second-local", tool: .codex, buckets: [older], queriedAt: now.addingTimeInterval(-600)))
         let selection = try await DeviceSyncQuotaService(engine: second).read(local: [reading], enabled: true, now: now)
+        // The peer published Codex, so its record cannot authorize Claude.
+        XCTAssertEqual(selection.capacityUsageDevices(accountId: "unknown-claude", localAccountCount: 1,
+            from: now.addingTimeInterval(-600), to: now).selection, .local)
         XCTAssertNotNil(selection.sharedSnapshots["second-local"])
         let service = try makeQuotaService(adapters: [:], mockProvider: { false }, homeDirectory: root)
         service.applyDeviceSyncQuota(selection)
@@ -1430,6 +1433,68 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         await reader.stop()
     }
 
+    func testCapacityAttributionReadsProviderAndAccountEvidenceThroughRelay() async throws {
+        try await withQuotaPeers { writer, reader, writerID in
+            let now = Date(timeIntervalSince1970: 1_800_000_000)
+            let start = now.addingTimeInterval(-3_600)
+            let bucket = QuotaBucket(id: "weekly", title: "Weekly", shortLabel: "w", usedPercent: 20,
+                                     resetAt: start.addingTimeInterval(604_800), rawWindowSeconds: 604_800)
+            func quota(_ tool: ToolType, _ account: String, when: Date) -> DeviceSyncLocalQuota {
+                let identity = AccountIdentity(id: tool.rawValue + account, tool: tool,
+                                               accountId: account, source: .oauthCLI)
+                let point = FillTimelinePoint(accountId: identity.id, tool: tool, bucketId: bucket.id,
+                    slotStart: start, usedPercent: 10, sampledAt: start, resetAt: bucket.resetAt,
+                    rawWindowSeconds: bucket.rawWindowSeconds)
+                let snapshot = AccountQuota(accountId: identity.id, tool: tool, buckets: [bucket], queriedAt: when)
+                return .init(identity: identity, snapshot: snapshot, evidence: [bucket.id: .init(observations: [point])])
+            }
+            let service = DeviceSyncQuotaService(engine: reader)
+            let publishing = DeviceSyncQuotaService(engine: writer)
+            let local = quota(.claude, "synthetic-portable", when: now)
+            let accountId = local.identity.id
+
+            let probe = engine(try temporaryRoot(), "probe", vault: DeviceSyncTestVault())
+            let probeInvite = try await writer.announcePairing()
+            let probeCheck = try await probe.join(code: probeInvite, name: "Probe", kind: .source)
+            let probeID = try await writer.approvePairing(code: probeInvite, matchingCheck: probeCheck)
+            try await probe.completeJoin()
+            defer { Task { await probe.stop() } }
+            let codex = quota(.codex, "synthetic-codex", when: now)
+            try await publishing.publish(local: [codex], enabled: true, now: now)
+            try await reader.pull()
+            let unknown = try await service.read(local: [local], enabled: true, now: now)
+            let unknownScope = unknown.capacityUsageDevices(accountId: accountId, localAccountCount: 1, from: start, to: now)
+            XCTAssertEqual(unknownScope.selection, .devices([probeID]))
+            XCTAssertEqual(unknownScope.writerIDs, [probeID])
+
+            let later = now.addingTimeInterval(180)
+            let peer = quota(.claude, "synthetic-portable", when: later)
+            try await publishing.publish(local: [peer, codex], enabled: true, now: later)
+            try await publishing.publishForecast(local: [peer], enabled: true, now: later)
+            try await reader.pull()
+            let matched = try await service.read(local: [local], enabled: true, now: later)
+            XCTAssertEqual(matched.capacityUsageDevices(accountId: accountId, localAccountCount: 1,
+                                                        from: start, to: now).selection, .devices([writerID, probeID]))
+            let foreign = quota(.claude, "synthetic-other", when: later.addingTimeInterval(180))
+            let latest = later.addingTimeInterval(180)
+            try await publishing.publish(local: [peer, codex, foreign], enabled: true, now: latest)
+            try await reader.pull()
+            let ambiguous = try await service.read(local: [local], enabled: true, now: latest)
+            XCTAssertEqual(ambiguous.capacityUsageDevices(accountId: accountId, localAccountCount: 1,
+                                                          from: start, to: now).selection, .local)
+            XCTAssertTrue(ambiguous.capacityUsageDevices(accountId: accountId, localAccountCount: 1,
+                                                          from: start, to: now).writerIDs.isEmpty)
+            try await writer.revoke(device: probeID)
+            try await reader.pull()
+            let restoredAt = latest.addingTimeInterval(180)
+            try await publishing.publish(local: [peer, codex], enabled: true, now: restoredAt)
+            try await reader.pull()
+            let revoked = try await service.read(local: [local], enabled: true, now: restoredAt)
+            XCTAssertEqual(revoked.capacityUsageDevices(accountId: accountId, localAccountCount: 1,
+                                                        from: start, to: now).selection, .devices([writerID]))
+        }
+    }
+
     func testQuotaForecastConvergesThroughLoopbackRelay() async throws {
         let root = try temporaryRoot()
         let relay = try LocalDeviceSyncRelay(root: root)
@@ -1514,6 +1579,13 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         try await second.pull()
         let firstRead = try await firstQuota.read(local: [a], enabled: true, now: now)
         let secondRead = try await secondQuota.read(local: [b], enabled: true, now: now)
+        let eligible = firstRead.capacityUsageDevices(accountId: a.identity.id, localAccountCount: 1,
+            from: now.addingTimeInterval(-8 * 3600), to: now.addingTimeInterval(-40))
+        XCTAssertEqual(eligible.selection, .devices([secondID]))
+        XCTAssertEqual(firstRead.capacityUsageDevices(accountId: a.identity.id, localAccountCount: 1,
+            from: now.addingTimeInterval(-10 * 3600), to: now.addingTimeInterval(-40)).selection, .local)
+        XCTAssertEqual(firstRead.capacityUsageDevices(accountId: a.identity.id, localAccountCount: 2,
+            from: now.addingTimeInterval(-8 * 3600), to: now.addingTimeInterval(-40)).selection, .local)
         let aKey = SubscriptionHistoryKey(accountId: a.identity.id, bucketId: bucket.id)
         let shared = try XCTUnwrap(firstRead.sharedSnapshots[a.identity.id])
         XCTAssertEqual(shared.source.deviceID, secondID)

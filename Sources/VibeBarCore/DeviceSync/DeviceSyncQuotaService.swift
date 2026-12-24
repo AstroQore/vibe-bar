@@ -156,17 +156,36 @@ public actor DeviceSyncQuotaService {
         readRevision = revision
         readMembers = members
         readLocal = local
-        let hasCapacityAccountRoster = group.peers
-            .filter { $0.role != .writer && $0.role != .viewer }
-            .allSatisfy { peer in
-                peers[peer.id]?.entries.contains {
-                    $0.fetchedAt <= time && SyncQuota.isRecent($0.fetchedAt, now: time)
-                } == true
+        let writers = Set(group.peers.filter { $0.role == .writer }.map(\.id))
+        var capacityPeers: [String: [DeviceSyncQuotaSelection.CapacityPeer]] = [:]
+        var capacityWriterDevices: [String: Set<String>] = [:]
+        for account in local {
+            let tool = account.identity.tool
+            guard SyncQuota.portableAccountFields(account) != nil else { continue }
+            let hash = SyncQuota.accountHash(account, scalar: group.scalar, device: group.local.id)
+            var knownAccounts: Set<String> = [hash]
+            for peer in group.peers.sorted(by: { $0.id < $1.id }) where peer.role != .writer && peer.role != .viewer {
+                let entries = (peers[peer.id]?.entries ?? []).filter {
+                    $0.tool == tool && $0.fetchedAt <= time && SyncQuota.isRecent($0.fetchedAt, now: time)
+                }
+                let lanes = (forecastPeers[peer.id]?.lanes.values.map { $0 } ?? []).filter { $0.tool == tool }
+                let hashes = Set(entries.map(\.accountHash)).union(lanes.map(\.account))
+                knownAccounts.formUnion(hashes)
+                guard hashes == [hash],
+                      let latest = entries.map(\.fetchedAt).max(),
+                      let earliest = lanes.flatMap(\.points).compactMap({ $0.first }).min(),
+                      earliest <= latest
+                else { continue }
+                let coverage = DateInterval(start: Date(timeIntervalSince1970: TimeInterval(earliest)),
+                                            end: Date(timeIntervalSince1970: TimeInterval(latest) + 1))
+                capacityPeers[account.identity.id, default: []].append(.init(device: peer.id, coverage: coverage))
             }
+            if knownAccounts == [hash] { capacityWriterDevices[account.identity.id] = writers }
+        }
         previousSelection = .init(localDevice: DeviceSyncOrigin(group.local), preferredRemoteByLocalAccountID: matches,
             remoteOnly: winners.values.sorted { ($0.tool.rawValue, $0.accountHash) < ($1.tool.rawValue, $1.accountHash) },
-            sharedSnapshots: shared, forecastEvidence: evidence,
-            hasCapacityAccountRoster: hasCapacityAccountRoster)
+            sharedSnapshots: shared, forecastEvidence: evidence, capacityPeers: capacityPeers,
+            capacityWriterDevices: capacityWriterDevices)
         return previousSelection
     }
 

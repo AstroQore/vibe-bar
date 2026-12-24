@@ -41,8 +41,8 @@ final class QuotaCapacityEstimatorTests: XCTestCase {
     func testReliableEstimateScalesByUsedShare() {
         let estimate = QuotaCapacityEstimator.estimate(tool: .codex, bucket: bucket(used: 20), usage: usage(), privacyMode: false)
         XCTAssertTrue(estimate.isReliable)
-        XCTAssertEqual(estimate.tokens, 5_000_000)
-        XCTAssertEqual(estimate.costUSD ?? 0, 10, accuracy: 1e-9)
+        XCTAssertEqual(estimate.tokens, 4_761_904)
+        XCTAssertEqual(estimate.costUSD ?? 0, 200.0 / 21, accuracy: 1e-9)
         XCTAssertEqual(estimate.windowStart, start)
     }
 

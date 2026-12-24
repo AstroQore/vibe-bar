@@ -133,6 +133,7 @@ public struct MCPQuotaCapacityEstimateDTO: Codable, Equatable, Sendable {
     public let tokens: Int64?
     public let costUSD: Double?
     public let basis: String
+    public let includesUnverifiedWriterUsage: Bool?
     public let windowStart: Date?
     public let unreliableReason: String?
 
@@ -140,6 +141,7 @@ public struct MCPQuotaCapacityEstimateDTO: Codable, Equatable, Sendable {
         tokens = estimate.tokens
         costUSD = estimate.costUSD
         basis = estimate.usageBasis
+        includesUnverifiedWriterUsage = estimate.includesUnverifiedWriterUsage ? true : nil
         windowStart = estimate.windowStart
         unreliableReason = estimate.unreliableReason?.rawValue
     }

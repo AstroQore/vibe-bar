@@ -447,8 +447,7 @@ public final class QuotaService: ObservableObject {
         guard var quota = lastSuccessByAccount[accountId] else { return }
         quota.buckets.removeAll { $0.id == bucket.id }
         quota.buckets.append(bucket)
-        quota.queriedAt = Date()
-        store(success: quota)
+        store(success: quota, replacedBucket: bucket.id)
     }
 
     /// Grid the forecast clock is snapped to.
@@ -651,7 +650,7 @@ public final class QuotaService: ObservableObject {
 
     // MARK: - Private
 
-    private func store(success: AccountQuota, now: Date = Date()) {
+    private func store(success: AccountQuota, now: Date = Date(), replacedBucket: String? = nil) {
         let restored = clearedSyncAccounts.remove(success.accountId) != nil
         lastSuccessByAccount[success.accountId] = success
         if restored || selectedSyncSnapshot(for: success.accountId) != nil { updateVisibleSyncQuota() }
@@ -686,10 +685,12 @@ public final class QuotaService: ObservableObject {
             // work: the cache write is an encode plus an atomic file write, and
             // the two stores parse and prune their whole file.
             await (isolatedPersistence?.cache ?? .shared).save(quota)
-            await (isolatedPersistence?.fill ?? .shared).observe(quota, retentionDays: retention)
-            await (isolatedPersistence?.history ?? .shared).observe(quota, retentionDays: retention)
-            await self?.refreshObservations(for: quota)
-            await self?.refreshSubscriptionHistory(for: quota)
+            if replacedBucket == nil {
+                await (isolatedPersistence?.fill ?? .shared).observe(quota, now: quota.queriedAt, retentionDays: retention)
+                await (isolatedPersistence?.history ?? .shared).observe(quota, now: quota.queriedAt, retentionDays: retention)
+                await self?.refreshObservations(for: quota)
+                await self?.refreshSubscriptionHistory(for: quota)
+            }
             self?.settledCapacityReadings[quota.accountId] = quota.queriedAt
             self?.capacityEvidenceRevision &+= 1
             // Runs last so the forecast sees the observation this very refresh

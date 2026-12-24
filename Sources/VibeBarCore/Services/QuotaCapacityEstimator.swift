@@ -68,6 +68,7 @@ public enum QuotaCapacityAttributionTable {
 public struct QuotaWindowLedgerUsage: Sendable, Equatable {
     public var requests: Int
     public var syncedRequests: Int = 0
+    public var contributingDevices: Set<String> = []
     /// A cached sum at a fixed ledger revision stays valid up to this instant.
     public var nextEventAt: Date = .distantFuture
     public var unpricedRequests: Int
@@ -152,6 +153,21 @@ public struct QuotaCapacityEstimate: Sendable, Equatable {
     public var windowStart: Date?
     public var unreliableReason: UnreliableReason?
     public var includesSyncedUsage: Bool = false
+    public var includesUnverifiedWriterUsage: Bool = false
+    public var readingAt: Date?
+
+    public func matchesWindow(_ bucket: QuotaBucket) -> Bool {
+        switch (windowStart, QuotaCapacityEstimator.windowStart(for: bucket)) {
+        case let (a?, b?): return abs(a.timeIntervalSince(b)) <= 1
+        case (nil, nil): return true
+        default: return false
+        }
+    }
+
+
+    public func matchesReading(_ bucket: QuotaBucket, at time: Date) -> Bool {
+        matchesWindow(bucket) && readingAt == time && usedPercent == bucket.usedPercent
+    }
 
     public var isReliable: Bool { unreliableReason == nil }
 
@@ -204,9 +220,12 @@ public enum QuotaCapacityEstimator {
         tool: ToolType,
         windowStart: Date,
         windowEnd: Date,
-        accounts: [AccountQuota]
+        accounts: [AccountQuota],
+        observations: [FillTimelinePoint] = []
     ) -> Bool {
-        accounts.contains { other in
+        if hasOtherAccountReading(accountId: accountId, tool: tool, from: windowStart, to: windowEnd,
+                                  observations: observations, requireOverlap: true) { return true }
+        return accounts.contains { other in
             guard other.accountId != accountId, other.tool == tool,
                   other.queriedAt >= windowStart, other.queriedAt <= windowEnd
             else { return false }
@@ -215,6 +234,17 @@ public enum QuotaCapacityEstimator {
                 else { return false }
                 return start < windowEnd && end > windowStart
             }
+        }
+    }
+
+    public static func hasOtherAccountReading(accountId: String, tool: ToolType, from: Date, to: Date,
+                                              observations: [FillTimelinePoint], requireOverlap: Bool = false) -> Bool {
+        observations.contains { point in
+            guard point.accountId != accountId, point.tool == tool, point.sampledAt >= from, point.sampledAt < to
+            else { return false }
+            guard requireOverlap else { return true }
+            guard let reset = point.resetAt, let seconds = point.rawWindowSeconds, seconds > 0 else { return false }
+            return reset > from && reset.addingTimeInterval(-TimeInterval(seconds)) < to
         }
     }
 
@@ -299,15 +329,23 @@ public enum QuotaCapacityEstimator {
                 : Refill(lower: credit.occurredAt, upper: credit.occurredAt, baseline: 0))
         }
 
-        let boundary = windowStart.addingTimeInterval(boundaryTolerance)
         let inside = refills.filter { refill in
-            guard refill.upper <= now else { return false }
-            if refill.lower == refill.upper { return refill.upper > windowStart }
-            return (refill.lower ?? refill.upper) > boundary
+            guard refill.upper <= now, refill.upper > windowStart else { return false }
+            return (refill.lower ?? refill.upper) >= windowStart
+        }
+        // A narrower observation or a receipt contained in a broad drop
+        // describes the same transition. Keep disjoint later drops.
+        let narrowed = inside.filter { broad in
+            guard let lower = broad.lower, lower < broad.upper else { return true }
+            return !inside.contains { tight in
+                guard let tightLower = tight.lower else { return false }
+                return tightLower >= lower && tight.upper <= broad.upper
+                    && (tightLower > lower || tight.upper < broad.upper)
+            }
         }
         var start = windowStart
         var baseline = 0.0
-        if let latest = inside.max(by: { lhs, rhs in
+        if let latest = narrowed.max(by: { lhs, rhs in
             if lhs.upper != rhs.upper { return lhs.upper < rhs.upper }
             return (lhs.lower ?? .distantPast) < (rhs.lower ?? .distantPast)
         }) {
@@ -405,8 +443,11 @@ public enum QuotaCapacityEstimator {
         guard (0..<100).contains(baseline), increase >= minimumUsedPercent else {
             return .unreliable(.lowUsage, usedPercent: used, windowStart: windowStart)
         }
-        let scale = 100 / increase
-        let tokens = Int64((Double(usage.tokens) * scale).rounded())
+        // An integer reading can represent almost one extra percentage
+        // point. Keep the existing five-point signal floor, then divide by
+        // the largest plausible increment (capped at the whole allowance).
+        let scale = 100 / min(100, increase + 1)
+        let tokens = Int64((Double(usage.tokens) * scale).rounded(.down))
         let cost: Double? = usage.unpricedRequests == 0
             ? Double(usage.costMicros) / 1_000_000 * scale
             : nil

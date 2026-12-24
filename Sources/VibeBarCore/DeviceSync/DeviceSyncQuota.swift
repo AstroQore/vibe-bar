@@ -140,31 +140,39 @@ public struct DeviceSyncQuotaSelection: Equatable, Sendable {
     public let remoteOnly: [DeviceSyncQuotaSnapshot]
     public let sharedSnapshots: [String: DeviceSyncQuotaSnapshot]
     public let forecastEvidence: [SubscriptionHistoryKey: DeviceSyncQuotaEvidence]
-    /// Every Mac in the roster returned a recent account record. Probe and
-    /// viewer roles do not publish quota identity.
-    let hasCapacityAccountRoster: Bool
+    public struct CapacityPeer: Equatable, Sendable {
+        let device: String
+        let coverage: DateInterval
+    }
+
+    let capacityPeers: [String: [CapacityPeer]]
+    let capacityWriterDevices: [String: Set<String>]
 
     public init(localDevice: DeviceSyncOrigin? = nil,
                 preferredRemoteByLocalAccountID: [String: DeviceSyncQuotaSnapshot] = [:],
                 remoteOnly: [DeviceSyncQuotaSnapshot] = [],
                 sharedSnapshots: [String: DeviceSyncQuotaSnapshot] = [:],
                 forecastEvidence: [SubscriptionHistoryKey: DeviceSyncQuotaEvidence] = [:],
-                hasCapacityAccountRoster: Bool = false) {
+                capacityPeers: [String: [CapacityPeer]] = [:],
+                capacityWriterDevices: [String: Set<String>] = [:]) {
         self.localDevice = localDevice
         self.preferredRemoteByLocalAccountID = preferredRemoteByLocalAccountID
         self.remoteOnly = remoteOnly
         self.sharedSnapshots = sharedSnapshots
         self.forecastEvidence = forecastEvidence
-        self.hasCapacityAccountRoster = hasCapacityAccountRoster
+        self.capacityPeers = capacityPeers
+        self.capacityWriterDevices = capacityWriterDevices
     }
 
-    /// Usage rows have no subscription ID. Only a single known account in
-    /// the group makes every device's provider traffic attributable.
-    public func capacityUsageDevices(tool: ToolType, localAccountCount: Int) -> UsageDeviceSelection {
-        guard hasCapacityAccountRoster, localAccountCount == 1,
-              !remoteOnly.contains(where: { $0.tool == tool })
-        else { return .local }
-        return .all
+    public func capacityUsageDevices(accountId: String, localAccountCount: Int, from: Date, to: Date)
+        -> (selection: UsageDeviceSelection, writerIDs: Set<String>) {
+        guard localAccountCount == 1 else { return (.local, []) }
+        let writers = capacityWriterDevices[accountId] ?? []
+        let confirmed = capacityPeers[accountId, default: []].filter {
+            $0.coverage.start <= from && $0.coverage.end >= to
+        }.map(\.device)
+        let ids = Set(confirmed).union(writers)
+        return (ids.isEmpty ? .local : .devices(ids), writers)
     }
 }
 

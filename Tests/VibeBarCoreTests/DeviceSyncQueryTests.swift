@@ -22,7 +22,15 @@ final class DeviceSyncQueryTests: XCTestCase {
         let event = UsageLedgerFixtures.event(date: start.addingTimeInterval(120),
                                                input: 30, output: 10, harness: .codex)
             .withNativeIdentity(native)
-        try await ledger.ingest(UsageLedgerFixtures.batch(events: [UsageLedgerFixtures.priced(event)]))
+        let localOnlyEvent = UsageLedgerFixtures.event(date: start.addingTimeInterval(200),
+                                                        input: 7, output: 0, harness: .codex)
+        try await ledger.ingest(UsageLedgerFixtures.batch(events: [event, localOnlyEvent].map {
+            UsageLedgerFixtures.priced($0)
+        }))
+        // Different source keys can legitimately leave two raw rows with
+        // the same portable ID before the sync index is attached.
+        try await ledger.ingest(UsageLedgerFixtures.batch(path: "/Users/example/.codex/sessions/copy.jsonl",
+                                                          events: [UsageLedgerFixtures.priced(event)]))
 
         func insert(_ device: String, id: String, at time: Date, tokens: Int64, micros: Int64, winner: Int64 = 1) throws {
             try db.run(
@@ -35,11 +43,11 @@ final class DeviceSyncQueryTests: XCTestCase {
                 [.text(device), .text(id), .int(Int64(time.timeIntervalSince1970)), .int(tokens), .int(micros), .int(winner)]
             )
         }
-        try insert(peer, id: shared, at: event.date, tokens: 400, micros: 100) // A winner can be the peer.
-        try insert(local, id: shared, at: event.date, tokens: 400, micros: 100, winner: 0)
-        try insert(peer, id: "only-on-peer", at: start.addingTimeInterval(300), tokens: 60, micros: 500_000)
-        try insert(peer, id: "before-refill", at: bucketStart, tokens: 1_000, micros: 9_000_000)
-        try insert(peer, id: "after-reading", at: end.addingTimeInterval(1), tokens: 1_000, micros: 9_000_000)
+        try insert(peer, id: shared, at: event.date, tokens: 400, micros: 100, winner: 0) // A winner can be the peer.
+        try insert(local, id: shared, at: event.date, tokens: 35, micros: 100, winner: 0)
+        try insert(peer, id: "only-on-peer", at: start.addingTimeInterval(300), tokens: 60, micros: 500_000, winner: 0)
+        try insert(peer, id: "before-refill", at: bucketStart, tokens: 1_000, micros: 9_000_000, winner: 0)
+        try insert(peer, id: "after-reading", at: end.addingTimeInterval(1), tokens: 1_000, micros: 9_000_000, winner: 0)
         // A legacy day overlaps the refill and cannot be split or deduplicated.
         try db.run(
             """
@@ -48,34 +56,62 @@ final class DeviceSyncQueryTests: XCTestCase {
             """, [.text(peer)]
         )
 
-        let singleAccount = DeviceSyncQuotaSelection(hasCapacityAccountRoster: true)
-        let devices = singleAccount.capacityUsageDevices(tool: .codex, localAccountCount: 1)
-        XCTAssertEqual(devices, .all)
+        try db.run("UPDATE usage_remote_events SET parser=2 WHERE device=?", [.text(peer)])
+        try db.exec("INSERT INTO usage_dirty SELECT DISTINCT native_id FROM usage_remote_events WHERE native_id IS NOT NULL")
+        try SyncStore.chooseWinners(db, unpublishedLocal: nil)
+        let devices = UsageDeviceSelection.devices([peer])
         for published in [false, true] {
             try await ledger.attachSyncedUsage(.init(url: url, localDevice: local, devices: [peer], published: published))
             let total = try await ledger.quotaWindowUsage(tool: .codex, harnesses: [.codex], modelSubstrings: nil,
                                                           from: start, to: end, devices: devices)
-            XCTAssertEqual(total.requests, 2)
-            XCTAssertEqual(total.syncedRequests, 1)
-            XCTAssertEqual(total.tokens, 100)
-            XCTAssertEqual(total.costMicros, 750_000)
+            XCTAssertEqual(total.requests, 3)
+            XCTAssertEqual(total.syncedRequests, published ? 2 : 1)
+            XCTAssertEqual(total.tokens, published ? 467 : 107)
+            XCTAssertEqual(total.costMicros, published ? 750_100 : 1_000_000)
             XCTAssertEqual(total.nextEventAt, end.addingTimeInterval(1))
         }
 
-        let foreignAccount = DeviceSyncQuotaSnapshot(accountHash: "synthetic-other-account", tool: .codex, plan: nil,
-                                                      buckets: [], fetchedAt: end,
-                                                      source: .init(deviceID: peer, isRemote: true))
-        let multiple = DeviceSyncQuotaSelection(remoteOnly: [foreignAccount], hasCapacityAccountRoster: true)
-        let localOnly = multiple.capacityUsageDevices(tool: .codex, localAccountCount: 1)
-        XCTAssertEqual(localOnly, .local)
-        XCTAssertEqual(singleAccount.capacityUsageDevices(tool: .codex, localAccountCount: 2), .local)
-        XCTAssertEqual(DeviceSyncQuotaSelection().capacityUsageDevices(tool: .codex, localAccountCount: 1), .local)
+        let publishedOnly = "published-without-raw-detail"
+        let timestamp = start.addingTimeInterval(600)
+        try insert(peer, id: publishedOnly, at: timestamp, tokens: 900, micros: 900, winner: 0)
+        try insert(local, id: publishedOnly, at: timestamp, tokens: 80, micros: 80, winner: 0)
+        try db.run("UPDATE usage_remote_events SET parser=3 WHERE native_id=? AND device=?",
+                   [.text(publishedOnly), .text(local)])
+        try db.run("INSERT OR IGNORE INTO usage_dirty VALUES (?)", [.text(publishedOnly)])
+        try SyncStore.chooseWinners(db, unpublishedLocal: nil)
+        let withPublishedOnly = try await ledger.quotaWindowUsage(tool: .codex, harnesses: [.codex],
+            modelSubstrings: nil, from: start, to: end, devices: devices)
+        XCTAssertEqual(withPublishedOnly.requests, 4)
+        XCTAssertEqual(withPublishedOnly.tokens, 547)
+
+        let localOnly = UsageDeviceSelection.local
         let total = try await ledger.quotaWindowUsage(tool: .codex, harnesses: [.codex], modelSubstrings: nil,
                                                       from: start, to: end, devices: localOnly)
-        XCTAssertEqual(total.requests, 1)
+        XCTAssertEqual(total.requests, 2)
         XCTAssertEqual(total.syncedRequests, 0)
-        XCTAssertEqual(total.tokens, 40)
-        XCTAssertEqual(total.costMicros, 250_000)
+        XCTAssertEqual(total.tokens, 47)
+        XCTAssertEqual(total.costMicros, 500_000)
+    }
+
+    func testQuotaUsageMetadataOnlyBackfillInvalidatesRevision() async throws {
+        let (ledger, root) = try UsageLedgerFixtures.makeLedger("CapacityIdentity")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let time = Date(timeIntervalSince1970: 1_800_000_000)
+        let input = UsageLedgerFixtures.event(date: time, input: 40, output: 0, harness: .codex)
+        let source = root.appendingPathComponent("synthetic.jsonl").path
+        func batch(_ event: CostUsageScanCache.ParsedEvent, version: Int) -> UsageEventFileBatch {
+            .init(tool: .codex, filePath: source, mtime: time, size: 1,
+                  events: [UsageLedgerFixtures.priced(event)], usageParserVersion: version)
+        }
+        try await ledger.ingest(batch(input, version: 1))
+        let before = await ledger.quotaCapacityRevision()
+        let id = try XCTUnwrap(UsageNativeIdentity("response", "synthetic-identity"))
+        try await ledger.ingest(batch(input.withNativeIdentity(id), version: 2))
+        let after = await ledger.quotaCapacityRevision()
+        XCTAssertGreaterThan(after, before)
+        let usage = try await ledger.quotaWindowUsage(tool: .codex, harnesses: [.codex], modelSubstrings: nil,
+                                                     from: time, to: time.addingTimeInterval(60))
+        XCTAssertEqual(usage.tokens, 40)
     }
 
     func testQuotaWindowReadinessRequiresSuccessfulScanAndResetsAfterErase() async throws {
@@ -89,6 +125,9 @@ final class DeviceSyncQueryTests: XCTestCase {
         await ledger.scanPassFinished(tool: .codex, complete: true)
         let afterCompleteScan = try await ledger.quotaCapacityReady(for: .codex)
         XCTAssertTrue(afterCompleteScan)
+        await ledger.scanPassFinished(tool: .codex, complete: false)
+        let afterLaterPartial = try await ledger.quotaCapacityReady(for: .codex)
+        XCTAssertTrue(afterLaterPartial)
         try await ledger.eraseAll()
         let afterErase = try await ledger.quotaCapacityReady(for: .codex)
         XCTAssertFalse(afterErase)
