@@ -342,7 +342,7 @@ package struct UsagePublicationPlan: Codable, Equatable, Sendable {
 /// D2 plugs in semantic evidence after transport settlement. The current
 /// 4C projection-wide witness must not preempt this verdict: missing
 /// evidence is temporary, while invalid evidence retires the old plan.
-package enum UsagePublicationReplayVerdict: Sendable {
+package enum UsagePublicationReplayVerdict: Equatable, Sendable {
     case valid, invalid, waitingEvidence
 
     package var envelopeDecision: Bool? {
@@ -356,5 +356,5 @@ package enum UsagePublicationReplayVerdict: Sendable {
 
 package protocol UsagePublicationReplayChecking: Sendable {
     func verdict(for envelope: SyncStore.UsageProjectionEnvelope,
-                 against plan: UsagePublicationPlan) throws -> UsagePublicationReplayVerdict
+                 against plan: UsagePublicationPlan.Header) throws -> UsagePublicationReplayVerdict
 }

@@ -23,12 +23,35 @@ extension SyncStore {
                      [.bytes(plaintext), .text(pending.collection), .bytes(pending.body)])
     }
 
-    package func markUsageTransportAttempt(_ envelope: Pending) throws -> Bool {
-        guard let stored = try pending(envelope.collection).first, stored.body == envelope.body else { return false }
-        let work = try SyncJSON.parse(stored.plaintext)
-        if work["transport_attempted"] == .bool(true) { return true }
-        try updatePending(stored, plaintext: work.setting("transport_attempted", .bool(true)).encoded())
-        return false
+    package func markUsageTransportAttempt(_ envelope: Pending, publicationMark: UsageSummaryReadMark? = nil) throws -> Bool {
+        let db = try db()
+        return try db.transaction {
+            guard let stored = try pending(envelope.collection).first, stored.body == envelope.body else {
+                #if DEBUG
+                if try SyncJSON.parse(envelope.plaintext)["publication_plan"] == .bool(true) {
+                    throw SyncProtocolError("usage_authority_outcome_pending")
+                }
+                #endif
+                return false
+            }
+            let work = try SyncJSON.parse(stored.plaintext)
+            #if DEBUG
+            if work["publication_plan"] == .bool(true) {
+                let head = try SyncHead(SyncJSON.parse(envelope.body)["head"] ?? .null)
+                guard let publicationMark, try usageSummaryReadMark() == publicationMark else {
+                    throw SyncProtocolError("usage_projector_evidence_changed")
+                }
+                guard let link = try PublicationEnvelope(work, scope: head.scope),
+                      work["retry_invalidated"] != .bool(true) else {
+                    throw UsageSettlementError.retryInvalidated
+                }
+                try requireUsagePublicationSendEvidence(usagePublicationSendHeader(link))
+            }
+            #endif
+            if work["transport_attempted"] == .bool(true) { return true }
+            try updatePending(stored, plaintext: work.setting("transport_attempted", .bool(true)).encoded())
+            return false
+        }
     }
 
     package enum UsageEnvelopeOutcome: Equatable, Sendable {
@@ -78,6 +101,34 @@ extension SyncStore {
                 "consent_generations": .object(Dictionary(uniqueKeysWithValues: consentGenerations.map {
                     (SyncJSONKey($0.key), .string($0.value))
                 })), "input_evidence": inputEvidence])
+        }
+    }
+
+    struct PublicationEnvelope {
+        let key: UsagePublicationKey
+        let projection: UsageProjectionEnvelope
+        let operation: UsagePublicationOperation
+
+        init?(_ work: SyncJSON, scope: SyncScope) throws {
+            guard work["publication_plan"] == .bool(true) else { return nil }
+            guard scope.collection == SyncCollection.usageSummary, let value = work["projection"],
+                  let id = value["plan_id"]?.text, let uuid = UUID(uuidString: id),
+                  let claim = value["claim_digest"]?.text, UsageSummaryInput.isDigest(claim),
+                  let digest = value["target_manifest_digest"]?.text, UsageSummaryInput.isDigest(digest),
+                  let index = value["batch_index"]?.number, index >= 0,
+                  let grants = value["consent_generations"]?.dictionary,
+                  grants.allSatisfy({ UsageSummaryInput.isSubjectID($0.key.text) && $0.value.text != nil }),
+                  let inputs = value["input_evidence"] else { throw UsagePublicationRecovery.damagedJournal }
+            switch work["operation_kind"]?.text {
+            case UsageOperationKind.projectionBatch.rawValue: operation = .records
+            case UsageOperationKind.projectionManifest.rawValue: operation = .manifest
+            default: throw UsagePublicationRecovery.damagedJournal
+            }
+            key = .init(run: .init(workspace: scope.workspace, device: scope.owner, claimDigest: claim), planID: uuid)
+            projection = .init(planID: id, claimDigest: claim, targetManifestDigest: digest, batchIndex: index,
+                               consentGenerations: Dictionary(uniqueKeysWithValues: grants.compactMap { grant in
+                                   grant.value.text.map { (grant.key.text, $0) }
+                               }), inputEvidence: inputs)
         }
     }
 
