@@ -33,6 +33,7 @@ package enum UsagePublicationJournalRead: Sendable {
 }
 
 package struct UsagePublicationBatchReceipt: Codable, Equatable, Sendable {
+    package let journalVersion: Int
     package let plan: UsagePublicationKey
     package let batchIndex: Int
     package let operation: UsagePublicationOperation
@@ -42,6 +43,7 @@ package struct UsagePublicationBatchReceipt: Codable, Equatable, Sendable {
 
     package init(plan: UsagePublicationKey, batchIndex: Int, operation: UsagePublicationOperation,
                  targetManifestDigest: String, confirmedHead: Int64, confirmedHash: String) {
+        journalVersion = UsagePublicationPlan.version
         self.plan = plan
         self.batchIndex = batchIndex
         self.operation = operation
@@ -52,12 +54,14 @@ package struct UsagePublicationBatchReceipt: Codable, Equatable, Sendable {
 }
 
 package struct UsagePublicationFingerprints: Codable, Equatable, Sendable {
+    package let journalVersion: Int
     package let targetManifestDigest: String
     package let fingerprints: [String: UsageSummaryFingerprint]
     package let scopeSnapshots: [String: [String]]
 
     package init(targetManifestDigest: String, fingerprints: [String: UsageSummaryFingerprint],
                  scopeSnapshots: [String: [String]]) {
+        journalVersion = UsagePublicationPlan.version
         self.targetManifestDigest = targetManifestDigest
         self.fingerprints = fingerprints
         self.scopeSnapshots = scopeSnapshots
@@ -74,12 +78,20 @@ extension SyncStore {
         ) WITHOUT ROWID;
         """
 
-    /// Logical bytes across all D1 rows in this database, excluding SQLite
-    /// overhead and WAL. The writer refuses new rows at the limit. Evidence
-    /// reclamation, including outbox and accepted-reference checks, is D2/D3.
+    /// Logical bytes for plans (headers and targets), fingerprints and mirrors.
+    /// Progress evidence is exempt, so a full journal cannot block settlement.
+    /// Resplitting needs room for a new target. Capacity failure rolls back the
+    /// installation and leaves the old terminal evidence available for recovery.
     static let usagePublicationJournalLimit: Int64 = 256 * 1024 * 1024
 
     private struct PublicationJournalVersion: Decodable { let journalVersion: Int }
+
+    private struct PublicationTarget: Codable {
+        let journalVersion: Int
+        let records: [UsagePublicationRecord]
+    }
+
+    private static let bulkPublicationCategories = ["plan", "target", "fingerprints", "mirror"]
 
     private static func journalRead<T: Decodable>(_ db: SyncDatabase, category: String, id: String,
                                                   as type: T.Type) throws -> T? {
@@ -89,13 +101,11 @@ extension SyncStore {
             throw UsagePublicationRecovery.damagedJournal
         }
         let decoder = JSONDecoder()
-        if category == "run" || category == "plan" {
-            guard let version = try? decoder.decode(PublicationJournalVersion.self, from: body) else {
-                throw UsagePublicationRecovery.damagedJournal
-            }
-            guard version.journalVersion == UsagePublicationPlan.version else {
-                throw UsagePublicationRecovery.unsupportedVersion(version.journalVersion)
-            }
+        guard let version = try? decoder.decode(PublicationJournalVersion.self, from: body) else {
+            throw UsagePublicationRecovery.damagedJournal
+        }
+        guard version.journalVersion == UsagePublicationPlan.version else {
+            throw UsagePublicationRecovery.unsupportedVersion(version.journalVersion)
         }
         guard let value = try? decoder.decode(type, from: body) else { throw UsagePublicationRecovery.damagedJournal }
         return value
@@ -106,10 +116,14 @@ extension SyncStore {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         let body = try encoder.encode(value)
-        let used = try db.all("SELECT COALESCE(SUM(LENGTH(body)),0) FROM usage_publication_journal WHERE category<>? OR id<>?",
-                              [.text(category), .text(id)]).first?.first?.int ?? 0
-        guard used + Int64(body.count) <= Self.usagePublicationJournalLimit else {
-            throw UsagePublicationJournalError.capacity
+        if bulkPublicationCategories.contains(category) {
+            let used = try db.all("""
+                SELECT COALESCE(SUM(LENGTH(body)),0) FROM usage_publication_journal
+                WHERE category IN ('plan','target','fingerprints','mirror') AND (category<>? OR id<>?)
+                """, [.text(category), .text(id)]).first?.first?.int ?? 0
+            guard used + Int64(body.count) <= Self.usagePublicationJournalLimit else {
+                throw UsagePublicationJournalError.capacity
+            }
         }
         try db.run("INSERT OR REPLACE INTO usage_publication_journal VALUES (?,?,?,?)",
                    [.text(category), .text(id), .bytes(body), .text(UsagePublicationPlan.digest(body))])
@@ -122,18 +136,66 @@ extension SyncStore {
               UsageSummaryInput.isDigest(key.claimDigest) else { throw UsagePublicationRecovery.wrongIdentity }
     }
 
-    private static func journalPlan(_ db: SyncDatabase, key: UsagePublicationKey) throws -> UsagePublicationPlan {
-        guard let plan = try journalRead(db, category: "plan", id: key.storageID, as: UsagePublicationPlan.self) else {
+    private static func journalHeader(_ db: SyncDatabase, key: UsagePublicationKey) throws -> UsagePublicationPlan.Header {
+        guard let header = try journalRead(db, category: "plan", id: key.storageID, as: UsagePublicationPlan.Header.self) else {
             throw UsagePublicationRecovery.missingPlan
         }
-        guard plan.key == key else { throw UsagePublicationRecovery.damagedJournal }
-        return plan
+        guard header.key == key else { throw UsagePublicationRecovery.damagedJournal }
+        return header
+    }
+
+    private static func journalPlan(_ db: SyncDatabase, key: UsagePublicationKey) throws -> UsagePublicationPlan {
+        let header = try journalHeader(db, key: key)
+        guard let target = try journalRead(db, category: "target", id: key.storageID, as: PublicationTarget.self) else {
+            throw UsagePublicationRecovery.missingPlan
+        }
+        return UsagePublicationPlan(header: header, target: target.records)
+    }
+
+    private static func requireReceipts(_ db: SyncDatabase, header: UsagePublicationPlan.Header,
+                                        phase: UsagePublicationPhase, missing: any Error) throws {
+        let count: Int
+        switch phase {
+        case .manifestPending: count = header.batches.count
+        case .verifying, .adopted: count = header.batches.count + 1
+        default: return
+        }
+        var previous: Int64 = 0
+        for index in 0..<count {
+            guard let receipt = try journalReceipt(db, key: header.key, batch: index) else { throw missing }
+            guard receipt.plan == header.key, receipt.batchIndex == index,
+                  receipt.operation == (index == header.batches.count ? .manifest : .records),
+                  receipt.targetManifestDigest == header.manifestDigest,
+                  receipt.confirmedHead > previous, UsageSummaryInput.isDigest(receipt.confirmedHash)
+            else { throw UsagePublicationRecovery.damagedJournal }
+            previous = receipt.confirmedHead
+        }
+    }
+
+    private static func ownerPublicationRuns(_ db: SyncDatabase, key: UsagePublicationKey) throws -> [UsagePublicationRun] {
+        let owner = "\(key.workspace)/\(key.device)"
+        return try db.all("""
+            SELECT id FROM usage_publication_journal WHERE category='run' AND id>=? AND id<?
+            """, [.text(owner + "/"), .text(owner + "0")]).map { row in
+                guard let id = row[0].text,
+                      let run = try journalRead(db, category: "run", id: id, as: UsagePublicationRun.self),
+                      run.plan.runID == id else { throw UsagePublicationRecovery.damagedJournal }
+                return run
+            }
+    }
+
+    /// Storage pressure belongs to the owner stream even across claim changes.
+    package func usagePublicationStorageStop(for key: UsagePublicationKey) throws -> UsagePublicationStorageStop? {
+        try checkPublicationIdentity(key)
+        let stops = try Self.ownerPublicationRuns(db(), key: key).compactMap(\.storageStop)
+        guard stops.count <= 1 else { throw UsagePublicationRecovery.damagedJournal }
+        return stops.first
     }
 
     private static func requireNoOrphanPublicationPlan(_ db: SyncDatabase, runID: String) throws {
         let prefix = runID + "/"
         guard try db.all("""
-            SELECT 1 FROM usage_publication_journal WHERE category='plan' AND id>=? AND id<? LIMIT 1
+            SELECT 1 FROM usage_publication_journal WHERE category IN ('plan','target','receipt','fingerprints','terminal') AND id>=? AND id<? LIMIT 1
             """, [.text(prefix), .text(runID + "0")]).isEmpty else {
             throw UsagePublicationRecovery.damagedJournal
         }
@@ -154,6 +216,7 @@ extension SyncStore {
             guard let fingerprints = try Self.journalRead(db, category: "fingerprints", id: plan.key.storageID,
                                                           as: UsagePublicationFingerprints.self),
                   fingerprints.targetManifestDigest == plan.manifestDigest else { throw UsagePublicationRecovery.damagedJournal }
+            try Self.requireReceipts(db, header: plan.header, phase: state.phase, missing: UsagePublicationRecovery.damagedJournal)
             return .active(state, plan)
         } catch let recovery as UsagePublicationRecovery { return .recovery(recovery) }
     }
@@ -166,29 +229,37 @@ extension SyncStore {
         guard fingerprints.targetManifestDigest == plan.manifestDigest else { throw UsagePublicationJournalError.invalidTarget }
         let db = try db()
         try db.transaction {
-            if let run = try Self.journalRead(db, category: "run", id: plan.key.runID, as: UsagePublicationRun.self) {
-                guard run.plan.runID == plan.key.runID else { throw UsagePublicationRecovery.damagedJournal }
-                let old = try Self.journalPlan(db, key: run.plan)
-                if run.plan == plan.key, old == plan {
-                    guard try Self.journalRead(db, category: "fingerprints", id: plan.key.storageID,
-                                               as: UsagePublicationFingerprints.self) == fingerprints else {
-                        throw UsagePublicationRecovery.damagedJournal
-                    }
-                    return
-                }
-                guard run.phase == .retired || run.phase == .adopted, run.storageStop == nil else {
+            guard try Self.journalRead(db, category: "terminal", id: plan.key.storageID,
+                                       as: UsagePublicationRun.self) == nil else {
+                throw UsagePublicationJournalError.invalidTransition
+            }
+            let runs = try Self.ownerPublicationRuns(db, key: plan.key)
+            let current = runs.first { $0.plan.runID == plan.key.runID }
+            if let current, current.plan == plan.key {
+                guard current.phase != .retired, current.phase != .adopted,
+                      try Self.journalPlan(db, key: current.plan) == plan,
+                      try Self.journalRead(db, category: "fingerprints", id: plan.key.storageID,
+                                           as: UsagePublicationFingerprints.self) == fingerprints else {
                     throw UsagePublicationJournalError.invalidTransition
                 }
-                guard try db.all("SELECT 1 FROM outbox WHERE collection=?", [.text(SyncCollection.usageSummary)]).isEmpty
-                else { throw UsagePublicationJournalError.invalidTransition }
-                try Self.journalWrite(db, category: "terminal", id: run.plan.storageID, value: run)
+                return
+            }
+            for prior in runs { _ = try Self.journalHeader(db, key: prior.plan) }
+            guard try db.all("SELECT 1 FROM outbox WHERE collection=?", [.text(SyncCollection.usageSummary)]).isEmpty,
+                  runs.allSatisfy({ ($0.phase == .retired || $0.phase == .adopted) && $0.storageStop == nil })
+            else { throw UsagePublicationJournalError.invalidTransition }
+            if let current {
+                // A damaged prior target is not a recoverable empty run.
+                _ = try Self.journalPlan(db, key: current.plan)
+                try Self.journalWrite(db, category: "terminal", id: current.plan.storageID, value: current)
             } else {
                 try Self.requireNoOrphanPublicationPlan(db, runID: plan.key.runID)
             }
-            guard try Self.journalRead(db, category: "plan", id: plan.key.storageID, as: UsagePublicationPlan.self) == nil else {
-                throw UsagePublicationJournalError.invalidTransition
-            }
-            try Self.journalWrite(db, category: "plan", id: plan.key.storageID, value: plan)
+            guard try Self.journalRead(db, category: "plan", id: plan.key.storageID, as: UsagePublicationPlan.Header.self) == nil
+            else { throw UsagePublicationJournalError.invalidTransition }
+            try Self.journalWrite(db, category: "plan", id: plan.key.storageID, value: plan.header)
+            try Self.journalWrite(db, category: "target", id: plan.key.storageID,
+                                  value: PublicationTarget(journalVersion: plan.journalVersion, records: plan.target))
             try Self.journalWrite(db, category: "fingerprints", id: plan.key.storageID, value: fingerprints)
             try Self.journalWrite(db, category: "run", id: plan.key.runID, value: UsagePublicationRun(plan: plan.key))
         }
@@ -201,7 +272,7 @@ extension SyncStore {
         try checkPublicationIdentity(updated.plan)
         let db = try db()
         try db.transaction {
-            let plan = try Self.journalPlan(db, key: updated.plan)
+            let plan = try Self.journalHeader(db, key: updated.plan)
             guard updated.plan == previous.plan, updated.journalVersion == UsagePublicationPlan.version,
                   updated.storageStop.map({ $0.plan == updated.plan }) != false,
                   previous.storageStop == nil || updated.storageStop == previous.storageStop || (explicitlyResumingStorage && updated.storageStop == nil),
@@ -215,18 +286,8 @@ extension SyncStore {
                      (.manifestPending, .retired), (.verifying, .retired): break
                 default: throw UsagePublicationJournalError.invalidTransition
                 }
-                if updated.phase == .manifestPending {
-                    for batch in plan.batches.indices {
-                        guard try Self.journalReceipt(db, key: plan.key, batch: batch) != nil else {
-                            throw UsagePublicationJournalError.invalidTransition
-                        }
-                    }
-                }
-                if updated.phase == .verifying {
-                    guard try Self.journalReceipt(db, key: plan.key, batch: plan.batches.count)?.operation == .manifest else {
-                        throw UsagePublicationJournalError.invalidTransition
-                    }
-                }
+                try Self.requireReceipts(db, header: plan, phase: updated.phase,
+                                         missing: UsagePublicationJournalError.invalidTransition)
                 if updated.phase == .adopted {
                     guard try acceptedUsageSummary(workspace: plan.key.workspace)?.manifest.digest == plan.manifestDigest else {
                         throw UsagePublicationJournalError.invalidTransition
@@ -251,7 +312,7 @@ extension SyncStore {
     /// transaction with verified evidence. This never starts a transaction or
     /// sends a commit. A retry cannot overwrite an earlier receipt.
     package static func recordUsagePublicationReceipt(_ receipt: UsagePublicationBatchReceipt, in db: SyncDatabase) throws {
-        let plan = try journalPlan(db, key: receipt.plan)
+        let plan = try journalHeader(db, key: receipt.plan)
         let index = receipt.batchIndex
         guard index >= 0, index <= plan.batches.count,
               (index == plan.batches.count) == (receipt.operation == .manifest),
@@ -286,7 +347,14 @@ extension SyncStore {
               mirror.verifiedHead == 0 ? mirror.verifiedHash == nil : mirror.verifiedHash.map(UsageSummaryInput.isDigest) == true
         else { throw UsagePublicationJournalError.invalidTarget }
         let db = try db()
-        try db.transaction { try Self.journalWrite(db, category: "mirror", id: Self.mirrorID(key), value: mirror) }
+        try db.transaction {
+            if let prior = try Self.journalRead(db, category: "mirror", id: Self.mirrorID(key), as: UsagePublicationOwnerMirror.self) {
+                guard mirror.verifiedHead >= prior.verifiedHead,
+                      mirror.verifiedHead != prior.verifiedHead || mirror.verifiedHash == prior.verifiedHash
+                else { throw UsagePublicationJournalError.invalidTarget }
+            }
+            try Self.journalWrite(db, category: "mirror", id: Self.mirrorID(key), value: mirror)
+        }
     }
 
     package func terminalUsagePublicationRun(for key: UsagePublicationKey) throws -> UsagePublicationRun? {

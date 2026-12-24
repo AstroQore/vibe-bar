@@ -52,10 +52,10 @@ package enum UsagePublicationAction: Equatable, Sendable {
     case idle, createPlan, prepareRecords, writeRecords, verifyTargetAndWriteManifest, verifyAdoption
     case reclaimAdopted, reconcileRetired, retire, retireRetainingStorageStop, retireAndSettle
     case settleAndMayRetry, settlePassively, deferToOwnerMayRetry, holdPending
-    case waitForEvidence, suspend, waitForStorageResume, recover, inconsistentPending
+    case waitForEvidence, suspend, waitForStorageResume, recover, inconsistentPending, advanceConfirmed
 
     package static func select(phase: UsagePublicationPhase?, transport: UsagePublicationTransport,
-                               eligibility: UsagePublicationEligibility, triggered: Bool) -> Self {
+                               eligibility: UsagePublicationEligibility, triggered: Bool, nextBatchConfirmed: Bool = false) -> Self {
         switch transport {
         case let .unresolved(owner, operation):
             if owner == .currentPlan {
@@ -93,8 +93,8 @@ package enum UsagePublicationAction: Equatable, Sendable {
         switch phase {
         case nil: return triggered ? .createPlan : .idle
         case .planned: return .prepareRecords
-        case .writingRecords: return .writeRecords
-        case .manifestPending: return .verifyTargetAndWriteManifest
+        case .writingRecords: return nextBatchConfirmed ? .advanceConfirmed : .writeRecords
+        case .manifestPending: return nextBatchConfirmed ? .advanceConfirmed : .verifyTargetAndWriteManifest
         case .verifying: return .verifyAdoption
         case .adopted: return .reclaimAdopted
         case .retired: return .reconcileRetired
@@ -202,14 +202,24 @@ package struct UsagePublicationMirrorEntry: Codable, Equatable, Sendable {
 }
 
 package struct UsagePublicationOwnerMirror: Codable, Equatable, Sendable {
+    package let journalVersion: Int
     package let verifiedHead: Int64
     package let verifiedHash: String?
     package let records: [UsagePublicationMirrorEntry]
 
     package init(verifiedHead: Int64, verifiedHash: String?, records: [UsagePublicationMirrorEntry]) {
+        journalVersion = UsagePublicationPlan.version
         self.verifiedHead = verifiedHead
         self.verifiedHash = verifiedHash
         self.records = records
+    }
+
+    package func evidenceDigest() throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let sorted = Self(verifiedHead: verifiedHead, verifiedHash: verifiedHash,
+                          records: records.sorted { SyncUsageSummary.less($0.id, $1.id) })
+        return UsagePublicationPlan.digest(try encoder.encode(sorted))
     }
 }
 
@@ -232,14 +242,37 @@ package struct UsagePublicationPlan: Codable, Equatable, Sendable {
         }
     }
 
-    package let journalVersion: Int
-    package let key: UsagePublicationKey
-    package let evidence: UsagePublicationEvidence
-    package let manifest: Data
-    package let manifestDigest: String
+    package struct Header: Codable, Equatable, Sendable {
+        package let journalVersion: Int
+        package let key: UsagePublicationKey
+        package let evidence: UsagePublicationEvidence
+        package let manifest: Data
+        package let manifestDigest: String
+        package let batches: [[Mutation]]
+        package let batchBudget: Int
+        package let mirrorVerifiedHead: Int64
+        package let mirrorVerifiedHash: String?
+        package let mirrorDigest: String
+    }
+
+    package let header: Header
     package let target: [UsagePublicationRecord]
-    package let batches: [[Mutation]]
-    package let batchBudget: Int
+    package var journalVersion: Int { header.journalVersion }
+    package var key: UsagePublicationKey { header.key }
+    package var evidence: UsagePublicationEvidence { header.evidence }
+    package var manifest: Data { header.manifest }
+    package var manifestDigest: String { header.manifestDigest }
+    package var batches: [[Mutation]] { header.batches }
+    package var batchBudget: Int { header.batchBudget }
+
+    init(header: Header, target: [UsagePublicationRecord]) {
+        self.header = header
+        self.target = target
+    }
+
+    package static func validateTargetByteCount(_ count: Int) throws {
+        guard (0...targetLimit).contains(count) else { throw UsagePublicationJournalError.invalidTarget }
+    }
 
     package init(key: UsagePublicationKey, evidence: UsagePublicationEvidence, manifest: SyncJSON,
                  days: [SyncJSON], states: [SyncJSON], mirror: UsagePublicationOwnerMirror,
@@ -250,17 +283,14 @@ package struct UsagePublicationPlan: Codable, Equatable, Sendable {
         let records = try (days + states).map(UsagePublicationRecord.init).sorted { SyncUsageSummary.less($0.id, $1.id) }
         guard parsed.claim == key.claimDigest, parsed.dayCount == Int64(days.count),
               parsed.stateCount == Int64(states.count), Set(records.map(\.id)).count == records.count,
-              parsed.summaryDigest == (try SyncUsageSummary.summaryDigest(days: days, states: states)),
-              records.reduce(0, { $0 + $1.payload.count }) <= Self.targetLimit
+              parsed.summaryDigest == (try SyncUsageSummary.summaryDigest(days: days, states: states))
         else { throw UsagePublicationJournalError.invalidTarget }
-        journalVersion = Self.version
-        self.key = key
-        self.evidence = evidence
-        self.manifest = manifestBytes
-        manifestDigest = parsed.digest
+        try Self.validateTargetByteCount(records.reduce(0) { $0 + $1.payload.count })
         target = records
-        self.batchBudget = batchBudget
-        batches = try Self.split(records, mirror: mirror, budget: batchBudget)
+        header = try Header(journalVersion: Self.version, key: key, evidence: evidence, manifest: manifestBytes,
+            manifestDigest: parsed.digest, batches: Self.split(records, mirror: mirror, budget: batchBudget),
+            batchBudget: batchBudget, mirrorVerifiedHead: mirror.verifiedHead, mirrorVerifiedHash: mirror.verifiedHash,
+            mirrorDigest: mirror.evidenceDigest())
     }
 
     /// D2 calls only after the old outbox is clear and the owner mirror
