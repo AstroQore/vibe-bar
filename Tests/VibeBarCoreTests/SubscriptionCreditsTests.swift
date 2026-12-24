@@ -245,6 +245,62 @@ final class SubscriptionCreditsTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testWalletReadTimeSurvivesABucketReplacementAndAReload() async throws {
+        let account = AccountIdentity(id: "wallet", tool: .claude, source: .webCookie)
+        let read = Date(timeIntervalSince1970: 1_700_000_000)
+        let routines = QuotaBucket(id: "daily_routines", title: "Today", shortLabel: "Routines", usedPercent: 10)
+        func quota(_ prepaid: PrepaidCredits, at: Date) -> AccountQuota {
+            AccountQuota(accountId: account.id, tool: .claude, buckets: [routines], queriedAt: at,
+                         providerExtras: ProviderExtras(tool: .claude, updatedAt: at, subscriptionCredits:
+                            .claude(prepaid: prepaid, promotions: [])))
+        }
+        func readAt(_ quota: AccountQuota) throws -> MCPJSON? {
+            try MCPJSON.encoding(MCPQuotaAccountDTO(
+                quota: quota, lastUpdated: nil, lastAttempted: nil, inFlight: false, error: nil
+            ))["prepaidCredits"]?["readAt"]
+        }
+        for (prepaid, usd) in [(PrepaidCredits.available(usd: 12.9), 12.9), (.empty, 0)] {
+            let home = try makeTemporaryVibeBarHome()
+            let service = try makeQuotaService(
+                adapters: [.claude: WalletSequenceAdapter([quota(prepaid, at: read)])],
+                mockProvider: { false }, homeDirectory: home)
+            _ = await service.refresh(account)
+            service.replaceBucket(routines, for: account.id)
+            await service.finishPersistence()
+
+            let missed = quota(.unread(.timedOut), at: read.addingTimeInterval(900))
+            let reloaded = try makeQuotaService(
+                adapters: [.claude: WalletSequenceAdapter([missed])],
+                mockProvider: { false }, initialAccountIds: [account.id], homeDirectory: home)
+            let restored = try XCTUnwrap(reloaded.cachedQuota(for: account.id))
+            XCTAssertGreaterThan(restored.queriedAt, read, "the replacement was not saved")
+            XCTAssertEqual(restored.providerExtras?.updatedAt, read)
+            XCTAssertEqual(try readAt(restored), .string("2023-11-14T22:13:20Z"))
+
+            // The time the card's "updated … ago" line draws.
+            let failed = await reloaded.refresh(account)
+            XCTAssertEqual(failed.providerExtras?.subscriptionCredits, .claude(
+                prepaid: .unread(.timedOut, last: .init(usd: usd, readAt: read)), promotions: []))
+        }
+    }
+
+    func testCacheWithoutAWalletReadTimeFallsBackToTheQuotaTime() throws {
+        let read = Date(timeIntervalSince1970: 1_800_000_000)
+        let queried = read.addingTimeInterval(600)
+        let quota = AccountQuota(accountId: "a", tool: .claude, buckets: [], queriedAt: queried, providerExtras:
+            ProviderExtras(tool: .claude, updatedAt: read, subscriptionCredits: .claude(prepaid: .empty, promotions: [])))
+        let data = try JSONEncoder().encode(QuotaCacheStore.StoredQuota(quota))
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        func restoredTime() throws -> Date? {
+            try JSONDecoder().decode(QuotaCacheStore.StoredQuota.self, from: JSONSerialization.data(withJSONObject: json))
+                .quota(accountId: "a").providerExtras?.updatedAt
+        }
+        XCTAssertEqual(try restoredTime(), read)
+        XCTAssertNotNil(json.removeValue(forKey: "subscriptionCreditsReadAt"))
+        XCTAssertEqual(try restoredTime(), queried)
+    }
+
     func testMissedWalletKeepsThisRefreshsOtherExtras() {
         let start = Date(timeIntervalSince1970: 1_800_000_000)
         let row = SubscriptionCredits.Promotion(kind: .cloud, limitUSD: 100, remainingUSD: 84.5,
