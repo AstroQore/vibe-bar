@@ -266,8 +266,7 @@ enum SyncQuota {
             /// The presentation and every per-account addition.
             case all
             /// Only what a viewer needs to read the record safely: an empty
-            /// `presentation` object (with the retirement hint if present),
-            /// which marks a writer that flags its
+            /// `presentation` object, which marks a writer that flags its
             /// device-local tags, and each account's `device_local` flag.
             case marker
             /// The documented shape alone.
@@ -287,10 +286,7 @@ enum SyncQuota {
             switch additions {
             case .all:
                 return base.setting("presentation", presentation?.wire).setting("shared_pool", sharedPool?.wire)
-            case .marker:
-                let hidden = presentation?.hiddenProviders?.intersection(RetiredQuotaProviders.tools) ?? []
-                let marker = hidden.isEmpty ? SyncJSON.object([:]) : SyncQuotaPresentation(hiddenProviders: hidden).wire
-                return base.setting("presentation", marker)
+            case .marker: return base.setting("presentation", .object([:]))
             case .none: return base
             }
         }

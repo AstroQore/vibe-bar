@@ -244,6 +244,27 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         XCTAssertEqual(SyncViewerPayloads.quota([mac: [minimal]], now: now).first?.buckets.map(\.id), ["weekly_sonnet"])
     }
 
+    func testNewerQuotaMarkerDoesNotOutrankAnotherMacsFullPresentation() {
+        let reading = bucket("weekly", "Weekly", short: "wk")
+        let older = snapshot([account("codex", tag: 1, fetched: now - 60, buckets: [reading])],
+                             presentation: .object([
+                                "core_order": .array([.string("claude"), .string("codex")]),
+                                "visible_core": .array([.string("codex")]),
+                                "display_mode": .string("used")
+                             ]), published: now - 30)
+        let marker = SyncQuota.Record(publishedAt: now, entries: [],
+            presentation: SyncQuotaPresentation(hiddenProviders: [.chatgptChat]))
+            .wire(additions: .marker)
+        let newer = marker.setting("accounts", .array([account("codex", tag: 1, fetched: now, buckets: [reading])]))
+        let quota = SyncViewerPayloads.quotaSnapshot([mac: [older], server: [newer]], now: now)
+        XCTAssertEqual(quota.accounts.first?.device, server)
+        XCTAssertTrue(quota.annotatingDevices.contains(server))
+        XCTAssertEqual(quota.presentationDevice, mac)
+        XCTAssertEqual(quota.presentation?.coreOrder, [.claude, .codex])
+        XCTAssertEqual(quota.presentation?.visibleCore, [.codex])
+        XCTAssertEqual(quota.presentation?.displayMode, .used)
+    }
+
     func testThePresentationOfTheMostRecentlyFetchedSnapshotWins() {
         let buckets = [bucket("five_hour", "5 Hours", short: "5h")]
         let older = snapshot([account("codex", tag: 1, fetched: now - 600, buckets: buckets)],
@@ -1165,7 +1186,7 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         try await service.publish(local: big, enabled: true, presentation: presentation, now: at(now + 360))
         let shed = try await published()
         XCTAssertEqual(shed["published_at"], .int(now + 360))
-        XCTAssertEqual(shed["presentation"]?["hidden_providers"], .array([.string("chatgptChat")]))
+        XCTAssertEqual(shed["presentation"], .object([:]))
         XCTAssertNil(shed["accounts"]?.items?.first?["plan_label"])
         XCTAssertTrue(shed["accounts"]?.items?.contains { $0["device_local"] == .bool(true) } == true)
         try await service.publish(local: big, enabled: true, presentation: presentation, now: at(now + 480))
