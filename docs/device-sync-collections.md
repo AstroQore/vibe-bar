@@ -187,20 +187,32 @@ viewer still knows which accounts are per device. A writer publishes every
 account it holds, visible or not: the presentation tells a viewer which
 ones the Mac shows.
 
-A viewer folds copies of one `device-local` account that two devices
-publish under different HMACs only when they are provably one
-subscription; anything short of that stays separate:
+### Display folding
 
-- only accounts their writer flagged `device_local: true` are candidates;
-  an account from a writer too old to flag is never folded;
-- candidates with the same provider, plan and set of bucket IDs fold only
-  when they come from more than one device and every contributing device
-  has exactly one candidate under that key;
-- their readings must corroborate: every bucket ID whose `reset_at` any
-  candidate carries must carry one on every candidate, all within 60
-  seconds of each other.
+`SyncQuotaLayout.folded` groups display copies by provider, plan (including
+whether a plan was reported), and set of bucket IDs. The group may contain
+readings flagged `device_local: true` and at most one unflagged reading from
+a device that sends a `presentation` object. That unflagged reading has a
+portable tag. Unflagged readings from older writers remain separate. The
+group must have one reading per device and distinct account IDs. A group
+with conflicting portable tags or competing readings from one device stays
+separate.
 
-The newest reading stays (the lower device UUID breaks a tie).
+Every pair in the group must agree: all comparable resets must be within
+60 seconds, with at least one agreeing bucket per pair. Rolling and
+not-started buckets are skipped. A window that ends or starts between the
+two observations can explain a missing reset or a transition between
+non-overlapping windows when their boundaries can be established. It
+supplies no evidence of agreement. If the only comparable window turned
+over, the viewer keeps both readings visible.
+
+The row draws the newest reading (the lower device ID breaks a tie). Its
+display tag is the portable tag when present, otherwise the lexicographically
+smallest local tag. Each row retains the original readings with their own
+tags, devices and observation times. Use the row's `identityReading` and
+its own buckets for account-level values and forecast inputs. A local
+display copy supplies neither account-level values nor forecast history to
+a portable account.
 
 ### Shared pool
 

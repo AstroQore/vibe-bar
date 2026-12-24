@@ -78,6 +78,7 @@ public struct SyncQuotaLayout: Sendable, Equatable {
     }
 
     public struct Member: Sendable, Equatable, Identifiable {
+        /// The account as drawn. For a forecast use `foldedAccount.identityReading`.
         public let account: SyncViewQuotaAccount
         /// The L2 row title inside the company card: "ChatGPT" for both
         /// OpenAI sources, "Grok Bot" for Cursor's Grok Bot pool, the Mac's
@@ -96,10 +97,10 @@ public struct SyncQuotaLayout: Sendable, Equatable {
         public let headline: [Row]
         /// Titled groups, in the order each first appears.
         public let groups: [Group]
-        /// Copies of this account from other devices that were folded in
-        /// (`SyncQuotaLayout.collapsed` keeps the newest of a per-device
-        /// account when the copies are provably one subscription).
-        public let collapsedCopies: Int
+        /// Display fold before any shared-pool presentation is applied.
+        public let foldedAccount: FoldedAccount
+        /// Copies from other devices included in the display fold.
+        public var collapsedCopies: Int { foldedAccount.readings.count - 1 }
         public let id: String
 
         /// Every row in drawing order.
@@ -150,7 +151,8 @@ public struct SyncQuotaLayout: Sendable, Equatable {
     public static func make(_ quota: SyncViewQuota, now: Date,
                             recentWindow: TimeInterval = defaultRecentWindow) -> SyncQuotaLayout {
         make(accounts: quota.accounts, presentation: quota.presentation, presentationDevice: quota.presentationDevice,
-             sharedPools: quota.sharedPools, now: now, recentWindow: recentWindow)
+             sharedPools: quota.sharedPools, now: now, recentWindow: recentWindow,
+             annotatingDevices: quota.annotatingDevices)
     }
 
     /// - Parameters:
@@ -160,21 +162,31 @@ public struct SyncQuotaLayout: Sendable, Equatable {
     ///     `notUpdatedRecently`.
     public static func make(accounts: [SyncViewQuotaAccount], presentation: SyncQuotaPresentation?,
                             presentationDevice: String? = nil, sharedPools: [SyncQuotaSharedPool] = [], now: Date,
-                            recentWindow: TimeInterval = defaultRecentWindow) -> SyncQuotaLayout {
+                            recentWindow: TimeInterval = defaultRecentWindow,
+                            annotatingDevices: Set<String> = []) -> SyncQuotaLayout {
         let presentation = presentation ?? SyncQuotaPresentation()
         // Copies fold on the accounts as published, so a pool decision that
         // trims one copy never breaks the fold; the decisions then resolve
         // every account they name through `survivor` to the copy that stayed.
-        let fold = folded(accounts)
-        let copyCounts = Dictionary(fold.kept.map { ($0.account.id, $0.copies) }, uniquingKeysWith: { first, _ in first })
-        let (pooledAccounts, pools) = pooled(fold.kept.map(\.account), sharedPools, survivor: fold.survivor)
+        let foldedAccounts = folded(accounts, annotatingDevices: annotatingDevices)
+        let byID = Dictionary(foldedAccounts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var survivor: [String: String] = [:]
+        for row in foldedAccounts where row.readings.count > 1 {
+            for reading in row.readings {
+                // A retained tag can still refer to a superseded device's reading.
+                if reading.id != row.id || reading.device != row.account.device {
+                    survivor[reading.id] = row.id
+                }
+            }
+        }
+        let (pooledAccounts, pools) = pooled(foldedAccounts.map(\.account), sharedPools, survivor: survivor)
         let staleAfter = TimeInterval(presentation.resolvedStaleAfterSeconds)
         let coreRank = Dictionary(uniqueKeysWithValues: presentation.resolvedCoreOrder.enumerated().map { ($1, $0) })
         let miscRank = Dictionary(uniqueKeysWithValues: presentation.resolvedMiscOrder.enumerated().map { ($1, $0) })
 
-        var placed: [Section: [ToolType: [(account: SyncViewQuotaAccount, copies: Int)]]] = [:]
+        var placed: [Section: [ToolType: [(account: SyncViewQuotaAccount, fold: FoldedAccount)]]] = [:]
         for account in pooledAccounts where account.tool.isQuotaProvider {
-            let copies = copyCounts[account.id] ?? 0
+            guard let fold = byID[account.id] else { continue }
             let tool = account.tool
             let company: ToolType
             let visible: Bool
@@ -189,7 +201,7 @@ public struct SyncQuotaLayout: Sendable, Equatable {
             let section: Section = !visible ? .notVisibleOnMac
                 : !recent ? .notUpdatedRecently
                 : tool.isMiscPageProvider ? .misc : .primary
-            placed[section, default: [:]][company, default: []].append((account, copies))
+            placed[section, default: [:]][company, default: []].append((account, fold))
         }
 
         func companies(_ section: Section) -> [Company] {
@@ -214,7 +226,7 @@ public struct SyncQuotaLayout: Sendable, Equatable {
                     ? ProviderPlanDisplay.chatGPTQuotaBadge(sources: entries.map { ($0.account.plan, $0.account.displayPlan) })
                     : nil
                 return Company(representative: key, name: key.vendorName, plan: commonPlan, members: entries.flatMap {
-                    members(for: $0.account, copies: $0.copies, labelsSource: bothOpenAISources,
+                    members(for: $0.account, fold: $0.fold, labelsSource: bothOpenAISources,
                             showsPlan: commonPlan == nil, pool: pools[$0.account.id], staleAfter: staleAfter, now: now)
                 })
             }
@@ -234,7 +246,7 @@ public struct SyncQuotaLayout: Sendable, Equatable {
     /// resolved grouping is `ungrouped`. An account
     /// that stands for a shared pool (`pool`) is one member, the pool's row
     /// alone, under the Mac's name for it.
-    private static func members(for account: SyncViewQuotaAccount, copies: Int, labelsSource: Bool, showsPlan: Bool,
+    private static func members(for account: SyncViewQuotaAccount, fold: FoldedAccount, labelsSource: Bool, showsPlan: Bool,
                                 pool: PoolRole?, staleAfter: TimeInterval, now: Date) -> [Member] {
         let freshness = freshness(account, staleAfter: staleAfter, now: now)
         let subProvider = pool?.name
@@ -258,7 +270,7 @@ public struct SyncQuotaLayout: Sendable, Equatable {
                           freshness: freshness, headline: split.primary.map { row($0, group: nil) },
                           groups: split.groups.map { group in
                               Group(title: group.title, rows: group.items.map { row($0, group: group.title) })
-                          }, collapsedCopies: copies, id: id)
+                          }, foldedAccount: fold, id: id)
         }
         if pool != nil {
             return [member(account.buckets, subProvider: subProvider, suppressGroups: true, id: account.id)]
@@ -391,10 +403,7 @@ public struct SyncQuotaLayout: Sendable, Equatable {
             if let from = pool.percentFrom, let source = byID[resolve(from.accountID)] {
                 fallback = source.displayPlan
                 if let finer = source.buckets.first(where: { $0.id == from.bucket }), let used = finer.usedPercent {
-                    bucket = SyncViewQuotaBucket(id: bucket.id, title: bucket.title, shortLabel: bucket.shortLabel,
-                                                 groupTitle: bucket.groupTitle, usedPercent: used, resetAt: bucket.resetAt,
-                                                 windowSeconds: bucket.windowSeconds, notStarted: bucket.notStarted,
-                                                 hasRollingReset: bucket.hasRollingReset, shares: bucket.shares)
+                    bucket = bucket.with(usedPercent: used)
                 }
             }
             hideMembers(ownMembers)
@@ -425,93 +434,120 @@ public struct SyncQuotaLayout: Sendable, Equatable {
         }
     }
 
-    // MARK: Duplicates
+    // MARK: Display folding
 
-    /// Copies of one per-device account folded into the newest.
-    ///
-    /// An account with no portable identity gets a different tag on every
-    /// device, so two Macs reading it publish two accounts. Folding is only
-    /// ever done where the copies are provably one subscription; anything
-    /// short of that stays separate, because showing a copy twice is
-    /// recoverable and hiding a real account is not:
-    /// - only accounts their publisher flagged `isDeviceLocal` are
-    ///   candidates. An unflagged account — from a writer too old to flag,
-    ///   or one whose tag is portable — is never folded;
-    /// - candidates with the same tool, plan and set of bucket ids form a
-    ///   group, which folds only when it spans more than one device and every
-    ///   contributing device holds exactly one candidate in it (two
-    ///   look-alike accounts on one device are distinct local accounts, and
-    ///   which of them another device's copy matches cannot be known);
-    /// - the readings must corroborate: at least one bucket id must carry a
-    ///   reset time on every candidate, and every bucket id whose reset time
-    ///   any candidate carries must carry one on every candidate, all within
-    ///   `resetAgreement` of each other. With no comparable reset time the
-    ///   group does not fold.
-    ///
-    /// The newest reading of a folded group stays (the lower device id breaks
-    /// a tie) and counts the others in `copies`.
+    public struct FoldedAccount: Sendable, Equatable, Identifiable {
+        /// The newest reading under the stable display identity. Use this for drawing.
+        public let account: SyncViewQuotaAccount
+        /// Original device readings, newest first, with their own tags, devices and times.
+        public let readings: [SyncViewQuotaAccount]
+        /// The original reading with the display tag. Use its own buckets and observation
+        /// time for account-level data such as forecasts.
+        public let identityReading: SyncViewQuotaAccount
+        public var id: String { account.id }
+
+        fileprivate init(display: SyncViewQuotaAccount, readings: [SyncViewQuotaAccount],
+                         identityReading: SyncViewQuotaAccount) {
+            self.account = display.withDisplayIdentity(from: identityReading)
+            self.readings = readings
+            self.identityReading = identityReading
+        }
+    }
+
+    /// Compatibility projection of the display rows and their extra copy counts.
     public static func collapsed(_ accounts: [SyncViewQuotaAccount]) -> [(account: SyncViewQuotaAccount, copies: Int)] {
-        folded(accounts).kept
+        folded(accounts).map { ($0.account, $0.readings.count - 1) }
     }
 
-    /// `collapsed`, plus `survivor`: every folded-away account id mapped to
-    /// the id of the copy that stayed in its place.
-    static func folded(_ accounts: [SyncViewQuotaAccount])
-        -> (kept: [(account: SyncViewQuotaAccount, copies: Int)], survivor: [String: String]) {
-        struct Key: Hashable { let tool: ToolType; let plan: String; let buckets: [String] }
-        var candidates: [Key: [SyncViewQuotaAccount]] = [:]
-        for account in accounts where account.isDeviceLocal {
-            let key = Key(tool: account.tool, plan: account.plan ?? "", buckets: account.buckets.map(\.id).sorted())
-            candidates[key, default: []].append(account)
-        }
-        var dropped: Set<String> = []
-        var copies: [String: Int] = [:]
-        var survivor: [String: String] = [:]
-        for group in candidates.values {
-            let perDevice = Dictionary(grouping: group, by: \.device)
-            guard perDevice.count > 1, perDevice.values.allSatisfy({ $0.count == 1 }), corroborate(group) else { continue }
-            let newest = group.min {
-                $0.fetchedAt != $1.fetchedAt ? $0.fetchedAt > $1.fetchedAt
-                    : $0.device != $1.device ? $0.device < $1.device : $0.account < $1.account
-            }!
-            let folded = group.filter { $0.id != newest.id }
-            dropped.formUnion(folded.map(\.id))
-            for copy in folded { survivor[copy.id] = newest.id }
-            copies[newest.id] = folded.count
-        }
-        return (accounts.filter { !dropped.contains($0.id) }.map { ($0, copies[$0.id] ?? 0) }, survivor)
+    public static func folded(_ quota: SyncViewQuota) -> [FoldedAccount] {
+        folded(quota.accounts, annotatingDevices: quota.annotatingDevices)
     }
 
-    /// How far apart two readings of one bucket's reset time may be and
-    /// still be taken for the same subscription's window.
+    /// Groups display copies by tool, plan and bucket IDs, keeping each row at
+    /// its first input position. Each pair in a group must corroborate, and
+    /// each device and account ID may contribute only one reading. A single
+    /// portable tag from an annotating device takes precedence over local tags.
+    /// For an all-local group the lexicographically smallest tag is stable.
+    public static func folded(_ accounts: [SyncViewQuotaAccount],
+                              annotatingDevices: Set<String> = []) -> [FoldedAccount] {
+        struct Key: Hashable {
+            let tool: ToolType
+            let plan: String?
+            let buckets: Set<String>
+        }
+
+        let idCounts = Dictionary(accounts.map { ($0.id, 1) }, uniquingKeysWith: +)
+        let candidates = Dictionary(grouping: accounts.indices.filter {
+            accounts[$0].isDeviceLocal || annotatingDevices.contains(accounts[$0].device)
+        }) { index in
+            let reading = accounts[index]
+            return Key(tool: reading.tool, plan: reading.plan, buckets: Set(reading.buckets.map(\.id)))
+        }
+
+        var rows = accounts.map { Optional(FoldedAccount(display: $0, readings: [$0], identityReading: $0)) }
+        for indices in candidates.values where indices.count > 1 {
+            let group = indices.map { accounts[$0] }
+            let portable = group.filter { !$0.isDeviceLocal }
+            guard portable.count <= 1,
+                  Set(group.map(\.device)).count == group.count,
+                  group.allSatisfy({ idCounts[$0.id] == 1 }),
+                  corroborate(group) else { continue }
+
+            let readings = group.sorted {
+                $0.fetchedAt != $1.fetchedAt ? $0.fetchedAt > $1.fetchedAt : $0.device < $1.device
+            }
+            guard let display = readings.first, let first = indices.first,
+                  let identity = portable.first ?? group.min(by: { $0.account < $1.account }) else { continue }
+            for index in indices { rows[index] = nil }
+            rows[first] = FoldedAccount(display: display, readings: readings, identityReading: identity)
+        }
+        return rows.compactMap { $0 }
+    }
+
+    /// How far apart two comparable resets for the same bucket may be.
     public static let resetAgreement: TimeInterval = 60
 
-    /// Whether every shared bucket with a reset time resets at the same
-    /// moment, within `resetAgreement`, on every candidate — and at least one
-    /// bucket does. Readings that carry no reset time at all prove nothing:
-    /// two independent accounts on one plan look exactly alike, so they stay
-    /// separate.
     private static func corroborate(_ group: [SyncViewQuotaAccount]) -> Bool {
-        var resets: [String: [Date?]] = [:]
-        for account in group {
-            for bucket in account.buckets { resets[bucket.id, default: []].append(bucket.resetAt) }
+        // Repeated bucket IDs are ambiguous. Index once for all pair checks.
+        let buckets = group.map {
+            Dictionary($0.buckets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         }
-        var compared = false
-        for values in resets.values where values.contains(where: { $0 != nil }) {
-            let dates = values.compactMap { $0 }
-            guard dates.count == values.count, values.count == group.count,
-                  let earliest = dates.min(), let latest = dates.max(),
-                  latest.timeIntervalSince(earliest) <= resetAgreement else { return false }
-            compared = true
-        }
-        return compared
-    }
-}
+        guard group.indices.allSatisfy({ buckets[$0].count == group[$0].buckets.count }) else { return false }
 
-private extension SyncViewQuotaAccount {
-    func with(buckets: [SyncViewQuotaBucket]) -> SyncViewQuotaAccount {
-        SyncViewQuotaAccount(tool: tool, account: account, plan: plan, fetchedAt: fetchedAt, buckets: buckets,
-                             device: device, planLabel: planLabel, state: state, lastAttemptAt: lastAttemptAt,
-                             isDeviceLocal: isDeviceLocal)
+        for left in group.indices {
+            for right in group.indices.dropFirst(left + 1) {
+                let (older, newer) = group[left].fetchedAt <= group[right].fetchedAt ? (left, right) : (right, left)
+                var compared = false
+                for (id, before) in buckets[older] {
+                    guard let after = buckets[newer][id] else { return false }
+                    if before.hasRollingReset || after.hasRollingReset || before.notStarted || after.notStarted {
+                        continue
+                    }
+                    switch (before.resetAt, after.resetAt) {
+                    case (nil, nil):
+                        continue
+                    case (let old?, let new?) where abs(old.timeIntervalSince(new)) <= resetAgreement:
+                        compared = true
+                    default:
+                        guard crossedWindow(before: before, after: after,
+                                            older: group[older].fetchedAt, newer: group[newer].fetchedAt)
+                        else { return false }
+                    }
+                }
+                guard compared else { return false }
+            }
+        }
+        return true
+    }
+
+    /// A window boundary explains a missing or changed reset, but contributes
+    /// no agreement. Two dated windows must also be non-overlapping.
+    private static func crossedWindow(before: SyncViewQuotaBucket, after: SyncViewQuotaBucket,
+                                      older: Date, newer: Date) -> Bool {
+        if let end = before.resetAt, !(older...newer).contains(end) { return false }
+        guard let reset = after.resetAt else { return before.resetAt != nil }
+        guard let length = after.windowSeconds, length > 0 else { return false }
+        let start = reset.addingTimeInterval(-TimeInterval(length))
+        return (older...newer).contains(start) && start >= (before.resetAt ?? older)
     }
 }

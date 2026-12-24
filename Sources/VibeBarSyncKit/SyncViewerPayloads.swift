@@ -56,7 +56,7 @@ public struct SyncViewQuotaBucket: Sendable, Equatable, Identifiable {
     public let shortLabel: String
     public let groupTitle: String?
     /// 0...100, or nil when the provider reported no percentage.
-    public let usedPercent: Double?
+    public private(set) var usedPercent: Double?
     public let resetAt: Date?
     public let windowSeconds: Int?
     public let notStarted: Bool
@@ -84,6 +84,12 @@ public struct SyncViewQuotaBucket: Sendable, Equatable, Identifiable {
         self.shares = usedPercent == nil ? nil : shares.flatMap { $0.isEmpty ? nil : $0 }
     }
 
+    func with(usedPercent: Double) -> Self {
+        var copy = self
+        copy.usedPercent = usedPercent
+        return copy
+    }
+
     /// The product split ready to draw (rows, whole points, fractions and
     /// colour slots), or nil when there is none — what the Mac's quota card
     /// computes for the same bucket.
@@ -95,10 +101,10 @@ public struct SyncViewQuotaBucket: Sendable, Equatable, Identifiable {
 public struct SyncViewQuotaAccount: Sendable, Equatable, Identifiable {
     public let tool: ToolType
     /// Opaque per-workspace account tag. It is never an email or provider id.
-    public let account: String
+    public private(set) var account: String
     public let plan: String?
     public let fetchedAt: Date
-    public let buckets: [SyncViewQuotaBucket]
+    public private(set) var buckets: [SyncViewQuotaBucket]
     /// The device whose observation was selected.
     public let device: String
     /// The plan badge the publishing Mac draws, when it sent one (its
@@ -111,9 +117,8 @@ public struct SyncViewQuotaAccount: Sendable, Equatable, Identifiable {
     /// When the publishing Mac last tried to refresh this account.
     public let lastAttemptAt: Date?
     /// The account tag is per device: another device's copy of the same
-    /// account carries a different tag (`SyncQuotaLayout.collapsed` folds
-    /// copies it can prove are one subscription).
-    public let isDeviceLocal: Bool
+    /// account carries a different tag.
+    public private(set) var isDeviceLocal: Bool
 
     public var id: String { tool.rawValue + "/" + account }
 
@@ -130,6 +135,20 @@ public struct SyncViewQuotaAccount: Sendable, Equatable, Identifiable {
         self.state = state
         self.lastAttemptAt = lastAttemptAt
         self.isDeviceLocal = isDeviceLocal
+    }
+
+    /// A display copy with different buckets, preserving the rest of the reading.
+    public func with(buckets: [SyncViewQuotaBucket]) -> Self {
+        var copy = self
+        copy.buckets = buckets
+        return copy
+    }
+
+    func withDisplayIdentity(from reading: Self) -> Self {
+        var copy = self
+        copy.account = reading.account
+        copy.isDeviceLocal = reading.isDeviceLocal
+        return copy
     }
 
     /// The badge to draw: the Mac's own when published, else `plan` in the
@@ -152,7 +171,8 @@ public struct SyncViewQuota: Sendable, Equatable {
     /// Devices whose snapshot carries a `presentation` object (possibly
     /// empty): writers new enough to flag their per-device account tags
     /// (`isDeviceLocal`). An account from any other device may be per-device
-    /// without saying so; `SyncQuotaLayout` never folds such an account.
+    /// without saying so. Only an unflagged reading from an annotating
+    /// device can anchor a fold under a portable tag.
     public let annotatingDevices: Set<String>
     /// Each Mac's shared-pool decision (`SyncQuotaSharedPool`), most
     /// authoritative first: ranked like `presentation`, by the snapshot's
