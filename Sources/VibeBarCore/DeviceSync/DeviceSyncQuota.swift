@@ -140,6 +140,14 @@ public struct DeviceSyncQuotaSelection: Equatable, Sendable {
     public let remoteOnly: [DeviceSyncQuotaSnapshot]
     public let sharedSnapshots: [String: DeviceSyncQuotaSnapshot]
     public let forecastEvidence: [SubscriptionHistoryKey: DeviceSyncQuotaEvidence]
+    // A selection prepared before a new subject-bound reading cannot overlay it.
+    private(set) var boundReadingIDs: [String: UUID] = [:]
+
+    func bindingReadings(_ ids: [String: UUID]) -> Self {
+        var selection = self
+        selection.boundReadingIDs = ids
+        return selection
+    }
 
     public init(localDevice: DeviceSyncOrigin? = nil,
                 preferredRemoteByLocalAccountID: [String: DeviceSyncQuotaSnapshot] = [:],
@@ -158,6 +166,11 @@ public struct DeviceSyncLocalQuota: Equatable, Sendable {
     public let identity: AccountIdentity
     public let snapshot: AccountQuota?
     public let evidence: [String: DeviceSyncQuotaEvidence]
+    public let portableEmail: String?
+    private(set) var trustedIntervals: [ClosedRange<Date>]?
+    // Only for attributing an older published tag. Never used as the identity
+    // of the current reading.
+    private(set) var lastTrustedEmail: String?
     /// The plan badge this Mac draws for the account, published as
     /// `plan_label` so a viewer shows the same one.
     public let planLabel: String?
@@ -166,23 +179,53 @@ public struct DeviceSyncLocalQuota: Equatable, Sendable {
     /// When this Mac last tried to refresh the account.
     public let lastAttemptAt: Date?
     /// Local selection only. Even ineligible accounts remain matchable.
-    let isPublishableAccount: Bool
+    private(set) var isPublishableAccount: Bool
 
     public init(identity: AccountIdentity, snapshot: AccountQuota?, evidence: [String: DeviceSyncQuotaEvidence] = [:],
                 planLabel: String? = nil, state: SyncQuotaAccountState? = nil, lastAttemptAt: Date? = nil,
-                isPublishableAccount: Bool = true) {
+                isPublishableAccount: Bool = true, portableEmail: String? = nil) {
         self.identity = identity
         self.snapshot = snapshot
         self.evidence = evidence
+        self.portableEmail = portableEmail
         self.planLabel = planLabel
         self.state = state
         self.lastAttemptAt = lastAttemptAt
         self.isPublishableAccount = isPublishableAccount
     }
 
+    init(identity: AccountIdentity, snapshot: AccountQuota?, evidence: [String: DeviceSyncQuotaEvidence],
+         planLabel: String? = nil, state: SyncQuotaAccountState? = nil, lastAttemptAt: Date? = nil,
+         portableEmail: String?, trustedIntervals: [ClosedRange<Date>]?, lastTrustedEmail: String?) {
+        self.init(identity: identity, snapshot: snapshot, evidence: evidence, planLabel: planLabel, state: state,
+                  lastAttemptAt: lastAttemptAt, portableEmail: portableEmail)
+        self.trustedIntervals = trustedIntervals
+        self.lastTrustedEmail = lastTrustedEmail
+    }
+
     public func withPublicationEligibility(_ eligible: Bool) -> Self {
-        .init(identity: identity, snapshot: snapshot, evidence: evidence, planLabel: planLabel,
-              state: state, lastAttemptAt: lastAttemptAt, isPublishableAccount: eligible)
+        var local = self
+        local.isPublishableAccount = eligible
+        return local
+    }
+
+    /// Called by the sync actor, after matching the account, never on the UI
+    /// path that assembles the input from the in-memory stores.
+    func trustedEvidence(for bucket: String) -> DeviceSyncQuotaEvidence? {
+        guard let evidence = evidence[bucket] else { return nil }
+        guard let intervals = trustedIntervals else { return evidence }
+        guard !intervals.isEmpty else { return nil }
+        return .init(
+            observations: evidence.observations.filter { point in intervals.contains { $0.contains(point.sampledAt) } },
+            cycles: evidence.cycles.filter { cycle in
+                intervals.contains { interval in
+                    // The refill is read separately from lastSeenAt and
+                    // contributes the cycle's end to the forecast lane.
+                    interval.contains(cycle.firstSeenAt) && interval.contains(cycle.lastSeenAt)
+                        && (cycle.completedAt.map { interval.contains($0) } ?? true)
+                }
+            }
+        )
     }
 }
 
@@ -353,15 +396,28 @@ enum SyncQuota {
         if let providerID = local.identity.accountId, !providerID.isEmpty {
             return [.text("provider-id"), .text(providerID)]
         }
-        let email = (local.snapshot?.email ?? local.identity.email)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if let email, email.contains("@") { return [.text("email"), .text(email)] }
+        if let email = QuotaAccountSubject.normalizedEmail(local.portableEmail)
+            ?? QuotaAccountSubject.normalizedEmail(local.identity.email) {
+            return [.text("email"), .text(email)]
+        }
         return nil
     }
 
     static func accountHash(_ local: DeviceSyncLocalQuota, scalar: Data, device: String) -> String {
-        let material = portableAccountFields(local) ?? [.text("device-local"), .text(device), .text(local.identity.id)]
-        let label: [SyncCrypto.Field] = [.text("vibebar/v2/quota-account"), .text(local.identity.tool.rawValue)]
-        let tag = HMAC<SHA256>.authenticationCode(for: SyncCrypto.fields(label + material), using: SymmetricKey(data: scalar))
+        guard let fields = portableAccountFields(local) else {
+            return deviceLocalAccountHash(local, scalar: scalar, device: device)
+        }
+        return accountHash(tool: local.identity.tool, fields: fields, scalar: scalar)
+    }
+
+    static func deviceLocalAccountHash(_ local: DeviceSyncLocalQuota, scalar: Data, device: String) -> String {
+        accountHash(tool: local.identity.tool, fields: [.text("device-local"), .text(device), .text(local.identity.id)],
+                    scalar: scalar)
+    }
+
+    static func accountHash(tool: ToolType, fields: [SyncCrypto.Field], scalar: Data) -> String {
+        let label: [SyncCrypto.Field] = [.text("vibebar/v2/quota-account"), .text(tool.rawValue)]
+        let tag = HMAC<SHA256>.authenticationCode(for: SyncCrypto.fields(label + fields), using: SymmetricKey(data: scalar))
         return SyncCrypto.b64(Data(tag))
     }
 

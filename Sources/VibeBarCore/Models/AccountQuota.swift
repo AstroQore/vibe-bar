@@ -6,6 +6,8 @@ public struct AccountQuota: Codable, Hashable, Sendable {
     public var buckets: [QuotaBucket]
     public var plan: String?
     public var email: String?
+    // Persisted by QuotaCacheStore alongside a sanitized snapshot.
+    var readingID: UUID?
     public var queriedAt: Date
     public var error: QuotaError?
     public var providerExtras: ProviderExtras?

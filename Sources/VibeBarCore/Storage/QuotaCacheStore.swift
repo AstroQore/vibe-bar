@@ -6,6 +6,7 @@ public enum QuotaCacheStore {
         var buckets: [QuotaBucket]
         var plan: String?
         var queriedAt: Date
+        var readingID: UUID?
         var chatGPTChat: ChatGPTChatSummary?
         var resetCredits: ResetCredits?
         var ollamaCredits: OllamaCreditUsage?
@@ -16,7 +17,7 @@ public enum QuotaCacheStore {
 
         private enum CodingKeys: String, CodingKey {
             case tool, buckets, plan, queriedAt, chatGPTChat, resetCredits, ollamaCredits, usageBreakdown
-            case subscriptionCredits
+            case subscriptionCredits, readingID
         }
 
         init(from decoder: Decoder) throws {
@@ -25,6 +26,7 @@ public enum QuotaCacheStore {
             buckets = try c.decode([QuotaBucket].self, forKey: .buckets)
             plan = try c.decodeIfPresent(String.self, forKey: .plan)
             queriedAt = try c.decode(Date.self, forKey: .queriedAt)
+            readingID = try? c.decodeIfPresent(UUID.self, forKey: .readingID)
             chatGPTChat = try c.decodeIfPresent(ChatGPTChatSummary.self, forKey: .chatGPTChat)
             resetCredits = try c.decodeIfPresent(ResetCredits.self, forKey: .resetCredits)
             ollamaCredits = try c.decodeIfPresent(OllamaCreditUsage.self, forKey: .ollamaCredits)
@@ -37,6 +39,7 @@ public enum QuotaCacheStore {
             self.buckets = Self.normalizedBuckets(quota.buckets, tool: quota.tool)
             self.plan = quota.plan
             self.queriedAt = quota.queriedAt
+            self.readingID = quota.readingID
             self.chatGPTChat = quota.chatGPTChat
             self.resetCredits = quota.resetCredits
             self.ollamaCredits = quota.ollamaCredits
@@ -45,7 +48,7 @@ public enum QuotaCacheStore {
         }
 
         func quota(accountId: String) -> AccountQuota {
-            AccountQuota(
+            var quota = AccountQuota(
                 accountId: accountId,
                 tool: tool,
                 buckets: Self.normalizedBuckets(buckets, tool: tool),
@@ -62,6 +65,8 @@ public enum QuotaCacheStore {
                 chatGPTChat: chatGPTChat,
                 usageBreakdown: usageBreakdown
             )
+            quota.readingID = readingID
+            return quota
         }
 
         private static func normalizedBuckets(_ buckets: [QuotaBucket], tool: ToolType) -> [QuotaBucket] {

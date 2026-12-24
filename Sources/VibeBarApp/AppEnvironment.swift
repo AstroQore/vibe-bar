@@ -57,6 +57,7 @@ final class AppEnvironment: ObservableObject {
                     self.quotaService.localQuotaForSync($0, settings: settings)
                 }, settings: settings)
             },
+            quotaIdentityReady: { [weak self] in self?.quotaService.quotaAccountSubjectsReady ?? false },
             quotaPresentation: { [weak self] in self?.settingsStore.settings.deviceSyncQuotaPresentation },
             localCost: { [weak self] in self?.costService.deviceSyncLocalCost() },
             selectedProbes: { [weak self] in self?.settingsStore.settings.remoteCostIncludedMachineIDs ?? [] },

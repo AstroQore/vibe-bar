@@ -72,6 +72,14 @@ public final class QuotaService: ObservableObject {
 
     private let paths: VibeBarLocalStore.QuotaPaths
     private let isolatedPersistence: IsolatedPersistence?
+    private let subjectStore: QuotaAccountSubjectStore?
+    private var subjects: [String: QuotaAccountSubject] = [:]
+    private enum StartupSubjectChange {
+        case reading(firstTrustedSample: Date?, latestReadingID: UUID)
+        case switchedOrCleared
+    }
+    private var startupSubjectChanges: [String: StartupSubjectChange] = [:]
+    public private(set) var quotaAccountSubjectsReady: Bool
     private var persistenceTasks: [UUID: Task<Void, Never>] = [:]
 
     private struct IsolatedPersistence {
@@ -106,8 +114,9 @@ public final class QuotaService: ObservableObject {
     /// actually returns; otherwise each scheduler tick can leak another task
     /// or provider subprocess.
     private var timedOutAccountIds: Set<String> = []
+    private var clearedDuringFetch: Set<String> = []
 
-    public init(
+    public convenience init(
         adapters: [ToolType: any QuotaAdapter],
         mockProvider: @escaping () -> Bool,
         retentionProvider: @escaping () -> Int = { CostDataSettings.defaultRetentionDays },
@@ -115,6 +124,22 @@ public final class QuotaService: ObservableObject {
         refreshTimeoutSeconds: Double = QuotaService.defaultRefreshTimeoutSeconds,
         homeDirectory: String? = nil
     ) {
+        self.init(adapters: adapters, mockProvider: mockProvider, retentionProvider: retentionProvider,
+                  initialAccountIds: initialAccountIds, refreshTimeoutSeconds: refreshTimeoutSeconds,
+                  homeDirectory: homeDirectory, subjectStore: homeDirectory == nil ? .vault : nil)
+    }
+
+    init(
+        adapters: [ToolType: any QuotaAdapter],
+        mockProvider: @escaping () -> Bool,
+        retentionProvider: @escaping () -> Int = { CostDataSettings.defaultRetentionDays },
+        initialAccountIds: [String] = [],
+        refreshTimeoutSeconds: Double = QuotaService.defaultRefreshTimeoutSeconds,
+        homeDirectory: String? = nil,
+        subjectStore: QuotaAccountSubjectStore?
+    ) {
+        self.subjectStore = subjectStore
+        quotaAccountSubjectsReady = subjectStore == nil
         self.adapters = adapters
         self.mockProvider = mockProvider
         self.retentionProvider = retentionProvider
@@ -149,6 +174,17 @@ public final class QuotaService: ObservableObject {
         self.fieldRegistry = registry
         if registryChanged {
             try? VibeBarLocalStore.writeJSON(registry, to: paths.quotaFieldRegistryURL, base: paths.base)
+        }
+
+        if let subjectStore {
+            let cachedReadingIDs = cached.compactMapValues(\.readingID)
+            startPersistenceTask { [weak self] in
+                let outcome = await AsyncTimeout.run(seconds: 10) { await subjectStore.load() }
+                switch outcome {
+                case .completed(let loaded): self?.restoreSubjects(loaded, cachedReadingIDs: cachedReadingIDs)
+                case .timedOut: self?.restoreSubjects([:], cachedReadingIDs: cachedReadingIDs)
+                }
+            }
         }
 
         // Hydrate the subscription history dictionary from disk. The
@@ -233,12 +269,13 @@ public final class QuotaService: ObservableObject {
             return cachedOrEmpty(for: account, error: .network("timeout"))
         }
         inFlightAccountIds.insert(account.id)
-        defer { inFlightAccountIds.remove(account.id) }
+        defer {
+            inFlightAccountIds.remove(account.id)
+            clearedDuringFetch.remove(account.id)
+        }
 
         if mockProvider() {
-            let quota = MockDataProvider.sampleQuota(for: account)
-            store(success: quota)
-            return quota
+            return storeReading(MockDataProvider.sampleQuota(for: account), isMock: true)
         }
 
         // Demo mode never reaches a provider: the cache the demo home shipped
@@ -268,6 +305,9 @@ public final class QuotaService: ObservableObject {
             } catch {
                 return QuotaAdapterFetchResult.failure(mapURLError(error))
             }
+        }
+        if clearedDuringFetch.contains(account.id) {
+            return cachedOrEmpty(for: account, error: .noCredential)
         }
         switch outcome {
         case .completed(.success(var quota)):
@@ -299,8 +339,7 @@ public final class QuotaService: ObservableObject {
                     now: Date()
                 )
             }
-            store(success: quota)
-            return quota
+            return storeReading(quota)
         case let .completed(.failure(qe)):
             SafeLog.net("\(account.tool.rawValue) refresh failed: \(qe.logSafeMessage)")
             store(error: qe, for: account)
@@ -335,13 +374,23 @@ public final class QuotaService: ObservableObject {
     public func localQuotaForSync(_ identity: AccountIdentity, settings: AppSettings? = nil,
                                   now: Date = Date()) -> DeviceSyncLocalQuota {
         let snapshot = localCachedQuota(for: identity.id)
+        let subject = subjects[identity.id]
+        let bound = subject.flatMap { subject in
+            snapshot?.readingID == subject.readingID && subject.latestReadingID == subject.readingID ? subject : nil
+        }
+        let requiresBoundEvidence = (identity.accountId ?? "").isEmpty
+            && QuotaAccountSubject.normalizedEmail(identity.email) == nil
+        let intervals: [ClosedRange<Date>]? = requiresBoundEvidence ? bound?.intervals ?? [] : nil
         var evidence: [String: DeviceSyncQuotaEvidence] = [:]
         for bucket in snapshot?.buckets ?? [] {
             let key = SubscriptionHistoryKey(accountId: identity.id, bucketId: bucket.id)
             evidence[bucket.id] = .init(observations: observationsByAccountBucket[key] ?? [],
                                         cycles: historyByAccountBucket[key] ?? [])
         }
-        guard let settings, let snapshot else { return .init(identity: identity, snapshot: snapshot, evidence: evidence) }
+        guard let settings, let snapshot else {
+            return .init(identity: identity, snapshot: snapshot, evidence: evidence, portableEmail: bound?.email,
+                         trustedIntervals: intervals, lastTrustedEmail: subject?.email)
+        }
         let state: SyncQuotaAccountState
         if let error = lastErrorByAccount[identity.id] {
             state = error.isCredentialState ? .needsSignIn : .refreshFailed
@@ -353,7 +402,8 @@ public final class QuotaService: ObservableObject {
         return .init(identity: identity, snapshot: snapshot, evidence: evidence,
                      planLabel: settings.planBadgeLabel(for: identity.tool, quotaPlan: snapshot.plan,
                                                         accountPlan: identity.plan),
-                     state: state, lastAttemptAt: lastAttemptedByAccount[identity.id])
+                     state: state, lastAttemptAt: lastAttemptedByAccount[identity.id], portableEmail: bound?.email,
+                     trustedIntervals: intervals, lastTrustedEmail: subject?.email)
     }
 
     public func applyDeviceSyncQuota(_ selection: DeviceSyncQuotaSelection) {
@@ -368,6 +418,7 @@ public final class QuotaService: ObservableObject {
         func current(_ id: String, _ snapshot: DeviceSyncQuotaSnapshot) -> Bool {
             guard !clearedSyncAccounts.contains(id) else { return false }
             guard let local = lastSuccessByAccount[id] else { return true }
+            if let readingID = incoming.boundReadingIDs[id], readingID != local.readingID { return false }
             return snapshot.fetchedAt.timeIntervalSince1970 >= floor(local.queriedAt.timeIntervalSince1970)
         }
         let shared = incoming.sharedSnapshots.filter { current($0.key, $0.value) }
@@ -423,6 +474,12 @@ public final class QuotaService: ObservableObject {
 
     public func clear(accountId: String) {
         clearedSyncAccounts.insert(accountId)
+        if inFlightAccountIds.contains(accountId) { clearedDuringFetch.insert(accountId) }
+        if !quotaAccountSubjectsReady {
+            startupSubjectChanges[accountId] = .switchedOrCleared
+        }
+        subjects.removeValue(forKey: accountId)
+        subjectStore?.save(nil, for: accountId)
         lastSuccessByAccount.removeValue(forKey: accountId)
         if selectedSyncSnapshot(for: accountId) != nil { updateVisibleSyncQuota() }
         lastErrorByAccount.removeValue(forKey: accountId)
@@ -642,6 +699,96 @@ public final class QuotaService: ObservableObject {
         try? VibeBarLocalStore.writeJSON(registry, to: paths.quotaFieldRegistryURL, base: paths.base)
     }
 
+    // MARK: - Reading identity
+
+    private func restoreSubjects(_ loaded: [String: QuotaAccountSubject], cachedReadingIDs: [String: UUID]) {
+        let now = Date()
+        let retention = retentionProvider()
+        for (id, var subject) in loaded {
+            let coherent = cachedReadingIDs[id] == subject.latestReadingID
+            // An interrupted write is also a break in the evidence chain.
+            // The mailbox can still recognize an older writer tag.
+            if !coherent { subject.intervals = [] }
+            switch startupSubjectChanges[id] {
+            case .switchedOrCleared:
+                continue
+            case .reading(let firstTrustedSample, let readingID):
+                if var current = subjects[id] {
+                    // The fresh reading owns the binding. Adopt earlier history
+                    // only if it belongs to the same uninterrupted subject.
+                    guard coherent, current.email == subject.email else { continue }
+                    if let last = subject.intervals.last, let first = current.intervals.first,
+                       subject.readingID == subject.latestReadingID, first.lowerBound == firstTrustedSample,
+                       last.upperBound <= first.lowerBound {
+                        subject.intervals.removeLast()
+                        current.intervals[0] = last.lowerBound...first.upperBound
+                    }
+                    current.intervals = subject.intervals + current.intervals
+                    subject = current
+                } else {
+                    subject.latestReadingID = readingID
+                }
+            case nil:
+                break
+            }
+            subject.prune(retentionDays: retention, now: now)
+            if subject != (subjects[id] ?? loaded[id]) {
+                subjectStore?.save(subject, for: id)
+            }
+            subjects[id] = subject
+        }
+        startupSubjectChanges.removeAll()
+        quotaAccountSubjectsReady = true
+    }
+
+    @discardableResult
+    func storeReading(_ quota: AccountQuota, isMock: Bool = false, now: Date = Date()) -> AccountQuota {
+        // Gemini Web and mock readings do not supply a trusted mailbox.
+        let email = isMock || quota.tool == .gemini ? nil : QuotaAccountSubject.normalizedEmail(quota.email)
+        // Use the representation the fill store round-trips through SQLite.
+        let sampledAt = Date(timeIntervalSince1970: now.timeIntervalSince1970)
+        var quota = quota
+        let readingID = UUID()
+        quota.readingID = readingID
+        let id = quota.accountId
+        let previous = subjects[id]
+        var subject = previous
+        if let email {
+            var intervals = previous?.email == email ? previous?.intervals ?? [] : []
+            if let last = intervals.last, previous?.readingID == previous?.latestReadingID,
+               sampledAt >= last.upperBound {
+                intervals[intervals.count - 1] = last.lowerBound...sampledAt
+            } else {
+                intervals.append(sampledAt...sampledAt)
+            }
+            subject = .init(email: email, readingID: readingID, latestReadingID: readingID, intervals: intervals)
+        } else {
+            subject?.latestReadingID = readingID
+        }
+        if !quotaAccountSubjectsReady {
+            if let email, let previous, email != previous.email {
+                startupSubjectChanges[id] = .switchedOrCleared
+            } else {
+                switch startupSubjectChanges[id] {
+                case nil:
+                    startupSubjectChanges[id] = .reading(firstTrustedSample: email.map { _ in sampledAt },
+                                                         latestReadingID: readingID)
+                case .reading(let firstTrustedSample, _):
+                    startupSubjectChanges[id] = .reading(firstTrustedSample: firstTrustedSample, latestReadingID: readingID)
+                case .switchedOrCleared:
+                    break
+                }
+            }
+        }
+        subject?.prune(retentionDays: retentionProvider(), now: sampledAt)
+        if subject != previous {
+            subjects[id] = subject
+            subjectStore?.save(subject, for: id)
+        }
+        store(success: quota, now: sampledAt)
+        return quota
+    }
+
     // MARK: - Private
 
     private func store(success: AccountQuota, now: Date = Date()) {
@@ -679,8 +826,8 @@ public final class QuotaService: ObservableObject {
             // work: the cache write is an encode plus an atomic file write, and
             // the two stores parse and prune their whole file.
             await (isolatedPersistence?.cache ?? .shared).save(quota)
-            await (isolatedPersistence?.fill ?? .shared).observe(quota, retentionDays: retention)
-            await (isolatedPersistence?.history ?? .shared).observe(quota, retentionDays: retention)
+            await (isolatedPersistence?.fill ?? .shared).observe(quota, now: now, retentionDays: retention)
+            await (isolatedPersistence?.history ?? .shared).observe(quota, now: now, retentionDays: retention)
             await self?.refreshObservations(for: quota)
             await self?.refreshSubscriptionHistory(for: quota)
             self?.capacityEvidenceRevision &+= 1
@@ -706,6 +853,7 @@ public final class QuotaService: ObservableObject {
         while let task = persistenceTasks.values.first {
             await task.value
         }
+        await subjectStore?.flush()
         await isolatedPersistence.cache.flushPendingWrites()
         await isolatedPersistence.history.flushPendingWrites()
         await isolatedPersistence.fill.close()
