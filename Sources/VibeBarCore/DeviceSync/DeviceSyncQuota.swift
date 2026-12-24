@@ -167,6 +167,7 @@ public struct DeviceSyncLocalQuota: Equatable, Sendable {
     public let snapshot: AccountQuota?
     public let evidence: [String: DeviceSyncQuotaEvidence]
     public let portableEmail: String?
+    private(set) var suppressEmailIdentity = false
     private(set) var trustedIntervals: [ClosedRange<Date>]?
     // Only for attributing an older published tag. Never used as the identity
     // of the current reading.
@@ -196,11 +197,13 @@ public struct DeviceSyncLocalQuota: Equatable, Sendable {
 
     init(identity: AccountIdentity, snapshot: AccountQuota?, evidence: [String: DeviceSyncQuotaEvidence],
          planLabel: String? = nil, state: SyncQuotaAccountState? = nil, lastAttemptAt: Date? = nil,
-         portableEmail: String?, trustedIntervals: [ClosedRange<Date>]?, lastTrustedEmail: String?) {
+         portableEmail: String?, trustedIntervals: [ClosedRange<Date>]?, lastTrustedEmail: String?,
+         suppressEmailIdentity: Bool = false) {
         self.init(identity: identity, snapshot: snapshot, evidence: evidence, planLabel: planLabel, state: state,
                   lastAttemptAt: lastAttemptAt, portableEmail: portableEmail)
         self.trustedIntervals = trustedIntervals
         self.lastTrustedEmail = lastTrustedEmail
+        self.suppressEmailIdentity = suppressEmailIdentity
     }
 
     public func withPublicationEligibility(_ eligible: Bool) -> Self {
@@ -396,6 +399,7 @@ enum SyncQuota {
         if let providerID = local.identity.accountId, !providerID.isEmpty {
             return [.text("provider-id"), .text(providerID)]
         }
+        guard !local.suppressEmailIdentity, local.snapshot?.emailCoversAllBuckets != false else { return nil }
         if let email = QuotaAccountSubject.normalizedEmail(local.portableEmail)
             ?? QuotaAccountSubject.normalizedEmail(local.identity.email) {
             return [.text("email"), .text(email)]

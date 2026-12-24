@@ -74,6 +74,7 @@ final class AppEnvironment: ObservableObject {
             forecastActivityChanged: { [weak self] activity in self?.quotaService.applyDeviceSyncActivity(activity) })
     }()
     private let deviceSyncDemo: DeviceSyncPresentation?
+    private let quotaSubjectPersistence: CurrentValueSubject<Bool, Never>
 
     /// Local MCP server. Built here so its lifetime matches the app's; the
     /// socket itself exists only while `AppSettings.mcpServer.enabled` is on.
@@ -187,6 +188,8 @@ final class AppEnvironment: ObservableObject {
     init(deviceSyncDemo: DeviceSyncPresentation? = nil) {
         self.deviceSyncDemo = deviceSyncDemo
         let settings = SettingsStore()
+        let quotaSubjectPersistence = CurrentValueSubject<Bool, Never>(false)
+        self.quotaSubjectPersistence = quotaSubjectPersistence
         let isDemo = DemoMode.isEnabled
         self.updateController = AppUpdateController(
             updateChannel: settings.settings.updateChannel,
@@ -222,7 +225,7 @@ final class AppEnvironment: ObservableObject {
                     cookieHeader: cookieHeader
                 )
             },
-            persistQuotaSubjects: { [weak settings] in settings?.settings.deviceSync.syncQuota ?? false }
+            persistQuotaSubjects: { quotaSubjectPersistence.value }
         )
 
         self.settingsStore = settings
@@ -598,12 +601,25 @@ final class AppEnvironment: ObservableObject {
             }
             .sink { [weak self] current in
                 guard let self else { return }
-                quotaService.quotaSubjectPersistenceChanged(
-                    enabled: current.deviceSync.syncQuota,
-                    accountIDs: accountStore.accounts.filter { ($0.accountId ?? "").isEmpty && $0.tool != .gemini }.map(\.id)
-                )
                 deviceSync.apply(preferences: current.deviceSync, privacyMode: current.costData.privacyModeEnabled)
                 deviceSync.requestRefresh()
+            }
+            .store(in: &cancellables)
+        deviceSync.$presentation.map(\.status)
+            .removeDuplicates()
+            .combineLatest(settings.$settings.map(\.deviceSync.syncQuota).removeDuplicates())
+            .sink { [weak self] status, enabled in
+                guard let self else { return }
+                if !enabled || !status.details.contains(where: \.isLocal) || status.local == .revoked {
+                    updateQuotaSubjectPersistence(false)
+                } else {
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        let member = await deviceSync.hasQuotaWorkspaceMembership()
+                        guard deviceSync.presentation.status == status else { return }
+                        updateQuotaSubjectPersistence(member && settingsStore.settings.deviceSync.syncQuota)
+                    }
+                }
             }
             .store(in: &cancellables)
         deviceSync.$presentation.map(\.quota)
@@ -1646,6 +1662,15 @@ final class AppEnvironment: ObservableObject {
 
     func setPopoverVisible(_ isVisible: Bool) {
         isPopoverVisible = isVisible
+    }
+
+    private func updateQuotaSubjectPersistence(_ enabled: Bool) {
+        guard quotaSubjectPersistence.value != enabled else { return }
+        quotaSubjectPersistence.value = enabled
+        quotaService.quotaSubjectPersistenceChanged(
+            enabled: enabled,
+            accountIDs: accountStore.accounts.filter { ($0.accountId ?? "").isEmpty && $0.tool != .gemini }.map(\.id)
+        )
     }
 
     private func scheduleClaudeRoutineBudgetPatchIfNeeded(for quota: AccountQuota) {

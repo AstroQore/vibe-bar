@@ -7,6 +7,8 @@ public enum QuotaCacheStore {
         var plan: String?
         var queriedAt: Date
         var readingID: UUID?
+        var mixedSources: Bool?
+        var breaksSubjectContinuity: Bool?
         var chatGPTChat: ChatGPTChatSummary?
         var resetCredits: ResetCredits?
         var ollamaCredits: OllamaCreditUsage?
@@ -17,7 +19,7 @@ public enum QuotaCacheStore {
 
         private enum CodingKeys: String, CodingKey {
             case tool, buckets, plan, queriedAt, chatGPTChat, resetCredits, ollamaCredits, usageBreakdown
-            case subscriptionCredits, readingID
+            case subscriptionCredits, readingID, mixedSources, breaksSubjectContinuity
         }
 
         init(from decoder: Decoder) throws {
@@ -27,6 +29,8 @@ public enum QuotaCacheStore {
             plan = try c.decodeIfPresent(String.self, forKey: .plan)
             queriedAt = try c.decode(Date.self, forKey: .queriedAt)
             readingID = try? c.decodeIfPresent(UUID.self, forKey: .readingID)
+            mixedSources = try? c.decodeIfPresent(Bool.self, forKey: .mixedSources)
+            breaksSubjectContinuity = try? c.decodeIfPresent(Bool.self, forKey: .breaksSubjectContinuity)
             chatGPTChat = try c.decodeIfPresent(ChatGPTChatSummary.self, forKey: .chatGPTChat)
             resetCredits = try c.decodeIfPresent(ResetCredits.self, forKey: .resetCredits)
             ollamaCredits = try c.decodeIfPresent(OllamaCreditUsage.self, forKey: .ollamaCredits)
@@ -40,6 +44,8 @@ public enum QuotaCacheStore {
             self.plan = quota.plan
             self.queriedAt = quota.queriedAt
             self.readingID = quota.readingID
+            self.mixedSources = quota.emailCoversAllBuckets ? nil : true
+            self.breaksSubjectContinuity = quota.breaksSubjectContinuity ? true : nil
             self.chatGPTChat = quota.chatGPTChat
             self.resetCredits = quota.resetCredits
             self.ollamaCredits = quota.ollamaCredits
@@ -66,6 +72,8 @@ public enum QuotaCacheStore {
                 usageBreakdown: usageBreakdown
             )
             quota.readingID = readingID
+            quota.emailCoversAllBuckets = mixedSources != true
+            quota.breaksSubjectContinuity = breaksSubjectContinuity == true
             return quota
         }
 

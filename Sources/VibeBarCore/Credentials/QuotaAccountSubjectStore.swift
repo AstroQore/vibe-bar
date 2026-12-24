@@ -19,6 +19,7 @@ struct QuotaAccountReadingState: Codable, Equatable, Sendable {
     var subjectID: UUID?
     var boundReadingID: UUID?
     var latestReadingID: UUID?
+    var vaultUnavailableReadingID: UUID?
     var intervals: [ClosedRange<Date>] = []
     // Present only for the first subject, until the writer checks its old lanes.
     var migrationSample: Date?

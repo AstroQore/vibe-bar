@@ -278,8 +278,10 @@ from a quota reading belongs to that reading alone. It is recovered after
 restart only when the cache agrees with the bound reading ID in
 `quota_account_readings.json` and that file agrees with the subject ID in
 the credential vault. The vault holds the mailbox, version and subject ID.
-Enabled quota sync persists sampling state before recording new samples.
-A mixed-source reading does not establish a mailbox binding. A reading without a trusted mailbox or portable login identity
+A workspace member with quota sync enabled persists sampling state before
+recording new samples. A vault write failure closes the interval and keeps
+local sampling after the state write succeeds. Mixed-source readings use a
+device-local key unless the login already supplies a provider account ID. A reading without a trusted mailbox or portable login identity
 is device-local. Neither the input identity nor provider credentials are sent. Labels with email addresses,
 UUIDs or recognizable credentials are dropped. Provider extras and error
 strings stay local. Plaintext is capped at 400 KiB.
@@ -308,7 +310,8 @@ first and last observations and its closing refill must lie in one interval. A m
 reading closes the interval. Switching mailboxes discards the prior
 intervals and withdraws the old lane from this writer. On upgrade, the
 first binding can retain earlier evidence if an acknowledged local writer
-lane already used that provider and tag. The decision is recorded once.
+lane already used that provider and tag. A read recorded while quota sync
+was off breaks this continuity. A failed lookup leaves the decision pending.
 
 | Field | Shape |
 | --- | --- |

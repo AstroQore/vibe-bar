@@ -1501,8 +1501,23 @@ final class DeviceSyncIntegrationTests: XCTestCase {
             let restarted = DeviceSyncQuotaService(engine: writer)
             let known = await restarted.hasPublishedForecastLane(tool: identity.tool, email: "user@example.com")
             let other = await restarted.hasPublishedForecastLane(tool: identity.tool, email: "other@example.com")
-            XCTAssertTrue(known)
-            XCTAssertFalse(other)
+            XCTAssertEqual(known, true)
+            XCTAssertEqual(other, false)
+        }
+    }
+
+    func testQuotaSubjectPersistenceRequiresVerifiedWorkspaceMembership() async throws {
+        let root = try temporaryRoot()
+        let unconfigured = engine(root, "unconfigured", vault: DeviceSyncTestVault())
+        let initial = await unconfigured.hasQuotaWorkspaceMembership
+        XCTAssertFalse(initial)
+        let unknown = await DeviceSyncQuotaService(engine: unconfigured)
+            .hasPublishedForecastLane(tool: .antigravity, email: "user@example.com")
+        XCTAssertNil(unknown)
+
+        try await withQuotaPeers { writer, _, _ in
+            let member = await writer.hasQuotaWorkspaceMembership
+            XCTAssertTrue(member)
         }
     }
 

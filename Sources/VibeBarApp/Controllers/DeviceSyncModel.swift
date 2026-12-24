@@ -242,6 +242,10 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
 
     var isRunning: Bool { startup != nil || refreshLoop != nil || operationTask != nil }
 
+    func hasQuotaWorkspaceMembership() async -> Bool {
+        await engine?.hasQuotaWorkspaceMembership == true
+    }
+
     func startWhenConfigured() {
         guard let engine, !privacyMode, !stopped, startup == nil, refreshLoop == nil else { return }
         startup = Task { [weak self] in

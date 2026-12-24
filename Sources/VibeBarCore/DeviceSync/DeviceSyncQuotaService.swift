@@ -177,10 +177,10 @@ public actor DeviceSyncQuotaService {
         if let saved = try await engine.store.metadata(Self.legacyForecastTagsKey)?.items {
             return Set(saved.compactMap(\.text))
         }
-        guard let context = await engine.context else { return [] }
+        guard let context = await engine.context else { throw SyncProtocolError("quota_context_unavailable") }
         let rows = try await engine.store.writerRecords(collection: SyncQuotaForecast.collection, owner: context.device)
-        let tags = Set(rows.compactMap { row -> String? in
-            guard let payload = try? context.identity.decrypt(row),
+        let tags = Set(try rows.compactMap { row -> String? in
+            guard let payload = try context.identity.decrypt(row),
                   let tool = payload["provider"]?.text, let tag = payload["account"]?.text else { return nil }
             return tool + "/" + tag
         })
@@ -188,9 +188,9 @@ public actor DeviceSyncQuotaService {
         return tags
     }
 
-    public func hasPublishedForecastLane(tool: ToolType, email: String) async -> Bool {
+    public func hasPublishedForecastLane(tool: ToolType, email: String) async -> Bool? {
         guard let scalar = await engine.collectionKey(SyncQuota.collection),
-              let tags = try? await legacyForecastTags() else { return false }
+              let tags = try? await legacyForecastTags() else { return nil }
         let hash = SyncQuota.accountHash(tool: tool, fields: [.text("email"), .text(email)], scalar: scalar)
         return tags.contains(tool.rawValue + "/" + hash)
     }
