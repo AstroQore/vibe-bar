@@ -407,7 +407,8 @@ public final class SettingsStore: ObservableObject {
     /// Patch only the retired switches and their defaults version, preserving
     /// any keys a second settings writer owns inside the same object.
     private nonisolated static func chatRetirementPatch(in document: SettingsDocument.Object) -> SettingsDocument.Object? {
-        let existing = document[chatRetirementKey] as? SettingsDocument.Object ?? [:]
+        let value = document[chatRetirementKey]
+        guard let existing = (value ?? SettingsDocument.Object()) as? SettingsDocument.Object else { return nil }
         var retired = existing
         retired["enabled"] = false
         retired["trackProModels"] = false

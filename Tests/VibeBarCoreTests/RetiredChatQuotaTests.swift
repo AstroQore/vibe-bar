@@ -39,6 +39,22 @@ final class RetiredChatQuotaTests: XCTestCase {
         XCTAssertEqual(slide.activeOrderedQuotaFieldIDs, [hourly])
     }
 
+    func testNewStudioQuotaSlotUsesFirstActiveFieldInSlideOrder() {
+        let retired = "chatgptChat.image_gen"
+        let weekly = "codex.weekly"
+        let hourly = "codex.five_hour"
+        let fallback = "claude.weekly"
+        var slide = EInkSlide(kind: .preset(.quotaLedger), quotaFieldIDs: [hourly, weekly, retired])
+        slide.options.slotOrder = [retired, weekly, hourly]
+
+        XCTAssertEqual(EInkStudioModules.defaultQuotaSlotFieldID(for: slide, fallback: fallback), weekly)
+        XCTAssertEqual(slide.orderedQuotaFieldIDs, [retired, weekly, hourly])
+
+        slide.quotaFieldIDs = [retired]
+        XCTAssertEqual(EInkStudioModules.defaultQuotaSlotFieldID(for: slide, fallback: fallback), fallback)
+        XCTAssertNil(EInkStudioModules.defaultQuotaSlotFieldID(for: slide, fallback: nil))
+    }
+
     func testMalformedQuotaBucketDoesNotTriggerLegacyCacheMigration() throws {
         let home = try makeTemporaryVibeBarHome()
         let base = VibeBarLocalStore.baseDirectory(homeDirectory: home.path)

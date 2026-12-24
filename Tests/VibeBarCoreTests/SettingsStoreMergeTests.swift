@@ -71,6 +71,24 @@ final class SettingsStoreMergeTests: XCTestCase {
         }
     }
 
+    func testRetirementPreservesNonObjectChatSettingsAtLaunchAndOnSave() throws {
+        let values = [#"["future",{"enabled":true}]"#, #""future""#, "null", "true", "7"]
+        for (value, externalValue) in zip(values, values.reversed()) {
+            try writeFile(#"{"chatGPTChat":\#(value),"refreshIntervalSeconds":600}"#)
+            let expected = try fileObject()
+            let store = try makeStore()
+            XCTAssertTrue(SettingsDocument.equal(try fileObject()["chatGPTChat"], expected["chatGPTChat"]), value)
+
+            try writeFile(#"{"chatGPTChat":\#(externalValue),"refreshIntervalSeconds":600}"#)
+            let external = try fileObject()
+            store.settings.refreshIntervalSeconds = 900
+            store.flush()
+            let saved = try fileObject()
+            XCTAssertEqual(saved["refreshIntervalSeconds"] as? Int, 900)
+            XCTAssertTrue(SettingsDocument.equal(saved["chatGPTChat"], external["chatGPTChat"]), externalValue)
+        }
+    }
+
     func testAKeyThisBuildCannotDecodeSurvivesASave() throws {
         try writeFile(#"{"displayMode":"remaining","refreshIntervalSeconds":600,"futureSetting":{"a":1}}"#)
 

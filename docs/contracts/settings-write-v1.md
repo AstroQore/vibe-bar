@@ -76,11 +76,13 @@ nobody has needed against surprises everyone would meet.
 
 ### Retired quota settings
 
-The macOS writer patches `chatGPTChat.enabled` and `chatGPTChat.trackProModels`
-to `false` under the same lock and keeps `defaultsVersion` at least `1`. Older
-macOS builds read both flags as enabled when they are missing or the version
-is below `1`. Other values under `chatGPTChat` survive the patch. Desktop can
-continue to pass the entire object through as an unowned top-level key.
+Under the same lock, the macOS writer creates a retirement object when
+`chatGPTChat` is absent, or patches the existing object while preserving its
+other keys. It sets `enabled` and `trackProModels` to `false` and keeps
+`defaultsVersion` at least `1`. Older macOS builds read both flags as enabled
+when they are missing or the version is below `1`. An existing non-object
+value passes through unchanged and receives no retirement marker. Desktop
+can continue to pass through `chatGPTChat` as an unowned top-level key.
 
 ### Format
 
