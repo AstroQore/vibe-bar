@@ -8,7 +8,8 @@ import XCTest
 final class DeviceSyncRoleTests: XCTestCase {
     private let collections: Set<String> = [
         SyncCollection.device, SyncCollection.usage, SyncCollection.quota, SyncCollection.quotaForecast,
-        SyncCollection.session, SyncCollection.transcript, SyncCollection.request, SyncCollection.library
+        SyncCollection.session, SyncCollection.transcript, SyncCollection.request, SyncCollection.library,
+        SyncCollection.usageSummary
     ]
 
     private func entry(_ kind: String, _ grants: [String: SyncGrant]) throws -> SyncRoster.Device {
@@ -48,6 +49,8 @@ final class DeviceSyncRoleTests: XCTestCase {
         XCTAssertTrue(device.isViewer)
         XCTAssertFalse(device.isWriter)
         XCTAssertEqual(device.role, .viewer)
+        XCTAssertTrue(device.reads(SyncCollection.usageSummary))
+        XCTAssertFalse(device.writes(SyncCollection.usageSummary))
     }
 
     func testOtherSourceGrantsArePlainSources() throws {

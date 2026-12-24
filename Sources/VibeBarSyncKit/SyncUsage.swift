@@ -123,6 +123,9 @@ public enum SyncUsage {
     public static func validatePayload(_ object: SyncJSON) throws -> SyncJSON? {
         try object.shape(["kind"], open: true)
         let kind = try object["kind"]!.nonempty()
+        if SyncUsageSummary.legacyKinds.contains(kind) {
+            return SyncUsageSummary.validate(object, collection: SyncCollection.usage)
+        }
         if kind == SyncTokenAuthority.kind || kind == SyncTokenAuthority.coverageKind {
             return SyncTokenAuthority.validate(object)
         }
