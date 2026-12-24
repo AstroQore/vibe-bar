@@ -1273,7 +1273,12 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 valid = try await store.validatePersistedClaim(evidence)
             } else if legacyUsageEnabled, let witness = work["retry_evidence"]?.text,
                       work["operation_kind"]?.text.flatMap(SyncStore.UsageOperationKind.init(rawValue:)) != nil {
-                valid = try await store.summaryRetryWitness(workspace: head.scope.workspace, owner: head.scope.owner) == witness
+                let unchanged = try await store.summaryRetryWitness(workspace: head.scope.workspace, owner: head.scope.owner) == witness
+                if unchanged, let projection = work["projection"] {
+                    valid = try await store.validatePersistedUsageProjection(projection)
+                } else {
+                    valid = unchanged
+                }
             } else {
                 valid = false
             }
