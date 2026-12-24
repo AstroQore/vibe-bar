@@ -34,12 +34,16 @@ loss or an app restart. Rejected responses, including HTTP 429 and 5xx, discard 
 progress while retaining the verified roster chain, so a relay restart late
 in a long download can cause it to start again from the beginning.
 A detected roster fork requires leaving the local workspace before pairing
-again. The device verifies the admission and current
-rosters before installing membership, then drains the feed to make the
-authorized history visible. If the roster adds a read grant during the
-download, the device revisits earlier pages for history it could not yet
-read. If a device is revoked after a drain has already made records visible,
-those records remain readable until that device clears its local workspace.
+again. The device verifies the admission and current rosters before
+installing membership. Normally it reads history once. If the first
+member drain rejects the feed or detects an incomplete readable stream,
+it can replay from the beginning at most once while keeping verified and
+visible data. Later drains follow ordinary member sync. A stream omitted
+entirely without an error, a known checkpoint, or an advertised head cannot
+be detected, just as in an ordinary catch-up. If the roster adds a read grant,
+the device revisits earlier pages for history it could not yet read.
+If revocation arrives after records become visible, those records remain
+readable until that device clears its local workspace.
 
 ## What happens
 

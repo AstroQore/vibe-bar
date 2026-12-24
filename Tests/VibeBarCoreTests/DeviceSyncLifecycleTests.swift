@@ -69,6 +69,10 @@ private actor InMemoryDeviceSyncRelay {
     private var failingCursor: Int?
     private var httpErrorCursor: Int?
     private var waitingCursor: Int?
+    private var joinPasses = 0
+    private var quotaWithheldPasses = 0
+    private var withholdQuotaHeads = false
+    private var firstWithheldQuotaPosition = 0
     private var acceptStatus = 200
     private var joinNextOverrides: [Int: Int] = [:]
     private var beforeJoinPage: [Int: @Sendable () -> Void] = [:]
@@ -95,6 +99,20 @@ private actor InMemoryDeviceSyncRelay {
     func overrideJoinPage(at cursor: Int, next: Int, drained: Bool) {
         joinPageOverrides[cursor] = .object(["changes": .array([]), "drained": .bool(drained),
                                             "next_after": .string(String(next))])
+    }
+
+    func withholdQuotaRecords(forPasses passes: Int, includingHeads: Bool = false, startingAt position: Int = 0) {
+        quotaWithheldPasses = passes
+        withholdQuotaHeads = includingHeads
+        firstWithheldQuotaPosition = position
+    }
+
+    func poisonJoiningKeyPacket() throws {
+        let index = try XCTUnwrap(feed.firstIndex {
+            $0["type"]?.text == "key_packet" && $0["object"]?["recipient"]?.text == admittedDevice
+        })
+        let packet = try XCTUnwrap(feed[index]["object"])
+        overrideJoinObject(at: index, kind: .keyPacket, object: packet.setting("generation", .int(99)))
     }
 
     func clearJoinPageOverrides() {
@@ -169,6 +187,7 @@ private actor InMemoryDeviceSyncRelay {
         let device = joining ? admittedDevice : latestRoster?.devices.values.first { $0.kind == .full && $0.id != admittedDevice }?.id
         if joining {
             joinCursors.append(start)
+            if start == 0 { joinPasses += 1 }
             beforeJoinPage.removeValue(forKey: start)?()
             if waitingCursor == start {
                 waitingCursor = nil
@@ -199,6 +218,11 @@ private actor InMemoryDeviceSyncRelay {
             }
             if joining {
                 guard isVisibleToJoiner(change) else { continue }
+                if joinPasses <= quotaWithheldPasses, index >= firstWithheldQuotaPosition,
+                   change["object"]?["collection"]?.text == "quota" {
+                    let kind = change["type"]?.text
+                    if kind == "record" || (withholdQuotaHeads && kind == "head") { continue }
+                }
             } else if change["type"]?.text == "key_packet" {
                 guard change["object"]?["recipient"]?.text == device else { continue }
             }
@@ -1434,5 +1458,166 @@ extension DeviceSyncLifecycleTests {
         XCTAssertEqual(DeviceSyncStage(presentation, privacyMode: false), .joining)
         XCTAssertFalse(presentation.isMember)
         XCTAssertEqual(presentation.error, .invalidInput)
+    }
+}
+
+extension DeviceSyncLifecycleTests {
+    private func assertOneJoinReplay(_ fixture: JoinFixture,
+                                     file: StaticString = #filePath, line: UInt = #line) async {
+        let cursors = await fixture.relay.joinCursors
+        let starts = cursors.indices.filter { cursors[$0] == 0 }
+        XCTAssertEqual(starts.count, 2, file: file, line: line)
+        if let replay = starts.dropFirst().first {
+            let end = await fixture.relay.endCursor
+            XCTAssertEqual(Array(cursors[replay...]), Array(0..<end), file: file, line: line)
+        }
+    }
+
+    func testJoinReplayDiscardsKeyPacketForUnknownGeneration() async throws {
+        let fixture = try await approvedJoin()
+        try await fixture.relay.poisonJoiningKeyPacket()
+        await assertJoinError(fixture.joiner, "keys_unavailable")
+        let cursor = try await fixture.joiner.store.cursor()
+        XCTAssertEqual(cursor, "0")
+        let replayed = try await fixture.joiner.store.metadata("join_drain_replayed")
+        XCTAssertEqual(replayed, .bool(true))
+
+        await fixture.relay.clearJoinPageOverrides()
+        fixture.time.advance(.seconds(301))
+        try await fixture.joiner.completeJoin()
+        try await assertVisible(fixture, on: fixture.joiner)
+        await assertOneJoinReplay(fixture)
+        let marker = try await fixture.joiner.store.metadata("join_drain_replayed")
+        XCTAssertNil(marker)
+    }
+
+    func testIncompleteReadableJoinStreamReplaysOnceAndRecovers() async throws {
+        let fixture = try await approvedJoin()
+        await fixture.relay.withholdQuotaRecords(forPasses: 1, includingHeads: true)
+        try await fixture.joiner.completeJoin()
+        try await assertVisible(fixture, on: fixture.joiner)
+        await assertOneJoinReplay(fixture)
+    }
+
+    func testJoinReplaysWhenHeartbeatAdvertisesAnOmittedHead() async throws {
+        let fixture = try await approvedJoin()
+        let start = await fixture.relay.endCursor
+        // Keep the admitted quota checkpoint in the feed. Only the visible
+        // heartbeat will say that a newer, entirely omitted update exists.
+        try await fixture.owner.submit(collection: "quota", changes: [
+            .init(identifier: "synthetic", payload: .object([
+                "schema": .int(1), "kind": .string("quota_snapshot"), "revision": .int(2)
+            ]))
+        ])
+        try await fixture.owner.sendHeartbeat(heartbeat(at: fixture.time.wall + 1, sleep: false))
+        await fixture.relay.withholdQuotaRecords(forPasses: 1, includingHeads: true, startingAt: start)
+        try await fixture.joiner.completeJoin()
+        await assertOneJoinReplay(fixture)
+        let visible = try await fixture.joiner.visibleRecords(owner: fixture.ownerID, collection: "quota")
+        XCTAssertEqual(visible.first?["revision"], .int(2))
+    }
+
+    func testJoinReplayBudgetSurvivesRestartAndAnotherBadPacketDoesNotClear() async throws {
+        let fixture = try await approvedJoin()
+        try await fixture.relay.poisonJoiningKeyPacket()
+        await assertJoinError(fixture.joiner, "keys_unavailable")
+
+        await fixture.joiner.stop()
+        fixture.time.advance(.seconds(301))
+        let restarted = engine(fixture.joinerHome, vault: fixture.vault, relay: fixture.relay, time: fixture.time)
+        await assertJoinError(restarted, "keys_unavailable")
+        let cursor = try await restarted.store.cursor()
+        let packets = try await restarted.store.packets(recipient: fixture.joinerID)
+        XCTAssertNotEqual(cursor, "0")
+        XCTAssertTrue(packets.contains { $0.index.generation == 99 })
+        let cursors = await fixture.relay.joinCursors
+        XCTAssertEqual(cursors.filter { $0 == 0 }.count, 2)
+
+        _ = try await restarted.leave()
+        let marker = try await restarted.store.metadata("join_drain_replayed")
+        XCTAssertNil(marker)
+    }
+
+    private struct ReplaySnapshot: Equatable {
+        let verified: [String: [String: SyncCheckpoint]]
+        let visibleQuotaHeads: [String: Data]
+        let rosters: [Data]
+        let arrival: [Int64]
+        let floors: SyncJSON?
+        let configuration: SyncJSON?
+    }
+
+    private static func replaySnapshot(_ store: isolated SyncStore) throws -> ReplaySnapshot {
+        let db = try store.db()
+        return ReplaySnapshot(
+            verified: try store.checkpoints(),
+            visibleQuotaHeads: try store.visibleHeads(collection: "quota"),
+            rosters: try db.all("SELECT body FROM rosters ORDER BY version").compactMap { $0.first?.bytes },
+            arrival: try db.all("SELECT received FROM sync_range_times ORDER BY collection").compactMap { $0.first?.int },
+            floors: try store.metadata("floors"),
+            configuration: try store.metadata("configuration"))
+    }
+
+    private static func checkReplayStorage(_ store: isolated SyncStore, afterReplay: Bool) throws {
+        let db = try store.db()
+        for table in ["records", "buckets"] {
+            let count = try db.all("SELECT count(*) FROM \(table) WHERE phase = 0").first?.first?.int
+            if afterReplay { XCTAssertEqual(count, 0, table) }
+            else { XCTAssertGreaterThan(count ?? 0, 0, table) }
+        }
+    }
+
+    func testJoinReplayPreservesVerifiedAndVisibleDataAndClearsStagedDigests() async throws {
+        let fixture = try await approvedJoin()
+        let joiner = fixture.joiner
+        try await joiner.completeJoin()
+        try await assertVisible(fixture, on: joiner)
+        await assertSinglePass(fixture)
+        let before = try await Self.replaySnapshot(joiner.store)
+        let visible = try await joiner.visibleRecords(owner: fixture.ownerID, collection: "quota")
+        let account = try XCTUnwrap(before.configuration?["account"]?.text)
+        let keys = try await joiner.vault.read(account).keys
+        XCTAssertFalse(keys.isEmpty)
+        XCTAssertFalse(before.arrival.isEmpty)
+        try await Self.checkReplayStorage(joiner.store, afterReplay: false)
+
+        // A successful data drain can precede the final presence refresh. Put
+        // the engine back at that boundary and reject its next feed cursor.
+        try await joiner.store.setMetadata(DeviceSyncEngine.joinDrainCollections, .array([]))
+        let end = await fixture.relay.endCursor
+        try await joiner.store.setMetadata("cursor", .string(String(end + 1)))
+        do {
+            try await joiner.completeJoin()
+            XCTFail("Expected Relay to reject the cursor")
+        } catch {
+            XCTAssertEqual(error as? SyncRelayError, .invalidRequest)
+        }
+
+        let after = try await Self.replaySnapshot(joiner.store)
+        let retained = try await joiner.visibleRecords(owner: fixture.ownerID, collection: "quota")
+        let retainedKeys = try await joiner.vault.read(account).keys
+        XCTAssertEqual(retained, visible)
+        XCTAssertEqual(retainedKeys, keys)
+        XCTAssertEqual(after, before)
+        try await Self.checkReplayStorage(joiner.store, afterReplay: true)
+        let packets = try await joiner.store.packets(recipient: fixture.joinerID)
+        XCTAssertTrue(packets.isEmpty)
+    }
+
+    func testJoinTransferLimitReplaysAtMostOnceAndKeepsVisibleRecords() async throws {
+        let fixture = try await approvedJoin()
+        // Like a read cap, withhold quota bodies while continuing to serve
+        // heads, key packets and the device collection on every pass.
+        await fixture.relay.withholdQuotaRecords(forPasses: .max)
+        try await fixture.joiner.completeJoin()
+        await assertOneJoinReplay(fixture)
+        let presence = try await fixture.joiner.visibleRecords(owner: fixture.ownerID, collection: "device")
+        let quota = try await fixture.joiner.visibleRecords(owner: fixture.ownerID, collection: "quota")
+        let states = try await fixture.joiner.store.streamStates()
+        let replayMarker = try await fixture.joiner.store.metadata("join_drain_replayed")
+        XCTAssertEqual(presence.count, 1)
+        XCTAssertTrue(quota.isEmpty)
+        XCTAssertEqual(states[fixture.ownerID]?["quota"], "incomplete")
+        XCTAssertNil(replayMarker)
     }
 }

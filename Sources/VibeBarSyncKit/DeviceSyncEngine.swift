@@ -699,9 +699,12 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             let page: SyncFeedPage
             do {
                 page = try await current.relay.changes(current.workspace, token: current.identity.token, after: cursor, wait: 0)
-            } catch SyncRelayError.invalidRequest {
-                try? await store.rewindPendingJoinDrain()
-                throw SyncRelayError.invalidRequest
+            } catch let error as SyncRelayError where error == .invalidRequest || error == .invalidResponse {
+                _ = try? await store.replayPendingJoinDrain()
+                throw error
+            } catch let error as SyncProtocolError where error.code != "roster_fork" {
+                _ = try? await store.replayPendingJoinDrain()
+                throw error
             }
             try Task.checkCancellation()
             guard revision == pollRevision, !sleeping else { continue }
@@ -717,18 +720,22 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         do {
             current.pin = try await store.apply(page, workspace: current.workspace, device: current.device,
                 pin: previous, floors: current.floors, receivedAt: timing.wallSeconds(), decode: { [identity = current.identity] in try identity.decrypt($0) })
-        } catch let error as SyncProtocolError where error.code == "roster_fork" {
-            stoppedWriting = true
-            publish(.conflict)
+        } catch let error as SyncProtocolError {
+            if error.code == "roster_fork" {
+                stoppedWriting = true
+                publish(.conflict)
+            } else {
+                _ = try? await store.replayPendingJoinDrain()
+            }
             throw error
         }
         context = current
         noteCollectionChanges(page.changedCollections)
         let latest = current.pin!.latest!
         if page.changes.contains(where: { $0.kind == .keyPacket || $0.kind == .roster }) {
-            try await importPackets(&current, latest: latest, rewindInvalidPacket: page.drained)
+            try await importPackets(&current, latest: latest)
         } else if page.drained {
-            try await importPackets(&current, latest: latest, onlyIfMissing: true, rewindInvalidPacket: true)
+            try await importPackets(&current, latest: latest, onlyIfMissing: true)
         }
         let cursor = try await store.cursor()
         let drained = page.drained && !(cursor == "0" && page.next != "0")
@@ -737,12 +744,12 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 if !(try await refreshStates(current, revision: revision)) { publish(.revoked) }
                 endPolling()
                 if try await store.metadata(Self.joinDrainCollections) != nil {
-                    try await store.setMetadata(Self.joinDrainCollections, nil)
+                    try await store.finishPendingJoinDrain()
                 }
             } else {
                 do { try verifyAvailableKeys(current, latest: latest) }
                 catch {
-                    try? await store.rewindPendingJoinDrain()
+                    _ = try? await store.replayPendingJoinDrain()
                     throw error
                 }
                 let empty = try SyncFeedPage(.object(["changes": .array([]), "next_after": .string(cursor), "drained": .bool(true)]))
@@ -763,9 +770,13 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                     // after a crash before this write, a new engine may deliver once.
                     try await store.setMetadata(Self.joinDrainCollections, .array([]))
                 }
+                if joinChanges != nil, let reader = latest.devices[current.device],
+                   try await store.replayPendingJoinDrain(incompleteFor: reader) {
+                    return false
+                }
                 let refreshed = try await refreshStates(current, revision: revision)
                 if refreshed, joinChanges != nil {
-                    try await store.setMetadata(Self.joinDrainCollections, nil)
+                    try await store.finishPendingJoinDrain()
                     notifiedJoinAccount = nil
                 }
                 return refreshed
@@ -786,8 +797,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         pendingCollectionChanges.removeAll(keepingCapacity: true)
     }
 
-    private func importPackets(_ current: inout Context, latest: SyncRoster, onlyIfMissing: Bool = false,
-                               rewindInvalidPacket: Bool) async throws {
+    private func importPackets(_ current: inout Context, latest: SyncRoster, onlyIfMissing: Bool = false) async throws {
         if onlyIfMissing, (try? verifyAvailableKeys(current, latest: latest)) != nil { return }
         let before = current.identity.keys
         for packet in try await store.packets(recipient: current.device) {
@@ -797,7 +807,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                   current.identity.keys[key] == nil else { continue }
             do { current.identity.keys[key] = try packet.open(current.identity.agreement, roster: latest) }
             catch {
-                if rewindInvalidPacket { try? await store.rewindPendingJoinDrain() }
+                _ = try? await store.replayPendingJoinDrain()
                 throw SyncProtocolError("keys_unavailable")
             }
         }
