@@ -239,7 +239,7 @@ final class QuotaAmountTextTests: XCTestCase {
     func testDuetDollarsAreNotShownUnderAnotherDevicesPercentage() throws {
         let weekly = SubscriptionCredits.Promotion(kind: .duetWeekly, limitUSD: 100, remainingUSD: 50,
                                                    resetsAt: now.addingTimeInterval(86_400), expiresAt: nil)
-        let credits = SubscriptionCredits.claude(prepaidUSD: nil, promotions: [weekly])
+        let credits = SubscriptionCredits.claude(prepaid: .unread(.notRequested), promotions: [weekly])
         let row = try XCTUnwrap(weekly.bucket)
         let mine = AccountQuota(accountId: "a", tool: .claude, buckets: [row], queriedAt: now)
         func synced(_ id: String, percent: Double? = 50, remote: Bool = true) -> DeviceSyncQuotaSnapshot {

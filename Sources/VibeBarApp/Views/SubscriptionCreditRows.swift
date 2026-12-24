@@ -33,7 +33,7 @@ struct SubscriptionCreditRows: View {
             switch (quota.tool, extras.subscriptionCredits) {
             case (.codex, .codex(let balance)):
                 CreditAmountRow(label: L10n.Quota.Misc.creditBalance,
-                                value: balance.formatted(.number.precision(.fractionLength(0...2)).locale(AppLocale.current)),
+                                value: credits(balance),
                                 density: density)
             case (.claude, .claude(let prepaid, let promotions)):
                 if let cloud = promotions.first(where: { $0.kind == .cloud && $0.isCurrent(at: now) }) {
@@ -45,8 +45,27 @@ struct SubscriptionCreditRows: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                if let prepaid {
-                    CreditAmountRow(label: L10n.Quota.Misc.creditBalance, value: usd(prepaid), density: density)
+                switch prepaid {
+                case .available(let balance):
+                    prepaidRow(balance)
+                case .empty:
+                    prepaidRow(0)
+                case .unread(let reason, let last?):
+                    prepaidRow(last.usd)
+                    Text(L10n.Quota.Freshness.staleUpdatedAgo(
+                        age: QuotaFreshnessLabel.compactAge(max(0, now.timeIntervalSince(last.readAt)))))
+                        .font(.system(size: density.resetCountdownFontSize))
+                        .foregroundStyle(.secondary)
+                    if let failure = reason.failureText { failureLine(failure) }
+                case .unread(let reason, nil):
+                    if let failure = reason.failureText {
+                        HStack(alignment: .firstTextBaseline) {
+                            Text(L10n.Quota.Misc.creditBalance)
+                                .font(.system(size: density.bucketTitleFontSize - 1))
+                            Spacer(minLength: 8)
+                            failureLine(failure).multilineTextAlignment(.trailing)
+                        }
+                    }
                 }
             default:
                 EmptyView()
@@ -56,6 +75,22 @@ struct SubscriptionCreditRows: View {
                 CreditAmountRow(label: L10n.Quota.Misc.monthlyCreditsUsed, value: usd(spend) + cap, density: density)
             }
         }
+    }
+}
+
+private extension SubscriptionCreditRows {
+    /// An empty wallet has no currency, so its 0 is drawn plain.
+    func prepaidRow(_ balance: Double) -> some View {
+        CreditAmountRow(label: L10n.Quota.Misc.creditBalance,
+                        value: balance > 0 ? usd(balance) : credits(0), density: density)
+    }
+
+    /// The usage windows did refresh, so the failure stays beside the one
+    /// figure it concerns, in the wording of the card's own error line.
+    func failureLine(_ reason: String) -> some View {
+        Text(L10n.Quota.Update.failed(reason: reason))
+            .font(.system(size: density.subtitleFontSize))
+            .foregroundStyle(.orange)
     }
 }
 
@@ -108,6 +143,10 @@ struct QuotaCreditCaption: View {
             .foregroundStyle(.secondary)
         }
     }
+}
+
+private func credits(_ value: Double) -> String {
+    value.formatted(.number.precision(.fractionLength(0...2)).locale(AppLocale.current))
 }
 
 private func usd(_ value: Double) -> String {

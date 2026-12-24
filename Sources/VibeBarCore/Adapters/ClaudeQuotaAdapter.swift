@@ -192,7 +192,7 @@ public struct ClaudeQuotaAdapter: QuotaAdapter {
         // Use the same session and the organization that actually returned usage,
         // including after a stale organization ID was replaced.
         let resolvedID = organizationID
-        async let prepaid = prepaidBalanceUSD(organizationID: resolvedID, cookieHeader: cookieHeader)
+        async let prepaid = prepaidCredits(organizationID: resolvedID, cookieHeader: cookieHeader)
         let webAccount = await webAccountInfo(organizationID: resolvedID, cookieHeader: cookieHeader)
         // Web path already has the cookie header in hand — pass it directly to
         // the routines fetcher to avoid a redundant keychain read.
@@ -203,7 +203,7 @@ public struct ClaudeQuotaAdapter: QuotaAdapter {
         if let routines {
             replaceRoutinesBucket(in: &buckets, with: routinesBucket(from: routines))
         }
-        let extras = await ClaudeResponseParser.parseExtraUsage(data: data, prepaidUSD: prepaid)
+        let extras = await ClaudeResponseParser.parseExtraUsage(data: data, prepaid: prepaid)
 
         return AccountQuota(
             accountId: account.id,
@@ -219,19 +219,32 @@ public struct ClaudeQuotaAdapter: QuotaAdapter {
     }
 
     /// Optional wallet lookup. A missing wallet, access error or timeout must
-    /// never cause a login retry or discard the ordinary usage windows.
-    private func prepaidBalanceUSD(organizationID: String, cookieHeader: String) async -> Double? {
+    /// never cause a login retry or discard the ordinary usage windows; the
+    /// state says why there is no balance.
+    private func prepaidCredits(organizationID: String, cookieHeader: String) async -> PrepaidCredits {
         guard let url = URL(string: "https://claude.ai/api/organizations/\(organizationID)/prepaid/credits")
-        else { return nil }
+        else { return .unread(.notRequested) }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)
         configureClaudeWebHeaders(&request, cookieHeader: cookieHeader)
-        let result = await AsyncTimeout.run(seconds: 4) { [session, request] () -> Double? in
-            guard let (data, response) = try? await HTTPResponseLimit.boundedData(from: session, for: request),
-                  (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-            return ClaudeResponseParser.prepaidBalanceUSD(data: data)
+        return await Self.prepaidCredits(for: request, session: session)
+    }
+
+    static func prepaidCredits(for request: URLRequest, session: URLSession,
+                               timeout: Double = 4) async -> PrepaidCredits {
+        let result = await AsyncTimeout.run(seconds: timeout) { () -> PrepaidCredits in
+            do {
+                let (data, response) = try await HTTPResponseLimit.boundedData(from: session, for: request)
+                guard let http = response as? HTTPURLResponse else { return .unread(.unrecognized) }
+                guard http.statusCode == 200 else { return .unread(.http(http.statusCode)) }
+                return ClaudeResponseParser.prepaidCredits(data: data)
+            } catch is HTTPResponseLimit.BoundedError {
+                return .unread(.unrecognized)
+            } catch {
+                return .unread((error as? URLError)?.code == .timedOut ? .timedOut : .network)
+            }
         }
-        guard case .completed(let balance) = result else { return nil }
-        return balance
+        guard case .completed(let credits) = result else { return .unread(.timedOut) }
+        return credits
     }
 
     private func fetchWebUsage(organizationID: String, cookieHeader: String) async throws -> (Data, URLResponse) {

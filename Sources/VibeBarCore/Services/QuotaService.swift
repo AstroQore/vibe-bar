@@ -280,6 +280,15 @@ public final class QuotaService: ObservableObject {
                let known = lastSuccessByAccount[account.id]?.resetCredits {
                 quota.resetCredits = known.carriedForward(now: Date())
             }
+            // The prepaid wallet is web-only too, and its own request can
+            // fail while the usage windows refresh. Keep the last balance
+            // under its own time, beside this refresh's reason.
+            if quota.tool == .claude {
+                quota.providerExtras = ProviderExtras.keepingPrepaidReading(
+                    quota.providerExtras,
+                    previous: lastSuccessByAccount[account.id]?.providerExtras
+                )
+            }
             // Claude leaves a window that has not started out of the payload;
             // keep one this account was seen with, as not started, instead of
             // letting it vanish from the card (`QuotaWindowStart`).
