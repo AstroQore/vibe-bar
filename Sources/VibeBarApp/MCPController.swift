@@ -209,7 +209,7 @@ final class MCPController: ObservableObject, MCPDataSource {
             )
         }
         return accounts + selection.remoteOnly.compactMap { remote in
-            guard tools?.contains(remote.tool) ?? true else { return nil }
+            guard !RetiredQuotaProviders.contains(remote.tool), tools?.contains(remote.tool) ?? true else { return nil }
             return MCPQuotaAccountDTO(synced: remote)
         }
     }

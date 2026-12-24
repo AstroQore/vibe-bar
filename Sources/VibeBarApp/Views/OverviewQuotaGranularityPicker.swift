@@ -60,8 +60,8 @@ struct OverviewQuotaPartitionCard: View {
                 Spacer()
                 // The pool card's figure comes from Cursor's account, so its
                 // refresh pumps both and its busy state watches both.
-                let refreshTools = partition.tool.isChatGPTQuotaSource
-                    ? ToolType.chatGPTQuotaSources(includeChat: settingsStore.settings.chatGPTChat.enabled)
+                let refreshTools: [ToolType] = partition.tool.isChatGPTQuotaSource
+                    ? [.codex]
                     : partition.isSharedPool ? ToolType.grokFamily : [partition.tool]
                 let refreshing = refreshTools.contains { tool in
                     environment.account(for: tool).map { quotaService.inFlightAccountIds.contains($0.id) } ?? false

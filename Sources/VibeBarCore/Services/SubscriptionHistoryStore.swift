@@ -266,11 +266,10 @@ public actor SubscriptionHistoryStore {
         let needsPromotedBackfill = (storage.promotedProviderBackfillVersion ?? 0)
             < Self.currentPromotedProviderBackfillVersion
         let needsClassification = storage.samples.contains {
-            $0.isCompleted && $0.resetKind == nil
+            $0.isCompleted && $0.resetKind == nil && !RetiredQuotaProviders.contains($0.tool)
         }
-        let needsUntouchedCleanup = storage.samples.contains(where: Self.isUntouchedFeatureCycle)
         guard needsLegacyImport || needsResetSignalRepair
-                || needsPromotedBackfill || needsClassification || needsUntouchedCleanup
+                || needsPromotedBackfill || needsClassification
         else { return }
 
         if needsLegacyImport {
@@ -327,13 +326,6 @@ public actor SubscriptionHistoryStore {
         // re-run a migration that had already finished — and a pass that knows
         // from its own data whether there is anything to do needs no version
         // at all.
-        //
-        // The same goes for Chat feature cycles nothing was ever spent in.
-        // Older builds read an untouched allowance's sliding "now + window"
-        // as a deadline, and every poll gap long enough looked like an early
-        // reset. Such a cycle recorded nothing; current builds never open one,
-        // since an untouched allowance's read is rolling.
-        storage.samples.removeAll(where: Self.isUntouchedFeatureCycle)
         classifyStoredResets(points, in: &storage)
         pruneInPlace(&storage, retentionDays: retentionDays, now: Date())
         save(storage)
@@ -458,7 +450,7 @@ public actor SubscriptionHistoryStore {
         }
         for index in order {
             let sample = storage.samples[index]
-            guard sample.isCompleted else { continue }
+            guard sample.isCompleted, !RetiredQuotaProviders.contains(sample.tool) else { continue }
             let key = SubscriptionHistoryKey(
                 accountId: sample.accountId, bucketId: sample.bucketId
             )

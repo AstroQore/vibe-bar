@@ -64,6 +64,11 @@ public enum EInkStudioModules {
 
     // MARK: - Dropping a module
 
+    /// Prefer the first active field in slide order, then the first account option.
+    package static func defaultQuotaSlotFieldID(for slide: EInkSlide, fallback: String?) -> String? {
+        slide.activeOrderedQuotaFieldIDs.first ?? fallback
+    }
+
     /// The elements one module drops, already grouped and bound.
     ///
     /// `fieldID` is the bucket a quota slot binds to; `period` the window a
