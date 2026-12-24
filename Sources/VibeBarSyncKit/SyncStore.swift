@@ -22,6 +22,7 @@ public actor SyncStore {
     private let directory: URL
     package var databaseURL: URL { directory.appendingPathComponent("sync.sqlite3") }
     private var database: SyncDatabase?
+    private var lastUsageSummaryDrain: (roster: String, cursor: String)?
     private var lock: SyncIdentityLock?
     private static let version: Int32 = 1
 
@@ -32,13 +33,16 @@ public actor SyncStore {
         package let leave: String
         /// Collection name to the index table whose row for an owner is
         /// dropped when records an older build could not read are decoded.
+        package let claimReplay: @Sendable (isolated SyncStore, SyncJSON) throws -> Bool
         package let rereadIndexes: [String: String]
 
         public init(prepare: @escaping @Sendable (SyncDatabase) throws -> Void = { _ in }, leave: String = "",
-                    rereadIndexes: [String: String] = [:]) {
+                    rereadIndexes: [String: String] = [:],
+                    claimReplay: @escaping @Sendable (isolated SyncStore, SyncJSON) throws -> Bool = { _, _ in false }) {
             self.prepare = prepare
             self.leave = leave
             self.rereadIndexes = rereadIndexes
+            self.claimReplay = claimReplay
         }
     }
 
@@ -153,6 +157,7 @@ public actor SyncStore {
         closeUsageReadConnections()
         database = nil
         lock = nil
+        lastUsageSummaryDrain = nil
     }
 
     package func db() throws -> SyncDatabase {
@@ -814,16 +819,26 @@ public actor SyncStore {
         return true
     }
 
-    package struct UsageSummaryReadMark: Equatable, Sendable {
+    package struct UsageSummaryReadMark: Equatable, Sendable, Codable {
         package let roster: Data?
         // An upgrade can fill payloads at the same signed head.
         let payloadReader: String?
         package let summary: [String: Data]
         package let usage: [String: Data]
         package let device: [String: Data]
+        package let summaryStates: [String: String]
+        package let usageStates: [String: String]
+        package let pendingUsageOwners: [String]
         package let visibleSummary: [String: Data]
         package let visibleUsage: [String: Data]
         package let visibleDevice: [String: Data]
+
+        package func matchesUsageControls(_ other: Self) -> Bool {
+            roster == other.roster && payloadReader == other.payloadReader &&
+                summary == other.summary && visibleSummary == other.visibleSummary &&
+                summaryStates == other.summaryStates &&
+                usage == other.usage && visibleUsage == other.visibleUsage && usageStates == other.usageStates && pendingUsageOwners == other.pendingUsageOwners
+        }
     }
 
     package func usageSummaryReadMark(includeDevice: Bool = false) throws -> UsageSummaryReadMark {
@@ -840,6 +855,11 @@ public actor SyncStore {
             roster: db.all("SELECT body FROM rosters ORDER BY version DESC LIMIT 1").first?.first?.bytes,
             payloadReader: Self.metadata(db, "payload_reader")?.text,
             summary: heads(SyncCollection.usageSummary), usage: heads(SyncCollection.usage), device: includeDevice ? heads("device") : [:],
+            summaryStates: streamStates().compactMapValues { $0[SyncCollection.usageSummary] },
+            usageStates: streamStates().compactMapValues { $0[SyncCollection.usage] },
+            pendingUsageOwners: db.all("""
+                SELECT owner FROM streams WHERE collection=? AND dirty=1 ORDER BY owner
+                """, [.text(SyncCollection.usage)]).compactMap { $0[0].text },
             visibleSummary: visibleHeads(collection: SyncCollection.usageSummary),
             visibleUsage: visibleHeads(collection: SyncCollection.usage), visibleDevice: includeDevice ? visibleHeads(collection: "device") : [:]
         )
@@ -888,6 +908,28 @@ public actor SyncStore {
     package func save(_ pending: Pending) throws {
         try db().run("INSERT OR REPLACE INTO outbox VALUES (?,?,?)",
                      [.text(pending.collection), .bytes(pending.body), .bytes(pending.plaintext)])
+    }
+
+    package func recordUsageSummaryDrain(roster: SyncRoster) throws {
+        lastUsageSummaryDrain = (roster.hash, try cursor())
+    }
+
+    package func clearUsageSummaryDrain() {
+        lastUsageSummaryDrain = nil
+    }
+
+    package func usageSummaryDrainExhausted(roster: SyncRoster, mark: UsageSummaryReadMark) throws -> Bool? {
+        guard try usageSummaryReadMark() == mark else { return nil }
+        let cursor = try self.cursor()
+        return lastUsageSummaryDrain?.roster == roster.hash && lastUsageSummaryDrain?.cursor == cursor
+    }
+
+    package func validatePersistedClaim(_ evidence: SyncJSON) throws -> Bool {
+        try extras.claimReplay(self, evidence)
+    }
+
+    package func finishClaimSignature<T: Sendable>(_ body: @Sendable (isolated SyncStore) throws -> T) rethrows -> T {
+        try body(self)
     }
 
     package func discardRefused(_ pending: Pending) throws {
