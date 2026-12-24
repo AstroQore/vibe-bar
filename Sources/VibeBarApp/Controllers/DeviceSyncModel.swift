@@ -257,13 +257,12 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
                 activate(engine)
                 await settleFinishing(engine)
             } catch {
+                guard !Task.isCancelled else { return }
+                let verification = try? await engine.pendingJoinVerification()
                 if !Task.isCancelled {
-                    presentation.status = await engine.snapshot
-                    presentation.error = DeviceSyncFailure(error)
-                    // Nothing runs to finish it now: the first-Mac sheet asks
-                    // the engine again (`.prepareWorkspace`), which finds the
-                    // stored creation and starts the loop once more.
-                    presentation.finishing = nil
+                    let status = await engine.snapshot
+                    guard !Task.isCancelled else { return }
+                    presentation.recordStartupFailure(error, status: status, verification: verification)
                 }
             }
         }

@@ -27,6 +27,24 @@ Every later device — a Mac, an iPhone, a Linux probe — joins with a pairing
 code from a Mac that is already in the group, on either path. No account is
 involved in joining, and syncing never uses the sign-in.
 
+After approval, the joining device saves each page of history with its
+cursor. A retry resumes from that checkpoint if the interruption happened
+before the next relay response was processed, for example after a connection
+loss or an app restart. Rejected responses, including HTTP 429 and 5xx, discard staged
+progress while retaining the verified roster chain, so a relay restart late
+in a long download can cause it to start again from the beginning.
+A detected roster fork requires leaving the local workspace before pairing
+again. The device verifies the admission and current rosters before
+installing membership. Normally it reads history once. If the first
+member drain rejects the feed or detects an incomplete readable stream,
+it can replay from the beginning at most once while keeping verified and
+visible data. Later drains follow ordinary member sync. A stream omitted
+entirely without an error, a known checkpoint, or an advertised head cannot
+be detected, just as in an ordinary catch-up. If the roster adds a read grant,
+the device revisits earlier pages for history it could not yet read.
+If revocation arrives after records become visible, those records remain
+readable until that device clears its local workspace.
+
 ## What happens
 
 1. **Recovery key.** The sheet first makes this Mac's two key pairs and the
