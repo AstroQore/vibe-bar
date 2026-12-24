@@ -893,6 +893,8 @@ extension UsageAuthorityClaimTests {
             return XCTFail("Expected a price confirmation")
         }
         try await nodes[1].store.resetClaimIndexForTesting()
+        await nodes[1].store.close()
+        try await nodes[1].store.open()
         _ = try await preview(nodes[1], pricing: changed)
         try await expectProtocolError("usage_claim_changed") {
             _ = try await nodes[1].debugCommitUsageClaim(plan, confirmPrice: true, currentPricing: { changed })

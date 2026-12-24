@@ -85,18 +85,25 @@ extension SyncStore {
             "usage_cursor_utc", "usage_replacements", "usage_local_ids"]
         let legacyTables: Set<String> = ["usage_legacy_facts", "usage_legacy_rejected_parts", "usage_legacy_coverage",
             "usage_summary_subjects", "usage_summary_handoffs"]
+        func renewGeneration(_ key: String) throws {
+            guard existing.contains("metadata") else { return }
+            try db.run("INSERT OR REPLACE INTO metadata VALUES (?,?)",
+                       [.text(key), .bytes(SyncJSON.string(UUID().uuidString).encoded())])
+        }
         try db.transaction {
             try db.exec(usageIndexSchema)
             try db.exec(legacyUsageIndexSchema)
             try db.exec(SyncTokenAuthority.schema)
             if !nativeTables.isSubset(of: existing) || !existing.contains("usage_index_heads") {
                 try db.exec("DELETE FROM usage_index_heads; DELETE FROM usage_remote_slots;")
+                try renewGeneration("usage_authority_index_generation")
                 if existing.contains("metadata") {
                     try db.run("DELETE FROM metadata WHERE key='usage_slots_v1'")
                 }
             }
             if !legacyTables.isSubset(of: existing) {
                 try db.exec("DELETE FROM usage_legacy_index_heads")
+                try renewGeneration("usage_authority_legacy_generation")
             }
         }
         // A build that reads more record kinds than the one before it must
@@ -107,6 +114,7 @@ extension SyncStore {
             try db.transaction {
                 try db.exec("DELETE FROM usage_index_heads; DELETE FROM usage_index_format; DROP VIEW IF EXISTS usage_cost_adjusted;")
                 try db.run("INSERT INTO usage_index_format VALUES (?)", [.int(usageIndexFormat)])
+                try renewGeneration("usage_authority_index_generation")
             }
         }
         if try !db.all("PRAGMA table_info(usage_remote_events)").contains(where: { $0[1].text == "source_day" }) {
@@ -118,6 +126,7 @@ extension SyncStore {
                     DELETE FROM usage_index_heads;
                     DELETE FROM usage_remote_slots;
                     """)
+                try renewGeneration("usage_authority_index_generation")
             }
         }
         if try !db.all("PRAGMA table_info(usage_legacy)").contains(where: { $0[1].text == "tool_total" }) {
