@@ -4,7 +4,7 @@ import Foundation
 public struct ProviderExtras: Sendable, Equatable, Codable, Hashable {
     public let tool: ToolType
     public let creditsRemainingUSD: Double?     // Dollar balances eligible for USD alerts
-    public let subscriptionCredits: SubscriptionCredits?
+    public internal(set) var subscriptionCredits: SubscriptionCredits?
     public let creditsTopupURL: URL?            // direct link to the Buy Credits page
     public let extraUsageSpendUSD: Double?      // Claude / Gemini overage spend
     public let extraUsageLimitUSD: Double?      // overage cap

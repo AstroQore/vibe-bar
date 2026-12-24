@@ -47,12 +47,24 @@ struct SubscriptionCreditRows: View {
                 }
                 switch prepaid {
                 case .available(let balance):
-                    CreditAmountRow(label: L10n.Quota.Misc.creditBalance, value: usd(balance), density: density)
+                    prepaidRow(balance)
                 case .empty:
-                    CreditAmountRow(label: L10n.Quota.Misc.creditBalance, value: credits(0), density: density)
-                case .unread(let reason):
-                    if let error = reason.error {
-                        unreadRow(error)
+                    prepaidRow(0)
+                case .unread(let reason, let last?):
+                    prepaidRow(last.usd)
+                    Text(L10n.Quota.Freshness.staleUpdatedAgo(
+                        age: QuotaFreshnessLabel.compactAge(max(0, now.timeIntervalSince(last.readAt)))))
+                        .font(.system(size: density.resetCountdownFontSize))
+                        .foregroundStyle(.secondary)
+                    if let failure = reason.failureText { failureLine(failure) }
+                case .unread(let reason, nil):
+                    if let failure = reason.failureText {
+                        HStack(alignment: .firstTextBaseline) {
+                            Text(L10n.Quota.Misc.creditBalance)
+                                .font(.system(size: density.bucketTitleFontSize - 1))
+                            Spacer(minLength: 8)
+                            failureLine(failure).multilineTextAlignment(.trailing)
+                        }
                     }
                 }
             default:
@@ -67,18 +79,18 @@ struct SubscriptionCreditRows: View {
 }
 
 private extension SubscriptionCreditRows {
+    /// An empty wallet has no currency, so its 0 is drawn plain.
+    func prepaidRow(_ balance: Double) -> some View {
+        CreditAmountRow(label: L10n.Quota.Misc.creditBalance,
+                        value: balance > 0 ? usd(balance) : credits(0), density: density)
+    }
+
     /// The usage windows did refresh, so the failure stays beside the one
     /// figure it concerns, in the wording of the card's own error line.
-    func unreadRow(_ error: QuotaError) -> some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(L10n.Quota.Misc.creditBalance)
-                .font(.system(size: density.bucketTitleFontSize - 1))
-            Spacer(minLength: 8)
-            Text(L10n.Quota.Update.failed(reason: error.userFacingMessage))
-                .font(.system(size: density.subtitleFontSize))
-                .foregroundStyle(.orange)
-                .multilineTextAlignment(.trailing)
-        }
+    func failureLine(_ reason: String) -> some View {
+        Text(L10n.Quota.Update.failed(reason: reason))
+            .font(.system(size: density.subtitleFontSize))
+            .foregroundStyle(.orange)
     }
 }
 

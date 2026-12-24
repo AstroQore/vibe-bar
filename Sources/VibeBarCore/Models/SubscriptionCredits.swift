@@ -12,9 +12,10 @@ public enum SubscriptionCredits: Codable, Hashable, Sendable {
     private enum CodexKeys: String, CodingKey { case balance }
     private enum ClaudeKeys: String, CodingKey { case prepaid, prepaidUSD, promotions }
 
-    /// Caches written before the wallet had a state hold only `prepaidUSD`,
-    /// whose absence meant either empty or failed. They count as unread until
-    /// the next refresh, and never cost the promotions beside them.
+    /// Caches written before the wallet had a state hold only `prepaidUSD`.
+    /// A positive one was read with that snapshot; its absence meant either
+    /// empty or failed, so it counts as unread. Neither ever costs the
+    /// promotions beside it.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         if c.contains(.codex) {
@@ -22,8 +23,13 @@ public enum SubscriptionCredits: Codable, Hashable, Sendable {
             self = .codex(balance: try codex.decode(Double.self, forKey: .balance))
         } else {
             let claude = try c.nestedContainer(keyedBy: ClaudeKeys.self, forKey: .claude)
-            let prepaid = try? claude.decodeIfPresent(PrepaidCredits.self, forKey: .prepaid)
-            self = .claude(prepaid: prepaid ?? .unread(.notRequested),
+            var prepaid = PrepaidCredits.unread(.notRequested)
+            if claude.contains(.prepaid) {
+                prepaid = (try? claude.decode(PrepaidCredits.self, forKey: .prepaid)) ?? prepaid
+            } else if let usd = try? claude.decode(Double.self, forKey: .prepaidUSD), usd.isFinite, usd > 0 {
+                prepaid = .available(usd: usd)
+            }
+            self = .claude(prepaid: prepaid,
                            promotions: try claude.decode([Promotion].self, forKey: .promotions))
         }
     }

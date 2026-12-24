@@ -194,14 +194,108 @@ final class SubscriptionCreditsTests: XCTestCase {
         XCTAssertNil(ClaudeResponseParser.parseExtraUsage(data: data))
     }
 
-    func testUnreadWalletExplainsOnlyRealFailures() {
-        let expected: [(PrepaidCredits.UnreadReason, QuotaError?)] = [
-            (.notRequested, nil), (.timedOut, .network("timeout")), (.network, .network("")),
-            (.http(403), .unknown("HTTP 403")), (.http(404), .unknown("HTTP 404")),
-            (.http(429), .rateLimited), (.http(503), .network("server 503")),
-            (.unrecognized, .parseFailure("")),
+    func testUnreadWalletExplainsOnlyFailuresWorthShowing() {
+        let expected: [(PrepaidCredits.UnreadReason, String?)] = [
+            (.notRequested, nil), (.http(401), nil), (.http(403), nil), (.http(404), nil),
+            (.timedOut, L10n.Settings.Models.Error.timeout), (.network, L10n.Error.network),
+            (.http(429), L10n.Error.rateLimited), (.http(503), L10n.Settings.Models.Error.server(status: 503)),
+            (.http(400), L10n.Settings.Models.Error.http(status: 400)), (.unrecognized, L10n.Error.parseFailure),
         ]
-        for (reason, error) in expected { XCTAssertEqual(reason.error, error) }
+        for (reason, text) in expected { XCTAssertEqual(reason.failureText, text, "\(reason)") }
+    }
+
+    @MainActor
+    func testLastWalletReadingSurvivesAFailureAnOAuthRefreshAndAReload() async throws {
+        let account = AccountIdentity(id: "wallet", tool: .claude, source: .webCookie)
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        func quota(_ minutes: Double, _ prepaid: PrepaidCredits?) -> AccountQuota {
+            let at = start.addingTimeInterval(minutes * 60)
+            return AccountQuota(accountId: account.id, tool: .claude, buckets: [], queriedAt: at,
+                                providerExtras: ProviderExtras(tool: .claude, updatedAt: at, subscriptionCredits: prepaid
+                                    .map { .claude(prepaid: $0, promotions: []) }))
+        }
+        func wallet(_ quota: AccountQuota?) -> PrepaidCredits? {
+            guard case let .claude(prepaid, _) = quota?.providerExtras?.subscriptionCredits else { return nil }
+            return prepaid
+        }
+        for (read, usd) in [(PrepaidCredits.available(usd: 12.9), 12.9), (.empty, 0)] {
+            let home = try makeTemporaryVibeBarHome()
+            let last = PrepaidCredits.Reading(usd: usd, readAt: start)
+            let service = try makeQuotaService(
+                adapters: [.claude: WalletSequenceAdapter([quota(0, read), quota(5, .unread(.http(503))), quota(10, nil)])],
+                mockProvider: { false }, homeDirectory: home)
+            let first = await service.refresh(account)
+            XCTAssertEqual(wallet(first), read)
+            let failed = await service.refresh(account)
+            XCTAssertEqual(wallet(failed), .unread(.http(503), last: last))
+            XCTAssertEqual(failed.queriedAt, start.addingTimeInterval(300))
+            let oauth = await service.refresh(account)
+            XCTAssertEqual(wallet(oauth), .unread(.notRequested, last: last))
+            await service.finishPersistence()
+
+            // A restart, then another failure and a real reading.
+            let reloaded = try makeQuotaService(
+                adapters: [.claude: WalletSequenceAdapter([quota(15, .unread(.timedOut)), quota(20, .available(usd: 3))])],
+                mockProvider: { false }, initialAccountIds: [account.id], homeDirectory: home)
+            XCTAssertEqual(wallet(reloaded.cachedQuota(for: account.id)), .unread(.notRequested, last: last))
+            let again = await reloaded.refresh(account)
+            XCTAssertEqual(wallet(again), .unread(.timedOut, last: last))
+            let fresh = await reloaded.refresh(account)
+            XCTAssertEqual(wallet(fresh), .available(usd: 3))
+        }
+    }
+
+    func testMissedWalletKeepsThisRefreshsOtherExtras() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let row = SubscriptionCredits.Promotion(kind: .cloud, limitUSD: 100, remainingUSD: 84.5,
+                                                resetsAt: nil, expiresAt: nil)
+        let previous = ProviderExtras(tool: .claude, updatedAt: start, subscriptionCredits:
+            .claude(prepaid: .available(usd: 12.9), promotions: []))
+        let current = ProviderExtras(tool: .claude, extraUsageSpendUSD: 0.5, subscriptionCredits:
+            .claude(prepaid: .unread(.network), promotions: [row]))
+        let kept = ProviderExtras.keepingPrepaidReading(current, previous: previous)
+        XCTAssertEqual(kept?.extraUsageSpendUSD, 0.5)
+        XCTAssertEqual(kept?.subscriptionCredits, .claude(
+            prepaid: .unread(.network, last: .init(usd: 12.9, readAt: start)), promotions: [row]))
+        XCTAssertEqual(ProviderExtras.keepingPrepaidReading(current, previous: nil), current)
+        XCTAssertEqual(ProviderExtras.keepingPrepaidReading(nil, previous: previous)?.subscriptionCredits, .claude(
+            prepaid: .unread(.notRequested, last: .init(usd: 12.9, readAt: start)), promotions: []))
+    }
+
+    func testMCPReportsTheThreeWalletStates() throws {
+        let read = Date(timeIntervalSince1970: 1_800_000_000)
+        func wallet(_ credits: SubscriptionCredits?, tool: ToolType = .claude,
+                    amounts: Bool = true) throws -> MCPJSON? {
+            // `queriedAt` is later, as under a peer's synced reading.
+            let quota = AccountQuota(accountId: "a", tool: tool, buckets: [], queriedAt: read.addingTimeInterval(600),
+                                     providerExtras: ProviderExtras(tool: tool, updatedAt: read, subscriptionCredits: credits))
+            return try MCPJSON.encoding(MCPQuotaAccountDTO(
+                quota: quota, lastUpdated: nil, lastAttempted: nil, inFlight: false, error: nil,
+                includeCreditAmounts: amounts))["prepaidCredits"]
+        }
+        func claude(_ prepaid: PrepaidCredits) -> SubscriptionCredits { .claude(prepaid: prepaid, promotions: []) }
+        let time = MCPJSON.string("2027-01-15T08:00:00Z")
+        XCTAssertEqual(try wallet(claude(.available(usd: 12.9)))?.objectValue,
+                       ["state": .string("available"), "balanceUSD": .double(12.9), "readAt": time])
+        XCTAssertEqual(try wallet(claude(.available(usd: 12.9)), amounts: false)?.objectValue,
+                       ["state": .string("available"), "readAt": time])
+        XCTAssertEqual(try wallet(claude(.empty))?.objectValue, ["state": .string("empty"), "readAt": time])
+
+        // Both internal shapes of "never asked" read the same.
+        let unasked: [String: MCPJSON] = ["state": .string("unread"), "unreadReason": .string("notRequested")]
+        XCTAssertEqual(try wallet(nil)?.objectValue, unasked)
+        XCTAssertEqual(try wallet(claude(.unread(.notRequested)))?.objectValue, unasked)
+
+        let failed = try wallet(claude(.unread(.http(403), last: .init(usd: 12.9, readAt: read))))
+        XCTAssertEqual(failed?["state"], .string("unread"))
+        XCTAssertNil(failed?["balanceUSD"])
+        XCTAssertEqual(failed?["unreadReason"], .string("http"))
+        XCTAssertEqual(failed?["httpStatus"]?.intValue, 403)
+        XCTAssertEqual(failed?["lastReading"]?.objectValue,
+                       ["state": .string("available"), "balanceUSD": .double(12.9), "readAt": time])
+
+        XCTAssertNil(try wallet(.codex(balance: 4), tool: .codex))
+        XCTAssertTrue(MCPToolCatalog.quotaGet.description.contains("accounts[].prepaidCredits"))
     }
 
     func testWalletRequestOutcomes() async {
@@ -229,6 +323,7 @@ final class SubscriptionCreditsTests: XCTestCase {
         let states: [PrepaidCredits] = [
             .available(usd: 12.9), .empty, .unread(.notRequested), .unread(.timedOut),
             .unread(.network), .unread(.http(403)), .unread(.unrecognized),
+            .unread(.http(503), last: .init(usd: 12.9, readAt: Date(timeIntervalSince1970: 1_800_000_000))),
         ]
         for state in states {
             let quota = AccountQuota(accountId: "a", tool: .claude, buckets: [], providerExtras: ProviderExtras(
@@ -241,14 +336,18 @@ final class SubscriptionCreditsTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(SubscriptionCredits.self, from: JSONEncoder().encode(codex)), codex)
     }
 
-    func testCachesFromBeforeTheWalletStateDecodeAsUnread() throws {
+    func testOlderAndInvalidCachedWalletsDecodeWithoutInventingABalance() throws {
         func decode(_ json: String) throws -> SubscriptionCredits {
             try JSONDecoder().decode(SubscriptionCredits.self, from: Data(json.utf8))
         }
         let promotion = #"{"kind":"cloud","limitUSD":100,"remainingUSD":84.5}"#
         let row = SubscriptionCredits.Promotion(kind: .cloud, limitUSD: 100, remainingUSD: 84.5,
                                                 resetsAt: nil, expiresAt: nil)
-        for wallet in ["", #""prepaidUSD":12.9,"#, #""prepaid":{"state":"later"},"#, #""prepaid":7,"#] {
+        XCTAssertEqual(try decode(#"{"claude":{"prepaidUSD":12.9,"promotions":[\#(promotion)]}}"#),
+                       .claude(prepaid: .available(usd: 12.9), promotions: [row]))
+        for wallet in ["", #""prepaidUSD":-5,"#, #""prepaid":{"state":"later"},"#, #""prepaid":7,"#,
+                       #""prepaid":{"state":"available"},"#, #""prepaid":{"state":"available","usd":-5},"#,
+                       #""prepaid":{"state":"unread","last":{"usd":-5,"readAt":0}},"#] {
             XCTAssertEqual(try decode(#"{"claude":{\#(wallet)"promotions":[\#(promotion)]}}"#),
                            .claude(prepaid: .unread(.notRequested), promotions: [row]), wallet)
         }
@@ -278,4 +377,11 @@ private final class WalletStubURLProtocol: URLProtocol {
     }
 
     override func stopLoading() {}
+}
+
+private final class WalletSequenceAdapter: QuotaAdapter, @unchecked Sendable {
+    let tool = ToolType.claude
+    private var quotas: [AccountQuota]
+    init(_ quotas: [AccountQuota]) { self.quotas = quotas }
+    func fetch(for _: AccountIdentity) async throws -> AccountQuota { quotas.removeFirst() }
 }
