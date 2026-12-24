@@ -322,7 +322,7 @@ extension DeviceSyncEngine {
             throw interruption.underlying
         } catch {
             if error is SyncRelayError || error is SyncProtocolError {
-                try await store.resetStagedJoinProgress()
+                try? await store.resetStagedJoinProgress()
             }
             throw error
         }
@@ -355,8 +355,15 @@ extension DeviceSyncEngine {
             try syncRequire(page.drained || page.next != cursor, "feed_not_drained")
             // Defer judging the staged history until admission and its floors
             // have been verified and the member can import the keys.
-            pin = try await store.apply(SyncFeedPage(holding: page), workspace: current.workspace,
-                device: device, pin: pin, floors: [:], decode: { _ in nil })
+            do {
+                pin = try await store.apply(SyncFeedPage(holding: page), workspace: current.workspace,
+                    device: device, pin: pin, floors: [:], decode: { _ in nil })
+            } catch let error as SyncProtocolError where error.code != "roster_fork" {
+                if page.firstInvalidJoinChangeIsData(workspace: current.workspace, device: device, pin: pin) {
+                    throw SyncProtocolError("feed_not_drained")
+                }
+                throw error
+            }
             collections.formUnion(page.changedCollections)
 
             let next = try await store.cursor()

@@ -45,6 +45,7 @@ public struct SyncFeedPage: Sendable {
     public init(_ value: SyncJSON) throws {
         try value.shape(["changes", "next_after", "drained"])
         next = try value["next_after"]!.nonempty()
+        guard next.utf8.count <= 128 else { throw SyncRelayError.invalidResponse }
         guard let drained = value["drained"]!.boolean else { throw SyncRelayError.invalidResponse }
         self.drained = drained
         var previous = (Int64(0), Int64(0))

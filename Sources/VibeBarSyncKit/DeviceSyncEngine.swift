@@ -696,7 +696,13 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             let current = try await member()
             let cursor = try await store.cursor()
             let revision = pollRevision
-            let page = try await current.relay.changes(current.workspace, token: current.identity.token, after: cursor, wait: 0)
+            let page: SyncFeedPage
+            do {
+                page = try await current.relay.changes(current.workspace, token: current.identity.token, after: cursor, wait: 0)
+            } catch SyncRelayError.invalidRequest {
+                try? await store.rewindPendingJoinDrain()
+                throw SyncRelayError.invalidRequest
+            }
             try Task.checkCancellation()
             guard revision == pollRevision, !sleeping else { continue }
             if try await consume(page, revision: revision) { return }
@@ -720,9 +726,9 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         noteCollectionChanges(page.changedCollections)
         let latest = current.pin!.latest!
         if page.changes.contains(where: { $0.kind == .keyPacket || $0.kind == .roster }) {
-            try await importPackets(&current, latest: latest)
+            try await importPackets(&current, latest: latest, rewindInvalidPacket: page.drained)
         } else if page.drained {
-            try await importPackets(&current, latest: latest, onlyIfMissing: true)
+            try await importPackets(&current, latest: latest, onlyIfMissing: true, rewindInvalidPacket: true)
         }
         let cursor = try await store.cursor()
         let drained = page.drained && !(cursor == "0" && page.next != "0")
@@ -734,7 +740,11 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                     try await store.setMetadata(Self.joinDrainCollections, nil)
                 }
             } else {
-                try verifyAvailableKeys(current, latest: latest)
+                do { try verifyAvailableKeys(current, latest: latest) }
+                catch {
+                    try? await store.rewindPendingJoinDrain()
+                    throw error
+                }
                 let empty = try SyncFeedPage(.object(["changes": .array([]), "next_after": .string(cursor), "drained": .bool(true)]))
                 _ = try await store.apply(empty, workspace: current.workspace, device: current.device,
                     pin: current.pin!, floors: current.floors, receivedAt: timing.wallSeconds(), decode: { [identity = current.identity] in try identity.decrypt($0) })
@@ -776,7 +786,8 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         pendingCollectionChanges.removeAll(keepingCapacity: true)
     }
 
-    private func importPackets(_ current: inout Context, latest: SyncRoster, onlyIfMissing: Bool = false) async throws {
+    private func importPackets(_ current: inout Context, latest: SyncRoster, onlyIfMissing: Bool = false,
+                               rewindInvalidPacket: Bool) async throws {
         if onlyIfMissing, (try? verifyAvailableKeys(current, latest: latest)) != nil { return }
         let before = current.identity.keys
         for packet in try await store.packets(recipient: current.device) {
@@ -785,7 +796,10 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             guard latest.devices[current.device]?.reads(index.collection) == true,
                   current.identity.keys[key] == nil else { continue }
             do { current.identity.keys[key] = try packet.open(current.identity.agreement, roster: latest) }
-            catch { throw SyncProtocolError("keys_unavailable") }
+            catch {
+                if rewindInvalidPacket { try? await store.rewindPendingJoinDrain() }
+                throw SyncProtocolError("keys_unavailable")
+            }
         }
         if before != current.identity.keys { try await saveIdentity(current) }
     }
@@ -818,13 +832,14 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         publish(local, devices: states)
     }
 
+    // Test hook for invalidating a presence refresh at a deterministic boundary.
+    @TaskLocal package static var beforePresenceRefresh: (@Sendable () async -> Void)?
+
     /// - Parameter observing: false computes the states from disk without
     ///   recording anything about them: no head is remembered and no
     ///   freshness baseline is set, so the next synchronization classifies
     ///   every device exactly as if this call had not happened. Nothing is
     ///   counted as fresh in this mode.
-    @TaskLocal package static var beforePresenceRefresh: (@Sendable () async -> Void)?
-
     private func refreshStates(_ current: Context, revision: UInt64, observing: Bool = true) async throws -> Bool {
         guard revision == pollRevision, !sleeping else { return false }
         if let hook = Self.beforePresenceRefresh { await hook() }
