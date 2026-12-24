@@ -12,6 +12,25 @@ public enum SyncRelayError: Error, Equatable, Sendable {
     case recordTooLarge, rosterTooLarge, requestTooLarge, storagePressure
     case rateLimited, rateLimitedFor(Duration), unavailable, invalidResponse, httpStatus(Int)
 
+    case unavailableFor(Duration)
+
+    package var isLinkFailure: Bool {
+        switch self {
+        case .unavailable, .unavailableFor, .invalidResponse, .forbidden, .notFound,
+             .storagePressure, .httpStatus(300...399), .httpStatus(408), .httpStatus(500...599):
+            return true
+        default: return false
+        }
+    }
+
+    package var minimumWait: Duration? {
+        switch self {
+        case .workspaceSuspended: return Self.suspensionRetry
+        case let .unavailableFor(delay): return min(.seconds(60), delay)
+        default: return rateLimitDelay
+        }
+    }
+
     public var rateLimitDelay: Duration? {
         switch self {
         case .rateLimited: return .zero
@@ -250,21 +269,28 @@ public struct SyncRelayClient: Sendable {
             do {
                 let response = try await transport(request)
                 receivedResponse = true
-                try Task.checkCancellation()
-                guard response.body.count <= Self.maximum else { throw SyncRelayError.invalidResponse }
+                // A completed policy response survives concurrent poll cancellation.
                 if response.status == 429 || response.status == 503 {
                     retryAfter = Self.retryDelay(response.retryAfter)
                     if response.status == 429 {
                         throw retryAfter.map(SyncRelayError.rateLimitedFor) ?? .rateLimited
                     }
+                    if method == "GET", let retryAfter {
+                        throw SyncRelayError.unavailableFor(min(.seconds(60), retryAfter))
+                    }
                     throw SyncRelayError.unavailable
                 }
                 if response.status != status { throw Self.error(response.status, response.body) }
+                try Task.checkCancellation()
+                guard response.body.count <= Self.maximum else { throw SyncRelayError.invalidResponse }
                 do { return try SyncJSON.parse(response.body) }
                 catch { throw SyncRelayError.invalidResponse }
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
+                if let relay = error as? SyncRelayError, relay == .unauthorized || relay.minimumWait != nil {
+                    throw relay
+                }
                 try Task.checkCancellation()
                 let retryable = (error as? URLError).map {
                     switch $0.code {

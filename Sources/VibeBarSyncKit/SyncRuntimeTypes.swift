@@ -126,13 +126,13 @@ package struct SyncRetrySchedule {
         // Jitter the plateau too, so a prolonged outage does not line up
         // every client on the same retry interval. Preserve policy waits.
         let exponential = pow(2, Double(min(failures, 9)))
-        let seconds = error == .unavailable
+        let seconds = error?.isLinkFailure == true
             ? min(60, min(50, exponential) * jitter)
             : min(300, exponential * jitter)
         failures = min(failures + 1, 10)
         let until = now + .seconds(seconds)
         softUntil = until
-        if let error, let minimum = error.rateLimitDelay ?? (error == .workspaceSuspended ? SyncRelayError.suspensionRetry : nil) {
+        if let error, let minimum = error.minimumWait {
             restricted = (max(until, now + minimum), error)
         }
     }

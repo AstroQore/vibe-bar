@@ -29,7 +29,7 @@ public enum DeviceSyncFailure: String, Error, Sendable, Equatable {
             case .workspaceSuspended: self = .suspended
             case .pairingExpired, .pairingUnavailable: self = .invitationExpired
             case .headConflict, .rosterConflict, .staleGeneration, .staleLast, .slotTaken: self = .conflict
-            case .unavailable, .rateLimited, .rateLimitedFor, .httpStatus: self = .relayUnavailable
+            case .unavailable, .unavailableFor, .rateLimited, .rateLimitedFor, .httpStatus: self = .relayUnavailable
             case .storagePressure: self = .storage
             default: self = .unexpected
             }

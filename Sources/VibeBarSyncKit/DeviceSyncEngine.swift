@@ -127,6 +127,9 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     private var retry = SyncRetrySchedule()
     private var sleeping = false
     private var networkSatisfied: Bool?
+    private var nextPoke: Duration?
+    private var sleepHeartbeat: Task<Void, Never>?
+    package private(set) var pollingTerminated = false
     private var stoppedWriting = false
     private var observers: [UUID: AsyncStream<SyncDeviceSnapshot>.Continuation] = [:]
     private var awakeSince: Duration?
@@ -261,6 +264,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 invalidatePoll()
                 publish(.keysUnavailable)
             case "identity_in_use": publish(.identityInUse)
+            case "revoked": publish(.revoked)
             default: break
             }
         case let error as SyncRelayError:
@@ -280,13 +284,43 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 disconnect()
                 invalidatePoll()
                 publish(.suspended)
-            } else if error == .unavailable || error.rateLimitDelay != nil {
+            } else if error.isLinkFailure || error.rateLimitDelay != nil {
                 retry.deferFailure(at: timing.now(), jitter: timing.jitter(), error: error)
                 disconnect()
                 invalidatePoll()
                 publish(.relayUnreachable)
             }
         default: break
+        }
+    }
+
+    // Only a change of membership, ownership or local store can fix these.
+    // SQLite operational errors and temporarily locked keys can recover in place.
+    package static func terminalFailure(_ error: Error) -> Bool {
+        switch error {
+        case SyncStoreError.disabled, SyncStoreError.schema, SyncStoreError.identityInUse: return true
+        case let failure as SyncProtocolError:
+            return ["revoked", "identity_in_use", "roster_fork", "not_configured", "wrong_device"].contains(failure.code)
+        default: return false
+        }
+    }
+
+    private func pollingFailure(_ error: Error) async {
+        if snapshot.local != .revoked { await report(error) }
+        if Self.terminalFailure(error) || snapshot.local == .revoked {
+            pollingTerminated = true
+            endPolling()
+            return
+        }
+        if context?.configuration.phase == .joining, let relay = error as? SyncRelayError,
+           relay == .notFound || relay == .joinMissing {
+            publish(.unknown)
+        } else if snapshot.local == .notConfigured {
+            // Restore failed before a baseline existed. Keep the host attached.
+            publish(.unknown)
+        }
+        if retry.wait(at: timing.now()) == .zero {
+            retry.deferFailure(at: timing.now(), jitter: timing.jitter(), error: error as? SyncRelayError)
         }
     }
 
@@ -325,6 +359,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         try await store.activateAccount(config.account, metadata: [("configuration", config.wire)] + metadata)
         let context = Context(configuration: config, identity: identity, pin: nil, relay: relay(config.origin), floors: [:])
         self.context = context
+        pollingTerminated = false
         return context
     }
 
@@ -388,6 +423,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         return try await exclusive(reportFailures: false) {
             if automaticPull, loop != nil { return snapshot.local }
             usageAuthorityReadsPaused = false
+            pollingTerminated = false
             do {
                 guard try await restore() != nil else {
                     publish(.notConfigured, devices: [:], details: [])
@@ -395,6 +431,9 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 }
                 if automaticPull { startPolling() }
                 _ = try await synchronize()
+            } catch is CancellationError {
+                endPolling()
+                throw CancellationError()
             } catch PollPause.sleeping {
                 // Wake will start a new request on the existing loop.
             } catch {
@@ -402,23 +441,22 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 // the first network request of this launch cannot connect.
                 if snapshot.details.isEmpty, let current = context, current.configuration.phase == .member,
                    let relay = error as? SyncRelayError,
-                   relay == .unavailable || relay == .workspaceSuspended || relay.rateLimitDelay != nil {
+                   relay.isLinkFailure || relay == .workspaceSuspended || relay.rateLimitDelay != nil {
                     _ = try? await refreshStates(current, revision: pollRevision, observing: false)
                 }
-                await report(error)
-                if (error as? SyncProtocolError)?.code == "keys_unavailable" {
-                    if automaticPull { startPolling() }
-                } else if let relay = error as? SyncRelayError,
-                          relay == .unauthorized || relay == .unavailable || relay == .workspaceSuspended
-                            || relay.rateLimitDelay != nil {
-                    // The running loop owns the retry.
-                } else if let relay = error as? SyncRelayError, [.notFound, .joinMissing].contains(relay),
-                          context?.configuration.phase == .joining {
-                    publish(.unknown)
-                    retry.deferFailure(at: timing.now(), jitter: timing.jitter())
+                await pollingFailure(error)
+                if pollingTerminated { throw error }
+                if automaticPull {
+                    startPolling()
                 } else {
-                    endPolling()
-                    throw error
+                    // Preserve the one-shot API: only known offline/wait states
+                    // can be returned instead of throwing without a retry loop.
+                    let relay = error as? SyncRelayError
+                    let waitingForJoin = context?.configuration.phase == .joining
+                        && (relay == .notFound || relay == .joinMissing)
+                    guard waitingForJoin || relay == .unauthorized || relay == .unavailable
+                            || relay?.minimumWait != nil || (error as? SyncProtocolError)?.code == "keys_unavailable"
+                    else { throw error }
                 }
             }
             return snapshot.local
@@ -431,6 +469,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         #if DEBUG
         usageClaimRetry = nil
         #endif
+        sleepHeartbeat?.cancel()
         await store.closeUsageReadConnections()
         try? await exclusive {
             endPolling()
@@ -456,6 +495,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         lastHeartbeat = nil
         connectedBefore = .zero
         stoppedWriting = false
+        pollingTerminated = false
         retry = SyncRetrySchedule()
         try await store.leaveWorkspace()
         publish(.notConfigured, devices: [:], details: [])
@@ -523,6 +563,11 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
 
     /// Wake an existing loop promptly. Server-imposed waits are retained.
     public func poke() {
+        if loop != nil {
+            let now = timing.now()
+            guard nextPoke.map({ now >= $0 }) ?? true else { return }
+            nextPoke = now + .seconds(2)
+        }
         retry.softUntil = nil
         skipSlowPoll = true
         invalidatePoll()
@@ -556,6 +601,9 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         signals = nil
         sleeping = false
         networkSatisfied = nil
+        nextPoke = nil
+        sleepHeartbeat?.cancel()
+        sleepHeartbeat = nil
         invalidatePoll()
     }
 
@@ -577,8 +625,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 if ![.rejected, .keysUnavailable, .conflict, .suspended].contains(snapshot.local) {
                     publish(.relayUnreachable)
                 }
-            } else if available, previous != nil || snapshot.local == .relayUnreachable {
-                disconnect()
+            } else if available, snapshot.local == .relayUnreachable || (previous == false && awakeSince == nil) {
                 poke()
             }
         case .willSleep:
@@ -587,14 +634,28 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             invalidatePoll()
             if let heartbeat, context?.configuration.phase == .member {
                 self.heartbeat = heartbeat.setting("sleep", .bool(true))
-                try? await exclusive { try await commitHeartbeat(heartbeat.setting("sleep", .bool(true))) }
+                sleepHeartbeat?.cancel()
+                sleepHeartbeat = Task { [weak self] in
+                    await self?.sendSleepHeartbeat(loopID)
+                }
             }
         case .didWake:
+            sleepHeartbeat?.cancel()
+            sleepHeartbeat = nil
             sleeping = false
             heartbeat = heartbeat?.setting("sleep", .bool(false))
             lastHeartbeat = nil
             disconnect()
+            // Even a coalesced wake must release the sleep timer.
+            invalidatePoll()
             poke()
+        }
+    }
+
+    private func sendSleepHeartbeat(_ id: UUID) async {
+        try? await exclusive {
+            guard sleeping, loopID == id, let heartbeat else { return }
+            try await commitHeartbeat(heartbeat)
         }
     }
 
@@ -610,6 +671,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     /// The idle long poll and retry timer are both interruptible and hold none.
     private func pollOnce(_ id: UUID) async {
         guard loopID == id, !Task.isCancelled else { return }
+        guard !disabled() else { endPolling(); return }
         do {
             let delay = retry.wait(at: timing.now())
             if sleeping || delay > .zero {
@@ -642,7 +704,13 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             do { page = try await requestTask.value }
             catch {
                 if interruptPoll?.id == requestID { interruptPoll = nil }
-                guard loopID == id, revision == pollRevision else { return }
+                guard loopID == id else { return }
+                if revision != pollRevision {
+                    // Discard stale pages, but retain policy responses for this identity.
+                    guard let relay = error as? SyncRelayError,
+                          relay == .unauthorized || relay.minimumWait != nil,
+                          context?.identity.token == current.identity.token else { return }
+                }
                 throw error
             }
             if interruptPoll?.id == requestID { interruptPoll = nil }
@@ -664,10 +732,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             // Serialize failure updates with state mutations as well.
             try? await exclusive(reportFailures: false) {
                 guard loopID == id else { return }
-                await report(error)
-                if loopID == id, retry.wait(at: timing.now()) == .zero {
-                    retry.deferFailure(at: timing.now(), jitter: timing.jitter())
-                }
+                await pollingFailure(error)
             }
         }
     }
@@ -676,9 +741,12 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     /// connected baseline. Returns false when recovery awaits user input.
     private func synchronize() async throws -> Bool {
         guard let restored = try await restore() else {
+            endPolling()
             publish(.notConfigured, devices: [:], details: [])
             return false
         }
+        if restored.pin?.forked == true || snapshot.local == .conflict { throw SyncProtocolError("roster_fork") }
+        if stoppedWriting { throw SyncProtocolError("identity_in_use") }
         if let restriction = retry.restriction(at: timing.now()) { throw restriction }
         let current = try await pruneInvitations(restored)
         switch current.configuration.phase {
@@ -708,6 +776,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             publish(.revoked)
         }
         if snapshot.local == .revoked {
+            pollingTerminated = true
             defer { if loop != nil { endPolling() } }
             try await settleRevokedUsageAuthorityEnvelopes()
         } else if !stoppedWriting {
@@ -775,6 +844,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         if drained {
             if latest.devices[current.device]?.active != true {
                 if !(try await refreshStates(current, revision: revision)) { publish(.revoked) }
+                pollingTerminated = true
                 endPolling()
                 if try await store.metadata(Self.joinDrainCollections) != nil {
                     try await store.finishPendingJoinDrain()
