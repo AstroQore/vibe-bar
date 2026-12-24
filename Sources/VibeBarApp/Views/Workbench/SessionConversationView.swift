@@ -466,12 +466,7 @@ private struct SessionConversationHeader: View {
     }
 
     private var providerLine: String {
-        // A sub-agent's `subagent:<parent id>` variant is a link, not a
-        // flavour: the kind badge already says what the row is.
-        guard summary.isArchived == nil, let variant = summary.providerVariant, !variant.isEmpty,
-              !ClaudeSubagentFiles.isSubagentSummary(summary),
-              summary.parentSessionID == nil
-        else { return summary.effectiveHarness.displayName }
+        guard let variant = SessionVisibleRows.displayVariant(summary) else { return summary.effectiveHarness.displayName }
         return "\(summary.effectiveHarness.displayName) · \(variant)"
     }
 
@@ -526,7 +521,7 @@ private struct SessionConversationHeader: View {
                     }
                 } else if ClaudeSubagentFiles.isSubagentSummary(summary) {
                     Button(L10n.Workbench.Sessions.Trash.menu, role: .destructive) {}.disabled(true)
-                } else if summary.isArchived != nil {
+                } else if SessionVisibleRows.isHost(summary) {
                     Text(L10n.Workbench.Library.readOnlySource)
                 } else {
                     Text(SessionDeleteError.providerIsReadOnly(summary.provider).message)

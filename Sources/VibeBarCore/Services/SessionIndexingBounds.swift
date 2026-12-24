@@ -169,6 +169,7 @@ public enum SessionIndexingBounds {
         request: TranscriptWindowRequest,
         byteCeiling: Int64 = SessionIndexingBounds.agentTranscriptByteCeiling,
         scratchDirectory: URL = VibeBarLocalStore.sessionIndexScratchDirectoryURL,
+        homeDirectory: String = RealHomeDirectory.path,
         isCancelled: () -> Bool = { Task.isCancelled }
     ) throws -> TranscriptWindow {
         // A store that cannot be cut at a byte offset cannot be bounded, and
@@ -176,6 +177,8 @@ public enum SessionIndexingBounds {
         // may be an agent in a loop. Refuse rather than quietly parsing the
         // whole thing: a refusal naming the size is something the agent can
         // act on, a multi-hundred-megabyte parse is a stall it cannot.
+        let host = SessionVisibleRows.isHostSource(provider: adapter.provider, path: fileURL.path,
+                                                   sessionID: fileURL.deletingLastPathComponent().lastPathComponent)
         let size = adapter.transcriptFileURL(for: fileURL).map(SessionParsing.fileSize) ?? 0
         if !headTruncatableProviders.contains(adapter.provider), size > byteCeiling {
             throw TranscriptReadRefusal.wholeFileOnly(
@@ -192,6 +195,8 @@ public enum SessionIndexingBounds {
             scratchDirectory: scratchDirectory,
             isCancelled: isCancelled
         )
+        let discoveryIncomplete = host && read.fileByteSize == 0 && read.document.messages.isEmpty
+            && adapter.discoverSessionFilesWithStatus(homeDirectory: homeDirectory).truncated
         // `find` first has to locate its window, and it may only look as far
         // as the indexed head: grow the read until the text turns up or that
         // limit is reached — never towards the full ceiling just to search.
@@ -214,7 +219,7 @@ public enum SessionIndexingBounds {
                 return window(
                     for: request,
                     in: read.document.messages,
-                    reachedEndOfFile: !read.isHeadTruncated && !read.document.truncated,
+                    reachedEndOfFile: !read.isHeadTruncated && !read.document.truncated && !discoveryIncomplete,
                     bytesRead: read.isHeadTruncated ? limit : read.fileByteSize,
                     fileBytes: read.fileByteSize
                 )
@@ -235,7 +240,7 @@ public enum SessionIndexingBounds {
         return window(
             for: request,
             in: read.document.messages,
-            reachedEndOfFile: !read.isHeadTruncated && !read.document.truncated,
+            reachedEndOfFile: !read.isHeadTruncated && !read.document.truncated && !discoveryIncomplete,
             bytesRead: read.isHeadTruncated ? limit : read.fileByteSize,
             fileBytes: read.fileByteSize
         )

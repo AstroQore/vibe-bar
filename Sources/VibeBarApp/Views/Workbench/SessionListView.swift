@@ -160,7 +160,7 @@ struct SessionListView: View {
             }
         } else if ClaudeSubagentFiles.isSubagentSummary(row.summary) {
             Button(L10n.Workbench.Sessions.Trash.menu, role: .destructive) {}.disabled(true)
-        } else if row.summary.isArchived != nil {
+        } else if SessionVisibleRows.isHost(row.summary) {
             Text(L10n.Workbench.Library.readOnlySource)
         } else {
             Text(SessionDeleteError.providerIsReadOnly(row.summary.provider).message)
@@ -494,7 +494,7 @@ struct SessionRow: View, Equatable {
                 ? L10n.Workbench.Sessions.Row.includeInDeletion
                 : (ClaudeSubagentFiles.isSubagentSummary(summary)
                     ? L10n.Workbench.Sessions.Row.select
-                    : summary.isArchived != nil
+                    : SessionVisibleRows.isHost(summary)
                         ? L10n.Workbench.Library.readOnlySource
                         : SessionDeleteError.providerIsReadOnly(summary.provider).message))
             .accessibilityLabel(L10n.Workbench.Sessions.Row.select)

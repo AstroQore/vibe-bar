@@ -1479,7 +1479,7 @@ final class SessionManagerModel: ObservableObject {
             ? summary.sessionID : nil
         let reviewIndex = self.reviewIndex
         let scratch = VibeBarLocalStore.sessionIndexScratchDirectoryURL(homeDirectory: homeDirectory)
-        let hostHome = summary.isArchived != nil ? homeDirectory : nil
+        let hostHome = SessionVisibleRows.isHost(summary) ? homeDirectory : nil
         isLoadingTranscript = true
         transcriptTask = Task { [weak self] in
             var related: [SessionSummary] = []
@@ -1552,7 +1552,7 @@ final class SessionManagerModel: ObservableObject {
             focus: SessionTranscriptMerge.Focus(),
             headByteLimit: SessionIndexingBounds.viewerHeadParseByteLimit,
             scratchDirectory: VibeBarLocalStore.sessionIndexScratchDirectoryURL(homeDirectory: homeDirectory),
-            hostHomeDirectory: summary.isArchived != nil ? homeDirectory : nil
+            hostHomeDirectory: SessionVisibleRows.isHost(summary) ? homeDirectory : nil
         )
         guard !Task.isCancelled, let document = parsed.document else { return nil }
         return (document, parsed.truncation)
@@ -1815,9 +1815,8 @@ final class SessionManagerModel: ObservableObject {
     }
 
     private func sessionSourcePath(_ summary: SessionSummary) async -> String? {
-        guard summary.isArchived != nil else { return summary.sourcePath }
-        return await Task.detached(priority: .userInitiated) { [registry] in
-            registry.transcriptFileURL(for: summary)?.path
+        await Task.detached(priority: .userInitiated) { [registry] in
+            SessionVisibleRows.sourceFileURL(summary, registry: registry)?.path
         }.value
     }
 
