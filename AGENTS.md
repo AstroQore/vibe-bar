@@ -698,7 +698,17 @@ Relay roster. A durable retirement marker allows deletion of the old
 vault entry after a locked vault becomes accessible or the process
 restarts. The sync directory is owner-only and its database and WAL
 sidecars are mode 0600. UI callers use `DeviceSyncControlling` and
-`SyncDeviceInfo`. Device timestamps are display metadata.
+`SyncDeviceInfo`. A disk restore leaves peer presence unknown while retaining
+revoked, conflict, and incomplete states. The first successful feed drain
+at startup or after wake or reconnect seeds peer freshness from the visible
+heartbeat's `at`. Freshness lasts twice the declared interval, with the
+interval capped at 3,600 seconds. Future skew through 60 seconds counts as age zero. Missing
+timestamps and larger future offsets leave presence unknown at the baseline.
+A usable sleep heartbeat reports asleep. Expired heads stay stale or asleep
+across presence resets in the same engine until the head advances. After the
+baseline, each advancing head uses the new payload's sleep flag and the
+local monotonic clock. Revoked, conflict, and incomplete states take
+precedence throughout.
 
 Tests use temporary homes, synthetic credentials, injected transport and
 clock, and a loopback Relay when `VIBEBAR_RELAY_SOURCE` is set. With it,
