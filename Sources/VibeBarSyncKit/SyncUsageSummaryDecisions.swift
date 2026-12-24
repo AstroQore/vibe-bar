@@ -327,6 +327,7 @@ private final class UsageSummaryDecisions {
                     for writer in keptByWriter.keys.sorted(by: Self.less) {
                         guard let first = keptByWriter[writer]?.first else { continue }
                         if first.binding == "bind" {
+                            state.evidence = SyncUsageSummary.BindingEvidence(first)
                             state.contractWriter = writer
                             state.contractStart = first.start
                             state.bound = first.hour

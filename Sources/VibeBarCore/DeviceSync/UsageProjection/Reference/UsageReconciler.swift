@@ -582,7 +582,15 @@ private final class Pass {
             prior.handoffs.contains(where: { !readable.contains($0) }) {
             guard let via = prior.legacyVia ?? legacies[prior.subject]?.revision?.legacyProducer,
                   var choices = viaStates[via] else { continue }
-            let readableOriginal = choices.applied.contains { prior.handoffs.contains($0) }
+            let readableOriginal: Bool
+            if let contract = choices.contract {
+                readableOriginal = input.handoffs.contains {
+                    $0.writer == contract.writer && $0.hour == contract.hour && $0.binding == "bind" &&
+                        choices.applied.contains($0.digest) && prior.handoffs.contains($0.digest)
+                }
+            } else {
+                readableOriginal = false
+            }
             if !readableOriginal {
                 choices.contract = nil
                 choices.legacyBound = nil
@@ -1671,17 +1679,19 @@ private final class Pass {
             if let live = s.revision, live.operationID != nil {
                 var root = live
                 while let parent = root.previous, let row = input.subjects.first(where: { $0.digest == parent }) { root = row }
+                let full = Set(input.devices.filter { $0.kind == .full }.map(\.id))
                 let evidence = input.consents.filter { item in
                     item.root == root.digest && item.subject == root.subject &&
-                        devices[item.owner]?.kind == .full && !input.unavailableSummaryOwners.contains(item.owner)
+                        full.contains(item.owner) && !input.unavailableSummaryOwners.contains(item.owner)
                 }
                 var current = root.digest
                 var seen = Set<String>()
                 while seen.insert(current).inserted {
-                    let withdrawals = Set(evidence.filter { $0.grant == current && $0.action == "withdraw" }.map(\.digest))
-                    let restores = Dictionary(evidence.filter { $0.grant == current && $0.action == "restore" && $0.owner == root.importer }
-                        .map { ($0.digest, $0) }, uniquingKeysWith: { first, _ in first })
-                    guard restores.count == 1, let next = restores.values.first,
+                    let generation = evidence.filter { $0.grant == current }
+                    let withdrawals = Set(generation.filter { $0.action == "withdraw" }.map(\.digest))
+                    let eligible = generation.filter { $0.action == "restore" && $0.owner == root.importer }
+                    let digests = Set(eligible.map(\.digest))
+                    guard digests.count == 1, let next = eligible.first,
                           let withdrawal = next.withdrawal, withdrawals.contains(withdrawal) else { break }
                     current = next.digest
                 }
