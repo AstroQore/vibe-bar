@@ -1,5 +1,25 @@
 import Foundation
 
+/// Journal state table (design §13.3.18).
+///
+/// | State or flag | Meaning and legal combinations | Allowed next operation and head ownership |
+/// | --- | --- | --- |
+/// | planned | Intent persisted before signing, with no acknowledged chunk. Also the start of a withdrawal. | Plan can sign its first authorized batch. It cannot complete a native-owned head. |
+/// | publishing | Derived from a signed outbox or one or more acknowledged plan chunks. | Replay signed bytes, then reconcile receipts. The plan owns its staged head and only its final authorized batch may complete it. |
+/// | repair | Phase after definite storage refusal of a sharing plan. It may coexist with restoring_visible or paused_locally. | Resolve the writer's actual parts and publish truthful repair coverage, or transition to rollback. Keep the staged head with the journal until confirmed. |
+/// | restoring_visible | Rollback phase of a sharing repair. | Restore the previously visible set under current consent, then complete and park. It can complete the forwarder's staged head only. |
+/// | paused_locally | Hold attribute for repair/rollback or a parked plan. | Wait for resume or consent change. When the journal still owns staging, native completion remains blocked. |
+/// | withdrawal | Plan purpose, encoded as withdrawn coverage. | Only tombstones and withdrawn coverage may be signed when sharing is off. Final acknowledged withdrawal releases staging. |
+/// | deferred_withdrawal | Withdrawal was refused. It must never enter sharing repair/rollback. | Retry withdrawal while off. On restored sharing, discard the old intent; undo any partial withdrawal under current consent before releasing its staged head. |
+/// | parked | No staged head is owned by the journal. parked_head proves the hand-off. Legal with paused_locally or deferred_withdrawal. | Native may stage and complete its own head. Replan at the current writer head on resume; a parked plan cannot complete native staging. |
+/// | resume_after_repair | Request attribute on a previously paused repair. | Finish repair before clearing the local pause; this flag cannot authorize head completion by itself. |
+/// | keep_coverage, drop_coverage | Historical plan attributes, accepted for old receipts. New withdrawal plans publish withdrawn coverage. | An obsolete withdrawn plan is rebuilt under current controls; these flags cannot authorize new history. |
+///
+/// On restart, drain the control feed and read applied consent, then replay the
+/// exact signed outbox and obtain writer receipts. Validate the journal binding
+/// before using those receipts. The signing gate re-checks applied consent for
+/// every unsigned batch. Revocation replaces sharing work with withdrawal before
+/// repair can sign. Confirmed chunks only become visible at a complete head.
 /// Driven by the single usage publisher. The engine's writer head is the
 /// acknowledgement boundary, and the v1 ledger is only read on this Mac.
 struct LegacyUsageForwarding: Sendable {
@@ -81,17 +101,36 @@ struct LegacyUsageForwarding: Sendable {
                     || intent["repair"] == .bool(true) || intent["restoring_visible"] == .bool(true)
                 let needsWithdrawal = (revoked && (!withdrawing || obsoletePlan))
                     || (withdrawing && (obsoletePlan || intent["deferred_withdrawal"] == .bool(true)))
-                if needsWithdrawal, let via = intent["via"]?.text {
-                    // A parked plan no longer owns a staged head. If native
-                    // usage is staging, leave its final commit to its writer.
-                    if intent["parked"] == .bool(true), !writer.complete { return }
-                    try await withdraw(via: via, subject: intendedSubject,
-                        epoch: latestWithdrawal?.digest ?? control?.digest ?? intendedSubject, writer: writer, now: now)
-                    return
+                let sharingAgain = control?.importer == writer.binding.owner && control?.sharing == true
+                    && !views.paused.contains(intendedSubject)
+                if sharingAgain, withdrawing, obsoletePlan || intent["deferred_withdrawal"] == .bool(true),
+                   let via = intent["via"]?.text {
+                    // A refused withdrawal has no authority in the restored
+                    // sharing epoch. A parked plan owns no staged head; a
+                    // partially applied withdrawal must undo its staging
+                    // under the current consent before we discard the plan.
+                    if intent["parked"] != .bool(true), !writer.complete {
+                        let epoch = latestWithdrawal?.digest ?? views.chains[intendedSubject]?.first?.digest
+                        let progress = (intent["progress"] ?? .object([:])).setting("share_epoch", epoch.map(SyncJSON.string))
+                        try await parkAtVisibleCoverage(intent.setting("progress", progress), writer: writer, now: now)
+                        writer = try await engine.legacyForwardingWriter(now: now)
+                    }
+                    try await engine.store.clearLegacyUsageJournal()
+                    state = state.setting("progress", (state["progress"] ?? .object([:])).setting(SyncJSONKey(via), nil))
+                    try await engine.store.setMetadata(Self.stateKey, state)
+                } else {
+                    if needsWithdrawal, let via = intent["via"]?.text {
+                        // A parked plan no longer owns a staged head. If native
+                        // usage is staging, leave its final commit to its writer.
+                        if intent["parked"] == .bool(true), !writer.complete { return }
+                        try await withdraw(via: via, subject: intendedSubject,
+                            epoch: latestWithdrawal?.digest ?? control?.digest ?? intendedSubject, writer: writer, now: now)
+                        return
+                    }
+                    guard intent["paused_locally"] != .bool(true), intent["parked"] != .bool(true) else { return }
+                    try await recover(intent, writer: writer, now: now)
+                    writer = try await engine.legacyForwardingWriter(now: now)
                 }
-                guard intent["paused_locally"] != .bool(true), intent["parked"] != .bool(true) else { return }
-                try await recover(intent, writer: writer, now: now)
-                writer = try await engine.legacyForwardingWriter(now: now)
             } else {
                 try await engine.store.clearLegacyUsageJournal()
             }
