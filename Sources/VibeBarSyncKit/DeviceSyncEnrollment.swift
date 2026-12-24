@@ -280,15 +280,18 @@ extension DeviceSyncEngine {
         }
     }
 
+    package static let joinDrainCollections = "join_drain_collections"
+
     public func completeJoin() async throws {
         try await exclusive {
-            guard let current = try await restore(), current.configuration.phase == .joining else {
-                throw SyncProtocolError("not_configured")
+            guard let current = try await restore() else { throw SyncProtocolError("not_configured") }
+            if current.configuration.phase != .joining {
+                let pendingDrain = try await store.metadata(Self.joinDrainCollections)
+                try syncRequire(current.configuration.phase == .member && pendingDrain != nil, "not_configured")
             }
-            // Keep Waiting inside the relay's back-off (a suspension
-            // included) waits on it rather than asking at once.
+            // Keep Waiting honors the relay's back-off before asking again.
             if let restriction = relayRestriction() { throw restriction }
-            _ = try await finishJoin(current)
+            if current.configuration.phase == .joining { _ = try await finishJoin(current) }
             try await catchUp()
         }
     }
@@ -298,27 +301,85 @@ extension DeviceSyncEngine {
               let join = try await store.metadata("join")?["join"] else { throw SyncProtocolError("missing_pairing") }
         let invitation = try SyncInvitation(text: code, allowLoopback: allowLoopback)
         let accept: SyncJSON
-        if let saved = try await store.metadata("accept") { accept = saved }
-        else {
-            let sealed = try await current.relay.slot(invitation.pairingID, .accept)
-            accept = try SyncPairing.open(sealed, slot: .accept, invitation: invitation)
-            // Fetching authenticated changes consumes the accept slot.
-            try await store.setMetadata("accept", accept)
+        let pin: SyncRosterPin
+        let collections: Set<String>
+        do {
+            (accept, pin, collections) = try await SyncJoinRequest.$distinguishInterruption.withValue(true) {
+                let accept: SyncJSON
+                if let saved = try await store.metadata("accept") { accept = saved }
+                else {
+                    let sealed = try await current.relay.slot(invitation.pairingID, .accept)
+                    accept = try SyncPairing.open(sealed, slot: .accept, invitation: invitation)
+                    // Fetching authenticated changes consumes the accept slot.
+                    try await store.setMetadata("accept", accept)
+                }
+                try SyncPairing.validate(accept, slot: .accept)
+                let (pin, collections) = try await stageJoinFeed(current, genesis: invitation.genesis, device: accept["device"]!.text!)
+                try SyncPairing.verifyAcceptance(accept, join: join, pin: pin)
+                return (accept, pin, collections)
+            }
+        } catch let interruption as SyncJoinRequest.Interrupted {
+            throw interruption.underlying
+        } catch {
+            if error is SyncRelayError || error is SyncProtocolError {
+                try? await store.resetStagedJoinProgress()
+            }
+            throw error
         }
-        let feed = try await enrollmentFeed(current)
-        let pin = try SyncPairing.history(feed.chain, genesis: invitation.genesis, workspace: invitation.workspace)
-        try SyncPairing.verifyAcceptance(accept, join: join, pin: pin)
         let floors = try SyncPairing.floors(accept["heads"]!)
         var ready = current
         ready.pin = pin
         ready.floors = floors
         ready.configuration.device = accept["device"]!.text!
         ready.configuration.phase = .member
+        // Keep the notifications recoverable if the process exits after install,
+        // while the records are still staged or before observers are notified.
         try await store.install(pin, metadata: [("configuration", ready.configuration.wire), ("floors", accept["heads"]),
-                                                ("join", nil), ("accept", nil)])
+            ("join", nil), ("accept", nil), ("join_checkpoint_resets", nil),
+            (Self.joinDrainCollections, .array(collections.sorted().map(SyncJSON.string)))])
         context = ready
         _ = try await pruneInvitations(ready)
         return ready.device
+    }
+
+    private func stageJoinFeed(_ current: Context, genesis: String, device: String) async throws -> (SyncRosterPin, Set<String>) {
+        // The cursor and roster prefix were committed together. The in-memory
+        // context may still hold the pin from before an interrupted attempt.
+        var pin = try await store.pin(genesis: genesis)
+        var cursor = try await store.cursor()
+        let resuming = cursor != "0" || pin.latest != nil
+        var collections: Set<String> = []
+        for _ in 0..<10_000 {
+            let page = try await current.relay.changes(current.workspace, token: current.identity.token, after: cursor, wait: 0)
+            try Task.checkCancellation()
+            try syncRequire(page.drained || page.next != cursor, "feed_not_drained")
+            // Defer judging the staged history until admission and its floors
+            // have been verified and the member can import the keys.
+            do {
+                pin = try await store.apply(SyncFeedPage(holding: page), workspace: current.workspace,
+                    device: device, pin: pin, floors: [:], decode: { _ in nil })
+            } catch let error as SyncProtocolError where error.code != "roster_fork" {
+                if page.firstInvalidJoinChangeIsData(workspace: current.workspace, device: device, pin: pin) {
+                    throw SyncProtocolError("feed_not_drained")
+                }
+                throw error
+            }
+            collections.formUnion(page.changedCollections)
+
+            let next = try await store.cursor()
+            let rewound = next == "0" && page.next != "0"
+            if page.drained && !rewound {
+                let readable = pin.latest?.devices[device]
+                if resuming, let readable {
+                    // Heads on earlier pages may be absent from this attempt.
+                    // Invalidate all readable collections, even ones with no visible head.
+                    collections.formUnion(readable.grants.keys)
+                }
+                return (pin, collections.filter { readable?.reads($0) == true && SyncRecord.known($0) })
+            }
+            cursor = next
+        }
+        throw SyncProtocolError("feed_not_drained")
     }
 
     public func pairingRequest(code: String) async throws -> SyncPairingRequest {

@@ -268,3 +268,12 @@ public extension DeviceSyncModeling {
     func costOverview(tools: [ToolType]) -> DeviceSyncCostOverview { .init(total: .empty, byDevice: [:]) }
     func performLibrary(_ action: DeviceSyncLibraryAction) async throws { throw DeviceSyncLibraryError.unavailable }
 }
+
+extension DeviceSyncPresentation {
+    package mutating func recordStartupFailure(_ error: Error, status: SyncDeviceSnapshot, verification: String?) {
+        self.status = status
+        self.verification = verification
+        self.error = DeviceSyncFailure(error)
+        finishing = nil
+    }
+}
