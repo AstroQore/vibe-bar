@@ -210,5 +210,12 @@ carry the required notices.
   session-cost parsing and pricing semantics. License:
   [MIT](https://github.com/ccusage/ccusage/blob/main/LICENSE).
 
+## Vibe Bar's own sync kernel
+
+`Sources/VibeBarSyncKit`, the sync protocol layer linked into the app, is part
+of this project and is licensed under the Apache License 2.0 rather than
+AGPL-3.0. Its licence text ships in the app bundle as
+`VibeBarSyncKit-LICENSE.txt`.
+
 All project names and trademarks belong to their respective owners. Listing a
 project here does not imply affiliation, sponsorship, or endorsement.
