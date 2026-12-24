@@ -2144,3 +2144,76 @@ extension UsageAuthorityClaimTests {
         XCTAssertTrue(remaining.isEmpty)
     }
 }
+
+extension UsageAuthorityClaimTests {
+    func testSummaryControlsIgnoreTenThousandDailyRowsForStreamHeads() async throws {
+        let (relay, nodes) = try await group()
+        defer { relay.kill() }
+        let host = nodes[0]
+        let key = try await claim(host)
+        let (_, writer, _) = try await enrollDecisionWriter(host: host, producer: UUID())
+        let plan = try await host.debugPrepareUsageDecision(.writerRoot(writer: writer), now: now)
+        let root = try await host.debugCommitUsageDecision(plan)
+        let db = try await host.store.db()
+        let dates = ISO8601DateFormatter()
+        dates.formatOptions = [.withFullDate]
+        dates.timeZone = TimeZone(secondsFromGMT: 0)
+        try db.transaction {
+            for i in 0..<10_000 {
+                let date = dates.string(from: Date(timeIntervalSince1970: 946_684_800 + Double(i) * 86_400))
+                let day = UsageSummaryDay(scope: "group", subject: nil, tool: .codex, day: date, micros: 10, tokens: 1,
+                                          ledgerTokens: 1, unpricedTokens: 0, models: [], sources: ["full_snapshot"])
+                // A daily record may never supply an authority's stream head,
+                // even if its payload claims the authority's identifier.
+                let payload = i == 9_999 ? day.payload.setting("id", .string("authority/1/\(key.device)")) : day.payload
+                let bytes = try payload.encoded()
+                let rowKey = Data(String(format: "%05d", i).utf8)
+                try db.run("INSERT INTO records VALUES (?,?,?,?,?,?,?,?,?,?,?)", [
+                    .int(SyncStore.Phase.visible.rawValue), .text(SyncCollection.usageSummary), .text(key.device),
+                    .int(255), .bytes(rowKey), .int(10_000), .int(1), .bytes(Data()), .bytes(Data()), .bytes(bytes), .int(0)
+                ])
+            }
+        }
+        let start = ContinuousClock.now
+        let controls = try await host.debugUsageDecisions(now: now)
+        print("summary controls, 10000 daily rows: \(ContinuousClock.now - start)")
+        XCTAssertEqual(controls.subjects.selected[writer]?.digest, root)
+    }
+
+    func testReaderAdoptsCalculatedPauseKeepingPinnedWriterAfterMarkerMoves() async throws {
+        let (relay, nodes) = try await group()
+        defer { relay.kill() }
+        let host = nodes[0]
+        let key = try await claim(host)
+        let (subject, producer) = try await createSharedSubject(host)
+        let (writer, id, heartbeat) = try await enrollDecisionWriter(host: host, producer: producer)
+        let controls = try await host.debugUsageDecisions(now: now)
+        let root = try XCTUnwrap(controls.subjects.selected[subject])
+        let via = producer.uuidString.lowercased()
+        let marker = UsageSummaryInput.Marker(via: via, hour: UPF.now - 3600)
+        var input = UPF.input(devices: [UPF.full(key.device), UPF.writer(id, marker: marker)],
+            feeds: [UPF.feed([UPF.fact("history", t: UPF.now - 7200, input: 8)], importer: key.device,
+                             subject: subject, via: via)], subjects: [root])
+        let open = try UsageProjection.run(input).get().states
+        XCTAssertEqual(open.first { $0.subject == subject }?.writers, [id])
+        try await publish(host, key: key, states: open.map(\.payload))
+        try await nodes[1].pull()
+        let reader = SyncViewer(engine: nodes[1])
+        let initial = try await reader.debugUsageSummary()
+        XCTAssertEqual(initial?.status, .current)
+        let newVia = UUID().uuidString.lowercased()
+        try await writer.sendHeartbeat(heartbeat.setting("replaces", heartbeat["replaces"]?.setting("via", .string(newVia))))
+        input.devices[1].marker = .init(via: newVia, hour: marker.hour)
+        input.reference = .init(states: open)
+        let coverage = UPF.coverage([], subject: subject, via: via, state: "withdrawn")
+        input.legacyFeeds = [UPF.feed([], importer: key.device, subject: subject, via: via, coverage: coverage)]
+        let paused = try UsageProjection.run(input).get().states
+        XCTAssertEqual(paused.first { $0.subject == subject }?.writers, [id])
+        try await publish(host, key: key, states: paused.map(\.payload))
+        try await nodes[1].pull()
+        let adopted = try await reader.debugUsageSummary()
+        XCTAssertEqual(adopted?.status, .current)
+        XCTAssertEqual(adopted?.accepted?.states.first { $0["subject"] == .string(subject) }?["history_reason"],
+                       .string("sharing_paused"))
+    }
+}

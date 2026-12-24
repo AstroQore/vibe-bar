@@ -765,6 +765,8 @@ public actor SyncStore {
     package struct VisiblePage: Sendable {
         /// Payloads whose top-level `kind` is one of the kinds asked for.
         package let payloads: [SyncJSON]
+        /// The publishing head for each payload, in the same order.
+        package let headNumbers: [Int64]
         /// The next page's start, or nil when the scan reached the end.
         package let next: VisibleCursor?
     }
@@ -793,7 +795,7 @@ public actor SyncStore {
                                     containing: Data? = nil) throws -> VisiblePage {
         precondition(!kinds.isEmpty && limit > 0, "a paged read names its kinds and a positive page size")
         var sql = """
-            SELECT bucket,key,payload FROM records
+            SELECT bucket,key,payload,head FROM records
             WHERE phase=? AND collection=? AND owner=? AND payload IS NOT NULL AND LENGTH(payload)<=?
             """
         var values: [Value] = [.int(Phase.visible.rawValue), .text(collection), .text(owner), .int(Int64(maximumPayloadBytes))]
@@ -813,17 +815,19 @@ public actor SyncStore {
         }
         let rows = try db.all(sql + " ORDER BY bucket,key LIMIT ?", values + [.int(Int64(limit))])
         var payloads: [SyncJSON] = []
+        var headNumbers: [Int64] = []
         for row in rows {
-            guard let data = row[2].bytes else { continue }
+            guard let data = row[2].bytes, let head = row[3].int else { continue }
             let value = try SyncJSON.parse(data)
             guard let kind = value["kind"]?.text, kinds.contains(kind) else { continue }
             payloads.append(value)
+            headNumbers.append(head)
         }
         let next = rows.count == limit ? rows.last.flatMap { row -> VisibleCursor? in
             guard let bucket = row[0].int, let key = row[1].bytes else { return nil }
             return VisibleCursor(bucket: bucket, key: key)
         } : nil
-        return VisiblePage(payloads: payloads, next: next)
+        return VisiblePage(payloads: payloads, headNumbers: headNumbers, next: next)
     }
 
     private static func consentControlSubject(_ bytes: Data) -> String? {
@@ -1020,23 +1024,6 @@ public actor SyncStore {
             visibleSummary: visibleHeads(collection: SyncCollection.usageSummary),
             visibleUsage: visibleHeads(collection: SyncCollection.usage), visibleDevice: includeDevice ? visibleHeads(collection: "device") : [:]
         )
-    }
-
-    package func summaryControlHeads(owner: String) throws -> [String: Int64] {
-        try Self.summaryControlHeads(db(), owner: owner)
-    }
-
-    package static func summaryControlHeads(_ db: SyncDatabase, owner: String) throws -> [String: Int64] {
-        var result: [String: Int64] = [:]
-        try db.rows("""
-            SELECT head,payload FROM records WHERE phase=? AND collection=? AND owner=? AND payload IS NOT NULL
-            """, [.int(Phase.visible.rawValue), .text(SyncCollection.usageSummary), .text(owner)]) { row in
-            guard let head = row[0].int, let bytes = row[1].bytes, let value = try? SyncJSON.parse(bytes),
-                  let id = value["id"]?.text,
-                  id.hasPrefix("authority/") || id.hasPrefix("subject/") || id.hasPrefix("withdraw/") else { return }
-            result[id] = head
-        }
-        return result
     }
 
     package func libraryState(_ key: String) throws -> Data? {

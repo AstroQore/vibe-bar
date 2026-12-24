@@ -227,8 +227,11 @@ extension SyncViewer {
         var moved: [String: Set<String>] = [:]
         for pin in prior {
             let state = pin.state
-            guard let via = state.legacyVia else { continue }
-            for writer in state.writers where !state.bindings.contains(where: { $0.writer == writer && $0.binding == "bind" }) {
+            guard let via = state.legacyVia, let next = states.first(where: { $0.subject == state.subject }) else { continue }
+            // A marker can explain moving an unbound writer out of the
+            // paused state. It does not invalidate a retained writer.
+            for writer in state.writers where !next.writers.contains(writer) &&
+                !state.bindings.contains(where: { $0.writer == writer && $0.binding == "bind" }) {
                 if let marker = writerMarkers[writer], marker != via {
                     moved[state.subject, default: []].insert(writer)
                 }
@@ -341,7 +344,7 @@ extension SyncViewer {
                                                        maximumPayloadBytes: maximum, after: cursor, limit: limit)
         }
         func controlsPages(_ owners: [String], kinds: [SyncUsageSummary.Kind],
-                           consume: (String, SyncJSON) -> Void) async throws -> Bool {
+                           consume: (String, SyncJSON, Int64) -> Void) async throws -> Bool {
             let names = kinds.map(\.rawValue)
             return try await Self.readPages(owners: owners, kinds: names, pageSize: 32, fetch: { owner, cursor, limit in
                 try await page(owner, SyncCollection.usageSummary, names,
@@ -373,22 +376,32 @@ extension SyncViewer {
             if !contributes { omittable.insert(owner) }
         }
         var claims: [SyncUsageSummary.Claim] = []
+        var claimHeads: [String: [String: Int64]] = [:]
         var checkpoints: [String: [SyncUsageSummary.Checkpoint]] = [:]
         var revisions: [UsageSummaryInput.SubjectRevision] = []
         var consents: [SyncUsageSummary.Consent] = []
         var receipts: [SyncUsageSummary.BindingReceipt] = []
-        guard try await controlsPages(summaryOwners.readable, kinds: [.authority, .checkpoint, .subject, .consent, .binding], consume: { owner, payload in
+        guard try await controlsPages(summaryOwners.readable, kinds: [.authority, .checkpoint, .subject, .consent, .binding], consume: { owner, payload, head in
             switch payload["kind"]?.text {
             case SyncUsageSummary.Kind.authority.rawValue:
-                if let claim = try? SyncUsageSummary.Claim(payload, owner: owner) { claims.append(claim) }
+                if let claim = try? SyncUsageSummary.Claim(payload, owner: owner) {
+                    claims.append(claim)
+                    claimHeads[owner, default: [:]][claim.digest] = head
+                }
             case SyncUsageSummary.Kind.checkpoint.rawValue:
                 if let checkpoint = try? SyncUsageSummary.Checkpoint(payload) { checkpoints[owner, default: []].append(checkpoint) }
             case SyncUsageSummary.Kind.binding.rawValue:
                 if let receipt = try? SyncUsageSummary.BindingReceipt(payload, owner: owner) { receipts.append(receipt) }
             case SyncUsageSummary.Kind.consent.rawValue:
-                if let consent = try? SyncUsageSummary.Consent(payload, owner: owner) { consents.append(consent) }
+                if var consent = try? SyncUsageSummary.Consent(payload, owner: owner) {
+                    if consent.action == "withdraw" { consent.streamHead = head }
+                    consents.append(consent)
+                }
             case SyncUsageSummary.Kind.subject.rawValue:
-                if let revision = UsageSummaryInput.subjectRevision(payload, owner: owner) { revisions.append(revision) }
+                if var revision = UsageSummaryInput.subjectRevision(payload, owner: owner) {
+                    revision.streamHead = head
+                    revisions.append(revision)
+                }
             default: break
             }
         }) else { return nil }
@@ -400,7 +413,7 @@ extension SyncViewer {
         let predecessorOwners = claims.contains { $0.reason == "restart" && $0.predecessorManifest != nil }
             ? summaryOwners.readable : Array(parentOwners)
         if !predecessorDigests.isEmpty {
-            guard try await controlsPages(predecessorOwners, kinds: [.manifest], consume: { _, payload in
+            guard try await controlsPages(predecessorOwners, kinds: [.manifest], consume: { _, payload, _ in
                 if let manifest = try? SyncUsageSummary.Manifest(payload), predecessorDigests.contains(manifest.digest) {
                     predecessors.append(manifest)
                 }
@@ -431,37 +444,13 @@ extension SyncViewer {
         let authority = SyncUsageSummary.authority(claims: claims, checkpoints: checkpoints,
             manifests: predecessors, roster: pin,
             unavailableOwners: summaryOwners.unavailable, omittableInputs: omittable, unreadCheckpoints: unreadCheckpoints, verifiedRestartHistory: verifiedRestartHistory)
-        let evidenceOwners = Set(revisions.map(\.owner)).union(consents.map(\.owner))
-        for owner in evidenceOwners {
-            let heads: [String: Int64]
-            if let connection {
-                heads = try connection.read { try SyncStore.summaryControlHeads($0, owner: owner) }
-            } else {
-                heads = try await engine.store.summaryControlHeads(owner: owner)
-            }
-            let claimHeads = Dictionary(uniqueKeysWithValues: claims.filter { $0.publisher == owner }.compactMap { claim in
-                heads["authority/\(claim.epoch)/\(owner)"].map { (claim.digest, $0) }
-            })
-            for index in revisions.indices where revisions[index].owner == owner {
-                let revision = revisions[index]
-                if let operation = revision.operationID {
-                    revisions[index].streamHead = heads["subject/\(revision.subject)/\(revision.revision)/\(operation)"]
-                }
-            }
-            for index in consents.indices where consents[index].owner == owner && consents[index].action == "withdraw" {
-                let consent = consents[index]
-                consents[index].streamHead = heads["withdraw/\(consent.subject)/\(consent.grant)"]
-            }
-            revisions.removeAll { root in
-                guard root.owner == owner, root.origin == "writer", root.revision == 1 else { return false }
-                guard let op = root.operationID else { return true }
-                let head = heads["subject/\(root.subject)/1/\(op)"] ?? 0
-                return !SyncUsageSummary.writerRootAuthorized(root, head: head, claimHeads: claimHeads,
-                                                             validClaims: authority.validClaims)
-            }
+        revisions.removeAll { root in
+            guard root.origin == "writer", root.revision == 1 else { return false }
+            return !SyncUsageSummary.writerRootAuthorized(root, head: root.streamHead ?? 0,
+                claimHeads: claimHeads[root.owner] ?? [:], validClaims: authority.validClaims)
         }
         var handoffs: [UsageSummaryInput.HandoffRecord] = []
-        guard try await controlsPages(Array(authority.validClaims.keys), kinds: [.handoff], consume: { owner, payload in
+        guard try await controlsPages(Array(authority.validClaims.keys), kinds: [.handoff], consume: { owner, payload, _ in
             if let handoff = UsageSummaryInput.handoff(payload, owner: owner) { handoffs.append(handoff) }
         }) else { return nil }
         return .init(authority: authority, bindingReceipts: receipts, consents: consents, claims: claims, checkpoints: checkpoints, revisions: revisions,
