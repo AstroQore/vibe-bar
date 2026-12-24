@@ -24,6 +24,16 @@ extension Array where Element == Browser {
         allowKeychainPrompt: Bool = false,
         warmKeychainBrowsers: Set<String> = []
     ) -> [Browser] {
+        cookieImportCandidates(using: detection, allowKeychainPrompt: allowKeychainPrompt,
+                               warmKeychainBrowsers: warmKeychainBrowsers, recordInteractionCooldown: true)
+    }
+
+    func cookieImportCandidates(
+        using detection: BrowserDetection,
+        allowKeychainPrompt: Bool,
+        warmKeychainBrowsers: Set<String>,
+        recordInteractionCooldown: Bool
+    ) -> [Browser] {
         let candidates = filter { browser in
             if !allowKeychainPrompt,
                KeychainAccessGate.isDisabled,
@@ -46,7 +56,9 @@ extension Array where Element == Browser {
         }
         return candidates.filter { browser in
             warmKeychainBrowsers.contains(browser.rawValue)
-                || BrowserCookieAccessGate.shouldAttempt(browser)
+                || BrowserCookieAccessGate.shouldAttempt(
+                    browser, now: Date(), recordInteractionCooldown: recordInteractionCooldown
+                )
         }
     }
 

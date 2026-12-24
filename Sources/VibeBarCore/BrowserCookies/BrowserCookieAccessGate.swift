@@ -41,6 +41,10 @@ public enum BrowserCookieAccessGate {
     ///   with, so the read could only fail, and a failure that is not a
     ///   refusal must not park the browser in a denial cooldown.
     public static func shouldAttempt(_ browser: Browser, now: Date = Date()) -> Bool {
+        shouldAttempt(browser, now: now, recordInteractionCooldown: true)
+    }
+
+    static func shouldAttempt(_ browser: Browser, now: Date, recordInteractionCooldown: Bool) -> Bool {
         guard browser.usesKeychainForCookieDecryption else { return true }
         guard !KeychainAccessGate.isDisabled else { return false }
 
@@ -50,8 +54,10 @@ public enum BrowserCookieAccessGate {
                 if blockedUntil > now {
                     return false
                 }
-                state.deniedUntilByBrowser.removeValue(forKey: browser.rawValue)
-                persist(state)
+                if recordInteractionCooldown {
+                    state.deniedUntilByBrowser.removeValue(forKey: browser.rawValue)
+                    persist(state)
+                }
             }
             return true
         }
@@ -63,6 +69,7 @@ public enum BrowserCookieAccessGate {
         case .absent:
             return false
         case .interactionRequired:
+            guard recordInteractionCooldown else { return false }
             return lock.withLock { state in
                 loadIfNeeded(&state)
                 state.deniedUntilByBrowser[browser.rawValue] = now.addingTimeInterval(cooldownInterval)

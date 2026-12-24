@@ -7,8 +7,7 @@ import VibeBarCore
 final class AppEnvironment: ObservableObject {
     let accountStore: AccountStore
     let settingsStore: SettingsStore
-    @Published var consoleCreditWallets: [ConsoleCreditProvider: [APICredits]] = [:]
-    @Published var consoleCreditErrors: [ConsoleCreditProvider: QuotaError] = [:]
+    @Published var consoleCreditReadings: [ConsoleCreditProvider: ConsoleCreditReading] = [:]
     @Published var consoleCreditTasks: [ConsoleCreditProvider: Task<Void, Never>] = [:]
     let quotaService: QuotaService
     let scheduler: QuotaRefreshScheduler
@@ -956,6 +955,7 @@ final class AppEnvironment: ObservableObject {
         reloadProviderCredentialsAndRefresh()
         refreshConsoleCredits(.anthropic)
         refreshConsoleCredits(.typeSafe)
+        refreshConsoleCredits(.openAI)
         Task { @MainActor [weak self] in
             await self?.remoteProbeService.refresh()
         }

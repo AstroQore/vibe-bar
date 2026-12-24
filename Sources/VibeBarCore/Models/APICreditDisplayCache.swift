@@ -47,12 +47,24 @@ package final class APICreditDisplayCache {
             if let expiry = row.grant?.expiresAt {
                 value += " · " + L10n.Quota.ResetCredits.expiresAt(when: AppLocale.string(expiry, template: "yMMMd"))
             }
-            return Row(id: row.id, label: row.grant?.name ?? L10n.Quota.Misc.creditBalance,
-                              value: value, warning: row.expiresSoon)
+            let label = row.grant?.name
+                ?? (credits.source == .consoleSession ? Self.consoleGrantLabel(row.grant?.kind) : nil)
+                ?? L10n.Quota.Misc.creditBalance
+            return Row(id: row.id, label: label, value: value, warning: row.expiresSoon)
         }
         let result = Reading(rows: rows, nextChangeAt: projection.nextChangeAt)
         if readings[key] == nil, readings.count >= 64 { readings.removeAll(keepingCapacity: true) }
         readings[key] = result
         return result
+    }
+
+    private static func consoleGrantLabel(_ kind: APICreditGrant.Kind?) -> String? {
+        switch kind {
+        case .promotional, .subscriptionGrant: L10n.ResetJournal.creditGranted
+        case .purchased: L10n.Quota.Misc.creditBalance + " · " + L10n.Quota.Mode.remaining
+        case .monthly: L10n.Quota.Group.monthly
+        case .some(.other): L10n.Quota.Group.other
+        case nil: nil
+        }
     }
 }

@@ -10,48 +10,85 @@ public struct ConsoleBrowserCreditAccess: Sendable {
     }
 }
 
+private func readBrowserCredits(
+    candidates: [ConsoleCreditBrowserSession.CandidateBatch],
+    read: (String) async throws(APICreditReadFailure) -> APICredits
+) async -> ConsoleCreditObservation {
+    var attempted: Set<String> = []
+    for load in candidates {
+        if Task.isCancelled { break }
+        for header in load() where attempted.insert(header).inserted {
+            if Task.isCancelled { break }
+            do {
+                let credits = try await read(header)
+                return ConsoleCreditObservation(result: .success(credits), sessionIdentity: header.hashValue)
+            } catch .sessionExpired {
+                continue
+            } catch {
+                return ConsoleCreditObservation(result: .failure(error), sessionIdentity: header.hashValue)
+            }
+        }
+    }
+    return ConsoleCreditObservation(
+        result: .failure(attempted.isEmpty ? .noCredential : .sessionExpired), sessionIdentity: nil
+    )
+}
+
 public struct AnthropicConsoleCreditReader: APICreditReader {
     private static let organizationsURL = URL(string: "https://platform.claude.com/api/organizations")!
     private let http: ConsoleCreditHTTP
-    private let resolve: @Sendable (ConsoleBrowserCreditAccess) -> String?
+    private let resolve: @Sendable (ConsoleBrowserCreditAccess) -> [ConsoleCreditBrowserSession.CandidateBatch]
 
     public init() {
         self.init(http: ConsoleCreditHTTP()) {
-            ConsoleCreditBrowserSession.anthropic.resolve(allowKeychainPrompt: $0.allowKeychainPrompt)
+            ConsoleCreditBrowserSession.anthropic.candidates(allowKeychainPrompt: $0.allowKeychainPrompt)
         }
     }
 
-    init(http: ConsoleCreditHTTP, resolve: @escaping @Sendable (ConsoleBrowserCreditAccess) -> String?) {
+    init(http: ConsoleCreditHTTP, resolve: @escaping @Sendable (ConsoleBrowserCreditAccess) -> [ConsoleCreditBrowserSession.CandidateBatch]) {
         self.http = http
         self.resolve = resolve
     }
 
     public func readCredits(using credential: ConsoleBrowserCreditAccess) async -> Result<APICredits, APICreditReadFailure> {
-        guard let cookie = resolve(credential) else { return .failure(.noCredential) }
+        await readObservation(using: credential).result
+    }
+
+    package func readObservation(using credential: ConsoleBrowserCreditAccess) async -> ConsoleCreditObservation {
+        await readBrowserCredits(candidates: resolve(credential), read: readOrganizations)
+    }
+
+    private func readOrganizations(cookie: String) async throws(APICreditReadFailure) -> APICredits {
         let headers = ["Cookie": cookie]
-        do throws(APICreditReadFailure) {
-            let data = try await http.get(Self.organizationsURL, headers: headers)
-            let organizations = try Self.parseOrganizations(data)
-            var wallets: [APICreditWallet] = []
-            let observedAt = Date()
-            for organization in organizations {
-                let url = Self.organizationsURL.appending(path: organization.uuidString.lowercased())
-                    .appending(path: "prepaid/credits")
-                let data: Data
-                do {
-                    data = try await http.get(url, headers: headers)
-                } catch .denied {
-                    // An authenticated user can belong to organizations where
-                    // billing is available only to an administrator.
-                    continue
-                }
+        let data = try await http.get(Self.organizationsURL, headers: headers)
+        let organizations = try Self.parseOrganizations(data)
+        var wallets: [APICreditWallet] = []
+        var walletNumbers: [Int] = []
+        var denied = 0
+        var failures: [APICreditReadFailure] = []
+        let observedAt = Date()
+        for (index, organization) in organizations.enumerated() {
+            if Task.isCancelled { throw .temporarilyUnavailable }
+            let url = Self.organizationsURL.appending(path: organization.uuidString.lowercased())
+                .appending(path: "prepaid/credits")
+            do {
+                let data = try await http.get(url, headers: headers)
                 wallets.append(try Self.parseWallet(data, observedAt: observedAt))
+                walletNumbers.append(index + 1)
+            } catch .sessionExpired {
+                throw .sessionExpired
+            } catch .denied {
+                denied += 1
+            } catch {
+                failures.append(error)
             }
-            if wallets.isEmpty, !organizations.isEmpty { return .failure(.denied) }
-            return .success(APICredits(wallets: wallets, source: .consoleSession))
-        } catch {
-            return .failure(error)
         }
+        if wallets.isEmpty, !organizations.isEmpty { throw failures.first ?? .denied }
+        return APICredits(
+            wallets: wallets, source: .consoleSession,
+            organizations: .init(total: organizations.count, walletNumbers: walletNumbers,
+                                 denied: denied, failed: failures.count)
+        )
     }
 
     static func parseOrganizations(_ data: Data) throws(APICreditReadFailure) -> [UUID] {
@@ -78,10 +115,10 @@ public struct AnthropicConsoleCreditReader: APICreditReader {
         let balance = object["balance"] as? CreditJSON
         let money = balance?["money"] as? CreditJSON
         let credits = balance?["credits"] as? CreditJSON
-        let currency = (object["currency"] ?? money?["currency"]) as? String
-        guard currency == nil || currency == "USD" else { throw .decodingFailed }
+        let currency = object.nonNull("currency") ?? money?.nonNull("currency")
+        guard currency == nil || (currency as? String) == "USD" else { throw .decodingFailed }
 
-        let exponent = credits?["exponent"] ?? money?["exponent"]
+        let exponent = credits?.nonNull("exponent") ?? money?.nonNull("exponent")
         let total = minorAmount(object.amount("amount") ?? money?.amount("amount_minor"), exponent: exponent)
         let grants = tranches(in: object, key: "promo_tranches", kind: .promotional, exponent: exponent, at: observedAt)
             + tranches(in: object, key: "tranches", kind: .purchased, exponent: exponent, at: observedAt)
@@ -97,17 +134,20 @@ public struct AnthropicConsoleCreditReader: APICreditReader {
     ) -> [APICreditGrant] {
         object.creditObjects(key).enumerated().compactMap { index, tranche in
             let remainingMoney = (tranche["remaining"] as? CreditJSON)?["money"] as? CreditJSON
-            let currency = (tranche["currency"] ?? remainingMoney?["currency"]) as? String
-            guard currency == nil || currency == "USD",
+            let currency = tranche.nonNull("currency") ?? remainingMoney?.nonNull("currency")
+            guard currency == nil || (currency as? String) == "USD",
                   let remaining = minorAmount(
                     tranche.amount("remaining_amount_minor_units") ?? remainingMoney?.amount("amount_minor"),
-                    exponent: remainingMoney?["exponent"] ?? exponent
+                    exponent: remainingMoney?.nonNull("exponent") ?? exponent
                   ) else { return nil }
             let grantedMoney = (tranche["granted"] as? CreditJSON)?["money"] as? CreditJSON
-            let limit = minorAmount(
-                tranche.amount("granted_amount_minor_units") ?? grantedMoney?.amount("amount_minor"),
-                exponent: grantedMoney?["exponent"] ?? exponent
-            )
+            let grantedCurrency = grantedMoney?.nonNull("currency")
+            let limit = grantedCurrency == nil || (grantedCurrency as? String) == "USD"
+                ? minorAmount(
+                    tranche.amount("granted_amount_minor_units") ?? grantedMoney?.amount("amount_minor"),
+                    exponent: grantedMoney?.nonNull("exponent") ?? exponent
+                )
+                : nil
             return tranche.grant(
                 namespace: "anthropic-console", fallbackID: "\(key):\(index)", kind: kind,
                 remaining: remaining, limit: limit, expiresAt: tranche.creditDate("expires_at"),
@@ -133,29 +173,32 @@ public struct AnthropicConsoleCreditReader: APICreditReader {
 public struct TypeSafeConsoleCreditReader: APICreditReader {
     private static let endpoint = URL(string: "https://console.typesafe.ai/api/billing/overview")!
     private let http: ConsoleCreditHTTP
-    private let resolve: @Sendable (ConsoleBrowserCreditAccess) -> String?
+    private let resolve: @Sendable (ConsoleBrowserCreditAccess) -> [ConsoleCreditBrowserSession.CandidateBatch]
 
     public init() {
         self.init(http: ConsoleCreditHTTP()) {
-            ConsoleCreditBrowserSession.typeSafe.resolve(allowKeychainPrompt: $0.allowKeychainPrompt)
+            ConsoleCreditBrowserSession.typeSafe.candidates(allowKeychainPrompt: $0.allowKeychainPrompt)
         }
     }
 
-    init(http: ConsoleCreditHTTP, resolve: @escaping @Sendable (ConsoleBrowserCreditAccess) -> String?) {
+    init(http: ConsoleCreditHTTP, resolve: @escaping @Sendable (ConsoleBrowserCreditAccess) -> [ConsoleCreditBrowserSession.CandidateBatch]) {
         self.http = http
         self.resolve = resolve
     }
 
     public func readCredits(using credential: ConsoleBrowserCreditAccess) async -> Result<APICredits, APICreditReadFailure> {
-        guard let cookie = resolve(credential) else { return .failure(.noCredential) }
-        do throws(APICreditReadFailure) {
-            let data = try await http.get(Self.endpoint, headers: [
-                "Cookie": cookie, "Origin": "https://console.typesafe.ai"
-            ])
-            return .success(try Self.parse(data, observedAt: Date()))
-        } catch {
-            return .failure(error)
-        }
+        await readObservation(using: credential).result
+    }
+
+    package func readObservation(using credential: ConsoleBrowserCreditAccess) async -> ConsoleCreditObservation {
+        await readBrowserCredits(candidates: resolve(credential), read: readOverview)
+    }
+
+    private func readOverview(cookie: String) async throws(APICreditReadFailure) -> APICredits {
+        let data = try await http.get(Self.endpoint, headers: [
+            "Cookie": cookie, "Origin": "https://console.typesafe.ai"
+        ])
+        return try Self.parse(data, observedAt: Date())
     }
 
     static func parse(_ data: Data, observedAt: Date) throws(APICreditReadFailure) -> APICredits {
@@ -165,7 +208,7 @@ public struct TypeSafeConsoleCreditReader: APICreditReader {
         let grants = billing.creditObjects("credits").enumerated().compactMap { index, credit -> APICreditGrant? in
             guard let remaining = credit.amount("remaining") else { return nil }
             return credit.grant(
-                namespace: "typesafe-console", fallbackID: String(index), kind: .other, remaining: remaining,
+                namespace: "typesafe-console", fallbackID: String(index), kind: credit.grantKind, remaining: remaining,
                 limit: credit.amount("amount"), expiresAt: credit.creditDate("expiresAt"), observedAt: observedAt
             )
         }
@@ -188,15 +231,24 @@ public struct OpenAIConsoleCreditReader: APICreditReader {
     init(http: ConsoleCreditHTTP) { self.http = http }
 
     public func readCredits(using credential: String) async -> Result<APICredits, APICreditReadFailure> {
-        let token = credential.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard token.hasPrefix("sess-"), token.utf8.count > 5, token.utf8.allSatisfy({ (0x21...0x7e).contains($0) }) else {
-            return .failure(.noCredential)
-        }
         do throws(APICreditReadFailure) {
+            let token = try OpenAIConsoleCredentialStore.validatedToken(credential)
             let data = try await http.get(Self.endpoint, headers: ["Authorization": "Bearer \(token)"])
             return .success(try Self.parse(data, observedAt: Date()))
         } catch {
             return .failure(error)
+        }
+    }
+
+    package func readStoredObservation() async -> ConsoleCreditObservation {
+        do {
+            let token = try OpenAIConsoleCredentialStore.read()
+            let result = await readCredits(using: token)
+            return ConsoleCreditObservation(result: result, sessionIdentity: token.hashValue)
+        } catch KeychainStore.KeychainError.itemNotFound {
+            return ConsoleCreditObservation(result: .failure(.noCredential), sessionIdentity: nil)
+        } catch {
+            return ConsoleCreditObservation(result: .failure(.vaultUnavailable), sessionIdentity: nil)
         }
     }
 
@@ -213,7 +265,7 @@ public struct OpenAIConsoleCreditReader: APICreditReader {
             }
             guard let remaining else { return nil }
             return grant.grant(
-                namespace: "openai-console", fallbackID: String(index), kind: .other, remaining: remaining,
+                namespace: "openai-console", fallbackID: String(index), kind: grant.grantKind, remaining: remaining,
                 limit: limit, expiresAt: grant.creditDate("expires_at"), observedAt: observedAt,
                 startsAt: grant.creditDate("effective_at")
             )
@@ -256,6 +308,11 @@ private extension CreditJSON {
         return decimal
     }
 
+    func nonNull(_ key: String) -> Any? {
+        guard let value = self[key], !(value is NSNull) else { return nil }
+        return value
+    }
+
     func amount(_ key: String) -> Decimal? {
         self[key].flatMap(Self.decimal)
     }
@@ -266,6 +323,10 @@ private extension CreditJSON {
         }
         guard let string = self[key] as? String else { return nil }
         return try? Date(string, strategy: .iso8601)
+    }
+
+    var grantKind: APICreditGrant.Kind {
+        (self["kind"] as? String).flatMap(APICreditGrant.Kind.init(rawValue:)) ?? .other
     }
 
     func grant(

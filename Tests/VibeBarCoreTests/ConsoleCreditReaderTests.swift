@@ -60,11 +60,14 @@ final class ConsoleCreditReaderTests: XCTestCase {
                 throw URLError(.unsupportedURL)
             }
             return (data, Self.response(request, 200))
-        }, resolve: { _ in "sessionKey=fixture" })
+        }, resolve: { _ in [{ ["sessionKey=fixture"] }] })
 
         let credits = try await reader.readCredits(using: .init()).get()
         XCTAssertEqual(credits.source, .consoleSession)
         XCTAssertEqual(credits.wallets.map(\.total), [1.23, 0])
+        XCTAssertEqual(credits.organizations?.walletNumbers, [1, 3])
+        XCTAssertEqual(credits.organizations?.denied, 1)
+        XCTAssertEqual(credits.organizations?.failed, 0)
         XCTAssertTrue(credits.wallets.allSatisfy(\.grants.isEmpty))
         let serialized = String(decoding: try JSONEncoder().encode(credits), as: UTF8.self)
         XCTAssertFalse(serialized.contains(first))
@@ -82,7 +85,7 @@ final class ConsoleCreditReaderTests: XCTestCase {
                 return (list, Self.response(request, 200))
             }
             return (Data(), Self.response(request, 403))
-        }, resolve: { _ in "sessionKey=fixture" })
+        }, resolve: { _ in [{ ["sessionKey=fixture"] }] })
         let result = await reader.readCredits(using: .init())
         XCTAssertEqual(result, .failure(.denied))
     }
@@ -101,7 +104,7 @@ final class ConsoleCreditReaderTests: XCTestCase {
             return (data, Self.response(request, 200))
         }, resolve: { access in
             XCTAssertTrue(access.allowKeychainPrompt)
-            return "session=fixture"
+            return [{ ["session=fixture"] }]
         })
         let result = try await reader.readCredits(using: .init(allowKeychainPrompt: true)).get()
         let wallet = try XCTUnwrap(result.wallets.first)
@@ -142,9 +145,9 @@ final class ConsoleCreditReaderTests: XCTestCase {
         ]
         for (status, expected) in cases {
             let http = ConsoleCreditHTTP { request in (Data(), Self.response(request, status)) }
-            let anthropic = await AnthropicConsoleCreditReader(http: http, resolve: { _ in "sessionKey=fixture" })
+            let anthropic = await AnthropicConsoleCreditReader(http: http, resolve: { _ in [{ ["sessionKey=fixture"] }] })
                 .readCredits(using: .init())
-            let typeSafe = await TypeSafeConsoleCreditReader(http: http, resolve: { _ in "session=fixture" })
+            let typeSafe = await TypeSafeConsoleCreditReader(http: http, resolve: { _ in [{ ["session=fixture"] }] })
                 .readCredits(using: .init())
             let openAI = await OpenAIConsoleCreditReader(http: http).readCredits(using: "sess-fixture")
             XCTAssertEqual(anthropic, .failure(expected))
@@ -170,9 +173,9 @@ final class ConsoleCreditReaderTests: XCTestCase {
         let openAI = OpenAIConsoleCreditReader(http: http)
         for credential in ["", "sk-fixture", "sk-admin-fixture", "sess-", "sess-fixture\r\nInjected: fixture"] {
             let result = await openAI.readCredits(using: credential)
-            XCTAssertEqual(result, .failure(.noCredential))
+            XCTAssertEqual(result, .failure(credential.isEmpty ? .noCredential : .requiresConsoleSession))
         }
-        let result = await AnthropicConsoleCreditReader(http: http, resolve: { _ in nil }).readCredits(using: .init())
+        let result = await AnthropicConsoleCreditReader(http: http, resolve: { _ in [] }).readCredits(using: .init())
         XCTAssertEqual(result, .failure(.noCredential))
     }
 
@@ -189,6 +192,7 @@ final class ConsoleCreditReaderTests: XCTestCase {
         XCTAssertNil(openAI.wallets.first?.granted)
         let partial = try OpenAIConsoleCreditReader.parse(Data(#"{"total_used":3}"#.utf8), observedAt: Self.now)
         XCTAssertNil(partial.wallets.first?.total)
+        XCTAssertFalse(partial.hasAmounts(at: Self.now))
         XCTAssertThrowsError(try AnthropicConsoleCreditReader.parseWallet(
             Data(#"{"promo_tranches":[]}"#.utf8), observedAt: Self.now
         ))
@@ -215,10 +219,10 @@ final class ConsoleCreditReaderTests: XCTestCase {
             Self.cookie("console.typesafe.ai", "other", "unrelated")
         ]
         XCTAssertEqual(
-            ConsoleCreditBrowserSession.anthropic.header(from: records, now: Self.now), "sessionKey=anthropic-fixture"
+            ConsoleCreditBrowserSession.anthropic.headers(from: records, now: Self.now), ["sessionKey=anthropic-fixture"]
         )
         XCTAssertEqual(
-            ConsoleCreditBrowserSession.typeSafe.header(from: records, now: Self.now), "session=typesafe-fixture"
+            ConsoleCreditBrowserSession.typeSafe.headers(from: records, now: Self.now), ["session=typesafe-fixture"]
         )
     }
 
@@ -233,6 +237,125 @@ final class ConsoleCreditReaderTests: XCTestCase {
         settings.enabledConsoleCredits = [.anthropic, .openAI]
         let roundTrip = try decoder.decode(AppSettings.self, from: encoder.encode(settings))
         XCTAssertEqual(roundTrip.enabledConsoleCredits, [.anthropic, .openAI])
+    }
+
+    func testAnthropicNullCurrencyAndExponentFallBackToNestedMoney() throws {
+        let data = Data("""
+        {
+          "currency": null,
+          "balance": {"credits": {"exponent": null}, "money": {"currency": "USD", "exponent": 3, "amount_minor": 4000}},
+          "tranches": [
+            {"currency": null, "remaining": {"money": {"currency": "EUR", "amount_minor": 900}}},
+            {"currency": null, "remaining": {"money": {"currency": "USD", "exponent": null, "amount_minor": 1250}},
+             "granted": {"money": {"currency": "USD", "exponent": null, "amount_minor": 2000}}}
+          ]
+        }
+        """.utf8)
+        let wallet = try AnthropicConsoleCreditReader.parseWallet(data, observedAt: Self.now)
+        XCTAssertEqual(wallet.total, 4)
+        XCTAssertEqual(wallet.grants.map(\.remaining), [1.25])
+        XCTAssertEqual(wallet.grants.map(\.limit), [2])
+        XCTAssertThrowsError(try AnthropicConsoleCreditReader.parseWallet(
+            Data(#"{"currency":null,"balance":{"money":{"currency":"EUR","amount_minor":100}}}"#.utf8),
+            observedAt: Self.now
+        ))
+    }
+
+    func testAnthropicKeepsSuccessfulWalletsWhenOtherOrganizationsFail() async throws {
+        let ids = (1...5).map { "00000000-0000-0000-0000-00000000000\($0)" }
+        let reader = AnthropicConsoleCreditReader(http: ConsoleCreditHTTP { request in
+            if request.url?.lastPathComponent == "organizations" {
+                let list = try JSONEncoder().encode(ids.map { ["uuid": $0] })
+                return (list, Self.response(request, 200))
+            }
+            let path = request.url!.pathComponents
+            let org = path[path.count - 3]
+            switch ids.firstIndex(of: org) {
+            case 0: return (Data(), Self.response(request, 404))
+            case 1: return (Data(), Self.response(request, 503))
+            case 2: return (Data(#"{"amount":123}"#.utf8), Self.response(request, 200))
+            case 3: return (Data(), Self.response(request, 429))
+            default: return (Data(#"{}"#.utf8), Self.response(request, 200))
+            }
+        }, resolve: { _ in [{ ["sessionKey=fixture"] }] })
+        let credits = try await reader.readCredits(using: .init()).get()
+        XCTAssertEqual(credits.wallets.map(\.total), [1.23])
+        XCTAssertEqual(credits.organizations?.walletNumbers, [3])
+        XCTAssertEqual(credits.organizations?.failed, 4)
+    }
+
+    func testAnthropicDistinguishesNoAPIOrganizationsFromAllFailed() async throws {
+        let reader = AnthropicConsoleCreditReader(http: ConsoleCreditHTTP { request in
+            XCTAssertEqual(request.url?.lastPathComponent, "organizations")
+            return (Data(#"[{"capabilities":["chat"]}]"#.utf8), Self.response(request, 200))
+        }, resolve: { _ in [{ ["sessionKey=fixture"] }] })
+        let empty = try await reader.readCredits(using: .init()).get()
+        XCTAssertEqual(empty.organizations?.total, 0)
+        XCTAssertTrue(empty.wallets.isEmpty)
+
+        let failed = AnthropicConsoleCreditReader(http: ConsoleCreditHTTP { request in
+            if request.url?.lastPathComponent == "organizations" {
+                return (
+                    Data(#"[{"uuid":"00000000-0000-0000-0000-000000000001"}]"#.utf8),
+                    Self.response(request, 200)
+                )
+            }
+            return (Data(), Self.response(request, 429))
+        }, resolve: { _ in [{ ["sessionKey=fixture"] }] })
+        let result = await failed.readCredits(using: .init())
+        XCTAssertEqual(result, .failure(.rateLimited))
+    }
+
+    func testAnthropicRetriesOrganization401WithFreshSession() async throws {
+        let reader = AnthropicConsoleCreditReader(http: ConsoleCreditHTTP { request in
+            if request.url?.lastPathComponent == "organizations" {
+                return (
+                    Data(#"[{"uuid":"00000000-0000-0000-0000-000000000001"}]"#.utf8),
+                    Self.response(request, 200)
+                )
+            }
+            if request.value(forHTTPHeaderField: "Cookie") == "sessionKey=expired" {
+                return (Data(), Self.response(request, 401))
+            }
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Cookie"), "sessionKey=valid")
+            return (Data(#"{"amount":200}"#.utf8), Self.response(request, 200))
+        }, resolve: { _ in [{ ["sessionKey=expired", "sessionKey=valid"] }] })
+        let credits = try await reader.readCredits(using: .init()).get()
+        XCTAssertEqual(credits.wallets.map(\.total), [2])
+    }
+
+    func testTypeSafeTriesLaterBrowserOn401AndStopsAfterSuccess() async throws {
+        let reader = TypeSafeConsoleCreditReader(http: ConsoleCreditHTTP { request in
+            switch request.value(forHTTPHeaderField: "Cookie") {
+            case "session=expired":
+                return (Data(), Self.response(request, 401))
+            case "session=valid":
+                return (Data(#"{"billing":{"balance":2}}"#.utf8), Self.response(request, 200))
+            default:
+                XCTFail("Unexpected cookie")
+                throw URLError(.unsupportedURL)
+            }
+        }, resolve: { _ in [
+            { ["session=expired"] },
+            { ["session=valid"] },
+            { XCTFail("Successful reading must stop further imports"); return [] }
+        ] })
+        let credits = try await reader.readCredits(using: .init()).get()
+        XCTAssertEqual(credits.wallets.map(\.total), [2])
+    }
+
+    func testFailedRefreshRetainsOnlyTheSameSessionReading() {
+        let credits = APICredits(wallets: [.init(unit: "USD", observedAt: Self.now, total: 2)], source: .consoleSession)
+        var reading = ConsoleCreditReading()
+        reading.record(.init(result: .success(credits), sessionIdentity: 1))
+        reading.record(.init(result: .failure(.rateLimited), sessionIdentity: 1))
+        XCTAssertEqual(reading.credits?.wallets.first?.observedAt, Self.now)
+        XCTAssertEqual(reading.failure, .rateLimited)
+        reading.record(.init(result: .failure(.temporarilyUnavailable), sessionIdentity: 2))
+        XCTAssertNil(reading.credits)
+        reading.record(.init(result: .success(credits), sessionIdentity: 2))
+        reading.record(.init(result: .failure(.noCredential), sessionIdentity: nil))
+        XCTAssertNil(reading.credits)
     }
 
     private static func response(_ request: URLRequest, _ status: Int) -> HTTPURLResponse {

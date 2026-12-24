@@ -11,38 +11,57 @@ struct ConsoleCreditBrowserSession: Sendable {
     static let anthropic = Self(host: "platform.claude.com", name: "sessionKey", requestPath: "/api/organizations")
     static let typeSafe = Self(host: "console.typesafe.ai", name: "session", requestPath: "/api/billing/overview")
 
-    func resolve(allowKeychainPrompt: Bool) -> String? {
-        let order = BrowserCookieImportPreference.order
-        let browsers = order.cookieImportCandidates(
-            using: BrowserDetection(), allowKeychainPrompt: allowKeychainPrompt
+    /// Load one browser at a time so a valid session avoids later imports.
+    typealias CandidateBatch = @Sendable () -> [String]
+
+    func candidates(allowKeychainPrompt: Bool) -> [CandidateBatch] {
+        let detection = BrowserDetection()
+        let preferred = BrowserCookieImportPreference.order
+        let warm = MiscCookieResolver.warmKeychainBrowserIDs
+        let order = allowKeychainPrompt
+            ? MiscCookieResolver.cooldownPartition(preferred, detection: detection).eligible
+            : preferred
+        let interactive = allowKeychainPrompt
+            ? order.cookieImportCandidates(using: detection, allowKeychainPrompt: true)
+            : []
+        let silent = order.cookieImportCandidates(
+            using: detection, allowKeychainPrompt: false, warmKeychainBrowsers: warm,
+            recordInteractionCooldown: false
         )
-        let client = BrowserCookieClient()
-        let query = BrowserCookieQuery(domains: [host], domainMatch: .exact)
-        for browser in browsers {
-            guard !Task.isCancelled else { return nil }
-            guard let stores = try? client.vibeBarRecords(
-                matching: query, in: browser, allowKeychainPrompt: allowKeychainPrompt
-            ) else { continue }
-            for store in stores {
-                if let header = header(from: store.records, now: query.referenceDate) {
-                    return header
-                }
-            }
+        let browsers = interactive + silent.filter { !interactive.contains($0) }
+        return browsers.map { browser in
+            let mayPrompt = interactive.contains(browser)
+            return { loadHeaders(in: browser, mayPrompt: mayPrompt) }
         }
-        return nil
     }
 
-    func header(from records: [BrowserCookieRecord], now: Date) -> String? {
-        let candidates = records.filter { record in
+    private func loadHeaders(in browser: Browser, mayPrompt: Bool) -> [String] {
+        let query = BrowserCookieQuery(domains: [host], domainMatch: .exact)
+        let stores: [BrowserCookieStoreRecords]
+        do {
+            // Candidate selection already checked access without installing
+            // a shared cooldown during silent preflight.
+            stores = try BrowserCookieClient().records(matching: query, in: browser, logger: nil)
+        } catch {
+            if mayPrompt { BrowserCookieAccessGate.recordIfNeeded(error) }
+            MiscCookieResolver.clearKeychainWarmth(browser)
+            return []
+        }
+        let headers = stores.flatMap { headers(from: $0.records, now: query.referenceDate) }
+        if !headers.isEmpty { MiscCookieResolver.markKeychainWarm(browser) }
+        return headers
+    }
+
+    func headers(from records: [BrowserCookieRecord], now: Date) -> [String] {
+        records.filter { record in
             record.domain.lowercased() == host && record.name == name
                 && (record.expires.map { $0 > now } ?? true)
                 && record.path.hasPrefix("/")
                 && (requestPath == record.path
                     || requestPath.hasPrefix(record.path.hasSuffix("/") ? record.path : record.path + "/"))
                 && Self.isCookieValue(record.value)
-        }
-        guard let record = candidates.max(by: { $0.path.count < $1.path.count }) else { return nil }
-        return "\(name)=\(record.value)"
+        }.sorted { $0.path.count > $1.path.count }
+            .map { "\(name)=\($0.value)" }
     }
 
     private static func isCookieValue(_ value: String) -> Bool {

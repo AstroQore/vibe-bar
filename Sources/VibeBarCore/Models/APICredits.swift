@@ -12,10 +12,24 @@ public struct APICredits: Codable, Hashable, Sendable {
     public let source: Source
     public let topupURL: URL?
 
+    package struct OrganizationCoverage: Codable, Hashable, Sendable {
+        package let total: Int
+        package let walletNumbers: [Int]
+        package let denied: Int
+        package let failed: Int
+    }
+
+    package let organizations: OrganizationCoverage?
+
     public init(wallets: [APICreditWallet], source: Source, topupURL: URL? = nil) {
+        self.init(wallets: wallets, source: source, topupURL: topupURL, organizations: nil)
+    }
+
+    init(wallets: [APICreditWallet], source: Source, topupURL: URL? = nil, organizations: OrganizationCoverage?) {
         self.wallets = wallets
         self.source = source
         self.topupURL = topupURL
+        self.organizations = organizations
     }
 
     public var hasAmounts: Bool { hasAmounts(at: Date()) }
