@@ -1344,10 +1344,16 @@ The misc-providers feature (see § 12 below) needs:
 - to read other browsers' cookie SQLite databases from
   `~/Library/Application Support/...` and decrypt them via the
   Keychain "Chrome Safe Storage" entry;
+- to read Cursor.app's `cursorAuth/accessToken` from `state.vscdb`
+  in read-only mode for the explicit account-events diagnostic. Only
+  when SpaceXAI is enabled and the envelope and macOS ciphertext are
+  recognized does the probe read the Keychain "Cursor Safe Storage"
+  item. The password and plaintext token stay in memory. The probe
+  leaves both the Keychain and Cursor files untouched;
 - to spawn `lsof -p <pid>` and parse another process's command line,
   so we can find the AntiGravity language-server port and CSRF token.
 
-Both capabilities are blocked by `com.apple.security.app-sandbox`
+These capabilities are blocked by `com.apple.security.app-sandbox`
 even with file-access exceptions; the Keychain is identity-scoped and
 the process introspection requires entitlements Apple does not
 publicly grant. Codexbar (the reference project) explicitly drops the
@@ -2680,10 +2686,15 @@ leaves it out unless `tools` names `cursor`; the Grok account answers
 `subProvider: "X Subscription"`. Its cached data and Keychain items stay.
 A Grok account that is not unified keeps the legacy behaviour, including
 the pairing with a unified Cursor seat by reset (`SharedPoolSummary.make(grok:cursor:)`).
-Cursor 3.32+ encrypts its stored token at rest; `CursorAppAuthStore`
-recognises the shape (`x:y:<base64>`) and the adapter reports
-`QuotaError.cursorSessionEncrypted` instead of "No account found". Vibe Bar
-does not decrypt it and never reads the "Cursor Safe Storage" Keychain item.
+Cursor can wrap its stored token as `cursor-safe-storage:v1:<base64>`.
+Quota refresh reports `QuotaError.cursorSessionEncrypted` when that is
+the only session. MCP `status.get` with `cursorAccountEvents: true`
+explicitly runs the account-events probe for the last seven days. With
+SpaceXAI enabled and cost privacy mode off, a valid macOS `v10` blob
+can use the read-only "Cursor Safe Storage" Keychain grant. A denial
+is held for the app run or until `retryKeychainAccess()` is called.
+The probe returns only status and field presence counts. Its account
+events do not enter history, the usage ledger, or device sync.
 
 Every company and misc provider starts **hidden**: a fresh install shows
 none until onboarding or Settings turns one on

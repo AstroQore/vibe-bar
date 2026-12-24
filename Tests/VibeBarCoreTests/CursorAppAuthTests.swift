@@ -41,6 +41,123 @@ final class CursorAppAuthTests: XCTestCase {
         ))
     }
 
+
+    // Independent, fixed macOS safeStorage vector, made with OpenSSL using
+    // only the synthetic values below. The database holds ciphertext only.
+    static let fixturePassword = "fixture-safe-storage-password"
+    static let fixtureToken = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJhdXRoMHxmaXh0dXJlLWFjY291bnQiLCJlbWFpbCI6ImZpeHR1cmUtZW1haWxAZXhhbXBsZS5pbnZhbGlkIiwiZXhwIjoyMDAwMDAwMDAwfQ.fixtureSignature"
+    static let fixtureEncrypted = "cursor-safe-storage:v1:djEwehPp7VV6EBr9ZtcTDzuzD4V/hwt+sAT0VuJkWd1zdPK8AnpR2ydbjdeqAuD5BIyISCoNB2d5XwYGj17nWoYFnqQRRlfKs0cViYzvtgoMt+d2KxjcW4/uUE6yZUwPUtooyWJurzWBfNu/AjTCd5Pe4Mb/ysWDWKGdQlWNlwtZXXi5sDE5/wjlfQxGi6QoQADHvfLNmv0NbHbfEBLPtnICMA=="
+    static let fixtureNow = Date(timeIntervalSince1970: 1_900_000_000)
+
+    func testDecryptsSyntheticSQLiteTokenWithInjectedKeychain() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VibeBarCursorEncrypted-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let database = directory.appendingPathComponent("state.vscdb")
+        try writeDatabase(database, token: Self.fixtureEncrypted)
+        let original = try Data(contentsOf: database)
+        let keychain = CursorFakeSafeStorage(.password(Self.fixturePassword))
+        let auth = CursorDiagnosticAuth(keychain: keychain)
+        let token = try CursorAppAuthStore(dbPath: database.path).storedToken()
+        let result = await auth.resolve(token, now: Self.fixtureNow)
+        guard case .usable(let session) = result else { return XCTFail("Expected a usable session") }
+        XCTAssertEqual(session.accessToken, Self.fixtureToken)
+        XCTAssertEqual(keychain.interactions, [true])
+        XCTAssertEqual(try Data(contentsOf: database), original)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), ["state.vscdb"])
+    }
+
+    func testReadsAnActiveSyntheticWALWithoutChangingDatabaseFiles() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VibeBarCursorWAL-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let databaseURL = directory.appendingPathComponent("state.vscdb")
+        // A separate process owns the writable WAL mapping, as Cursor does.
+        // Two connections in one process can share SQLite's writable mapping.
+        let writer = Process()
+        writer.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+        writer.arguments = ["-batch", "-bail", databaseURL.path]
+        let input = Pipe()
+        let output = Pipe()
+        writer.standardInput = input
+        writer.standardOutput = output
+        try writer.run()
+        defer {
+            try? input.fileHandleForWriting.close()
+            writer.waitUntilExit()
+        }
+        let sql = """
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT);
+        INSERT INTO ItemTable VALUES ('cursorAuth/accessToken', '\(Self.fixtureEncrypted)');
+        .print ready
+
+        """
+        try input.fileHandleForWriting.write(contentsOf: Data(sql.utf8))
+        let ready = Data("wal\nready\n".utf8)
+        XCTAssertEqual(output.fileHandleForReading.readData(ofLength: ready.count), ready)
+        let paths = ["state.vscdb", "state.vscdb-wal", "state.vscdb-shm"]
+        let before = try paths.map { try Data(contentsOf: directory.appendingPathComponent($0)) }
+        XCTAssertEqual(try CursorAppAuthStore(dbPath: databaseURL.path).storedToken(), Self.fixtureEncrypted)
+        let after = try paths.map { try Data(contentsOf: directory.appendingPathComponent($0)) }
+        XCTAssertEqual(before, after)
+    }
+
+    func testKeychainDenialIsStickyUntilExplicitEngineRetry() async {
+        let keychain = CursorFakeSafeStorage(.denied)
+        let auth = CursorDiagnosticAuth(keychain: keychain)
+        async let first = auth.resolve(Self.fixtureEncrypted, now: Self.fixtureNow)
+        async let second = auth.resolve(Self.fixtureEncrypted, now: Self.fixtureNow)
+        let results = await [first, second]
+        for result in results { assertFailure(result, .keychainDenied) }
+        XCTAssertEqual(keychain.interactions, [true])
+        await auth.retryKeychainAccess()
+        let replay = await auth.resolve(Self.fixtureEncrypted, now: Self.fixtureNow)
+        assertFailure(replay, .keychainDenied)
+        XCTAssertEqual(keychain.interactions, [true, true])
+    }
+
+    func testOnlyRecognizedCiphertextReadsKeychainAndErrorsStayDistinct() async {
+        let untouched = CursorFakeSafeStorage(.failed)
+        let auth = CursorDiagnosticAuth(keychain: untouched)
+        let missing = await auth.resolve(nil, now: Self.fixtureNow)
+        let malformed = await auth.resolve("cursor-safe-storage:v1:broken", now: Self.fixtureNow)
+        let unknown = await auth.resolve("cursor-safe-storage:v2:fixture", now: Self.fixtureNow)
+        let plain = await auth.resolve(Self.fixtureToken, now: Self.fixtureNow)
+        assertFailure(missing, .noCredential)
+        assertFailure(malformed, .unsupportedFormat)
+        assertFailure(unknown, .unsupportedFormat)
+        if case .usable = plain {} else { XCTFail("Expected legacy JWT to work") }
+        XCTAssertTrue(untouched.interactions.isEmpty)
+
+        let cases: [(CursorSafeStorageResult, CursorAccountEventsDiagnostic.State)] = [
+            (.notFound, .keychainNotFound), (.failed, .keychainFailed),
+            (.interactionRequired, .keychainInteractionRequired),
+            (.password("fixture-wrong-password"), .decryptionFailed)
+        ]
+        for (keychainResult, expectedState) in cases {
+            let keychain = CursorFakeSafeStorage(keychainResult)
+            let auth = CursorDiagnosticAuth(keychain: keychain)
+            let result = await auth.resolve(Self.fixtureEncrypted, now: Self.fixtureNow)
+            assertFailure(result, expectedState)
+            XCTAssertEqual(keychain.interactions, [true])
+        }
+    }
+
+    private func assertFailure(
+        _ credential: CursorDiagnosticCredential,
+        _ expected: CursorAccountEventsDiagnostic.State,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        guard case .failure(let state) = credential else {
+            return XCTFail("Expected credential failure", file: file, line: line)
+        }
+        XCTAssertEqual(state, expected, file: file, line: line)
+    }
+
     private func writeDatabase(_ url: URL, token: String) throws {
         var database: OpaquePointer?
         XCTAssertEqual(sqlite3_open(url.path, &database), SQLITE_OK)
@@ -75,6 +192,21 @@ final class CursorAppAuthTests: XCTestCase {
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
+    }
+}
+
+final class CursorFakeSafeStorage: CursorSafeStorageReading, @unchecked Sendable {
+    private let lock = NSLock()
+    private let result: CursorSafeStorageResult
+    private var attempts: [Bool] = []
+
+    init(_ result: CursorSafeStorageResult) { self.result = result }
+
+    var interactions: [Bool] { lock.withLock { attempts } }
+
+    func read(allowInteraction: Bool) -> CursorSafeStorageResult {
+        lock.withLock { attempts.append(allowInteraction) }
+        return result
     }
 }
 

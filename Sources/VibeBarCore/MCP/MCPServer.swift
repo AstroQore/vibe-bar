@@ -145,6 +145,7 @@ public protocol MCPDataSource: AnyObject, Sendable {
 
     func serviceStatus(tools: [ToolType]?) async throws -> MCPServiceStatusDTO
     func effectivePricing() async throws -> [EffectiveModelPricingRow]
+    func cursorAccountEventsDiagnostic() async -> CursorAccountEventsDiagnostic?
 
     /// The one tool that writes. Implementations gate it on
     /// `AppSettings.mcpServer.allowSkillInstall` and route it through
@@ -158,6 +159,8 @@ public protocol MCPDataSource: AnyObject, Sendable {
 }
 
 public extension MCPDataSource {
+    func cursorAccountEventsDiagnostic() async -> CursorAccountEventsDiagnostic? { nil }
+
     func usageDeviceIDs(_ selection: UsageDeviceSelection) async -> [String]? { nil }
 
     func costSnapshots(tools: [ToolType]?, devices: UsageDeviceSelection) async throws -> MCPCostSnapshotsDTO {
@@ -673,7 +676,11 @@ public final class MCPServer: @unchecked Sendable {
     }
 
     private func statusGet(_ arguments: MCPArguments) async throws -> MCPServiceStatusDTO {
-        try await dataSource.serviceStatus(tools: try arguments.optionalEnumList("tools", ToolType.self))
+        let tools = try arguments.optionalEnumList("tools", ToolType.self)
+        let probe = try arguments.optionalBool("cursorAccountEvents") ?? false
+        var status = try await dataSource.serviceStatus(tools: tools)
+        if probe { status.cursorAccountEvents = await dataSource.cursorAccountEventsDiagnostic() }
+        return status
     }
 
     private func pricingEffective(_ arguments: MCPArguments) async throws -> MCPPricingDTO {

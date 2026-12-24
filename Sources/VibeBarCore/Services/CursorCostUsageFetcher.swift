@@ -284,11 +284,46 @@ struct CursorCostUsageFetcher: Sendable {
         return value == UsageEventFileBatch.staleFallbackSize ? -2 : value
     }
 
+    func diagnose(cookieHeader: String, since: Date, until: Date) async -> CursorAccountEventsDiagnostic {
+        do {
+            let events = try await fetchAllEvents(
+                cookieHeader: cookieHeader, since: since, until: until, diagnostic: true
+            )
+            typealias Coverage = CursorAccountEventsDiagnostic.SourceCoverage
+            var bySource: [Coverage.Source: Coverage] = [:]
+            for event in events {
+                let source = event.diagnosticSource
+                var row = bySource[source, default: Coverage(source: source)]
+                row.eventCount += 1
+                for field in event.diagnosticFields ?? [] {
+                    row.fields[field, default: 0] += 1
+                }
+                bySource[source] = row
+            }
+            let coverage = Coverage.Source.allCases.compactMap { bySource[$0] }
+            return .init(events.isEmpty ? .empty : .events, coverage: coverage)
+        } catch let error as CursorDiagnosticHTTPError {
+            return .init(.httpError, httpStatus: error.status)
+        } catch let error as CursorAccountEventsDiagnostic.State {
+            return .init(error)
+        } catch let error as URLError where error.code == .dataLengthExceedsMaximum {
+            return .init(.truncated)
+        } catch {
+            return .init(.transportError)
+        }
+    }
+
     private func fetchAllEvents(
         cookieHeader: String,
         since: Date?,
-        until: Date?
+        until: Date?,
+        diagnostic: Bool = false
     ) async throws -> [CursorUsageEvent] {
+        func incomplete(_ message: String) -> any Error {
+            if diagnostic { return CursorAccountEventsDiagnostic.State.truncated }
+            return QuotaError.parseFailure(message)
+        }
+
         var pages: [[CursorUsageEvent]] = []
         var expectedTotal: Int?
         var completed = false
@@ -298,12 +333,13 @@ struct CursorCostUsageFetcher: Sendable {
                 cookieHeader: cookieHeader,
                 page: page,
                 since: since,
-                until: until
+                until: until,
+                diagnostic: diagnostic
             )
             if let total = response.totalUsageEventsCount {
                 guard total >= 0 else { throw QuotaError.parseFailure("Cursor event count is negative") }
                 if let expectedTotal, expectedTotal != total {
-                    throw QuotaError.parseFailure("Cursor event count changed during pagination")
+                    throw incomplete("Cursor event count changed during pagination")
                 }
                 expectedTotal = total
             }
@@ -321,11 +357,11 @@ struct CursorCostUsageFetcher: Sendable {
 
         let rawEvents = pages.flatMap(\.self)
         guard completed else {
-            throw QuotaError.parseFailure("Cursor usage pagination reached its safety cap")
+            throw incomplete("Cursor usage pagination reached its safety cap")
         }
         guard let expectedTotal else { return rawEvents }
         guard rawEvents.count >= expectedTotal else {
-            throw QuotaError.parseFailure("Cursor usage pagination returned a partial result")
+            throw incomplete("Cursor usage pagination returned a partial result")
         }
         guard rawEvents.count > expectedTotal else { return rawEvents }
 
@@ -344,7 +380,7 @@ struct CursorCostUsageFetcher: Sendable {
             removalsRemaining -= removalCount
         }
         guard removalsRemaining == 0, reconciled.count == expectedTotal else {
-            throw QuotaError.parseFailure("Cursor usage pagination could not reconcile duplicate rows")
+            throw incomplete("Cursor usage pagination could not reconcile duplicate rows")
         }
         return reconciled
     }
@@ -353,7 +389,8 @@ struct CursorCostUsageFetcher: Sendable {
         cookieHeader: String,
         page: Int,
         since: Date?,
-        until: Date?
+        until: Date?,
+        diagnostic: Bool
     ) async throws -> CursorUsageEventsPage {
         var request = URLRequest(
             url: baseURL.appendingPathComponent("/api/dashboard/get-filtered-usage-events")
@@ -375,13 +412,25 @@ struct CursorCostUsageFetcher: Sendable {
         guard let http = response as? HTTPURLResponse else {
             throw QuotaError.network("Cursor usage returned an invalid response")
         }
+        if diagnostic {
+            if http.statusCode == 206 { throw CursorAccountEventsDiagnostic.State.truncated }
+            guard http.statusCode == 200 else { throw CursorDiagnosticHTTPError(status: http.statusCode) }
+            if http.value(forHTTPHeaderField: "Content-Encoding") == nil,
+               let length = http.value(forHTTPHeaderField: "Content-Length").flatMap(Int.init),
+               data.count < length {
+                throw CursorAccountEventsDiagnostic.State.truncated
+            }
+        }
         if http.statusCode == 401 || http.statusCode == 403 { throw QuotaError.needsLogin }
         guard http.statusCode == 200 else {
             throw QuotaError.network("Cursor usage returned HTTP \(http.statusCode)")
         }
         do {
-            return try JSONDecoder().decode(CursorUsageEventsPage.self, from: data)
+            let decoder = JSONDecoder()
+            if diagnostic { decoder.userInfo[.cursorFieldCoverage] = true }
+            return try decoder.decode(CursorUsageEventsPage.self, from: data)
         } catch {
+            if diagnostic { throw CursorAccountEventsDiagnostic.State.decodeError }
             throw QuotaError.parseFailure("Cursor usage events are not parseable: \(error.localizedDescription)")
         }
     }
@@ -404,6 +453,14 @@ struct CursorCostUsageFetcher: Sendable {
     }
 }
 
+private struct CursorDiagnosticHTTPError: Error {
+    let status: Int
+}
+
+private extension CodingUserInfoKey {
+    static let cursorFieldCoverage = CodingUserInfoKey(rawValue: "cursorFieldCoverage")!
+}
+
 private struct CursorFilteredUsageRequest: Encodable {
     let page: Int
     let pageSize: Int
@@ -423,7 +480,16 @@ private struct CursorUsageEventsPage: Decodable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let rawCount = try? container.decode(CursorFlexibleNumber.self, forKey: .totalUsageEventsCount)
-        self.totalUsageEventsCount = rawCount?.nonnegativeInt
+        if decoder.userInfo[.cursorFieldCoverage] as? Bool == true {
+            self.totalUsageEventsCount = rawCount?.validNonnegativeInt
+            if container.contains(.totalUsageEventsCount),
+               try !container.decodeNil(forKey: .totalUsageEventsCount),
+               totalUsageEventsCount == nil {
+                throw CursorAccountEventsDiagnostic.State.decodeError
+            }
+        } else {
+            self.totalUsageEventsCount = rawCount?.nonnegativeInt
+        }
         self.usageEventsDisplay = try container.decode(
             [CursorUsageEvent].self,
             forKey: .usageEventsDisplay
@@ -438,6 +504,60 @@ private struct CursorUsageEvent: Decodable, Hashable {
     let kind: String?
     let isHeadless: Bool?
     let clientType: String?
+    let diagnosticFields: Set<String>?
+
+    private enum CodingKeys: String, CodingKey {
+        case timestamp, model, tokenUsage, kind, isHeadless, clientType
+        case id, eventId, usageEventId, requestId, deviceId, machineId, clientId
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        timestamp = try container.decodeIfPresent(CursorFlexibleNumber.self, forKey: .timestamp)
+        model = try container.decodeIfPresent(String.self, forKey: .model)
+        tokenUsage = try container.decodeIfPresent(CursorEventTokenUsage.self, forKey: .tokenUsage)
+        kind = try container.decodeIfPresent(String.self, forKey: .kind)
+        isHeadless = try container.decodeIfPresent(Bool.self, forKey: .isHeadless)
+        clientType = try container.decodeIfPresent(String.self, forKey: .clientType)
+
+        guard decoder.userInfo[.cursorFieldCoverage] as? Bool == true else {
+            diagnosticFields = nil
+            return
+        }
+
+        let identifiers: [CodingKeys] = [.id, .eventId, .usageEventId, .requestId, .deviceId, .machineId, .clientId]
+        var fields = Set<String>()
+        for key in identifiers {
+            if let value = try? container.decode(String.self, forKey: key),
+               !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                fields.insert(key.stringValue)
+            } else if (try? container.decode(Int.self, forKey: key)) != nil {
+                fields.insert(key.stringValue)
+            }
+        }
+        if model?.isEmpty == false { fields.insert("model") }
+        if clientType?.isEmpty == false { fields.insert("clientType") }
+        if let milliseconds = timestamp?.doubleValue, milliseconds.isFinite, milliseconds > 0 {
+            fields.insert("timestamp")
+        }
+        if let tokenUsage {
+            if tokenUsage.inputTokensRaw?.validNonnegativeInt != nil { fields.insert("tokenUsage.inputTokens") }
+            if tokenUsage.outputTokensRaw?.validNonnegativeInt != nil { fields.insert("tokenUsage.outputTokens") }
+            if tokenUsage.cacheReadTokensRaw?.validNonnegativeInt != nil { fields.insert("tokenUsage.cacheReadTokens") }
+            if tokenUsage.cacheWriteTokensRaw?.validNonnegativeInt != nil { fields.insert("tokenUsage.cacheWriteTokens") }
+        }
+        diagnosticFields = fields
+    }
+
+    var diagnosticSource: CursorAccountEventsDiagnostic.SourceCoverage.Source {
+        if CursorCostUsageFetcher.isGrokBot(clientType: clientType, model: model ?? "") { return .botOrCloud }
+        switch clientType?.lowercased() {
+        case "cli", "cursor-cli", "grok-cli": return .cli
+        case "desktop", "cursor", "cursor-desktop", "grok-desktop", "editor": return .desktop
+        case "cloud", "cloud-agent", "background-agent", "bot": return .botOrCloud
+        default: return .unknown
+        }
+    }
 
     var date: Date? {
         guard let milliseconds = timestamp?.doubleValue,
@@ -519,14 +639,16 @@ private enum CursorFlexibleNumber: Decodable, Hashable {
         }
     }
 
-    var nonnegativeInt: Int {
+    var nonnegativeInt: Int { validNonnegativeInt ?? 0 }
+
+    var validNonnegativeInt: Int? {
         switch self {
         case .integer(let value):
-            guard value >= 0 else { return 0 }
-            return Int(exactly: value) ?? 0
+            guard value >= 0 else { return nil }
+            return Int(exactly: value)
         case .decimal(let value):
-            guard value >= 0 else { return 0 }
-            return Int(exactly: value) ?? 0
+            guard value >= 0 else { return nil }
+            return Int(exactly: value)
         }
     }
 

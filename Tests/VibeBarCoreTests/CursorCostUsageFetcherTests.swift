@@ -32,6 +32,104 @@ final class CursorCostUsageFetcherTests: XCTestCase {
         return prepared.snapshot
     }
 
+    func testProbeUsesDecryptedCredentialAndExportsOnlyFieldCounts() async throws {
+        let keychain = CursorFakeSafeStorage(.password(CursorAppAuthTests.fixturePassword))
+        let probe = makeProbe(keychain: keychain) { CursorAppAuthTests.fixtureEncrypted }
+        CursorCostStubURLProtocol.handler = { request in
+            XCTAssertEqual(request.url?.host, "cursor.test")
+            XCTAssertTrue(request.value(forHTTPHeaderField: "Cookie")?.hasSuffix(CursorAppAuthTests.fixtureToken) == true)
+            return Self.response("""
+            {"totalUsageEventsCount": 4, "usageEventsDisplay": [
+              {"clientType":"desktop","eventId":"fixture-event-body","deviceId":"private-device",
+               "timestamp":"1900000000000","model":"private-model-name","tokenUsage":{"inputTokens":0}},
+              {"clientType":"cli","requestId":7,"clientId":"fixture-client","email":"fixture-email@example.invalid",
+               "tokenUsage":{"outputTokens":"17","cacheReadTokens":null}},
+              {"clientType":"grok-bot","model":"bot-model"},
+              {"clientType":"fixture-account","eventId":null,"body":"fixture-event-body"}
+            ]}
+            """)
+        }
+
+        let result = await probe.run(sourceEnabled: true, now: CursorAppAuthTests.fixtureNow)
+        XCTAssertEqual(result.state, .events)
+        XCTAssertEqual(result.coverage?.map(\.source), [.desktop, .cli, .botOrCloud, .unknown])
+        XCTAssertEqual(result.coverage?.map(\.eventCount), [1, 1, 1, 1])
+        XCTAssertEqual(result.coverage?.first?.fields,
+                       ["clientType": 1, "eventId": 1, "deviceId": 1, "model": 1,
+                        "timestamp": 1, "tokenUsage.inputTokens": 1])
+        XCTAssertEqual(result.coverage?.dropFirst().first?.fields,
+                       ["clientType": 1, "requestId": 1, "clientId": 1, "tokenUsage.outputTokens": 1])
+        let output = String(decoding: try JSONEncoder().encode(result), as: UTF8.self)
+        for secret in [CursorAppAuthTests.fixtureToken, CursorAppAuthTests.fixturePassword,
+                       "fixture-email@example.invalid", "fixture-event-body", "fixture-account",
+                       "private-device", "private-model-name", "fixture-client"] {
+            XCTAssertFalse(output.contains(secret))
+        }
+    }
+
+    func testProbeSeparatesHTTPDecodeTruncatedAndValidEmptyResponses() async {
+        let probe = makeProbe { CursorAppAuthTests.fixtureToken }
+        let cases: [(Int, String, CursorAccountEventsDiagnostic.State)] = [
+            (401, "fixture-secret-error-body", .httpError),
+            (503, "fixture-secret-error-body", .httpError),
+            (200, "fixture-secret-error-body", .decodeError),
+            (200, "{\"totalUsageEventsCount\":-1,\"usageEventsDisplay\":[]}", .decodeError),
+            (200, "{\"totalUsageEventsCount\":1,\"usageEventsDisplay\":[]}", .truncated),
+            (206, "fixture-secret-error-body", .truncated),
+            (200, "{\"totalUsageEventsCount\":0,\"usageEventsDisplay\":[]}", .empty)
+        ]
+        for (status, body, expected) in cases {
+            CursorCostStubURLProtocol.handler = { _ in (status, Data(body.utf8)) }
+            let result = await probe.run(sourceEnabled: true, now: CursorAppAuthTests.fixtureNow)
+            XCTAssertEqual(result.state, expected)
+            XCTAssertEqual(result.httpStatus, expected == .httpError ? status : nil)
+            if expected == .empty {
+                XCTAssertEqual(result.coverage, [])
+            } else {
+                XCTAssertNil(result.coverage)
+            }
+        }
+        CursorCostStubURLProtocol.handler = { _ in throw URLError(.notConnectedToInternet) }
+        let transportFailure = await probe.run(sourceEnabled: true, now: CursorAppAuthTests.fixtureNow)
+        XCTAssertEqual(transportFailure.state, .transportError)
+    }
+
+    func testDisabledOrMissingCredentialProbeDoesNotUseTransportOrKeychain() async {
+        let keychain = CursorFakeSafeStorage(.failed)
+        CursorCostStubURLProtocol.handler = { _ in
+            XCTFail("The probe must not open a connection without a credential")
+            throw URLError(.cancelled)
+        }
+        let probe = makeProbe(keychain: keychain) {
+            XCTFail("The disabled probe must not open the database")
+            return CursorAppAuthTests.fixtureEncrypted
+        }
+        let disabled = await probe.run(sourceEnabled: false)
+        let missing = await makeProbe(keychain: keychain) { nil }.run(sourceEnabled: true)
+        let readFailure = await makeProbe(keychain: keychain) { throw CocoaError(.fileReadNoPermission) }
+            .run(sourceEnabled: true)
+        XCTAssertEqual(disabled.state, .disabled)
+        XCTAssertEqual(missing.state, .noCredential)
+        XCTAssertEqual(readFailure.state, .credentialReadFailed)
+        XCTAssertTrue(keychain.interactions.isEmpty)
+    }
+
+    private func makeProbe(
+        keychain: CursorFakeSafeStorage = CursorFakeSafeStorage(.failed),
+        readToken: @escaping @Sendable () throws -> String?
+    ) -> CursorAccountEventsProbe {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [CursorCostStubURLProtocol.self]
+        return CursorAccountEventsProbe(
+            auth: CursorDiagnosticAuth(keychain: keychain),
+            readToken: readToken,
+            fetcher: CursorCostUsageFetcher(
+                session: URLSession(configuration: configuration),
+                baseURL: URL(string: "https://cursor.test")!
+            )
+        )
+    }
+
     func testBuildsSnapshotFromCursorEventsAndAttributesGrokBotRows() async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [CursorCostStubURLProtocol.self]

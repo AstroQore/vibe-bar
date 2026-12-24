@@ -689,6 +689,15 @@ final class MCPToolCallTests: XCTestCase {
         XCTAssertEqual(companies, ["OpenAI", "Anthropic", "Google AI", "SpaceXAI", "Meta AI", "Cognition", "Mistral AI"])
     }
 
+    func testCursorAccountEventsDiagnosticIsOptInThroughStatusGet() async throws {
+        let ordinary = try await call("status.get")
+        XCTAssertNil(ordinary["cursorAccountEvents"])
+        let explicit = try await call("status.get", .object(["cursorAccountEvents": .bool(true)]))
+        XCTAssertEqual(explicit["cursorAccountEvents"]?["state"]?.stringValue, "keychainDenied")
+        XCTAssertNil(explicit["cursorAccountEvents"]?["coverage"])
+        XCTAssertEqual(explicit["companies"], ordinary["companies"])
+    }
+
     /// AntiGravity has no feed of its own; asking for it must resolve to the
     /// Google AI row rather than to nothing.
     func testStatusGetResolvesAMemberToItsCompanyRow() async throws {
