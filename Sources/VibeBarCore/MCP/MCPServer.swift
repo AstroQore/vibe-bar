@@ -406,8 +406,15 @@ public final class MCPServer: @unchecked Sendable {
     }
 
     private func quotaRefresh(_ arguments: MCPArguments) async throws -> MCPRefreshResultDTO {
-        let tools = try arguments.optionalEnumList("tools", ToolType.self)
+        let tools = try arguments.optionalEnumList("tools", ToolType.self)?
+            .filter { !RetiredQuotaProviders.contains($0) }
         let force = try arguments.optionalBool("force") ?? false
+        if tools?.isEmpty == true {
+            return MCPRefreshResultDTO(
+                triggered: false, mode: force ? "forced" : "stale-only",
+                message: "'tools' was empty, so nothing was selected to refresh."
+            )
+        }
 
         var reservation: ForcedRefreshReservation?
         if force {
