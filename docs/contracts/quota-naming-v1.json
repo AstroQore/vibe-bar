@@ -214,7 +214,7 @@
       "subProvider": "Copilot"
     },
     "cursor": {
-      "company": "SpaceXAI",
+      "company": "SpaceXSI",
       "subProvider": "Cursor"
     },
     "devin": {
@@ -226,7 +226,7 @@
       "subProvider": "Gemini Web"
     },
     "grok": {
-      "company": "SpaceXAI",
+      "company": "SpaceXSI",
       "subProvider": "Grok"
     },
     "iflytek": {

@@ -101,7 +101,9 @@ ignored. The full reasoning and grep recipes live in `AGENTS.md`.
    revisions, preserving unrelated configuration, backing up under
    `~/.vibebar/agent_library/` first, never through a link, and changing
    or removing only what its ownership receipts say it wrote — a hook
-   only through a plan the user confirmed (`applyHookPlan`);
+   through `applyHookPlan` after confirmation. For Grok Build desktop,
+   that consent covers automatic relocation and withdrawal of the
+   uniquely receipt-matched command through the same plan checks;
    the E-ink displays feature, one of the three paths that write *off*
    this Mac — `EInkSyncService` through `DotDeviceClient` and nothing
    else reaches a panel, the API key stays in the vault behind

@@ -91,7 +91,7 @@ quota; another client may lay companies out however its surfaces need.
 | OpenAI | `openai` | dedicated | `codex` | `chatgpt` (borrowed, Q2) |
 | Anthropic | `anthropic` | dedicated | `claude` | `anthropic` |
 | Google AI | `google-ai` | dedicated | `gemini` | `google-ai` |
-| SpaceXAI | `spacexai` | dedicated | `grok` | `spacexai` |
+| SpaceXSI | `spacexai` | dedicated | `grok` | `spacexai` |
 | Meta AI | `meta-ai` | dedicated | `muse` | `meta-ai` |
 | Cognition | `cognition` | dedicated | `devin` | `cognition` |
 | Mistral AI | `mistral-ai` | dedicated | `mistralVibe` | `mistral-ai` |
@@ -173,7 +173,7 @@ Mark: `google-ai`.
 | Gemini CLI | `geminiCLI` | `gemini` | Gemini Web (`gemini-web`) | yes | `gemini-web` |
 | AntiGravity | `antigravity` | `antigravity` | AntiGravity (`antigravity`) | yes | `antigravity` |
 
-## SpaceXAI
+## SpaceXSI
 
 Mark: `spacexai`.
 
@@ -185,7 +185,7 @@ Mark: `spacexai`.
 | Cursor | `cursor` | *unknown* (Q7) | `cursor` | all except `grok_bot_weekly` | Cursor | byNamingRules | `cursor` |
 | Grok Bot | `grok-bot` | *unknown* (Q7) | `cursor` | only `grok_bot_weekly` | *not applicable* | ungrouped | `grok-bot` |
 
-**Harnesses filed under SpaceXAI** (usage axis)
+**Harnesses filed under SpaceXSI** (usage axis)
 
 | Harness | id | Ledger tool | Ledger SubProvider | Default for tool | Mark |
 | --- | --- | --- | --- | --- | --- |
@@ -345,7 +345,7 @@ another family's model is priced from that family's table at scan time
 | `google-ai` | `ProviderIcon-googleai` | company Google AI | company Google AI |
 | `antigravity` | `ProviderIcon-antigravity` | SubProvider AntiGravity | SubProvider AntiGravity; harness AntiGravity |
 | `grok` | `ProviderIcon-grok` | SubProvider Grok | SubProvider Grok; harness Grok Build |
-| `spacexai` | `ProviderIcon-spacexai` | company SpaceXAI | company SpaceXAI |
+| `spacexai` | `ProviderIcon-spacexai` | company SpaceXSI | company SpaceXSI |
 | `grok-bot` | `ProviderIcon-grokbot` | SubProvider Grok Bot | SubProvider Grok Bot; harness Grok Bot |
 | `x-subscription` | `ProviderIcon-xsubscription` | pool X Subscription | pool X Subscription |
 | `github-copilot` | `ProviderIcon-copilot` | SubProvider Copilot | SubProvider Copilot |
@@ -403,7 +403,7 @@ The Codex harness wears `codex` (`ProviderIcon-codex-session`), but the Skills p
 
 **Q4. Company spellings.** Status: *conflicting*.
 
-The quota axis says SpaceXAI and Google AI; the price tables call themselves "xAI Grok" and "Google Gemini" in the bundled `pricing.json` but "xAI" and "Google" in the importers' defaults (so the catalogue records no table label); agent-session-kit's `Harness.swift` doc table names makers — xAI for Grok Build and Grok Bot, Anysphere for Cursor, Anomaly for OpenCode. The catalogue records no maker: a harness's `companyID` is the company Vibe Bar files it under for display (SpaceXAI for Cursor, OpenCode for OpenCode), which the code does state.
+The quota axis says SpaceXSI and Google AI; the price tables call themselves "xAI Grok" and "Google Gemini" in the bundled `pricing.json` but "xAI" and "Google" in the importers' defaults (so the catalogue records no table label); agent-session-kit's `Harness.swift` doc table names makers — xAI for Grok Build and Grok Bot, Anysphere for Cursor, Anomaly for OpenCode. The catalogue records no maker: a harness's `companyID` is the company Vibe Bar files it under for display (SpaceXSI for Cursor, OpenCode for OpenCode), which the code does state.
 
 - Use the quota-axis spelling everywhere and change the kit's doc table and the price-table labels.
 - Add a legal-entity field beside the display name.
@@ -411,7 +411,7 @@ The quota axis says SpaceXAI and Google AI; the price tables call themselves "xA
 
 **Q5. Cursor and Bugbot.** Status: *conflicting*.
 
-Cursor is its own SpaceXAI SubProvider and its own harness. The Bugbot share label is filed under Cursor and wears Cursor's mark (`SharedPoolSummary`, `GrokDashboardUsage`), while status.x.ai lists it under "Grok Build: Review Agents". The catalogue has no Bugbot entry.
+Cursor is its own SpaceXSI SubProvider and its own harness. The Bugbot share label is filed under Cursor and wears Cursor's mark (`SharedPoolSummary`, `GrokDashboardUsage`), while status.x.ai lists it under "Grok Build: Review Agents". The catalogue has no Bugbot entry.
 
 - Bugbot's parent SubProvider: Cursor, or Grok.
 - Bugbot's mark: Cursor's, Grok's, or a new one.
@@ -426,7 +426,7 @@ Grok Bot's local cache gives sessions only, with no model, tokens or cost. Curso
 
 **Q7. What is the X Subscription?** Status: *unknown*.
 
-The catalogue records it as shared pool `x-subscription` — a name (`SyncQuotaSharedPool.xSubscriptionName`) and a mark — and nothing else; on unified billing it is the only quota row SpaceXAI shows. Which accounts form the pool stays the publishing Mac's runtime decision.
+The catalogue records it as shared pool `x-subscription` — a name (`SyncQuotaSharedPool.xSubscriptionName`) and a mark — and nothing else; on unified billing it is the only quota row SpaceXSI shows. Which accounts form the pool stays the publishing Mac's runtime decision.
 
 - (a) A product or SubProvider whose members are Grok, Cursor, Grok Bot and Bugbot.
 - (b) A plan or bundle that stays a pool definition outside the product levels (today).
@@ -529,7 +529,7 @@ The Rust `ToolType::hierarchy` lacks chatgptChat, muse, museAgent, devin, mistra
 - Leave it out.
 - Add it, marked for replacement.
 
-**Q22. The SpaceXAI mark's provenance.** Status: *conflicting*.
+**Q22. The SpaceXSI mark's provenance.** Status: *conflicting*.
 
 `ProviderIcon-spacexai.svg` says it carries the official mark's paths, while the brand-icon handover asks for an original drawing.
 

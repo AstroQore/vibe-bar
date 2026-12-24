@@ -426,6 +426,9 @@ final class AppEnvironment: ObservableObject {
             .removeDuplicates()
             .sink { [weak self] costData in
                 Task { @MainActor in
+                    // The hook runs in another process. Persist the privacy
+                    // gate before draining the queue under its append lock.
+                    if costData.privacyModeEnabled { self?.settingsStore.flush() }
                     await self?.costService.applyCostDataSettings()
                     if !costData.privacyModeEnabled {
                         await self?.costService.refreshAll()

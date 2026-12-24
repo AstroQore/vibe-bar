@@ -29,7 +29,7 @@ final class MCPResourceCatalogTests: XCTestCase {
 
     func testEveryL1CompanyAppears() {
         let companies = Set(ToolType.coreProviderRepresentatives.map(\.vendorName))
-        XCTAssertEqual(companies, ["OpenAI", "Anthropic", "Google AI", "SpaceXAI", "Meta AI", "Cognition", "Mistral AI"])
+        XCTAssertEqual(companies, ["OpenAI", "Anthropic", "Google AI", "SpaceXSI", "Meta AI", "Cognition", "Mistral AI"])
         for company in companies {
             XCTAssertTrue(spec.contains(company), "The naming spec never mentions '\(company)'.")
         }

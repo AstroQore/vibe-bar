@@ -1776,6 +1776,7 @@ public enum CostUsageScanner {
         var coverage = ScanCoverageRecorder(now: now, trackedDays: nil)
         // A turn copied into a second session (a fork whose summary lost its
         // `created_at`, a restored session) still counts once.
+        var cliTurns = Set<String>()
         var countedTurns: Set<String> = []
 
         for file in files {
@@ -1823,6 +1824,13 @@ public enum CostUsageScanner {
             if emitBatch, let first = events.lazy.map(\.date).min() {
                 coverage.record(start: first, lastWrite: mtime)
             }
+            if hostUsage && emitBatch {
+                for event in events {
+                    if let session = event.sessionId, let id = event.messageId {
+                        cliTurns.insert(GrokDesktopTurn.source(session, id))
+                    }
+                }
+            }
             var priced: [PricedUsageEvent] = []
             priced.reserveCapacity(eventSink == nil ? 0 : events.count)
             for event in events {
@@ -1853,34 +1861,39 @@ public enum CostUsageScanner {
                            sourceKey: sourceKey, retainedSince: cutoff, usageParserVersion: usageParserVersion)
             }
         }
-        // A rotating log is not a replaceable session. Each generation owns
-        // its own ledger source so eviction cannot retract older detail.
-        let desktop = GrokDesktopHook.records(home: homeDirectory)
+        let segments = GrokDesktopHook.pending(home: homeDirectory)
+        let daemon = URL(fileURLWithPath: homeDirectory).appendingPathComponent(".grok/agent-host-daemon/sessions")
         var rows: [PricedUsageEvent] = []
-        var superseded = Set<String>()
-        for record in desktop where isRetained(record.date, cutoff: cutoff) {
-            // The unified CLI may opt into Cursor hooks. Its own usage file
-            // wins for the entire conversation, including multi-model turns.
+        for record in GrokDesktopHook.records(segments) where isRetained(record.date, cutoff: cutoff) {
+            let session = daemon.appendingPathComponent(record.turn.conversation_id)
+            guard (try? session.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]))
+                .map({ $0.isDirectory == true && $0.isSymbolicLink != true }) == true else { continue }
             let event = record.turn.event(at: record.date)
-            if migrated.contains(record.turn.conversation_id) {
-                if let key = event.sourceKey { superseded.insert(key) }
-                continue
-            }
-            let cost = costUSDIfPriceable(tool: .grok, event: event, pricing: pricing)
-            rows.append(.init(event: event, costUSD: cost))
-            aggregator.add(at: event.date, model: event.model, input: event.input,
-                           output: event.output, cache: event.cache, costUSD: cost ?? 0)
+            rows.append(.init(event: event, costUSD: costUSDIfPriceable(tool: .grok, event: event, pricing: pricing)))
         }
-        if let eventSink, let last = desktop.last {
-            let log = VibeBarLocalStore.baseDirectory(homeDirectory: homeDirectory)
-                .appendingPathComponent(GrokDesktopHook.file)
-            let signature = rows.compactMap { $0.event.sourceKey }.joined() + "|" + superseded.sorted().joined()
-            let digest = PrivacyPreservingHash.fileComponent(prefix: "desktop-batch", rawValue: signature)
-            let size = Int64(digest.suffix(15), radix: 16) ?? Int64(rows.count)
-            var batch = UsageEventFileBatch(tool: .grok, filePath: log.path, mtime: last.date, size: size,
-                                            events: rows, retainedSince: cutoff, usageParserVersion: projection.version)
-            batch.supersededSources = superseded
-            await eventSink.consume(batch)
+        var desktopDays = Set<Date>()
+        if let ledger = eventSink as? UsageEventLedger {
+            do {
+                let log = VibeBarLocalStore.baseDirectory(homeDirectory: homeDirectory)
+                    .appendingPathComponent(GrokDesktopHook.file)
+                let result = try await ledger.reconcileGrokDesktop(
+                    rows, cli: cliTurns, log: log, now: now, cutoff: cutoff, version: projection.version
+                )
+                if let result {
+                    aggregator = result.0
+                    desktopDays = result.1
+                }
+                if !segments.isEmpty { GrokDesktopHook.acknowledge(segments, home: homeDirectory) }
+            } catch {
+                allSessionsRead = false
+            }
+        } else {
+            // A preview without a durable ledger cannot acknowledge anything.
+            for row in rows where !cliTurns.contains(row.event.sourceKey ?? "") {
+                let event = row.event
+                aggregator.add(at: event.date, model: event.model, input: event.input, output: event.output,
+                               cache: event.cache, costUSD: Double(row.costMicros ?? 0) / 1e6)
+            }
         }
         if discovery.isComplete { cache.prune(known: Set(files.map(\.path))) }
         if !shouldReparse || allSessionsRead {
@@ -1889,8 +1902,9 @@ public enum CostUsageScanner {
         CostUsageScanCacheStore.shared.checkin(
             cache, homeDirectory: homeDirectory, tool: .grok, retentionDays: retentionDays
         )
-        var snapshot = aggregator.snapshot(jsonlFilesFound: files.count + (rows.isEmpty ? 0 : 1))
+        var snapshot = aggregator.snapshot(jsonlFilesFound: files.count + (desktopDays.isEmpty && rows.isEmpty ? 0 : 1))
         snapshot.scanCoverage = coverage.coverage(isComplete: allSessionsRead)
+        snapshot.scanCoverage?.grokLedgerDays = desktopDays
         return snapshot
     }
 
@@ -4530,25 +4544,26 @@ public enum CostUsageScanner {
             self.monthCutoff = cal.date(byAdding: .day, value: -29, to: startOfToday) ?? now
         }
 
-        mutating func add(at date: Date, model: String, input: Int, output: Int, cache: Int, costUSD: Double) {
+        mutating func add(at date: Date, model: String, input: Int, output: Int, cache: Int, costUSD: Double,
+                          requests: Int = 1, dailyOnly: Bool = false) {
             let tokens = input + output + cache
             totalCost += costUSD
             totalTokens += tokens
-            totalRequests += 1
+            totalRequests += requests
             if date >= startOfToday {
                 todayCost += costUSD
                 todayTokens += tokens
-                todayRequests += 1
+                todayRequests += requests
             }
             if date >= weekCutoff {
                 weekCost += costUSD
                 weekTokens += tokens
-                weekRequests += 1
+                weekRequests += requests
             }
             if date >= monthCutoff {
                 monthCost += costUSD
                 monthTokens += tokens
-                monthRequests += 1
+                monthRequests += requests
             }
             let (dayKey, weekday) = dayBucket(for: date)
             var bucket = byDay[dayKey] ?? (0, 0)
@@ -4559,7 +4574,7 @@ public enum CostUsageScanner {
             // One hourly lane for the whole retained window. Events dated after
             // today are clock skew rather than history, and a future bucket
             // would push the lane past the chart's domain, so they stay out.
-            let hourKey: Date? = (date >= hourlyCutoff && dayKey <= startOfToday)
+            let hourKey: Date? = (!dailyOnly && date >= hourlyCutoff && dayKey <= startOfToday)
                 ? hourBucketStart(for: date)
                 : nil
             if let hourKey {
@@ -4571,7 +4586,7 @@ public enum CostUsageScanner {
             }
 
             let hour = calendar.component(.hour, from: date)
-            if weekday >= 0 && weekday < 7 && hour >= 0 && hour < 24 {
+            if !dailyOnly, weekday >= 0 && weekday < 7 && hour >= 0 && hour < 24 {
                 heatmap[weekday][hour] += tokens
             }
             var allTimeModelEntry = byModelAllTime[model] ?? (0, 0)

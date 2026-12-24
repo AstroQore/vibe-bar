@@ -459,7 +459,7 @@ public enum MCPToolCatalog {
         inputSchema: object(properties: [
             "tools": toolFilter,
             "cursorAccountEvents": boolean(
-                "Probe the last seven days of Cursor account events when agent refresh tools and SpaceXAI "
+                "Probe the last seven days of Cursor account events when agent refresh tools and SpaceXSI "
                     + "are enabled. Can request Keychain access. Returns status and field coverage counts."
             ),
             "cursorAccountEventsRetry": boolean(

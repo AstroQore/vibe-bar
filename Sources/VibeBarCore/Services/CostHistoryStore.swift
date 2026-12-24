@@ -428,7 +428,14 @@ public actor CostHistoryStore {
             return augmentedSnapshot(snapshot, retentionDays: retentionDays)
         }
         if let coverage = snapshot.scanCoverage, coverage.isComplete {
-            let coveredKeys = Set(coverage.coveredDays.map { dateFormatter.string(from: $0) })
+            var coveredKeys = Set(coverage.coveredDays.map { dateFormatter.string(from: $0) })
+            // Only days with a desktop receipt can shrink when a later stop
+            // or CLI record replaces the earlier counts, even across midnight.
+            if snapshot.tool == .grok, !coverage.grokLedgerDays.isEmpty {
+                let days = Set(coverage.grokLedgerDays.map { dateFormatter.string(from: $0) })
+                coveredKeys.formUnion(days)
+                replacement = DayReplacement(fromKey: "", coveredKeys: days, wholeHistory: false)
+            }
             if storage.pendingFullHistoryReplacements?.contains(toolKey) == true {
                 replacement = DayReplacement(fromKey: "", coveredKeys: coveredKeys, wholeHistory: true)
             } else if storage.pendingRecentDayReplacements?.contains(toolKey) == true {

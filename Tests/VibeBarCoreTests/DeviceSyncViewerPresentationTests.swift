@@ -350,7 +350,7 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         let layout = SyncQuotaLayout.make(accounts: accounts, presentation: presentation, presentationDevice: mac,
                                           now: clock)
 
-        XCTAssertEqual(layout.primary.map(\.name), ["Anthropic", "OpenAI", "Google AI", "SpaceXAI"])
+        XCTAssertEqual(layout.primary.map(\.name), ["Anthropic", "OpenAI", "Google AI", "SpaceXSI"])
         XCTAssertEqual(layout.displayMode, .used)
 
         let claude = try XCTUnwrap(layout.primary.first?.members.first)

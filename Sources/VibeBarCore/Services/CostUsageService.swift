@@ -643,6 +643,7 @@ public final class CostUsageService: ObservableObject {
     }
 
     public func eraseLocalCostData() async {
+        GrokDesktopHook.erase(home: homeDirectory)
         await CostHistoryStore.shared.eraseAll()
         await CostSnapshotCache.shared.eraseAll()
         CostUsageScanCache.eraseAll(homeDirectory: homeDirectory)
