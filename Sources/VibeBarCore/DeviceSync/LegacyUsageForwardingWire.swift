@@ -73,7 +73,7 @@ extension LegacyUsageForwarding {
     static func parts(_ facts: [Fact], group: Hour, via: String, subject: String,
                       budget: Int) throws -> [SyncMutation] {
         let hour = hourText(group.hour)
-        let prefix = "v1/\(via)/\(group.tool)/\(hour.prefix(13))/"
+        let prefix = "v1/\(subject)/\(group.tool)/\(hour.prefix(13))/"
         var parts: [SyncMutation] = []
         var chunk: [SyncJSON] = []
         var size = 512
@@ -136,7 +136,7 @@ extension LegacyUsageForwarding {
                          imported: Int64?, frontier: Int64?, evidence: Evidence, excluded: Int64,
                          gaps: [Gap], pending: [UsageSummaryInput.HourRange] = [], now: Int64) -> SyncJSON? {
         let wire: SyncJSON = .object([
-            "schema": .int(1), "kind": .string("usage_legacy_coverage"), "id": .string("v1cov/\(via)"),
+            "schema": .int(1), "kind": .string("usage_legacy_coverage"), "id": .string("v1cov/\(subject)"),
             "subject": .string(subject), "via": .string(via), "state": .string(state),
             "first_sequence": first.map(SyncJSON.int) ?? .null,
             "snapshot_sequence": snapshot.map(SyncJSON.int) ?? .null,

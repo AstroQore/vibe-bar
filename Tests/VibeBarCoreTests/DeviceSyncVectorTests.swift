@@ -130,6 +130,19 @@ final class DeviceSyncVectorTests: XCTestCase {
         XCTAssertEqual(fork.latest?.wire, chain["rotated"])
     }
 
+    func testRosterCollectionLimit() throws {
+        let cases = try XCTUnwrap(fixture("roster-collection-limit").items)
+        XCTAssertEqual(cases.map { $0["count"]?.number }, [64, 65])
+        for item in cases {
+            let wire = try XCTUnwrap(item["roster"])
+            if let reason = item["reason"]?.text {
+                reject(reason) { try SyncRoster(wire).verify() }
+            } else {
+                try SyncRoster(wire).verify()
+            }
+        }
+    }
+
     func testKeys() async throws {
         let vector = try fixture("keys")
         let roster = try SyncRoster(vector["roster"]!)
@@ -211,11 +224,15 @@ final class DeviceSyncVectorTests: XCTestCase {
         for item in vector["reader"]!.items! {
             var chain = ["genesis", "admitted", "rotated"]
             if item["revoked"] == .bool(true) { chain.append("revoked") }
-            let pin = try pin(roster, through: chain)
+            var pin = try pin(roster, through: chain)
             let floor = try item["floor"]?.text.map { try SyncHead(heads[$0]!).checkpoint }
             var reader = SyncReader(scope: scope, floor: floor)
             for page in item["pages"]!.items! {
-                let result = try reader.page(head: heads[page["head"]!.text!],
+                if let update = page["roster"]?.text {
+                    XCTAssertEqual(try pin.observe(XCTUnwrap(roster["alternate_revocations"]?[update])), .pinned)
+                }
+                let head = try page["head"]?.text.map { try XCTUnwrap(heads[$0]) }
+                let result = try reader.page(head: head,
                     records: page["records"]!.items!.map { records[$0.text!]! },
                     pin: pin, drained: page["drained"]!.boolean!)
                 XCTAssertEqual(.string(result.state), page["state"], item["name"]!.text!)
@@ -248,6 +265,48 @@ final class DeviceSyncVectorTests: XCTestCase {
                 }
             }
         }
+    }
+
+    func testRosterOnlyPageWithdrawsVisibleRecordsAtIncompleteLast() async throws {
+        let vector = try fixture("records")
+        let roster = try fixture("roster")
+        let scope = try SyncScope(XCTUnwrap(vector["scope"]))
+        var pinned = try pin(roster, through: ["genesis", "admitted", "rotated"])
+        let reader = try XCTUnwrap(pinned.latest?.devices.values.first { $0.id != scope.owner && $0.reads(scope.collection) })
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SyncStore(homeDirectory: root.path)
+        let transition = try XCTUnwrap(vector["reader"]?.items?.first { $0["name"]?.text == "revoked-at-incomplete-reset" })
+
+        for (index, step) in try XCTUnwrap(transition["pages"]?.items).enumerated() {
+            var changes: [(String, SyncJSON)] = []
+            if let head = step["head"]?.text {
+                changes.append(("head", try XCTUnwrap(vector["heads"]?[head])))
+            }
+            for name in try XCTUnwrap(step["records"]?.items) {
+                changes.append(("record", try XCTUnwrap(vector["records"]?[XCTUnwrap(name.text)])))
+            }
+            if let update = step["roster"]?.text {
+                changes.append(("roster", try XCTUnwrap(roster["alternate_revocations"]?[update])))
+            }
+            let sequence = Int64(index + 1)
+            let page = try SyncFeedPage(.object(["changes": .array(changes.enumerated().map { ordinal, change in
+                .object(["type": .string(change.0), "sequence": .int(sequence),
+                         "ordinal": .int(Int64(ordinal)), "object": change.1])
+            }), "next_after": .string(String(sequence)), "drained": .bool(true)]))
+            let result = try await store.applyReportingChanges(page, workspace: scope.workspace, device: reader.id,
+                pin: pinned, floors: [:], decode: { record in .object(["id": .string(SyncCrypto.b64(record.key))]) })
+            pinned = result.pin
+            let verified = try await store.head(scope, phase: .staged)
+            let visible = try await store.head(scope, phase: .visible)
+            let records = try await store.visible(owner: scope.owner, collection: scope.collection)
+            XCTAssertEqual(verified?.number, step["verified"]?.number)
+            XCTAssertEqual(visible?.number, step["visible"]?.number)
+            XCTAssertEqual(records.count, visible == nil ? 0 : 2)
+            XCTAssertEqual(result.removed, visible == nil ? [scope.collection] : [])
+        }
+        await store.close()
     }
 
     func testSQLitePageRollsBackAndResumesFromItsCursor() async throws {

@@ -311,8 +311,12 @@ private final class UsageSummaryDecisions {
                   named.count == record.resolves.count, cited.count == record.resolves.count,
                   record.sequence == 1, named.allSatisfy({ $0.via == record.via && $0.subject == record.subject && $0.sequence == 1 }),
                   SyncUsageSummary.handoffConflict(named),
-                  named.contains(where: {
-                      $0.writer == record.writer && $0.binding == record.binding && $0.hour == record.hour && $0.start == record.start
+                  zip(rawNames, named).contains(where: { raw, choice in
+                      let readable = raw == choice.digest && verifiedDecisions.contains(raw)
+                      return choice.writer == record.writer && choice.binding == record.binding &&
+                          choice.hour == record.hour && choice.start == record.start &&
+                          (record.markerHead == 0 || (readable && record.markerHead == choice.markerHead)) &&
+                          (record.markerHash.isEmpty || (readable && record.markerHash == choice.markerHash))
                   }),
                   record.decision == (named.map(\.decision).max() ?? 0) + 1, !citesAncestor else { continue }
             if (fixed[record.subject] ?? []).contains(where: { prior in

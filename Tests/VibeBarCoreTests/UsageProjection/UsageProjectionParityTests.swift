@@ -171,7 +171,7 @@ final class UsageProjectionParityTests: UsageProjectionTestCase {
         XCTAssertEqual(In.factsDigest([fact]), SyncCrypto.b64(SyncCrypto.sha(SyncCrypto.fields([.text(fact.lid), .text(fact.hash)]))))
 
         let coverage: SyncJSON = .object([
-            "schema": .int(1), "kind": .string("usage_legacy_coverage"), "id": .string("v1cov/\(UPF.producer)"),
+            "schema": .int(1), "kind": .string("usage_legacy_coverage"), "id": .string("v1cov/\(UPF.subject)"),
             "subject": .string(UPF.subject), "via": .string(UPF.producer), "state": .string("gap"),
             "first_sequence": .int(3), "snapshot_sequence": .int(9), "imported_through": .int(9),
             "forwarded_through": .string("2026-12-23T04:00:00Z"), "pending": .array([]), "first_t": .null, "last_t": .null,

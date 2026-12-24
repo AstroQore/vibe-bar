@@ -371,7 +371,7 @@ public actor SyncStore {
 
     /// Bump when this build starts reading a payload an earlier build stored
     /// as unreadable.
-    package static let payloadReaderFormat = 5
+    package static let payloadReaderFormat = 6
     package static var payloadReader: String {
         "\(payloadReaderFormat)/\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "")"
     }
@@ -389,10 +389,16 @@ public actor SyncStore {
             try db.transaction {
                 for collection in [SyncCollection.usage, SyncCollection.usageSummary, SyncCollection.session] {
                     let staged = collection == SyncCollection.session ? Phase.visible : .staged
+                    // Older readers cached new subject-keyed hours as rejected.
+                    // Select the local marker by its canonical JSON prefix.
+                    let marker = Data(#"{"kind":"local_legacy_part_rejected","#.utf8)
+                    let recheck = collection == SyncCollection.usage ? " OR substr(payload,1,?)=?" : ""
+                    let bindings: [Value] = [.int(Phase.visible.rawValue), .int(staged.rawValue), .text(collection), .text(local)]
+                        + (recheck.isEmpty ? [] : [.int(Int64(marker.count)), .bytes(marker)])
                     let rows = try db.all("""
-                        SELECT owner,bucket,key,head,body,phase FROM records
-                        WHERE phase IN (?,?) AND collection=? AND owner<>? AND payload IS NULL
-                        """, [.int(Phase.visible.rawValue), .int(staged.rawValue), .text(collection), .text(local)])
+                        SELECT owner,bucket,key,head,body,phase,payload FROM records
+                        WHERE phase IN (?,?) AND collection=? AND owner<>? AND (payload IS NULL\(recheck))
+                        """, bindings)
                     var owners = Set<String>()
                     let consentRoster: SyncRoster?
                     if collection == SyncCollection.usageSummary, !rows.isEmpty {
@@ -414,14 +420,14 @@ public actor SyncStore {
                         } catch {
                             continue
                         }
-                        guard let payload else { continue }
+                        guard let payload, payload != row[6].bytes else { continue }
                         // Session keeps its existing visible-led repair:
                         // update its corresponding staged copy as well.
                         let otherPhase = collection == SyncCollection.session ? Value.int(Phase.staged.rawValue) : row[5]
                         try db.run("""
                             UPDATE records SET payload=?
-                            WHERE phase IN (?,?) AND collection=? AND owner=? AND bucket=? AND key=? AND head=? AND payload IS NULL
-                            """, [.bytes(payload), row[5], otherPhase, .text(collection), row[0], row[1], row[2], row[3]])
+                            WHERE phase IN (?,?) AND collection=? AND owner=? AND bucket=? AND key=? AND head=? AND payload IS ?
+                            """, [.bytes(payload), row[5], otherPhase, .text(collection), row[0], row[1], row[2], row[3], row[6]])
                         if row[5].int == Phase.visible.rawValue {
                             owners.insert(owner)
                             if consentRoster != nil, let subject = Self.consentControlSubject(payload) {
@@ -449,9 +455,17 @@ public actor SyncStore {
     package func apply(_ page: SyncFeedPage, workspace: String, device: String, pin suppliedPin: SyncRosterPin,
                floors: [String: [String: SyncCheckpoint]], canRead: Bool = true, receivedAt: Int64 = 0,
                decode: @Sendable (SyncRecord) throws -> SyncJSON?) throws -> SyncRosterPin {
+        try applyReportingChanges(page, workspace: workspace, device: device, pin: suppliedPin, floors: floors,
+                                  canRead: canRead, receivedAt: receivedAt, decode: decode).pin
+    }
+
+    package func applyReportingChanges(_ page: SyncFeedPage, workspace: String, device: String, pin suppliedPin: SyncRosterPin,
+               floors: [String: [String: SyncCheckpoint]], canRead: Bool = true, receivedAt: Int64 = 0,
+               decode: @Sendable (SyncRecord) throws -> SyncJSON?) throws -> (pin: SyncRosterPin, removed: Set<String>) {
         let db = try db()
         var pin = suppliedPin
         var rewinding = false
+        var removed = Set<String>()
         do {
             return try db.transaction {
                 for change in page.changes {
@@ -463,6 +477,12 @@ public actor SyncStore {
                         if try pin.observe(change.object) == .pinned {
                             try db.run("INSERT OR IGNORE INTO rosters VALUES (?,?)",
                                        [.int(roster.version), .bytes(roster.wire.encoded())])
+                            for owner in roster.devices.values where !owner.active && previous?.devices[owner.id]?.active != false {
+                                for collection in owner.last?.keys.sorted() ?? [] {
+                                    try db.run("UPDATE streams SET dirty=1 WHERE collection=? AND owner=?",
+                                               [.text(collection), .text(owner.id)])
+                                }
+                            }
                         }
                         if let before = previous?.devices[device], let after = pin.latest?.devices[device] {
                             rewinding = rewinding || after.grants.keys.contains { after.reads($0) && !before.reads($0) }
@@ -502,9 +522,11 @@ public actor SyncStore {
                     for row in dirty {
                         let scope = SyncScope(workspace: workspace, collection: row[0].text!, owner: row[1].text!)
                         guard pin.latest?.devices[device]?.reads(scope.collection) == true else { continue }
-                        try Self.drain(db, scope: scope, candidate: row[2].bytes, verified: row[3].bytes,
-                                       visible: row[4].bytes, floor: floors[scope.owner]?[scope.collection],
-                                       pin: pin, decode: decode)
+                        if try Self.drain(db, scope: scope, candidate: row[2].bytes, verified: row[3].bytes,
+                                          visible: row[4].bytes, floor: floors[scope.owner]?[scope.collection],
+                                          pin: pin, decode: decode) {
+                            removed.insert(scope.collection)
+                        }
                         if scope.collection == SyncCollection.usageSummary,
                            let visible = try db.all("SELECT visible FROM streams WHERE collection=? AND owner=?", Self.scope(scope))
                                .first?.first?.bytes, visible != row[4].bytes,
@@ -538,7 +560,7 @@ public actor SyncStore {
                     }
                 }
                 try Self.setMetadata(db, "cursor", .string(rewinding ? "0" : page.next))
-                return pin
+                return (pin, removed)
             }
         } catch let error as SyncProtocolError where error.code == "roster_fork" {
             try Self.setMetadata(db, "roster_fork", .bool(true))
@@ -589,7 +611,7 @@ public actor SyncStore {
 
     private static func drain(_ db: SyncDatabase, scope: SyncScope, candidate: Data?, verified: Data?, visible: Data?,
                               floor: SyncCheckpoint?, pin: SyncRosterPin,
-                              decode: (SyncRecord) throws -> SyncJSON?) throws {
+                              decode: (SyncRecord) throws -> SyncJSON?) throws -> Bool {
         let keys = Self.scope(scope)
         let staged: [Value] = [.int(Phase.staged.rawValue)] + keys
         let previous = try verified.map { try SyncHead(SyncJSON.parse($0)) }
@@ -662,7 +684,16 @@ public actor SyncStore {
             }
             try db.run("UPDATE streams SET verified=?,state=?,dirty=0 WHERE collection=? AND owner=?",
                        [.bytes(candidate), .text(head.complete ? "current" : "incomplete")] + keys)
-            guard head.complete else { return }
+            guard head.complete else {
+                if visible != nil, pin.latest?.devices[scope.owner]?.last?[scope.collection] == head.checkpoint {
+                    let prefix = [.int(Phase.visible.rawValue)] + keys
+                    try db.run("DELETE FROM records WHERE phase=? AND collection=? AND owner=?", prefix)
+                    try db.run("DELETE FROM buckets WHERE phase=? AND collection=? AND owner=?", prefix)
+                    try db.run("UPDATE streams SET visible=NULL WHERE collection=? AND owner=?", keys)
+                    return true
+                }
+                return false
+            }
             if head.base > visibleBase {
                 try db.run("DELETE FROM records WHERE phase=? AND collection=? AND owner=? AND head<?",
                            [.int(Phase.visible.rawValue)] + keys + [.int(head.base)])
@@ -678,11 +709,13 @@ public actor SyncStore {
                 WHERE phase=? AND collection=? AND owner=? AND dirty=1
                 """, staged)
             try db.run("UPDATE streams SET visible=? WHERE collection=? AND owner=?", [.bytes(candidate)] + keys)
+            return false
         } catch let error as SyncProtocolError {
-            if error.code == "keys_unavailable" { return }
+            if error.code == "keys_unavailable" { return false }
             let conflict = ["head_rollback", "head_fork", "roster_fork"].contains(error.code)
             try db.run("UPDATE streams SET state=?,dirty=0 WHERE collection=? AND owner=?",
                        [.text(conflict ? "conflict" : "incomplete")] + keys)
+            return false
         }
     }
 

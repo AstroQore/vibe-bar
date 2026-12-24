@@ -20,7 +20,7 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
             XCTAssertEqual(actual, payload, kind.text)
         }
         let cases = try XCTUnwrap(vector["cases"]?.dictionary)
-        XCTAssertEqual(cases.count, 264)
+        XCTAssertEqual(cases.count, 272)
         for (key, item) in cases.sorted(by: { $0.key.text < $1.key.text }) {
             let name = key.text
             let input = try XCTUnwrap(item["input"], name)
@@ -220,7 +220,8 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
         let unavailable = Set(roster.filter { $0.value["revoked_at"]?.number != nil && $0.value["last_complete"] == .bool(false) }
             .keys.map(\.text))
         let selected = Summary.authority(claims: claims, checkpoints: checkpoints, manifests: manifests,
-            unavailableOwners: unavailable, revokedAt: revoked, unreadCheckpoints: unread) { claim in
+            unavailableOwners: unavailable, revokedAt: revoked, unreadCheckpoints: unread,
+            usageOwners: try input["usage_owners"].map(owners) ?? [:]) { claim in
                 guard let owner = roster[SyncJSONKey(claim.publisher)], owner["kind"] == .string("full"),
                       let first = owner["active_from"]?.number else { return false }
                 return claim.rosterVersion >= first && claim.rosterVersion <= current &&
@@ -243,12 +244,11 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
         }
         let authority = Summary.Authority(chain: ancestors + [claim], validClaims: [claim.publisher: [claim.digest]],
                                           checkpoints: checkpoints, orphaned: [])
-        let pending = try owners(input["usage_owners"]).values.contains { $0.revoked && !$0.verified }
         let accepted = try Summary.acceptance(Summary.Manifest(XCTUnwrap(input["manifest"])),
             owner: text(input["owner"]), authority: authority, days: items(input["days"]), states: items(input["states"]),
             previousInputs: heads(input["previous_inputs"]), omittable: omittable(input["usage_owners"]),
             supportedVersion: items(input["supported_versions"]).compactMap(\.number).max() ?? 0,
-            revokedInputsPending: pending)
+            usageOwners: owners(input["usage_owners"]))
         switch accepted {
         case .accepted:
             if let context = input["continuity"] { return try continuity(context, states: items(input["states"])) }
@@ -260,6 +260,7 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
         case .awaitingFloor: return .string("checkpoint_pending")
         case .inputHashConflict: return .string("input_hash_conflict")
         case .resultMismatch: return .string("result_mismatch")
+        case .missingInputOwner: return .string("missing_input_owner")
         }
     }
 

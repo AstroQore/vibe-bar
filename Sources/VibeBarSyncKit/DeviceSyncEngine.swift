@@ -751,8 +751,10 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         let previous = current.pin!
         if !page.drained || !page.changes.isEmpty { await store.clearUsageSummaryDrain() }
         do {
-            current.pin = try await store.apply(page, workspace: current.workspace, device: current.device,
+            let applied = try await store.applyReportingChanges(page, workspace: current.workspace, device: current.device,
                 pin: previous, floors: current.floors, receivedAt: timing.wallSeconds(), decode: { [identity = current.identity] in try identity.decrypt($0, preserveLegacyRejection: true) })
+            current.pin = applied.pin
+            noteCollectionChanges(applied.removed)
         } catch let error as SyncProtocolError {
             if error.code == "roster_fork" {
                 stoppedWriting = true
@@ -786,8 +788,9 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                     throw error
                 }
                 let empty = try SyncFeedPage(.object(["changes": .array([]), "next_after": .string(cursor), "drained": .bool(true)]))
-                _ = try await store.apply(empty, workspace: current.workspace, device: current.device,
+                let applied = try await store.applyReportingChanges(empty, workspace: current.workspace, device: current.device,
                     pin: current.pin!, floors: current.floors, receivedAt: timing.wallSeconds(), decode: { [identity = current.identity] in try identity.decrypt($0, preserveLegacyRejection: true) })
+                noteCollectionChanges(applied.removed)
                 pendingCollectionChanges.formUnion(try await store.rereadUnreadable(
                     local: current.device, decode: { [identity = current.identity] in try identity.decrypt($0, preserveLegacyRejection: true) }))
                 let joinChanges = try await store.metadata(Self.joinDrainCollections)
@@ -1424,7 +1427,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                     if pending.collection == "usage",
                        work["changes"]?.items?.contains(where: { change in
                            guard let id = change["id"]?.text else { return false }
-                           return Self.legacyUsageVia(id) != nil
+                           return id.hasPrefix("v1/") || id.hasPrefix("v1cov/")
                        }) == true {
                         // A refused envelope may not be re-signed here. Any
                         // replacement must go through the Mac sharing gate.
@@ -1463,11 +1466,11 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         throw SyncRelayError.staleGeneration
     }
 
-    package static func legacyUsageVia(_ identifier: String) -> String? {
+    package static func legacyUsageSubject(_ identifier: String) -> String? {
         let path = identifier.split(separator: "/", omittingEmptySubsequences: false)
         guard (path.count == 5 && path[0] == "v1") || (path.count == 2 && path[0] == "v1cov") else { return nil }
-        let via = String(path[1])
-        return (try? SyncJSON.string(via).uuid()) == via ? via : nil
+        let subject = String(path[1])
+        return subject.hasPrefix("s-") && UsageSummaryInput.isSubjectID(subject) ? subject : nil
     }
 
     private static func requiresUsageAuthorityAuthorization(_ collection: String, work: SyncJSON) -> Bool {

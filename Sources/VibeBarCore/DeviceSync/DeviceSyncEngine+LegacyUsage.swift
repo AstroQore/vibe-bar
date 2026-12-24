@@ -62,9 +62,9 @@ extension DeviceSyncEngine {
         let cleanupPlan = planned.flatMap(UsageSummaryInput.coverage)
         var withdrawalChanges: [String: SyncJSON] = [:]
         if let cleanupPlan, cleanupPlan.state == "withdrawn", cleanupPlan.factCount == 0 {
-            let coverageID = "v1cov/\(cleanupPlan.via)"
+            let coverageID = "v1cov/\(cleanupPlan.subject)"
             for row in journal?["chunks"]?.items?.flatMap({ $0.items ?? [] }) ?? [] {
-                guard let id = row["id"]?.text, Self.legacyUsageVia(id) == cleanupPlan.via,
+                guard let id = row["id"]?.text, Self.legacyUsageSubject(id) == cleanupPlan.subject,
                       withdrawalChanges[id] == nil else { throw SyncProtocolError("legacy_sharing_changed") }
                 let allowed = id == coverageID
                     ? row["deleted"] == .bool(false) && row["payload"] == planned
@@ -73,14 +73,14 @@ extension DeviceSyncEngine {
                 withdrawalChanges[id] = row
             }
         }
-        var closingVia: String?
+        var closingSubject: String?
         for change in changes {
-            guard let via = Self.legacyUsageVia(change.identifier) else { throw SyncProtocolError("legacy_scope") }
-            let coverageID = "v1cov/\(via)"
+            guard let subject = Self.legacyUsageSubject(change.identifier) else { throw SyncProtocolError("legacy_scope") }
+            let coverageID = "v1cov/\(subject)"
             if let payload = change.payload {
                 let kind = change.identifier == coverageID ? "usage_legacy_coverage" : "usage_legacy_hour"
                 try syncRequire(payload["id"] == .string(change.identifier) && payload["kind"] == .string(kind)
-                                && payload["via"] == .string(via) && payload["subject"]?.text != nil,
+                                && payload["subject"] == .string(subject),
                                 "legacy_scope")
             }
             let archived: SyncJSON?
@@ -94,14 +94,11 @@ extension DeviceSyncEngine {
             } else {
                 archived = nil
             }
-            let candidates = controls.subjects.values.filter { $0.importer == current.device && $0.legacyProducer == via }
-            let uniqueSubject = candidates.count == 1 ? candidates.first?.subject : nil
-            guard let subject = change.payload?["subject"]?.text ?? archived?["subject"]?.text
-                    ?? (cleanupPlan?.via == via ? cleanupPlan?.subject : nil) ?? uniqueSubject,
-                  ((change.payload ?? archived)?["via"]?.text ?? via) == via else {
+            let selected = controls.subjects[subject]
+            guard let via = selected?.legacyProducer ?? (cleanupPlan?.subject == subject ? cleanupPlan?.via : nil),
+                  (change.payload ?? archived).map({ $0["subject"] == .string(subject) && $0["via"] == .string(via) }) ?? true else {
                 throw SyncProtocolError("legacy_sharing_changed")
             }
-            let selected = controls.subjects[subject]
             let epoch = controls.grants[subject]?.generation
             if selected?.importer == current.device, selected?.legacyProducer == via, selected?.sharing == true,
                !controls.paused.contains(subject), shareEpoch == nil || epoch == shareEpoch { continue }
@@ -117,13 +114,13 @@ extension DeviceSyncEngine {
                   !complete || changes.contains(where: { $0.identifier == coverageID && $0.payload == planned }) else {
                 throw SyncProtocolError("legacy_sharing_changed")
             }
-            closingVia = via
+            closingSubject = subject
         }
-        if complete, let via = closingVia {
+        if complete, let subject = closingSubject {
             let deleting = Set(changes.filter { $0.payload == nil }.map(\.identifier))
             let receipts = try await store.publishedUsage(now: timing.wallSeconds())
             let remaining = receipts.contains { id, receipt in
-                id.hasPrefix("v1/\(via)/") && !receipt.digest.isEmpty && !deleting.contains(id)
+                id.hasPrefix("v1/\(subject)/") && !receipt.digest.isEmpty && !deleting.contains(id)
             }
             try syncRequire(!remaining, "legacy_sharing_changed")
         }
@@ -152,8 +149,19 @@ extension DeviceSyncEngine {
     func legacyForwardingControls(now: Int64) async throws -> LegacyForwardingControls {
         let current = try await legacyForwardingMember(writing: false)
         let selected = try await usageDecisionState(current, now: now).resolved
+        var handoffs: [String: Int64] = [:]
+        let byProducer = Dictionary(grouping: selected.subjects.selected.values.filter { $0.legacyProducer != nil },
+                                    by: \.legacyProducer)
+        for (via, state) in selected.vias {
+            guard let bound = state.bound else { continue }
+            if let subject = state.evidence?.subject {
+                handoffs[subject] = bound
+            } else if let candidates = byProducer[via], candidates.count == 1, let subject = candidates.first {
+                handoffs[subject.subject] = bound
+            }
+        }
         return .init(subjects: selected.subjects.selected, chains: selected.subjects.chains,
-                     paused: selected.subjects.paused, grants: selected.subjects.grants, handoffs: selected.vias.compactMapValues(\.bound))
+                     paused: selected.subjects.paused, grants: selected.subjects.grants, handoffs: handoffs)
     }
 
 #if DEBUG

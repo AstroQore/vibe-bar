@@ -1280,7 +1280,7 @@ extension UsageAuthorityClaimTests {
         XCTAssertEqual(local.subjects.grants[subject]?.status, .waiting)
         let via = producer.uuidString.lowercased()
         let writer = try await importer.legacyForwardingWriter(now: now)
-        let recordID = "v1cov/\(via)"
+        let recordID = "v1cov/\(subject)"
         let payload: SyncJSON = .object(["id": .string(recordID), "kind": .string("usage_legacy_coverage"),
                                         "subject": .string(subject), "via": .string(via)])
         try await expectProtocolError("legacy_sharing_changed") {
