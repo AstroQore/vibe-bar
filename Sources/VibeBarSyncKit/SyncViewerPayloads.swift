@@ -413,6 +413,7 @@ public enum SyncViewerPayloads {
 
     private static func quotaAccount(_ wire: SyncJSON, device: String, now: Int64) -> SyncViewQuotaAccount? {
         guard let tool = wire["provider"]?.text.flatMap(ToolType.init(rawValue:)),
+              !RetiredQuotaProviders.contains(tool),
               let hash = wire["account"]?.text, hash.utf8.count == 43,
               (try? SyncCrypto.binary(wire["account"], 32)) != nil,
               let fetched = wire["fetched_at"]?.number, (1...max(1, now + 300)).contains(fetched),
