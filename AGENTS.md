@@ -3020,7 +3020,13 @@ Subscription balances use `ProviderExtras.subscriptionCredits` and
 Codex `credits.balance` is in native credits, outside USD alerts. Claude
 `maple_sundial` (Duet weekly and nested 24-hour limit) and `iguana_necktie`
 (Cloud) are in dollars. The Web session's optional `/prepaid/credits` balance
-and `extra_usage` spend are in minor units. Only the typed balance and promotion
+and `extra_usage` spend are in minor units. `PrepaidCredits` keeps that wallet's
+three outcomes apart: a balance, an empty wallet (drawn as 0), and unread (no
+figure; a failed request shows its reason, an OAuth refresh never asked). An
+unread refresh keeps the last balance under its own read time
+(`ProviderExtras.keepingPrepaidReading`), 401, 403 and 404 draw no failure
+line, and MCP `quota.get` reports all three states as `prepaidCredits`.
+Only the typed balance and promotion
 snapshot enters the quota cache. Duet contributes two ordinary quota buckets,
 `duet_daily` and `duet_weekly`, in `claude.duet`. Their percentages drive the
 usual pace and history. Only their dollar captions come from the grant.

@@ -10,13 +10,16 @@ public enum QuotaCacheStore {
         var resetCredits: ResetCredits?
         var ollamaCredits: OllamaCreditUsage?
         var subscriptionCredits: SubscriptionCredits?
+        /// When `subscriptionCredits` was read. `queriedAt` also moves when a
+        /// single bucket is replaced. Older caches lack it and use `queriedAt`.
+        var subscriptionCreditsReadAt: Date?
         /// The daily usage split (ChatGPT Agentic). Decoded leniently: a
         /// copy this build cannot read is dropped, never the quota.
         var usageBreakdown: QuotaUsageBreakdown?
 
         private enum CodingKeys: String, CodingKey {
             case tool, buckets, plan, queriedAt, chatGPTChat, resetCredits, ollamaCredits, usageBreakdown
-            case subscriptionCredits
+            case subscriptionCredits, subscriptionCreditsReadAt
         }
 
         init(from decoder: Decoder) throws {
@@ -29,6 +32,7 @@ public enum QuotaCacheStore {
             resetCredits = try c.decodeIfPresent(ResetCredits.self, forKey: .resetCredits)
             ollamaCredits = try c.decodeIfPresent(OllamaCreditUsage.self, forKey: .ollamaCredits)
             subscriptionCredits = try? c.decodeIfPresent(SubscriptionCredits.self, forKey: .subscriptionCredits)
+            subscriptionCreditsReadAt = try? c.decodeIfPresent(Date.self, forKey: .subscriptionCreditsReadAt)
             usageBreakdown = (try? c.decodeIfPresent(QuotaUsageBreakdown.self, forKey: .usageBreakdown)) ?? nil
         }
 
@@ -41,6 +45,7 @@ public enum QuotaCacheStore {
             self.resetCredits = quota.resetCredits
             self.ollamaCredits = quota.ollamaCredits
             self.subscriptionCredits = quota.providerExtras?.subscriptionCredits
+            self.subscriptionCreditsReadAt = subscriptionCredits == nil ? nil : quota.providerExtras?.updatedAt
             self.usageBreakdown = quota.usageBreakdown
         }
 
@@ -54,7 +59,8 @@ public enum QuotaCacheStore {
                 queriedAt: queriedAt,
                 error: nil,
                 providerExtras: subscriptionCredits.map {
-                    ProviderExtras(tool: tool, updatedAt: queriedAt, subscriptionCredits: $0)
+                    ProviderExtras(tool: tool, updatedAt: subscriptionCreditsReadAt ?? queriedAt,
+                                   subscriptionCredits: $0)
                 } ?? ollamaCredits.map {
                     ProviderExtras(tool: .ollama, updatedAt: queriedAt, ollamaCredits: $0)
                 },
