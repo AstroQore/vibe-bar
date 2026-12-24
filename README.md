@@ -360,6 +360,12 @@ Bar; acknowledgement does not imply affiliation or endorsement.
 Vibe Bar is licensed under the
 [GNU Affero General Public License v3.0 only](LICENSE).
 
+The sync kernel in [`Sources/VibeBarSyncKit`](Sources/VibeBarSyncKit) is the
+one exception: that directory is licensed under the
+[Apache License 2.0](Sources/VibeBarSyncKit/LICENSE), so other clients can
+share the protocol layer. A contribution to that directory is made under
+Apache-2.0; a contribution anywhere else is made under AGPL-3.0.
+
 ## Star History
 
 <p align="center">
