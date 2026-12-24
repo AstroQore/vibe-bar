@@ -48,7 +48,7 @@ public struct SyncViewQuotaForecast: Sendable, Equatable {
     public let evaluatedAt: Date
     /// Nil when the bucket has no percentage, has not started, carries no
     /// reset or window, or its window has already ended.
-    public let forecast: QuotaPaceForecast?
+    public private(set) var forecast: QuotaPaceForecast?
 
     public init(tool: ToolType, account: String, bucket: QuotaBucket, evidence: DeviceSyncQuotaEvidence,
                 evaluatedAt: Date, forecast: QuotaPaceForecast?) {
@@ -58,6 +58,12 @@ public struct SyncViewQuotaForecast: Sendable, Equatable {
         self.evidence = evidence
         self.evaluatedAt = evaluatedAt
         self.forecast = forecast
+    }
+
+    func withoutPrediction() -> Self {
+        var copy = self
+        copy.forecast = nil
+        return copy
     }
 }
 

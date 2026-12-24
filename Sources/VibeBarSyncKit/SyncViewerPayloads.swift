@@ -56,7 +56,7 @@ public struct SyncViewQuotaBucket: Sendable, Equatable, Identifiable {
     public let shortLabel: String
     public let groupTitle: String?
     /// 0...100, or nil when the provider reported no percentage.
-    public let usedPercent: Double?
+    public private(set) var usedPercent: Double?
     public let resetAt: Date?
     public let windowSeconds: Int?
     public let notStarted: Bool
@@ -84,6 +84,12 @@ public struct SyncViewQuotaBucket: Sendable, Equatable, Identifiable {
         self.shares = usedPercent == nil ? nil : shares.flatMap { $0.isEmpty ? nil : $0 }
     }
 
+    func with(usedPercent: Double) -> Self {
+        var copy = self
+        copy.usedPercent = usedPercent
+        return copy
+    }
+
     /// The product split ready to draw (rows, whole points, fractions and
     /// colour slots), or nil when there is none — what the Mac's quota card
     /// computes for the same bucket.
@@ -95,10 +101,10 @@ public struct SyncViewQuotaBucket: Sendable, Equatable, Identifiable {
 public struct SyncViewQuotaAccount: Sendable, Equatable, Identifiable {
     public let tool: ToolType
     /// Opaque per-workspace account tag. It is never an email or provider id.
-    public let account: String
+    public private(set) var account: String
     public let plan: String?
     public let fetchedAt: Date
-    public let buckets: [SyncViewQuotaBucket]
+    public private(set) var buckets: [SyncViewQuotaBucket]
     /// The device whose observation was selected.
     public let device: String
     /// The plan badge the publishing Mac draws, when it sent one (its
@@ -111,9 +117,8 @@ public struct SyncViewQuotaAccount: Sendable, Equatable, Identifiable {
     /// When the publishing Mac last tried to refresh this account.
     public let lastAttemptAt: Date?
     /// The account tag is per device: another device's copy of the same
-    /// account carries a different tag (`SyncQuotaLayout.collapsed` folds
-    /// copies it can prove are one subscription).
-    public let isDeviceLocal: Bool
+    /// account carries a different tag.
+    public private(set) var isDeviceLocal: Bool
 
     public var id: String { tool.rawValue + "/" + account }
 
@@ -132,6 +137,20 @@ public struct SyncViewQuotaAccount: Sendable, Equatable, Identifiable {
         self.isDeviceLocal = isDeviceLocal
     }
 
+    /// A display copy with different buckets, preserving the rest of the reading.
+    public func with(buckets: [SyncViewQuotaBucket]) -> Self {
+        var copy = self
+        copy.buckets = buckets
+        return copy
+    }
+
+    func withDisplayIdentity(from reading: Self) -> Self {
+        var copy = self
+        copy.account = reading.account
+        copy.isDeviceLocal = reading.isDeviceLocal
+        return copy
+    }
+
     /// The badge to draw: the Mac's own when published, else `plan` in the
     /// Mac's default subscription-name format.
     public var displayPlan: String? {
@@ -143,6 +162,8 @@ public struct SyncViewQuotaAccount: Sendable, Equatable, Identifiable {
 /// published beside them.
 public struct SyncViewQuota: Sendable, Equatable {
     public let accounts: [SyncViewQuotaAccount]
+    /// Devices that reported each account ID before snapshot selection chose its newest reading.
+    public let readingDevicesByAccountID: [String: Set<String>]
     /// The presentation of the snapshot whose newest reading is the most
     /// recent (see `SyncViewerPayloads.quotaSnapshot`); nil when no device
     /// published one.
@@ -152,7 +173,8 @@ public struct SyncViewQuota: Sendable, Equatable {
     /// Devices whose snapshot carries a `presentation` object (possibly
     /// empty): writers new enough to flag their per-device account tags
     /// (`isDeviceLocal`). An account from any other device may be per-device
-    /// without saying so; `SyncQuotaLayout` never folds such an account.
+    /// without saying so. Only an unflagged reading from an annotating
+    /// device can anchor a fold under a portable tag.
     public let annotatingDevices: Set<String>
     /// Each Mac's shared-pool decision (`SyncQuotaSharedPool`), most
     /// authoritative first: ranked like `presentation`, by the snapshot's
@@ -163,12 +185,21 @@ public struct SyncViewQuota: Sendable, Equatable {
 
     public init(accounts: [SyncViewQuotaAccount], presentation: SyncQuotaPresentation? = nil,
                 presentationDevice: String? = nil, annotatingDevices: Set<String> = [],
-                sharedPools: [SyncQuotaSharedPool] = []) {
+                sharedPools: [SyncQuotaSharedPool] = [], readingDevicesByAccountID: [String: Set<String>] = [:]) {
         self.accounts = accounts
+        self.readingDevicesByAccountID = readingDevicesByAccountID
         self.presentation = presentation
         self.presentationDevice = presentationDevice
         self.annotatingDevices = annotatingDevices
         self.sharedPools = sharedPools
+    }
+
+    /// Replaces the accounts for display while carrying their pre-selection reader provenance.
+    public func with(accounts: [SyncViewQuotaAccount]) -> Self {
+        let ids = Set(accounts.map(\.id))
+        return Self(accounts: accounts, presentation: presentation, presentationDevice: presentationDevice,
+                    annotatingDevices: annotatingDevices, sharedPools: sharedPools,
+                    readingDevicesByAccountID: readingDevicesByAccountID.filter { ids.contains($0.key) })
     }
 
     public static let empty = SyncViewQuota(accounts: [])
@@ -339,6 +370,7 @@ public enum SyncViewerPayloads {
     /// ties. A snapshot without a valid `presentation` does not compete.
     public static func quotaSnapshot(_ records: [String: [SyncJSON]], now: Int64) -> SyncViewQuota {
         var selected: [String: SyncViewQuotaAccount] = [:]
+        var readingDevices: [String: Set<String>] = [:]
         var arrangement: (presentation: SyncQuotaPresentation, rank: (Date, Int64), device: String)?
         var annotating: Set<String> = []
         var pools: [(pool: SyncQuotaSharedPool, rank: (Date, Int64), device: String)] = []
@@ -352,6 +384,7 @@ public enum SyncViewerPayloads {
             var carried: [String: Set<String>] = [:]
             for wire in accounts {
                 guard let account = quotaAccount(wire, device: device, now: now), account.fetchedAt <= wall else { continue }
+                readingDevices[account.id, default: []].insert(device)
                 carried[account.id, default: []].formUnion(account.buckets.map(\.id))
                 newest = max(newest, account.fetchedAt)
                 if let current = selected[account.id], current.fetchedAt >= account.fetchedAt { continue }
@@ -375,7 +408,7 @@ public enum SyncViewerPayloads {
         }.map(\.element.pool)
         return SyncViewQuota(accounts: selected.values.sorted { $0.id < $1.id },
                              presentation: arrangement?.presentation, presentationDevice: arrangement?.device,
-                             annotatingDevices: annotating, sharedPools: rankedPools)
+                             annotatingDevices: annotating, sharedPools: rankedPools, readingDevicesByAccountID: readingDevices)
     }
 
     private static func quotaAccount(_ wire: SyncJSON, device: String, now: Int64) -> SyncViewQuotaAccount? {
