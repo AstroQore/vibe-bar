@@ -1013,12 +1013,14 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         guard let pin = current.pin,
               let controls = try await SyncViewer(engine: self).usageSummaryControls(pin: pin, mark: mark, previous: nil),
               try await store.usageSummaryReadMark() == mark else { throw SyncProtocolError("usage_claim_changed") }
-        if case let .decision(payload, _) = authorization, payload["kind"] == .string("usage_summary_consent"),
-           payload["action"] == .string("withdraw") {
-            // Privacy withdrawal is independent of projector authority.
-        } else {
-            try syncRequire(!controls.authority.restartConflict, "usage_authority_conflict")
+        var withdrawing = false
+        #if DEBUG
+        if case let .decision(payload, _) = authorization {
+            withdrawing = payload["kind"] == .string("usage_summary_consent") && payload["action"] == .string("withdraw")
         }
+        #endif
+        // Privacy withdrawal is independent of projector authority.
+        try syncRequire(withdrawing || !controls.authority.restartConflict, "usage_authority_conflict")
         switch authorization {
         case let .claim(claim, validate, _):
             try await validate()
