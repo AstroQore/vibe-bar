@@ -95,6 +95,7 @@ struct EInkSlidesEditor: View {
     /// shows, in order and marked with the page it lands on, then every one it
     /// could add. Rebuilt with the caches above, never in `body`.
     @State private var contentChips: [ContentChip] = []
+    @State private var activeQuotaFieldIDs: [String] = []
     /// How many items one page of the selected layout holds on the canvas
     /// the editor is drawing — a group's screens counted one by one.
     @State private var contentCapacity = 0
@@ -158,8 +159,9 @@ struct EInkSlidesEditor: View {
     }
 
     private func rebuildCaches() {
+        activeQuotaFieldIDs = selectedSlide?.activeOrderedQuotaFieldIDs ?? []
         companies = SlotCompany.tree(
-            fieldIDs: selectedSlide?.orderedQuotaFieldIDs ?? [],
+            fieldIDs: activeQuotaFieldIDs,
             registry: quotaService.fieldRegistry
         )
         rebuildPercentages()
@@ -191,7 +193,7 @@ struct EInkSlidesEditor: View {
         for (index, page) in pageSlides.enumerated() {
             for fieldID in page.quotaFieldIDs where pageByField[fieldID] == nil { pageByField[fieldID] = index + 1 }
         }
-        let shown = slide.orderedQuotaFieldIDs
+        let shown = activeQuotaFieldIDs
         let taken = Set(shown)
         // A page is marked where it first starts: a long name the panel
         // could not fit moves to the next page, so the order and the pages do
@@ -669,7 +671,7 @@ struct EInkSlidesEditor: View {
     /// controls for one decision, in a shape nothing else in Vibe Bar uses,
     /// and no way to rename a whole provider without renaming five slots.
     private func slotArrangement(_ slide: EInkSlide) -> some View {
-        let ids = slide.orderedQuotaFieldIDs
+        let ids = activeQuotaFieldIDs
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Text(L10n.Settings.Eink.buckets)
@@ -952,7 +954,7 @@ struct EInkSlidesEditor: View {
         }
         // The last shown bucket stays: an empty selection means "Vibe Bar's
         // own order" to the renderer, which would put back what was removed.
-        .disabled(chip.isShown && slide.quotaFieldIDs.count <= 1)
+        .disabled(chip.isShown && activeQuotaFieldIDs.count <= 1)
         .help(chip.id)
         .draggable(Self.chipDragPrefix + chip.id)
         .dropDestination(for: String.self) { items, _ in
@@ -1028,7 +1030,9 @@ struct EInkSlidesEditor: View {
             EInkContentPicker.Section(id: section.id, title: section.title,
                 choices: section.fieldIDs.map { EInkContentPicker.Choice(id: $0, title: candidateName($0)) })
         }
-        contentRequest = EInkContentPicker.Request(slideID: slide.id, initial: slide.orderedQuotaFieldIDs, sections: groups)
+        let initial = slide.orderedQuotaFieldIDs
+        let preserved = Set(initial).subtracting(slide.activeOrderedQuotaFieldIDs)
+        contentRequest = EInkContentPicker.Request(slideID: slide.id, initial: initial, preserved: preserved, sections: groups)
     }
 
     // MARK: - Preview
@@ -1141,11 +1145,7 @@ struct EInkSlidesEditor: View {
                 guard !current.quotaFieldIDs.contains(fieldID) else { return }
                 current.quotaFieldIDs.append(fieldID)
             } else {
-                guard current.quotaFieldIDs.count > 1 else { return }
-                current.quotaFieldIDs.removeAll { $0 == fieldID }
-                current.options.slotOrder.removeAll { $0 == fieldID }
-                current.options.customLabels[fieldID] = nil
-                current.options.labelStyles[fieldID] = nil
+                current.removeQuotaField(fieldID)
             }
         }
     }
@@ -1159,9 +1159,13 @@ struct EInkSlidesEditor: View {
         guard let index = order.firstIndex(of: fieldID) else { return }
         let target = index + offset
         guard order.indices.contains(target) else { return }
-        var next = order
-        next.swapAt(index, target)
-        updateSlide(slide.id) { $0.options.slotOrder = next }
+        updateSlide(slide.id) { current in
+            var next = current.orderedQuotaFieldIDs
+            guard let from = next.firstIndex(of: fieldID),
+                  let to = next.firstIndex(of: order[target]) else { return }
+            next.swapAt(from, to)
+            current.options.slotOrder = next
+        }
     }
 
     /// The name this slide prints for one level of the tree. Empty inherits.

@@ -1,4 +1,8 @@
-# ChatGPT allowances
+# ChatGPT allowances in older releases
+
+ChatGPT Chat tracking is retired. The current app shows ChatGPT Agentic
+(Codex) quota on the OpenAI page. This page describes the ChatGPT Chat
+feature and its setup in older releases.
 
 The ChatGPT card shows feature allowances and Codex limits together on the
 Overview. The model view and the OpenAI page still show each named quota

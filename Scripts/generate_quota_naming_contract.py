@@ -207,6 +207,7 @@ def main() -> None:
             "with these in one list."
         ),
         "hierarchy": tools,
+        "retiredQuotaProviders": catalog.get("retiredQuotaProviders", []),
         "subProviderOverrides": [
             {"tool": source["tool"], "bucket": bucket, "subProvider": sub["name"]}
             for sub, source, bucket in scoped
