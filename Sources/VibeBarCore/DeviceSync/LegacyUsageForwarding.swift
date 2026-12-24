@@ -15,10 +15,11 @@ import Foundation
 /// | resume_after_repair | Request attribute on a previously paused repair. | Finish repair before clearing the local pause; this flag cannot authorize head completion by itself. |
 /// | keep_coverage, drop_coverage | Historical plan attributes, accepted for old receipts. New withdrawal plans publish withdrawn coverage. | An obsolete withdrawn plan is rebuilt under current controls; these flags cannot authorize new history. |
 ///
-/// Restart order is binding validation and exact outbox replay, current applied consent,
-/// then receipt reconciliation against the writer head. Revocation replaces sharing
-/// work with withdrawal before repair can sign. Uncertain responses retain the
-/// signed outbox; confirmed chunks only become visible at a complete head.
+/// On restart, drain the control feed and read applied consent, then replay the
+/// exact signed outbox and obtain writer receipts. Validate the journal binding
+/// before using those receipts. The signing gate re-checks applied consent for
+/// every unsigned batch. Revocation replaces sharing work with withdrawal before
+/// repair can sign. Confirmed chunks only become visible at a complete head.
 /// Driven by the single usage publisher. The engine's writer head is the
 /// acknowledgement boundary, and the v1 ledger is only read on this Mac.
 struct LegacyUsageForwarding: Sendable {
