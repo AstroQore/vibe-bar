@@ -123,11 +123,9 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     let sessions: DeviceSyncSessionService?
     let transcripts: DeviceSyncTranscriptService?
     private let localSessionIndex: () -> (SessionIndexStore?, UInt64)
-    private let localQuota: () -> [DeviceSyncLocalQuota]
+    private let localQuota: () -> DeviceSyncQuotaInput
     /// How this Mac arranges its quota surfaces, published for viewers.
     private let quotaPresentation: () -> SyncQuotaPresentation?
-    /// Which of this Mac's accounts its Overview draws as one shared pool.
-    private let quotaSharedPool: () -> DeviceSyncQuotaSharedPool?
     private let library: DeviceSyncLibraryService?
     private let libraryPreview: (any DeviceSyncLibraryControlling)?
     private let overview: ([ToolType]) -> DeviceSyncCostOverview
@@ -188,9 +186,8 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
          libraryPreview: (any DeviceSyncLibraryControlling)? = nil,
          previewTranscript: ((String, String, SessionProvider, Duration) async -> DeviceSyncTranscriptResult)? = nil,
          previewSessions: ((String?, SessionQueryFilter, Int, Int) async throws -> DeviceSyncSessionPage)? = nil,
-         localQuota: @escaping () -> [DeviceSyncLocalQuota] = { [] },
+         localQuota: @escaping () -> DeviceSyncQuotaInput = { .init() },
          quotaPresentation: @escaping () -> SyncQuotaPresentation? = { nil },
-         quotaSharedPool: @escaping () -> DeviceSyncQuotaSharedPool? = { nil },
          localCost: @escaping () -> DeviceSyncLocalCost? = { nil },
          selectedProbes: @escaping () -> Set<String> = { [] },
          writePreferences: @escaping (DeviceSyncPreferences) -> Void = { _ in },
@@ -208,7 +205,6 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         self.localSessionIndex = localSessionIndex
         self.localQuota = localQuota
         self.quotaPresentation = quotaPresentation
-        self.quotaSharedPool = quotaSharedPool
         self.library = library
         self.libraryPreview = libraryPreview
         self.overview = overview
@@ -433,6 +429,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     }
 
     private func pause() async {
+        await engine?.closeUsageAuthorityReads()
         let tasks = [operationTask, startup, observations, refreshLoop, refreshTask, transcriptLoop]
         for task in tasks { task?.cancel() }
         for task in tasks { await task?.value }
@@ -1072,17 +1069,17 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         if let quota {
             try await runRange(.quota) {
                 let enabled = presentation.preferences.syncQuota
-                let local = enabled ? localQuota() : []
-                let selection = try await quota.read(local: local, enabled: enabled)
+                let input = enabled ? localQuota() : .init()
+                let selection = try await quota.read(local: input.accounts, enabled: enabled)
                 try Task.checkCancellation()
                 if !privacyMode, presentation.preferences.syncQuota == enabled, presentation.quota != selection {
                     presentation.quota = selection
                 }
                 if writable {
-                    try await quota.publish(local: local, enabled: enabled, presentation: quotaPresentation(),
-                                            sharedPool: quotaSharedPool())
+                    try await quota.publish(local: input.accounts, enabled: enabled, presentation: quotaPresentation(),
+                                            sharedPool: input.sharedPool)
                     try Task.checkCancellation()
-                    try await quota.publishForecast(local: local, enabled: enabled)
+                    try await quota.publishForecast(local: input.accounts, enabled: enabled)
                 }
             }
         }

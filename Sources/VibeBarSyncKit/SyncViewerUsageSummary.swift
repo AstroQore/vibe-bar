@@ -24,7 +24,7 @@ extension SyncUsageSummary {
                             summaryDigest(days: days, states: states) == manifest.summaryDigest, "usage_summary_cache")
         }
 
-        var payload: SyncJSON {
+        package var payload: SyncJSON {
             .object(["owner": .string(owner), "manifest": manifest.payload, "days": .array(days), "states": .array(states)])
         }
     }
@@ -53,10 +53,27 @@ extension SyncViewer {
         let handoffs: [String: UsageSummaryInput.HandoffRecord]
     }
 
+    /// Restores the adopted result from local storage before starting the
+    /// sync engine. The host decides when the statistics feature is enabled.
+    public func lastAcceptedUsageSummary() async throws -> SyncUsageSummary.PublishedResult? {
+        guard !(await engine.isDisabled()) else { return nil }
+        return try await engine.store.lastAcceptedUsageSummary()
+    }
+
     /// An explicit, local read. The host can call this after it enables
     /// unified statistics. Reading neither registers collections nor sends
     /// anything to the Relay.
     public func usageSummary() async throws -> SyncUsageSummary.ReadResult? {
+        try await readUsageSummary(afterScan: {})
+    }
+
+    #if DEBUG
+    package func usageSummary(afterScan: @Sendable () async throws -> Void) async throws -> SyncUsageSummary.ReadResult? {
+        try await readUsageSummary(afterScan: afterScan)
+    }
+    #endif
+
+    private func readUsageSummary(afterScan: () async throws -> Void) async throws -> SyncUsageSummary.ReadResult? {
         guard !(await engine.isDisabled()),
               let context = await engine.context, let pin = context.pin,
               pin.latest?.devices[context.device]?.reads(SyncCollection.usageSummary) == true else { return nil }
@@ -67,7 +84,9 @@ extension SyncViewer {
             guard !(await self.engine.isDisabled()) else { return nil as SyncStore.UsageSummaryReadMark? }
             return try await store.usageSummaryReadMark()
         }, scan: {
-            try await self.scanUsageSummary(pin: pin, previous: previous)
+            let scan = try await self.scanUsageSummary(pin: pin, previous: previous)
+            try await afterScan()
+            return scan
         })
         guard !(await engine.isDisabled()), let latest = await engine.context,
               latest.workspace == workspace else { return nil }
@@ -127,66 +146,10 @@ extension SyncViewer {
         guard let roster = pin.latest else { return nil }
         let mark = try await engine.store.usageSummaryReadMark()
         guard mark.roster == (try roster.wire.encoded()) else { return nil }
-        let summaryOwners = try eligibleOwners(roster, collection: SyncCollection.usageSummary, heads: mark.summary)
-        let usageOwners = try eligibleOwners(roster, collection: SyncCollection.usage, heads: mark.usage)
-        var omittable = usageOwners.unavailable
-        let contributionKinds = ["usage_hour", SyncCostAuthority.kind, SyncCostAuthority.coverageKind,
-                                 SyncTokenAuthority.kind, SyncTokenAuthority.coverageKind] + SyncUsageSummary.legacyKinds.sorted()
-        for owner in usageOwners.readable where roster.devices[owner]?.active == false {
-            let head = try mark.usage[owner].map { try SyncHead(SyncJSON.parse($0)) }
-            // A revoked empty stream is exempt only once its last state was
-            // verified (or the roster recorded no head at all).
-            if head == nil {
-                omittable.insert(owner)
-                continue
-            }
-            var cursor: SyncStore.VisibleCursor?
-            var contributes = false
-            repeat {
-                try Task.checkCancellation()
-                guard let page = try await engine.visibleRecordPage(owner: owner, collection: SyncCollection.usage,
-                    kinds: contributionKinds, maximumPayloadBytes: SyncRecord.inflatedLimit, after: cursor, limit: 1)
-                else { return nil }
-                contributes = !page.payloads.isEmpty
-                cursor = page.next
-            } while !contributes && cursor != nil
-            if !contributes { omittable.insert(owner) }
-        }
-        var claims: [SyncUsageSummary.Claim] = []
-        var checkpoints: [String: [SyncUsageSummary.Checkpoint]] = [:]
-        var revisions: [UsageSummaryInput.SubjectRevision] = []
-        guard try await summaryPages(summaryOwners.readable, kinds: [.authority, .checkpoint, .subject], consume: { owner, payload in
-            switch payload["kind"]?.text {
-            case SyncUsageSummary.Kind.authority.rawValue:
-                if let claim = try? SyncUsageSummary.Claim(payload, owner: owner) { claims.append(claim) }
-            case SyncUsageSummary.Kind.checkpoint.rawValue:
-                if let checkpoint = try? SyncUsageSummary.Checkpoint(payload) { checkpoints[owner, default: []].append(checkpoint) }
-            case SyncUsageSummary.Kind.subject.rawValue:
-                if let revision = UsageSummaryInput.subjectRevision(payload, owner: owner) { revisions.append(revision) }
-            default: break
-            }
-        }) else { return nil }
-        let predecessorDigests = Set(claims.compactMap(\.predecessorManifest))
-        var predecessors = previous.map { [$0.manifest] } ?? []
-        let parentDigests = Set(claims.compactMap(\.previous))
-        let parentOwners = Set(claims.filter { parentDigests.contains($0.digest) }.map(\.publisher))
-        // A restart can refer to any previously accepted authority.
-        let predecessorOwners = claims.contains { $0.reason == "restart" && $0.predecessorManifest != nil }
-            ? summaryOwners.readable : Array(parentOwners)
-        if !predecessorDigests.isEmpty {
-            guard try await summaryPages(predecessorOwners, kinds: [.manifest], consume: { _, payload in
-                if let manifest = try? SyncUsageSummary.Manifest(payload), predecessorDigests.contains(manifest.digest) {
-                    predecessors.append(manifest)
-                }
-            }) else { return nil }
-        }
-        let authority = SyncUsageSummary.authority(claims: claims, checkpoints: checkpoints,
-            manifests: predecessors, roster: pin,
-            unavailableOwners: summaryOwners.unavailable, omittableInputs: omittable)
-        var handoffs: [UsageSummaryInput.HandoffRecord] = []
-        guard try await summaryPages(Array(authority.validClaims.keys), kinds: [.handoff], consume: { owner, payload in
-            if let handoff = UsageSummaryInput.handoff(payload, owner: owner) { handoffs.append(handoff) }
-        }) else { return nil }
+        guard let controls = try await usageSummaryControls(pin: pin, mark: mark, previous: previous) else { return nil }
+        let authority = controls.authority
+        let revisions = controls.revisions
+        let handoffs = controls.handoffs
         let devices = roster.devices.values.compactMap { entry -> UsageSummaryInput.Device? in
             guard entry.kind == .full || entry.isWriter else { return nil }
             return .init(id: entry.id, kind: entry.kind == .full ? .full : .writer, revoked: !entry.active)
@@ -194,7 +157,7 @@ extension SyncViewer {
         let input = UsageSummaryInput(now: 0, pricing: .init(revision: "", digest: ""), devices: devices,
             subjects: revisions, handoffs: handoffs, validClaims: authority.validClaims,
             reference: .init(states: previous?.states.compactMap { try? SyncUsageSummary.state($0) } ?? []),
-            unavailableSummaryOwners: summaryOwners.unavailable)
+            unavailableSummaryOwners: controls.unavailableSummaryOwners)
         let subjects = SyncUsageSummary.selectSubjects(input)
         var candidate: SyncUsageSummary.PublishedResult?
         if let owner = authority.current?.publisher {
@@ -216,11 +179,110 @@ extension SyncViewer {
                     states: states.sorted { SyncUsageSummary.less($0["id"]?.text ?? "", $1["id"]?.text ?? "") })
             }
         }
-        return SummaryScan(mark: mark, authority: authority, subjects: subjects, candidate: candidate, omittable: omittable,
+        return SummaryScan(mark: mark, authority: authority, subjects: subjects, candidate: candidate, omittable: controls.omittable,
                            handoffs: SyncUsageSummary.validHandoffs(input))
     }
 
-    private func eligibleOwners(_ roster: SyncRoster, collection: String, heads: [String: Data]) throws
+    package struct UsageSummaryControls: Sendable {
+        package let authority: SyncUsageSummary.Authority
+        package let claims: [SyncUsageSummary.Claim]
+        package let checkpoints: [String: [SyncUsageSummary.Checkpoint]]
+        package let revisions: [UsageSummaryInput.SubjectRevision]
+        package let handoffs: [UsageSummaryInput.HandoffRecord]
+        package let unavailableSummaryOwners: Set<String>
+        package let unavailableUsageOwners: Set<String>
+        package let omittable: Set<String>
+        package let usageOwners: [String]
+    }
+
+    package func usageSummaryControls(pin: SyncRosterPin, mark: SyncStore.UsageSummaryReadMark,
+                                      previous: SyncUsageSummary.PublishedResult?,
+                                      connection: SyncUsageReadConnection? = nil) async throws -> UsageSummaryControls? {
+        guard let roster = pin.latest, try roster.wire.encoded() == mark.roster else { return nil }
+        func page(_ owner: String, _ collection: String, _ kinds: [String], _ maximum: Int,
+                  _ cursor: SyncStore.VisibleCursor?, _ limit: Int) async throws -> SyncStore.VisiblePage? {
+            if let connection {
+                return try connection.read {
+                    try SyncStore.visiblePage($0, owner: owner, collection: collection, kinds: kinds,
+                                              maximumPayloadBytes: maximum, after: cursor, limit: limit)
+                }
+            }
+            return try await engine.visibleRecordPage(owner: owner, collection: collection, kinds: kinds,
+                                                       maximumPayloadBytes: maximum, after: cursor, limit: limit)
+        }
+        func controlsPages(_ owners: [String], kinds: [SyncUsageSummary.Kind],
+                           consume: (String, SyncJSON) -> Void) async throws -> Bool {
+            let names = kinds.map(\.rawValue)
+            return try await Self.readPages(owners: owners, kinds: names, pageSize: 32, fetch: { owner, cursor, limit in
+                try await page(owner, SyncCollection.usageSummary, names,
+                               SyncCollection.usageDayPayloadLimit, cursor, limit)
+            }, consume: consume)
+        }
+        let summaryOwners = try eligibleOwners(roster, collection: SyncCollection.usageSummary, heads: mark.summary, visible: mark.visibleSummary)
+        let usageOwners = try eligibleOwners(roster, collection: SyncCollection.usage, heads: mark.usage, visible: mark.visibleUsage)
+        var omittable = usageOwners.unavailable
+        let contributionKinds = ["usage_hour", SyncCostAuthority.kind, SyncCostAuthority.coverageKind,
+                                 SyncTokenAuthority.kind, SyncTokenAuthority.coverageKind] + SyncUsageSummary.legacyKinds.sorted()
+        for owner in usageOwners.readable where roster.devices[owner]?.active == false {
+            let head = try mark.visibleUsage[owner].map { try SyncHead(SyncJSON.parse($0)) }
+            // A revoked empty stream is exempt only once its last state was
+            // verified (or the roster recorded no head at all).
+            if head == nil {
+                omittable.insert(owner)
+                continue
+            }
+            var cursor: SyncStore.VisibleCursor?
+            var contributes = false
+            repeat {
+                try Task.checkCancellation()
+                guard let page = try await page(owner, SyncCollection.usage, contributionKinds, SyncRecord.inflatedLimit, cursor, 1)
+                else { return nil }
+                contributes = !page.payloads.isEmpty
+                cursor = page.next
+            } while !contributes && cursor != nil
+            if !contributes { omittable.insert(owner) }
+        }
+        var claims: [SyncUsageSummary.Claim] = []
+        var checkpoints: [String: [SyncUsageSummary.Checkpoint]] = [:]
+        var revisions: [UsageSummaryInput.SubjectRevision] = []
+        guard try await controlsPages(summaryOwners.readable, kinds: [.authority, .checkpoint, .subject], consume: { owner, payload in
+            switch payload["kind"]?.text {
+            case SyncUsageSummary.Kind.authority.rawValue:
+                if let claim = try? SyncUsageSummary.Claim(payload, owner: owner) { claims.append(claim) }
+            case SyncUsageSummary.Kind.checkpoint.rawValue:
+                if let checkpoint = try? SyncUsageSummary.Checkpoint(payload) { checkpoints[owner, default: []].append(checkpoint) }
+            case SyncUsageSummary.Kind.subject.rawValue:
+                if let revision = UsageSummaryInput.subjectRevision(payload, owner: owner) { revisions.append(revision) }
+            default: break
+            }
+        }) else { return nil }
+        let predecessorDigests = Set(claims.compactMap(\.predecessorManifest))
+        var predecessors = previous.map { [$0.manifest] } ?? []
+        let parentDigests = Set(claims.compactMap(\.previous))
+        let parentOwners = Set(claims.filter { parentDigests.contains($0.digest) }.map(\.publisher))
+        // A restart can refer to any previously accepted authority.
+        let predecessorOwners = claims.contains { $0.reason == "restart" && $0.predecessorManifest != nil }
+            ? summaryOwners.readable : Array(parentOwners)
+        if !predecessorDigests.isEmpty {
+            guard try await controlsPages(predecessorOwners, kinds: [.manifest], consume: { _, payload in
+                if let manifest = try? SyncUsageSummary.Manifest(payload), predecessorDigests.contains(manifest.digest) {
+                    predecessors.append(manifest)
+                }
+            }) else { return nil }
+        }
+        let authority = SyncUsageSummary.authority(claims: claims, checkpoints: checkpoints,
+            manifests: predecessors, roster: pin,
+            unavailableOwners: summaryOwners.unavailable, omittableInputs: omittable)
+        var handoffs: [UsageSummaryInput.HandoffRecord] = []
+        guard try await controlsPages(Array(authority.validClaims.keys), kinds: [.handoff], consume: { owner, payload in
+            if let handoff = UsageSummaryInput.handoff(payload, owner: owner) { handoffs.append(handoff) }
+        }) else { return nil }
+        return .init(authority: authority, claims: claims, checkpoints: checkpoints, revisions: revisions,
+                     handoffs: handoffs, unavailableSummaryOwners: summaryOwners.unavailable,
+                     unavailableUsageOwners: usageOwners.unavailable, omittable: omittable, usageOwners: usageOwners.readable)
+    }
+
+    private func eligibleOwners(_ roster: SyncRoster, collection: String, heads: [String: Data], visible: [String: Data]) throws
         -> (readable: [String], unavailable: Set<String>) {
         var readable: [String] = []
         var unavailable = Set<String>()
@@ -231,7 +293,7 @@ extension SyncViewer {
                 let head = try heads[owner.id].map { try SyncHead(SyncJSON.parse($0)) }
                 if SyncUsageSummary.unavailable(owner, collection: collection, verified: head) {
                     unavailable.insert(owner.id)
-                } else if head?.checkpoint == last {
+                } else if head?.checkpoint == last, heads[owner.id] == visible[owner.id] {
                     readable.append(owner.id)
                 }
             } else if collection == SyncCollection.usage {

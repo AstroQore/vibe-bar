@@ -6,7 +6,7 @@ extension SyncStore {
     static let macExtras = Extras(
         prepare: { db in
             try prepareUsageIndex(db)
-            try db.exec(legacyTrustSchema)
+            try prepareLegacyTrust(db)
             try db.exec(legacyUsageJournalSchema)
             try db.exec("""
                 CREATE TRIGGER IF NOT EXISTS usage_legacy_decode_revision
@@ -26,6 +26,7 @@ extension SyncStore {
                 DELETE FROM usage_legacy_rejected_parts;
                 DELETE FROM usage_legacy_coverage;
                 DELETE FROM usage_legacy_trusted;
+                DELETE FROM usage_legacy_trusted_facts;
                 DELETE FROM usage_summary_subjects;
                 DELETE FROM usage_summary_handoffs;
                 DELETE FROM remote_session_heads;
@@ -38,6 +39,7 @@ extension SyncStore {
                 DELETE FROM usage_coverage;
                 DELETE FROM usage_cost_days;
                 DELETE FROM usage_cost_coverage;
+                DELETE FROM usage_cursor_utc;
                 DELETE FROM usage_token_days;
                 DELETE FROM usage_token_coverage;
                 DELETE FROM usage_local_ids;

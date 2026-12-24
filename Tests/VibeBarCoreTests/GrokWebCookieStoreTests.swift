@@ -56,7 +56,8 @@ final class GrokWebCookieStoreTests: XCTestCase {
     }
 
     func testWriteThenReadRoundTripsViaInMemoryStore() throws {
-        try SecureCookieHeaderStore.withInMemoryStoreForTesting {
+        let home = try makeTemporaryVibeBarHome()
+        try SecureCookieHeaderStore.withInMemoryStoreForTesting(homeDirectory: home.path) {
             XCTAssertFalse(GrokWebCookieStore.hasCookieHeader())
             try GrokWebCookieStore.writeCookieHeader(
                 "sso=auth123; cf_clearance=cf789",
@@ -70,7 +71,8 @@ final class GrokWebCookieStoreTests: XCTestCase {
     }
 
     func testWriteRejectsHeaderWithoutAuthCookies() throws {
-        try SecureCookieHeaderStore.withInMemoryStoreForTesting {
+        let home = try makeTemporaryVibeBarHome()
+        try SecureCookieHeaderStore.withInMemoryStoreForTesting(homeDirectory: home.path) {
             XCTAssertThrowsError(
                 try GrokWebCookieStore.writeCookieHeader(
                     "cf_clearance=cf789; _ga=GA1.2.foo",

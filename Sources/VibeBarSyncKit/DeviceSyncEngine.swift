@@ -89,6 +89,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     private let disabled: @Sendable () -> Bool
     private let systemEvents: (@Sendable () -> AsyncStream<SyncSystemEvent>)?
     package var context: Context?
+    package var usageAuthorityReadsPaused = false
     package var legacyUsageDebugScope: (workspace: String, owner: String)?
     package var legacyUsageEnabled: Bool {
         guard let scope = legacyUsageDebugScope, let context,
@@ -385,6 +386,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         guard !disabled() else { return .notConfigured }
         return try await exclusive(reportFailures: false) {
             if automaticPull, loop != nil { return snapshot.local }
+            usageAuthorityReadsPaused = false
             do {
                 guard try await restore() != nil else {
                     publish(.notConfigured, devices: [:], details: [])
@@ -423,7 +425,8 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     }
 
     public func stop() async {
-        guard !disabled() else { return }
+        usageAuthorityReadsPaused = true
+        await store.closeUsageReadConnections()
         try? await exclusive {
             endPolling()
             keyCleanup?.task.cancel()
@@ -879,6 +882,8 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
 
     /// Whether the host's switch has turned every read and write off.
     package func isDisabled() -> Bool { disabled() }
+
+    package var usageReadDisabled: @Sendable () -> Bool { disabled }
 
     /// A read capped in count and payload size, behind the same switch as
     /// `visibleRecords`: nil, not an empty list, when the host turned it off,
