@@ -221,7 +221,7 @@ public actor DeviceSyncTranscriptService {
             expiryHour = now / 3600
         }
         if preferences.shareTranscripts, rulesChanged || pruneHour != now / 3600 || prunedGeneration != generation {
-            try await prune(index: index, generation: generation, rules: rules, now: now)
+            try await prune(index: index, rules: rules, now: now)
             preparation.expire(before: now - SyncSession.retainedSeconds)
             pruneHour = now / 3600
             if index != nil { prunedGeneration = generation }
@@ -333,7 +333,7 @@ public actor DeviceSyncTranscriptService {
                 guard responseExpiry[response.identifier] == nil else { continue }
                 if sharing {
                     guard let index else { continue }
-                    let summary = try await preferredSummary(index: index, generation: generation, key: request.key)
+                    let summary = try await preferredSummary(index: index, key: request.key)
                     let available: Bool
                     if let summary {
                         available = try await publish(summary, generation: generation, rules: rules, now: now,
@@ -354,14 +354,14 @@ public actor DeviceSyncTranscriptService {
         }
     }
 
-    private func prune(index: SessionIndexStore?, generation: UInt64, rules: DeviceSyncPreferences.ProjectRules,
+    private func prune(index: SessionIndexStore?, rules: DeviceSyncPreferences.ProjectRules,
                        now: Int64) async throws {
         var expired: Set<SyncTranscript.Key> = []
         for (key, body) in bodies {
             try Task.checkCancellation()
             if body.active < now - SyncSession.retainedSeconds {
                 expired.insert(key)
-            } else if let index, let row = try await preferredSummary(index: index, generation: generation, key: key) {
+            } else if let index, let row = try await preferredSummary(index: index, key: key) {
                 if SessionVisibleRows.isArchivedHost(row) || !rules.allowsSession(row, home: homeDirectory)
                     || (rules.hasExclusions && !allowsCurrentBody(row, rules: rules)) {
                     expired.insert(key)
@@ -424,7 +424,7 @@ public actor DeviceSyncTranscriptService {
             guard let target = target(summary, rules: rules, now: now),
                   preparation.canTrack(target.key) else { continue }
             if scan.generation != generation {
-                let current = try await preferredSummary(index: index, generation: generation, key: target.key)
+                let current = try await preferredSummary(index: index, key: target.key)
                 guard current == summary else { continue }
             }
             if let check = preparation.checked[target.key], check.revision.matchesIndexedHostRow(summary) { continue }
@@ -440,12 +440,15 @@ public actor DeviceSyncTranscriptService {
         self.scan?.offset = end < scan.rows.count ? end : nil
     }
 
-    private func preferredSummary(index: SessionIndexStore, generation: UInt64,
+    private func preferredSummary(index: SessionIndexStore,
                                   key: SyncTranscript.Key) async throws -> SessionSummary? {
         if let sessionReader {
             return try await sessionReader.preferredSyncSummary(provider: key.provider, id: key.id)
         }
-        return try await indexedRepresentatives(index, generation: generation)[.init(provider: key.provider, id: key.id)]
+        // Callers without the SQL reader still need a live lookup for a
+        // request: the caller may not have published a new index generation.
+        let rows = try await index.allSummaries().filter { $0.provider == key.provider && $0.sessionID == key.id }
+        return SyncSession.representatives(rows).values.first
     }
 
     private func allowsCurrentBody(_ row: SessionSummary, rules: DeviceSyncPreferences.ProjectRules) -> Bool {
