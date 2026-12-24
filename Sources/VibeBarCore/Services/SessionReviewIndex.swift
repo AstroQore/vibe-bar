@@ -180,16 +180,30 @@ public actor SessionReviewIndex {
         return SessionSummaryPage(summaries: summaries, totalCount: total, offset: offset, limit: limit)
     }
 
-    func preferredSyncSummary(provider: SessionProvider, id: String) throws -> SessionSummary? {
+    func syncCandidatePage(since: Int64, through: Int64, offset: Int, limit: Int) throws -> [SessionSummary] {
         var rows: [SessionSummary] = []
+        try query(Self.listedPageSQL(
+            predicate: "COALESCE(last_active_at, created_at) BETWEEN ? AND ?",
+            sort: "COALESCE(last_active_at, created_at) DESC, id DESC"
+        ), [.integer(since), .integer(through), .integer(Int64(limit)), .integer(Int64(offset))]) {
+            if let row = Self.summary($0) { rows.append(row) }
+        }
+        return rows
+    }
+
+    func preferredSyncSummary(provider: SessionProvider, id: String) throws -> SessionSummary? {
+        var winner: SessionSummary?
         try query("""
             SELECT provider, session_id, provider_variant, title, summary, project_dir,
                    created_at, last_active_at, source_path, size_bytes, message_count, harness, model
               FROM sessions WHERE provider = ? AND session_id = ?
             """, [.text(provider.rawValue), .text(id)]) {
-            if let row = Self.summary($0) { rows.append(row) }
+            guard let row = Self.summary($0),
+                  SyncSession.isRepresentativeCandidate(row)
+            else { return }
+            if winner.map({ SyncSession.precedes(row, $0) }) ?? true { winner = row }
         }
-        return SyncSession.representatives(rows).values.first
+        return winner
     }
 
     /// The indexed path can disappear while the original file remains after migration.

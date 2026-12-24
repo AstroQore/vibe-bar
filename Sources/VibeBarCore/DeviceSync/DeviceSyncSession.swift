@@ -94,7 +94,7 @@ enum SyncSession {
     static func representatives(_ rows: [SessionSummary]) -> [SyncSessionIdentity: SessionSummary] {
         var selected: [SyncSessionIdentity: SessionSummary] = [:]
         for row in rows {
-            if row.provider == .codex, row.providerVariant?.hasPrefix(SessionVisibleRows.hiddenVariantPrefix) == true { continue }
+            guard isRepresentativeCandidate(row) else { continue }
             let key = SyncSessionIdentity(row)
             if let prior = selected[key], !precedes(row, prior) { continue }
             selected[key] = row
@@ -102,7 +102,11 @@ enum SyncSession {
         return selected
     }
 
-    private static func precedes(_ lhs: SessionSummary, _ rhs: SessionSummary) -> Bool {
+    static func isRepresentativeCandidate(_ row: SessionSummary) -> Bool {
+        row.provider != .codex || row.providerVariant?.hasPrefix(SessionVisibleRows.hiddenVariantPrefix) != true
+    }
+
+    static func precedes(_ lhs: SessionSummary, _ rhs: SessionSummary) -> Bool {
         let left = (lhs.lastActiveAt ?? lhs.createdAt).flatMap(SyncQuota.seconds) ?? .min
         let right = (rhs.lastActiveAt ?? rhs.createdAt).flatMap(SyncQuota.seconds) ?? .min
         if left != right { return left > right }

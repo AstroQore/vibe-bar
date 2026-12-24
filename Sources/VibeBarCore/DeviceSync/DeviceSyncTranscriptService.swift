@@ -32,15 +32,27 @@ public actor DeviceSyncTranscriptService {
     private struct Scan {
         let index: ObjectIdentifier
         let generation: UInt64
-        var offset: Int?
+        var nextOffset: Int? = 0
         let started: Int64
-        let rows: [SessionSummary]
+        var rows: [SessionSummary] = []
+        var cursor = 0
+        var preparedRows = 0
+        var lookup: RepresentativeLookup?
+
+        var hasWork: Bool { cursor < rows.count || nextOffset != nil }
+    }
+
+    /// The store-only path (without a SQL reader) can break ties one page
+    /// at a time, retaining just the best candidate seen for the current key.
+    private struct RepresentativeLookup {
+        var best: SessionSummary
+        let activity: Int64
+        var offset = 0
     }
 
     private var lastValidatedRules: DeviceSyncPreferences.ProjectRules?
     private var pruneHour: Int64?
     private var prunedGeneration: UInt64?
-    private var representatives: (index: ObjectIdentifier, generation: UInt64, rows: [SyncSessionIdentity: SessionSummary])?
     private var bodyHeads: UInt64?
     private var expiryHour: Int64?
     private var bodyPeers: Set<String> = []
@@ -76,8 +88,12 @@ public actor DeviceSyncTranscriptService {
     public static let defaultByteBudget = 64 * 1024 * 1024
 
     public func hasPendingPublication() -> Bool {
-        !queued.isEmpty || !removedRequests.isEmpty || scan?.offset != nil
+        !queued.isEmpty || !removedRequests.isEmpty || scan?.hasWork == true
     }
+
+    // Number of index summaries currently retained for a prepush round.
+    var prepushBufferedCandidates: Int { scan?.rows.count ?? 0 }
+    var prepushPreparedCandidates: Int { scan?.preparedRows ?? 0 }
 
     /// Coalesce arrivals while a pass is running. Periodic maintenance also
     /// covers index changes and retries after a failed publication.
@@ -111,7 +127,6 @@ public actor DeviceSyncTranscriptService {
         attached = false
         pruneHour = nil
         prunedGeneration = nil
-        representatives = nil
         lastValidatedRules = nil
         bodyHeads = nil
         expiryHour = nil
@@ -384,60 +399,106 @@ public actor DeviceSyncTranscriptService {
         }
     }
 
-    private func indexedRepresentatives(_ index: SessionIndexStore, generation: UInt64) async throws
-        -> [SyncSessionIdentity: SessionSummary] {
-        let identity = ObjectIdentifier(index)
-        if let representatives, representatives.index == identity, representatives.generation == generation {
-            return representatives.rows
-        }
-        let rows = SyncSession.representatives(try await index.allSummaries())
-        representatives = (identity, generation, rows)
-        return rows
-    }
+    private static let prepushPageSize = 500
 
     private func prepush(index: SessionIndexStore, generation: UInt64,
                          rules: DeviceSyncPreferences.ProjectRules, now: Int64) async throws {
         guard byteBudget > 0 else { return }
-        let identity = ObjectIdentifier(index)
-        // Revisit file stamps periodically even if the index's mtime/size
-        // fingerprint missed an in-place rewrite. Never discard a live cursor.
-        if scan?.index != identity || (scan?.offset == nil &&
-            (scan?.generation != generation || now - (scan?.started ?? now) >= 60)) {
-            let rows = try await indexedRepresentatives(index, generation: generation).values
-                .filter { target($0, rules: rules, now: now) != nil }
-                .sorted {
-                    let lhs = $0.lastActiveAt ?? $0.createdAt ?? .distantPast
-                    let rhs = $1.lastActiveAt ?? $1.createdAt ?? .distantPast
-                    return lhs == rhs ? $0.sourcePath < $1.sourcePath : lhs > rhs
-                }
-            scan = Scan(index: identity, generation: generation, offset: 0, started: now, rows: rows)
-        }
-        guard let scan, let offset = scan.offset else { return }
         let deadline = ContinuousClock.now + prepushBudget
+        let identity = ObjectIdentifier(index)
+        // Revisit file stamps periodically, preserving an unfinished scan's cursor.
+        if scan?.index != identity || (scan?.hasWork == false &&
+            (scan?.generation != generation || now - (scan?.started ?? now) >= 60)) {
+            scan = Scan(index: identity, generation: generation, started: now)
+        }
+        guard var round = scan, round.hasWork else { return }
+        defer { if scan != nil { scan = round } }
+
+        if round.rows.isEmpty, let offset = round.nextOffset {
+            let floor = round.started - SyncSession.retainedSeconds
+            if let sessionReader {
+                round.rows = try await sessionReader.syncCandidatePage(
+                    since: floor, through: round.started + 300, offset: offset, limit: Self.prepushPageSize
+                )
+            } else {
+                let page = try await index.summaryPage(
+                    since: Date(timeIntervalSince1970: Double(floor)), offset: offset, limit: Self.prepushPageSize
+                )
+                round.rows = page.summaries
+            }
+            round.preparedRows += round.rows.count
+            round.nextOffset = round.rows.count == Self.prepushPageSize ? offset + round.rows.count : nil
+            // If the page read spent the slice, keep this page for the next
+            // tick. A buffered page can always advance at least one row.
+            if prepushBudget > .zero, ContinuousClock.now >= deadline { return }
+        }
+
         var attempts = 0
         var visited = 0
-        for summary in scan.rows.dropFirst(offset).prefix(500) {
+        while round.cursor < round.rows.count {
             try Task.checkCancellation()
             guard visited == 0 || (ContinuousClock.now < deadline && attempts < 8) else { break }
             guard queued.isEmpty, requestHeads == (await engine.collectionRevision(SyncTranscript.requestCollection)) else { break }
-            visited += 1
-            guard let target = target(summary, rules: rules, now: now),
-                  preparation.canTrack(target.key) else { continue }
-            if scan.generation != generation {
-                let current = try await preferredSummary(index: index, key: target.key)
-                guard current == summary else { continue }
+            let summary = round.rows[round.cursor]
+
+            if let target = target(summary, rules: rules, now: now), preparation.canTrack(target.key),
+               preparation.checked[target.key]?.revision.matchesIndexedHostRow(summary) != true {
+                // Recheck the on-disk body on each round, including the kit's
+                // legacy fallback and edits that preserve mtime.
+                let revision = DeviceSyncTranscriptPreparation.Revision(summary, generation: generation, registry: registry)
+                if revision != preparation.checked[target.key]?.revision,
+                   revision.transcriptPath.map(rules.allowsSessionPath) ?? true {
+                    let selected: SessionSummary?
+                    if let sessionReader {
+                        selected = try await sessionReader.preferredSyncSummary(provider: target.key.provider, id: target.key.id)
+                    } else {
+                        if round.lookup == nil {
+                            round.lookup = try await startLookup(index: index, key: target.key)
+                        }
+                        if var lookup = round.lookup {
+                            let finished = try await advanceLookup(&lookup, index: index, key: target.key)
+                            if !finished {
+                                round.lookup = lookup
+                                break
+                            }
+                            selected = lookup.best
+                        } else {
+                            selected = nil
+                        }
+                    }
+                    if selected == summary {
+                        attempts += 1
+                        _ = try await publish(summary, target: target, revision: revision, rules: rules, now: now)
+                    }
+                }
             }
-            if let check = preparation.checked[target.key], check.revision.matchesIndexedHostRow(summary) { continue }
-            // Missing bodies are retried on each new round, including kit's
-            // Desktop legacy fallback. Existing files use their ctime stamp.
-            let revision = DeviceSyncTranscriptPreparation.Revision(summary, generation: generation, registry: registry)
-            guard revision != preparation.checked[target.key]?.revision,
-                  revision.transcriptPath.map(rules.allowsSessionPath) ?? true else { continue }
-            attempts += 1
-            _ = try await publish(summary, target: target, revision: revision, rules: rules, now: now)
+            round.cursor += 1
+            visited += 1
+            round.lookup = nil
         }
-        let end = offset + visited
-        self.scan?.offset = end < scan.rows.count ? end : nil
+        if round.cursor == round.rows.count {
+            round.rows = []
+            round.cursor = 0
+        }
+    }
+
+    private func startLookup(index: SessionIndexStore, key: SyncTranscript.Key) async throws -> RepresentativeLookup? {
+        guard let newest = try await index.summary(provider: key.provider, sessionID: key.id),
+              let activity = (newest.lastActiveAt ?? newest.createdAt).flatMap(SyncQuota.seconds) else { return nil }
+        return RepresentativeLookup(best: newest, activity: activity)
+    }
+
+    private func advanceLookup(_ lookup: inout RepresentativeLookup, index: SessionIndexStore,
+                               key: SyncTranscript.Key) async throws -> Bool {
+        let page = try await index.summaryPage(providers: [key.provider],
+            since: Date(timeIntervalSince1970: Double(lookup.activity)), order: .oldestFirst,
+            offset: lookup.offset, limit: 64)
+        for row in page.summaries {
+            guard (row.lastActiveAt ?? row.createdAt).flatMap(SyncQuota.seconds) == lookup.activity else { return true }
+            if row.sessionID == key.id, SyncSession.isRepresentativeCandidate(row), SyncSession.precedes(row, lookup.best) { lookup.best = row }
+        }
+        lookup.offset += page.summaries.count
+        return page.summaries.isEmpty || lookup.offset >= page.totalCount
     }
 
     private func preferredSummary(index: SessionIndexStore,
@@ -445,10 +506,12 @@ public actor DeviceSyncTranscriptService {
         if let sessionReader {
             return try await sessionReader.preferredSyncSummary(provider: key.provider, id: key.id)
         }
-        // Callers without the SQL reader still need a live lookup for a
-        // request: the caller may not have published a new index generation.
-        let rows = try await index.allSummaries().filter { $0.provider == key.provider && $0.sessionID == key.id }
-        return SyncSession.representatives(rows).values.first
+        guard var lookup = try await startLookup(index: index, key: key) else { return nil }
+        while try await !advanceLookup(&lookup, index: index, key: key) {
+            try Task.checkCancellation()
+            await Task.yield()
+        }
+        return SyncSession.isRepresentativeCandidate(lookup.best) ? lookup.best : nil
     }
 
     private func allowsCurrentBody(_ row: SessionSummary, rules: DeviceSyncPreferences.ProjectRules) -> Bool {
@@ -463,7 +526,7 @@ public actor DeviceSyncTranscriptService {
 
     private func target(_ row: SessionSummary, rules: DeviceSyncPreferences.ProjectRules,
                         now: Int64) -> (key: SyncTranscript.Key, active: Int64)? {
-        guard !SessionVisibleRows.isArchivedHost(row), let id = SyncSession.sessionID(row.sessionID),
+        guard SessionVisibleRows.isListed(row), let id = SyncSession.sessionID(row.sessionID),
               rules.allowsSession(row, home: homeDirectory),
               let active = (row.lastActiveAt ?? row.createdAt).flatMap(SyncQuota.seconds),
               (now - SyncSession.retainedSeconds...now + 300).contains(active) else { return nil }
