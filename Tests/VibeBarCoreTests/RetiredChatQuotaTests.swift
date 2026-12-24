@@ -8,6 +8,66 @@ final class RetiredChatQuotaTests: XCTestCase {
         ids.map { QuotaBucket(id: $0, title: $0, shortLabel: $0, usedPercent: 97) }
     }
 
+    func testRetiredLogoWithOnlyDecorationsFallsBackToIcon() {
+        for decoration: MenuBarToken.Kind in [.space(width: 2), .separator("·")] {
+            let composition = MenuBarComposition(isEnabled: true, tokens: [
+                .init(kind: .logo(.chatgptChat)), .init(kind: decoration)
+            ])
+            let plan = composition.plan(quotas: [], displayMode: .remaining, colorBasis: .actual)
+            XCTAssertFalse(plan.columns.isEmpty)
+            XCTAssertTrue(plan.needsIconFallback(for: composition))
+        }
+
+        let intentionalSpace = MenuBarComposition(isEnabled: true, tokens: [.init(kind: .space(width: 2))])
+        let plan = intentionalSpace.plan(quotas: [], displayMode: .remaining, colorBasis: .actual)
+        XCTAssertFalse(plan.needsIconFallback(for: intentionalSpace))
+    }
+
+    func testEInkKeepsOneActiveFieldAndPreservesRetiredSlots() {
+        let retired = "chatgptChat.image_gen"
+        let weekly = "codex.weekly"
+        let hourly = "codex.five_hour"
+        var slide = EInkSlide(kind: .preset(.quotaLedger), quotaFieldIDs: [weekly, retired])
+        slide.options.slotOrder = [retired, weekly]
+        XCTAssertEqual(slide.activeOrderedQuotaFieldIDs, [weekly])
+        slide.removeQuotaField(weekly)
+        XCTAssertEqual(slide.orderedQuotaFieldIDs, [retired, weekly])
+
+        slide.quotaFieldIDs.append(hourly)
+        slide.removeQuotaField(weekly)
+        XCTAssertEqual(slide.orderedQuotaFieldIDs, [retired, hourly])
+        XCTAssertEqual(slide.activeOrderedQuotaFieldIDs, [hourly])
+    }
+
+    func testMalformedQuotaBucketDoesNotTriggerLegacyCacheMigration() throws {
+        let home = try makeTemporaryVibeBarHome()
+        let base = VibeBarLocalStore.baseDirectory(homeDirectory: home.path)
+        let directory = VibeBarLocalStore.QuotaPaths(base: base).quotaDirectory
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let account = "fixture"
+        let legacy = directory.appendingPathComponent(account + ".json")
+        let modern = directory.appendingPathComponent(QuotaCacheStore.cacheFileComponent(for: account) + ".json")
+        let quota = AccountQuota(accountId: account, tool: .codex, buckets: [
+            .init(id: "weekly", title: "Weekly", shortLabel: "wk", usedPercent: 42)
+        ])
+        var stored = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(quota)) as? [String: Any])
+        var buckets = try XCTUnwrap(stored["buckets"] as? [[String: Any]])
+        buckets.append(["id": "futureBucket"])
+        stored["buckets"] = buckets
+        let bytes = try JSONSerialization.data(withJSONObject: stored)
+        try bytes.write(to: legacy)
+        XCTAssertNil(QuotaCacheStore.load(accountId: account, base: base))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: modern.path))
+        XCTAssertEqual(try Data(contentsOf: legacy), bytes)
+
+        try bytes.write(to: modern)
+        let readableLegacy = try JSONEncoder().encode(quota)
+        try readableLegacy.write(to: legacy)
+        XCTAssertNil(QuotaCacheStore.load(accountId: account, base: base))
+        XCTAssertEqual(try Data(contentsOf: modern), bytes)
+        XCTAssertEqual(try Data(contentsOf: legacy), readableLegacy)
+    }
+
     @MainActor
     func testStartupHidesOldCacheAndDiscoveredFieldsWithoutCallingTheAdapter() async throws {
         let home = try makeTemporaryVibeBarHome()

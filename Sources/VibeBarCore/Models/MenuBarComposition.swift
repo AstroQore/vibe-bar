@@ -2246,6 +2246,15 @@ public struct MenuBarRenderPlan: Equatable, Sendable {
     /// centred inside it.
     public var isTwoRow: Bool { columns.contains { $0.bottom != nil } }
 
+    public func needsIconFallback(for composition: MenuBarComposition) -> Bool {
+        if columns.isEmpty { return true }
+        guard spokenDescription.isEmpty else { return false }
+        return composition.tokens.contains { token in
+            if case let .logo(tool) = token.kind { return RetiredQuotaProviders.contains(tool) }
+            return token.quotaFieldId != nil
+        }
+    }
+
     /// The strip as rows, columns flattened left to right.
     ///
     /// A derived view for everything that reasons about the strip as lines
