@@ -7,6 +7,9 @@ import VibeBarCore
 final class AppEnvironment: ObservableObject {
     let accountStore: AccountStore
     let settingsStore: SettingsStore
+    @Published var consoleCreditWallets: [ConsoleCreditProvider: [APICredits]] = [:]
+    @Published var consoleCreditErrors: [ConsoleCreditProvider: QuotaError] = [:]
+    @Published var consoleCreditTasks: [ConsoleCreditProvider: Task<Void, Never>] = [:]
     let quotaService: QuotaService
     let scheduler: QuotaRefreshScheduler
     let serviceStatus: ServiceStatusController
@@ -461,6 +464,12 @@ final class AppEnvironment: ObservableObject {
             .map(\.costData.privacyModeEnabled)
             .removeDuplicates()
             .sink { [weak self] _ in self?.scheduleCapacityEstimates() }
+            .store(in: &cancellables)
+
+        settings.$settings
+            .map(\.enabledConsoleCredits)
+            .removeDuplicates()
+            .sink { [weak self] enabled in self?.applyConsoleCreditSettings(enabled) }
             .store(in: &cancellables)
 
         quotaAlerts.install()
@@ -945,6 +954,8 @@ final class AppEnvironment: ObservableObject {
 
     func refreshAll() {
         reloadProviderCredentialsAndRefresh()
+        refreshConsoleCredits(.anthropic)
+        refreshConsoleCredits(.typeSafe)
         Task { @MainActor [weak self] in
             await self?.remoteProbeService.refresh()
         }
@@ -968,6 +979,7 @@ final class AppEnvironment: ObservableObject {
 
     func refresh(tools: [ToolType]) {
         guard !tools.isEmpty, !DemoMode.isEnabled else { return }
+        if tools.contains(.claude) { refreshConsoleCredits(.anthropic) }
         refreshWebCookiePresence()
         for tool in tools {
             recheckPrimaryRouteHealth(provider: tool)

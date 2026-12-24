@@ -8,16 +8,7 @@ struct APICreditRows: View {
 
     @Environment(\.locale) private var locale
     @EnvironmentObject private var settingsStore: SettingsStore
-    @State private var rendered: APICreditDisplayCache.Reading
-
-    init(credits: APICredits, density: Theme.Density, isCompact: Bool = false) {
-        self.credits = credits
-        self.density = density
-        self.isCompact = isCompact
-        _rendered = State(initialValue: APICreditDisplayCache.shared.reading(
-            for: credits, locale: AppLocale.current, now: Date()
-        ))
-    }
+    @State private var rendered: APICreditDisplayCache.Reading?
 
     private struct RefreshKey: Equatable {
         let credits: APICredits
@@ -27,7 +18,7 @@ struct APICreditRows: View {
     var body: some View {
         if !settingsStore.settings.costData.privacyModeEnabled {
             VStack(alignment: .leading, spacing: max(4, density.bucketRowSpacing - 2)) {
-                ForEach(rendered.rows) { row in
+                ForEach(rendered?.rows ?? []) { row in
                     CreditAmountRow(label: row.label, value: row.value, density: density,
                                     isCompact: isCompact, isWarning: row.warning)
                 }
@@ -40,7 +31,7 @@ struct APICreditRows: View {
         while !Task.isCancelled {
             let updated = APICreditDisplayCache.shared.reading(for: credits, locale: AppLocale.current, now: Date())
             if rendered !== updated { rendered = updated }
-            guard let nextChange = rendered.nextChangeAt else { return }
+            guard let nextChange = updated.nextChangeAt else { return }
             do {
                 try await Task.sleep(for: .seconds(max(0, nextChange.timeIntervalSinceNow)))
             } catch {

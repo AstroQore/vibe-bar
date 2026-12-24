@@ -76,6 +76,9 @@ struct OverviewQuotaPartitionCard: View {
             } else {
                 ForEach(accounts, id: \.id) { account in content(accountId: account.id) }
             }
+            if partition.showsSharedMetadata {
+                ProviderConsoleCreditRows(tool: partition.tool, density: density)
+            }
         }
     }
 

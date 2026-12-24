@@ -376,6 +376,8 @@ struct SettingsView: View {
                             .padding(.vertical, 2)
                         ChatGPTChatSettingsSection()
                         Divider()
+                        ConsoleCreditSettingsRow(provider: .openAI)
+                        Divider()
                         connectionHealthRows(provider: .codex)
                         Button {
                             environment.recheckPrimaryRouteHealth(provider: .codex)
@@ -437,6 +439,8 @@ struct SettingsView: View {
                         }
                         Divider()
                             .padding(.vertical, 2)
+                        ConsoleCreditSettingsRow(provider: .anthropic)
+                        Divider()
                         connectionHealthRows(provider: .claude)
                         Button {
                             environment.recheckPrimaryRouteHealth(provider: .claude)
@@ -795,6 +799,9 @@ struct SettingsView: View {
                     } else {
                         settingsSection(L10n.Onboarding.Step.BrowserCookies.title) {
                             MiscProviderLandingView()
+                        }
+                        settingsSection(DecisionProviderKind.typeSafe.displayName) {
+                            ConsoleCreditSettingsRow(provider: .typeSafe)
                         }
                     }
                     }
