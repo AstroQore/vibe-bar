@@ -58,6 +58,7 @@ final class SessionsPageController {
     /// the masthead's project chip re-renders when the projectless signals
     /// change, as the list rows already do.
     private(set) var projectScopeGeneration: UInt64 = 0
+    private(set) var conversationCanDelete = false
     @ObservationIgnored private var mastheadProjectCache: (
         id: String, projectDir: String?, generation: UInt64, bucket: SessionManagerModel.ProjectBucket
     )?
@@ -91,7 +92,13 @@ final class SessionsPageController {
             guard let self else { return true }
             return self.viewMode == .raw || !SessionStructureService.supports(summary.provider)
         }
-        conversation.onShow = { [weak self] _ in self?.transcriptFollowsPane() }
+        conversation.onShow = { [weak self] summary in
+            guard let self else { return }
+            self.conversationCanDelete = summary.map { row in
+                self.manager.selection?.id == row.id ? self.manager.selectionCanDelete : self.manager.isDeletable(row)
+            } ?? false
+            self.transcriptFollowsPane()
+        }
         list.onListingsChanged = { [weak self] in
             self?.navigation.scheduleThreadCountRefresh()
             self?.insights?.listingsChanged()

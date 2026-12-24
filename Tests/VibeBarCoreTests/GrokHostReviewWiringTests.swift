@@ -32,6 +32,11 @@ final class GrokHostReviewWiringTests: XCTestCase {
         XCTAssertTrue(conversation.contains("readOnlySource"))
     }
 
+    func testConversationHeaderUsesPreparedStateForOpenedChildren() throws {
+        XCTAssertTrue(try source("SessionConversationView.swift").contains("controller.conversationCanDelete"))
+        XCTAssertTrue(try source("SessionPageModels.swift").contains("conversationCanDelete = summary.map"))
+    }
+
     func testSourceActionsUseResolvedTranscript() throws {
         XCTAssertTrue(try source("SessionConversationView.swift").contains("copySessionSourcePath(summary)"))
         XCTAssertTrue(try source("SessionManagerModel.swift").contains("transcriptFileURL(for: summary)"))

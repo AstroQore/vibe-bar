@@ -520,7 +520,7 @@ private struct SessionConversationHeader: View {
                         .disabled(!SessionManagerModel.isConvertible(summary) || manager.isConverting)
                 }
                 Divider()
-                if manager.selection?.id == summary.id, manager.selectionCanDelete {
+                if controller.conversationCanDelete {
                     Button(L10n.Workbench.Sessions.Trash.menu, role: .destructive) {
                         manager.requestDelete([summary])
                     }
