@@ -51,6 +51,30 @@ extension SyncUsageSummary {
         public let suspendedVias: [String: String]
     }
 
+    package static func bindingBoundaries(subject: String, via: String, state: ViaState,
+                                          valid: [String: UsageSummaryInput.HandoffRecord],
+                                          prior: [BindingEvidence]) -> [BindingEvidence] {
+        var result = state.evidence.flatMap { $0.subject == subject ? [$0] : nil } ?? []
+        var writers = Set(result.map(\.writer))
+        for writer in state.rejected.sorted() where writers.contains(writer) || writers.count < 8 {
+            if result.contains(where: { $0.writer == writer && $0.binding == "reject" }) { continue }
+            let candidates = valid.values.filter {
+                $0.subject == subject && $0.via == via && $0.writer == writer &&
+                    $0.binding == "reject" && $0.hour == state.rejectHours[writer]
+            }
+            let preferred = candidates.min {
+                (state.applied.contains($0.digest) ? 0 : 1, $0.digest) <
+                    (state.applied.contains($1.digest) ? 0 : 1, $1.digest)
+            }
+            let previous = prior.first { $0.writer == writer && $0.binding == "reject" && $0.hour == state.rejectHours[writer] }
+            if let evidence = preferred.map(BindingEvidence.init) ?? previous {
+                writers.insert(writer)
+                result.append(evidence)
+            }
+        }
+        return result.sorted { ($0.writer, $0.binding) < ($1.writer, $1.binding) }
+    }
+
     public static func selectSubjects(_ input: UsageSummaryInput) -> SubjectSelection {
         UsageSummaryDecisions(input).selectSubjects()
     }
@@ -206,7 +230,12 @@ private final class UsageSummaryDecisions {
                 grants[subject] = SyncUsageSummary.resolveGrant(root: root, records: input.consents,
                                                                fullOwners: full, closed: input.closedGrants)
             }
-            if roots.count > 1 { conflicts.insert(subject); diagnostics.append("subject_conflict subject=\(subject)") }
+            if roots.count > 1 || chain.dropLast().contains(where: { parent in
+                revisions.filter { $0.previous == parent.digest }.count > 1
+            }) {
+                conflicts.insert(subject)
+                diagnostics.append("subject_conflict subject=\(subject)")
+            }
             while true {
                 let children = revisions.filter { $0.previous == selected.digest }
                 guard let next = children.min(by: { ($0.owner, $0.digest) < ($1.owner, $1.digest) }) else { break }
@@ -500,7 +529,7 @@ private final class UsageSummaryDecisions {
                 }
             }
         }
-        for state in input.reference.states where state.bindingEvidence == nil &&
+        for state in input.reference.states where !state.bindings.contains(where: { $0.binding == "bind" }) &&
             (state.link == "bound" || state.link == "confirm_again") &&
             !state.handoffs.isEmpty && state.handoffs.contains(where: { valid[$0] == nil }) {
             guard let via = state.legacyVia ?? selection.selected[state.subject]?.legacyProducer,

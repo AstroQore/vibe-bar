@@ -863,8 +863,9 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
                               UPF.event(UPF.w3, id: "after", t: h + 1, tokens: 9, cost: 9)]]
         for sharing in [true, false] {
             let decisions = [rejects] + (sharing ? otherBinds : [])
-            let input = UPF.input(devices: devices, writers: events, subjects: [UPF.revision(sharing: sharing)],
-                                  handoffs: decisions)
+            let root = UPF.revision()
+            let input = UPF.input(devices: devices, writers: events, subjects: [root],
+                                  handoffs: decisions, consents: sharing ? [] : [UPF.consent(root)])
             let result = try UsageProjection.run(input).get()
             let reference = UsageReconciler.reconcile(input)
             XCTAssertEqual(result.states.first { $0.subject == UPF.w3 }?.link, "rejected")
@@ -1040,16 +1041,15 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(restored.subjects.selected[root.subject]?.sharing, true)
     }
 
-    func testMissingObservedWithdrawalStaysPausedEvenWhenSelectedRevisionIsOff() throws {
+    func testLocalWithdrawalPendingKeepsHistoryPaused() throws {
         let root = UPF.revision()
-        let off = UPF.revision(revision: 2, previous: root.digest, sharing: false)
-        var input = UPF.input(devices: [UPF.full(UPF.macA)], subjects: [root, off])
-        input.observedWithdrawals[root.subject] = SyncCrypto.b64(Data(repeating: 3, count: 32))
+        var input = UPF.input(devices: [UPF.full(UPF.macA)], subjects: [root])
+        input.closedGrants = [root.digest]
         XCTAssertEqual(try UsageProjection.run(input).get().states.first?.historyReason, "sharing_paused")
         XCTAssertEqual(UsageReconciler.reconcile(input).states.first?.historyReason, "sharing_paused")
     }
 
-    func testMovedMarkerEscapesMissingPinAcrossThreePublications() throws {
+    func testMovedMarkerEscapesUnconfirmedPinAcrossThreePublications() throws {
         let hour = UPF.at("2026-12-20T12")
         let root = UPF.revision()
         let contract = UPF.handoff(writer: UPF.w1, hour: hour)
@@ -1081,8 +1081,15 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
                     XCTAssertEqual(states.first { $0.subject == UPF.w1 }?.link, "own")
                 }
             }
-            input.reference = .init(states: try projected.states.map { try SyncUsageSummary.state($0.payload) })
-            comparison.reference = .init(states: try reconciled.states.map { try SyncUsageSummary.state($0.payload) })
+            func withoutConfirmedContract(_ states: [UsageSummaryState]) throws -> [UsageSummaryState] {
+                try states.map {
+                    var state = try SyncUsageSummary.state($0.payload)
+                    state.bindings = []
+                    return state
+                }
+            }
+            input.reference = .init(states: try withoutConfirmedContract(projected.states))
+            comparison.reference = .init(states: try withoutConfirmedContract(reconciled.states))
         }
     }
 

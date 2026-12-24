@@ -20,7 +20,7 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
             XCTAssertEqual(actual, payload, kind.text)
         }
         let cases = try XCTUnwrap(vector["cases"]?.dictionary)
-        XCTAssertEqual(cases.count, 237)
+        XCTAssertEqual(cases.count, 264)
         for (key, item) in cases.sorted(by: { $0.key.text < $1.key.text }) {
             let name = key.text
             let input = try XCTUnwrap(item["input"], name)
@@ -91,10 +91,15 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
         case "select_claims":
             return try selectClaims(input)
         case "creation_action":
-            let selected = try selectClaims(XCTUnwrap(input["authority"]))
+            let authority = try XCTUnwrap(input["authority"])
+            let selected = try selectClaims(authority)
+            let owners = authority["owners"]?.dictionary ?? [:]
+            let unavailable = owners.values.contains {
+                $0["revoked_at"]?.number != nil && $0["last_complete"] == .bool(false)
+            }
             let action = Summary.creationAction(drained: input["drained"] == .bool(true), requested: input["requested"] == .bool(true),
                 restartConfirmed: input["restart_confirmed"] == .bool(true), hasVisibleClaim: selected["tip"] != .null,
-                orphanOnly: !(selected["orphans"]?.items ?? []).isEmpty, previousStatistics: input["adopted_result"] == .bool(true))
+                orphanOnly: !(selected["orphans"]?.items ?? []).isEmpty, previousStatistics: input["adopted_result"] == .bool(true) || unavailable)
             return .string(action.rawValue)
         case "accept_manifest":
             return try acceptance(input)
@@ -103,6 +108,12 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
         case "revision_selection_stage4c":
             let result = try selectRevision(input)
             return .object(["paused": result["paused"] ?? .bool(false), "selected": result["selected"] ?? .null])
+        case "pinned_revision_rounds":
+            return try pinnedRevisionRounds(input)
+        case "retain_paused_state":
+            let previous = try Summary.state(XCTUnwrap(input["previous"]))
+            let projection = UPF.input(devices: [UPF.writer(previous.subject)], reference: .init(states: [previous]))
+            return try XCTUnwrap(UsageProjection.run(projection).get().states.first { $0.subject == previous.subject }).payload
         case "control_payload", "subject_payload":
             return Summary.validate(input, collection: collection) ?? .null
         case "resolve_consent", "revision_policy", "revision_write_policy":
@@ -153,8 +164,8 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
             if input["binding"] != .string("bind") { return .bool(same) }
             return .bool(try same && Summary.bindEligible(subject: text(input["subject"]), via: text(marker["via"]),
                                                            identities: items(input["legacy_subjects"])))
-        case "contract":
-            return try contract(input)
+        case "contract", "contract_state":
+            return try contract(input, includeState: operation == "contract_state")
         case "handoff_decisions":
             return try handoffDecisions(input, subjectPayload: XCTUnwrap(payloads["usage_summary_subject"]))
         default:
@@ -253,12 +264,69 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
     }
 
     private func continuity(_ input: SyncJSON, states: [SyncJSON]) throws -> SyncJSON {
-        Summary.continuityVerdict(pins: try items(input["pins"]), states: states,
-            verified: input["verified"] ?? .object([:]), closedLatches: input["closed_latches"] ?? .object([:]),
+        let pins = try items(input["pins"])
+        var verified = input["verified"] ?? .object([:])
+        for (subject, row) in verified.dictionary ?? [:] {
+            guard let proof = row["consent"] else { continue }
+            let check = row.setting("grant", nil).setting("restored_from", nil)
+            verified = verified.setting(subject, check)
+            let rootWire = try XCTUnwrap(proof["root"])
+            let owner = try text(rootWire["importer"])
+            let root = try XCTUnwrap(UsageSummaryInput.subjectRevision(rootWire, owner: owner))
+            guard root.subject == subject.text,
+                  pins.first(where: { $0["subject"]?.text == subject.text })?["root"]?.text.map({ $0 == root.digest }) != false,
+                  let payload = states.first(where: { $0["subject"]?.text == subject.text }) else { continue }
+            let full = Set((proof["owners"]?.dictionary ?? [:]).filter { _, owner in
+                owner["kind"] == .string("full") && (owner["revoked_at"]?.number == nil || owner["last_complete"] != .bool(false))
+            }.keys.map(\.text))
+            let closed = Set(proof["closed_grant"]?.text.map { [$0] } ?? [])
+            let grant = Summary.resolveGrant(root: root, records: try consentEntries(proof["records"]), fullOwners: full, closed: closed)
+            if let evidence = try Summary.grantContinuationEvidence(grant, state: Summary.state(payload)) {
+                verified = verified.setting(subject, check.setting("grant", evidence["grant"])
+                    .setting("retired_grants", evidence["retired_grants"]))
+            }
+        }
+        return Summary.continuityVerdict(pins: pins, states: states, verified: verified,
+            closedLatches: input["closed_latches"] ?? .object([:]),
             missingAccepted: input["adopted_result_missing"] == .bool(true)).map(SyncJSON.string) ?? .null
     }
 
-    private func contract(_ input: SyncJSON) throws -> SyncJSON {
+    private func pinnedRevisionRounds(_ input: SyncJSON) throws -> SyncJSON {
+        var inherited = SyncJSON.null
+        var pins: [SyncJSON] = []
+        var output: [SyncJSON] = []
+        let subject = try text(input["subject"])
+        for snapshot in try items(input["snapshots"]) {
+            let request = input.setting("revisions", snapshot).setting("applied_revision", inherited)
+            let reader = try selectRevision(request)
+            let projector = try selectRevision(request.setting("revisions", .array(Array(items(snapshot).reversed()))))
+            XCTAssertEqual(reader, projector)
+            XCTAssertEqual(reader["paused"], .bool(false))
+            let selected = try XCTUnwrap(reader["selected"])
+            let revisions = try items(snapshot).map { try XCTUnwrap($0["payload"]) }
+            let payload = try XCTUnwrap(revisions.first {
+                try .string(Summary.digest(Summary.Kind.subject.label, $0)) == selected
+            })
+            let revision = SyncJSON.array([try XCTUnwrap(payload["revision"]), selected])
+            let state = try XCTUnwrap(input["state_template"]).setting("revision", revision)
+            let chain = try items(reader["chain"])
+            let root = try XCTUnwrap(chain.first)
+            let proof: SyncJSON = .object(["root": root, "revision": revision, "continues_revision": .bool(chain.dropLast().contains(inherited))])
+            let context: SyncJSON = .object(["pins": .array(pins), "verified": .object([SyncJSONKey(subject): proof])])
+            let manifestInput = try XCTUnwrap(input["manifest_input"])
+            let days = try items(manifestInput["days"])
+            let manifest = try XCTUnwrap(manifestInput["manifest"]).setting("summary_digest",
+                .string(Summary.summaryDigest(days: days, states: [state])))
+            XCTAssertEqual(try acceptance(manifestInput.setting("states", .array([state]))
+                .setting("manifest", manifest).setting("continuity", context)), .null)
+            pins = [.object(["subject": .string(subject), "root": root, "state": state])]
+            inherited = selected
+            output.append(selected)
+        }
+        return .array(output)
+    }
+
+    private func contract(_ input: SyncJSON, includeState: Bool) throws -> SyncJSON {
         let via = try text(input["via"])
         let subject = try text(input["subject"])
         var claims: [String: Set<String>] = [:]
@@ -274,20 +342,29 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
         let confirmed = input["confirmed"].flatMap { try? Summary.BindingEvidence($0) }
         let prior = UsageSummaryState(subject: subject, handoffs: input["applied"]?.items?.compactMap(\.text) ?? [],
             requestDetail: "partial", bindingEvidence: confirmed)
+        let others = (input["other_bindings"]?.items ?? []).compactMap { try? Summary.BindingEvidence($0) }
+        let otherPins = others.map {
+            UsageSummaryState(subject: $0.subject, handoffs: [$0.decisionDigest], requestDetail: "partial", bindingEvidence: $0)
+        }
         var projection = UsageSummaryInput(now: 0, pricing: UPF.pricing, handoffs: handoffs,
-            validClaims: claims, reference: .init(states: [prior]))
+            validClaims: claims, reference: .init(states: [prior] + otherPins))
         projection.bindingReceipts = receipts
         let resolved = Summary.resolve(projection).vias[via]
-        let evidence = resolved?.evidence
-        let others = (input["other_bindings"]?.items ?? []).compactMap { try? Summary.BindingEvidence($0) }
-        if let evidence, others.contains(where: { $0.binding == "bind" && $0.writer == evidence.writer && $0.subject != subject }) {
-            return .object(["binding": .null, "status": .string("conflict")])
-        }
+        let evidence = resolved?.evidence.flatMap { $0.subject == subject ? $0 : nil }
         let status: String
         if resolved?.conflict == true { status = "conflict" }
         else if resolved?.awaitingEvidence == true { status = "awaiting_evidence" }
         else { status = evidence == nil ? "recovery" : "confirmed" }
-        return .object(["binding": evidence?.payload ?? .null, "status": .string(status)])
+        let contract: SyncJSON = .object(["binding": evidence?.payload ?? .null, "status": .string(status)])
+        if includeState {
+            let state = try XCTUnwrap(input["state"])
+            let bindings = Summary.bindingBoundaries(subject: subject, via: via, state: try XCTUnwrap(resolved),
+                                                      valid: Summary.validHandoffs(projection), prior: prior.bindings)
+            let projected = state.setting("binding_evidence", .array(bindings.map(\.payload)))
+            XCTAssertNoThrow(try Summary.state(projected))
+            return .object(["contract": contract, "state": projected])
+        }
+        return contract
     }
 
     private func consentEntries(_ value: SyncJSON?) throws -> [Summary.Consent] {
@@ -327,12 +404,11 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
             return revision
         }
         let applied = input["applied_revision"]?.text
-        let withdrawal = input["observed_withdrawal"]?.text
         let state = UsageSummaryState(subject: subject, revision: applied.map { .init(number: 1, digest: $0) },
                                       requestDetail: "none")
         var projection = UsageSummaryInput(now: 0, pricing: .init(revision: "", digest: ""), devices: devices,
             subjects: revisions, validClaims: claimsByOwner, reference: .init(states: [state]),
-            unavailableSummaryOwners: unavailable, observedWithdrawals: withdrawal.map { [subject: $0] } ?? [:])
+            unavailableSummaryOwners: unavailable)
         projection.consents = try consentEntries(input["consents"])
         let selected = Summary.selectSubjects(projection)
         let tip = selected.selected[subject]
@@ -549,5 +625,219 @@ extension DeviceSyncUsageSummaryVectorTests {
         after.revision = .init(number: 3, digest: "child")
         XCTAssertNotNil(Summary.continuePins(pins, states: [after], roots: ["child": root], ancestors: ["child": ["old", root]],
                                              grants: [:], closed: [], validResolutions: [:]))
+    }
+}
+
+extension DeviceSyncUsageSummaryVectorTests {
+    func testPinnedEditKeepsItsDescendantsWhenLowerOwnerSiblingAppears() {
+        let root = UPF.writerRevision(UPF.w1, zone: "UTC")
+        var accepted = root
+        accepted.revision = 2
+        accepted.previous = root.digest
+        accepted.name = "Accepted"
+        accepted.owner = UPF.macB
+        accepted.digest = SyncCrypto.b64(Data(repeating: 9, count: 32))
+        var sibling = accepted
+        sibling.owner = UPF.macA
+        sibling.name = "Late sibling"
+        sibling.digest = SyncCrypto.b64(Data(repeating: 10, count: 32))
+        var descendant = accepted
+        descendant.revision = 3
+        descendant.previous = accepted.digest
+        descendant.name = "Descendant"
+        descendant.digest = SyncCrypto.b64(Data(repeating: 11, count: 32))
+        let prior = UsageSummaryState(subject: root.subject, revision: .init(number: 2, digest: accepted.digest),
+                                      requestDetail: "full")
+        let input = UPF.input(devices: [UPF.full(UPF.macA), UPF.full(UPF.macB)],
+                             subjects: [root, accepted, sibling, descendant], reference: .init(states: [prior]))
+        XCTAssertEqual(SyncUsageSummary.selectSubjects(input).selected[root.subject]?.digest, descendant.digest)
+    }
+
+    func testWriterUnreadRootAcceptsUnchangedPinWithoutLegacyHistory() {
+        let pin = UsageSummaryState(subject: UPF.w1, revision: .init(number: 1, digest: UPF.claimA),
+                                    timeZone: "UTC", requestDetail: "full")
+        let proof: SyncJSON = .object([SyncJSONKey(UPF.w1): .object(["root_unread": .bool(true)])])
+        XCTAssertNil(SyncUsageSummary.continuityVerdict(
+            pins: [.object(["subject": .string(pin.subject), "state": pin.payload, "root": .string(UPF.claimA)])],
+            states: [pin.payload], verified: proof))
+    }
+
+    func testRejectDoesNotDisplaceOtherWritersBindWithOrWithoutPriorState() throws {
+        let root = UPF.revision()
+        let hour = UPF.at("2026-12-20T17")
+        let reject = UPF.handoff(writer: UPF.w1, hour: hour, binding: "reject")
+        let bind = UPF.handoff(writer: UPF.w2, hour: hour + 3600)
+        let first = SyncUsageSummary.BindingEvidence(reject)
+        let prior = UsageSummaryState(subject: root.subject, handoffs: [reject.digest], requestDetail: "partial",
+                                      bindingEvidence: first)
+        let devices = [UPF.full(UPF.macA), UPF.writer(UPF.w1), UPF.writer(UPF.w2)]
+        let live = UPF.input(devices: devices, subjects: [root], handoffs: [reject, bind], reference: .init(states: [prior]))
+        XCTAssertEqual(SyncUsageSummary.resolve(live).vias[UPF.producer]?.contractWriter, UPF.w2)
+        let state = try XCTUnwrap(UsageProjection.run(live).get().states.first { $0.subject == root.subject })
+        XCTAssertNoThrow(try SyncUsageSummary.state(state.payload))
+        var cold = live
+        cold.reference = .empty
+        cold.handoffs = []
+        cold.bindingReceipts = try [reject, bind].map { record in
+            let evidence = SyncUsageSummary.BindingEvidence(record)
+            let receipt = evidence.payload.setting("schema", .int(1)).setting("kind", .string("usage_summary_binding"))
+                .setting("id", .string("binding/\(record.subject)/\(record.digest)"))
+                .setting("attested_claim", .string(record.authorityClaim)).setting("decision", .int(1))
+                .setting("resolves", .array([]))
+            return try SyncUsageSummary.BindingReceipt(receipt, owner: record.owner)
+        }
+        let resolved = SyncUsageSummary.resolve(cold)
+        XCTAssertFalse(resolved.vias[UPF.producer]?.conflict ?? true)
+        XCTAssertEqual(resolved.vias[UPF.producer]?.contractWriter, UPF.w2)
+    }
+
+    func testOnlyLettersAndNumbersSatisfyModelIdentity() {
+        XCTAssertFalse(SyncUsage.validModel("\u{0301}"))
+        XCTAssertTrue(SyncUsage.validModel("é"))
+    }
+}
+
+extension DeviceSyncUsageSummaryVectorTests {
+    func testRejectsInvalidSubjectStateDomains() {
+        let legacy = UsageSummaryState(subject: UPF.revision().subject, history: "unknown", requestDetail: "none")
+        XCTAssertThrowsError(try SyncUsageSummary.state(legacy.payload))
+        let writer = UsageSummaryState(subject: UPF.w1, requestDetail: "full")
+        XCTAssertThrowsError(try SyncUsageSummary.state(writer.payload.setting("writers", .array([.string(UPF.w2), .string(UPF.w2)]))))
+        XCTAssertThrowsError(try SyncUsageSummary.state(writer.payload.setting("grant", .null)))
+        XCTAssertThrowsError(try SyncUsageSummary.state(writer.payload.setting("binding_evidence", .array([]))))
+    }
+}
+
+extension DeviceSyncUsageSummaryVectorTests {
+    func testCrossSubjectBindConflictKeepsOnlyConfirmedBoundary() throws {
+        let first = UPF.revision()
+        let otherProducer = UPF.w2
+        let second = UPF.revision(producer: otherProducer)
+        let hour = UPF.at("2026-12-20T17")
+        let bind = UPF.handoff(writer: UPF.w1, hour: hour)
+        let other = UPF.handoff(writer: UPF.w1, hour: hour + 3600, via: otherProducer)
+        let devices = [UPF.full(UPF.macA), UPF.writer(UPF.w1)]
+        var input = UPF.input(devices: devices, subjects: [first, second], handoffs: [bind, other])
+        let cold = SyncUsageSummary.resolve(input)
+        XCTAssertTrue(try XCTUnwrap(cold.vias[UPF.producer]).conflict)
+        XCTAssertTrue(try XCTUnwrap(cold.vias[otherProducer]).conflict)
+        XCTAssertTrue(try XCTUnwrap(cold.writers[UPF.w1]).held)
+        input.reference = .init(states: [
+            UsageSummaryState(subject: first.subject, handoffs: [bind.digest], link: "bound", writers: [UPF.w1],
+                              requestDetail: "partial", bindingEvidence: .init(bind))
+        ])
+        let pinned = SyncUsageSummary.resolve(input)
+        XCTAssertEqual(pinned.vias[UPF.producer]?.bound, hour)
+        XCTAssertNil(pinned.vias[otherProducer]?.contractWriter)
+        XCTAssertEqual(pinned.writers[UPF.w1]?.via, UPF.producer)
+    }
+}
+
+extension DeviceSyncUsageSummaryVectorTests {
+    func testOldSubjectIdentifiersAndSharingFieldsAreIsolated() throws {
+        let wire = UPF.revisionJSON(owner: UPF.macA)
+        let id = try XCTUnwrap(wire["id"]?.text)
+        let obsolete = id.split(separator: "/").prefix(3).joined(separator: "/")
+        XCTAssertNil(UsageSummaryInput.subjectRevision(wire.setting("id", .string(obsolete)).setting("sharing", .bool(true)), owner: UPF.macA))
+        XCTAssertNil(UsageSummaryInput.subjectRevision(wire.setting("sharing", .bool(true)), owner: UPF.macA))
+    }
+
+    func testContinuityAcceptsNewGrantThatWasRestoredAndWithdrawnWhileOffline() throws {
+        let root = UPF.revision()
+        let withdrawal = UPF.consent(root)
+        let restore = UPF.consent(root, restore: withdrawal)
+        let nextWithdrawal = UPF.consent(root, generation: restore.digest)
+        let grant = SyncUsageSummary.resolveGrant(root: root, records: [withdrawal, restore, nextWithdrawal],
+                                                  fullOwners: [UPF.macA], closed: [])
+        XCTAssertEqual(grant.status, .closed)
+        let before = UsageSummaryState(subject: root.subject, revision: .init(number: 1, digest: root.digest),
+                                       timeZone: "UTC", history: "complete", requestDetail: "none", grant: root.digest)
+        var after = before
+        after.grant = grant.generation
+        after.history = "withdrawn"
+        after.historyReason = "sharing_paused"
+        XCTAssertNotNil(SyncUsageSummary.continuePins([.init(state: before, root: root.digest)], states: [after],
+            roots: [root.digest: root.digest], ancestors: [:], grants: [root.subject: grant],
+            closed: [root.digest, grant.generation], validResolutions: [:]))
+    }
+}
+
+extension DeviceSyncUsageSummaryVectorTests {
+    func testPinnedLegacyStateMayDropOnlyWriterWithVerifiedMovedMarker() {
+        let root = UPF.revision()
+        let before = UsageSummaryState(subject: root.subject, revision: .init(number: 1, digest: root.digest),
+            timeZone: "UTC", history: "complete", link: "confirm_again", writers: [UPF.w1, UPF.w2],
+            requestDetail: "none", legacyVia: UPF.producer, grant: root.digest)
+        var after = before
+        after.history = "withdrawn"
+        after.historyReason = "sharing_paused"
+        after.writers = [UPF.w2]
+        let pins = [SyncUsageSummary.AdoptionPin(state: before, root: root.digest)]
+        XCTAssertNil(SyncUsageSummary.continuePins(pins, states: [after], roots: [:], ancestors: [:],
+            grants: [:], closed: [], validResolutions: [:]))
+        XCTAssertNotNil(SyncUsageSummary.continuePins(pins, states: [after], roots: [:], ancestors: [:],
+            grants: [:], closed: [], validResolutions: [:], movedWriters: [root.subject: [UPF.w1]]))
+    }
+}
+
+extension DeviceSyncUsageSummaryVectorTests {
+    func testTwoResolutionLevelsPreserveOriginalPinAndAllowRejectState() throws {
+        let root = UPF.revision()
+        let hour = UPF.at("2026-12-20T17")
+        let bind = UPF.handoff(writer: UPF.w1, hour: hour)
+        let reject = UPF.handoff(writer: UPF.w1, hour: hour, binding: "reject")
+        let first = UPF.handoff(writer: UPF.w1, hour: hour, decision: 2, resolves: [bind.digest, reject.digest])
+        let competing = UPF.handoff(writer: UPF.w1, hour: hour + 3600, binding: "reject", owner: UPF.macB, claim: UPF.claimB)
+        let final = UPF.handoff(writer: UPF.w1, hour: competing.hour, binding: "reject", decision: 3,
+                                resolves: [first.digest, competing.digest])
+        let pinned = UsageSummaryState(subject: root.subject, revision: .init(number: 1, digest: root.digest),
+            handoffs: [bind.digest], link: "bound", writers: [UPF.w1], requestDetail: "partial",
+            legacyVia: UPF.producer, grant: root.digest, bindingEvidence: .init(bind))
+        let input = UPF.input(devices: [UPF.full(UPF.macA), UPF.full(UPF.macB), UPF.writer(UPF.w1)], subjects: [root],
+            handoffs: [bind, reject, first, competing, final], reference: .init(states: [pinned]))
+        let valid = SyncUsageSummary.validHandoffs(input)
+        XCTAssertNotNil(valid[final.digest])
+        let result = try UsageProjection.run(input).get()
+        let state = try XCTUnwrap(result.states.first { $0.subject == root.subject })
+        XCTAssertEqual(state.bindings.map(\.decisionDigest), [final.digest])
+        XCTAssertNoThrow(try SyncUsageSummary.state(state.payload))
+        XCTAssertNotNil(SyncUsageSummary.continuePins([.init(state: pinned, root: root.digest)], states: [state],
+            roots: [root.digest: root.digest], ancestors: [:], grants: [:], closed: [], validResolutions: valid))
+    }
+}
+
+extension DeviceSyncUsageSummaryVectorTests {
+    func testIndependentRejectCannotCertifyAnotherWritersMissingBind() {
+        let root = UPF.revision()
+        let hour = UPF.at("2026-12-20T17")
+        let reject = UPF.handoff(writer: UPF.w1, hour: hour, binding: "reject")
+        let lost = UPF.handoff(writer: UPF.w2, hour: hour)
+        let competing = UPF.handoff(writer: UPF.w2, hour: hour + 3600)
+        let prior = UsageSummaryState(subject: root.subject, handoffs: [reject.digest, lost.digest].sorted(),
+            link: "bound", writers: [UPF.w2], requestDetail: "partial", legacyVia: UPF.producer,
+            bindingEvidence: .init(reject))
+        let input = UPF.input(devices: [UPF.full(UPF.macA), UPF.writer(UPF.w1),
+            UPF.writer(UPF.w2, marker: .init(via: UPF.producer, hour: hour))], subjects: [root],
+            handoffs: [reject, competing], reference: .init(states: [prior]))
+        let resolved = SyncUsageSummary.resolve(input)
+        XCTAssertNil(resolved.vias[UPF.producer]?.contractWriter)
+        XCTAssertEqual(resolved.writers[UPF.w2]?.link, "confirm_again")
+        XCTAssertEqual(resolved.writers[UPF.w1]?.link, "rejected")
+    }
+}
+
+extension DeviceSyncUsageSummaryVectorTests {
+    func testUnavailableSummaryOwnerRequiresAnExplicitRestart() throws {
+        let fixture = try Self.fixture()
+        let existing = try XCTUnwrap(fixture["cases"]?["orphan-only-waits-without-initial"]?["input"])
+        let authority = try XCTUnwrap(existing["authority"])
+        let owners = try XCTUnwrap(authority["owners"]?.dictionary)
+        let entry = try XCTUnwrap(owners.sorted { $0.key.text < $1.key.text }.first)
+        let owner = entry.value.setting("revoked_at", .int(4)).setting("last_complete", .bool(false))
+        let withoutClaims = authority.setting("claims", .array([])).setting("owners", .object([entry.key: owner]))
+        let input = existing.setting("authority", withoutClaims).setting("adopted_result", .bool(false))
+        XCTAssertEqual(try evaluate("creation_action", input, label: nil, payloads: [:]), .string("wait"))
+        XCTAssertEqual(try evaluate("creation_action", input.setting("restart_confirmed", .bool(true)), label: nil, payloads: [:]),
+                       .string("restart"))
     }
 }

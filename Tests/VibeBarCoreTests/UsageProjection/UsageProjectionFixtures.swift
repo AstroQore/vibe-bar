@@ -105,36 +105,55 @@ enum UPF {
 
     static func revisionJSON(owner: String, producer: String = producer, revision: Int64 = 1, previous: String? = nil,
                              importer: String? = nil, name: String = "Build server", zone: String = "UTC",
-                             sharing: Bool = true) -> SyncJSON {
+                             grant: String? = nil) -> SyncJSON {
         let subject = In.subjectID(workspace: workspace, producer: producer)
-        return .object([
-            "schema": .int(1), "kind": .string("usage_summary_subject"), "id": .string("subject/\(subject)/\(revision)"),
+        let operation = operationID([producer, String(revision), previous ?? "", name, zone, importer ?? owner])
+        return SyncJSON.object([
+            "schema": .int(1), "kind": .string("usage_summary_subject"), "id": .string("subject/\(subject)/\(revision)/\(operation)"),
             "subject": .string(subject), "revision": .int(revision), "previous": previous.map(SyncJSON.string) ?? .null,
             "origin": .string("legacy"),
             "legacy": .object(["workspace": .string(workspace), "producer": .string(producer)]),
             "importer": .string(importer ?? owner), "writer": .null, "name": .string(name),
-            "time_zone": .string(zone), "sharing": .bool(sharing), "created_at": .int(1_797_994_800)
-        ])
+            "time_zone": .string(zone), "created_at": .int(1_797_994_800)
+        ]).setting("grant", (grant ?? previous).map(SyncJSON.string))
     }
 
     static func revision(owner: String = macA, producer: String = producer, revision: Int64 = 1,
                          previous: String? = nil, importer: String? = nil, name: String = "Build server",
-                         zone: String = "UTC", sharing: Bool = true) -> In.SubjectRevision {
+                         zone: String = "UTC", grant: String? = nil) -> In.SubjectRevision {
         let json = revisionJSON(owner: owner, producer: producer, revision: revision, previous: previous,
-                                importer: importer, name: name, zone: zone, sharing: sharing)
+                                importer: importer, name: name, zone: zone, grant: grant)
         guard let value = In.subjectRevision(json, owner: owner) else { fatalError("bad revision") }
         return value
     }
 
     static func writerRevision(_ writer: String, owner: String = macA, zone: String) -> In.SubjectRevision {
         let json: SyncJSON = .object([
-            "schema": .int(1), "kind": .string("usage_summary_subject"), "id": .string("subject/\(writer)/1"),
+            "schema": .int(1), "kind": .string("usage_summary_subject"), "id": .string("subject/\(writer)/1/\(operationID([writer, owner, zone]))"),
             "subject": .string(writer), "revision": .int(1), "previous": .null, "origin": .string("writer"),
             "legacy": .null, "importer": .null, "writer": .string(writer), "name": .string("Writer"),
-            "time_zone": .string(zone), "sharing": .bool(true), "created_at": .int(1)
+            "time_zone": .string(zone), "authority_claim": .string(owner == macB ? claimB : claimA), "created_at": .int(1)
         ])
         guard let value = In.subjectRevision(json, owner: owner) else { fatalError("bad writer revision") }
         return value
+    }
+
+    private static func operationID(_ fields: [String]) -> String {
+        let bytes = Array(SyncCrypto.sha(Data(fields.joined(separator: "|").utf8)).prefix(16))
+        return UUID(uuid: (bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                           bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
+            .uuidString.lowercased()
+    }
+
+    static func consent(_ root: In.SubjectRevision, owner: String = macA, generation: String? = nil,
+                        restore: SyncUsageSummary.Consent? = nil) -> SyncUsageSummary.Consent {
+        let grant = generation ?? root.digest
+        let action = restore == nil ? "withdraw" : "restore"
+        let wire = SyncJSON.object(["schema": .int(1), "kind": .string("usage_summary_consent"),
+            "id": .string("\(action)/\(root.subject)/\(grant)"), "subject": .string(root.subject),
+            "root": .string(root.digest), "action": .string(action), "grant": .string(grant)])
+            .setting("withdrawal", restore.map { .string($0.digest) })
+        return try! SyncUsageSummary.Consent(wire, owner: owner)
     }
 
     static func handoff(writer: String, hour: Int64, binding: String = "bind", via: String = producer,
@@ -157,11 +176,13 @@ enum UPF {
     static func input(devices: [In.Device], full: [String: In.Full] = [:], writers: [String: [In.Event]] = [:],
                       feeds: [In.LegacyFeed] = [], trusted: [In.TrustedLegacySet] = [],
                       subjects: [In.SubjectRevision] = [], handoffs: [In.HandoffRecord] = [],
-                      reference: In.Reference = .empty, term: In.Term? = nil, now: Int64 = now,
+                      consents: [SyncUsageSummary.Consent] = [], reference: In.Reference = .empty, term: In.Term? = nil, now: Int64 = now,
                       scope: In.Scope = .group) -> In {
-        In(now: now, scope: scope, pricing: pricing, devices: devices, full: full, writerEvents: writers,
+        var input = In(now: now, scope: scope, pricing: pricing, devices: devices, full: full, writerEvents: writers,
            legacyFeeds: feeds, trusted: trusted, subjects: subjects, handoffs: handoffs,
            validClaims: [macA: [claimA], macB: [claimB]], reference: reference, term: term)
+        input.consents = consents
+        return input
     }
 
     /// A full device with both coverages and one codex row of `tokens` and

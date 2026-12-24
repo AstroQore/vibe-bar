@@ -139,7 +139,12 @@ extension DeviceSyncEngine {
     }
 
     func debugResumeUsageWithdrawals(now: Int64) async throws {
-        let current = try await usageDecisionMember(writing: true)
+        let current = try await exclusive(reportFailures: false) {
+            _ = try await usageDecisionMember(writing: true)
+            try await catchUp()
+            try await flush(SyncCollection.usageSummary)
+            return try await usageDecisionMember(writing: true)
+        }
         let intents = try await store.localUsageGrantIntents(workspace: current.workspace, device: current.device)
         for intent in intents {
             guard let subject = intent["subject"]?.text, let grant = intent["grant"]?.text,
@@ -255,7 +260,8 @@ extension DeviceSyncEngine {
                 payload = Self.consentWire(subject: subject, grant: grant, action: "restore", withdrawal: withdrawal)
             case .reconfirm:
                 guard authority.current?.publisher == current.device, let claim = authority.current?.digest,
-                      let evidence = state.input.reference.states.first(where: { $0.subject == subject })?.bindingEvidence,
+                      let evidence = state.input.reference.states.first(where: { $0.subject == subject })?
+                        .bindings.first(where: { $0.binding == "bind" }),
                       let depth = evidence.decisionDepth, let refs = evidence.superseded,
                       state.resolved.vias[evidence.via]?.awaitingEvidence == true else {
                     throw SyncProtocolError("usage_decision_binding_recovery")

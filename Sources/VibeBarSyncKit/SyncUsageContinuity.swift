@@ -5,19 +5,22 @@ extension SyncUsageSummary {
     package struct AdoptionPin: Sendable {
         package let state: UsageSummaryState
         let root: String?
+        package let name: String?
 
-        package init(state: UsageSummaryState, root: String?) {
+        package init(state: UsageSummaryState, root: String?, name: String? = nil) {
             self.state = state
             self.root = root
+            self.name = name
         }
 
         var wire: SyncJSON {
-            .object(["subject": .string(state.subject), "state": state.payload, "root": root.map(SyncJSON.string) ?? .null])
+            SyncJSON.object(["subject": .string(state.subject), "state": state.payload, "root": root.map(SyncJSON.string) ?? .null])
+                .setting("name", name.map(SyncJSON.string))
         }
 
         init(_ wire: SyncJSON) throws {
             guard let state = wire["state"] else { throw SyncProtocolError("usage_summary_continuity") }
-            self.init(state: try SyncUsageSummary.state(state), root: wire["root"]?.text)
+            self.init(state: try SyncUsageSummary.state(state), root: wire["root"]?.text, name: wire["name"]?.text)
         }
     }
 
@@ -25,7 +28,9 @@ extension SyncUsageSummary {
                                     roots: [String: String], ancestors: [String: Set<String>],
                                     grants: [String: Grant], closed: Set<String>,
                                     validResolutions: [String: UsageSummaryInput.HandoffRecord],
-                                    movedWriters: [String: Set<String>] = [:]) -> [AdoptionPin]? {
+                                    movedWriters: [String: Set<String>] = [:],
+                                    names: [String: String] = [:],
+                                    payloads: [SyncJSON]? = nil) -> [AdoptionPin]? {
         var proof: [SyncJSONKey: SyncJSON] = [:]
         let oldBySubject = Dictionary(prior.map { ($0.state.subject, $0) }, uniquingKeysWith: { first, _ in first })
         for state in states {
@@ -41,6 +46,9 @@ extension SyncUsageSummary {
                 "root_unread": .bool(oldBySubject[state.subject]?.root != nil && root == nil),
                 "revision": state.payload["revision"] ?? .null,
                 "continues_revision": .bool(continues && root != nil && root == oldBySubject[state.subject]?.root)])
+            if let name = state.revision.flatMap({ names[$0.digest] }) {
+                proofRow = proofRow.setting("name", .string(name))
+            }
             if let moved = movedWriters[state.subject], !moved.isEmpty {
                 proofRow = proofRow.setting("moved_writers", .array(moved.sorted().map(SyncJSON.string)))
             }
@@ -53,9 +61,8 @@ extension SyncUsageSummary {
                 }) { replacements[SyncJSONKey(previous.decisionDigest)] = evidence.payload }
             }
             proofRow = proofRow.setting("resolved_bindings", .object(replacements))
-            if let oldGrant = old?.grant, let grant = grants[state.subject],
-               grant.previousGenerations.contains(oldGrant) {
-                proofRow = proofRow.setting("grant", .string(grant.generation)).setting("restored_from", .string(oldGrant))
+            if let grant = grants[state.subject], let evidence = grantContinuationEvidence(grant, state: state) {
+                proofRow = proofRow.setting("grant", evidence["grant"]).setting("retired_grants", evidence["retired_grants"])
             }
             proof[SyncJSONKey(state.subject)] = proofRow
         }
@@ -68,15 +75,24 @@ extension SyncUsageSummary {
                 guard state.grant == grant.generation, state.history == "withdrawn" else { return nil }
             }
         }
-        guard continuityVerdict(pins: pins, states: states.map(\.payload), verified: .object(proof)) == nil else { return nil }
+        guard continuityVerdict(pins: pins, states: payloads ?? states.map(\.payload), verified: .object(proof)) == nil else { return nil }
         return states.compactMap { state in
             guard let revision = state.revision else { return nil }
-            return .init(state: state, root: roots[revision.digest] ?? oldBySubject[state.subject]?.root)
+            return .init(state: state, root: roots[revision.digest] ?? oldBySubject[state.subject]?.root,
+                         name: names[revision.digest] ?? oldBySubject[state.subject]?.name)
         }
     }
 }
 
 extension SyncUsageSummary {
+    package static func grantContinuationEvidence(_ grant: Grant, state: UsageSummaryState) -> SyncJSON? {
+        guard state.grant == grant.generation, !grant.previousGenerations.isEmpty,
+              (grant.status == .closed && state.history == "withdrawn") ||
+              (grant.status == .open && state.history != "withdrawn") else { return nil }
+        return .object(["grant": .string(grant.generation),
+                        "retired_grants": .array(grant.previousGenerations.sorted().map(SyncJSON.string))])
+    }
+
     /// Verdict over authenticated controls and a candidate state set. An
     /// unread root permits only an exact paused carry-forward.
     package static func continuityVerdict(pins: [SyncJSON], states: [SyncJSON], verified: SyncJSON,
@@ -85,7 +101,8 @@ extension SyncUsageSummary {
                                    uniquingKeysWith: { first, _ in first })
         func restores(_ candidate: SyncJSON, evidence: SyncJSON?, old: SyncJSON?) -> Bool {
             let grant = candidate["grant"]?.text
-            return grant != nil && evidence?["grant"]?.text == grant && evidence?["restored_from"] == old
+            guard let old, grant != nil, evidence?["grant"]?.text == grant else { return false }
+            return evidence?["restored_from"] == old || evidence?["retired_grants"]?.items?.contains(old) == true
         }
         for pin in pins {
             guard let subject = pin["subject"]?.text, let before = pin["state"], let after = bySubject[subject] else {
@@ -97,8 +114,10 @@ extension SyncUsageSummary {
                 if subject.hasPrefix("s-") {
                     if !paused { return "continuity_pending" }
                 } else {
-                    let pinFields = ["revision", "name", "time_zone", "link", "handoffs", "writers"]
+                    let pinFields = ["revision", "time_zone", "link", "handoffs", "writers"]
                     if pinFields.contains(where: { before[$0] != after[$0] }) { return "continuity" }
+                    let name = pin["name"] ?? before["name"]
+                    if (after["name"] ?? name) != name || (checked?["name"] ?? name) != name { return "continuity" }
                 }
             }
             if let root = checked?["root"], root != .null && root != pin["root"] { return "continuity" }

@@ -217,7 +217,7 @@ extension SyncViewer {
         if pinned.isEmpty {
             prior = try (previous?.states ?? []).map { try SyncUsageSummary.state($0) }.compactMap {
                 guard let revision = $0.revision else { return nil }
-                return .init(state: $0, root: roots[revision.digest])
+                return .init(state: $0, root: roots[revision.digest], name: selection.valid[revision.digest]?.name)
             }
         } else {
             prior = pinned
@@ -234,7 +234,8 @@ extension SyncViewer {
             }
         }
         return SyncUsageSummary.continuePins(prior, states: states, roots: roots, ancestors: ancestors,
-            grants: selection.grants, closed: closed, validResolutions: handoffs, movedWriters: moved)
+            grants: selection.grants, closed: closed, validResolutions: handoffs, movedWriters: moved,
+            names: selection.valid.mapValues(\.name), payloads: candidate.states)
     }
 
     private func scanUsageSummary(pin: SyncRosterPin, previous: SyncUsageSummary.PublishedResult?) async throws -> SummaryScan? {

@@ -638,7 +638,7 @@ private final class Pass {
 
     func classify() {
         decide()
-        for prior in input.reference.states where prior.bindingEvidence == nil &&
+        for prior in input.reference.states where !prior.bindings.contains(where: { $0.binding == "bind" }) &&
             (prior.link == "bound" || prior.link == "confirm_again") && !prior.handoffs.isEmpty &&
             prior.handoffs.contains(where: { !readable.contains($0) }) {
             guard let via = prior.legacyVia ?? legacies[prior.subject]?.revision?.legacyProducer,
