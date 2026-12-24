@@ -17,8 +17,9 @@ final class UsagePublicationModelTests: XCTestCase {
         for phase in phases {
             for transport in transports {
                 for eligibility in UsagePublicationEligibility.allCases {
-                    let action = UsagePublicationAction.select(phase: phase, transport: transport, eligibility: eligibility, triggered: false)
-                    let triggered = UsagePublicationAction.select(phase: phase, transport: transport, eligibility: eligibility, triggered: true)
+                  for confirmed in [false, true] {
+                    let action = UsagePublicationAction.select(phase: phase, transport: transport, eligibility: eligibility, triggered: false, nextBatchConfirmed: confirmed)
+                    let triggered = UsagePublicationAction.select(phase: phase, transport: transport, eligibility: eligibility, triggered: true, nextBatchConfirmed: confirmed)
                     if phase == nil && transport == .clear && eligibility == .eligible {
                         XCTAssertEqual(action, .idle)
                         XCTAssertEqual(triggered, .createPlan)
@@ -33,11 +34,16 @@ final class UsagePublicationModelTests: XCTestCase {
                     if case .refusedForStorage = transport {
                         XCTAssertTrue([UsagePublicationAction.recover, .retireRetainingStorageStop, .waitForStorageResume].contains(action))
                     }
+                    if transport == .clear && eligibility == .eligible && confirmed &&
+                        (phase == .writingRecords || phase == .manifestPending) {
+                        XCTAssertEqual(action, .advanceConfirmed)
+                    }
                     count += 2
+                  }
                 }
             }
         }
-        XCTAssertEqual(count, 840)
+        XCTAssertEqual(count, 1680)
         XCTAssertEqual(UsagePublicationAction.select(phase: .retired, transport: .unresolved(.retiredPlan, .records),
             eligibility: .eligible, triggered: true), .settlePassively)
     }
@@ -48,7 +54,7 @@ final class UsagePublicationModelTests: XCTestCase {
             .persistSigned, .markAttempted, .relayAccept, .ack, .pull, .retryVerification]
         let delivery: [Model.Event] = [.timeoutBeforeAcceptance, .timeoutAfterAcceptance, .lateAcceptance,
             .definite507, .ambiguous507, .resumeAfterStorage, .staleGeneration, .displaced]
-        let crashes: [Model.Event] = [.crash, .restart, .failJournalWrite, .failAcceptance]
+        let crashes: [Model.Event] = [.crash, .restart, .failJournalWrite, .failAcceptance, .restoreLocalWrites]
         let profiles: [[Model.Event]] = [
             common + delivery + crashes,
             common + delivery + crashes + [.changeAuthority, .revokePublisher, .withdraw, .restore],
@@ -156,5 +162,61 @@ final class UsagePublicationModelTests: XCTestCase {
                 return XCTFail("Seed \(seed), \(problem): \(sequence)")
             }
         }
+    }
+}
+
+
+extension UsagePublicationModelTests {
+    func testModelDrivesActionAcrossFailedCommitCrashAndNewTerm() {
+        var state = Model.State()
+        func apply(_ events: [Model.Event]) {
+            for event in events { state = Model.step(state, event) }
+        }
+        func action() -> UsagePublicationAction {
+            let phase: UsagePublicationPhase?
+            switch state.plan?.phase {
+            case .planned: phase = .planned
+            case .records: phase = .writingRecords
+            case .manifest: phase = .manifestPending
+            case .verifying: phase = .verifying
+            case .adopted: phase = .adopted
+            case .retired: phase = .retired
+            case nil: phase = nil
+            }
+            let transport: UsagePublicationTransport
+            if let pending = state.pending {
+                transport = .unresolved(state.plan?.phase == .retired ? .retiredPlan : .currentPlan,
+                                        pending.batch == 3 ? .manifest : .records)
+            } else { transport = .clear }
+            let eligibility: UsagePublicationEligibility
+            if !state.observed.authority { eligibility = .authorityLost }
+            else if !state.mirrorReady { eligibility = .waitingEvidence }
+            else { eligibility = .eligible }
+            return UsagePublicationAction.select(phase: phase, transport: transport, eligibility: eligibility,
+                triggered: state.dirty, nextBatchConfirmed: state.receipt > (state.plan?.confirmed ?? 0))
+        }
+        apply([.plan, .advance, .prepareBatch, .persistSigned, .markAttempted, .relayAccept, .failJournalWrite, .ack])
+        XCTAssertNotNil(state.pending)
+        XCTAssertEqual(state.receipt, 0)
+        XCTAssertEqual(action(), .settleAndMayRetry)
+        apply([.crash, .restart, .restoreLocalWrites, .ack, .crash, .restart])
+        XCTAssertEqual(action(), .advanceConfirmed)
+        apply([.advance, .prepareBatch, .persistSigned, .markAttempted, .relayAccept, .ack, .advance,
+               .prepareManifest, .persistSigned, .markAttempted, .relayAccept, .ack, .crash, .restart])
+        XCTAssertEqual(action(), .advanceConfirmed)
+        apply([.advance, .pull, .failAcceptance, .retryVerification])
+        XCTAssertNil(state.accepted)
+        XCTAssertEqual(action(), .verifyAdoption)
+        apply([.restoreLocalWrites, .retryVerification])
+        XCTAssertEqual(action(), .reclaimAdopted)
+        apply([.retire, .changeAuthority, .pull, .withdraw, .beginNewTerm, .pull, .plan])
+        XCTAssertNil(state.plan)
+        XCTAssertEqual(action(), .waitForEvidence)
+        apply([.rebuildOwnerMirror])
+        XCTAssertEqual(state.mirrorBatchTwo, 21)
+        XCTAssertEqual(action(), .createPlan)
+        apply([.plan])
+        XCTAssertEqual(state.plan?.target.batchTwo, 0)
+        XCTAssertEqual(Model.recover(state), .adopted)
     }
 }

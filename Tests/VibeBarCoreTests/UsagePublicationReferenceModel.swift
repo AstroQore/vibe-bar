@@ -9,13 +9,14 @@ enum UsagePublicationReferenceModel {
         case changeAuthority, revokePublisher, withdraw, restore, changeHandoff, reloadSamePrice, reloadChangedPrice
         case nativeUsage, remoteUsage, resetUsage, pull
         case crash, restart, failJournalWrite, failAcceptance, retryVerification, disable, enable
-        case otherCollection
+        case otherCollection, restoreLocalWrites, beginNewTerm, rebuildOwnerMirror
     }
 
     enum Grant: Int, Hashable { case first, closed, restored }
     enum Phase: Int, Hashable { case planned, records, manifest, verifying, adopted, retired }
     struct Controls: Hashable {
         var authority = true
+        var secondTerm = false
         var grant = Grant.first
         var changedHandoff = false
         var changedPrice = false
@@ -65,6 +66,11 @@ enum UsagePublicationReferenceModel {
         var accepted: Target?
         var fingerprints: Target?
         var otherPublished = false
+        var journalBlocked = false
+        var acceptanceBlocked = false
+        var mirrorDayA = 10
+        var mirrorBatchTwo = 20
+        var mirrorReady = true
 
         var relevant: Controls {
             var controls = observed
@@ -81,16 +87,16 @@ enum UsagePublicationReferenceModel {
         if !old.running && event != .restart { return s }
         switch event {
         case .plan:
-            if s.eligible && s.pending == nil && !s.stopped && s.plan == nil && s.dirty {
+            if s.eligible && s.pending == nil && !s.stopped && s.plan == nil && s.dirty && s.mirrorReady {
                 s.plan = Plan(target: .init(controls: s.relevant, input: s.input))
                 s.receipt = 0
             }
         case .prepareBatch:
             if s.valid && !s.stopped && s.pending == nil, let plan = s.plan,
-               plan.phase == .records && plan.confirmed < 2 { s.ready = true }
+               plan.phase == .records && plan.confirmed < 2 && plan.confirmed == s.receipt { s.ready = true }
         case .prepareManifest:
             if s.valid && !s.stopped && s.pending == nil, let plan = s.plan,
-               plan.phase == .manifest && plan.confirmed == 2 &&
+               plan.phase == .manifest && plan.confirmed == 2 && s.receipt == 2 &&
                 s.dayA == plan.target.dayA && s.batchTwo == plan.target.batchTwo { s.ready = true }
         case .advance:
             guard s.pending == nil, !s.stopped, s.valid, let plan = s.plan else { return s }
@@ -104,6 +110,7 @@ enum UsagePublicationReferenceModel {
             case .adopted: s.plan = nil
             case .retired: break
             }
+            if s.plan?.phase != plan.phase || plan.confirmed != s.receipt { s.ready = false }
             s.plan?.confirmed = s.receipt
         case .invalidate:
             if let plan = s.plan, plan.phase != .adopted && plan.target.controls != s.relevant {
@@ -118,7 +125,8 @@ enum UsagePublicationReferenceModel {
         case .resumeAfterStorage:
             if s.pending == nil { s.stopped = false }
         case .persistSigned:
-            if s.ready && s.pending == nil && !s.stopped && s.valid, let plan = s.plan {
+            if s.ready && s.pending == nil && !s.stopped && s.valid, let plan = s.plan,
+               (plan.phase == .records && plan.confirmed < 2) || plan.phase == .manifest {
                 let batch = plan.phase == .manifest ? 3 : plan.confirmed + 1
                 if batch > s.receipt {
                     s.pending = Packet(target: plan.target, batch: batch)
@@ -137,9 +145,10 @@ enum UsagePublicationReferenceModel {
             }
             if event == .timeoutAfterAcceptance && s.pending?.landed == true { s.pending?.timedOut = true }
         case .ack:
-            if let packet = s.pending, packet.landed {
+            if let packet = s.pending, packet.landed, !s.journalBlocked {
                 s.receipt = packet.batch
-                s.plan?.confirmed = packet.batch
+                if packet.batch == 1 { s.mirrorDayA = s.dayA }
+                if packet.batch == 2 { s.mirrorBatchTwo = s.batchTwo }
                 s.pending = nil
             }
         case .timeoutBeforeAcceptance, .ambiguous507:
@@ -177,11 +186,27 @@ enum UsagePublicationReferenceModel {
         case .crash: s.running = false; s.ready = false
         case .restart: s.running = true
         case .failJournalWrite:
-            // A failed transaction leaves both the outbox and receipt intact.
-            break
-        case .failAcceptance: break
+            if s.pending?.landed == true { s.journalBlocked = true }
+        case .failAcceptance:
+            if s.plan?.phase == .verifying { s.acceptanceBlocked = true }
+        case .restoreLocalWrites:
+            s.journalBlocked = false
+            s.acceptanceBlocked = false
+        case .beginNewTerm:
+            if !s.authority.authority && !s.authority.secondTerm && s.pending == nil &&
+                s.plan == nil && !s.stopped {
+                s.authority.authority = true
+                s.authority.secondTerm = true
+                s.mirrorReady = false
+            }
+        case .rebuildOwnerMirror:
+            if s.observed.secondTerm && s.eligible && s.pending == nil && s.plan == nil {
+                s.mirrorDayA = s.dayA
+                s.mirrorBatchTwo = s.batchTwo
+                s.mirrorReady = true
+            }
         case .retryVerification:
-            if s.valid, let plan = s.plan, s.pending == nil, plan.phase == .verifying, s.visible == plan.target,
+            if s.valid, !s.acceptanceBlocked, let plan = s.plan, s.pending == nil, plan.phase == .verifying, s.visible == plan.target,
                plan.target.continues(s.accepted) {
                 s.accepted = plan.target
                 s.fingerprints = plan.target
@@ -204,6 +229,10 @@ enum UsagePublicationReferenceModel {
         }
         if old.pending?.timedOut == true && new.pending == nil && event != .ack && event != .displaced { return "unknown discarded" }
         if new.receipt > old.receipt && old.pending?.landed != true { return "S5" }
+        if old.journalBlocked && event == .ack && new != old { return "S5 failed transaction" }
+        if old.acceptanceBlocked && event == .retryVerification && new.accepted != old.accepted { return "S1 failed adoption" }
+        if event == .rebuildOwnerMirror && new.mirrorReady &&
+            (new.mirrorDayA != old.dayA || new.mirrorBatchTwo != old.batchTwo) { return "owner mirror" }
         if new.plan?.phase == .verifying && (new.receipt != 3 || new.pending != nil) { return "S5 manifest" }
         if new.accepted != old.accepted {
             if new.accepted != old.visible || !old.valid || old.plan?.phase != .verifying { return "S1" }
@@ -225,6 +254,7 @@ enum UsagePublicationReferenceModel {
             let event: Event
             if !s.running { event = .restart }
             else if !s.enabled { event = .enable }
+            else if s.journalBlocked || s.acceptanceBlocked { event = .restoreLocalWrites }
             else if s.observed != s.authority { event = .pull }
             else if let pending = s.pending {
                 if pending.landed { event = .ack }
@@ -236,12 +266,13 @@ enum UsagePublicationReferenceModel {
             else if s.plan?.phase == .retired || s.plan?.phase == .adopted { event = .retire }
             else if s.plan != nil && !s.valid { event = .invalidate }
             else if !s.eligible { return .noAuthority }
+            else if !s.mirrorReady { event = .rebuildOwnerMirror }
             else if !s.dirty && s.plan == nil { return .adopted }
             else {
                 switch s.plan?.phase {
                 case nil: event = .plan
                 case .planned: event = .advance
-                case .records: event = s.receipt == 2 ? .advance : (s.ready ? .persistSigned : .prepareBatch)
+                case .records: event = s.receipt > (s.plan?.confirmed ?? 0) ? .advance : (s.ready ? .persistSigned : .prepareBatch)
                 case .manifest: event = s.receipt == 3 ? .advance : (s.ready ? .persistSigned : .prepareManifest)
                 case .verifying:
                     if s.visible == s.manifest && s.plan?.target.continues(s.accepted) == false { return .manualRecovery }
