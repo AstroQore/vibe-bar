@@ -2844,16 +2844,18 @@ normative until folded into its section.
    `pricing_digest` matches. Each Mac keeps the last few resolved price
    tables it used, by digest; V1 synchronises none. Final days are never
    repriced, and a change in unpriced tokens is shown.
-14. **A child checkpoint dominates its parent's (§ 4.10, § 5).** Readers
-   check it, not only the writer: a takeover's `required_inputs` must
-   dominate its own `predecessor_inputs` and, when the parent claim has a
-   checkpoint, the parent's `required_inputs`; the same owner at the same
-   head has the same hash; the omissions § 4.4 allows still apply. A claim
-   whose parent checkpoint or a revoked source's last head has not been read
-   yet is pending evidence, not invalid, so a reader waits instead of letting
-   the predecessor become the authority again. An invalid child is never a
-   root of its own. `initial`, the first takeover after an `initial` with no
-   checkpoint, and both forms of `restart` are checked as before.
+14. **The floor a result must meet is the whole chain's (§ 4.10, § 5 A8).**
+   Readers check it, not only the writer. The floor for a result under a
+   claim is, per owner, the highest `required_inputs` over that claim's
+   checkpoint and every ancestor claim's checkpoint; the same owner at the
+   same head has the same hash across them, and the omissions § 4.4 allows
+   still apply. It is part of accepting a result (A8), not of choosing the
+   chain, so a writer that left out its parent's floor stays the chosen
+   authority and simply cannot have a lower result accepted. A reader that
+   has not yet read an ancestor's checkpoint, or a revoked source's last
+   head, does not know the floor: it waits, and keeps the last accepted
+   result. A new device therefore reaches the same answer as one that saw
+   every earlier result.
 15. **Only an orphan claim is visible (§ 5 A2–A3).** The default is to wait,
    keeping the last accepted result and saying what is missing. An orphan
    stops an `initial` but proves no amount and no floor. After a complete
