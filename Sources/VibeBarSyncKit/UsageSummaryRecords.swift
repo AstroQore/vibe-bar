@@ -60,6 +60,7 @@ public struct UsageSummaryDay: Sendable, Equatable {
 
 /// `usage_summary_state` (§ 4.11).
 public struct UsageSummaryState: Sendable, Equatable {
+    public typealias BindingEvidence = SyncUsageSummary.BindingEvidence
     public struct Revision: Sendable, Equatable {
         public var number: Int64
         public var digest: String

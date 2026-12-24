@@ -577,6 +577,18 @@ private final class Pass {
 
     func classify() {
         decide()
+        for prior in input.reference.states where prior.bindingEvidence == nil &&
+            (prior.link == "bound" || prior.link == "confirm_again") && !prior.handoffs.isEmpty &&
+            prior.handoffs.contains(where: { !readable.contains($0) }) {
+            guard let via = prior.legacyVia ?? legacies[prior.subject]?.revision?.legacyProducer,
+                  var choices = viaStates[via] else { continue }
+            let readableOriginal = choices.applied.contains { prior.handoffs.contains($0) }
+            if !readableOriginal {
+                choices.contract = nil
+                choices.legacyBound = nil
+                viaStates[via] = choices
+            }
+        }
         let vias = viaStates.keys.sorted(by: before)
         let suspended = input.reference.states.filter { missingSubjectPins.contains($0.subject) }
             .sorted { before($0.subject, $1.subject) }
@@ -1659,12 +1671,24 @@ private final class Pass {
             if let live = s.revision, live.operationID != nil {
                 var root = live
                 while let parent = root.previous, let row = input.subjects.first(where: { $0.digest == parent }) { root = row }
-                let owners = Set(input.devices.filter { $0.kind == .full && !input.unavailableSummaryOwners.contains($0.id) }.map(\.id))
-                grant = SyncUsageSummary.resolveGrant(root: root, records: input.consents,
-                                                     fullOwners: owners, closed: input.closedGrants).generation
+                let evidence = input.consents.filter { item in
+                    item.root == root.digest && item.subject == root.subject &&
+                        devices[item.owner]?.kind == .full && !input.unavailableSummaryOwners.contains(item.owner)
+                }
+                var current = root.digest
+                var seen = Set<String>()
+                while seen.insert(current).inserted {
+                    let withdrawals = Set(evidence.filter { $0.grant == current && $0.action == "withdraw" }.map(\.digest))
+                    let restores = Dictionary(evidence.filter { $0.grant == current && $0.action == "restore" && $0.owner == root.importer }
+                        .map { ($0.digest, $0) }, uniquingKeysWith: { first, _ in first })
+                    guard restores.count == 1, let next = restores.values.first,
+                          let withdrawal = next.withdrawal, withdrawals.contains(withdrawal) else { break }
+                    current = next.digest
+                }
+                grant = current
                 if let writer = vstate?.contract?.writer,
                    let record = input.handoffs.first(where: { $0.writer == writer && vstate?.applied.contains($0.digest) == true }) {
-                    binding = SyncUsageSummary.BindingEvidence(record)
+                    binding = UsageSummaryState.BindingEvidence(record)
                 }
             }
             out.append(UsageSummaryState(

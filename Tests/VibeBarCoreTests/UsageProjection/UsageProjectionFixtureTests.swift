@@ -865,9 +865,9 @@ final class UsageProjectionFixtureTests: UsageProjectionTestCase {
         XCTAssertEqual(held.state(UPF.w1)?.link, "confirm_again")
         XCTAssertEqual(held.state(UPF.subject)?.partialFrom, "2026-12-20")
         let again = UPF.handoff(writer: UPF.w1, hour: h)
-        let bound = project(linked([writer], events: events, handoffs: [again], reference: lost))
-        XCTAssertEqual(bound.state(UPF.w1)?.link, "bound")
-        XCTAssertEqual(bound.state(UPF.subject)?.handoffs, [again.digest])
+        let unproven = project(linked([writer], events: events, handoffs: [again], reference: lost))
+        XCTAssertEqual(unproven.state(UPF.w1)?.link, "confirm_again")
+        XCTAssertNil(unproven.device(UPF.w1))
     }
 
     // 56
