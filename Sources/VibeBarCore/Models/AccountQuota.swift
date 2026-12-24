@@ -62,7 +62,15 @@ public struct AccountQuota: Codable, Hashable, Sendable {
         return providerExtras?.tokenPass
     }
 
-    public var hasUsageData: Bool { !buckets.isEmpty || ollamaCredits != nil || tokenPass != nil }
+    public var apiCredits: APICredits? {
+        guard providerExtras?.tool == tool, let credits = providerExtras?.apiCredits,
+              credits.hasAmounts else { return nil }
+        return credits
+    }
+
+    public var hasUsageData: Bool {
+        !buckets.isEmpty || ollamaCredits != nil || tokenPass != nil || apiCredits != nil
+    }
 
     /// The last promotional cycle may end without a reset. A retained
     /// snapshot must stop offering its windows once the grant itself ends.

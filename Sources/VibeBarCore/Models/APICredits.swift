@@ -1,0 +1,135 @@
+import CryptoKit
+import Foundation
+
+/// A local API billing observation for one account, kept separately from
+/// subscription balances and reset credits. This is not a sync DTO.
+public struct APICredits: Codable, Hashable, Sendable {
+    public enum Source: String, Codable, Hashable, Sendable {
+        case officialAPI, consoleSession, manual
+    }
+
+    public let wallets: [APICreditWallet]
+    public let source: Source
+    public let topupURL: URL?
+
+    public init(wallets: [APICreditWallet], source: Source, topupURL: URL? = nil) {
+        self.wallets = wallets
+        self.source = source
+        self.topupURL = topupURL
+    }
+
+    public var hasAmounts: Bool { wallets.contains(where: \.hasAmounts) }
+
+    public func nextExpiry(at now: Date) -> Date? {
+        wallets.compactMap { wallet in
+            let expiries = wallet.grants.compactMap { grant in
+                grant.state(at: now) == .available ? grant.expiresAt : nil
+            }
+            return (expiries + [wallet.reportedNextExpiry].compactMap { $0 }).filter { $0 > now }.min()
+        }.min()
+    }
+}
+
+public struct APICreditWallet: Codable, Hashable, Sendable {
+    /// Uppercase ISO 4217 currency code, or the provider's own "credits" unit.
+    public let unit: String
+    public let observedAt: Date
+    public let total: Decimal?
+    public let toppedUp: Decimal?
+    public let granted: Decimal?
+    public let grants: [APICreditGrant]
+    public let reportedNextExpiry: Date?
+    public let spend: APICreditSpend?
+
+    public init(
+        unit: String, observedAt: Date, total: Decimal? = nil, toppedUp: Decimal? = nil,
+        granted: Decimal? = nil, grants: [APICreditGrant] = [], reportedNextExpiry: Date? = nil,
+        spend: APICreditSpend? = nil
+    ) {
+        self.unit = unit
+        self.observedAt = observedAt
+        self.total = total
+        self.toppedUp = toppedUp
+        self.granted = granted
+        self.grants = grants
+        self.reportedNextExpiry = reportedNextExpiry
+        self.spend = spend
+    }
+
+    public var hasAmounts: Bool {
+        total != nil || toppedUp != nil || granted != nil || !grants.isEmpty || spend != nil
+    }
+
+    /// Future wire writers also apply their own bounds.
+    public static func exactMicros(_ amount: Decimal) -> Int64? {
+        var amount = amount
+        var scaled = Decimal()
+        guard NSDecimalMultiplyByPowerOf10(&scaled, &amount, 6, .plain) == .noError,
+              scaled >= Decimal(Int64.min), scaled <= Decimal(Int64.max) else { return nil }
+        let integer = NSDecimalNumber(decimal: scaled).int64Value
+        return Decimal(integer) == scaled ? integer : nil
+    }
+}
+
+public struct APICreditGrant: Codable, Hashable, Identifiable, Sendable {
+    public enum Kind: String, Codable, Hashable, Sendable {
+        case subscriptionGrant = "subscription_grant"
+        case promotional, purchased, monthly, other
+    }
+
+    public enum State: String, Codable, Hashable, Sendable {
+        case available, pending, expired
+        case usedUp = "used_up"
+    }
+
+    /// A local digest of a provider-scoped stable ID. The raw ID is discarded.
+    public let id: String
+    public let kind: Kind
+    public let state: State
+    public let name: String?
+    public let remaining: Decimal
+    public let limit: Decimal?
+    public let issuedAt: Date?
+    public let startsAt: Date?
+    public let expiresAt: Date?
+    public let scope: String?
+
+    public init(
+        provider: ToolType, providerID: String, kind: Kind, state: State,
+        name: String? = nil, remaining: Decimal, limit: Decimal? = nil,
+        issuedAt: Date? = nil, startsAt: Date? = nil, expiresAt: Date? = nil, scope: String? = nil
+    ) {
+        self.id = SHA256.hash(data: Data((provider.rawValue + ":" + providerID).utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        self.kind = kind
+        self.state = state
+        self.name = VisibleSecretRedactor.dropIfSensitive(name)
+        self.remaining = remaining
+        self.limit = limit
+        self.issuedAt = issuedAt
+        self.startsAt = startsAt
+        self.expiresAt = expiresAt
+        self.scope = VisibleSecretRedactor.dropIfSensitive(scope)
+    }
+
+    public func state(at now: Date) -> State {
+        if state == .expired || expiresAt.map({ $0 <= now }) == true { return .expired }
+        if state == .usedUp { return .usedUp }
+        if let startsAt, startsAt > now { return .pending }
+        if state == .pending, startsAt == nil { return .pending }
+        return remaining > 0 ? .available : .usedUp
+    }
+}
+
+/// Spend for the current month, which can be read separately from the wallet.
+public struct APICreditSpend: Codable, Hashable, Sendable {
+    public let used: Decimal
+    public let limit: Decimal?
+    public let observedAt: Date
+
+    public init(used: Decimal, limit: Decimal? = nil, observedAt: Date) {
+        self.used = used
+        self.limit = limit
+        self.observedAt = observedAt
+    }
+}
