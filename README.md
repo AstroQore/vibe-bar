@@ -335,6 +335,13 @@ coding-agent community:
   workflows. Vibe Bar does not embed, launch, or require CLIProxyAPI.
 - [ccusage](https://github.com/ccusage/ccusage) informed local session-cost
   parsing and pricing semantics.
+- [LiteLLM](https://github.com/BerriAI/litellm),
+  [models.dev](https://github.com/anomalyco/models.dev), and
+  [Portkey Models](https://github.com/Portkey-AI/models) maintain the public
+  model-pricing catalogs Vibe Bar refreshes and merges for cost attribution.
+  [AstroQore VibeBar Model Pricing](https://github.com/AstroQore/vibebar-model-pricing)
+  carries the small Vibe Bar-specific supplement layer, plus the few
+  corrections that outrank a wrong public price.
 
 Vibe Bar also directly uses
 [SweetCookieKit](https://github.com/steipete/SweetCookieKit) for local browser
