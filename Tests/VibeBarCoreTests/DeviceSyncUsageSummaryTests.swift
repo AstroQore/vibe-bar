@@ -52,7 +52,7 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         try XCTUnwrap(DeviceSyncUsageSummaryVectorTests.fixture()["payloads"]?[name])
     }
 
-    private func roster(_ names: Set<String>, includeReader: Bool = false) throws -> (SyncRosterPin, SyncIdentity, SyncIdentity?) {
+    private func roster(_ names: Set<String>, includeReader: Bool = false, readerKind: SyncDeviceKind = .source) throws -> (SyncRosterPin, SyncIdentity, SyncIdentity?) {
         var identity = SyncIdentity()
         let recovery = try SyncRecoveryKey(seed: SyncCrypto.random(32))
         let rings = try DeviceSyncEngine.rotatedRings(names: names, old: nil, identity: &identity)
@@ -77,7 +77,7 @@ final class DeviceSyncUsageSummaryTests: XCTestCase, @unchecked Sendable {
         var viewer = SyncIdentity()
         viewer.keys = identity.keys
         let next = try SyncRoster.signed(unsigned.setting("version", .int(2)).setting("previous", .string(genesis.hash))
-            .setting("devices", .array([first, entry(reader, kind: .source, identity: viewer)])), by: identity.signing)
+            .setting("devices", .array([first, entry(reader, kind: readerKind, identity: viewer)])), by: identity.signing)
         _ = try pin.observe(next.wire)
         return (pin, identity, viewer)
     }
@@ -1306,4 +1306,46 @@ private func submitLegacyWireFixture(_ engine: DeviceSyncEngine, changes: [SyncM
     let pending = try await engine.makeCommit("usage", work: work, authorizeUsageAuthority: .loopbackFixture)
     try await engine.store.save(pending)
     try await engine.send(pending)
+}
+
+extension DeviceSyncUsageSummaryTests {
+    func testRevokedFinalSummaryHeadLatchesPreviouslyVisibleWithdrawal() async throws {
+        let names: Set<String> = ["device", summary]
+        let (active, identity, other) = try roster(names, includeReader: true, readerKind: .full)
+        let publisher = try XCTUnwrap(other)
+        let store = SyncStore(directory: try root())
+        try await store.setMetadata("configuration", .object(["workspace": .string(workspace), "device": .string(owner)]))
+        let rootPayload = UPF.revisionJSON(owner: owner)
+        let root = try XCTUnwrap(UsageSummaryInput.subjectRevision(rootPayload, owner: owner))
+        let withdrawal: SyncJSON = .object(["schema": .int(1), "kind": .string("usage_summary_consent"),
+            "id": .string("withdraw/\(root.subject)/\(root.digest)"), "subject": .string(root.subject),
+            "root": .string(root.digest), "grant": .string(root.digest), "action": .string("withdraw")])
+        let earlier = try parts(summary, number: 1, payloads: [withdrawal], pin: active,
+                                identity: publisher, publishingOwner: reader)
+        let final = try parts(summary, number: 2, payloads: [], previous: earlier.0, retained: earlier.1,
+                              pin: active, identity: publisher, publishingOwner: reader)
+        try await apply(earlier, store: store, pin: active, sequence: 1, as: owner) { try identity.decrypt($0) }
+
+        let previous = try XCTUnwrap(active.latest)
+        let removed = try XCTUnwrap(previous.devices[reader]).wire.setting("status", .string("revoked"))
+            .setting("last", SyncCheckpoint.encode([summary: final.0.checkpoint]))
+        var rotatedIdentity = identity
+        let rings = try DeviceSyncEngine.rotatedRings(names: names, old: previous, identity: &rotatedIdentity)
+        let next = try SyncRoster.signed(DeviceSyncEngine.successor(previous, signer: owner)
+            .setting("collections", .array(rings))
+            .setting("devices", .array([try XCTUnwrap(previous.devices[owner]).wire, removed])), by: identity.signing)
+        var revoked = active
+        _ = try revoked.observe(next.wire)
+        let rootBatch = try parts(summary, number: 1, payloads: [rootPayload], pin: active, identity: identity)
+        try await apply(rootBatch, store: store, pin: revoked, sequence: 2, as: owner) { try identity.decrypt($0) }
+        let waiting = try await store.closedUsageGrants(workspace: workspace)
+        XCTAssertFalse(waiting.contains(root.digest))
+
+        try await apply(final, store: store, pin: revoked, sequence: 3, as: owner) { try identity.decrypt($0) }
+        let visible = try await store.head(final.0.scope, phase: .visible)
+        XCTAssertEqual(visible?.checkpoint, final.0.checkpoint)
+        await store.close()
+        let latched = try await store.closedUsageGrants(workspace: workspace)
+        XCTAssertTrue(latched.contains(root.digest))
+    }
 }
