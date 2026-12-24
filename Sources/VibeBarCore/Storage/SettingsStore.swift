@@ -199,7 +199,7 @@ public final class SettingsStore: ObservableObject {
             // What was loaded is this process's starting position. A migration
             // that follows is a real change and writes only what it changed.
             Self.setLastMine(encoding: decoded)
-            if migrated != decoded {
+            if migrated != decoded || Self.chatRetirementPatch(in: existing ?? [:]) != nil {
                 persist()
             }
         } else if
@@ -308,6 +308,7 @@ public final class SettingsStore: ObservableObject {
             // whether that choice is still sitting unsaved in memory or was
             // written out and has since been taken over.
             let unsaved = SettingsDocument.changedKeys(from: Self.lastMine, to: mine)
+                .subtracting([Self.chatRetirementKey])
             let conflicts = theirChanges
                 .intersection(Self.editedKeys.union(unsaved))
                 .filter { !SettingsDocument.equal(mine[$0], theirs[$0]) }
@@ -401,6 +402,20 @@ public final class SettingsStore: ObservableObject {
         }
     }
 
+    private nonisolated static let chatRetirementKey = "chatGPTChat"
+
+    /// Patch only the retired switches and their defaults version, preserving
+    /// any keys a second settings writer owns inside the same object.
+    private nonisolated static func chatRetirementPatch(in document: SettingsDocument.Object) -> SettingsDocument.Object? {
+        let value = document[chatRetirementKey]
+        guard let existing = (value ?? SettingsDocument.Object()) as? SettingsDocument.Object else { return nil }
+        var retired = existing
+        retired["enabled"] = false
+        retired["trackProModels"] = false
+        retired["defaultsVersion"] = max(existing["defaultsVersion"] as? Int ?? 0, ChatGPTChatSettings.currentDefaultsVersion)
+        return SettingsDocument.equal(retired, existing) ? nil : retired
+    }
+
     /// `sequence == nil` (load-time migration writes) always applies.
     ///
     /// Writes what this process changed, not everything it holds. A whole-file
@@ -434,7 +449,7 @@ public final class SettingsStore: ObservableObject {
             // save writes them over whatever the other client had put there.
             let changed = SettingsDocument.changedKeys(
                 from: lastMine, to: mine, owned: ownedKeys(writing: mine)
-            )
+            ).subtracting([chatRetirementKey])
             // The other writer got there first, and this write is about to put
             // its own keys on top and record the result as the file we have
             // seen. Without saying so, the watcher that follows compares the
@@ -455,6 +470,9 @@ public final class SettingsStore: ObservableObject {
             var merged = theirs
             for key in changed {
                 if let value = mine[key] { merged[key] = value } else { merged.removeValue(forKey: key) }
+            }
+            if let retired = chatRetirementPatch(in: theirs) {
+                merged[chatRetirementKey] = retired
             }
 
             // Whether this build can read back what it is about to write. It

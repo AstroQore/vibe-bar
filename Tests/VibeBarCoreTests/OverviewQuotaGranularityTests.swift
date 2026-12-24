@@ -66,6 +66,22 @@ final class OverviewQuotaGranularityTests: XCTestCase {
         XCTAssertEqual(ToolType.chatGPTQuotaSources(includeChat: false), [.codex])
     }
 
+    func testRetirementPreservesAgenticCardsAtEveryGranularity() {
+        let buckets = [bucket("weekly"), bucket("spark_weekly", group: "Spark")]
+        let active = ToolType.codex.coreProviderMembers.filter { !RetiredQuotaProviders.contains($0) }
+        for granularity in OverviewQuotaGranularity.allCases {
+            let actual = active.flatMap {
+                OverviewQuotaPartition.partitions(tool: $0, buckets: buckets, granularity: granularity)
+            }
+            let codex = OverviewQuotaPartition.partitions(tool: .codex, buckets: buckets, granularity: granularity)
+            XCTAssertEqual(actual, codex)
+            XCTAssertEqual(actual.flatMap(\.bucketIDs), ["weekly", "spark_weekly"])
+            if granularity == .subProvider {
+                XCTAssertEqual(actual.map(\.id), [OverviewQuotaPartition.combinedChatGPTModuleID.rawValue])
+            }
+        }
+    }
+
     // Literal IDs match persisted v1.9.1 data; deriving them from the new
     // partition builder would let the migration tests miss an ID change.
     private let oldChat = PageLayoutModuleID("overview-quota:chatgptChat:subprovider:Q2hhdEdQVCBDaGF0AA==")

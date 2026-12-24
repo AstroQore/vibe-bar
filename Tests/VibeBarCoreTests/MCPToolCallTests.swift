@@ -67,6 +67,39 @@ final class MCPToolCallTests: XCTestCase {
         XCTAssertEqual(accounts.first?["tool"]?.stringValue, "codex")
     }
 
+    func testRetiredChatIsAbsentFromQuotaAndStatusTools() async throws {
+        source.includeLegacyChat = true
+        let quota = try await call("quota.get")
+        XCTAssertEqual(quota["accounts"]?.arrayValue?.compactMap { $0["tool"]?.stringValue }, ["claude", "codex"])
+        let legacyArgument = MCPJSON.object(["tools": .array([.string("chatgptChat")])])
+        let selected = try await call("quota.get", legacyArgument)
+        XCTAssertEqual(selected["accounts"]?.arrayValue, [])
+        let status = try await call("status.get", legacyArgument)
+        XCTAssertEqual(status["companies"]?.arrayValue, [])
+
+        let old = AccountQuota(accountId: "legacy", tool: .chatgptChat, buckets: [],
+                               chatGPTChat: .init(transport: "fixture"))
+        let dto = MCPQuotaAccountDTO(quota: old, lastUpdated: nil, lastAttempted: nil, inFlight: false, error: nil)
+        let decoded = try JSONDecoder().decode(MCPQuotaAccountDTO.self, from: JSONEncoder().encode(dto))
+        XCTAssertNotNil(decoded.chatAllowance)
+    }
+
+    func testRetiredQuotaRefreshDoesNotCallSourceOrReserveForceWindow() async throws {
+        for force in [false, true] {
+            let result = try await call("quota.refresh", .object([
+                "tools": .array([.string("chatgptChat")]), "force": .bool(force)
+            ]))
+            XCTAssertEqual(result["triggered"]?.boolValue, false)
+        }
+        XCTAssertTrue(source.refreshCalls.isEmpty)
+        let live = try await call("quota.refresh", .object([
+            "tools": .array([.string("chatgptChat"), .string("codex")]), "force": .bool(true)
+        ]))
+        XCTAssertEqual(live["triggered"]?.boolValue, true)
+        XCTAssertEqual(source.refreshCalls.count, 1)
+        XCTAssertEqual(source.refreshCalls.first?.tools, [.codex])
+    }
+
     func testQuotaRefreshDefaultsToStaleOnly() async throws {
         let result = try await call("quota.refresh")
         XCTAssertEqual(result["mode"]?.stringValue, "stale-only")
@@ -136,8 +169,9 @@ final class MCPToolCallTests: XCTestCase {
     /// An explicitly empty list is a no-op rather than "everything", the same
     /// rule `optionalEnumList` applies everywhere else.
     func testStaleOnlyRefreshKeepsAnEmptyToolsListEmpty() async throws {
-        _ = try await call("quota.refresh", .object(["tools": .array([])]))
-        XCTAssertEqual(source.refreshCalls.first?.tools, [])
+        let result = try await call("quota.refresh", .object(["tools": .array([])]))
+        XCTAssertEqual(result["triggered"]?.boolValue, false)
+        XCTAssertTrue(source.refreshCalls.isEmpty)
     }
 
     // MARK: - usage

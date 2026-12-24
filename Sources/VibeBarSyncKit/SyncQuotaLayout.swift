@@ -243,6 +243,7 @@ public struct SyncQuotaLayout: Sendable, Equatable {
                             presentationDevice: String? = nil, sharedPools: [SyncQuotaSharedPool] = [], now: Date,
                             recentWindow: TimeInterval = defaultRecentWindow) -> SyncQuotaLayout {
         let presentation = presentation ?? SyncQuotaPresentation()
+        let foldedAccounts = foldedAccounts.filter { !RetiredQuotaProviders.contains($0.account.tool) }
         let byID = Dictionary(foldedAccounts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var survivor: [String: String] = [:]
         for row in foldedAccounts where row.readings.count > 1 {
