@@ -112,6 +112,7 @@ mkdir -p "$APP_DIR/Contents/Resources"
 mkdir -p "$APP_DIR/Contents/Frameworks"
 
 cp "$EXEC_PATH" "$APP_DIR/Contents/MacOS/VibeBar"
+cp "$BIN_DIR/VibeBarHook" "$APP_DIR/Contents/MacOS/VibeBarHook"
 # A signed macOS app may only contain its conventional Contents tree. Core's
 # pricing resolver explicitly discovers this SwiftPM bundle under Resources
 # before falling back to Bundle.module for source builds and tests.
@@ -314,6 +315,7 @@ else
 fi
 
 echo "==> signing Sparkle helper components"
+codesign "${SPARKLE_SIGN_ARGS[@]}" "$APP_DIR/Contents/MacOS/VibeBarHook"
 codesign "${SPARKLE_SIGN_ARGS[@]}" "$SPARKLE_VERSION_DIR/XPCServices/Installer.xpc"
 codesign \
     "${SPARKLE_SIGN_ARGS[@]}" \

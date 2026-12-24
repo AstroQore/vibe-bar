@@ -64,6 +64,8 @@ public struct UsageEventFileBatch: Sendable {
     /// Sources positively superseded since the last pass, e.g. a CLI
     /// usage file appearing after a hook was already scanned.
     var desktopQueue = false
+    var desktopLoops: [String: Int] = [:]
+    var desktopConsent: (home: String, epoch: UInt64)?
     var supersededSources: Set<String> = []
     /// The scanner's retention cutoff for this pass: events before it were
     /// left out on purpose, not because the source lost them. Source

@@ -15,6 +15,7 @@ let package = Package(
         .iOS(.v26)
     ],
     products: [
+        .executable(name: "VibeBarHook", targets: ["VibeBarHook"]),
         .executable(name: "VibeBar", targets: ["VibeBarApp"]),
         .library(name: "VibeBarCore", targets: ["VibeBarCore"]),
         .library(name: "VibeBarSyncKit", targets: ["VibeBarSyncKit"])
@@ -48,6 +49,10 @@ let package = Package(
         .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.9.4")
     ],
     targets: [
+        // Keep the one-second hook path independent of AppKit, Sparkle
+        // and the session parsers, including on first launch after an update.
+        .target(name: "VibeBarLocalKit", swiftSettings: [.swiftLanguageMode(.v5)]),
+        .executableTarget(name: "VibeBarHook", dependencies: ["VibeBarLocalKit"]),
         .executableTarget(
             name: "VibeBarApp",
             dependencies: [
@@ -83,6 +88,7 @@ let package = Package(
         .target(
             name: "VibeBarCore",
             dependencies: [
+                "VibeBarLocalKit",
                 "VibeBarSyncKit",
                 .product(name: "AgentSessionKit", package: "agent-session-kit"),
                 .product(name: "SweetCookieKit", package: "SweetCookieKit"),

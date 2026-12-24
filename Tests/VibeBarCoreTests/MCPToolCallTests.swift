@@ -720,7 +720,7 @@ final class MCPToolCallTests: XCTestCase {
         let result = try await call("status.get")
         let companies = try XCTUnwrap(result["companies"]?.arrayValue)
             .compactMap { $0["company"]?.stringValue }
-        XCTAssertEqual(companies, ["OpenAI", "Anthropic", "Google AI", "SpaceXSI", "Meta AI", "Cognition", "Mistral AI"])
+        XCTAssertEqual(companies, ["OpenAI", "Anthropic", "Google AI", "SpaceXAI", "Meta AI", "Cognition", "Mistral AI"])
     }
 
     func testCursorAccountEventsDiagnosticIsOptInThroughStatusGet() async throws {

@@ -922,12 +922,12 @@ final class ResetHistoryComparisonTests: XCTestCase {
 
     func testABucketTitleEqualToItsGroupIsNotRepeated() {
         let input = lane(
-            id: "grok_bot_weekly", company: "SpaceXSI", subProvider: "Grok Bot",
+            id: "grok_bot_weekly", company: "SpaceXAI", subProvider: "Grok Bot",
             group: "Weekly", bucketTitle: "Weekly",
             samples: [sample(bucketId: "grok_bot_weekly", endingDaysAgo: 7, used: 10)]
         )
         let lane = ResetHistoryComparison.build(inputs: [input], now: now).lanes[0]
-        XCTAssertEqual(lane.label, "SpaceXSI · Grok Bot · Weekly")
+        XCTAssertEqual(lane.label, "SpaceXAI · Grok Bot · Weekly")
         // …and the row says it once, on the second line.
         XCTAssertEqual(lane.subProvider, "Grok Bot")
         XCTAssertEqual(lane.bucketLine, "Weekly")

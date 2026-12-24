@@ -726,7 +726,7 @@ public enum ProviderCatalogDocument {
         OpenQuestion(
             title: "Company spellings.",
             status: .conflicting,
-            state: "The quota axis says SpaceXSI and Google AI; the price tables call themselves \"xAI Grok\" and \"Google Gemini\" in the bundled `pricing.json` but \"xAI\" and \"Google\" in the importers' defaults (so the catalogue records no table label); agent-session-kit's `Harness.swift` doc table names makers — xAI for Grok Build and Grok Bot, Anysphere for Cursor, Anomaly for OpenCode. The catalogue records no maker: a harness's `companyID` is the company Vibe Bar files it under for display (SpaceXSI for Cursor, OpenCode for OpenCode), which the code does state.",
+            state: "The quota axis says SpaceXAI and Google AI; the price tables call themselves \"xAI Grok\" and \"Google Gemini\" in the bundled `pricing.json` but \"xAI\" and \"Google\" in the importers' defaults (so the catalogue records no table label); agent-session-kit's `Harness.swift` doc table names makers — xAI for Grok Build and Grok Bot, Anysphere for Cursor, Anomaly for OpenCode. The catalogue records no maker: a harness's `companyID` is the company Vibe Bar files it under for display (SpaceXAI for Cursor, OpenCode for OpenCode), which the code does state.",
             candidates: [
                 "Use the quota-axis spelling everywhere and change the kit's doc table and the price-table labels.",
                 "Add a legal-entity field beside the display name.",
@@ -736,7 +736,7 @@ public enum ProviderCatalogDocument {
         OpenQuestion(
             title: "Cursor and Bugbot.",
             status: .conflicting,
-            state: "Cursor is its own SpaceXSI SubProvider and its own harness. The Bugbot share label is filed under Cursor and wears Cursor's mark (`SharedPoolSummary`, `GrokDashboardUsage`), while status.x.ai lists it under \"Grok Build: Review Agents\". The catalogue has no Bugbot entry.",
+            state: "Cursor is its own SpaceXAI SubProvider and its own harness. The Bugbot share label is filed under Cursor and wears Cursor's mark (`SharedPoolSummary`, `GrokDashboardUsage`), while status.x.ai lists it under \"Grok Build: Review Agents\". The catalogue has no Bugbot entry.",
             candidates: [
                 "Bugbot's parent SubProvider: Cursor, or Grok.",
                 "Bugbot's mark: Cursor's, Grok's, or a new one.",
@@ -755,7 +755,7 @@ public enum ProviderCatalogDocument {
         OpenQuestion(
             title: "What is the X Subscription?",
             status: .unknown,
-            state: "The catalogue records it as shared pool `x-subscription` — a name (`SyncQuotaSharedPool.xSubscriptionName`) and a mark — and nothing else; on unified billing it is the only quota row SpaceXSI shows. Which accounts form the pool stays the publishing Mac's runtime decision.",
+            state: "The catalogue records it as shared pool `x-subscription` — a name (`SyncQuotaSharedPool.xSubscriptionName`) and a mark — and nothing else; on unified billing it is the only quota row SpaceXAI shows. Which accounts form the pool stays the publishing Mac's runtime decision.",
             candidates: [
                 "(a) A product or SubProvider whose members are Grok, Cursor, Grok Bot and Bugbot.",
                 "(b) A plan or bundle that stays a pool definition outside the product levels (today).",
@@ -864,7 +864,7 @@ public enum ProviderCatalogDocument {
             candidates: ["Leave it out.", "Add it, marked for replacement."]
         ),
         OpenQuestion(
-            title: "The SpaceXSI mark's provenance.",
+            title: "The SpaceXAI mark's provenance.",
             status: .conflicting,
             state: "`ProviderIcon-spacexai.svg` says it carries the official mark's paths, while the brand-icon handover asks for an original drawing.",
             candidates: ["Keep the official paths and the note.", "Replace it with an original mark."]

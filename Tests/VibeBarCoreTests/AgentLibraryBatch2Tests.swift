@@ -141,6 +141,21 @@ final class AgentLibraryBatch2Tests: XCTestCase {
         XCTAssertEqual(value139, [])
     }
 
+    func testDuplicateHookRefusesWithdrawalAndKeepsReceipt() async throws {
+        try await addHook(Self.notify)
+        _ = try await service.applyHookPlan(service.planHookShare(id: "hook:notify", targets: [.claude]))
+        let path = ".claude/settings.json"
+        let entries = try eventList(path, "Stop")
+        let root = AgentLibraryValue.object(["hooks": .object(["Stop": .array(entries + entries)])])
+        try write(path, String(decoding: try JSONEncoder().encode(root), as: UTF8.self))
+        for _ in 0..<2 {
+            await expect(.projectionModified) {
+                _ = try await self.service.planHookWithdrawal(id: "hook:notify", target: .claude)
+            }
+            XCTAssertEqual(try eventList(path, "Stop").count, 2)
+        }
+    }
+
     func testAPlanIsRefusedWhenAnythingChangedAfterConfirmation() async throws {
         try await addHook(Self.notify)
         let plan = try await service.planHookShare(id: "hook:notify", targets: [.claude])

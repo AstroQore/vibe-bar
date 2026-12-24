@@ -223,6 +223,7 @@ struct AgentHookReceipt: Codable {
     let name: String
     let event: String
     let fingerprint: String
+    var desktopRevision: String? = nil
     var desktopPath: String? = nil
     static func key(_ target: AgentLibraryTarget, _ name: String) -> String { "hook|" + target.rawValue + "|" + name }
 }
@@ -416,6 +417,7 @@ extension AgentLibraryService {
                                     path: files.home.appendingPathComponent(format.relativePath).path,
                                     revision: (try? files.snapshot(format.relativePath).revision) ?? "unavailable")
         }
+        guard document.matches(receipt).count <= 1 else { throw AgentLibraryError.projectionModified }
         guard let index = document.ownedIndex(receipt),
               let written = document.list(receipt.event)?[index].object else {
             // Removed or changed by the user: theirs now. Withdrawal forgets the receipt only.
@@ -505,8 +507,11 @@ extension AgentLibraryService {
                 result.changed.append(item.target); result.backups.append(backup)
                 if item.action != .remove && item.action != .reuseRemovingOwn {
                     receipts = try hookReceipts()
+                    let installed = try hookFile(format)
+                    guard installed.snapshot.data == data else { throw AgentLibraryError.projectionModified }
                     receipts[key] = .init(target: item.target, name: definition.name, event: item.nativeEvent,
                                           fingerprint: Self.definitionFingerprint(format.entry(definition)),
+                                          desktopRevision: definition.name == Self.desktopName ? installed.desktopRevision : nil,
                                           desktopPath: definition.name == Self.desktopName ? desktopExecutable : nil)
                     try saveHookReceipts(receipts)
                 }
@@ -556,14 +561,27 @@ extension AgentLibraryService {
         func index(event: String, fingerprint: String) -> Int? {
             list(event)?.firstIndex { $0.object.map(AgentLibraryService.definitionFingerprint) == fingerprint }
         }
-        func ownedIndex(_ receipt: AgentHookReceipt) -> Int? {
-            guard let entries = list(receipt.event) else { return nil }
-            // Cursor persists no immutable entry id. Two byte-identical
-            // copies cannot be distinguished by position after a user edit.
-            let matches = entries.indices.filter {
+        // Cursor has no immutable entry id. Automatic withdrawal requires
+        // the entire installed file generation, even after a byte-for-byte copy.
+        var desktopRevision: String? {
+            var info = stat()
+            guard lstat(snapshot.logical.path, &info) == 0 else { return nil }
+            return "\(snapshot.revision)-\(info.st_ino)-\(info.st_mtimespec.tv_sec)-\(info.st_mtimespec.tv_nsec)"
+        }
+
+        func matches(_ receipt: AgentHookReceipt) -> [Int] {
+            guard let entries = list(receipt.event) else { return [] }
+            return entries.indices.filter {
                 entries[$0].object.map(AgentLibraryService.definitionFingerprint) == receipt.fingerprint
             }
-            return matches.count == 1 ? matches.first : nil
+        }
+
+        func ownedIndex(_ receipt: AgentHookReceipt) -> Int? {
+            if receipt.name == AgentLibraryService.desktopName {
+                guard let revision = receipt.desktopRevision, revision == desktopRevision else { return nil }
+            }
+            let indices = matches(receipt)
+            return indices.count == 1 ? indices.first : nil
         }
         mutating func update(_ event: String, _ change: (inout [AgentLibraryValue]) -> Void) {
             var hooks = root["hooks"]?.object ?? [:]
@@ -724,14 +742,13 @@ extension AgentLibraryService {
         let key = AgentHookReceipt.key(.cursor, Self.desktopName)
         guard let receipt = try hookReceipts()[key] else { return enabled ? .invalid : .absent }
         let document = try hookFile(.cursor)
-        if let list = document.list(receipt.event),
-           list.contains(where: { $0.object.map(Self.definitionFingerprint) == receipt.fingerprint }),
-           document.ownedIndex(receipt) == nil { return .invalid }
+        if document.matches(receipt).count > 1 { return .invalid }
         if !enabled {
             let plan = try planHookWithdrawal(id: Self.desktopID, target: .cursor)
-            // Preserve the receipt on a transient read failure.
-            if plan.items.first?.action == .release { _ = try hookFile(.cursor) }
-            return try applyHookPlan(plan).problems.isEmpty ? .absent : .invalid
+            let released = plan.items.first?.action == .release
+            if released { _ = try hookFile(.cursor) }
+            let result = try applyHookPlan(plan)
+            return !released && result.problems.isEmpty ? .absent : .invalid
         }
         let plan = try desktopPlan()
         switch plan.items.first?.action {

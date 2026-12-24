@@ -39,7 +39,7 @@ public enum ProviderCatalog {
              borrowedMarkReason: "ProviderIcon-codex is ChatGPT's mark, which is how OpenAI signs everything Vibe Bar tracks."),
         dedicated(.anthropic, "Anthropic", representative: .claude, mark: .anthropic),
         dedicated(.googleAI, "Google AI", representative: .gemini, mark: .googleAI),
-        dedicated(.spaceXAI, "SpaceXSI", representative: .grok, mark: .spaceXAI),
+        dedicated(.spaceXAI, "SpaceXAI", representative: .grok, mark: .spaceXAI),
         dedicated(.metaAI, "Meta AI", representative: .muse, mark: .metaAI),
         dedicated(.cognition, "Cognition", representative: .devin, mark: .cognition),
         dedicated(.mistralAI, "Mistral AI", representative: .mistralVibe, mark: .mistralAI),

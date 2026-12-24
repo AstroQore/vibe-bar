@@ -280,6 +280,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                 // on-disk scan cache; only those take the full reset path.
                 let reset = """
                     DROP TABLE IF EXISTS grok_desktop_receipts;
+                    DROP TABLE IF EXISTS grok_cli_turns;
                     DROP TABLE IF EXISTS usage_events;
                     DROP TABLE IF EXISTS usage_daily_rollups;
                     DROP TABLE IF EXISTS ingested_files;
@@ -295,8 +296,12 @@ public actor UsageEventLedger: CostUsageEventSink {
             }
         }
         let schema = """
+            CREATE TABLE IF NOT EXISTS grok_cli_turns (
+                source TEXT PRIMARY KEY, owner TEXT NOT NULL, day TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS grok_cli_owner ON grok_cli_turns(owner);
             CREATE TABLE IF NOT EXISTS grok_desktop_receipts (
-                source TEXT PRIMARY KEY, ts INTEGER NOT NULL, day TEXT NOT NULL, replaced INTEGER DEFAULT 0
+                source TEXT PRIMARY KEY, ts INTEGER NOT NULL, day TEXT NOT NULL, replaced INTEGER DEFAULT 0, loop INTEGER DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS usage_events (
                 id INTEGER PRIMARY KEY,
@@ -1337,38 +1342,39 @@ public actor UsageEventLedger: CostUsageEventSink {
     // The queue is disposable only after this actor has committed it. Keep
     // first-seen dates through folding and remember positive CLI replacements.
     func reconcileGrokDesktop(
-        _ rows: [PricedUsageEvent], cli: Set<String>, log: URL, now: Date, cutoff: Date?, version: Int
+        _ rows: [PricedUsageEvent], home: String, epoch: UInt64, now: Date, cutoff: Date?, version: Int,
+        summarize: Bool = true, loops: [String: Int] = [:]
     ) throws -> (CostUsageScanner.CostAggregator, Set<Date>)? {
         guard !passIngestFailures.contains(.grok), !Task.isCancelled else { throw UsageLedgerError.statement }
-        let receipts = try prepare("SELECT source, day, replaced FROM grok_desktop_receipts")
-        defer { sqlite3_finalize(receipts) }
-        var days = Set<Date>()
-        var replaced = Set<String>()
-        var remove = Set<String>()
-        while true {
-            let step = sqlite3_step(receipts)
-            if step == SQLITE_DONE { break }
-            guard step == SQLITE_ROW, let source = columnText(receipts, 0),
-                  let label = columnText(receipts, 1), let date = dayFormatter.date(from: label)
-            else { throw UsageLedgerError.statement }
-            days.insert(date)
-            if sqlite3_column_int(receipts, 2) != 0 { replaced.insert(source) }
-            else if cli.contains(source) { remove.insert(source) }
-        }
-        let incoming = rows.filter { row in
-            guard let key = row.event.sourceKey, !replaced.contains(key) else { return false }
-            if cli.contains(key) { remove.insert(key) }
-            return true
+        // Only committed winners qualify, including a session currently
+        // unreadable or already folded. Parsed candidates are not evidence.
+        var remove = try dayColumn("""
+            SELECT r.source FROM grok_desktop_receipts r
+            JOIN grok_cli_turns c ON c.source=r.source WHERE r.replaced=0
+            """, [])
+        var incoming: [PricedUsageEvent] = []
+        for row in rows {
+            guard let key = row.event.sourceKey else { continue }
+            if try scalarText("SELECT source FROM grok_desktop_receipts WHERE source=? AND (replaced=1 OR loop>?)",
+                              [.text(key), .integer(Int64(loops[key] ?? 0))]) != nil { continue }
+            if try scalarText("SELECT source FROM grok_cli_turns WHERE source=?", [.text(key)]) != nil {
+                remove.insert(key)
+            }
+            incoming.append(row)
         }
         if !incoming.isEmpty || !remove.isEmpty {
+            let log = VibeBarLocalStore.baseDirectory(homeDirectory: home).appendingPathComponent(GrokDesktopHook.file)
             var batch = UsageEventFileBatch(tool: .grok, filePath: log.path, mtime: now, size: 0,
                 events: incoming, retainedSince: cutoff, usageParserVersion: version)
             batch.supersededSources = remove
             batch.desktopQueue = true
+            batch.desktopConsent = (home, epoch)
+            batch.desktopLoops = loops
             try ingest(batch)
-            let committedDays = try dayColumn("SELECT DISTINCT day FROM grok_desktop_receipts", [])
-            days = Set(committedDays.compactMap(dayFormatter.date(from:)))
         }
+        guard summarize else { return nil }
+        let labels = try dayColumn("SELECT DISTINCT day FROM grok_desktop_receipts", [])
+        let days = Set(labels.compactMap(dayFormatter.date(from:)))
         guard !days.isEmpty else { return nil }
         var totals = CostUsageScanner.CostAggregator(tool: .grok, now: now)
         let query = try prepare("""
@@ -1430,8 +1436,16 @@ public actor UsageEventLedger: CostUsageEventSink {
         // old CLI rows on top of those totals when a session changes.
         let legacyFloor = batch.tool == .grok && !batch.desktopQueue && tracksFoldedShare && floor != nil
             ? try scalarText("SELECT value FROM ledger_meta WHERE key = 'grok_share_floor'", []) ?? floor : nil
+        let unifiedCLI = !metadataOnly && batch.tool == .grok && batch.filePath.hasSuffix("/usage.json")
+        func acceptCLI(_ event: CostUsageScanCache.ParsedEvent, day: String) throws {
+            guard unifiedCLI, event.requestStatus != .failed,
+                  let session = event.sessionId, let id = event.messageId else { return }
+            try run("INSERT OR REPLACE INTO grok_cli_turns(source, owner, day) VALUES(?,?,?)",
+                    [.text(GrokDesktopTurn.source(session, id)), .text(batchSource), .text(day)])
+        }
         try execute("BEGIN IMMEDIATE")
         do {
+            if unifiedCLI { try run("DELETE FROM grok_cli_turns WHERE owner=?", [.text(batchSource)]) }
             let statement = metadataOnly ? nil : try prepare(Self.insertEventSQL)
             defer { sqlite3_finalize(statement) }
             let metadataUpdate = parserVersion > 1 ? try prepare(Self.updateUsageMetadataSQL) : nil
@@ -1453,8 +1467,11 @@ public actor UsageEventLedger: CostUsageEventSink {
                 let event = priced.event
                 var date = event.date
                 if batch.desktopQueue, let key = event.sourceKey {
-                    try run("INSERT OR IGNORE INTO grok_desktop_receipts(source, ts, day) VALUES(?, ?, ?)",
-                            [.text(key), .integer(Int64(date.timeIntervalSince1970)), .text(dayString(for: date))])
+                    try run("""
+                        INSERT INTO grok_desktop_receipts(source, ts, day, loop) VALUES(?, ?, ?, ?)
+                        ON CONFLICT(source) DO UPDATE SET loop=max(loop, excluded.loop)
+                        """, [.text(key), .integer(Int64(date.timeIntervalSince1970)), .text(dayString(for: date)),
+                              .integer(Int64(batch.desktopLoops[key] ?? 0))])
                     if batch.supersededSources.contains(key) { continue }
                     let first = try prepare("SELECT ts FROM grok_desktop_receipts WHERE source = ?")
                     defer { sqlite3_finalize(first) }
@@ -1483,6 +1500,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                             source: sourceKey, day: day,
                             harness: harness?.rawValue ?? "", model: event.model
                         )
+                        if tracksFoldedShare { try acceptCLI(event, day: day) }
                         staged[key, default: StagedRollup()].add(
                             freshInput: freshInput, output: output, cacheRead: cacheRead,
                             cacheCreation: cacheCreation, costMicros: priced.costMicros
@@ -1551,6 +1569,15 @@ public actor UsageEventLedger: CostUsageEventSink {
                     guard sqlite3_step(statement) == SQLITE_DONE else {
                         throw UsageLedgerError.statement
                     }
+                    if unifiedCLI {
+                        // An unchanged row may win without an UPDATE. Verify
+                        // the exact persisted owner before renewing its proof.
+                        let winner = try scalarText("""
+                            SELECT source_key FROM usage_events
+                            WHERE dedupe_key=? AND tool=? AND \(Self.succeededOrUnknownSQL)
+                            """, [.text(key), .text(batch.tool.rawValue)])
+                        if winner == batchSource { try acceptCLI(event, day: day) }
+                    }
                 }
                 // A fingerprint match or a losing upsert may enrich only
                 // the existing winner from the same source. Keep all local
@@ -1605,7 +1632,13 @@ public actor UsageEventLedger: CostUsageEventSink {
                     .real(batch.mtime.timeIntervalSince1970), .integer(batch.size), .integer(Int64(parserVersion))
                 ]
             )
-            try execute("COMMIT")
+            if let consent = batch.desktopConsent {
+                try GrokDesktopHook.commit(home: consent.home, epoch: consent.epoch, requireEnabled: !batch.events.isEmpty) {
+                    try execute("COMMIT")
+                }
+            } else {
+                try execute("COMMIT")
+            }
             if !metadataOnly { contentRevisionValue &+= 1 }
         } catch {
             try? execute("ROLLBACK")
@@ -2830,6 +2863,7 @@ public actor UsageEventLedger: CostUsageEventSink {
                 [.text(rollupCutoffDay)]
             )
             if let retentionDay {
+                try run("DELETE FROM grok_cli_turns WHERE day < ?", [.text(retentionDay)])
                 try run("DELETE FROM grok_desktop_receipts WHERE day < ?", [.text(retentionDay)])
                 try run("DELETE FROM antigravity_legacy_files WHERE last_day < ?", [.text(retentionDay)])
                 // Every table that holds a day's usage — the per-source
@@ -2920,6 +2954,7 @@ public actor UsageEventLedger: CostUsageEventSink {
             try execute("DELETE FROM usage_daily_rollups")
             try execute("DELETE FROM ingested_files")
             try execute("DELETE FROM grok_desktop_receipts")
+            try execute("DELETE FROM grok_cli_turns")
             try execute("DELETE FROM antigravity_folded")
             try execute("DELETE FROM antigravity_replay")
             try execute("DELETE FROM antigravity_legacy_files")

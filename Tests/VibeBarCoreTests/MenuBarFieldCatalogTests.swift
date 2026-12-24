@@ -110,7 +110,7 @@ final class MenuBarFieldCatalogTests: XCTestCase {
     /// rides Cursor's adapter but must not sit inside Cursor's section.
     func testSubProviderGroupsFollowTheQuotaHierarchy() {
         let groups = allSelectedGroups()
-        XCTAssertEqual(groups.map(\.company), ["OpenAI", "Anthropic", "Google AI", "SpaceXSI", "Meta AI", "Cognition", "Mistral AI"])
+        XCTAssertEqual(groups.map(\.company), ["OpenAI", "Anthropic", "Google AI", "SpaceXAI", "Meta AI", "Cognition", "Mistral AI"])
         XCTAssertEqual(
             groups.map { $0.subProviders.map(\.name) },
             [
@@ -172,7 +172,7 @@ final class MenuBarFieldCatalogTests: XCTestCase {
             for: ToolType.dedicatedCardProviders,
             selectedFieldIds: selected
         )
-        XCTAssertEqual(groups.map(\.company), ["OpenAI", "Anthropic", "Google AI", "SpaceXSI"])
+        XCTAssertEqual(groups.map(\.company), ["OpenAI", "Anthropic", "Google AI", "SpaceXAI"])
         XCTAssertEqual(
             groups.map { $0.subProviders.map(\.name) },
             [["ChatGPT Agentic"], ["Claude"], ["AntiGravity"], ["Grok Bot"]]
@@ -193,7 +193,7 @@ final class MenuBarFieldCatalogTests: XCTestCase {
             for: ToolType.dedicatedCardProviders,
             selectedFieldIds: ["cursor.models"]
         )
-        XCTAssertEqual(onlyCursor.map(\.company), ["SpaceXSI"])
+        XCTAssertEqual(onlyCursor.map(\.company), ["SpaceXAI"])
         XCTAssertEqual(onlyCursor.first?.accentTool, .cursor)
         XCTAssertEqual(onlyCursor.flatMap { $0.subProviders.map(\.name) }, ["Cursor"])
     }

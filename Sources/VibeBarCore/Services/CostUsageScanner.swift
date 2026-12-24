@@ -1776,6 +1776,7 @@ public enum CostUsageScanner {
         var coverage = ScanCoverageRecorder(now: now, trackedDays: nil)
         // A turn copied into a second session (a fork whose summary lost its
         // `created_at`, a restored session) still counts once.
+        let epoch = GrokDesktopHook.epoch(homeDirectory)
         var cliTurns = Set<String>()
         var countedTurns: Set<String> = []
 
@@ -1854,47 +1855,48 @@ public enum CostUsageScanner {
                     return "\(id.utf8.count):\(id)\(row.event.model.utf8.count):\(row.event.model)"
                 }.joined()
                 let digest = PrivacyPreservingHash.fileComponent(
-                    prefix: "grok-batch-v1", rawValue: "\(size)|\(signature)")
+                    prefix: hostUsage ? "grok-host-batch-v2" : "grok-batch-v1", rawValue: "\(size)|\(signature)")
                 let value = Int64(bitPattern: UInt64(digest.suffix(16), radix: 16) ?? 0)
                 let ownedSize = value == UsageEventFileBatch.staleFallbackSize ? -2 : value
                 await emit(eventSink, tool: .grok, file: file, mtime: mtime, size: ownedSize, events: priced,
                            sourceKey: sourceKey, retainedSince: cutoff, usageParserVersion: usageParserVersion)
             }
         }
-        let segments = GrokDesktopHook.pending(home: homeDirectory)
-        let daemon = URL(fileURLWithPath: homeDirectory).appendingPathComponent(".grok/agent-host-daemon/sessions")
-        var rows: [PricedUsageEvent] = []
-        for record in GrokDesktopHook.records(segments) where isRetained(record.date, cutoff: cutoff) {
-            let session = daemon.appendingPathComponent(record.turn.conversation_id)
-            guard (try? session.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]))
-                .map({ $0.isDirectory == true && $0.isSymbolicLink != true }) == true else { continue }
-            let event = record.turn.event(at: record.date)
-            rows.append(.init(event: event, costUSD: costUSDIfPriceable(tool: .grok, event: event, pricing: pricing)))
-        }
         var desktopDays = Set<Date>()
-        if let ledger = eventSink as? UsageEventLedger {
-            do {
-                let log = VibeBarLocalStore.baseDirectory(homeDirectory: homeDirectory)
-                    .appendingPathComponent(GrokDesktopHook.file)
-                let result = try await ledger.reconcileGrokDesktop(
-                    rows, cli: cliTurns, log: log, now: now, cutoff: cutoff, version: projection.version
-                )
-                if let result {
-                    aggregator = result.0
-                    desktopDays = result.1
+        var hasDesktop = false
+        var cursor: Int64 = 0
+        repeat {
+            let page = GrokDesktopHook.pending(home: homeDirectory, after: cursor, now: now)
+            cursor = page.next
+            var rows: [PricedUsageEvent] = []
+            var loops: [String: Int] = [:]
+            for record in page.records where isRetained(record.date, cutoff: cutoff) {
+                loops[record.turn.source] = record.turn.loop_count ?? 0
+                let event = record.turn.event(at: record.date)
+                rows.append(.init(event: event, costUSD: costUSDIfPriceable(tool: .grok, event: event, pricing: pricing)))
+            }
+            hasDesktop = hasDesktop || !rows.isEmpty
+            if let ledger = eventSink as? UsageEventLedger {
+                do {
+                    let result = try await ledger.reconcileGrokDesktop(
+                        rows, home: homeDirectory, epoch: epoch, now: now, cutoff: cutoff,
+                        version: projection.version, summarize: cursor == 0, loops: loops
+                    )
+                    if let result { (aggregator, desktopDays) = result }
+                    let expired = GrokDesktopHook.acknowledge(page, home: homeDirectory)
+                    if expired > 0 { SafeLog.warn("Expired unverified Grok desktop stops: \(expired)") }
+                } catch {
+                    allSessionsRead = false
+                    break
                 }
-                if !segments.isEmpty { GrokDesktopHook.acknowledge(segments, home: homeDirectory) }
-            } catch {
-                allSessionsRead = false
+            } else {
+                for row in rows where !cliTurns.contains(row.event.sourceKey ?? "") {
+                    let event = row.event
+                    aggregator.add(at: event.date, model: event.model, input: event.input, output: event.output,
+                                   cache: event.cache, costUSD: Double(row.costMicros ?? 0) / 1e6)
+                }
             }
-        } else {
-            // A preview without a durable ledger cannot acknowledge anything.
-            for row in rows where !cliTurns.contains(row.event.sourceKey ?? "") {
-                let event = row.event
-                aggregator.add(at: event.date, model: event.model, input: event.input, output: event.output,
-                               cache: event.cache, costUSD: Double(row.costMicros ?? 0) / 1e6)
-            }
-        }
+        } while cursor != 0 && !Task.isCancelled
         if discovery.isComplete { cache.prune(known: Set(files.map(\.path))) }
         if !shouldReparse || allSessionsRead {
             cache.parserVersion = grokParserVersion
@@ -1902,7 +1904,7 @@ public enum CostUsageScanner {
         CostUsageScanCacheStore.shared.checkin(
             cache, homeDirectory: homeDirectory, tool: .grok, retentionDays: retentionDays
         )
-        var snapshot = aggregator.snapshot(jsonlFilesFound: files.count + (desktopDays.isEmpty && rows.isEmpty ? 0 : 1))
+        var snapshot = aggregator.snapshot(jsonlFilesFound: files.count + (desktopDays.isEmpty && !hasDesktop ? 0 : 1))
         snapshot.scanCoverage = coverage.coverage(isComplete: allSessionsRead)
         snapshot.scanCoverage?.grokLedgerDays = desktopDays
         return snapshot

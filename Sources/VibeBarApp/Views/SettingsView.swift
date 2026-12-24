@@ -37,7 +37,7 @@ enum SettingsSectionID: String {
         case .openAI: "OpenAI"
         case .anthropic: "Anthropic"
         case .googleAI: "Google AI"
-        case .xAI: ToolType.grok.vendorName
+        case .xAI: "SpaceXAI"
         case .metaAI: "Meta AI"
         case .cognition: "Cognition"
         case .mistralAI: "Mistral AI"
@@ -113,7 +113,7 @@ enum SettingsDestination: Hashable {
             case .codex: return "OpenAI"
             case .claude: return "Anthropic"
             case .gemini: return "Google AI"
-            case .grok: return ToolType.grok.vendorName
+            case .grok: return "SpaceXAI"
             case .muse: return "Meta AI"
             case .devin: return "Cognition"
             case .mistralVibe: return "Mistral AI"
@@ -525,7 +525,7 @@ struct SettingsView: View {
                     }
 
                     if selectedSection == .xAI {
-                    settingsSection(ToolType.grok.vendorName) {
+                    settingsSection("SpaceXAI") {
                         coreProviderSummary(
                             representative: .grok,
                             healthProviders: [.grok]
@@ -543,8 +543,10 @@ struct SettingsView: View {
                         )
                         Divider()
                             .padding(.vertical, 2)
-                        GrokDesktopHookRow(controller: environment.grokDesktopHook)
-                        Text(L10n.Settings.spaceXAIIntro.replacingOccurrences(of: "SpaceXAI", with: ToolType.grok.vendorName))
+                        if GrokHookText.consentAvailable {
+                            GrokDesktopHookRow(controller: environment.grokDesktopHook)
+                        }
+                        Text(L10n.Settings.spaceXAIIntro)
                             .font(.caption)
                             .foregroundStyle(.secondary)
 
@@ -617,10 +619,10 @@ struct SettingsView: View {
                         Button {
                             environment.recheckPrimaryRouteHealth(provider: .grok)
                         } label: {
-                            Label(L10n.Settings.checkConnections(company: ToolType.grok.vendorName), systemImage: "checkmark.circle")
+                            Label(L10n.Settings.checkConnections(company: "SpaceXAI"), systemImage: "checkmark.circle")
                         }
 
-                        Link(L10n.Settings.openStatusPage(company: ToolType.grok.vendorName),
+                        Link(L10n.Settings.openStatusPage(company: "SpaceXAI"),
                              destination: ToolType.grok.statusPageURL)
                             .font(.caption2)
                     }
@@ -1626,15 +1628,17 @@ private struct GrokDesktopHookRow: View {
         HStack {
             Toggle(isOn: Binding(get: { store.settings.grokDesktopHookEnabled },
                                  set: { controller.refresh(request: $0) })) {
-                Text(Harness.grokBuild.displayName)
-                Text(L10n.Workbench.Library.hooks)
+                Text(GrokHookText.title.value)
             }
                 .disabled(controller.busy || DemoMode.isEnabled || !store.settings.isCoreProviderVisible(.grok))
             Spacer()
+            if controller.truncated {
+                Label(GrokHookText.truncated.value, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+            }
             switch controller.status {
-            case .absent: Text(L10n.Platform.Macos.Permissions.notRegistered)
-            case .registered: Text(L10n.Workbench.Library.managed)
-            case .invalid: Text(L10n.Workbench.Library.brokenLink).foregroundStyle(.orange)
+            case .absent: Text(GrokHookText.absent.value)
+            case .registered: Text(GrokHookText.registered.value)
+            case .invalid: Text(GrokHookText.invalid.value).foregroundStyle(.orange)
             }
         }
         .onAppear { controller.refresh() }

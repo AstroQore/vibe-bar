@@ -1966,20 +1966,26 @@ capture against § 8 before committing it — a screenshot is source content.
   permission for ordinary library definitions and no MCP tool that writes a hook.
 
   The built-in Grok Build desktop usage hook is a machine-local use of
-  this same write path. Offer once with SpaceXSI visible and Grok desktop installed.
+  this same write path. Offer once with SpaceXAI visible and Grok desktop installed.
   After confirmation, project one Cursor `stop` command (the shell-quoted
-  Vibe Bar executable plus `--cursor-hook`, timeout one second) into
+  `Contents/MacOS/VibeBarHook` executable plus `--cursor-hook`, timeout one second) into
   `~/.cursor/hooks.json`. Derive the definition locally, keep its receipt
   as `vibebar-grok-desktop-usage`, and use `applyHookPlan` with the same
   backup and revision checks for consented automatic relocation and withdrawal on
   disable. Never adopt, recreate or overwrite a changed entry. Leave
-  `~/.grok/config.toml` alone. Before AppKit the receiver checks
+  `~/.grok/config.toml` alone. The AppKit-free receiver checks
   `grokDesktopHookEnabled` and cost privacy, accepts completed headless stops and returns
   `{}` even on error. Keep only counts, model identifiers, conversation
   and generation IDs, status, loop count, event, headless marker and receipt time in
-  `~/.vibebar/grok_desktop.jsonl` (0600). Snapshot both this queue and legacy `.1`
-  under the append lock. Drain unchanged segments after ledger commit.
-  Require a daemon session directory and prefer parsed CLI turns by ID.
+  `~/.vibebar/grok_desktop.sqlite3` (0600). VibeBarLocalKit shares the
+  receiver and SQLite primitives between Core and the signed helper. Use
+  `python3 Scripts/measure_grok_hook.py` after a debug build to time both.
+  Upsert by session and generation (32,768 rows) with 64 atomic reserve
+  slots on contention. Signal truncation on overflow. Scan in 256-row pages,
+  acknowledge unchanged revisions after ledger commit, and recheck privacy
+  at commit. Resolve sealed headless stops against daemon directory names
+  for up to seven days. Log only the count expired. Prefer CLI turns with
+  committed ledger evidence. Preserve ambiguous hook copies and receipts.
   Never log stdin. The Grok scanner owns desktop generations separately
   from CLI sessions under the same Grok Build harness.
 

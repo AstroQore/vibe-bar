@@ -425,9 +425,9 @@ final class AppEnvironment: ObservableObject {
             .map(\.costData)
             .removeDuplicates()
             .sink { [weak self] costData in
+                GrokDesktopHook.privacyChanged(home: RealHomeDirectory.path, enabled: costData.privacyModeEnabled)
                 Task { @MainActor in
-                    // The hook runs in another process. Persist the privacy
-                    // gate before draining the queue under its append lock.
+                    // Publish the privacy switch to the separate hook process before erasure.
                     if costData.privacyModeEnabled { self?.settingsStore.flush() }
                     await self?.costService.applyCostDataSettings()
                     if !costData.privacyModeEnabled {

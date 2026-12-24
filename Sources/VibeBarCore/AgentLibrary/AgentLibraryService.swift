@@ -4,7 +4,7 @@ import Foundation
 /// The host explicitly supplies the home and invokes individual operations.
 public actor AgentLibraryService {
     let files: AgentLibraryFiles
-    var desktopExecutable = Bundle.main.executableURL?.path
+    var desktopExecutable = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("VibeBarHook").path
 
     init(homeDirectory: URL, desktopExecutable: String) throws {
         files = try AgentLibraryFiles(homeDirectory: homeDirectory)

@@ -6,6 +6,7 @@ import VibeBarCore
 final class GrokDesktopHookController: ObservableObject {
     @Published private(set) var status = AgentLibraryService.DesktopStatus.absent
     @Published private(set) var busy = false
+    @Published private(set) var truncated = false
     private var observation: AnyCancellable?
     private weak var store: SettingsStore?
     private var library: AgentLibraryService?
@@ -36,6 +37,7 @@ final class GrokDesktopHookController: ObservableObject {
                     refresh(offer: true)
                 }
             }
+            truncated = GrokDesktopHook.truncated(home: RealHomeDirectory.path)
             let visible = store.settings.isCoreProviderVisible(.grok)
             let enabled = visible && request != false && store.settings.grokDesktopHookEnabled
             if !enabled && store.settings.grokDesktopHookEnabled {
@@ -44,7 +46,7 @@ final class GrokDesktopHookController: ObservableObject {
             }
             do {
                 status = try await library.reconcileDesktopHook(enabled: enabled)
-                guard visible, !enabled, request == true ||
+                guard visible, !enabled, status != .invalid, GrokHookText.consentAvailable, request == true ||
                         (offer && NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.grokapp.desktop") != nil
                          && !UserDefaults.standard.bool(forKey: askedKey)) else { return }
                 let plan = try await library.desktopPlan()
@@ -52,14 +54,9 @@ final class GrokDesktopHookController: ObservableObject {
                 guard store.settings.isCoreProviderVisible(.grok) else { return }
                 UserDefaults.standard.set(true, forKey: askedKey)
                 let alert = NSAlert()
-                alert.messageText = L10n.Workbench.Library.Hook.confirmShare
-                // No existing hook key describes these consent consequences.
-                // Use complete fallback sentences until the catalog ships them.
-                let notice = L10n.resolvedLocale.hasPrefix("zh")
-                    ? "Cursor IDE 和 CLI 也会执行此命令，Vibe Bar 会忽略它们的事件。安装用户钩子后，Grok Build 会在更多文件夹中要求确认信任。"
-                    : "Cursor IDE and CLI also run this command. Vibe Bar ignores their events. With user hooks installed, Grok Build asks you to trust more folders."
+                alert.messageText = GrokHookText.confirm.value
                 alert.informativeText = [
-                    Harness.grokBuild.displayName, L10n.Workbench.Library.Hook.confirmBody, notice,
+                    GrokHookText.cursorExecution.value, GrokHookText.folderTrust.value,
                     item.path, item.nativeEvent, L10n.Workbench.Library.Hook.allTools,
                     L10n.Workbench.Library.Hook.timeout, String(item.timeout ?? 0), item.command
                 ].joined(separator: "\n")
@@ -78,5 +75,25 @@ final class GrokDesktopHookController: ObservableObject {
                 SafeLog.warn("Grok desktop hook reconciliation failed")
             }
         }
+    }
+}
+
+// Replace with generated accessors when the catalog pin moves. Never offer
+// installation without the localized disclosure.
+enum GrokHookText: String {
+    case title = "settings.grokDesktopHook.title"
+    case confirm = "settings.grokDesktopHook.confirm"
+    case cursorExecution = "settings.grokDesktopHook.cursorExecution"
+    case folderTrust = "settings.grokDesktopHook.folderTrust"
+    case absent = "settings.grokDesktopHook.status.absent"
+    case registered = "settings.grokDesktopHook.status.registered"
+    case invalid = "settings.grokDesktopHook.status.invalid"
+    case truncated = "settings.grokDesktopHook.status.truncated"
+
+    var value: String { L10n.bundle.localizedString(forKey: rawValue, value: nil, table: nil) }
+
+    static var consentAvailable: Bool {
+        [Self.title, .confirm, .cursorExecution, .folderTrust, .absent, .registered, .invalid]
+            .allSatisfy { $0.value != $0.rawValue }
     }
 }

@@ -50,9 +50,9 @@ final class HarnessQuotaTests: XCTestCase {
             XCTAssertEqual(harness.company, pair.1, "\(harness) company")
         }
         XCTAssertEqual(Harness.chatgptWork.companyName, "OpenAI")
-        XCTAssertEqual(Harness.grokBot.companyName, "SpaceXSI")
+        XCTAssertEqual(Harness.grokBot.companyName, "SpaceXAI")
         XCTAssertEqual(Harness.antigravity.companyName, "Google AI")
-        XCTAssertEqual(Harness.cursor.companyName, "SpaceXSI")
+        XCTAssertEqual(Harness.cursor.companyName, "SpaceXAI")
         XCTAssertEqual(Harness.museCode.companyName, "Meta AI")
         XCTAssertEqual(Harness.museAgent.companyName, "Meta AI")
         XCTAssertEqual(Harness.museAgent.displayName, "Muse")

@@ -133,7 +133,7 @@ final class ProviderPlanDisplayTests: XCTestCase {
         XCTAssertEqual(ToolType.codex.vendorName, "OpenAI")
         XCTAssertEqual(ToolType.claude.vendorName, "Anthropic")
         XCTAssertEqual(ToolType.gemini.vendorName, "Google AI")
-        XCTAssertEqual(ToolType.grok.vendorName, "SpaceXSI")
+        XCTAssertEqual(ToolType.grok.vendorName, "SpaceXAI")
     }
 
     func testQuotaSubProviderNamesUseOneCanonicalLevel() {

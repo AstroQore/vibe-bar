@@ -427,15 +427,15 @@ public actor CostHistoryStore {
                         dailyModels: snapshot.dailyModelBreakdown, replacement: nil)
             return augmentedSnapshot(snapshot, retentionDays: retentionDays)
         }
+        // Ledger days include the last successful CLI ingestion, even if
+        // discovery or an unrelated file failed during this pass.
+        if snapshot.tool == .grok, let coverage = snapshot.scanCoverage, !coverage.grokLedgerDays.isEmpty {
+            let days = Set(coverage.grokLedgerDays.map { dateFormatter.string(from: $0) })
+            replacement = DayReplacement(fromKey: "", coveredKeys: days, wholeHistory: false)
+        }
         if let coverage = snapshot.scanCoverage, coverage.isComplete {
             var coveredKeys = Set(coverage.coveredDays.map { dateFormatter.string(from: $0) })
-            // Only days with a desktop receipt can shrink when a later stop
-            // or CLI record replaces the earlier counts, even across midnight.
-            if snapshot.tool == .grok, !coverage.grokLedgerDays.isEmpty {
-                let days = Set(coverage.grokLedgerDays.map { dateFormatter.string(from: $0) })
-                coveredKeys.formUnion(days)
-                replacement = DayReplacement(fromKey: "", coveredKeys: days, wholeHistory: false)
-            }
+            coveredKeys.formUnion(coverage.grokLedgerDays.map { dateFormatter.string(from: $0) })
             if storage.pendingFullHistoryReplacements?.contains(toolKey) == true {
                 replacement = DayReplacement(fromKey: "", coveredKeys: coveredKeys, wholeHistory: true)
             } else if storage.pendingRecentDayReplacements?.contains(toolKey) == true {
