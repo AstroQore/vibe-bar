@@ -6,7 +6,42 @@ import Foundation
 public enum SubscriptionCredits: Codable, Hashable, Sendable {
     /// Native Codex credits have no dollar conversion.
     case codex(balance: Double)
-    case claude(prepaidUSD: Double?, promotions: [Promotion])
+    case claude(prepaid: PrepaidCredits, promotions: [Promotion])
+
+    private enum CodingKeys: String, CodingKey { case codex, claude }
+    private enum CodexKeys: String, CodingKey { case balance }
+    private enum ClaudeKeys: String, CodingKey { case prepaid, prepaidUSD, promotions }
+
+    /// Caches written before the wallet had a state hold only `prepaidUSD`,
+    /// whose absence meant either empty or failed. They count as unread until
+    /// the next refresh, and never cost the promotions beside them.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if c.contains(.codex) {
+            let codex = try c.nestedContainer(keyedBy: CodexKeys.self, forKey: .codex)
+            self = .codex(balance: try codex.decode(Double.self, forKey: .balance))
+        } else {
+            let claude = try c.nestedContainer(keyedBy: ClaudeKeys.self, forKey: .claude)
+            let prepaid = try? claude.decodeIfPresent(PrepaidCredits.self, forKey: .prepaid)
+            self = .claude(prepaid: prepaid ?? .unread(.notRequested),
+                           promotions: try claude.decode([Promotion].self, forKey: .promotions))
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .codex(let balance):
+            var codex = c.nestedContainer(keyedBy: CodexKeys.self, forKey: .codex)
+            try codex.encode(balance, forKey: .balance)
+        case .claude(let prepaid, let promotions):
+            var claude = c.nestedContainer(keyedBy: ClaudeKeys.self, forKey: .claude)
+            try claude.encode(prepaid, forKey: .prepaid)
+            // Still read by builds from before the state existed.
+            if case .available(let usd) = prepaid { try claude.encode(usd, forKey: .prepaidUSD) }
+            try claude.encode(promotions, forKey: .promotions)
+        }
+    }
 
     /// When the weekly reading lapses, its nested constraint must not
     /// survive alone even if its own reset would have come later.

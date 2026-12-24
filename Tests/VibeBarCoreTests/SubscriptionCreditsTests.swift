@@ -147,14 +147,11 @@ final class SubscriptionCreditsTests: XCTestCase {
     }
 
     func testWalletAndEnabledMonthlySpendUseCents() {
-        let prepaid = ClaudeResponseParser.prepaidBalanceUSD(data: Data(#"{"currency":"usd","amount":1290}"#.utf8))
-        XCTAssertEqual(prepaid, 12.9)
-        for currency in ["null", #""EUR""#] {
-            XCTAssertNil(ClaudeResponseParser.prepaidBalanceUSD(data: Data(#"{"currency":\#(currency),"amount":0}"#.utf8)))
-        }
+        let prepaid = ClaudeResponseParser.prepaidCredits(data: Data(#"{"currency":"usd","amount":1290}"#.utf8))
+        XCTAssertEqual(prepaid, .available(usd: 12.9))
         let data = Data(#"{"extra_usage":{"currency":"USD","used_credits":50,"monthly_limit":5000,"is_enabled":true}}"#.utf8)
-        let extras = ClaudeResponseParser.parseExtraUsage(data: data, prepaidUSD: prepaid)
-        XCTAssertEqual(extras?.subscriptionCredits, .claude(prepaidUSD: 12.9, promotions: []))
+        let extras = ClaudeResponseParser.parseExtraUsage(data: data, prepaid: prepaid)
+        XCTAssertEqual(extras?.subscriptionCredits, .claude(prepaid: .available(usd: 12.9), promotions: []))
         XCTAssertEqual(extras?.extraUsageSpendUSD, 0.5)
         XCTAssertEqual(extras?.extraUsageLimitUSD, 50)
     }
@@ -173,4 +170,112 @@ final class SubscriptionCreditsTests: XCTestCase {
         XCTAssertNil(copy.subscriptionCredits)
         XCTAssertEqual(copy.buckets, quota.buckets)
     }
+
+    func testPrepaidWalletTellsEmptyFromUnread() {
+        func wallet(_ json: String) -> PrepaidCredits {
+            ClaudeResponseParser.prepaidCredits(data: Data(json.utf8))
+        }
+        for currency in [#""USD""#, "null", #""EUR""#] {
+            XCTAssertEqual(wallet(#"{"currency":\#(currency),"amount":0}"#), .empty)
+        }
+        for json in ["{}", "[]", "", #"{"currency":"USD"}"#, #"{"currency":"USD","amount":null}"#,
+                     #"{"currency":"USD","amount":false}"#, #"{"currency":"USD","amount":-5}"#,
+                     #"{"currency":"EUR","amount":500}"#, #"{"currency":null,"amount":500}"#] {
+            XCTAssertEqual(wallet(json), .unread(.unrecognized), json)
+        }
+    }
+
+    func testEmptyAndFailedWalletsSurviveWithoutAnyOtherCredits() {
+        let data = Data(#"{"seven_day":{"utilization":40}}"#.utf8)
+        for state in [PrepaidCredits.empty, .unread(.http(403))] {
+            XCTAssertEqual(ClaudeResponseParser.parseExtraUsage(data: data, prepaid: state)?.subscriptionCredits,
+                           .claude(prepaid: state, promotions: []))
+        }
+        XCTAssertNil(ClaudeResponseParser.parseExtraUsage(data: data))
+    }
+
+    func testUnreadWalletExplainsOnlyRealFailures() {
+        let expected: [(PrepaidCredits.UnreadReason, QuotaError?)] = [
+            (.notRequested, nil), (.timedOut, .network("timeout")), (.network, .network("")),
+            (.http(403), .unknown("HTTP 403")), (.http(404), .unknown("HTTP 404")),
+            (.http(429), .rateLimited), (.http(503), .network("server 503")),
+            (.unrecognized, .parseFailure("")),
+        ]
+        for (reason, error) in expected { XCTAssertEqual(reason.error, error) }
+    }
+
+    func testWalletRequestOutcomes() async {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [WalletStubURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        func read(_ path: String, timeout: Double = 30) async -> PrepaidCredits {
+            await ClaudeQuotaAdapter.prepaidCredits(
+                for: URLRequest(url: URL(string: "https://wallet.invalid/\(path)")!), session: session, timeout: timeout)
+        }
+        let balance = await read("200")
+        XCTAssertEqual(balance, .available(usd: 12.9))
+        let refused = await read("403")
+        XCTAssertEqual(refused, .unread(.http(403)))
+        let offline = await read("offline")
+        XCTAssertEqual(offline, .unread(.network))
+        let slow = await read("slow")
+        XCTAssertEqual(slow, .unread(.timedOut))
+        let stalled = await read("stalled", timeout: 0.05)
+        XCTAssertEqual(stalled, .unread(.timedOut))
+    }
+
+    func testWalletStateRoundTripsThroughTheQuotaCache() throws {
+        let states: [PrepaidCredits] = [
+            .available(usd: 12.9), .empty, .unread(.notRequested), .unread(.timedOut),
+            .unread(.network), .unread(.http(403)), .unread(.unrecognized),
+        ]
+        for state in states {
+            let quota = AccountQuota(accountId: "a", tool: .claude, buckets: [], providerExtras: ProviderExtras(
+                tool: .claude, subscriptionCredits: .claude(prepaid: state, promotions: [])))
+            let data = try JSONEncoder().encode(QuotaCacheStore.StoredQuota(quota))
+            let stored = try JSONDecoder().decode(QuotaCacheStore.StoredQuota.self, from: data)
+            XCTAssertEqual(stored.subscriptionCredits, .claude(prepaid: state, promotions: []))
+        }
+        let codex = SubscriptionCredits.codex(balance: 400.25)
+        XCTAssertEqual(try JSONDecoder().decode(SubscriptionCredits.self, from: JSONEncoder().encode(codex)), codex)
+    }
+
+    func testCachesFromBeforeTheWalletStateDecodeAsUnread() throws {
+        func decode(_ json: String) throws -> SubscriptionCredits {
+            try JSONDecoder().decode(SubscriptionCredits.self, from: Data(json.utf8))
+        }
+        let promotion = #"{"kind":"cloud","limitUSD":100,"remainingUSD":84.5}"#
+        let row = SubscriptionCredits.Promotion(kind: .cloud, limitUSD: 100, remainingUSD: 84.5,
+                                                resetsAt: nil, expiresAt: nil)
+        for wallet in ["", #""prepaidUSD":12.9,"#, #""prepaid":{"state":"later"},"#, #""prepaid":7,"#] {
+            XCTAssertEqual(try decode(#"{"claude":{\#(wallet)"promotions":[\#(promotion)]}}"#),
+                           .claude(prepaid: .unread(.notRequested), promotions: [row]), wallet)
+        }
+        XCTAssertEqual(try decode(#"{"codex":{"balance":400.25}}"#), .codex(balance: 400.25))
+    }
+}
+
+/// Answers by path, so no state is shared between tests.
+private final class WalletStubURLProtocol: URLProtocol {
+    override class func canInit(with _: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        switch url.lastPathComponent {
+        case "offline": client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+        case "slow": client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
+        case "stalled": break
+        case let status:
+            guard let code = Int(status),
+                  let response = HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: nil)
+            else { return }
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(#"{"currency":"USD","amount":1290}"#.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+        }
+    }
+
+    override func stopLoading() {}
 }

@@ -33,7 +33,7 @@ struct SubscriptionCreditRows: View {
             switch (quota.tool, extras.subscriptionCredits) {
             case (.codex, .codex(let balance)):
                 CreditAmountRow(label: L10n.Quota.Misc.creditBalance,
-                                value: balance.formatted(.number.precision(.fractionLength(0...2)).locale(AppLocale.current)),
+                                value: credits(balance),
                                 density: density)
             case (.claude, .claude(let prepaid, let promotions)):
                 if let cloud = promotions.first(where: { $0.kind == .cloud && $0.isCurrent(at: now) }) {
@@ -45,8 +45,15 @@ struct SubscriptionCreditRows: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                if let prepaid {
-                    CreditAmountRow(label: L10n.Quota.Misc.creditBalance, value: usd(prepaid), density: density)
+                switch prepaid {
+                case .available(let balance):
+                    CreditAmountRow(label: L10n.Quota.Misc.creditBalance, value: usd(balance), density: density)
+                case .empty:
+                    CreditAmountRow(label: L10n.Quota.Misc.creditBalance, value: credits(0), density: density)
+                case .unread(let reason):
+                    if let error = reason.error {
+                        unreadRow(error)
+                    }
                 }
             default:
                 EmptyView()
@@ -55,6 +62,22 @@ struct SubscriptionCreditRows: View {
                 let cap = extras.extraUsageLimitUSD.map { " / " + usd($0) } ?? ""
                 CreditAmountRow(label: L10n.Quota.Misc.monthlyCreditsUsed, value: usd(spend) + cap, density: density)
             }
+        }
+    }
+}
+
+private extension SubscriptionCreditRows {
+    /// The usage windows did refresh, so the failure stays beside the one
+    /// figure it concerns, in the wording of the card's own error line.
+    func unreadRow(_ error: QuotaError) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(L10n.Quota.Misc.creditBalance)
+                .font(.system(size: density.bucketTitleFontSize - 1))
+            Spacer(minLength: 8)
+            Text(L10n.Quota.Update.failed(reason: error.userFacingMessage))
+                .font(.system(size: density.subtitleFontSize))
+                .foregroundStyle(.orange)
+                .multilineTextAlignment(.trailing)
         }
     }
 }
@@ -88,6 +111,10 @@ struct QuotaCreditCaption: View {
             .foregroundStyle(.secondary)
         }
     }
+}
+
+private func credits(_ value: Double) -> String {
+    value.formatted(.number.precision(.fractionLength(0...2)).locale(AppLocale.current))
 }
 
 private func usd(_ value: Double) -> String {
