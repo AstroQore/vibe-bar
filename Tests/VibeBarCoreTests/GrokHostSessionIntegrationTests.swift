@@ -220,6 +220,21 @@ final class GrokHostSessionIntegrationTests: XCTestCase {
         XCTAssertEqual(read.document.messages.map(\.text), ["first message"])
     }
 
+    func testUnchangedMetadataOnlyHostRowsCanSkipSpeculativeBodyLookup() throws {
+        let registry = SessionProviderRegistry.standard(homeDirectory: home.path)
+        for (provider, store) in [(SessionProvider.grok, "agent-host"), (.cursor, "agent-host-daemon")] {
+            let locator = try card(id, store: store)
+            let adapter = try XCTUnwrap(registry.adapter(for: provider))
+            let row = try adapter.extractMetadata(fileURL: locator)
+            let revision = DeviceSyncTranscriptPreparation.Revision(row, generation: 1, registry: registry)
+            XCTAssertNil(revision.transcriptPath)
+            XCTAssertTrue(revision.matchesIndexedHostRow(row, allowingMissingBody: true))
+            _ = try body(id, store: store, text: "new transcript")
+            let updated = try adapter.extractMetadata(fileURL: locator)
+            XCTAssertFalse(revision.matchesIndexedHostRow(updated, allowingMissingBody: true))
+        }
+    }
+
     func testSyncLookupPrefersHostWhenLegacyWasIndexedLastInTheSameSecond() async throws {
         let database = home.appendingPathComponent("sync-lookup.sqlite")
         let store = try SessionIndexStore(url: database)

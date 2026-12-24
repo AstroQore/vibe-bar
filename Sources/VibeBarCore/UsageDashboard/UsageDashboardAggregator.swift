@@ -27,13 +27,13 @@ public protocol UsageDashboardStructureSource: Sendable {
 /// The kit's session index, read through `SessionVisibleRows` so Auto
 /// Reviews stay folded exactly as the Sessions page folds them.
 public struct SessionIndexDashboardSource: UsageDashboardSessionSource {
-    public let service: SessionIndexService
+    private let reader: SessionReviewIndex
     /// Upper bound on one read, so "All" on a Mac with a decade of rollouts
     /// cannot allocate an unbounded list.
     public var limit: Int
 
-    public init(service: SessionIndexService, limit: Int = 20_000) {
-        self.service = service
+    public init(reader: SessionReviewIndex, limit: Int = 20_000) {
+        self.reader = reader
         self.limit = limit
     }
 
@@ -41,7 +41,7 @@ public struct SessionIndexDashboardSource: UsageDashboardSessionSource {
         var out: [SessionSummary] = []
         var offset = 0
         while out.count < limit {
-            guard let page = try? await SessionVisibleRows.page(since: since, order: .recentFirst, offset: offset, limit: 500
+            guard let page = try? await SessionVisibleRows.page(reader: reader, since: since, order: .recentFirst, offset: offset, limit: 500
             ) else { break }
             out.append(contentsOf: page.summaries)
             offset += page.summaries.count
@@ -51,7 +51,7 @@ public struct SessionIndexDashboardSource: UsageDashboardSessionSource {
     }
 
     public func totalSessionCount() async -> Int {
-        (try? await SessionVisibleRows.page(offset: 0, limit: 1))?.totalCount ?? 0
+        (try? await SessionVisibleRows.page(reader: reader, offset: 0, limit: 1))?.totalCount ?? 0
     }
 }
 

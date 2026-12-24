@@ -430,8 +430,7 @@ public actor DeviceSyncTranscriptService {
                     visited += 1
                     continue
                 }
-                if summary.provider == .grok, summary.isArchived == false,
-                   let check, check.revision.transcriptPath == nil,
+                if summary.isArchived == false, let check, check.revision.transcriptPath == nil,
                    check.revision.matchesIndexedHostRow(summary, allowingMissingBody: true),
                    knownMissingHostExport(summary, deadline: deadline) {
                     visited += 1
@@ -462,14 +461,21 @@ public actor DeviceSyncTranscriptService {
         return try await index.summary(provider: key.provider, sessionID: key.id)
     }
 
-    /// Negative hints only suppress checks for previously unreadable CLI
+    /// Negative hints only suppress checks for previously unreadable host
     /// rows with unchanged index metadata. Positive reads always use the kit
     /// for path validation, duplicate detection, and desktop legacy fallback.
     private func knownMissingHostExport(_ row: SessionSummary, deadline: ContinuousClock.Instant) -> Bool {
         if let ids = scan?.hostExports[row.provider] { return !ids.contains(row.sessionID) }
-        let root = URL(fileURLWithPath: homeDirectory).appendingPathComponent(".grok/agent-host/projects")
-        guard let projects = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil),
-              projects.count <= 10_000 else { return false }
+        let store = row.provider == .cursor ? "agent-host-daemon" : "agent-host"
+        let root = URL(fileURLWithPath: homeDirectory).appendingPathComponent(".grok/\(store)/projects")
+        let projects: [URL]
+        do {
+            projects = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+        } catch let error as NSError {
+            guard error.domain == NSCocoaErrorDomain, error.code == NSFileReadNoSuchFileError else { return false }
+            projects = []
+        }
+        guard projects.count <= 10_000 else { return false }
         var ids: Set<String> = []
         for project in projects {
             guard ContinuousClock.now < deadline else { return false }

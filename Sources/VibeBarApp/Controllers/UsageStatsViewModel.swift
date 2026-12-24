@@ -142,7 +142,7 @@ final class UsageStatsViewModel {
         let shared = sessionIndex()
         let aggregator = UsageDashboardAggregator(
             ledger: ledger,
-            sessions: shared.service.map { SessionIndexDashboardSource(service: $0) },
+            sessions: shared.service.map { _ in SessionIndexDashboardSource(reader: shared.reviews) },
             structures: SessionStructureDashboardSource.live(),
             activity: SessionActivityStore()
         )
