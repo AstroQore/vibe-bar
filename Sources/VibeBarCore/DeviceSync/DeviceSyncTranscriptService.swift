@@ -378,7 +378,7 @@ public actor DeviceSyncTranscriptService {
                 expired.insert(key)
             } else if let index, let row = try await preferredSummary(index: index, key: key) {
                 if SessionVisibleRows.isArchivedHost(row) || !rules.allowsSession(row, home: homeDirectory)
-                    || (rules.hasExclusions && !allowsCurrentBody(row, rules: rules)) {
+                    || (rules.hasExclusions && currentBodyVerdict(row, rules: rules) == false) {
                     expired.insert(key)
                 }
             } else if rules.hasExclusions || index != nil {
@@ -514,14 +514,24 @@ public actor DeviceSyncTranscriptService {
         return SyncSession.isRepresentativeCandidate(lookup.best) ? lookup.best : nil
     }
 
-    private func allowsCurrentBody(_ row: SessionSummary, rules: DeviceSyncPreferences.ProjectRules) -> Bool {
+    /// Whether the session's live card and body location may be shared now.
+    /// `nil` means the card could not be read this time: a publish treats that
+    /// as "not now", while pruning keeps what is already shared, because a
+    /// transient read failure is not an exclusion.
+    private func currentBodyVerdict(_ row: SessionSummary, rules: DeviceSyncPreferences.ProjectRules) -> Bool? {
         if SessionVisibleRows.isHostSource(provider: row.provider, path: row.sourcePath, sessionID: row.sessionID) {
             guard let adapter = registry.adapter(for: row.provider),
-                  let live = try? adapter.extractMetadata(fileURL: URL(fileURLWithPath: row.sourcePath)),
-                  live.sessionID == row.sessionID, !SessionVisibleRows.isArchivedHost(live),
+                  let live = try? adapter.extractMetadata(fileURL: URL(fileURLWithPath: row.sourcePath)) else {
+                return nil
+            }
+            guard live.sessionID == row.sessionID, !SessionVisibleRows.isArchivedHost(live),
                   rules.allowsSession(live, home: homeDirectory) else { return false }
         }
         return registry.transcriptFileURL(for: row).map { rules.allowsSessionPath($0.path) } ?? true
+    }
+
+    private func allowsCurrentBody(_ row: SessionSummary, rules: DeviceSyncPreferences.ProjectRules) -> Bool {
+        currentBodyVerdict(row, rules: rules) ?? false
     }
 
     private func target(_ row: SessionSummary, rules: DeviceSyncPreferences.ProjectRules,
