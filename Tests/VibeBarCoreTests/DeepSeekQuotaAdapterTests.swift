@@ -56,12 +56,37 @@ final class DeepSeekQuotaAdapterTests: XCTestCase {
     }
 
     func testRateLimitAndRejectedKeyReturnTypedFailures() async {
-        for (status, expected) in [(429, APICreditReadFailure.temporarilyUnavailable), (401, .denied)] {
+        for (status, expected) in [(429, APICreditReadFailure.rateLimited), (401, .denied)] {
             let reader = DeepSeekCreditReader(resolveKey: { _ in "synthetic-key" }, send: { request in
                 (Data(), Self.http(request, status: status))
             })
             let result = await reader.readCredits(using: "fixture")
             XCTAssertEqual(result, .failure(expected))
+        }
+    }
+
+    func testAdapterUsesLocalizedGenericErrors() async {
+        let account = AccountIdentity(id: "misc-fixture", tool: .deepSeek, source: .apiToken)
+        let cases: [(Int, QuotaError, String)] = [
+            (200, .parseFailure(""), L10n.Error.parseFailure),
+            (503, .network(""), L10n.Error.network),
+            (429, .rateLimited, L10n.Error.rateLimited),
+            (401, .credentialRejected(""), L10n.Error.credentialRejected),
+        ]
+        for (status, expected, message) in cases {
+            let reader = DeepSeekCreditReader(resolveKey: { _ in "synthetic-key" }, send: { request in
+                (Data(), Self.http(request, status: status))
+            })
+            do {
+                _ = try await DeepSeekQuotaAdapter(reader: reader).fetch(for: account)
+                XCTFail("Expected HTTP fixture to fail")
+            } catch let error as QuotaError {
+                XCTAssertEqual(error, expected)
+                XCTAssertEqual(error.userFacingMessage, message)
+                XCTAssertEqual(error.agentFacingMessage, expected.agentFacingMessage)
+            } catch {
+                XCTFail("Unexpected error: \(error)")
+            }
         }
     }
 
@@ -95,6 +120,7 @@ final class DeepSeekQuotaAdapterTests: XCTestCase {
         XCTAssertNotNil(initial.apiCredits)
         let retained = await service.refresh(account)
         XCTAssertEqual(retained.apiCredits, initial.apiCredits)
+        XCTAssertEqual(retained.error, .rateLimited)
         XCTAssertEqual(service.lastUpdatedByAccount[account.id], initial.queriedAt)
     }
 

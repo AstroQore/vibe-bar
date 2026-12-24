@@ -392,8 +392,6 @@ private struct MiscQuotaBody: View {
 
     private func displayableError(_ error: QuotaError?, with quota: AccountQuota?) -> QuotaError? {
         guard let error else { return nil }
-        // DeepSeek keeps its last reading and freshness label during failures.
-        if tool == .deepSeek { return nil }
         guard error.isCredentialState,
               let quota,
               quota.hasUsageData,

@@ -18,7 +18,11 @@ public struct APICredits: Codable, Hashable, Sendable {
         self.topupURL = topupURL
     }
 
-    public var hasAmounts: Bool { wallets.contains(where: \.hasAmounts) }
+    public var hasAmounts: Bool { hasAmounts(at: Date()) }
+
+    public func hasAmounts(at now: Date) -> Bool {
+        wallets.contains { $0.total != nil || $0.grants.contains { $0.isVisible(at: now) } }
+    }
 
     public func nextExpiry(at now: Date) -> Date? {
         wallets.compactMap { wallet in
@@ -54,10 +58,6 @@ public struct APICreditWallet: Codable, Hashable, Sendable {
         self.grants = grants
         self.reportedNextExpiry = reportedNextExpiry
         self.spend = spend
-    }
-
-    public var hasAmounts: Bool {
-        total != nil || toppedUp != nil || granted != nil || !grants.isEmpty || spend != nil
     }
 
     /// Future wire writers also apply their own bounds.
@@ -110,6 +110,11 @@ public struct APICreditGrant: Codable, Hashable, Identifiable, Sendable {
         self.startsAt = startsAt
         self.expiresAt = expiresAt
         self.scope = VisibleSecretRedactor.dropIfSensitive(scope)
+    }
+
+    func isVisible(at now: Date) -> Bool {
+        let state = state(at: now)
+        return state == .available || state == .pending
     }
 
     public func state(at now: Date) -> State {

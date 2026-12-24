@@ -128,7 +128,10 @@ public final class QuotaService: ObservableObject {
         } else {
             self.isolatedPersistence = nil
         }
-        let cached = QuotaCacheStore.loadAll(accountIds: initialAccountIds, base: base)
+        let cached = QuotaCacheStore.loadAll(accountIds: initialAccountIds, base: base).filter { _, quota in
+            // Earlier builds wrote DeepSeek cache timestamps without the wallet.
+            quota.tool != .deepSeek || quota.hasUsageData
+        }
         self.lastSuccessByAccount = cached
         self.lastUpdatedByAccount = cached.mapValues(\.queriedAt)
         // A cache entry is by definition the last thing that succeeded, so at

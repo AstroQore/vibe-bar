@@ -46,6 +46,22 @@ final class QuotaAccountPolicyTests: XCTestCase {
                        [grok.id, cursor.id])
     }
 
+    func testWalletOnlyDeepSeekIsExcludedFromQuotaPublication() throws {
+        let observedAt = Date(timeIntervalSince1970: Double(now))
+        let credits = APICredits(wallets: [.init(unit: "CNY", observedAt: observedAt, total: 0)], source: .officialAPI)
+        let identity = AccountIdentity(id: "misc-deepSeek", tool: .deepSeek, source: .apiToken)
+        let quota = AccountQuota(accountId: identity.id, tool: .deepSeek, buckets: [], queriedAt: observedAt,
+                                 providerExtras: .init(tool: .deepSeek, updatedAt: observedAt, apiCredits: credits))
+        let local = DeviceSyncLocalQuota(identity: identity, snapshot: quota)
+        XCTAssertTrue(local.isPublishableAccount)
+        XCTAssertNotNil(SyncQuota.entry(local, scalar: Data(repeating: 1, count: 32), device: "synthetic-device", now: now))
+        XCTAssertNil(entry(local))
+
+        let other = AccountIdentity(id: "fixture", tool: .codex, source: .oauthCLI)
+        let empty = AccountQuota(accountId: other.id, tool: .codex, buckets: [], queriedAt: observedAt)
+        XCTAssertEqual(try XCTUnwrap(entry(.init(identity: other, snapshot: empty))).buckets, [])
+    }
+
     func testThirtyDayBoundaryUsesObservation() {
         let identity = AccountIdentity(id: "synthetic", tool: .codex, source: .oauthCLI)
         let boundary = Date(timeIntervalSince1970: Double(now - SyncQuota.longestPublishedAge))

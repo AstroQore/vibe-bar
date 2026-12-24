@@ -388,7 +388,9 @@ enum SyncQuota {
     static func publishableEntry(_ local: DeviceSyncLocalQuota, scalar: Data, device: String, now: Int64) -> Entry? {
         // Phase one has account-level observation time only. replaceBucket
         // advances queriedAt for the whole snapshot, including untouched buckets.
+        // DeepSeek only has API wallets, which are local until the wire carries amounts.
         guard local.isPublishableAccount,
+              local.identity.tool != .deepSeek || local.snapshot?.buckets.isEmpty == false,
               let entry = entry(local, scalar: scalar, device: device, now: now),
               isRecent(entry.fetchedAt, now: now) else { return nil }
         return entry

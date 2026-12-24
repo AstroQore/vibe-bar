@@ -80,6 +80,22 @@ final class APICreditsTests: XCTestCase {
         XCTAssertEqual(credits.nextExpiry(at: now), near.expiresAt)
     }
 
+    func testDataPredicateMatchesCardRowsForPartialAndExpiredWallets() {
+        let wallets = [
+            APICreditWallet(unit: "USD", observedAt: now, toppedUp: 1),
+            APICreditWallet(unit: "USD", observedAt: now, granted: 1),
+            APICreditWallet(unit: "USD", observedAt: now, spend: .init(used: 1, observedAt: now)),
+            APICreditWallet(unit: "USD", observedAt: now, grants: [grant("past", expiresInDays: -1)]),
+            APICreditWallet(unit: "USD", observedAt: now, grants: [grant("live", expiresInDays: 1)]),
+            APICreditWallet(unit: "USD", observedAt: now, total: 0),
+        ]
+        for (wallet, expected) in zip(wallets, [false, false, false, false, true, true]) {
+            let credits = APICredits(wallets: [wallet], source: .manual)
+            XCTAssertEqual(credits.hasAmounts(at: now), expected)
+            XCTAssertEqual(!APICreditCardProjection(credits: credits, now: now).rows.isEmpty, expected)
+        }
+    }
+
     private func grant(_ id: String, state: APICreditGrant.State = .available, expiresInDays: Int? = nil) -> APICreditGrant {
         APICreditGrant(provider: .codex, providerID: id, kind: .subscriptionGrant, state: state,
                        name: "Sample Grant", remaining: 1, limit: 3,

@@ -13,7 +13,7 @@ public struct DeepSeekQuotaAdapter: QuotaAdapter {
         switch await reader.readCredits(using: instanceID) {
         case let .success(credits):
             guard let observedAt = credits.wallets.first?.observedAt else {
-                throw QuotaError.parseFailure("DeepSeek balance")
+                throw QuotaError.parseFailure("")
             }
             return AccountQuota(
                 accountId: account.id, tool: tool, buckets: [], plan: account.plan,
@@ -25,9 +25,11 @@ public struct DeepSeekQuotaAdapter: QuotaAdapter {
         case .failure(.denied), .failure(.sessionExpired):
             throw QuotaError.credentialRejected("")
         case .failure(.decodingFailed):
-            throw QuotaError.parseFailure("DeepSeek balance")
+            throw QuotaError.parseFailure("")
         case .failure(.temporarilyUnavailable):
-            throw QuotaError.network("DeepSeek balance")
+            throw QuotaError.network("")
+        case .failure(.rateLimited):
+            throw QuotaError.rateLimited
         }
     }
 }
@@ -77,9 +79,9 @@ struct DeepSeekCreditReader: APICreditReader {
                 return Self.parse(data, observedAt: Date())
             case 401, 403:
                 return .failure(.denied)
+            case 429:
+                return .failure(.rateLimited)
             default:
-                // Includes 429. Keep the previous observation and let the
-                // regular refresh schedule retry.
                 return .failure(.temporarilyUnavailable)
             }
         } catch {

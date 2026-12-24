@@ -1,7 +1,7 @@
 import Foundation
 
 public enum APICreditReadFailure: Error, Equatable, Sendable {
-    case noCredential, sessionExpired, denied, decodingFailed, temporarilyUnavailable
+    case noCredential, sessionExpired, denied, decodingFailed, temporarilyUnavailable, rateLimited
 }
 
 /// Reads one billing account using a provider-specific credential reference.

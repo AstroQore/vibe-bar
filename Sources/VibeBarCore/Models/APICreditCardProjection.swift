@@ -32,8 +32,8 @@ public struct APICreditCardProjection: Sendable {
         var changes: [Date] = []
         for wallet in credits.wallets {
             for grant in wallet.grants {
+                guard grant.isVisible(at: now) else { continue }
                 let state = grant.state(at: now)
-                guard state == .available || state == .pending else { continue }
                 let warningDate = grant.expiresAt?.addingTimeInterval(-warningInterval)
                 let expiresSoon = state == .available && warningDate.map { $0 <= now } == true
                 grantRows.append(Row(
