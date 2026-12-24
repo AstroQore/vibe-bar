@@ -285,6 +285,34 @@ extension UsagePublicationJournalTests {
 }
 
 extension UsagePublicationJournalTests {
+    func testDamagedAndUnsupportedCurrentClaimRequireRecoveryButKeepRetirementAndResume() async throws {
+        for version in [1, 2] {
+            let store = try await fixtureStore()
+            let plan = try plan()
+            try await store.installUsagePublicationPlan(plan, fingerprints: fingerprints(plan))
+            let (run, _) = try await loaded(store)
+            var stopped = run
+            stopped.storageStop = .init(plan: plan.key, batchIndex: 0, operation: .records, refusedHead: 1, reason: "507")
+            try await store.saveUsagePublicationRun(stopped, replacing: run)
+            let db = try await store.db()
+            let body = Data("{\"journalVersion\":\(version),\"digest\":\"invalid\"}".utf8)
+            try db.run("UPDATE usage_publication_journal SET body=?,digest=? WHERE category='current-claim'",
+                       [.bytes(body), .text(SyncCrypto.b64(SyncCrypto.sha(body)))])
+            guard case let .recovery(error) = try await store.usagePublicationJournal(for: self.run()) else {
+                return XCTFail("The current-claim marker must be checked during recovery")
+            }
+            XCTAssertEqual(error, version == 1 ? .damagedJournal : .unsupportedVersion(version))
+            var retired = stopped
+            retired.phase = .retired
+            try await store.saveUsagePublicationRun(retired, replacing: stopped)
+            var resumed = retired
+            resumed.storageStop = nil
+            try await store.saveUsagePublicationRun(resumed, replacing: retired, explicitlyResumingStorage: true)
+            let stop = try await store.usagePublicationStorageStop(for: plan.key)
+            XCTAssertNil(stop)
+        }
+    }
+
     func testMissingRunPointerWithPersistedPlanRequiresRecovery() async throws {
         let store = try await fixtureStore()
         let plan = try plan()
@@ -614,6 +642,24 @@ extension UsagePublicationJournalTests {
             try await store.replaceUsagePublicationOwnerMirror(empty, for: original.key)
             XCTFail("A verified owner head may never move backwards")
         } catch UsagePublicationJournalError.invalidTarget {}
+    }
+
+    func testReadingOneBatchDoesNotLoadAnotherBatchPayload() async throws {
+        let store = try await fixtureStore()
+        let original = try plan()
+        let plan = try original.resplit(mirror: empty, budget: 6500)
+        XCTAssertGreaterThan(plan.batches.count, 1)
+        try await store.installUsagePublicationPlan(plan, fingerprints: fingerprints(plan))
+        let laterID = try XCTUnwrap(plan.batches.last?.first?.id)
+        let db = try await store.db()
+        try db.run("UPDATE usage_publication_journal SET body=X'00' WHERE category='target-record' AND id LIKE ?",
+                   [.text("%/" + laterID)])
+        let first = try await store.usagePublicationBatch(plan.header, index: 0)
+        XCTAssertEqual(first.map(\.identifier), plan.batches[0].map(\.id))
+        do {
+            _ = try await store.usagePublicationBatch(plan.header, index: plan.batches.count - 1)
+            XCTFail("The damaged batch must require recovery before signing")
+        } catch UsagePublicationRecovery.damagedJournal {}
     }
 
     func testReceiptAndPhaseCASDoNotLoadTargetAndRecoveredReceiptOnlyAdvances() async throws {

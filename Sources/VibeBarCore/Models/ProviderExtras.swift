@@ -49,6 +49,15 @@ public struct OllamaCreditUsage: Codable, Hashable, Sendable {
     public let monthlyUsedUSD: Double?
     public let refillText: String?
 
+    /// What a card may draw. Cost privacy withholds the balance and the
+    /// month's spend, and a refill note that names a sum.
+    public func displayed(hidesMoney: Bool) -> OllamaCreditUsage? {
+        guard hidesMoney else { return self }
+        guard let note = refillText.flatMap({ QuotaFigureTitle.detail($0, repeating: nil, hidesMoney: true) })
+        else { return nil }
+        return OllamaCreditUsage(balanceUSD: nil, monthlyUsedUSD: nil, refillText: note)
+    }
+
     var hasReportedAmounts: Bool {
         [balanceUSD, monthlyUsedUSD].contains { amount in
             guard let amount else { return false }

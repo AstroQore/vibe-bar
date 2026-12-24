@@ -59,6 +59,14 @@ public enum SubscriptionCredits: Codable, Hashable, Sendable {
         return current.filter { $0.kind != .duetDaily }
     }
 
+    /// The grant whose dollars belong under `bucket`. None when the drawn
+    /// percentage is another device's reading: these are this Mac's dollars,
+    /// and an equal percentage does not make them the same.
+    public func promotion(for bucket: QuotaBucket, at now: Date) -> Promotion? {
+        guard case let .claude(_, promotions) = self, !bucket.showsAnotherDevicesReading else { return nil }
+        return Self.currentPromotions(promotions, at: now).first { $0.matches(bucket) }
+    }
+
     public struct Promotion: Codable, Hashable, Sendable {
         public enum Kind: String, Codable, Sendable { case duetWeekly, duetDaily, cloud }
         public let kind: Kind
@@ -66,6 +74,10 @@ public enum SubscriptionCredits: Codable, Hashable, Sendable {
         public let remainingUSD: Double
         public let resetsAt: Date?
         public let expiresAt: Date?
+
+        public var amount: QuotaAmount? {
+            QuotaAmount(remaining: remainingUSD, limit: limitUSD, currencyCode: "USD")
+        }
 
         public var bucketID: String? {
             switch kind {

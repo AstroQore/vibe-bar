@@ -329,6 +329,21 @@ extension SyncViewer {
         package let omittable: Set<String>
         package let inputOwners: [String: SyncUsageSummary.InputOwner]
         package let usageOwners: [String]
+
+        /// The planner and replay checker use the same validated decision set.
+        package func usagePublicationHandoffDigest(previous: SyncUsageSummary.PublishedResult?) throws -> String {
+            var input = UsageSummaryInput(now: 0, pricing: .init(revision: "", digest: ""), handoffs: handoffs,
+                validClaims: authority.validClaims,
+                reference: .init(states: try previous?.states.map(SyncUsageSummary.state) ?? []),
+                unavailableSummaryOwners: unavailableSummaryOwners)
+            input.bindingReceipts = bindingReceipts
+            return try Self.handoffDigest(SyncUsageSummary.validHandoffs(input).keys.sorted())
+        }
+
+        static func handoffDigest(_ decisions: [String]) throws -> String {
+            try SyncCrypto.b64(SyncCrypto.sha(SyncJSON.array(decisions.map(SyncJSON.string)).encoded()))
+        }
+
     }
 
     package func usageSummaryControls(pin: SyncRosterPin, mark: SyncStore.UsageSummaryReadMark,

@@ -287,12 +287,26 @@ extension SyncUsageSummary {
                                   days: [SyncJSON], states: [SyncJSON], previousInputs: [InputHead] = [],
                                   omittable: Set<String> = [], supportedVersion: Int64 = 1,
                                   revokedInputsPending: Bool = false, usageOwners: [String: InputOwner] = [:]) -> Acceptance {
-        guard let claim = authority.current, owner == claim.publisher, manifest.claim == claim.digest else { return .wrongAuthority }
-        guard manifest.projectionVersion <= supportedVersion else { return .unsupportedVersion }
-        let omittable = omittable.union(usageOwners.compactMap { $0.value.canOmit ? $0.key : nil })
+        let inputs = manifestInputAcceptance(manifest, owner: owner, authority: authority, previousInputs: previousInputs,
+            omittable: omittable, supportedVersion: supportedVersion, revokedInputsPending: revokedInputsPending,
+            usageOwners: usageOwners)
+        if inputs == .wrongAuthority || inputs == .unsupportedVersion { return inputs }
         guard manifest.dayCount == days.count, manifest.stateCount == states.count,
               days.allSatisfy({ (try? day($0)) != nil }), states.allSatisfy({ (try? state($0)) != nil }),
               (try? summaryDigest(days: days, states: states)) == manifest.summaryDigest else { return .resultMismatch }
+        return inputs
+    }
+
+    /// The input half of A8 shared by the reader and the publication transport.
+    /// The reader verifies result bytes, and the transport verifies its saved
+    /// target against the owner's verified stream separately.
+    static func manifestInputAcceptance(_ manifest: Manifest, owner: String, authority: Authority,
+                                        previousInputs: [InputHead], omittable: Set<String>,
+                                        supportedVersion: Int64 = 1, revokedInputsPending: Bool,
+                                        usageOwners: [String: InputOwner]) -> Acceptance {
+        guard let claim = authority.current, owner == claim.publisher, manifest.claim == claim.digest else { return .wrongAuthority }
+        guard manifest.projectionVersion <= supportedVersion else { return .unsupportedVersion }
+        let omittable = omittable.union(usageOwners.compactMap { $0.value.canOmit ? $0.key : nil })
         if revokedInputsPending { return .awaitingFloor }
         let present = Set(manifest.inputs.map(\.owner))
         let unread = Set(usageOwners.compactMap { $0.value.revoked && !$0.value.verified ? $0.key : nil })

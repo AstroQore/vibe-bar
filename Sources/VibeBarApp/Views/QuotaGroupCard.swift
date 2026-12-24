@@ -655,6 +655,7 @@ struct QuotaGroupCard: View {
                 .font(.system(size: density.subtitleFontSize, weight: .semibold))
                 .foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)
+            QuotaAmountCaption(bucket: bucket, mode: mode, fontSize: density.subtitleFontSize)
             if item.tool == .claude {
                 QuotaCreditCaption(accountId: item.accountId, bucket: bucket, mode: mode, now: now,
                                    fontSize: density.subtitleFontSize)

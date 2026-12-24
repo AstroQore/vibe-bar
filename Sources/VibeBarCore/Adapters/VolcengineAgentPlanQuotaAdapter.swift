@@ -321,7 +321,8 @@ enum VolcengineAgentPlanResponseParser {
             shortLabel: kind.shortLabel,
             usedPercent: percent,
             resetAt: resetAt,
-            rawWindowSeconds: kind.windowSeconds
+            rawWindowSeconds: kind.windowSeconds,
+            amount: QuotaAmount(used: window.used, limit: quota)
         )
     }
 
