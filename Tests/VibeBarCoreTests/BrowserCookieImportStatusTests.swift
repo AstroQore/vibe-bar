@@ -235,6 +235,78 @@ final class BrowserCookieImportStatusTests: XCTestCase {
         XCTAssertEqual(failures("sessionKey"), [.noSession])
     }
 
+    /// Runs a ChatGPT import against a synthetic Chrome profile whose cookie
+    /// file is `database`, with `names` as the cookies that were readable, over
+    /// an already saved header. Returns the header saved afterwards.
+    private func importChatGPT(
+        _ names: [String], database: URL, clicked: Bool = true
+    ) throws -> (imported: Bool, saved: String, failures: [BrowserCookieImportFailure]) {
+        let home = try temporaryDirectory()
+        let profile = home.appendingPathComponent("Library/Application Support/Google/Chrome/Default")
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: database, to: profile.appendingPathComponent("Cookies"))
+        let client = BrowserCookieClient(configuration: .init(homeDirectories: [home]))
+        let found = try XCTUnwrap(client.stores(for: .chrome).first { $0.databaseURL != nil })
+        let records = names.map {
+            BrowserCookieRecord(
+                domain: "chatgpt.com", name: $0, path: "/", value: "new", expires: nil, isSecure: true, isHTTPOnly: true
+            )
+        }
+        let detection = BrowserDetection(
+            homeDirectory: home.path,
+            fileExists: { $0.hasSuffix(".app") || FileManager.default.fileExists(atPath: $0) }
+        )
+        let report = clicked ? BrowserCookieImportReport(access: { _ in .readable }) : nil
+        return try SecureCookieHeaderStore.withInMemoryStoreForTesting(homeDirectory: home.path) {
+            try OpenAIWebCookieStore.writeCookieHeader("\(Self.chatGPTLogin)=old", source: .browser)
+            let result = try OpenAIBrowserCookieImporter.importAndStoreFromBrowsers(
+                allowKeychainPrompt: true, importOrder: [.chrome], detection: detection, client: client,
+                report: report, read: { _ in [BrowserCookieStoreRecords(store: found, records: records)] }
+            )
+            return (result != nil, try OpenAIWebCookieStore.readCookieHeader(source: .browser), report?.failures ?? [])
+        }
+    }
+
+    private static let chatGPTLogin = "__Secure-next-auth.session-token"
+
+    func testAClickedChatGPTImportWithoutTheLoginKeepsTheSavedHeader() throws {
+        let garbage = try temporaryDirectory().appendingPathComponent("Garbage")
+        try Data(repeating: 0x41, count: 4096).write(to: garbage)
+        for (database, failure) in [
+            (garbage, .storeUnreadable(.chrome)),
+            (try store("'.chatgpt.com', '\(Self.chatGPTLogin)', '', x'763130AA', 0"), .dataUnusable(.chrome)),
+            (try store("'.chatgpt.com', 'oai-did', '', x'763130AA', 0"), .noSession)
+        ] as [(URL, BrowserCookieImportFailure)] {
+            let outcome = try importChatGPT(["oai-did", "cf_clearance"], database: database)
+            XCTAssertFalse(outcome.imported)
+            XCTAssertEqual(outcome.saved, "\(Self.chatGPTLogin)=old")
+            XCTAssertEqual(outcome.failures, [failure])
+        }
+    }
+
+    func testAReadableChatGPTLoginIsSavedEvenWhenTheProbeWouldFail() throws {
+        let garbage = try temporaryDirectory().appendingPathComponent("Garbage")
+        try Data(repeating: 0x41, count: 4096).write(to: garbage)
+        let outcome = try importChatGPT([Self.chatGPTLogin, "oai-did"], database: garbage)
+        XCTAssertTrue(outcome.imported)
+        XCTAssertEqual(outcome.saved, "\(Self.chatGPTLogin)=new; oai-did=new")
+    }
+
+    func testABackgroundChatGPTImportStillTakesAnyUsefulCookie() throws {
+        let outcome = try importChatGPT(["oai-did"], database: try store(), clicked: false)
+        XCTAssertTrue(outcome.imported)
+        XCTAssertEqual(outcome.saved, "oai-did=new")
+    }
+
+    /// The other importers refuse to build a header without the login, so a
+    /// clicked import has nothing to save.
+    func testTheOtherImportersNeedTheirLoginCookie() {
+        let others = [(name: "cf_clearance", value: "synthetic"), (name: "NID", value: "synthetic")]
+        XCTAssertNil(ClaudeBrowserCookieImporter.sessionHeader(from: others))
+        XCTAssertNil(GeminiBrowserCookieImporter.sessionHeader(from: others))
+        XCTAssertNil(GrokBrowserCookieImporter.sessionHeader(from: others))
+    }
+
     func testAMiscImportReportsAnUnreadableBrowser() {
         func outcome(_ failure: BrowserCookieImportFailure?) -> MiscCookieResolver.BatchImportOutcome.Result {
             MiscCookieResolver.AttemptedImport(session: nil, blockedByCooldown: [], failure: failure).emptyOutcome

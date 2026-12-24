@@ -15,13 +15,18 @@ public enum OpenAIBrowserCookieImporter {
         prefixes: ["__Secure-next-auth.session-token."]
     )
 
+    /// - Parameters:
+    ///   - report: passed for an import the user asked for, which then saves
+    ///     nothing unless a login cookie was read.
+    ///   - read: replaces the browser read, for tests.
     public static func importAndStoreFromBrowsers(
         allowKeychainPrompt: Bool = false,
         importOrder: BrowserCookieImportOrder = BrowserCookieImportPreference.order,
         detection: BrowserDetection = BrowserDetection(),
         client: BrowserCookieClient = BrowserCookieClient(),
         logger: ((String) -> Void)? = nil,
-        report: BrowserCookieImportReport? = nil
+        report: BrowserCookieImportReport? = nil,
+        read: ((Browser) throws -> [BrowserCookieStoreRecords])? = nil
     ) throws -> Result? {
         guard let result = importFromBrowsers(
             allowKeychainPrompt: allowKeychainPrompt,
@@ -29,7 +34,8 @@ public enum OpenAIBrowserCookieImporter {
             detection: detection,
             client: client,
             logger: logger,
-            report: report
+            report: report,
+            read: read
         ) else {
             return nil
         }
@@ -43,7 +49,8 @@ public enum OpenAIBrowserCookieImporter {
         detection: BrowserDetection = BrowserDetection(),
         client: BrowserCookieClient = BrowserCookieClient(),
         logger: ((String) -> Void)? = nil,
-        report: BrowserCookieImportReport? = nil
+        report: BrowserCookieImportReport? = nil,
+        read: ((Browser) throws -> [BrowserCookieStoreRecords])? = nil
     ) -> Result? {
         let candidates = importOrder.cookieImportCandidates(
             using: detection,
@@ -57,7 +64,7 @@ public enum OpenAIBrowserCookieImporter {
         for browser in candidates {
             let stores: [BrowserCookieStoreRecords]
             do {
-                stores = try client.vibeBarRecords(
+                stores = try read?(browser) ?? client.vibeBarRecords(
                     matching: query,
                     in: browser,
                     allowKeychainPrompt: allowKeychainPrompt,
@@ -70,17 +77,11 @@ public enum OpenAIBrowserCookieImporter {
                 continue
             }
 
-            // Any useful cookie makes a header here, so a login cookie that
-            // could not be decrypted would otherwise pass for a good import.
-            if let report, !stores.contains(where: { $0.records.contains { isLoginCookie($0.name) } }),
-               BrowserCookieImportReport.lockedLogin(
-                   in: browser, read: stores, login: loginCookies, domains: cookieDomains, client: client
-               ) == .present {
-                report.record(.dataUnusable(browser))
-                continue
-            }
-
             for store in stores {
+                // Any useful cookie makes a header here. An import the user
+                // asked for must not save one without the login, least of all
+                // over a header that works; the reason is recorded below.
+                if report != nil, !store.records.contains(where: isLoginCookie) { continue }
                 let pairs = store.records.map { record in
                     (name: record.name, value: record.value)
                 }
@@ -100,7 +101,9 @@ public enum OpenAIBrowserCookieImporter {
         return nil
     }
 
-    private static func isLoginCookie(_ name: String) -> Bool {
-        loginCookies.names.contains(name) || loginCookies.prefixes.contains { name.hasPrefix($0) }
+    private static func isLoginCookie(_ record: BrowserCookieRecord) -> Bool {
+        !record.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && (loginCookies.names.contains(record.name)
+                || loginCookies.prefixes.contains { record.name.hasPrefix($0) })
     }
 }
