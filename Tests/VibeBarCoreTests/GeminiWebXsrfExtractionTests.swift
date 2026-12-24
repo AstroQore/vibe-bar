@@ -93,7 +93,7 @@ final class GeminiWebXsrfExtractionTests: XCTestCase {
             return (response, Self.wireFormat(inner: "[6,[[1,0,1,[[1779469511,0]]],[1,0,2,[[1780074311,0]]]],false]"))
         }
 
-        let snapshot = try await GeminiWebQuotaFetcher(session: session).fetch(
+        let snapshot = try await GeminiWebQuotaFetcher(session: session, recipeProvider: { .fallback }).fetch(
             cookieHeader: "__Secure-1PSID=synthetic"
         )
 

@@ -183,9 +183,12 @@ also treats a reading older than `stale_after_seconds` as stale.
 A record with additions that would exceed 400 KiB drops shares first,
 then the additions, before it is refused. The reduced form keeps only an
 empty `presentation` object and each account's `device_local` flag, so a
-viewer still knows which accounts are per device. A writer publishes every
-account it holds, visible or not: the presentation tells a viewer which
-ones the Mac shows.
+viewer still knows which accounts are per device. A writer rebuilds the
+snapshot from its current automatically polled accounts. This
+includes core accounts hidden on the Overview. An account missing from the
+current probe is withdrawn, including when its credentials are temporarily
+unavailable. Writers and the Mac sync reader cap quota snapshots at 30 days
+from their fetched_at.
 
 ### Display folding
 
