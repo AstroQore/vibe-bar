@@ -24,14 +24,16 @@ public enum GrokBrowserCookieImporter {
         importOrder: BrowserCookieImportOrder = BrowserCookieImportPreference.order,
         detection: BrowserDetection = BrowserDetection(),
         client: BrowserCookieClient = BrowserCookieClient(),
-        logger: ((String) -> Void)? = nil
+        logger: ((String) -> Void)? = nil,
+        report: BrowserCookieImportReport? = nil
     ) throws -> Result? {
         guard let result = importFromBrowsers(
             allowKeychainPrompt: allowKeychainPrompt,
             importOrder: importOrder,
             detection: detection,
             client: client,
-            logger: logger
+            logger: logger,
+            report: report
         ) else {
             return nil
         }
@@ -44,12 +46,14 @@ public enum GrokBrowserCookieImporter {
         importOrder: BrowserCookieImportOrder = BrowserCookieImportPreference.order,
         detection: BrowserDetection = BrowserDetection(),
         client: BrowserCookieClient = BrowserCookieClient(),
-        logger: ((String) -> Void)? = nil
+        logger: ((String) -> Void)? = nil,
+        report: BrowserCookieImportReport? = nil
     ) -> Result? {
         let candidates = importOrder.cookieImportCandidates(
             using: detection,
             allowKeychainPrompt: allowKeychainPrompt
         )
+        report?.recordHidden(in: importOrder, detection: detection)
         guard !candidates.isEmpty else { return nil }
 
         let query = BrowserCookieQuery(domains: cookieDomains)
@@ -65,6 +69,7 @@ public enum GrokBrowserCookieImporter {
                 )
             } catch {
                 BrowserCookieAccessGate.recordIfNeeded(error)
+                report?.recordError(error, browser: browser)
                 logger?("\(browser.displayName) Grok cookie import failed: \(SafeLog.sanitize(error.localizedDescription))")
                 continue
             }
@@ -79,6 +84,12 @@ public enum GrokBrowserCookieImporter {
                     cookieCount: store.records.count
                 )
             }
+            report?.recordNoSession(
+                in: browser,
+                foundCookies: !stores.isEmpty,
+                domains: cookieDomains,
+                client: client
+            )
         }
         return nil
     }

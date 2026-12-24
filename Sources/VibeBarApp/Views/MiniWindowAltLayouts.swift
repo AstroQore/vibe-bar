@@ -331,7 +331,7 @@ struct MiniLedgerLayout: View {
         }
         .padding(.leading, MiniLedgerMetrics.rowIndent)
         .frame(height: MiniLedgerMetrics.rowHeight)
-        .help(miniEntryHelp(entry))
+        .miniQuotaReading(tool: entry.tool, help: miniEntryHelp(entry))
         .surfaceItem(entry.id)
     }
 }
@@ -502,8 +502,9 @@ struct MiniStripLayout: View {
                 .font(.system(size: 10.5, weight: .bold, design: .rounded).monospacedDigit())
                 .foregroundStyle(color)
         }
-        .help(
-            L10n.Quota.Mini.rowHelp(
+        .miniQuotaReading(
+            tool: entry.tool,
+            help: L10n.Quota.Mini.rowHelp(
                 subProvider: entry.subProviderDisplayName,
                 row: entry.rowLabel,
                 percent: Int(percent.rounded())
@@ -531,8 +532,9 @@ struct MiniStripLayout: View {
                 .foregroundStyle(color)
         }
         .frame(width: width, alignment: .leading)
-        .help(
-            L10n.Quota.Mini.rowHelp(
+        .miniQuotaReading(
+            tool: entry.tool,
+            help: L10n.Quota.Mini.rowHelp(
                 subProvider: entry.subProviderDisplayName,
                 row: entry.rowLabel,
                 percent: Int(percent.rounded())
@@ -657,7 +659,7 @@ struct MiniTileLayout: View {
             .padding(.leading, 4)
         }
         .frame(width: MiniTileMetrics.tileWidth, height: MiniTileMetrics.tileHeight)
-        .help(miniTileHelp(entry))
+        .miniQuotaReading(tool: entry.tool, help: miniTileHelp(entry))
         .surfaceItem(entry.id)
     }
 }
@@ -740,12 +742,15 @@ struct MiniFocusLayout: View {
                         .font(.system(size: 19, weight: .bold, design: .rounded).monospacedDigit())
                         .foregroundStyle(color)
                 }
+                .miniQuotaReading(tool: headline.tool, help: miniEntryHelp(headline))
                 .padding(.top, 2)
                 otherBucketsLine(page: page, headline: headline, mode: mode)
+                    .miniQuotaReading(tool: headline.tool, help: miniEntryHelp(headline))
                 Text(forecast.map { miniForecastLine($0, now: now) } ?? resetLine(headline, now: now))
                     .font(.system(size: 9, weight: .semibold, design: .rounded).monospacedDigit())
                     .foregroundStyle(miniForecastColor(forecast))
                     .lineLimit(1)
+                    .miniQuotaReading(tool: headline.tool, help: miniEntryHelp(headline))
                 HStack(spacing: 6) {
                     if pages.count <= 8 {
                         ForEach(0..<pages.count, id: \.self) { dot in
@@ -840,6 +845,9 @@ struct MiniRailLayout: View {
 
     @EnvironmentObject var settingsStore: SettingsStore
 
+    @EnvironmentObject private var environment: AppEnvironment
+    @EnvironmentObject private var quotaService: QuotaService
+
     var body: some View {
         StableClock(interval: 60) { tickDate in
             content(now: tickDate)
@@ -892,7 +900,10 @@ struct MiniRailLayout: View {
                     events: events,
                     now: now,
                     horizonDays: MiniRailMetrics.horizonDays,
-                    laneHeight: MiniRailMetrics.laneHeight
+                    laneHeight: MiniRailMetrics.laneHeight,
+                    staleTools: Set(Set(events.map(\.tool)).filter {
+                        environment.quotaReading(accountId: environment.account(for: $0)?.id, now: now).isStale
+                    })
                 )
                 .frame(width: MiniRailMetrics.railWidth)
                 VStack(spacing: 0) {
@@ -922,6 +933,7 @@ struct MiniRailLayout: View {
             Text(L10n.Quota.Upcoming.gain(gain: Int(event.gainPercent.rounded())))
                 .font(.system(size: 9.5, weight: .bold, design: .rounded).monospacedDigit())
                 .foregroundStyle(Theme.barColor(percent: event.remainingPercent, mode: .remaining))
+                .miniQuotaReading(tool: event.tool, help: event.label)
             Text(ResetCountdownFormatter.string(from: event.resetAt, now: now) ?? "—")
                 .font(.system(size: 9, design: .rounded).monospacedDigit())
                 .foregroundStyle(.secondary)

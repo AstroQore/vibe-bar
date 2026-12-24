@@ -246,11 +246,17 @@ struct QuotaGroupCard: View {
                 emptyText(emptyMessage)
             } else {
                 ForEach(module.rows) { row in
-                    self.row(for: row)
-                        // The last reading of an account that needs signing
+                    let reading = environment.quotaReading(
+                        accountId: row.accountId,
+                        needsAction: needsAccountAction(row.accountId),
+                        now: now
+                    )
+                    self.row(for: row, isStale: reading.isStale)
+                        // A reading past the stale threshold loses its status
+                        // colours. The last reading of an account that needs signing
                         // in again is context, not its state; the header's
                         // warning says what is wrong.
-                        .opacity(needsAccountAction(row.accountId) ? 0.5 : 1)
+                        .quotaReading(reading)
                 }
                 groupHistoryChart
             }
@@ -528,12 +534,12 @@ struct QuotaGroupCard: View {
     // MARK: - Rows
 
     @ViewBuilder
-    private func row(for item: QuotaGroupModule.Row) -> some View {
-        percentageRow(for: item)
+    private func row(for item: QuotaGroupModule.Row, isStale: Bool) -> some View {
+        percentageRow(for: item, isStale: isStale)
     }
 
     @ViewBuilder
-    private func percentageRow(for item: QuotaGroupModule.Row) -> some View {
+    private func percentageRow(for item: QuotaGroupModule.Row, isStale: Bool) -> some View {
         let bucket = item.bucket
         let pace = UsagePace.compute(bucket: bucket, now: now, allowsPostResetGrace: true)
         let forecast = paceForecast(for: item)
@@ -558,6 +564,9 @@ struct QuotaGroupCard: View {
             return nil
         }()
         let isExpired = resetStatus?.isExpired ?? false
+        // A stale row is already pulled back as a whole; dimming its bar
+        // twice would erase it.
+        let barOpacity = isExpired && !isStale ? 0.45 : 1
         VStack(alignment: .leading, spacing: density.bucketRowSpacing) {
             HStack(alignment: .firstTextBaseline) {
                 Text(QuotaGroupLabelLocalizer.displayComposed(bucket.title))
@@ -602,11 +611,11 @@ struct QuotaGroupCard: View {
                     ? breakdown.map { QuotaProductTrackLayer(breakdown: $0, usedPercent: bucket.usedPercent) }
                     : nil
             )
-                .opacity(isExpired ? 0.45 : 1)
+                .opacity(barOpacity)
             if let breakdown {
                 if mode == .used {
                     QuotaProductStrip(breakdown: breakdown, usedPercent: bucket.usedPercent, barHeight: max(10, density.bucketBarHeight))
-                        .opacity(isExpired ? 0.45 : 1)
+                        .opacity(barOpacity)
                         .padding(.top, -1)
                 }
             }

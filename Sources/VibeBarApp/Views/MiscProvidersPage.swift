@@ -348,10 +348,15 @@ private struct MiscQuotaBody: View {
                 if readingIsSuperseded, let visibleError {
                     compactErrorText(visibleError.userFacingMessage)
                 }
+                let reading = QuotaReadingAppearance.resolve(
+                    lastSuccessAt: lastUpdated,
+                    staleAfter: TimeInterval(settingsStore.settings.quotaStaleAfterSeconds),
+                    needsAction: readingIsSuperseded
+                )
                 ForEach(quota.buckets) { bucket in
                     miscBucketRow(bucket)
                 }
-                .opacity(readingIsSuperseded ? 0.5 : 1)
+                .quotaReading(reading)
                 if let credits {
                     if !quota.buckets.isEmpty { Divider().opacity(0.2) }
                     ollamaCreditDetails(credits)

@@ -75,6 +75,13 @@ struct MiniCanvasView: View {
         let color = elementColor(element, field: field, percent: percent)
         let stroke = min(element.thickness, min(element.width, element.height) / 4)
         let label = field.map(MenuBarTokenNaming.fieldTitle) ?? L10n.Settings.MiniCanvas.unavailable
+        // Preset widgets style their own reading; a label or custom text shows
+        // no reading at all.
+        let showsReading = element.kind.presetMode == nil
+            && !(element.kind == .text && (element.textContent == .custom || element.textContent == .label))
+        let reading = showsReading
+            ? environment.quotaReading(accountId: field.flatMap { environment.account(for: $0.tool)?.id })
+            : .current
         return Group {
             switch element.kind {
             case .text:
@@ -127,12 +134,13 @@ struct MiniCanvasView: View {
                 }
             }
         }
+        .quotaReading(reading)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(element.kind == .text
                             ? Self.resolvedText(element, label: label, percent: percent, bucket: bucket, now: now)
                             : "\(element.kind.title) · \(label)")
         .accessibilityValue(percent.map { L10n.Common.percent(value: Int($0.rounded())) } ?? L10n.Settings.MiniCanvas.unavailable)
-        .help(label)
+        .help(reading.note.map { "\(label) · \($0)" } ?? label)
     }
 
     static func resolvedText(_ element: MiniCanvasElement, label: String, percent: Double?, bucket: QuotaBucket?, now: Date) -> String {

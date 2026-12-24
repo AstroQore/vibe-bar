@@ -2504,14 +2504,17 @@ struct ProviderQuotaCard: View {
                     messageRow(text: actionError.userFacingMessage, color: .red)
                 }
                 PageClock(interval: 30) { tickDate in
+                    let reading = environment.quotaReading(
+                        accountId: bucketAccountId, needsAction: actionError != nil, now: tickDate
+                    )
                     VStack(alignment: .leading, spacing: density.cardSpacing) {
-                        bucketContent(buckets, accountId: bucketAccountId, now: tickDate)
+                        bucketContent(buckets, accountId: bucketAccountId, isStale: reading.isStale, now: tickDate)
                         if let creditQuota, creditQuota.providerExtras != nil {
                             SubscriptionCreditRows(quota: creditQuota, density: density, now: tickDate)
                         }
                     }
+                    .quotaReading(reading)
                 }
-                .opacity(actionError == nil ? 1 : 0.5)
                 if let remote = syncedReading {
                     PageClock(interval: 30) { now in
                         Label(DeviceSyncQuotaOverlay.note(remote, devices: environment.deviceSync.devices, now: now),
@@ -2661,6 +2664,7 @@ struct ProviderQuotaCard: View {
     private func bucketContent(
         _ buckets: [QuotaBucket],
         accountId: String?,
+        isStale: Bool,
         now: Date
     ) -> some View {
         let split = QuotaBucketGroups.split(buckets, title: QuotaGroupLabelLocalizer.display)
@@ -2675,7 +2679,8 @@ struct ProviderQuotaCard: View {
                         bucket: bucket,
                         mode: settingsStore.displayMode,
                         density: density,
-                        now: now
+                        now: now,
+                        isStale: isStale
                     )
                 }
             }
@@ -2700,7 +2705,8 @@ struct ProviderQuotaCard: View {
                                 bucket: bucket,
                                 mode: settingsStore.displayMode,
                                 density: density,
-                                now: now
+                                now: now,
+                                isStale: isStale
                             )
                         }
                     }
@@ -2797,6 +2803,9 @@ struct ProviderBucketRow: View {
     /// visible cadence is unchanged (30 s, minute-granular countdowns); only
     /// the owner of the clock moved up one level.
     let now: Date
+    /// The enclosing card already draws this reading as stale, so the row
+    /// does not dim its bar a second time.
+    var isStale = false
 
     @EnvironmentObject var environment: AppEnvironment
     @EnvironmentObject var quotaService: QuotaService
@@ -2820,6 +2829,7 @@ struct ProviderBucketRow: View {
             return nil
         }()
         let isExpired = resetStatus?.isExpired ?? false
+        let barOpacity = isExpired && !isStale ? 0.45 : 1
         VStack(alignment: .leading, spacing: density.bucketRowSpacing) {
             HStack(alignment: .firstTextBaseline) {
                 Text(QuotaGroupLabelLocalizer.displayComposed(bucket.title))
@@ -2866,11 +2876,11 @@ struct ProviderBucketRow: View {
                     ? breakdown.map { QuotaProductTrackLayer(breakdown: $0, usedPercent: bucket.usedPercent) }
                     : nil
             )
-            .opacity(isExpired ? 0.45 : 1)
+            .opacity(barOpacity)
             if let breakdown {
                 if mode == .used {
                     QuotaProductStrip(breakdown: breakdown, usedPercent: bucket.usedPercent, barHeight: density.bucketBarHeight)
-                        .opacity(isExpired ? 0.45 : 1)
+                        .opacity(barOpacity)
                         .padding(.top, -1)
                 }
                 QuotaShareLegend(breakdown: breakdown, fontSize: density.resetCountdownFontSize)

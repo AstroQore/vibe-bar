@@ -351,6 +351,9 @@ public enum MiscCookieResolver {
             case cookiesDisabled
             /// A session was found but the Keychain write failed.
             case saveFailed
+            /// A browser's cookies could not be read or used at all, so
+            /// signing in again would not help.
+            case browserUnreadable(BrowserCookieImportFailure)
         }
 
         public let tool: ToolType
@@ -645,11 +648,21 @@ public enum MiscCookieResolver {
     struct AttemptedImport {
         let session: BrowserImportResult?
         let blockedByCooldown: [BrowserCookieAccessGate.Cooldown]
+        /// The leading reason nothing was found, when the walk recorded one.
+        var failure: BrowserCookieImportFailure?
 
         /// How to report an attempt that stored nothing.
         var emptyOutcome: BatchImportOutcome.Result {
             guard let blocked = blockedByCooldown.min(by: { $0.until < $1.until }) else {
-                return .noSessionFound
+                switch failure {
+                case let failure?:
+                    switch failure {
+                    case .storeUnreadable, .dataUnusable: return .browserUnreadable(failure)
+                    default: return .noSessionFound
+                    }
+                case nil:
+                    return .noSessionFound
+                }
             }
             return .keychainCooldown(browser: blocked.browserName, until: blocked.until)
         }
@@ -659,6 +672,12 @@ public enum MiscCookieResolver {
     /// synchronous and single-threaded; it never escapes the call.
     final class BrowserImportAttempt {
         private(set) var blocked: [BrowserCookieAccessGate.Cooldown] = []
+        /// Set only for an import the user asked for.
+        let report: BrowserCookieImportReport?
+
+        init(report: BrowserCookieImportReport? = nil) {
+            self.report = report
+        }
 
         func record(_ cooldown: BrowserCookieAccessGate.Cooldown) {
             guard !blocked.contains(where: { $0.browserName == cooldown.browserName }) else { return }
@@ -674,7 +693,9 @@ public enum MiscCookieResolver {
         context: BrowserImportContext = BrowserImportContext(),
         now: Date = Date()
     ) -> AttemptedImport {
-        let attempt = BrowserImportAttempt()
+        let probe = BrowserDataAccessProbe(homeDirectory: context.homeDirectory.path)
+        let report = BrowserCookieImportReport { probe.check($0) }
+        let attempt = BrowserImportAttempt(report: report)
         let session = browserSessions(
             spec: spec,
             settings: settings,
@@ -684,7 +705,11 @@ public enum MiscCookieResolver {
             attempt: attempt,
             now: now
         ).first
-        return AttemptedImport(session: session, blockedByCooldown: attempt.blocked)
+        return AttemptedImport(
+            session: session,
+            blockedByCooldown: attempt.blocked,
+            failure: session == nil ? report.failures.first : nil
+        )
     }
 
     /// Walk the candidate browsers and return every usable session for
@@ -834,6 +859,7 @@ public enum MiscCookieResolver {
             allowKeychainPrompt: allowKeychainPrompt,
             warmKeychainBrowsers: warm
         )
+        attempt.report?.recordHidden(in: searchOrder, detection: context.detection)
         guard !candidates.isEmpty else { return [] }
 
         let query = BrowserCookieQuery(domains: spec.domains)
@@ -855,6 +881,7 @@ public enum MiscCookieResolver {
                 if let cooldown = BrowserCookieAccessGate.recordIfNeeded(error, now: now) {
                     attempt.record(cooldown)
                 }
+                attempt.report?.recordError(error, browser: browser)
                 // A warm browser that suddenly refuses means the cached
                 // Safe Storage key is gone (keychain relocked, browser
                 // rotated it). Forget the warmth so we stop bypassing
@@ -879,6 +906,13 @@ public enum MiscCookieResolver {
                 collected.append(BrowserImportResult(header: header, sourceLabel: session.label))
                 if let maxSessions, collected.count >= maxSessions { return collected }
             }
+            attempt.report?.recordNoSession(
+                in: browser,
+                foundCookies: !records.isEmpty,
+                domains: spec.domains,
+                client: context.client,
+                now: now
+            )
         }
         return collected
     }

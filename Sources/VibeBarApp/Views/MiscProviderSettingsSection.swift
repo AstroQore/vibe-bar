@@ -1106,6 +1106,9 @@ struct CookieSourceControls: View {
         case .saveFailed:
             keychainCooldown = nil
             importStatus = "Found a session, but could not save it to Keychain."
+        case let .browserUnreadable(failure):
+            keychainCooldown = nil
+            importStatus = failure.message
         }
     }
 

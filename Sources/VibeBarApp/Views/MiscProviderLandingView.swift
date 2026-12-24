@@ -192,7 +192,7 @@ private struct OutcomeRow: View {
         case .noSessionFound:   return "minus.circle"
         case .keychainCooldown: return "lock.slash"
         case .cookiesDisabled:  return "slash.circle"
-        case .saveFailed:       return "exclamationmark.triangle"
+        case .saveFailed, .browserUnreadable: return "exclamationmark.triangle"
         }
     }
 
@@ -200,7 +200,7 @@ private struct OutcomeRow: View {
         switch outcome {
         case .imported:                         return .green
         case .noSessionFound, .cookiesDisabled: return .secondary
-        case .keychainCooldown, .saveFailed:    return .orange
+        case .keychainCooldown, .saveFailed, .browserUnreadable: return .orange
         }
     }
 
@@ -219,6 +219,8 @@ private struct OutcomeRow: View {
             return "Cookie sources turned off in settings.json"
         case .saveFailed:
             return "Could not save to Keychain"
+        case let .browserUnreadable(failure):
+            return failure.message
         }
     }
 

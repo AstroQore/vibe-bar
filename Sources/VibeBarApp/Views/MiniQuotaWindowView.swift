@@ -981,7 +981,7 @@ private struct MiniBranchRingCell: View {
                 .frame(height: MiniRingMetrics.resetHeight, alignment: .center)
         }
         .frame(width: MiniRingMetrics.cellWidth)
-        .help(miniCellHelp(tool: cell.tool, bucket: cell.bucket))
+        .miniQuotaReading(tool: cell.tool, help: miniCellHelp(tool: cell.tool, bucket: cell.bucket))
     }
 
     private func centerText(percent: Double) -> String {
@@ -1098,6 +1098,7 @@ private struct MiniRingCell: View {
                 .frame(height: MiniRingMetrics.resetHeight, alignment: .center)
         }
         .frame(width: MiniRingMetrics.cellWidth)
+        .miniQuotaReading(tool: cell.tool, help: miniCellHelp(tool: cell.tool, label: cell.resolvedLabel))
     }
 
     private func resetText(now: Date) -> String {
@@ -1498,7 +1499,7 @@ private struct MiniCompactBarCell: View {
                 .frame(height: MiniCompactMetrics.resetHeight, alignment: .center)
         }
         .frame(width: MiniCompactMetrics.cellWidth)
-        .help(data.help)
+        .miniQuotaReading(tool: data.tool, help: data.help)
     }
 
     private func centerText(percent: Double) -> String {

@@ -115,6 +115,8 @@ struct ResetLaneView: View {
     var horizonDays: Double = 7
     var laneHeight: CGFloat = 64
 
+    /// Providers whose reading is past the stale threshold: neutral markers.
+    var staleTools: Set<ToolType> = []
     @State private var hoveredEventID: String?
 
     var body: some View {
@@ -247,6 +249,7 @@ struct ResetLaneView: View {
             style: .continuous
         )
         .fill(Theme.barColor(percent: event.remainingPercent, mode: .remaining))
+        .saturation(staleTools.contains(event.tool) ? 0 : 1)
         .frame(width: 7, height: height)
         .overlay(
             UnevenRoundedRectangle(
