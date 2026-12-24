@@ -133,20 +133,41 @@ public enum MiscManualCookieRules {
         }
     }
 
+    /// Why a pasted header was not saved. Holds cookie names only, never the
+    /// header; the text is derived when read, so it follows the language.
+    public enum Rejection: Equatable, Sendable {
+        case missingCookies(tool: ToolType, names: [String])
+        case ollamaSessionMissing
+
+        public var message: String {
+            switch self {
+            case let .missingCookies(tool, names):
+                MiscManualCookieRules.message(tool: tool, missing: names)
+            case .ollamaSessionMissing:
+                L10n.Settings.Misc.ollamaCookieMissing
+            }
+        }
+    }
+
     /// `nil` when the header is usable; otherwise the message to show
     /// instead of saving it.
     public static func rejectionMessage(for tool: ToolType, header: String) -> String? {
+        rejection(for: tool, header: header)?.message
+    }
+
+    /// `nil` when the header is usable; otherwise why it is not.
+    public static func rejection(for tool: ToolType, header: String) -> Rejection? {
         let names = Set(CookieHeaderNormalizer.pairs(from: header)
             .filter { !$0.value.isEmpty }
             .map(\.name))
 
         let missing = requiredCookieNames(for: tool).filter { !names.contains($0) }
         if !missing.isEmpty {
-            return message(tool: tool, missing: missing)
+            return .missingCookies(tool: tool, names: missing)
         }
 
         if tool == .ollama, !OllamaQuotaAdapter.hasRecognizedSessionCookie(header) {
-            return L10n.Settings.Misc.ollamaCookieMissing
+            return .ollamaSessionMissing
         }
         return nil
     }

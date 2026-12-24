@@ -935,18 +935,41 @@ struct CookieSourceControls: View {
     let instanceID: String
     let manualPrompt: String
     var emphasis: Emphasis = .compact
+    /// The inputs are data and do not move with the language; this does, so
+    /// SwiftUI redraws the line when it changes.
+    private let language = LanguageStamp.current
 
     @EnvironmentObject var environment: AppEnvironment
     @EnvironmentObject var quotaService: QuotaService
 
     @State private var slots: [MiscCookieSlot] = []
     @State private var manualDraft: String = ""
-    @State private var importStatus: String?
+    @State private var importStatus: ImportStatus?
     /// Set when the last import found nothing because macOS Keychain
     /// access for a browser had been declined. Carries its own row with a
     /// "Retry now" button, because the fix is a gate reset rather than
     /// anything the user can do in the browser.
     @State private var keychainCooldown: KeychainCooldownNotice?
+
+    /// What the last action did. A localized line is kept as its reason and
+    /// worded when drawn, so it follows a language change.
+    private enum ImportStatus: Equatable {
+        case importing
+        case browserUnreadable(BrowserCookieImportFailure)
+        case pasteRejected(MiscManualCookieRules.Rejection)
+        /// Copy the catalog does not have yet: the same in every language.
+        /// Never pass an `L10n` string here.
+        case untranslated(String)
+
+        var message: String {
+            switch self {
+            case .importing: L10n.Onboarding.Cookies.importing
+            case let .browserUnreadable(failure): failure.message
+            case let .pasteRejected(rejection): rejection.message
+            case let .untranslated(text): text
+            }
+        }
+    }
 
     struct KeychainCooldownNotice: Equatable {
         let browser: String
@@ -1039,7 +1062,7 @@ struct CookieSourceControls: View {
                 }
             }
             if let importStatus {
-                Text(importStatus)
+                Text(importStatus.message)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1073,7 +1096,7 @@ struct CookieSourceControls: View {
 
     private func importNow() {
         guard let snapshotSpec = spec else { return }
-        importStatus = "Importing…"
+        importStatus = .importing
         keychainCooldown = nil
         let snapshotInstanceID = instanceID
         DispatchQueue.global(qos: .userInitiated).async {
@@ -1091,21 +1114,24 @@ struct CookieSourceControls: View {
         switch result {
         case .imported(let sourceLabel):
             keychainCooldown = nil
-            importStatus = "Imported from \(sourceLabel)."
+            importStatus = .untranslated("Imported from \(sourceLabel).")
             reloadSlots()
             triggerRefresh()
         case .noSessionFound:
             keychainCooldown = nil
-            importStatus = "No cookies found. Sign in at the provider in your browser, then retry."
+            importStatus = .untranslated("No cookies found. Sign in at the provider in your browser, then retry.")
         case let .keychainCooldown(browser, until):
             importStatus = nil
             keychainCooldown = KeychainCooldownNotice(browser: browser, until: until)
         case .cookiesDisabled:
             keychainCooldown = nil
-            importStatus = "Cookie sources are turned off for this provider in settings.json."
+            importStatus = .untranslated("Cookie sources are turned off for this provider in settings.json.")
         case .saveFailed:
             keychainCooldown = nil
-            importStatus = "Found a session, but could not save it to Keychain."
+            importStatus = .untranslated("Found a session, but could not save it to Keychain.")
+        case let .browserUnreadable(failure):
+            keychainCooldown = nil
+            importStatus = .browserUnreadable(failure)
         }
     }
 
@@ -1119,14 +1145,14 @@ struct CookieSourceControls: View {
         let trimmed = manualDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         guard let normalised = normalizedManualCookie(from: trimmed), !normalised.isEmpty else {
-            importStatus = missingCookieMessage
+            importStatus = .untranslated(missingCookieMessage)
             return
         }
         // Providers that ship the whole jar can't lean on `requiredNames`
         // to reject a useless paste, so check the one cookie their adapter
         // actually reads out of the header before storing it.
-        if let rejection = MiscManualCookieRules.rejectionMessage(for: tool, header: normalised) {
-            importStatus = rejection
+        if let rejection = MiscManualCookieRules.rejection(for: tool, header: normalised) {
+            importStatus = .pasteRejected(rejection)
             return
         }
         let slot = MiscCookieSlot(
@@ -1135,7 +1161,7 @@ struct CookieSourceControls: View {
             importedAt: Date(),
             origin: .manual
         )
-        importStatus = "Saving…"
+        importStatus = .untranslated("Saving…")
         let snapshotTool = tool
         let snapshotInstanceID = instanceID
         DispatchQueue.global(qos: .userInitiated).async {
@@ -1146,10 +1172,10 @@ struct CookieSourceControls: View {
             )
             DispatchQueue.main.async {
                 guard saved else {
-                    importStatus = "Could not save to Keychain."
+                    importStatus = .untranslated("Could not save to Keychain.")
                     return
                 }
-                importStatus = "Pasted cookie saved."
+                importStatus = .untranslated("Pasted cookie saved.")
                 manualDraft = ""
                 reloadSlots()
                 triggerRefresh()
@@ -1221,7 +1247,7 @@ struct CookieSourceControls: View {
             )
             DispatchQueue.main.async {
                 guard deleted else { return }
-                importStatus = "Removed \(snapshotSlot.sourceLabel)."
+                importStatus = .untranslated("Removed \(snapshotSlot.sourceLabel).")
                 reloadSlots()
                 triggerRefresh()
             }
