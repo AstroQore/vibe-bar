@@ -329,6 +329,15 @@ extension SyncViewer {
         package let omittable: Set<String>
         package let inputOwners: [String: SyncUsageSummary.InputOwner]
         package let usageOwners: [String]
+
+        /// D2 passes the frozen manifest after re-reading live input evidence.
+        /// The reader owns the A8 decision and its protocol-specific inputs.
+        func acceptUsagePublicationInputs(_ manifest: SyncUsageSummary.Manifest, owner: String,
+                                          previous: SyncUsageSummary.Manifest?) -> SyncUsageSummary.Acceptance {
+            SyncUsageSummary.manifestInputAcceptance(manifest, owner: owner, authority: authority,
+                previousInputs: previous?.inputs ?? [], omittable: omittable, revokedInputsPending: false,
+                usageOwners: inputOwners)
+        }
     }
 
     package func usageSummaryControls(pin: SyncRosterPin, mark: SyncStore.UsageSummaryReadMark,

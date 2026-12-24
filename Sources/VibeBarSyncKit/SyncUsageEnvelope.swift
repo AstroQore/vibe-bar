@@ -81,6 +81,34 @@ extension SyncStore {
         }
     }
 
+    struct PublicationEnvelope {
+        let key: UsagePublicationKey
+        let projection: UsageProjectionEnvelope
+        let operation: UsagePublicationOperation
+
+        init?(_ work: SyncJSON, scope: SyncScope) throws {
+            guard work["publication_plan"] == .bool(true) else { return nil }
+            guard scope.collection == SyncCollection.usageSummary, let value = work["projection"],
+                  let id = value["plan_id"]?.text, let uuid = UUID(uuidString: id),
+                  let claim = value["claim_digest"]?.text, UsageSummaryInput.isDigest(claim),
+                  let digest = value["target_manifest_digest"]?.text, UsageSummaryInput.isDigest(digest),
+                  let index = value["batch_index"]?.number, index >= 0,
+                  let grants = value["consent_generations"]?.dictionary,
+                  grants.allSatisfy({ UsageSummaryInput.isSubjectID($0.key.text) && $0.value.text != nil }),
+                  let inputs = value["input_evidence"] else { throw UsagePublicationRecovery.damagedJournal }
+            switch work["operation_kind"]?.text {
+            case UsageOperationKind.projectionBatch.rawValue: operation = .records
+            case UsageOperationKind.projectionManifest.rawValue: operation = .manifest
+            default: throw UsagePublicationRecovery.damagedJournal
+            }
+            key = .init(run: .init(workspace: scope.workspace, device: scope.owner, claimDigest: claim), planID: uuid)
+            projection = .init(planID: id, claimDigest: claim, targetManifestDigest: digest, batchIndex: index,
+                               consentGenerations: Dictionary(uniqueKeysWithValues: grants.compactMap { grant in
+                                   grant.value.text.map { (grant.key.text, $0) }
+                               }), inputEvidence: inputs)
+        }
+    }
+
     package func summaryRetryWitness(workspace: String, owner: String) throws -> String {
         struct Witness: Encodable {
             let workspace: String
