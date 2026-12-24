@@ -1470,6 +1470,42 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         }
     }
 
+    func testLegacyQuotaRetagAndForecastContinuityUseAcknowledgedWriterRows() async throws {
+        try await withQuotaPeers { writer, reader, writerID in
+            let now = Date(timeIntervalSince1970: 1_800_000_000)
+            let identity = AccountIdentity(id: "synthetic-antigravity", tool: .antigravity, source: .localProbe)
+            let bucket = QuotaBucket(id: "five_hour", title: "Five hours", shortLabel: "5h", usedPercent: 20)
+            let reading = AccountQuota(accountId: identity.id, tool: identity.tool, buckets: [bucket], queriedAt: now)
+            let legacy = DeviceSyncLocalQuota(identity: identity, snapshot: reading, portableEmail: "user@example.com")
+            let quotaKey = await writer.collectionKey(SyncQuota.collection)
+            let scalar = try XCTUnwrap(quotaKey)
+            let time = Int64(now.timeIntervalSince1970)
+            let record = try XCTUnwrap(SyncQuota.entry(legacy, scalar: scalar, device: writerID, now: time))
+            try await writer.submit(collection: SyncQuota.collection, changes: [
+                .init(identifier: SyncQuota.identifier, payload: SyncQuota.Record(publishedAt: time, entries: [record]).wire)
+            ])
+            let point = FillTimelinePoint(accountId: identity.id, tool: identity.tool, bucketId: bucket.id,
+                slotStart: now, usedPercent: 20, sampledAt: now, rawWindowSeconds: 18_000)
+            let lane = SyncQuotaForecast.Lane(tool: identity.tool, account: record.accountHash, bucket: bucket.id,
+                                             evidence: .init(observations: [point]), now: time)
+            try await writer.submit(collection: SyncQuotaForecast.collection, changes: [.init(identifier: lane.id, payload: lane.wire)])
+
+            let writerService = DeviceSyncQuotaService(engine: writer)
+            let local = DeviceSyncLocalQuota(identity: identity, snapshot: reading)
+            let next = now.addingTimeInterval(1)
+            try await writerService.publish(local: [local], enabled: true, now: next)
+            try await writerService.publishForecast(local: [local], enabled: true, now: next)
+            try await reader.pull()
+            let retained = try await self.reviewQuotaRecord(reader, writerID, next)
+            XCTAssertEqual(retained.entries.map(\.accountHash), [record.accountHash])
+            let restarted = DeviceSyncQuotaService(engine: writer)
+            let known = await restarted.hasPublishedForecastLane(tool: identity.tool, email: "user@example.com")
+            let other = await restarted.hasPublishedForecastLane(tool: identity.tool, email: "other@example.com")
+            XCTAssertTrue(known)
+            XCTAssertFalse(other)
+        }
+    }
+
     @MainActor
     func testQuotaPublicationWaitsForSubjectLoadThenFallsBackOnVaultFailure() async throws {
         let home = try makeTemporaryVibeBarHome()
@@ -1479,15 +1515,24 @@ final class DeviceSyncIntegrationTests: XCTestCase {
             buckets: [.init(id: "five_hour", title: "Five hours", shortLabel: "5h", usedPercent: 20)], queriedAt: now)
         reading.readingID = UUID()
         try QuotaCacheStore.save(reading, base: VibeBarLocalStore.baseDirectory(homeDirectory: home.path))
+        let seededVault = QuotaSubjectTestVault()
+        let base = VibeBarLocalStore.baseDirectory(homeDirectory: home.path)
+        let paths = VibeBarLocalStore.QuotaPaths(base: base)
+        let subject = QuotaAccountSubject(email: "user@example.com", subjectID: UUID())
+        _ = await seededVault.store().save(subject, for: identity.id)
+        let state = QuotaAccountReadingState(subjectID: subject.subjectID, boundReadingID: reading.readingID,
+                                            latestReadingID: reading.readingID)
+        try VibeBarLocalStore.writeJSON([QuotaAccountReadingStore.key(identity.id): state],
+                                       to: paths.quotaAccountReadingStateURL, base: base)
         let unblock = DispatchSemaphore(value: 0)
-        let vault = QuotaSubjectTestVault().store(beforeRead: {
+        let vault = seededVault.store(beforeRead: {
             unblock.wait()
             throw KeychainStore.KeychainError.interactionNotAllowed
         })
 
         try await withQuotaPeers { writer, reader, writerID in
             let quota = QuotaService(adapters: [:], mockProvider: { false }, initialAccountIds: [identity.id],
-                                     homeDirectory: home.path, subjectStore: vault)
+                                     homeDirectory: home.path, subjectStore: vault, persistQuotaSubjects: { true })
             addTeardownBlock { await quota.finishPersistence() }
             let service = DeviceSyncQuotaService(engine: writer)
             let ready = quota.quotaAccountSubjectsReady

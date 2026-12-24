@@ -5,15 +5,25 @@ import Foundation
 struct QuotaAccountSubject: Codable, Equatable, Sendable {
     var version = 1
     let email: String
-    let readingID: UUID
-    var latestReadingID: UUID
-    var intervals: [ClosedRange<Date>]
+    let subjectID: UUID
 
     static func normalizedEmail(_ value: String?) -> String? {
         guard let email = value?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               email.contains("@") else { return nil }
         return email
     }
+
+}
+
+struct QuotaAccountReadingState: Codable, Equatable, Sendable {
+    var subjectID: UUID?
+    var boundReadingID: UUID?
+    var latestReadingID: UUID?
+    var intervals: [ClosedRange<Date>] = []
+    // Present only for the first subject, until the writer checks its old lanes.
+    var migrationSample: Date?
+    var migrationDecided = false
+    var legacyBoundary: Date?
 
     mutating func prune(retentionDays: Int, now: Date) {
         if !CostDataSettings.isUnlimitedRetention(retentionDays) {
@@ -43,16 +53,17 @@ struct QuotaAccountSubjectStore: Sendable {
         delete: { try VibeBarCredentialVault.delete(service: service, account: $0) }
     )
 
-    func load() async -> [String: QuotaAccountSubject] {
-        await withCheckedContinuation { continuation in
+    func load(accounts: Set<String>) async -> [String: QuotaAccountSubject] {
+        guard !accounts.isEmpty else { return [:] }
+        return await withCheckedContinuation { continuation in
             queue.async {
                 let entries = (try? read()) ?? []
                 let decoder = JSONDecoder()
                 var subjects: [String: QuotaAccountSubject] = [:]
-                for entry in entries {
+                for entry in entries where accounts.contains(entry.account) {
                     guard let subject = try? decoder.decode(QuotaAccountSubject.self, from: entry.data),
-                          subject.version == 1, QuotaAccountSubject.normalizedEmail(subject.email) == subject.email,
-                          subject.intervals.count <= 64 else { continue }
+                          subject.version == 1, QuotaAccountSubject.normalizedEmail(subject.email) == subject.email
+                    else { continue }
                     subjects[entry.account] = subject
                 }
                 continuation.resume(returning: subjects)
@@ -60,20 +71,52 @@ struct QuotaAccountSubjectStore: Sendable {
         }
     }
 
-    func save(_ subject: QuotaAccountSubject?, for id: String) {
-        queue.async {
-            if let subject {
-                guard let data = try? JSONEncoder().encode(subject) else { return }
-                try? write(id, data)
-            } else {
-                try? delete(id)
+    func save(_ subject: QuotaAccountSubject?, for id: String) async -> Bool {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                do {
+                    if let subject {
+                        try write(id, JSONEncoder().encode(subject))
+                    } else {
+                        try delete(id)
+                    }
+                    continuation.resume(returning: true)
+                } catch {
+                    continuation.resume(returning: false)
+                }
             }
         }
     }
+}
 
-    func flush() async {
-        await withCheckedContinuation { continuation in
-            queue.async { continuation.resume() }
-        }
+/// Only opaque account keys and sampling state are written to the ordinary store.
+actor QuotaAccountReadingStore {
+    typealias States = [String: QuotaAccountReadingState]
+    private let paths: VibeBarLocalStore.QuotaPaths
+    private let write: @Sendable (States, URL, URL) throws -> Void
+    private var states: States?
+
+    init(paths: VibeBarLocalStore.QuotaPaths,
+         write: @escaping @Sendable (States, URL, URL) throws -> Void) {
+        self.paths = paths
+        self.write = write
+    }
+
+    func load() -> States {
+        if let states { return states }
+        let loaded = (try? VibeBarLocalStore.readJSON(States.self, from: paths.quotaAccountReadingStateURL)) ?? [:]
+        states = loaded
+        return loaded
+    }
+
+    func save(_ state: QuotaAccountReadingState, for key: String) throws {
+        var next = load()
+        next[key] = state
+        try write(next, paths.quotaAccountReadingStateURL, paths.base)
+        states = next
+    }
+
+    nonisolated static func key(_ accountID: String) -> String {
+        PrivacyPreservingHash.fileComponent(prefix: "quota-subject-v1", rawValue: accountID)
     }
 }

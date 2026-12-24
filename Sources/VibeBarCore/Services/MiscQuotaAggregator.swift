@@ -75,7 +75,7 @@ public enum MiscQuotaAggregator {
         let email = successes.compactMap(\.email).first ?? account.email
         let providerExtras = successes.compactMap(\.providerExtras).first
 
-        return AccountQuota(
+        var quota = AccountQuota(
             accountId: account.id,
             tool: tool,
             buckets: aggregatedBuckets,
@@ -85,6 +85,11 @@ public enum MiscQuotaAggregator {
             error: nil,
             providerExtras: providerExtras
         )
+        let mailbox = QuotaAccountSubject.normalizedEmail(email)
+        quota.emailCoversAllBuckets = mailbox != nil && successes.allSatisfy {
+            $0.emailCoversAllBuckets && QuotaAccountSubject.normalizedEmail($0.email) == mailbox
+        }
+        return quota
     }
 
     /// Fan a per-slot fetch out concurrently, then box each outcome

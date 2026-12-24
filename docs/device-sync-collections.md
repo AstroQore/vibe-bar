@@ -275,8 +275,11 @@ lowercased mailbox), or (`device-local`, device UUID, local account ID).
 Generation 1 keeps correlation stable across a key rotation. Devices that
 lack a portable identity do not merge their accounts. A mailbox obtained
 from a quota reading belongs to that reading alone. It is recovered after
-restart only when the cache and the credential vault carry the same
-reading ID. A reading without a trusted mailbox or portable login identity
+restart only when the cache agrees with the bound reading ID in
+`quota_account_readings.json` and that file agrees with the subject ID in
+the credential vault. The vault holds the mailbox, version and subject ID.
+Enabled quota sync persists sampling state before recording new samples.
+A mixed-source reading does not establish a mailbox binding. A reading without a trusted mailbox or portable login identity
 is device-local. Neither the input identity nor provider credentials are sent. Labels with email addresses,
 UUIDs or recognizable credentials are dropped. Provider extras and error
 strings stay local. Plaintext is capped at 400 KiB.
@@ -297,12 +300,15 @@ provider, quota account HMAC and bucket ID. The separate collection allows
 older clients to keep reading the single-record `quota` collection.
 It uses the existing quota scope for publication, reads, status and removal.
 Accounts without a portable provider ID or email do not publish lanes.
-For accounts identified by a reading's mailbox, local evidence used for
-publication and merging is scoped to consecutive readings with that mailbox.
+When a reading's mailbox supplies the tag and differs from the login
+mailbox (or no login mailbox exists), local evidence used for publication
+and merging is scoped to consecutive readings with that mailbox.
 Only observations inside a trusted sampling interval participate. A cycle's
 first and last observations and its closing refill must lie in one interval. A mailbox-free
 reading closes the interval. Switching mailboxes discards the prior
-intervals and withdraws the old lane from this writer.
+intervals and withdraws the old lane from this writer. On upgrade, the
+first binding can retain earlier evidence if an acknowledged local writer
+lane already used that provider and tag. The decision is recorded once.
 
 | Field | Shape |
 | --- | --- |

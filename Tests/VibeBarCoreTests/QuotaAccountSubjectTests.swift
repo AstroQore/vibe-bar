@@ -5,6 +5,8 @@ import XCTest
 final class QuotaSubjectTestVault: @unchecked Sendable {
     private let lock = NSLock()
     private var entries: [String: Data] = [:]
+    private var writes = 0
+    var writeCount: Int { lock.withLock { writes } }
     var namedEntries: [String: Data] { lock.withLock { entries } }
 
     func store(beforeRead: @escaping @Sendable () throws -> Void = {}) -> QuotaAccountSubjectStore {
@@ -13,7 +15,7 @@ final class QuotaSubjectTestVault: @unchecked Sendable {
             try beforeRead()
             return entries.map { .init(service: QuotaAccountSubjectStore.service, account: $0.key, data: $0.value) }
         }, write: { [self] id, data in
-            lock.withLock { entries[id] = data }
+            lock.withLock { entries[id] = data; writes += 1 }
         }, delete: { [self] id in
             lock.withLock { entries[id] = nil }
         })
@@ -32,9 +34,11 @@ final class QuotaAccountSubjectTests: XCTestCase {
         func fetch(for account: AccountIdentity) async throws -> AccountQuota { snapshot }
     }
 
-    private func service(_ home: URL, _ store: QuotaAccountSubjectStore, adapter: Adapter? = nil) -> QuotaService {
+    private func service(_ home: URL, _ store: QuotaAccountSubjectStore, adapter: Adapter? = nil,
+                         enabled: @escaping () -> Bool = { true }, timeout: Double = 10) -> QuotaService {
         let service = QuotaService(adapters: adapter.map { [$0.tool: $0] } ?? [:], mockProvider: { false },
-                                   initialAccountIds: [identity.id], homeDirectory: home.path, subjectStore: store)
+                                   initialAccountIds: [identity.id], homeDirectory: home.path, subjectStore: store,
+                                   persistQuotaSubjects: enabled, subjectLoadTimeout: timeout)
         addTeardownBlock { await service.finishPersistence() }
         return service
     }
@@ -55,6 +59,7 @@ final class QuotaAccountSubjectTests: XCTestCase {
         let vault = QuotaSubjectTestVault()
         let first = service(home, vault.store(), adapter: Adapter(snapshot: snapshot(" USER@example.com\n", 42, Date())))
         let reading = await first.refresh(identity)
+        await first.finishPersistence()
         let local = first.localQuotaForSync(identity)
         XCTAssertEqual(local.portableEmail, "user@example.com")
         XCTAssertNotNil(reading.readingID)
@@ -155,7 +160,7 @@ final class QuotaAccountSubjectTests: XCTestCase {
 
         var replacement = try XCTUnwrap(back.snapshot?.buckets.first)
         replacement.usedPercent = 27
-        quota.replaceBucket(replacement, for: identity.id)
+        quota.replaceBucket(replacement, for: identity.id, readingID: back.snapshot?.readingID)
         await quota.finishPersistence()
         let derived = quota.localQuotaForSync(identity)
         XCTAssertEqual(derived.snapshot?.readingID, back.snapshot?.readingID)
@@ -204,7 +209,7 @@ final class QuotaAccountSubjectTests: XCTestCase {
             await fulfillment(of: [entered], timeout: 5)
             XCTAssertFalse(restarted.quotaAccountSubjectsReady)
             let reading = restarted.storeReading(snapshot(email, 20, later), now: later)
-            XCTAssertEqual(restarted.localQuotaForSync(identity).portableEmail, email)
+            XCTAssertNil(restarted.localQuotaForSync(identity).portableEmail)
             unblock.signal()
             await restarted.finishPersistence()
             let restored = restarted.localQuotaForSync(identity)
@@ -238,6 +243,246 @@ final class QuotaAccountSubjectTests: XCTestCase {
         XCTAssertNil(SyncQuota.portableAccountFields(geminiService.localQuotaForSync(gemini)))
         await geminiService.finishPersistence()
         XCTAssertTrue(vault.namedEntries.isEmpty)
+    }
+
+    func testOnlyMailboxChangesWriteVaultAndDisabledSyncWritesNeitherStore() async throws {
+        let home = try makeTemporaryVibeBarHome()
+        let vault = QuotaSubjectTestVault()
+        var enabled = false
+        let quota = service(home, vault.store(), enabled: { enabled })
+        let paths = VibeBarLocalStore.QuotaPaths(base: VibeBarLocalStore.baseDirectory(homeDirectory: home.path))
+        let start = Date().addingTimeInterval(-900)
+        quota.storeReading(snapshot("user@example.com", 10, start), now: start)
+        await quota.finishPersistence()
+        XCTAssertEqual(vault.writeCount, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths.quotaAccountReadingStateURL.path))
+
+        enabled = true
+        quota.quotaSubjectPersistenceChanged(enabled: true, accountIDs: [identity.id])
+        let first = quota.storeReading(snapshot("user@example.com", 20, start.addingTimeInterval(300)),
+                                      now: start.addingTimeInterval(300))
+        await quota.finishPersistence()
+        quota.storeReading(snapshot(" USER@example.com ", 30, start.addingTimeInterval(600)),
+                           now: start.addingTimeInterval(600))
+        await quota.finishPersistence()
+        XCTAssertEqual(vault.writeCount, 1)
+        XCTAssertEqual(quota.localQuotaForSync(identity).portableEmail, "user@example.com")
+        let state = try String(contentsOf: paths.quotaAccountReadingStateURL, encoding: .utf8)
+        XCTAssertFalse(state.contains("@"))
+        XCTAssertFalse(state.contains(identity.id))
+        XCTAssertEqual(Set(try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(vault.namedEntries[identity.id]))
+            as? [String: Any]).keys), ["version", "email", "subjectID"])
+
+        let patch = try XCTUnwrap(first.buckets.first)
+        XCTAssertFalse(quota.replaceBucket(patch, for: identity.id, readingID: first.readingID))
+
+        enabled = false
+        quota.quotaSubjectPersistenceChanged(enabled: false, accountIDs: [identity.id])
+        quota.storeReading(snapshot("other@example.com", 40, Date()))
+        await quota.finishPersistence()
+        XCTAssertEqual(vault.writeCount, 1)
+        XCTAssertEqual(try String(contentsOf: paths.quotaAccountReadingStateURL, encoding: .utf8), state)
+        enabled = true
+        quota.quotaSubjectPersistenceChanged(enabled: true, accountIDs: [identity.id])
+        XCTAssertNil(quota.localQuotaForSync(identity).portableEmail)
+        quota.storeReading(snapshot("other@example.com", 50, Date()))
+        await quota.finishPersistence()
+        XCTAssertEqual(vault.writeCount, 2)
+    }
+
+    func testDisablingSyncInvalidatesCachedBindingEvenWithoutAnotherReading() async throws {
+        let home = try makeTemporaryVibeBarHome()
+        let vault = QuotaSubjectTestVault()
+        var enabled = true
+        let first = service(home, vault.store(), enabled: { enabled })
+        first.storeReading(snapshot("user@example.com", 10, Date()))
+        await first.finishPersistence()
+        XCTAssertEqual(first.localQuotaForSync(identity).portableEmail, "user@example.com")
+        enabled = false
+        first.quotaSubjectPersistenceChanged(enabled: false, accountIDs: [identity.id])
+        await first.finishPersistence()
+
+        let restarted = service(home, vault.store())
+        await restarted.finishPersistence()
+        XCTAssertNil(restarted.localQuotaForSync(identity).portableEmail)
+        XCTAssertEqual(vault.writeCount, 1)
+    }
+
+    func testStateWriteFailureSuppressesRealSamplesAndInvalidatesBinding() async throws {
+        let home = try makeTemporaryVibeBarHome()
+        let vault = QuotaSubjectTestVault()
+        let quota = QuotaService(adapters: [:], mockProvider: { false }, initialAccountIds: [identity.id],
+            homeDirectory: home.path, subjectStore: vault.store(), persistQuotaSubjects: { true },
+            writeReadingState: { states, url, base in
+                if states.values.contains(where: { $0.latestReadingID != $0.boundReadingID }) {
+                    throw CocoaError(.fileWriteNoPermission)
+                }
+                try VibeBarLocalStore.writeJSON(states, to: url, base: base)
+            })
+        let start = Date().addingTimeInterval(-600)
+        quota.storeReading(snapshot("user@example.com", 10, start), now: start)
+        await quota.finishPersistence()
+        let failed = quota.storeReading(snapshot(nil, 90, start.addingTimeInterval(300)), now: start.addingTimeInterval(300))
+        await quota.finishPersistence()
+        XCTAssertNil(quota.localQuotaForSync(identity).portableEmail)
+        XCTAssertTrue(quota.replaceBucket(try XCTUnwrap(failed.buckets.first), for: identity.id, readingID: failed.readingID))
+        await quota.finishPersistence()
+        quota.storeReading(snapshot("user@example.com", 20, Date()))
+        await quota.finishPersistence()
+        let local = quota.localQuotaForSync(identity)
+        XCTAssertEqual(local.evidence[bucketID]?.observations.map(\.usedPercent), [10, 20])
+        XCTAssertFalse(local.evidence[bucketID]?.cycles.contains { $0.peakUsedPercent == 90 } ?? true)
+        XCTAssertEqual(local.trustedEvidence(for: bucketID)?.observations.map(\.usedPercent), [20])
+    }
+
+    func testExistingLaneCanExtendFirstSubjectOnly() async throws {
+        for existingLane in [true, false] {
+            let home = try makeTemporaryVibeBarHome()
+            let vault = QuotaSubjectTestVault()
+            let start = Date().addingTimeInterval(-900)
+            let legacy = service(home, vault.store(), enabled: { false })
+            legacy.storeReading(snapshot("user@example.com", 10, start), now: start)
+            await legacy.finishPersistence()
+
+            let quota = service(home, vault.store())
+            quota.storeReading(snapshot("user@example.com", 20, start.addingTimeInterval(300)),
+                               now: start.addingTimeInterval(300))
+            await quota.finishPersistence()
+            var checks = 0
+            await quota.resolveQuotaSubjectContinuity { _, email in
+                checks += 1
+                return existingLane && email == "user@example.com"
+            }
+            XCTAssertEqual(quota.localQuotaForSync(identity).trustedEvidence(for: bucketID)?.observations.map(\.usedPercent),
+                           existingLane ? [10, 20] : [20])
+            quota.storeReading(snapshot("other@example.com", 30, start.addingTimeInterval(600)),
+                               now: start.addingTimeInterval(600))
+            await quota.finishPersistence()
+            await quota.resolveQuotaSubjectContinuity { _, _ in checks += 1; return true }
+            XCTAssertEqual(checks, 1)
+            XCTAssertEqual(quota.localQuotaForSync(identity).trustedEvidence(for: bucketID)?.observations.map(\.usedPercent), [30])
+        }
+    }
+
+    func testProviderIDAndMatchingLoginDoNotPersistButDifferingLoginFilters() async throws {
+        let home = try makeTemporaryVibeBarHome()
+        let vault = QuotaSubjectTestVault()
+        let quota = service(home, vault.store())
+        let start = Date().addingTimeInterval(-600)
+        var login = identity
+        login.email = "user@example.com"
+        var stable = login
+        stable.accountId = "provider-id"
+        quota.storeReading(snapshot("other@example.com", 10, start), identity: stable, now: start)
+        await quota.finishPersistence()
+        quota.storeReading(snapshot(" USER@example.com ", 15, start.addingTimeInterval(300)), identity: login,
+                           now: start.addingTimeInterval(300))
+        await quota.finishPersistence()
+        XCTAssertEqual(vault.writeCount, 0)
+        XCTAssertNil(quota.localQuotaForSync(login).trustedIntervals)
+        quota.storeReading(snapshot("other@example.com", 20, Date()), identity: login)
+        await quota.finishPersistence()
+        let differing = quota.localQuotaForSync(login)
+        XCTAssertEqual(differing.portableEmail, "other@example.com")
+        XCTAssertEqual(differing.trustedEvidence(for: bucketID)?.observations.map(\.usedPercent), [20])
+    }
+
+    func testMixedDesktopAndCLIAndDifferentCookieSlotsDoNotBind() async throws {
+        let now = Date()
+        var desktop = snapshot("user@example.com", 20, now)
+        desktop.buckets = [.init(id: "gemini_five_hour", title: "Five hours", shortLabel: "5h", usedPercent: 20)]
+        let additional = QuotaBucket(id: "gemini_weekly", title: "Weekly", shortLabel: "Week", usedPercent: 55)
+        let merged = AntigravityQuotaAdapter.mergingCLI(.init(buckets: [additional], planName: nil, email: nil),
+            into: .init(buckets: desktop.buckets, planName: nil, email: desktop.email))
+        XCTAssertEqual(merged.email, desktop.email)
+        XCTAssertEqual(merged.buckets.count, 2)
+        XCTAssertFalse(merged.emailCoversAllBuckets)
+
+        for other in ["other@example.com", nil] as [String?] {
+            let combined = MiscQuotaAggregator.aggregate(tool: identity.tool, account: identity, results: [
+                .init(slotID: UUID(), sourceLabel: "first", outcome: .success(desktop)),
+                .init(slotID: UUID(), sourceLabel: "second", outcome: .success(snapshot(other, 50, now)))
+            ], queriedAt: now)
+            XCTAssertEqual(combined.email, desktop.email)
+            XCTAssertFalse(combined.emailCoversAllBuckets)
+            let quota = service(try makeTemporaryVibeBarHome(), QuotaSubjectTestVault().store(),
+                                adapter: Adapter(snapshot: combined))
+            _ = await quota.refresh(identity)
+            await quota.finishPersistence()
+            XCTAssertNil(quota.localQuotaForSync(identity).portableEmail)
+        }
+    }
+
+    func testStartupTimeoutAndClearOrUnboundReadingDoNotRestoreTrust() async throws {
+        for mode in ["timeout", "clear", "unbound"] {
+            let home = try makeTemporaryVibeBarHome()
+            let vault = QuotaSubjectTestVault()
+            let first = service(home, vault.store())
+            first.storeReading(snapshot("user@example.com", 10, Date()))
+            await first.finishPersistence()
+
+            let entered = expectation(description: "Vault read started")
+            let unblock = DispatchSemaphore(value: 0)
+            let restarted = service(home, vault.store(beforeRead: {
+                entered.fulfill()
+                _ = unblock.wait(timeout: .now() + 5)
+            }), timeout: mode == "timeout" ? 0.05 : 10)
+            await fulfillment(of: [entered], timeout: 4)
+            if mode == "clear" { restarted.clear(accountId: identity.id) }
+            if mode == "unbound" { restarted.storeReading(snapshot(nil, 20, Date())) }
+            if mode != "timeout" { unblock.signal() }
+            await restarted.finishPersistence()
+            XCTAssertTrue(restarted.quotaAccountSubjectsReady)
+            XCTAssertNil(restarted.localQuotaForSync(identity).portableEmail)
+            if mode == "timeout" { unblock.signal() }
+            if mode == "clear" { XCTAssertTrue(vault.namedEntries.isEmpty) }
+        }
+    }
+
+    func testClearDuringTimedOutFetchStillPreventsASecondFetch() async throws {
+        struct BlockingAdapter: QuotaAdapter {
+            let tool = ToolType.antigravity
+            let entered: XCTestExpectation
+            let release: DispatchSemaphore
+            func fetch(for account: AccountIdentity) async throws -> AccountQuota {
+                entered.fulfill()
+                return await withCheckedContinuation { continuation in
+                    DispatchQueue.global().async {
+                        _ = release.wait(timeout: .now() + 5)
+                        continuation.resume(returning: .init(accountId: account.id, tool: tool, buckets: []))
+                    }
+                }
+            }
+        }
+        let home = try makeTemporaryVibeBarHome()
+        let entered = expectation(description: "Adapter starts exactly once")
+        entered.assertForOverFulfill = true
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let quota = QuotaService(adapters: [.antigravity: BlockingAdapter(entered: entered, release: release)],
+                                 mockProvider: { false }, refreshTimeoutSeconds: 0.1, homeDirectory: home.path)
+        let fetch = Task { await quota.refresh(identity) }
+        await fulfillment(of: [entered], timeout: 2)
+        quota.clear(accountId: identity.id)
+        _ = await fetch.value
+        let retried = await quota.refresh(identity)
+        XCTAssertEqual(retried.error, .network("timeout"))
+        XCTAssertNil(quota.localCachedQuota(for: identity.id))
+        await quota.finishPersistence()
+    }
+
+    func testClaudeSwitchDoesNotCarryResetCreditsOrUnstartedWindow() async throws {
+        let claude = AccountIdentity(id: identity.id, tool: .claude, source: .webCookie)
+        let old = AccountQuota(accountId: claude.id, tool: .claude, buckets: [
+            .init(id: "five_hour", title: "Five hours", shortLabel: "5h", usedPercent: 0, notStarted: true)
+        ], email: "old@example.com", resetCredits: .init(availableCount: 2))
+        let new = AccountQuota(accountId: claude.id, tool: .claude, buckets: [], email: "new@example.com")
+        let quota = service(try makeTemporaryVibeBarHome(), QuotaSubjectTestVault().store(), adapter: Adapter(snapshot: new))
+        quota.storeReading(old, identity: claude)
+        await quota.finishPersistence()
+        let refreshed = await quota.refresh(claude)
+        XCTAssertNil(refreshed.resetCredits)
+        XCTAssertTrue(refreshed.buckets.isEmpty)
     }
 
     func testLegacyStableIdentityTagsAndReadingEmailPrecedence() {

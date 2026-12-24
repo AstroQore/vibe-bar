@@ -125,6 +125,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
     private let localSessionIndex: () -> (SessionIndexStore?, UInt64)
     private let localQuota: () -> DeviceSyncQuotaInput
     private let quotaIdentityReady: () -> Bool
+    private let resolveQuotaSubjects: (DeviceSyncQuotaService) async -> Void
     /// How this Mac arranges its quota surfaces, published for viewers.
     private let quotaPresentation: () -> SyncQuotaPresentation?
     private let library: DeviceSyncLibraryService?
@@ -189,6 +190,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
          previewSessions: ((String?, SessionQueryFilter, Int, Int) async throws -> DeviceSyncSessionPage)? = nil,
          localQuota: @escaping () -> DeviceSyncQuotaInput = { .init() },
          quotaIdentityReady: @escaping () -> Bool = { true },
+         resolveQuotaSubjects: @escaping (DeviceSyncQuotaService) async -> Void = { _ in },
          quotaPresentation: @escaping () -> SyncQuotaPresentation? = { nil },
          localCost: @escaping () -> DeviceSyncLocalCost? = { nil },
          selectedProbes: @escaping () -> Set<String> = { [] },
@@ -207,6 +209,7 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
         self.localSessionIndex = localSessionIndex
         self.localQuota = localQuota
         self.quotaIdentityReady = quotaIdentityReady
+        self.resolveQuotaSubjects = resolveQuotaSubjects
         self.quotaPresentation = quotaPresentation
         self.library = library
         self.libraryPreview = libraryPreview
@@ -1072,6 +1075,11 @@ final class DeviceSyncModel: ObservableObject, DeviceSyncModeling {
             try await runRange(.quota) {
                 let enabled = presentation.preferences.syncQuota
                 let ready = quotaIdentityReady()
+                if enabled, ready, writable {
+                    await resolveQuotaSubjects(quota)
+                    try Task.checkCancellation()
+                    guard !privacyMode, !stopped, presentation.preferences.syncQuota == enabled else { return }
+                }
                 let input = enabled ? localQuota() : .init()
                 let selection = try await quota.read(local: input.accounts, enabled: enabled)
                 try Task.checkCancellation()

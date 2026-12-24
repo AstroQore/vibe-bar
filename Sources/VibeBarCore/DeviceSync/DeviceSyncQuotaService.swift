@@ -169,6 +169,32 @@ public actor DeviceSyncQuotaService {
     /// with the record for viewers, and a change to either is a change to
     /// publish. The pool is published only when every account it names is in
     /// the record (a member that is not is left out of it).
+    private static let legacyForecastTagsKey = "quota_legacy_forecast_tags"
+
+    /// Freeze the acknowledged pre-migration tags before this version can
+    /// withdraw a lane while it waits for the provider's first trusted read.
+    private func legacyForecastTags() async throws -> Set<String> {
+        if let saved = try await engine.store.metadata(Self.legacyForecastTagsKey)?.items {
+            return Set(saved.compactMap(\.text))
+        }
+        guard let context = await engine.context else { return [] }
+        let rows = try await engine.store.writerRecords(collection: SyncQuotaForecast.collection, owner: context.device)
+        let tags = Set(rows.compactMap { row -> String? in
+            guard let payload = try? context.identity.decrypt(row),
+                  let tool = payload["provider"]?.text, let tag = payload["account"]?.text else { return nil }
+            return tool + "/" + tag
+        })
+        try await engine.store.setMetadata(Self.legacyForecastTagsKey, .array(tags.sorted().map(SyncJSON.string)))
+        return tags
+    }
+
+    public func hasPublishedForecastLane(tool: ToolType, email: String) async -> Bool {
+        guard let scalar = await engine.collectionKey(SyncQuota.collection),
+              let tags = try? await legacyForecastTags() else { return false }
+        let hash = SyncQuota.accountHash(tool: tool, fields: [.text("email"), .text(email)], scalar: scalar)
+        return tags.contains(tool.rawValue + "/" + hash)
+    }
+
     public func publish(local: [DeviceSyncLocalQuota], enabled: Bool, presentation: SyncQuotaPresentation? = nil,
                         sharedPool: DeviceSyncQuotaSharedPool? = nil, identityReady: Bool = true,
                         now: Date = Date()) async throws {
@@ -210,12 +236,18 @@ public actor DeviceSyncQuotaService {
         var changed = false
         var retagged: Set<SyncQuota.Key> = []
         var switchedSubject = false
+        let localCounts = Dictionary(grouping: local, by: { $0.identity.tool }).mapValues(\.count)
         for old in previous {
             guard let new = entries[old.key] else {
                 if let localHash = knownAccounts[old.accountHash], let replacement = replacements[localHash] {
                     retagged.insert(old.key)
                     switchedSubject = switchedSubject || (old.accountHash != localHash && replacement.accountHash != localHash)
                     if !SyncQuota.isRecent(old.fetchedAt, now: time) { switchedSubject = true }
+                } else if knownAccounts[old.accountHash] == nil, localCounts[old.tool] == 1,
+                          previous.filter({ $0.tool == old.tool }).count == 1,
+                          entries.keys.contains(where: { $0.tool == old.tool }),
+                          SyncQuota.isRecent(old.fetchedAt, now: time) {
+                    retagged.insert(old.key)
                 } else {
                     removed = true
                 }
@@ -353,6 +385,7 @@ public actor DeviceSyncQuotaService {
               !forecastPublishing else { return }
         forecastPublishing = true
         defer { forecastPublishing = false }
+        if forecastPublication == nil { _ = try await legacyForecastTags() }
         if !enabled {
             forecastPending = true
             try await engine.clearPublishedCollection(collection)

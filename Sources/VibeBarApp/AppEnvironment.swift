@@ -58,6 +58,11 @@ final class AppEnvironment: ObservableObject {
                 }, settings: settings)
             },
             quotaIdentityReady: { [weak self] in self?.quotaService.quotaAccountSubjectsReady ?? false },
+            resolveQuotaSubjects: { [weak self] quota in
+                await self?.quotaService.resolveQuotaSubjectContinuity { tool, email in
+                    await quota.hasPublishedForecastLane(tool: tool, email: email)
+                }
+            },
             quotaPresentation: { [weak self] in self?.settingsStore.settings.deviceSyncQuotaPresentation },
             localCost: { [weak self] in self?.costService.deviceSyncLocalCost() },
             selectedProbes: { [weak self] in self?.settingsStore.settings.remoteCostIncludedMachineIDs ?? [] },
@@ -205,6 +210,9 @@ final class AppEnvironment: ObservableObject {
                 }
                 return account.id
             },
+            initialSubjectAccountIDs: accounts.accounts.filter {
+                ($0.accountId ?? "").isEmpty && $0.tool != .gemini
+            }.map(\.id),
             chatGPTChatWebFallback: { account, settings, cookie in
                 try await ChatGPTChatWebFetcher.fetch(account: account, settings: settings, cookieHeader: cookie)
             },
@@ -213,7 +221,8 @@ final class AppEnvironment: ObservableObject {
                     account: account,
                     cookieHeader: cookieHeader
                 )
-            }
+            },
+            persistQuotaSubjects: { [weak settings] in settings?.settings.deviceSync.syncQuota ?? false }
         )
 
         self.settingsStore = settings
@@ -589,6 +598,10 @@ final class AppEnvironment: ObservableObject {
             }
             .sink { [weak self] current in
                 guard let self else { return }
+                quotaService.quotaSubjectPersistenceChanged(
+                    enabled: current.deviceSync.syncQuota,
+                    accountIDs: accountStore.accounts.filter { ($0.accountId ?? "").isEmpty && $0.tool != .gemini }.map(\.id)
+                )
                 deviceSync.apply(preferences: current.deviceSync, privacyMode: current.costData.privacyModeEnabled)
                 deviceSync.requestRefresh()
             }
@@ -1653,14 +1666,17 @@ final class AppEnvironment: ObservableObject {
         lastRoutineBudgetAttemptByAccount[quota.accountId] = now
 
         let deferBy = isPopoverVisible ? Self.routineBudgetVisiblePopoverDelay : 0
+        let readingID = quota.readingID
         Task { @MainActor [weak self, accountId = quota.accountId] in
             guard let self else { return }
             defer { self.routineBudgetInFlightAccountIds.remove(accountId) }
             if deferBy > 0 {
                 try? await Task.sleep(for: .seconds(deferBy))
             }
-            guard let result = await ClaudeRoutineBudgetWebViewFetcher.fetch() else { return }
-            self.quotaService.replaceBucket(self.routinesBucket(from: result), for: accountId)
+            guard self.quotaService.readingID(for: accountId) == readingID,
+                  let result = await ClaudeRoutineBudgetWebViewFetcher.fetch(),
+                  self.quotaService.replaceBucket(self.routinesBucket(from: result), for: accountId,
+                                                  readingID: readingID) else { return }
             // Success: clear the cooldown so a future cookie rotation can
             // reach the WebView immediately if the bucket regresses.
             self.lastRoutineBudgetAttemptByAccount.removeValue(forKey: accountId)

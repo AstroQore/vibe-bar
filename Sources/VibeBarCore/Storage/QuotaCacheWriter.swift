@@ -48,7 +48,13 @@ public actor QuotaCacheWriter {
             scheduleFlush(after: throttleInterval - now.timeIntervalSince(last))
             return
         }
-        persist(quota, now: now)
+        _ = persist(quota, now: now)
+    }
+
+    /// A sample recorded while subject persistence is disabled must still
+    /// invalidate any older binding if the app exits before the next refresh.
+    func saveImmediately(_ quota: AccountQuota) -> Bool {
+        persist(quota, now: Date())
     }
 
     /// Forget an account and delete its file. Routed through the writer rather
@@ -71,24 +77,26 @@ public actor QuotaCacheWriter {
         flushTask = nil
         let now = Date()
         for quota in queued.values {
-            persist(quota, now: now)
+            _ = persist(quota, now: now)
         }
     }
 
     // MARK: - Private
 
-    private func persist(_ quota: AccountQuota, now: Date) {
+    private func persist(_ quota: AccountQuota, now: Date) -> Bool {
         if !hasSweptLeftovers {
             hasSweptLeftovers = true
             sweepLeftovers()
         }
-        do {
-            try write(quota)
-        } catch {
-            SafeLog.warn("Saving quota cache failed: \(SafeLog.sanitize(error.localizedDescription))")
-        }
         lastWrittenAt[quota.accountId] = now
         pending.removeValue(forKey: quota.accountId)
+        do {
+            try write(quota)
+            return true
+        } catch {
+            SafeLog.warn("Saving quota cache failed: \(SafeLog.sanitize(error.localizedDescription))")
+            return false
+        }
     }
 
     private func scheduleFlush(after delay: TimeInterval) {

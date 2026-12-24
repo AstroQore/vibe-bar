@@ -7,7 +7,8 @@ public struct AccountQuota: Codable, Hashable, Sendable {
     public var plan: String?
     public var email: String?
     // Persisted by QuotaCacheStore alongside a sanitized snapshot.
-    var readingID: UUID?
+    public internal(set) var readingID: UUID?
+    var emailCoversAllBuckets = true
     public var queriedAt: Date
     public var error: QuotaError?
     public var providerExtras: ProviderExtras?
