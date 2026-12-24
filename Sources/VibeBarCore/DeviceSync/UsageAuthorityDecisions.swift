@@ -12,12 +12,12 @@ struct UsageDecisionState: Sendable {
 extension DeviceSyncEngine {
     /// Shared authority, subject and consent read used by both the projector
     /// and the legacy forwarder. Only visible verified heads are eligible.
-    func usageDecisionState(_ current: Context, now: Int64) async throws -> UsageDecisionState {
+    func usageDecisionState(_ current: Context, now: Int64, allowMissingAccepted: Bool = false) async throws -> UsageDecisionState {
         let store = self.store
         let mark = try await store.usageSummaryReadMark(includeDevice: true)
         let previous = try await store.acceptedUsageSummary(workspace: current.workspace)
         let recovery = try await store.usageAdoptionRecoveryRequired(workspace: current.workspace, result: previous)
-        try syncRequire(!recovery, "usage_summary_recovery_required")
+        try syncRequire(!recovery || allowMissingAccepted, "usage_summary_recovery_required")
         guard let pin = current.pin, let roster = pin.latest,
               let controls = try await SyncViewer(engine: self).usageSummaryControls(pin: pin, mark: mark, previous: previous) else {
             throw SyncProtocolError("usage_decision_changed")
@@ -43,9 +43,15 @@ extension DeviceSyncEngine {
                                  deviceHeadVerified: payload != nil, marker: marker,
                                  timeZone: payload?["time_zone"]?.text, name: payload?["name"]?.text))
         }
+        let priorStates: [UsageSummaryState]
+        if recovery {
+            priorStates = try await store.usageAdoptionPins(workspace: current.workspace).map(\.state)
+        } else {
+            priorStates = try previous?.states.map { try SyncUsageSummary.state($0) } ?? []
+        }
         var input = UsageSummaryInput(now: now, pricing: .init(revision: "", digest: ""), devices: devices,
             subjects: controls.revisions, handoffs: controls.handoffs, validClaims: controls.authority.validClaims,
-            reference: .init(states: try previous?.states.map { try SyncUsageSummary.state($0) } ?? []),
+            reference: .init(states: priorStates),
             unavailableSummaryOwners: controls.unavailableSummaryOwners)
         input.consents = controls.consents
         input.bindingReceipts = controls.bindingReceipts
@@ -84,6 +90,11 @@ enum UsageDecisionOperation: Sendable {
         }
     }
 
+    var isWithdrawal: Bool {
+        if case .withdraw = self { return true }
+        return false
+    }
+
     var subject: String {
         switch self {
         case let .legacyRoot(workspace, producer, _, _):
@@ -104,9 +115,9 @@ struct UsageDecisionPlan: Sendable {
 }
 
 extension DeviceSyncEngine {
-    private func usageDecisionMember(writing: Bool) async throws -> Context {
+    private func usageDecisionMember(writing: Bool, allowPaused: Bool = false) async throws -> Context {
         let current = try await member(writing: writing)
-        try syncRequire(legacyUsageEnabled && !usageAuthorityReadsPaused, "usage_decision_disabled")
+        try syncRequire(legacyUsageEnabled && (allowPaused || !usageAuthorityReadsPaused), "usage_decision_disabled")
         try syncRequire(allowLoopback && current.configuration.origin.url.host == "127.0.0.1" &&
                         current.pin?.latest?.devices[current.device]?.kind == .full, "usage_decision_requires_loopback_full")
         return current
@@ -119,10 +130,10 @@ extension DeviceSyncEngine {
 
     func debugPrepareUsageDecision(_ operation: UsageDecisionOperation, now: Int64) async throws -> UsageDecisionPlan {
         try await exclusive(reportFailures: false) {
-            _ = try await usageDecisionMember(writing: true)
-            try await catchUp()
-            let current = try await usageDecisionMember(writing: true)
-            let state = try await usageDecisionState(current, now: now)
+            _ = try await usageDecisionMember(writing: !operation.isWithdrawal, allowPaused: operation.isWithdrawal)
+            if !operation.isWithdrawal { try await catchUp() }
+            let current = try await usageDecisionMember(writing: !operation.isWithdrawal, allowPaused: operation.isWithdrawal)
+            let state = try await usageDecisionState(current, now: now, allowMissingAccepted: operation.isWithdrawal)
             return try Self.usageDecisionPlan(operation, current: current, state: state, now: now, operationID: UUID().uuidString.lowercased())
         }
     }
@@ -133,7 +144,7 @@ extension DeviceSyncEngine {
         for intent in intents {
             guard let subject = intent["subject"]?.text, let grant = intent["grant"]?.text,
                   let operation = intent["operation"]?.text else { continue }
-            let state = try await usageDecisionState(current, now: now)
+            let state = try await usageDecisionState(current, now: now, allowMissingAccepted: true)
             guard state.resolved.subjects.grants[subject]?.generation == grant,
                   state.resolved.subjects.grants[subject]?.verifiedWithdrawals.isEmpty == true else { continue }
             let plan = try Self.usageDecisionPlan(.withdraw(subject: subject), current: current, state: state,
@@ -145,7 +156,7 @@ extension DeviceSyncEngine {
     @discardableResult
     func debugCommitUsageDecision(_ plan: UsageDecisionPlan, beforeSigning: () async throws -> Void = {}) async throws -> String {
         if case .withdraw = plan.operation {
-            try syncRequire(legacyUsageEnabled && !usageAuthorityReadsPaused, "usage_decision_disabled")
+            try syncRequire(legacyUsageEnabled, "usage_decision_disabled")
             guard let workspace = plan.confirmation["workspace"]?.text, let device = plan.confirmation["operator"]?.text else {
                 throw SyncProtocolError("usage_decision_changed")
             }
@@ -157,7 +168,7 @@ extension DeviceSyncEngine {
             try await catchUp()
             try await flush(SyncCollection.usageSummary)
             let current = try await usageDecisionMember(writing: true)
-            let state = try await usageDecisionState(current, now: plan.now)
+            let state = try await usageDecisionState(current, now: plan.now, allowMissingAccepted: plan.operation.isWithdrawal)
             let fresh: UsageDecisionPlan
             do { fresh = try Self.usageDecisionPlan(plan.operation, current: current, state: state, now: plan.now, operationID: plan.operationID) }
             catch { throw SyncProtocolError("usage_decision_changed") }
@@ -179,10 +190,9 @@ extension DeviceSyncEngine {
             let authorization = UsageAuthorityAuthorization.decision(payload, sign: { isolatedStore, sign in
                 let mark = try isolatedStore.usageSummaryReadMark(includeDevice: true)
                 let accepted = try isolatedStore.acceptedUsageSummary(workspace: current.workspace)?.manifest.digest
-                let observed = try isolatedStore.usageObservedWithdrawals(workspace: current.workspace)
                 let closed = try isolatedStore.closedUsageGrants(workspace: current.workspace)
                 try syncRequire(mark == state.mark && accepted == state.accepted &&
-                    observed == state.input.observedWithdrawals && closed == state.input.closedGrants, "usage_decision_changed")
+                    closed == state.input.closedGrants, "usage_decision_changed")
                 return try sign()
             })
             try await beforeSigning()
@@ -213,7 +223,7 @@ extension DeviceSyncEngine {
                 try syncRequire(selected == nil, "usage_decision_subject_exists")
                 payload = subjectRevisionWire(subject: subject, parent: nil, name: name, timeZone: timeZone,
                     legacy: .object(["workspace": .string(workspace.uuidString.lowercased()), "producer": .string(producer.uuidString.lowercased())]),
-                    importer: current.device, sharing: true, now: now, operationID: operationID)
+                    importer: current.device, now: now, operationID: operationID)
             case let .writerRoot(writer):
                 try syncRequire(authority.current?.publisher == current.device, "usage_decision_not_projector")
                 guard selected == nil, let evidence = state.input.devices.first(where: { $0.id == writer && $0.kind == .writer }),
@@ -222,7 +232,7 @@ extension DeviceSyncEngine {
                 }
                 relevantWriters.insert(writer)
                 payload = subjectRevisionWire(subject: subject, parent: nil, name: name, timeZone: zone,
-                                              legacy: .null, importer: nil, sharing: true, now: now, operationID: operationID)
+                                              legacy: .null, importer: nil, now: now, operationID: operationID)
                     .setting("authority_claim", authority.current.map { .string($0.digest) })
             case let .rename(_, name):
                 guard let selected, !state.resolved.subjects.paused.contains(subject),
@@ -234,7 +244,7 @@ extension DeviceSyncEngine {
                     legacy = .object(["workspace": .string(workspace), "producer": .string(producer)])
                 }
                 payload = subjectRevisionWire(subject: subject, parent: selected, name: name, timeZone: selected.timeZone,
-                    legacy: legacy, importer: selected.importer, sharing: true, now: now, operationID: operationID)
+                    legacy: legacy, importer: selected.importer, now: now, operationID: operationID)
                     .setting("grant", grant.map { .string($0.generation) })
             case .withdraw:
                 guard let grant, grant.verifiedWithdrawals.isEmpty else { throw SyncProtocolError("usage_decision_withdrawal") }
@@ -304,7 +314,7 @@ extension DeviceSyncEngine {
     }
 
     private static func subjectRevisionWire(subject: String, parent: UsageSummaryInput.SubjectRevision?, name: String,
-                                            timeZone: String, legacy: SyncJSON, importer: String?, sharing: Bool,
+                                            timeZone: String, legacy: SyncJSON, importer: String?,
                                             now: Int64, operationID: String) -> SyncJSON {
         let revision = (parent?.revision ?? 0) + 1
         var writer = SyncJSON.null
@@ -363,6 +373,7 @@ extension DeviceSyncEngine {
         default: throw SyncProtocolError("usage_decision_payload")
         }
         if decision == 1 {
+            try syncRequire(state.resolved.writers[writer]?.link != "confirm_again", "usage_decision_reconfirm_required")
             let existing = (current?.tips ?? []).contains { digest in
                 state.input.handoffs.contains { $0.digest == digest && $0.writer == writer }
             }

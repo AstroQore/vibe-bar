@@ -68,12 +68,16 @@ extension SyncUsageSummary {
             "withdrawn": ["sharing_paused"]
         ]
         let historyReason = try f.nullable("history_reason") { reasons[history ?? ""]?.contains($0) == true }
-        try syncRequire(history == nil || id.hasPrefix("s-"), "history")
+        let legacy = id.hasPrefix("s-")
+        try syncRequire(history == nil || legacy, "history")
+        try syncRequire(history != "unknown" || historyReason != nil, "history_reason")
+        try syncRequire(legacy || (value["grant"] == nil && value["binding_evidence"] == nil), "usage_binding_subject")
         let earlierMissing = try f.checked("earlier_missing", { $0.boolean })
         let link = try f.text("link") {
             ["none", "own", "waiting", "bound", "rejected", "conflict", "needs_recovery", "confirm_again"].contains($0)
         }
         let writers = try f.texts("writers", max: 8, uuid)
+        try syncRequire(Set(writers).count == writers.count, "writers")
         let partialFrom = try f.nullable("partial_from", dayText)
         let gaps = try f.list("gaps", max: 16).map { item in
             guard let row = item.items, row.count == 2, let first = row[0].text, let last = row[1].text,
@@ -93,7 +97,7 @@ extension SyncUsageSummary {
         }
         var bindings: [BindingEvidence] = []
         if let raw = value["binding_evidence"] {
-            let items = raw.items ?? [raw] // read the earlier single-evidence draft
+            guard let items = raw.items else { throw SyncProtocolError("usage_binding_subject") }
             bindings = try items.map(BindingEvidence.init)
             let keys = bindings.map { "\($0.writer)/\($0.binding)" }
             try syncRequire(bindings.count <= 16 && Set(bindings.map(\.writer)).count <= 8 &&
@@ -101,7 +105,7 @@ extension SyncUsageSummary {
                 bindings.allSatisfy { $0.subject == id && (legacyVia == nil || $0.via == legacyVia) }, "usage_binding_subject")
         }
         let grant: String?
-        if let raw = value["grant"], raw != .null {
+        if let raw = value["grant"] {
             guard let digest = raw.text, digestText(digest) else { throw SyncProtocolError("grant") }
             grant = digest
         } else {

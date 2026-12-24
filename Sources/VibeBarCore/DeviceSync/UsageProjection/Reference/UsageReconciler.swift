@@ -210,23 +210,54 @@ private final class Pass {
 
     func judgeRevision(_ rev: In.SubjectRevision) -> Bool {
         guard roster[rev.owner]?.kind == .full, !input.unavailableSummaryOwners.contains(rev.owner) else { return false }
-        if rev.revision == 1 { return rev.origin != "legacy" || rev.importer == rev.owner }
+        if rev.revision == 1 {
+            if rev.origin == "legacy" { return rev.importer == rev.owner }
+            return rev.authorityClaim.map { input.validClaims[rev.owner]?.contains($0) == true } == true
+        }
         guard let parent = input.subjects.first(where: {
             $0.digest == rev.previous && $0.subject == rev.subject && revisionValid($0)
         }) else { return false }
         guard parent.revision + 1 == rev.revision, parent.origin == rev.origin, parent.importer == rev.importer,
               parent.writer == rev.writer, parent.legacyWorkspace == rev.legacyWorkspace,
               parent.legacyProducer == rev.legacyProducer, parent.timeZone == rev.timeZone else { return false }
-        let changes = (parent.name == rev.name ? 0 : 1) + (parent.sharing == rev.sharing ? 0 : 1)
-        guard changes == 1 else { return false }
-        if parent.name != rev.name {
-            return rev.origin == "legacy" ? rev.owner == rev.importer : roster[rev.owner]?.kind == .full
-        }
-        if parent.sharing { return true }
+        guard parent.name != rev.name else { return false }
+        guard rev.origin == "legacy" else { return true }
         guard rev.owner == rev.importer else { return false }
-        return input.subjects.contains {
-            $0.digest == parent.previous && $0.subject == parent.subject && $0.sharing && revisionValid($0)
+        var root = parent
+        while let digest = root.previous, let prior = input.subjects.first(where: { $0.digest == digest && revisionValid($0) }) {
+            root = prior
         }
+        guard let head = rev.streamHead else { return true }
+        return !input.consents.contains { $0.root == root.digest && $0.subject == rev.subject &&
+            $0.owner == rev.owner && $0.grant == rev.grant && $0.action == "withdraw" &&
+            ($0.streamHead.map { $0 > 0 && $0 < head } ?? false) }
+    }
+
+    var consentGenerations: [String: String] = [:]
+
+    func consent(_ root: In.SubjectRevision) -> (grant: String, open: Bool, pending: Bool) {
+        let evidence = input.consents.filter {
+            $0.root == root.digest && $0.subject == root.subject &&
+                roster[$0.owner]?.kind == .full && !input.unavailableSummaryOwners.contains($0.owner)
+        }
+        var grant = root.digest
+        var seen = Set<String>()
+        while seen.insert(grant).inserted {
+            let withdrawals = evidence.filter { $0.grant == grant && $0.action == "withdraw" }
+            let recoveries = evidence.filter { $0.grant == grant && $0.action == "restore" && $0.owner == root.importer }
+            let unique = Set(recoveries.map(\.digest))
+            if unique.count > 1 { return (grant, false, true) }
+            if let next = recoveries.first {
+                guard withdrawals.contains(where: { $0.digest == next.withdrawal }) else { return (grant, false, true) }
+                grant = next.digest
+            } else if !withdrawals.isEmpty {
+                return (grant, false, false)
+            } else {
+                let pending = input.closedGrants.contains(grant)
+                return (grant, !pending, pending)
+            }
+        }
+        return (grant, false, true)
     }
 
     var missingSubjectPins = Set<String>()
@@ -247,9 +278,11 @@ private final class Pass {
         for subject in subjects {
             let mine = valid.filter { $0.subject == subject }
             var root: In.SubjectRevision?
+            var pinned: In.SubjectRevision?
             if let stated = input.reference.states.first(where: { $0.subject == subject })?.revision {
                 if let rev = byDigest(stated.digest), let found = rootOf(rev), found.subject == subject {
                     root = found
+                    pinned = rev
                 } else {
                     missingSubjectPins.insert(subject)
                     if subject.hasPrefix("s-") { legacies[subject] = Legacy(id: subject, revision: nil, paused: true) }
@@ -268,43 +301,25 @@ private final class Pass {
                     }
                 }
             }
-            guard var at = root else {
+            guard let root else {
                 if orphaned.contains(subject), subject.hasPrefix("s-") {
                     legacies[subject] = Legacy(id: subject, revision: nil, paused: true)
                 }
                 continue
             }
-            var restored = false
-            var stepping = true
-            while stepping {
-                stepping = false
-                var pick: In.SubjectRevision?
-                var pickWithdraws = false
-                for child in mine where child.previous == at.digest {
-                    let withdraws = at.sharing && !child.sharing
-                    if let current = pick {
-                        let better = (withdraws && !pickWithdraws)
-                            || (withdraws == pickWithdraws && (before(child.owner, current.owner)
-                                || (child.owner == current.owner && before(child.digest, current.digest))))
-                        if better { pick = child; pickWithdraws = withdraws }
-                    } else {
-                        pick = child
-                        pickWithdraws = withdraws
-                    }
-                }
-                if let next = pick {
-                    if !at.sharing && next.sharing && input.observedWithdrawals[subject] == at.digest { restored = true }
-                    at = next
-                    stepping = true
-                }
+            var at = pinned ?? root
+            while let next = mine.filter({ $0.previous == at.digest }).min(by: {
+                ($0.owner, $0.digest) < ($1.owner, $1.digest)
+            }) {
+                at = next
             }
             if at.origin == "writer" {
                 writerRevision[subject] = at
             } else {
-                let withdrawalPending = input.observedWithdrawals[subject].map {
-                    byDigest($0) == nil || (at.sharing && !restored)
-                } ?? false
-                legacies[subject] = Legacy(id: subject, revision: at, paused: orphaned.contains(subject) || withdrawalPending)
+                let evidence = consent(root)
+                at.sharing = evidence.open
+                consentGenerations[subject] = evidence.grant
+                legacies[subject] = Legacy(id: subject, revision: at, paused: evidence.pending)
             }
         }
         for feed in input.legacyFeeds where feed.coverage != nil && legacies[feed.subject] == nil && usable(feed.importer) {
@@ -395,6 +410,8 @@ private final class Pass {
 
     struct Via {
         var contract: (writer: String, start: Int64, hour: Int64)?
+        var evidence: UsageSummaryState.BindingEvidence?
+        var needsConfirmation = false
         var legacyBound: Int64?
         var applied: [String] = []
         var conflict = false
@@ -487,6 +504,18 @@ private final class Pass {
         return (writer, first.start, first.hour)
     }
 
+    func incorporates(_ record: In.HandoffRecord, _ ancestor: String) -> Bool {
+        var remaining = record.resolves
+        var visited = Set<String>()
+        while let digest = remaining.popLast() {
+            if digest == ancestor { return true }
+            if visited.insert(digest).inserted, let parent = input.handoffs.first(where: { $0.digest == digest }) {
+                remaining += parent.resolves
+            }
+        }
+        return false
+    }
+
     func decide() {
         let records = input.handoffs.filter { $0.sequence == 1 && handoffValid($0) }
         readable = Set(input.handoffs.filter(handoffValid).map(\.digest))
@@ -534,6 +563,38 @@ private final class Pass {
             if !state.conflict { state.involved = Set(all.filter { !$0.value.live.isEmpty }.keys) }
             viaStates[via] = state
         }
+        let pinned = input.reference.states.flatMap(\.bindings)
+        for evidence in pinned {
+            var state = viaStates[evidence.via] ?? Via()
+            let tips = records.filter { $0.via == evidence.via && !setAside.contains($0.digest) }
+            let change = tips.first { incorporates($0, evidence.decisionDigest) }
+            if evidence.binding == "reject" {
+                if change == nil {
+                    state.rejected.insert(evidence.writer)
+                    state.rejectHour[evidence.writer] = evidence.hour
+                }
+            } else if let change, !state.conflict {
+                state.evidence = .init(change)
+            } else {
+                let proved = records.contains { UsageSummaryState.BindingEvidence($0) == evidence } ||
+                    input.bindingReceipts.contains {
+                        $0.evidence == evidence && !input.unavailableSummaryOwners.contains($0.owner) &&
+                            input.validClaims[$0.owner]?.contains($0.attestedClaim) == true
+                    }
+                state.conflict = state.conflict || tips.contains {
+                    $0.digest != evidence.decisionDigest &&
+                        ($0.writer == evidence.writer ? $0.binding != evidence.binding || $0.hour != evidence.hour : $0.binding == "bind")
+                }
+                state.needsConfirmation = !proved
+                state.contract = (evidence.writer, evidence.start, evidence.hour)
+                state.legacyBound = evidence.hour
+                state.evidence = evidence
+                let peerRejects = tips.filter { state.applied.contains($0.digest) && $0.binding == "reject" && $0.writer != evidence.writer }
+                state.applied = (peerRejects.map(\.digest) + [evidence.decisionDigest]).sorted(by: before)
+            }
+            viaStates[evidence.via] = state
+        }
+
     }
 
     struct Writer {
@@ -594,6 +655,9 @@ private final class Pass {
             if !readableOriginal {
                 choices.contract = nil
                 choices.legacyBound = nil
+                choices.applied.removeAll { digest in
+                    input.handoffs.contains { $0.digest == digest && $0.binding == "bind" }
+                }
                 viaStates[via] = choices
             }
         }
@@ -659,7 +723,7 @@ private final class Pass {
                     plan.heldFrom = contract.start
                 }
             } else if let via = bound, let state = viaStates[via], let contract = state.contract {
-                plan.link = "bound"
+                plan.link = state.needsConfirmation ? "confirm_again" : "bound"
                 plan.from = contract.start
                 plan.via = via
                 plan.handoffs = state.applied
@@ -1674,32 +1738,11 @@ private final class Pass {
             } else {
                 revision = pinned?.revision
             }
-            var grant = pinned?.grant
-            var binding = pinned?.bindingEvidence
-            if let live = s.revision, live.operationID != nil {
-                var root = live
-                while let parent = root.previous, let row = input.subjects.first(where: { $0.digest == parent }) { root = row }
-                let full = Set(input.devices.filter { $0.kind == .full }.map(\.id))
-                let evidence = input.consents.filter { item in
-                    item.root == root.digest && item.subject == root.subject &&
-                        full.contains(item.owner) && !input.unavailableSummaryOwners.contains(item.owner)
-                }
-                var current = root.digest
-                var seen = Set<String>()
-                while seen.insert(current).inserted {
-                    let generation = evidence.filter { $0.grant == current }
-                    let withdrawals = Set(generation.filter { $0.action == "withdraw" }.map(\.digest))
-                    let eligible = generation.filter { $0.action == "restore" && $0.owner == root.importer }
-                    let digests = Set(eligible.map(\.digest))
-                    guard digests.count == 1, let next = eligible.first,
-                          let withdrawal = next.withdrawal, withdrawals.contains(withdrawal) else { break }
-                    current = next.digest
-                }
-                grant = current
-                if let writer = vstate?.contract?.writer,
-                   let record = input.handoffs.first(where: { $0.writer == writer && vstate?.applied.contains($0.digest) == true }) {
-                    binding = UsageSummaryState.BindingEvidence(record)
-                }
+            let grant = consentGenerations[id] ?? pinned?.grant
+            var binding = vstate?.evidence ?? pinned?.bindingEvidence
+            if binding == nil, s.revision != nil, let writer = vstate?.contract?.writer,
+               let record = input.handoffs.first(where: { $0.writer == writer && vstate?.applied.contains($0.digest) == true }) {
+                binding = UsageSummaryState.BindingEvidence(record)
             }
             var projected = UsageSummaryState(
                 subject: id, revision: revision,
@@ -1713,9 +1756,10 @@ private final class Pass {
                 legacyVia: pausedProducers[id] ?? (who.isEmpty ? nil : via), grant: grant, bindingEvidence: binding)
             if let pinned {
                 projected.bindings = pinned.bindings
-            } else if s.revision?.operationID != nil, let vstate {
+            } else if s.revision != nil, let vstate {
                 var writersSeen = Set(projected.bindings.map(\.writer))
                 for writer in vstate.rejected.sorted() where writersSeen.contains(writer) || writersSeen.count < 8 {
+                    if projected.bindings.contains(where: { $0.writer == writer && $0.binding == "reject" }) { continue }
                     if let record = input.handoffs.filter({ candidate in
                         candidate.writer == writer && candidate.via == via && candidate.binding == "reject" &&
                             candidate.hour == vstate.rejectHour[writer] && handoffValid(candidate)

@@ -402,7 +402,6 @@ public struct UsageSummaryInput: Sendable {
     /// A6 availability is collection-specific, independently of Device.unavailable (usage).
     public var unavailableSummaryOwners: Set<String>
     /// A withdrawal the importer has already acted on, keyed by subject.
-    public var observedWithdrawals: [String: String]
     public var reference: Reference
     public var term: Term?
 
@@ -411,7 +410,7 @@ public struct UsageSummaryInput: Sendable {
                 legacyFeeds: [LegacyFeed] = [], trusted: [TrustedLegacySet] = [],
                 subjects: [SubjectRevision] = [], handoffs: [HandoffRecord] = [],
                 validClaims: [String: Set<String>] = [:], reference: Reference = .empty, term: Term? = nil,
-                unavailableSummaryOwners: Set<String> = [], observedWithdrawals: [String: String] = [:]) {
+                unavailableSummaryOwners: Set<String> = []) {
         self.now = now
         self.scope = scope
         self.pricing = pricing
@@ -424,7 +423,6 @@ public struct UsageSummaryInput: Sendable {
         self.handoffs = handoffs
         self.validClaims = validClaims
         self.unavailableSummaryOwners = unavailableSummaryOwners
-        self.observedWithdrawals = observedWithdrawals
         self.reference = reference
         self.term = term
     }
@@ -677,7 +675,6 @@ extension UsageSummaryInput {
     /// (parent, permissions) are applied when a revision is selected.
     private static func validSubjectRevisionID(_ id: String, subject: String, revision: Int64) -> Bool {
         let prefix = "subject/\(subject)/\(revision)"
-        if id == prefix { return true } // pre-generation records already on disk
         guard id.hasPrefix(prefix + "/") else { return false }
         return isUUID(String(id.dropFirst(prefix.count + 1)))
     }
@@ -693,14 +690,9 @@ extension UsageSummaryInput {
               TimeZone(identifier: zone) != nil,
               value["created_at"]?.number != nil,
               let digest = digest(subjectLabel, value) else { return nil }
-        let operationID = id.split(separator: "/").count == 4 ? id.split(separator: "/").last.map(String.init) : nil
-        guard operationID != nil || value["sharing"]?.boolean != nil else { return nil }
-        let sharing = value["sharing"]?.boolean ?? true
-        if operationID != nil {
-            if origin == "legacy", revision > 1, value["grant"]?.text.map(isDigest) != true { return nil }
-            if origin == "writer", revision == 1, value["authority_claim"]?.text.map(isDigest) != true { return nil }
-            if !sharing { return nil }
-        }
+        guard value["sharing"] == nil, let operationID = id.split(separator: "/").last.map(String.init) else { return nil }
+        if origin == "legacy", revision > 1, value["grant"]?.text.map(isDigest) != true { return nil }
+        if origin == "writer", revision == 1, value["authority_claim"]?.text.map(isDigest) != true { return nil }
         var previous: String?
         switch value["previous"] {
         case .null?: previous = nil
@@ -725,11 +717,11 @@ extension UsageSummaryInput {
             workspace = ws
             producer = pr
         } else {
-            guard value["legacy"] == .null, importer == nil, writer == subject, sharing else { return nil }
+            guard value["legacy"] == .null, importer == nil, writer == subject else { return nil }
         }
         return SubjectRevision(owner: owner, subject: subject, revision: revision, previous: previous, origin: origin,
                                legacyWorkspace: workspace, legacyProducer: producer, importer: importer,
-                               writer: writer, name: name, timeZone: zone, sharing: sharing, digest: digest,
+                               writer: writer, name: name, timeZone: zone, sharing: true, digest: digest,
                                grant: value["grant"]?.text, authorityClaim: value["authority_claim"]?.text,
                                operationID: operationID)
     }

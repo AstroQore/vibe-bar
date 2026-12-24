@@ -401,6 +401,7 @@ public actor SyncStore {
                     } else {
                         consentRoster = nil
                     }
+                    var consentSubjects = Set<String>()
                     for row in rows {
                         try Task.checkCancellation()
                         guard let owner = row[0].text, let body = row[4].bytes,
@@ -423,13 +424,13 @@ public actor SyncStore {
                             """, [.bytes(payload), row[5], otherPhase, .text(collection), row[0], row[1], row[2], row[3]])
                         if row[5].int == Phase.visible.rawValue {
                             owners.insert(owner)
-                            if consentRoster?.devices[owner]?.kind == .full,
-                               let wire = try? SyncJSON.parse(payload), wire["kind"] == .string("usage_summary_consent"),
-                               let consent = try? SyncUsageSummary.Consent(wire, owner: owner), consent.action == "withdraw" {
-                                try Self.latchUsageGrant(db, workspace: record.scope.workspace, device: local,
-                                                        consent: consent, intent: nil)
+                            if consentRoster != nil, let subject = Self.consentControlSubject(payload) {
+                                consentSubjects.insert(subject)
                             }
                         }
+                    }
+                    if let consentRoster {
+                        try Self.latchVerifiedUsageWithdrawals(db, roster: consentRoster, device: local, subjects: consentSubjects)
                     }
                     for owner in owners {
                         guard let table = extras.rereadIndexes[collection] else { continue }
@@ -497,6 +498,7 @@ public actor SyncStore {
                         }
                     }
                     let dirty = try db.all("SELECT collection,owner,candidate,verified,visible FROM streams WHERE dirty=1")
+                    var consentSubjects = Set<String>()
                     for row in dirty {
                         let scope = SyncScope(workspace: workspace, collection: row[0].text!, owner: row[1].text!)
                         guard pin.latest?.devices[device]?.reads(scope.collection) == true else { continue }
@@ -504,21 +506,16 @@ public actor SyncStore {
                                        visible: row[4].bytes, floor: floors[scope.owner]?[scope.collection],
                                        pin: pin, decode: decode)
                         if scope.collection == SyncCollection.usageSummary,
-                           let candidate = row[2].bytes,
-                           try db.all("SELECT visible FROM streams WHERE collection=? AND owner=?", Self.scope(scope))
-                               .first?.first?.bytes == candidate,
+                           let visible = try db.all("SELECT visible FROM streams WHERE collection=? AND owner=?", Self.scope(scope))
+                               .first?.first?.bytes, visible != row[4].bytes,
                            pin.latest?.devices[scope.owner]?.kind == .full {
-                            let head = try SyncHead(SyncJSON.parse(candidate))
+                            let head = try SyncHead(SyncJSON.parse(visible))
+                            let prior = try row[4].bytes.map { try SyncHead(SyncJSON.parse($0)).number } ?? 0
                             let records = try db.all("""
-                                SELECT payload FROM records WHERE phase=? AND collection=? AND owner=? AND head=? AND payload IS NOT NULL
-                                """, [.int(Phase.visible.rawValue)] + Self.scope(scope) + [.int(head.number)])
-                            for item in records {
-                                guard let bytes = item[0].bytes, let value = try? SyncJSON.parse(bytes),
-                                      value["kind"] == .string("usage_summary_consent"),
-                                      let consent = try? SyncUsageSummary.Consent(value, owner: scope.owner),
-                                      consent.action == "withdraw" else { continue }
-                                try Self.latchUsageGrant(db, workspace: workspace, device: device, consent: consent, intent: nil)
-                            }
+                                SELECT payload FROM records WHERE phase=? AND collection=? AND owner=?
+                                    AND head>? AND head<=? AND payload IS NOT NULL
+                                """, [.int(Phase.visible.rawValue)] + Self.scope(scope) + [.int(prior), .int(head.number)])
+                            consentSubjects.formUnion(records.compactMap { $0[0].bytes.flatMap(Self.consentControlSubject) })
                         }
                         if scope.owner != device, let candidate = row[2].bytes, candidate != row[4].bytes,
                            receivedAt > 0,
@@ -526,6 +523,12 @@ public actor SyncStore {
                                 .first?.first?.bytes == candidate {
                             try Self.recordArrival(db, collection: scope.collection, at: receivedAt)
                         }
+                    }
+                    // This is inbound verification state, including when
+                    // publishing is disabled. Reopening the feature must
+                    // see withdrawals already applied by the transport.
+                    if let roster = pin.latest {
+                        try Self.latchVerifiedUsageWithdrawals(db, roster: roster, device: device, subjects: consentSubjects)
                     }
                 }
                 try Self.setMetadata(db, "cursor", .string(rewinding ? "0" : page.next))
@@ -823,19 +826,69 @@ public actor SyncStore {
         return VisiblePage(payloads: payloads, next: next)
     }
 
+    private static func consentControlSubject(_ bytes: Data) -> String? {
+        guard let wire = try? SyncJSON.parse(bytes),
+              wire["kind"] == .string(SyncUsageSummary.Kind.consent.rawValue) ||
+              (wire["kind"] == .string(SyncUsageSummary.Kind.subject.rawValue) && wire["revision"] == .int(1)),
+              let subject = wire["subject"]?.text, subject.hasPrefix("s-"), UsageSummaryInput.isSubjectID(subject) else { return nil }
+        return subject
+    }
+
+    private static func latchVerifiedUsageWithdrawals(_ db: SyncDatabase, roster: SyncRoster, device: String,
+                                                      subjects: Set<String>) throws {
+        guard !subjects.isEmpty else { return }
+        var full = Set<String>()
+        for member in roster.devices.values where member.kind == .full {
+            if member.active {
+                full.insert(member.id)
+            } else if let final = member.last?[SyncCollection.usageSummary],
+                      let visible = try db.all("SELECT visible FROM streams WHERE collection=? AND owner=?",
+                          [.text(SyncCollection.usageSummary), .text(member.id)]).first?.first?.bytes,
+                      try SyncHead(SyncJSON.parse(visible)).checkpoint == final {
+                full.insert(member.id)
+            }
+        }
+        for subject in subjects.sorted() {
+            let rows = try db.all("""
+                SELECT owner,payload FROM records WHERE phase=? AND collection=? AND payload IS NOT NULL
+                    AND instr(payload,?)>0 AND (instr(payload,'usage_summary_consent')>0 OR instr(payload,'usage_summary_subject')>0)
+                """, [.int(Phase.visible.rawValue), .text(SyncCollection.usageSummary), .text(subject)])
+            var roots: [UsageSummaryInput.SubjectRevision] = []
+            var records: [SyncUsageSummary.Consent] = []
+            for row in rows {
+                guard let owner = row[0].text, full.contains(owner),
+                      let bytes = row[1].bytes, let wire = try? SyncJSON.parse(bytes),
+                      wire["subject"] == .string(subject) else { continue }
+                if let consent = try? SyncUsageSummary.Consent(wire, owner: owner) {
+                    records.append(consent)
+                } else if let revision = UsageSummaryInput.subjectRevision(wire, owner: owner),
+                          revision.revision == 1, revision.origin == "legacy", revision.importer == owner {
+                    roots.append(revision)
+                }
+            }
+            for root in roots {
+                let grant = SyncUsageSummary.resolveGrant(root: root, records: records, fullOwners: full, closed: [])
+                let generations = grant.previousGenerations.union([grant.generation])
+                for consent in records where consent.root == root.digest && consent.action == "withdraw" &&
+                    generations.contains(consent.grant) {
+                    try latchUsageGrant(db, workspace: roster.workspace, device: device, consent: consent, intent: nil)
+                }
+            }
+        }
+    }
+
     package func closedUsageGrants(workspace: String) throws -> Set<String> {
         let ledger = try metadata("usage_consent_ledger")
         guard ledger?["workspace"] == .string(workspace),
               ledger?["device"] == (try metadata("configuration"))?["device"] else { return [] }
-        return Set(ledger?["grants"]?.dictionary?.keys.map(\.text) ?? [])
+        return Set(ledger?["grants"]?.dictionary?.values.compactMap { $0["grant"]?.text } ?? [])
     }
 
     package func localUsageGrantIntents(workspace: String, device: String) throws -> [SyncJSON] {
         let ledger = try metadata("usage_consent_ledger")
         guard ledger?["workspace"] == .string(workspace), ledger?["device"] == .string(device) else { return [] }
-        return (ledger?["grants"]?.dictionary ?? [:]).sorted { $0.key.text < $1.key.text }.compactMap { key, row in
-            guard row["operation"]?.text != nil else { return nil }
-            return row.setting("grant", .string(key.text))
+        return (ledger?["grants"]?.dictionary ?? [:]).sorted { $0.key.text < $1.key.text }.compactMap { _, row in
+            row["operation"]?.text != nil ? row : nil
         }
     }
 
@@ -846,10 +899,11 @@ public actor SyncStore {
             ledger = .object(["workspace": .string(workspace), "device": .string(device)])
         }
         let grants = ledger["grants"] ?? .object([:])
-        let key = SyncJSONKey(consent.grant)
+        let tuple = "\(consent.subject)/\(consent.root)/\(consent.grant)"
+        let key = SyncJSONKey(tuple)
         let row: SyncJSON = .object(["subject": .string(consent.subject), "root": .string(consent.root),
-            "operation": intent.map(SyncJSON.string) ?? .null])
-        if intent == nil || grants[consent.grant] == nil {
+            "grant": .string(consent.grant), "operation": intent.map(SyncJSON.string) ?? .null])
+        if intent == nil || grants[tuple] == nil {
             try setMetadata(db, "usage_consent_ledger", ledger.setting("grants", grants.setting(key, row)))
         }
     }
@@ -890,17 +944,24 @@ public actor SyncStore {
         return try metadata("usage_summary_adopted") == .string(workspace) || !usageAdoptionPins(workspace: workspace).isEmpty
     }
 
+    package func matchesUsageAdoption(mark: UsageSummaryReadMark, workspace: String, previous: String?,
+                                      priorPins: [SyncJSON]?, closedGrants: Set<String>?) throws -> Bool {
+        guard try usageSummaryReadMark(includeDevice: true) == mark,
+              try metadata("configuration")?["workspace"] == .string(workspace),
+              try acceptedUsageSummary(workspace: workspace)?.manifest.digest == previous else { return false }
+        if let priorPins, try usageAdoptionPins(workspace: workspace).map(\.wire) != priorPins { return false }
+        if let closedGrants, try closedUsageGrants(workspace: workspace) != closedGrants { return false }
+        return true
+    }
+
     package func acceptUsageSummary(_ result: SyncUsageSummary.PublishedResult, mark: UsageSummaryReadMark,
                                     workspace: String, previous: String?, continuity: [SyncUsageSummary.AdoptionPin]? = nil,
                                     priorPins: [SyncJSON]? = nil, closedGrants: Set<String>? = nil) throws -> Bool {
         let db = try db()
         // No suspension between final verification and the transaction. A
         // concurrent viewer cannot overwrite a newer accepted watermark.
-        guard try usageSummaryReadMark() == mark,
-              try Self.metadata(db, "configuration")?["workspace"] == .string(workspace),
-              try acceptedUsageSummary(workspace: workspace)?.manifest.digest == previous else { return false }
-        if let priorPins, try usageAdoptionPins(workspace: workspace).map(\.wire) != priorPins { return false }
-        if let closedGrants, try closedUsageGrants(workspace: workspace) != closedGrants { return false }
+        guard try matchesUsageAdoption(mark: mark, workspace: workspace, previous: previous,
+                                       priorPins: priorPins, closedGrants: closedGrants) else { return false }
         try db.transaction {
             try db.run("INSERT OR REPLACE INTO usage_summary_accepted VALUES (?,?)",
                        [.text(workspace), .bytes(result.payload.encoded())])

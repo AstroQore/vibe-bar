@@ -3,7 +3,7 @@ import Foundation
 extension SyncUsageSummary {
     /// Independently retained control evidence for every pinned subject.
     package struct AdoptionPin: Sendable {
-        let state: UsageSummaryState
+        package let state: UsageSummaryState
         let root: String?
 
         package init(state: UsageSummaryState, root: String?) {
@@ -24,7 +24,8 @@ extension SyncUsageSummary {
     package static func continuePins(_ prior: [AdoptionPin], states: [UsageSummaryState],
                                     roots: [String: String], ancestors: [String: Set<String>],
                                     grants: [String: Grant], closed: Set<String>,
-                                    validResolutions: [String: UsageSummaryInput.HandoffRecord]) -> [AdoptionPin]? {
+                                    validResolutions: [String: UsageSummaryInput.HandoffRecord],
+                                    movedWriters: [String: Set<String>] = [:]) -> [AdoptionPin]? {
         var proof: [SyncJSONKey: SyncJSON] = [:]
         let oldBySubject = Dictionary(prior.map { ($0.state.subject, $0) }, uniquingKeysWith: { first, _ in first })
         for state in states {
@@ -40,17 +41,20 @@ extension SyncUsageSummary {
                 "root_unread": .bool(oldBySubject[state.subject]?.root != nil && root == nil),
                 "revision": state.payload["revision"] ?? .null,
                 "continues_revision": .bool(continues && root != nil && root == oldBySubject[state.subject]?.root)])
+            if let moved = movedWriters[state.subject], !moved.isEmpty {
+                proofRow = proofRow.setting("moved_writers", .array(moved.sorted().map(SyncJSON.string)))
+            }
             var replacements: [SyncJSONKey: SyncJSON] = [:]
             for previous in old?.bindings ?? [] where !state.bindings.contains(previous) {
                 if let evidence = state.bindings.first(where: { candidate in
                     validResolutions[candidate.decisionDigest].map {
-                        $0.resolves.contains(previous.decisionDigest) && BindingEvidence($0) == candidate
+                        resolves($0, ancestor: previous.decisionDigest, in: validResolutions) && BindingEvidence($0) == candidate
                     } == true
                 }) { replacements[SyncJSONKey(previous.decisionDigest)] = evidence.payload }
             }
             proofRow = proofRow.setting("resolved_bindings", .object(replacements))
             if let oldGrant = old?.grant, let grant = grants[state.subject],
-               grant.status == .open, grant.previousGenerations.contains(oldGrant) {
+               grant.previousGenerations.contains(oldGrant) {
                 proofRow = proofRow.setting("grant", .string(grant.generation)).setting("restored_from", .string(oldGrant))
             }
             proof[SyncJSONKey(state.subject)] = proofRow
@@ -89,7 +93,14 @@ extension SyncUsageSummary {
             }
             let checked = verified[subject]
             let paused = after["history"] == .string("withdrawn") && after["history_reason"] == .string("sharing_paused")
-            if checked?["root_unread"] == .bool(true), !paused { return "continuity_pending" }
+            if checked?["root_unread"] == .bool(true) {
+                if subject.hasPrefix("s-") {
+                    if !paused { return "continuity_pending" }
+                } else {
+                    let pinFields = ["revision", "name", "time_zone", "link", "handoffs", "writers"]
+                    if pinFields.contains(where: { before[$0] != after[$0] }) { return "continuity" }
+                }
+            }
             if let root = checked?["root"], root != .null && root != pin["root"] { return "continuity" }
             if before["revision"] != .null, before["revision"] != after["revision"] {
                 if checked?["root"] != pin["root"] || checked?["revision"] != after["revision"] ||
@@ -102,8 +113,8 @@ extension SyncUsageSummary {
                 let moved = Set(checked?["moved_writers"]?.items?.compactMap(\.text) ?? [])
                 if old.subtracting(moved) != Set(after["writers"]?.items?.compactMap(\.text) ?? []) { return "continuity" }
             }
-            let previousBindings = before["binding_evidence"]?.items ?? before["binding_evidence"].map { [$0] } ?? []
-            let currentBindings = after["binding_evidence"]?.items ?? after["binding_evidence"].map { [$0] } ?? []
+            let previousBindings = before["binding_evidence"]?.items ?? []
+            let currentBindings = after["binding_evidence"]?.items ?? []
             func sameBinding(_ left: SyncJSON, _ right: SyncJSON) -> Bool {
                 guard let lhs = try? BindingEvidence(left), let rhs = try? BindingEvidence(right) else { return false }
                 return lhs == rhs

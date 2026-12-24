@@ -159,7 +159,6 @@ struct LegacyUsageForwarding: Sendable {
             let persisted = state["progress"]?[via]
             guard let grant = views.grants[subject.subject] else { continue }
             let shareEpoch = grant.generation
-            let withdrawal = try await engine.store.usageObservedWithdrawals(workspace: binding.workspace)[subject.subject]
             let freshShare = persisted?["share_epoch"] != .string(shareEpoch)
             let saved = freshShare ? nil : persisted
             let paused = views.paused.contains(subject.subject) || grant.status != .open
@@ -229,7 +228,7 @@ struct LegacyUsageForwarding: Sendable {
             let groups = scan.groups.sorted { ($0.key.hour, $0.key.tool) < ($1.key.hour, $1.key.tool) }
             let budget = partBudget
             let next = try await engine.store.withUsageEvidence { isolatedStore in
-                try isolatedStore.requireLegacyConsent(workspace: binding.workspace, subject: subject.subject, observed: withdrawal, generation: shareEpoch)
+                try isolatedStore.requireLegacyGrant(workspace: binding.workspace, generation: shareEpoch)
                 return try groups.flatMap { group, facts in
                     try Self.parts(facts, group: group, via: via, subject: subject.subject, budget: budget)
                 }
@@ -301,7 +300,7 @@ struct LegacyUsageForwarding: Sendable {
             ])
             let coverageGaps = gaps
             let coverage = try await engine.store.withUsageEvidence { isolatedStore in
-                try isolatedStore.requireLegacyConsent(workspace: binding.workspace, subject: subject.subject, observed: withdrawal, generation: shareEpoch)
+                try isolatedStore.requireLegacyGrant(workspace: binding.workspace, generation: shareEpoch)
                 guard let coverage = Self.coverage(via: via, subject: subject.subject,
                     state: continues ? "backfilling" : (coverageGaps.isEmpty ? "complete" : "gap"),
                     first: snapshot.firstSequence, snapshot: prior?.snapshotSequence ?? snapshot.sequence,
@@ -316,7 +315,7 @@ struct LegacyUsageForwarding: Sendable {
                     ? .array([.string(server.uuidString), .string(producer.uuidString), .int(snapshot.revision),
                               .array(snapshot.readHours.sorted().map(SyncJSON.int))])
                     : continues ? nil : .array([.string(server.uuidString), .string(producer.uuidString), .int(snapshot.revision)]),
-                from: snapshot.readHours.min() ?? Self.hour(now), previous: prior, now: now, observed: withdrawal, generation: shareEpoch)
+                from: snapshot.readHours.min() ?? Self.hour(now), previous: prior, now: now, generation: shareEpoch)
             if !accepted || continues { return }
             writer = try await engine.legacyForwardingWriter(now: now)
         }
@@ -345,7 +344,7 @@ struct LegacyUsageForwarding: Sendable {
 
     private func execute(changes: [SyncMutation], coverage: SyncJSON, writer: Writer, progress: SyncJSON?,
                          source: SyncJSON?, from: Int64, previous: UsageSummaryInput.Coverage?, now: Int64,
-                         observed: String? = nil, generation: String? = nil) async throws -> Bool {
+                         generation: String? = nil) async throws -> Bool {
         let via = coverage["via"]!.text!
         let id = "v1cov/\(via)"
         let mutations = changes + [SyncMutation(identifier: id, payload: coverage)]
@@ -355,8 +354,8 @@ struct LegacyUsageForwarding: Sendable {
         let budget = coverage["state"] == .string("withdrawn")
             ? max(batchBudget, SyncUsagePublisher.batchBudget) : batchBudget
         let intent = try await engine.store.withUsageEvidence { isolatedStore in
-            if coverage["state"] != .string("withdrawn"), let subject = coverage["subject"]?.text {
-                try isolatedStore.requireLegacyConsent(workspace: writer.binding.workspace, subject: subject, observed: observed, generation: generation)
+            if coverage["state"] != .string("withdrawn") {
+                try isolatedStore.requireLegacyGrant(workspace: writer.binding.workspace, generation: generation)
             }
             var chunks: [[SyncMutation]] = [[]]
             var size = 0

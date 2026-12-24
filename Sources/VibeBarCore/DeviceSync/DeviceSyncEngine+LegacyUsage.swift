@@ -37,10 +37,9 @@ extension DeviceSyncEngine {
             let state = try await self.authorizeLegacyUsage(changes, current: current, complete: complete, shareEpoch: shareEpoch)
             let authorization = UsageAuthorityAuthorization.legacyConsent { isolatedStore, sign in
                 let mark = try isolatedStore.usageSummaryReadMark(includeDevice: true)
-                let observed = try isolatedStore.usageObservedWithdrawals(workspace: current.workspace)
                 let accepted = try isolatedStore.acceptedUsageSummary(workspace: current.workspace)?.manifest.digest
                 let closed = try isolatedStore.closedUsageGrants(workspace: current.workspace)
-                try syncRequire(mark == state.mark && accepted == state.accepted && observed == state.input.observedWithdrawals &&
+                try syncRequire(mark == state.mark && accepted == state.accepted &&
                     closed == state.input.closedGrants,
                                 "legacy_sharing_changed")
                 return try sign()

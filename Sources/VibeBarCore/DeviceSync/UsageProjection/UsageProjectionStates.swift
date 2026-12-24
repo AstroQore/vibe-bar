@@ -66,18 +66,22 @@ extension UsageProjectionContext {
                 requestDetail: bound && subject.sharing ? "partial" : "none",
                 forwardedThrough: subject.sharing ? subject.forwardedThrough : nil,
                 legacyVia: suspendedVias[id] ?? (involved.isEmpty ? nil : subject.via),
-                grant: subject.revision?.operationID != nil ? selectedGrants[id]?.generation : pinned?.grant,
-                bindingEvidence: subject.revision?.operationID != nil ? state?.evidence : pinned?.bindingEvidence)
+                grant: subject.revision != nil ? selectedGrants[id]?.generation : pinned?.grant,
+                bindingEvidence: state?.evidence.flatMap { $0.subject == id && subject.revision != nil ? $0 : nil } ?? pinned?.bindingEvidence)
             if let pinned {
                 approval.bindings = pinned.bindings
-            } else if subject.revision?.operationID != nil, let state {
+            } else if subject.revision != nil, let state {
                 let decisions = SyncUsageSummary.validHandoffs(input)
                 var clauses = approval.bindings
                 var represented = Set(clauses.map(\.writer))
                 for writer in state.rejected.sorted() where represented.contains(writer) || represented.count < 8 {
                     let candidates = decisions.values.filter {
-                        $0.via == subject.via && $0.writer == writer && $0.hour == state.rejectHours[writer]
-                    }.sorted { $0.digest < $1.digest }
+                        $0.subject == id && $0.via == subject.via && $0.writer == writer && $0.hour == state.rejectHours[writer]
+                    }.sorted {
+                        (state.applied.contains($0.digest) ? 0 : 1, $0.digest) <
+                            (state.applied.contains($1.digest) ? 0 : 1, $1.digest)
+                    }
+                    if clauses.contains(where: { $0.writer == writer && $0.binding == "reject" }) { continue }
                     if let reject = candidates.first(where: { $0.binding == "reject" }) {
                         represented.insert(writer)
                         clauses.append(.init(reject))
