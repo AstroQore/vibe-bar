@@ -266,7 +266,8 @@ enum SyncQuota {
             /// The presentation and every per-account addition.
             case all
             /// Only what a viewer needs to read the record safely: an empty
-            /// `presentation` object, which marks a writer that flags its
+            /// `presentation` object (with the retirement hint if present),
+            /// which marks a writer that flags its
             /// device-local tags, and each account's `device_local` flag.
             case marker
             /// The documented shape alone.
@@ -286,7 +287,10 @@ enum SyncQuota {
             switch additions {
             case .all:
                 return base.setting("presentation", presentation?.wire).setting("shared_pool", sharedPool?.wire)
-            case .marker: return base.setting("presentation", .object([:]))
+            case .marker:
+                let hidden = presentation?.hiddenProviders?.intersection(RetiredQuotaProviders.tools) ?? []
+                let marker = hidden.isEmpty ? SyncJSON.object([:]) : SyncQuotaPresentation(hiddenProviders: hidden).wire
+                return base.setting("presentation", marker)
             case .none: return base
             }
         }
@@ -388,7 +392,7 @@ enum SyncQuota {
     static func publishableEntry(_ local: DeviceSyncLocalQuota, scalar: Data, device: String, now: Int64) -> Entry? {
         // Phase one has account-level observation time only. replaceBucket
         // advances queriedAt for the whole snapshot, including untouched buckets.
-        guard local.isPublishableAccount,
+        guard !RetiredQuotaProviders.contains(local.identity.tool), local.isPublishableAccount,
               let entry = entry(local, scalar: scalar, device: device, now: now),
               isRecent(entry.fetchedAt, now: now) else { return nil }
         return entry
