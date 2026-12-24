@@ -9,6 +9,10 @@ public enum VibeBarLocalStore {
 
     /// Explicit-home variant for stores that take a `homeDirectory:`
     /// parameter (test isolation — see AGENTS.md § 6.4).
+    static func usageAuthorityPriceHistory(in base: URL) -> URL {
+        base.appendingPathComponent("usage_authority_prices.json")
+    }
+
     public static func baseDirectory(homeDirectory: String) -> URL {
         URL(fileURLWithPath: homeDirectory, isDirectory: true)
             .appendingPathComponent(directoryName, isDirectory: true)

@@ -777,7 +777,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         if before != current.identity.keys { try await saveIdentity(current) }
     }
 
-    private func verifyAvailableKeys(_ current: Context, latest: SyncRoster) throws {
+    package func verifyAvailableKeys(_ current: Context, latest: SyncRoster) throws {
         for (collection, points) in latest.collections where latest.devices[current.device]?.reads(collection) == true {
             for i in points.indices {
                 guard current.identity.keys[.generation(collection, Int64(i + 1))] != nil else {
@@ -933,6 +933,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                        complete: Bool = true) async throws {
         try await exclusive {
             let current = try await member(writing: true)
+            try syncRequire(collection != SyncCollection.usageSummary || complete, "usage_summary_incomplete_commit")
             try await flush(collection)
             if collection == "usage", !reset, try await store.hasBlockingLegacyUsageJournal(
                 in: SyncScope(workspace: current.workspace, collection: collection, owner: current.device)) {
@@ -965,10 +966,77 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         SyncTokenAuthority.kind, SyncTokenAuthority.coverageKind
     ])
 
+    package enum UsageAuthorityAuthorization {
+        case claim(SyncUsageSummary.Claim, validate: () async throws -> Void,
+                   sign: (() throws -> SyncJSON) throws -> SyncJSON)
+        case projector(UsageProjectorRunKey)
+        #if DEBUG
+        case loopbackFixture
+        #endif
+    }
+
+    private func authorizeUsageAuthority(_ authorization: UsageAuthorityAuthorization, work: SyncJSON,
+                                         prepared: Context) async throws {
+        #if DEBUG
+        if case .loopbackFixture = authorization {
+            try syncRequire(allowLoopback && prepared.configuration.origin.url.host == "127.0.0.1", "usage_claim_requires_loopback")
+            return
+        }
+        #endif
+        let changes = work["changes"]?.items ?? []
+        try syncRequire(work["complete"] == .bool(true) && work["reset"] == .bool(false), "usage_authority_scope")
+        let current = try await member(writing: true)
+        try Self.requireFull(current)
+        try syncRequire(current.workspace == prepared.workspace && current.device == prepared.device &&
+            current.pin?.latest?.hash == prepared.pin?.latest?.hash, "usage_claim_changed")
+        let mark = try await store.usageSummaryReadMark()
+        guard let pin = current.pin,
+              let controls = try await SyncViewer(engine: self).usageSummaryControls(pin: pin, mark: mark, previous: nil),
+              try await store.usageSummaryReadMark() == mark else { throw SyncProtocolError("usage_claim_changed") }
+        let returned = try await store.hasReturnedUsageClaim(in: controls.authority)
+        try syncRequire(!returned, "usage_authority_conflict")
+        switch authorization {
+        case let .claim(claim, validate, _):
+            try await validate()
+            let latestMark = try await store.usageSummaryReadMark()
+            try syncRequire(latestMark == mark && context?.pin?.latest?.hash == prepared.pin?.latest?.hash,
+                            "usage_claim_changed")
+            let payloads = changes.compactMap { $0["deleted"] == .bool(false) ? $0["payload"] : nil }
+            let claims = payloads.compactMap { try? SyncUsageSummary.Claim($0, owner: current.device) }
+            let checkpoints = payloads.compactMap { try? SyncUsageSummary.Checkpoint($0) }
+            let requiresCheckpoint = claim.reason == "takeover" || claim.predecessorManifest != nil
+            let validCheckpoint = checkpoints.first?.verifies(claim: claim, predecessor: nil,
+                                                               omittable: controls.omittable) == true
+            try syncRequire(claim.publisher == current.device && claims.count == 1 && claims.first?.digest == claim.digest &&
+                claim.previous == controls.authority.current?.digest && claim.rosterVersion == pin.latest?.version &&
+                (claim.reason != "initial" || controls.claims.isEmpty) &&
+                (requiresCheckpoint ? changes.count == 2 && validCheckpoint : changes.count == 1), "usage_claim_changed")
+        case let .projector(key):
+            try syncRequire(key.workspace == current.workspace && key.device == current.device &&
+                controls.authority.current?.digest == key.claimDigest, "usage_projector_superseded")
+            for change in changes {
+                let id = change["id"]?.text ?? ""
+                let payload = change["payload"]
+                let kind = payload?["kind"]?.text
+                if id == "manifest" || kind == SyncUsageSummary.Kind.manifest.rawValue ||
+                    id.hasPrefix("handoff/") || kind == SyncUsageSummary.Kind.handoff.rawValue {
+                    try syncRequire(payload?["authority_claim"] == .string(key.claimDigest), "usage_authority_scope")
+                } else {
+                    try syncRequire(id.hasPrefix("day/") || id.hasPrefix("state/"), "usage_authority_scope")
+                    try syncRequire(kind == nil || kind == "usage_summary_day" || kind == "usage_summary_state",
+                                    "usage_authority_scope")
+                }
+            }
+        #if DEBUG
+        case .loopbackFixture: break
+        #endif
+        }
+    }
+
     package func makeCommit(_ collection: String, work: SyncJSON,
                             stageRecord: (String) throws -> Void = { _ in },
-                            authorizeUsageAuthority: (() async throws -> Void)? = nil) async throws -> SyncStore.Pending {
-        try syncRequire(!Self.requiresUsageAuthorityAuthorization(collection, work: work) || authorizeUsageAuthority != nil,
+                            authorizeUsageAuthority authorization: UsageAuthorityAuthorization? = nil) async throws -> SyncStore.Pending {
+        try syncRequire(!Self.requiresUsageAuthorityAuthorization(collection, work: work) || authorization != nil,
                         "usage_claim_requires_authorization")
         let current = try await member(writing: true)
         let roster = current.pin!.latest!
@@ -1006,8 +1074,16 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             "previous": old.map { .string($0.checkpoint.hash) } ?? .null, "complete": work["complete"]!,
             "count": .int(Int64(digest.count)), "digest": .string(SyncCrypto.b64(digest.digest)),
             "roster": .int(roster.version), "roster_hash": .string(roster.hash)]))
-        try await authorizeUsageAuthority?()
-        let signature = try SyncCrypto.sign(current.identity.signing, label: SyncHead.label, object: unsigned)
+        if let authorization { try await authorizeUsageAuthority(authorization, work: work, prepared: current) }
+        func sign() throws -> SyncJSON {
+            try SyncCrypto.sign(current.identity.signing, label: SyncHead.label, object: unsigned)
+        }
+        let signature: SyncJSON
+        if case let .claim(_, _, guardedSign) = authorization {
+            signature = try guardedSign(sign)
+        } else {
+            signature = try sign()
+        }
         let bytes = try SyncJSON.object(["head": unsigned.setting("signature", signature),
                                          "records": .array(records.map(\.wire))]).encoded()
         try syncRequire(bytes.count <= SyncRelayClient.maximum, "commit_size")
@@ -1015,7 +1091,33 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     }
 
     package func flush(_ collection: String? = nil) async throws {
-        for pending in try await store.pending(collection) { try await send(pending) }
+        for pending in try await store.pending(collection) {
+            let work = try SyncJSON.parse(pending.plaintext)
+            if Self.requiresUsageAuthorityAuthorization(pending.collection, work: work) {
+                try await settleUsageAuthorityEnvelope(pending)
+            } else {
+                try await send(pending)
+            }
+        }
+    }
+
+    /// A persisted envelope can prove a completed write, but a previous
+    /// debug action cannot authorize a first write in a later sync round.
+    private func settleUsageAuthorityEnvelope(_ pending: SyncStore.Pending) async throws {
+        try await catchUp()
+        let body = try SyncJSON.parse(pending.body)
+        let head = try SyncHead(body["head"]!)
+        let mark = try await store.usageSummaryReadMark()
+        let verified = try mark.summary[head.scope.owner].map { try SyncHead(SyncJSON.parse($0)) }
+        if verified?.checkpoint == head.checkpoint {
+            let records = try body["records"]!.items!.map(SyncRecord.init)
+            try await store.acknowledge(pending, head: head, records: records, at: timing.wallSeconds())
+        } else if mark.summaryStates[head.scope.owner] != "incomplete",
+                  mark.summaryStates[head.scope.owner] != "conflict" {
+            try await store.discardRefused(pending)
+        } else {
+            throw SyncProtocolError("usage_authority_outcome_pending")
+        }
     }
 
     package func send(_ initial: SyncStore.Pending) async throws {
@@ -1039,7 +1141,6 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                     try await store.discardRefused(pending)
                     throw error
                 case .staleGeneration, .rosterConflict:
-                    try await catchUp()
                     let work = try SyncJSON.parse(pending.plaintext)
                     if Self.requiresUsageAuthorityAuthorization(pending.collection, work: work) {
                         // A definite roster refusal invalidates the claim
@@ -1047,6 +1148,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                         try await store.discardRefused(pending)
                         throw error
                     }
+                    try await catchUp()
                     if pending.collection == "usage",
                        work["changes"]?.items?.contains(where: { change in
                            guard let id = change["id"]?.text else { return false }
@@ -1098,8 +1200,8 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             let id = change["id"]?.text ?? ""
             let kind = change["payload"]?["kind"]?.text
             return id == "manifest" || id.hasPrefix("day/") || id.hasPrefix("state/")
-                || id.hasPrefix("authority/") || id.hasPrefix("checkpoint/")
-                || [.authority, .checkpoint, .manifest, .day, .state].contains { (protected: SyncUsageSummary.Kind) in
+                || id.hasPrefix("authority/") || id.hasPrefix("checkpoint/") || id.hasPrefix("handoff/")
+                || [.authority, .checkpoint, .manifest, .day, .state, .handoff].contains { (protected: SyncUsageSummary.Kind) in
                     protected.rawValue == kind
                 }
         } == true

@@ -276,6 +276,7 @@ extension SyncStore {
             }
 
             if changed {
+                try setMetadata("usage_authority_index_generation", .string(UUID().uuidString))
                 try Self.markSlots(db, where: "native_id IN (SELECT id FROM usage_dirty)")
                 try Self.chooseWinners(db, unpublishedLocal: published ? nil : local)
             }

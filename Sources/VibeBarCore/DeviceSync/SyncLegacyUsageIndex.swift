@@ -77,6 +77,7 @@ extension SyncStore {
             for owner in usageOwners.sorted() {
                 guard let (head, advanced) = try Self.advanceLegacyIndex(db, owner: owner, collection: "usage"),
                       advanced || readHistory else { continue }
+                if advanced { try setMetadata("usage_authority_legacy_generation", .string(UUID().uuidString)) }
                 let binding: [SyncDatabase.Value] = [.text(owner)]
                 for row in try db.all("""
                     SELECT subject,via,payload FROM usage_legacy_coverage WHERE owner=?

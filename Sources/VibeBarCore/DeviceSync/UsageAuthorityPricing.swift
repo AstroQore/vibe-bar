@@ -6,10 +6,10 @@ enum UsageAuthorityPricing {
         try snapshot().pricing
     }
 
-    static func snapshot() throws -> (pricing: UsageSummaryInput.Pricing, generation: UInt64) {
+    static func snapshot() throws -> (pricing: UsageSummaryInput.Pricing, generation: UInt64, table: PricingDataSet) {
         let (table, generation) = PricingResolver.authorityPriceSnapshot()
         let pricing = try identity(revision: PricingResolver.revision(of: table), rows: table.effectiveModelPrices)
-        return (pricing, generation)
+        return (pricing, generation, table)
     }
 
     /// § 4.4. Work from one resolved table so the revision and rates

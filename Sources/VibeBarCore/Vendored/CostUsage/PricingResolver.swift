@@ -46,6 +46,7 @@ public enum PricingResolver {
     private static var loadedState: PricingDataSet?
 
     #if DEBUG
+    @TaskLocal static var authorityProjectionTable: PricingDataSet?
     private static var authorityPriceGeneration: UInt64 = 0
 
     static func authorityPriceSnapshot() -> (table: PricingDataSet, generation: UInt64) {
@@ -54,14 +55,18 @@ public enum PricingResolver {
         return (testOverride ?? loadActiveUnderLock(), authorityPriceGeneration)
     }
 
-    static func matchesAuthorityPriceGeneration(_ generation: UInt64) -> Bool {
+    static func withAuthorityPriceGeneration<T>(_ generation: UInt64, _ body: () throws -> T) throws -> T {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return authorityPriceGeneration == generation
+        guard authorityPriceGeneration == generation else { throw SyncProtocolError("usage_claim_changed") }
+        return try body()
     }
     #endif
 
     public static var active: PricingDataSet {
+        #if DEBUG
+        if let authorityProjectionTable { return authorityProjectionTable }
+        #endif
         if let testOverride { return testOverride }
         stateLock.lock()
         defer { stateLock.unlock() }

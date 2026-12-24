@@ -9,6 +9,20 @@ package enum UsageAuthoritySnapshotError: Error, Equatable, Sendable {
     case revokedOwnerNotDrained(owner: String, collection: String)
 }
 
+struct UsageAuthorityLocalEvidence: Equatable, Sendable {
+    let usageGeneration: String?
+    let legacyGeneration: String?
+    let retentionStart: Int64?
+    let devices: [String: Device]
+
+    struct Device: Equatable, Sendable {
+        let verified: Bool
+        let name: String?
+        let timeZone: String?
+        let marker: UsageSummaryInput.Marker?
+    }
+}
+
 /// A catalogue of the captured inputs. Only materialization produces a
 /// calculator input containing request detail and legacy facts.
 package struct UsageAuthorityMetadata: Sendable {
@@ -44,6 +58,7 @@ package struct UsageAuthoritySnapshot: Sendable {
     let mark: SyncStore.UsageSummaryReadMark
     let lastAccepted: SyncUsageSummary.PublishedResult?
     let previouslyAdopted: Bool
+    let localEvidence: UsageAuthorityLocalEvidence
 
     /// The stage 2 calculator, fixtures and reference reconciler still use
     /// array-backed input. Materialise only when invoking that interface.
@@ -71,6 +86,15 @@ package actor UsageAuthorityFactReader {
     func usageSummaryCandidate(viewer: SyncViewer, authority: SyncUsageSummary.Authority) async throws
         -> SyncUsageSummary.PublishedResult? {
         try await viewer.usageSummaryCandidate(authority: authority, connection: connection)
+    }
+
+    func hasUsageSummaryParts(owner: String) throws -> Bool {
+        try read { db in
+            let page = try SyncStore.visiblePage(db, owner: owner, collection: SyncCollection.usageSummary,
+                kinds: [SyncUsageSummary.Kind.day.rawValue, SyncUsageSummary.Kind.state.rawValue],
+                maximumPayloadBytes: SyncCollection.usageDayPayloadLimit, after: nil, limit: 1)
+            return !page.payloads.isEmpty
+        }
     }
 
     private func read<T>(_ body: (SyncDatabase) throws -> T) throws -> T {
@@ -354,7 +378,8 @@ extension DeviceSyncEngine {
                     let facts = UsageAuthorityFactReader(connection: captured.connection, owners: Set(heads.map(\.owner)))
                     return UsageAuthoritySnapshot(roster: pin, inputs: heads, metadata: captured.metadata,
                                                   controls: controls, facts: facts, mark: mark,
-                                                  lastAccepted: captured.previous, previouslyAdopted: captured.adopted)
+                                                  lastAccepted: captured.previous, previouslyAdopted: captured.adopted,
+                                                  localEvidence: captured.evidence)
                 } catch {
                     captured.connection.close()
                     if let error = error as? SyncProtocolError, error.code == "usage_snapshot_closed" {
@@ -390,7 +415,7 @@ extension SyncStore {
         reference: UsageSummaryInput.Reference?, term: UsageSummaryInput.Term?, withdrawals: [String: String],
         allowMissingAcceptedState: Bool, readDisabled: @escaping @Sendable () -> Bool) throws
         -> (connection: SyncUsageReadConnection, metadata: UsageAuthorityMetadata,
-            heads: [SyncUsageSummary.InputHead], previous: SyncUsageSummary.PublishedResult?, adopted: Bool) {
+            heads: [SyncUsageSummary.InputHead], previous: SyncUsageSummary.PublishedResult?, adopted: Bool, evidence: UsageAuthorityLocalEvidence) {
         let configuration = try metadata("configuration")
         guard configuration?["workspace"]?.text == workspace, configuration?["device"]?.text == device else {
             throw UsageAuthoritySnapshotError.notMember
@@ -420,21 +445,12 @@ extension SyncStore {
         for owner in roster.devices.keys.sorted() {
             try Task.checkCancellation()
             guard let entry = roster.devices[owner], entry.kind == .full || entry.isWriter else { continue }
-            let deviceHead = try mark.visibleDevice[owner].map { try SyncHead(SyncJSON.parse($0)) }
-            let deviceVerified = deviceHead != nil && (entry.active || deviceHead?.checkpoint == entry.last?["device"])
-            let device = deviceVerified ? try visible(owner: owner, collection: "device").first : nil
+            let device = try authorityDeviceEvidence(entry, mark: mark)
             let verifiedUsage = try mark.usage[owner].map { try SyncHead(SyncJSON.parse($0)) }
             let unavailable = SyncUsageSummary.unavailable(entry, collection: SyncCollection.usage, verified: verifiedUsage)
-            let marker: UsageSummaryInput.Marker?
-            if let via = device?["replaces"]?["via"]?.text, let hour = device?["replaces"]?["hour"]?.text,
-               let timestamp = UsageSummaryInput.hourValue(hour) {
-                marker = .init(via: via, hour: timestamp)
-            } else {
-                marker = nil
-            }
             devices.append(.init(id: owner, kind: entry.kind == .full ? .full : .writer, revoked: !entry.active,
-                unavailable: unavailable, deviceHeadVerified: device != nil,
-                marker: marker, timeZone: device?["time_zone"]?.text, name: device?["name"]?.text))
+                unavailable: unavailable, deviceHeadVerified: device.verified,
+                marker: device.marker, timeZone: device.timeZone, name: device.name))
             guard !unavailable, entry.active || entry.last?[SyncCollection.usage] != nil,
                   let bytes = mark.visibleUsage[owner] else { continue }
             let head = try SyncHead(SyncJSON.parse(bytes))
@@ -463,7 +479,31 @@ extension SyncStore {
         let catalogue = UsageAuthorityMetadata(devices: devices, full: full, legacyFeeds: legacyFeeds,
             retentionStart: retention, reference: applied, term: term, now: now, scope: scope, pricing: pricing,
             withdrawals: withdrawals)
-        return (try openUsageReadConnection(disabled: readDisabled), catalogue, heads, previous, adopted)
+        let evidence = try usageAuthorityLocalEvidence(roster: roster, mark: mark)
+        return (try openUsageReadConnection(disabled: readDisabled), catalogue, heads, previous, adopted, evidence)
+    }
+
+    func usageAuthorityLocalEvidence(roster: SyncRoster, mark: UsageSummaryReadMark) throws -> UsageAuthorityLocalEvidence {
+        var devices: [String: UsageAuthorityLocalEvidence.Device] = [:]
+        for entry in roster.devices.values where entry.kind == .full || entry.isWriter {
+            devices[entry.id] = try authorityDeviceEvidence(entry, mark: mark)
+        }
+        return try .init(usageGeneration: metadata("usage_authority_index_generation")?.text,
+            legacyGeneration: metadata("usage_authority_legacy_generation")?.text,
+            retentionStart: metadata("usage_index_retention_start")?.number, devices: devices)
+    }
+
+    private func authorityDeviceEvidence(_ entry: SyncRoster.Device, mark: UsageSummaryReadMark) throws
+        -> UsageAuthorityLocalEvidence.Device {
+        let head = try mark.visibleDevice[entry.id].map { try SyncHead(SyncJSON.parse($0)) }
+        let verified = head != nil && (entry.active || head?.checkpoint == entry.last?["device"])
+        let device = verified ? try visible(owner: entry.id, collection: "device").first : nil
+        var marker: UsageSummaryInput.Marker?
+        if let via = device?["replaces"]?["via"]?.text, let hour = device?["replaces"]?["hour"]?.text,
+           let timestamp = UsageSummaryInput.hourValue(hour) {
+            marker = .init(via: via, hour: timestamp)
+        }
+        return .init(verified: device != nil, name: device?["name"]?.text, timeZone: device?["time_zone"]?.text, marker: marker)
     }
 
     private static func authorityDayRows(_ db: SyncDatabase, owner: String) throws -> UsageSummaryInput.Full {

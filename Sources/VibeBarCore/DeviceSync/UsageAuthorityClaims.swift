@@ -9,6 +9,7 @@ struct UsageAuthorityPriceDifference: Sendable {
     let legacyRepricing: Int64
     let newOrCorrectedFacts: Int64
     let deduplicationAndAttribution: Int64
+    var comparison: UsageAuthorityPriceComparison? = nil
 }
 
 struct UsageAuthorityClaimPlan: Sendable {
@@ -27,10 +28,12 @@ struct UsageAuthorityClaimPlan: Sendable {
     fileprivate let pricing: UsageSummaryInput.Pricing
     fileprivate let priceGeneration: UInt64?
     fileprivate let mark: SyncStore.UsageSummaryReadMark
+    fileprivate let localEvidence: UsageAuthorityLocalEvidence
     fileprivate let previousDigest: String?
     fileprivate let previouslyAdopted: Bool
     fileprivate let claim: SyncUsageSummary.Claim
     fileprivate let mutations: [SyncMutation]
+    fileprivate let orphanedClaims: Set<String>
 }
 
 struct UsageAuthorityClaimRecovery: Sendable {
@@ -41,6 +44,9 @@ struct UsageAuthorityClaimRecovery: Sendable {
     // A3 restart is a wire operation. A takeover without a predecessor
     // instead lets E plan the recovery, including unrecoverable final days.
     let restart: UsageAuthorityClaimPlan?
+    var missingParents: [String] = []
+    var finalResultsUnverifiableThrough: String? = nil
+    var regenerableOwners: [String] = []
 }
 
 struct UsageAuthorityInputConflict: Error, Equatable, Sendable {
@@ -56,6 +62,10 @@ enum UsageAuthorityClaimDecision: Sendable {
     case needsRecovery(UsageAuthorityClaimRecovery)
     /// Each head names the owner to wait for in the usage collection.
     case catchingUp([SyncUsageSummary.InputHead])
+    case waitingForSummary(owner: String)
+    case waitingForPredecessor(owner: String)
+    case epochOccupied(epoch: Int64)
+    case authorityConflict
     case inputConflict(UsageAuthorityInputConflict)
 }
 
@@ -83,13 +93,25 @@ extension DeviceSyncEngine {
             _ = try await indexVisibleUsage(identityBatch: nil, floors: [:], now: Date(timeIntervalSince1970: Double(now)),
                                             prepareAuthority: true)
             let current = try await usageClaimMember(writing: true)
-            var livePrice: (pricing: UsageSummaryInput.Pricing, generation: UInt64)?
+            var livePrice: (pricing: UsageSummaryInput.Pricing, generation: UInt64, table: PricingDataSet)?
             if pricing == nil { livePrice = try UsageAuthorityPricing.snapshot() }
             guard let pricing = pricing ?? livePrice?.pricing else { throw SyncProtocolError("usage_claim_pricing_rate") }
             let snapshot = try await usageAuthoritySnapshot(now: now, pricing: pricing, allowMissingAcceptedState: true)
             do {
+                let database = await store.databaseURL
+                let history = VibeBarLocalStore.usageAuthorityPriceHistory(
+                    in: database.deletingLastPathComponent().deletingLastPathComponent())
                 let result = try await planUsageClaim(current: current, snapshot: snapshot, now: now, pricing: pricing,
-                                                      priceGeneration: livePrice?.generation, priceDifference: priceDifference)
+                                                      priceGeneration: livePrice?.generation, priceDifference: { snapshot, predecessor in
+                    if let livePrice {
+                        return try await UsageAuthorityPriceComparison.report(snapshot: snapshot, predecessor: predecessor,
+                            proposed: livePrice.pricing, table: livePrice.table, history: history)
+                    }
+                    return try await priceDifference(snapshot, predecessor)
+                })
+                if let livePrice {
+                    try UsageAuthorityPriceHistory.remember(livePrice.table, identity: livePrice.pricing, at: history)
+                }
                 await snapshot.close()
                 return result
             } catch {
@@ -103,38 +125,69 @@ extension DeviceSyncEngine {
                                 pricing: UsageSummaryInput.Pricing, priceGeneration: UInt64?,
                                 priceDifference: (UsageAuthoritySnapshot, SyncUsageSummary.PublishedResult) async throws
                                     -> UsageAuthorityPriceDifference?) async throws -> UsageAuthorityClaimDecision {
+        if let owner = try Self.unreadyUsageSummaryOwner(in: snapshot.roster, mark: snapshot.mark) {
+            return .waitingForSummary(owner: owner)
+        }
         let authority = snapshot.controls.authority
+        if try await store.hasReturnedUsageClaim(in: authority) { return .authorityConflict }
         let parent = authority.current
+        let orphanOnly = parent == nil && !authority.orphaned.isEmpty &&
+            snapshot.controls.claims.allSatisfy { authority.orphaned.contains($0.digest) }
+        if orphanOnly, let roster = snapshot.roster.latest {
+            do { try verifyAvailableKeys(current, latest: roster) }
+            catch let error as SyncProtocolError where error.code == "keys_unavailable" {
+                return .waitingForSummary(owner: current.device)
+            }
+            let streams = try await store.streamStates()
+            if let owner = streams.keys.sorted().first(where: { owner in
+                streams[owner]?.values.contains { $0 == "incomplete" || $0 == "conflict" } == true
+            }) { return .waitingForSummary(owner: owner) }
+        }
         if let parent, parent.publisher == current.device {
             return .alreadyProjector(.init(workspace: current.workspace, device: current.device, claimDigest: parent.digest))
         }
         let candidate = try await snapshot.facts.usageSummaryCandidate(viewer: SyncViewer(engine: self), authority: authority)
         let omittable = snapshot.controls.omittable
         var predecessor: SyncUsageSummary.PublishedResult?
-        let needsRestart = parent == nil && (snapshot.previouslyAdopted ||
+        let needsRestart = parent == nil && (orphanOnly || snapshot.previouslyAdopted ||
             snapshot.controls.unavailableSummaryOwners.contains {
                 (snapshot.roster.latest?.devices[$0]?.last?[SyncCollection.usageSummary]?.number ?? 0) > 0
             })
+        let candidateStatus = candidate.map {
+            SyncUsageSummary.acceptance($0.manifest, owner: $0.owner, authority: authority,
+                days: $0.days, states: $0.states, omittable: omittable)
+        }
         if needsRestart {
             predecessor = snapshot.lastAccepted
-        } else if let candidate, SyncUsageSummary.acceptance(candidate.manifest, owner: candidate.owner,
-            authority: authority, days: candidate.days, states: candidate.states, omittable: omittable) == .accepted {
+        } else if candidateStatus == .accepted {
             predecessor = candidate
+        } else if let parent, let accepted = snapshot.lastAccepted,
+                  accepted.owner == parent.publisher, accepted.manifest.claim == parent.digest,
+                  SyncUsageSummary.acceptance(accepted.manifest, owner: accepted.owner, authority: authority,
+                    days: accepted.days, states: accepted.states, omittable: omittable) == .accepted {
+            predecessor = accepted
         }
 
-        let parentFloor = parent.flatMap { authority.checkpoints[$0.digest]?.requiredInputs } ?? []
+        let parentFloor = authority.chain.flatMap { authority.checkpoints[$0.digest]?.requiredInputs ?? [] }
         let evidence = parentFloor + (predecessor?.manifest.inputs ?? []) + (snapshot.lastAccepted?.manifest.inputs ?? [])
+        let candidateInputs = candidate?.manifest.claim == parent?.digest ? candidate?.manifest.inputs ?? [] : []
         let floor: [SyncUsageSummary.InputHead]
         let waiting: [SyncUsageSummary.InputHead]
         do {
-            (floor, waiting) = try Self.checkUsageClaimInputs(evidence, verified: snapshot.inputs, omittable: omittable)
+            (floor, waiting) = try Self.checkUsageClaimInputs(evidence, verified: snapshot.inputs, omittable: omittable, conflictEvidence: candidateInputs)
         } catch let conflict as UsageAuthorityInputConflict {
             return .inputConflict(conflict)
         }
         try syncRequire(snapshot.inputs.count <= 96 && floor.count <= 96, "usage_claim_group_too_large")
         let lostLocalWatermark = snapshot.previouslyAdopted && snapshot.lastAccepted == nil
+        if let parent, predecessor == nil, snapshot.roster.latest?.devices[parent.publisher]?.active == true {
+            let hasParts = candidate == nil ? try await snapshot.facts.hasUsageSummaryParts(owner: parent.publisher) : false
+            if candidateStatus == .resultMismatch || hasParts {
+                return .waitingForPredecessor(owner: parent.publisher)
+            }
+        }
         if (parent != nil && (predecessor == nil || lostLocalWatermark))
-            || (parent == nil && !needsRestart && !authority.orphaned.isEmpty) {
+            || (parent == nil && !needsRestart && !snapshot.controls.claims.isEmpty) {
             return .needsRecovery(.init(parentClaim: parent?.digest, requiredInputs: floor, waitingFor: waiting, restart: nil))
         }
         if !waiting.isEmpty { return .catchingUp(waiting) }
@@ -142,10 +195,10 @@ extension DeviceSyncEngine {
         let roster = snapshot.roster.latest!
         let epoch = (parent?.epoch ?? 0) + 1
         let id = "authority/\(epoch)/\(current.device)"
-        try syncRequire(!snapshot.controls.claims.contains {
-            $0.publisher == current.device && $0.epoch == epoch
-        } && !snapshot.controls.checkpoints[current.device, default: []].contains { $0.epoch == epoch },
-            "usage_claim_epoch_already_used")
+        if snapshot.controls.claims.contains(where: { $0.publisher == current.device && $0.epoch == epoch })
+            || snapshot.controls.checkpoints[current.device, default: []].contains(where: { $0.epoch == epoch }) {
+            return .epochOccupied(epoch: epoch)
+        }
         let reason = parent != nil ? "takeover" : (needsRestart ? "restart" : "initial")
         let manifest = predecessor?.manifest
         let wire: SyncJSON = .object([
@@ -172,24 +225,45 @@ extension DeviceSyncEngine {
         let plan = UsageAuthorityClaimPlan(
             key: .init(workspace: current.workspace, device: current.device, claimDigest: claim.digest),
             parentClaim: parent?.digest, predecessor: predecessor, inputs: snapshot.inputs, requiredInputs: floor,
-            priceChange: priceChange, pricing: pricing, priceGeneration: priceGeneration, mark: snapshot.mark, previousDigest: snapshot.lastAccepted?.manifest.digest,
-            previouslyAdopted: snapshot.previouslyAdopted, claim: claim, mutations: mutations)
+            priceChange: priceChange, pricing: pricing, priceGeneration: priceGeneration, mark: snapshot.mark,
+            localEvidence: snapshot.localEvidence, previousDigest: snapshot.lastAccepted?.manifest.digest,
+            previouslyAdopted: snapshot.previouslyAdopted, claim: claim, mutations: mutations,
+            orphanedClaims: orphanOnly ? authority.orphaned : [])
         if needsRestart {
-            return .needsRecovery(.init(parentClaim: nil, requiredInputs: floor, waitingFor: [], restart: plan))
+            let missing = Set(snapshot.controls.claims.filter { authority.orphaned.contains($0.digest) }.compactMap(\.previous))
+            let date = Date(timeIntervalSince1970: Double(UsageProjection.retention(now) + 62 * 3600))
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withFullDate]
+            return .needsRecovery(.init(parentClaim: nil, requiredInputs: floor, waitingFor: [], restart: plan,
+                missingParents: missing.sorted(), finalResultsUnverifiableThrough: formatter.string(from: date),
+                regenerableOwners: snapshot.inputs.map(\.owner)))
         }
         if priceChange != nil { return .confirmPrice(plan) }
         return .ready(plan)
     }
 
+    private static func unreadyUsageSummaryOwner(in pin: SyncRosterPin, mark: SyncStore.UsageSummaryReadMark) throws -> String? {
+        guard let roster = pin.latest else { return nil }
+        for entry in roster.devices.values.sorted(by: { $0.id < $1.id }) where entry.active && entry.kind == .full {
+            let owner = entry.id
+            let state = mark.summaryStates[owner]
+            if state != nil && state != "current" { return owner }
+            if mark.summary[owner] != mark.visibleSummary[owner] { return owner }
+            if let bytes = mark.summary[owner], try !SyncHead(SyncJSON.parse(bytes)).complete { return owner }
+        }
+        return nil
+    }
+
     private static func checkUsageClaimInputs(_ evidence: [SyncUsageSummary.InputHead],
-                                             verified: [SyncUsageSummary.InputHead], omittable: Set<String>) throws
+                                             verified: [SyncUsageSummary.InputHead], omittable: Set<String>,
+                                             conflictEvidence: [SyncUsageSummary.InputHead]) throws
         -> (floor: [SyncUsageSummary.InputHead], waiting: [SyncUsageSummary.InputHead]) {
         var seen: [String: [Int64: String]] = [:]
         var maximum: [String: SyncUsageSummary.InputHead] = [:]
         // Check conflicts even if another source supplies a higher head for
         // the same owner. The local heads participate in conflict detection,
         // but they do not themselves raise the inherited floor.
-        for input in evidence + verified {
+        for input in evidence + verified + conflictEvidence {
             if let hash = seen[input.owner]?[input.number], hash != input.hash {
                 throw UsageAuthorityInputConflict(owner: input.owner, head: input.number)
             }
@@ -250,7 +324,8 @@ extension DeviceSyncEngine {
             try await catchUp()
             try await flush(SyncCollection.usageSummary)
             let work = Self.plaintext(plan.mutations, reset: false, complete: true)
-            let pending = try await makeCommit(SyncCollection.usageSummary, work: work, stageRecord: stageRecord) {
+                .setting("orphan_restart", .array(plan.orphanedClaims.sorted().map(SyncJSON.string)))
+            let authorization = UsageAuthorityAuthorization.claim(plan.claim, validate: {
                 try await beforeSigning()
                 let current = try await self.usageClaimMember(writing: true)
                 let matches = try await self.store.matchesUsageClaimPreview(plan)
@@ -260,10 +335,14 @@ extension DeviceSyncEngine {
                     && self.context?.pin?.latest?.hash == current.pin?.latest?.hash
                     && !self.usageAuthorityReadsPaused && !self.isDisabled()
                     && (try currentPricing()) == plan.pricing, "usage_claim_changed")
+            }, sign: { sign in
                 if let generation = plan.priceGeneration {
-                    try syncRequire(PricingResolver.matchesAuthorityPriceGeneration(generation), "usage_claim_changed")
+                    return try PricingResolver.withAuthorityPriceGeneration(generation, sign)
                 }
-            }
+                return try sign()
+            })
+            let pending = try await makeCommit(SyncCollection.usageSummary, work: work, stageRecord: stageRecord,
+                                               authorizeUsageAuthority: authorization)
             try await store.save(pending)
             try await send(pending)
             try await catchUp()
@@ -334,7 +413,10 @@ extension DeviceSyncEngine {
 
 extension SyncStore {
     fileprivate func matchesUsageClaimPreview(_ plan: UsageAuthorityClaimPlan) throws -> Bool {
-        try usageSummaryReadMark(includeDevice: true) == plan.mark
+        let current = try usageSummaryReadMark(includeDevice: true)
+        guard current.matchesUsageControls(plan.mark), let bytes = current.roster else { return false }
+        let roster = try SyncRoster(SyncJSON.parse(bytes))
+        return try usageAuthorityLocalEvidence(roster: roster, mark: current) == plan.localEvidence
             && lastAcceptedUsageSummary()?.manifest.digest == plan.previousDigest
             && (metadata("usage_summary_adopted")?.text == plan.key.workspace) == plan.previouslyAdopted
     }
