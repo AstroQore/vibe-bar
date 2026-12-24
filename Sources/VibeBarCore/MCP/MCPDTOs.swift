@@ -1098,6 +1098,7 @@ public struct MCPServiceStatusDTO: Codable, Equatable, Sendable {
     public let generatedAt: Date
     public let lastFetched: Date?
     public let companies: [MCPServiceStatusRowDTO]
+    public var cursorAccountEvents: CursorAccountEventsDiagnostic?
 
     public init(generatedAt: Date, lastFetched: Date?, companies: [MCPServiceStatusRowDTO]) {
         self.generatedAt = generatedAt

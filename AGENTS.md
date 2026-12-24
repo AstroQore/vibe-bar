@@ -1314,7 +1314,11 @@ Failures return 0 silently.
 tools (gated as described above; they write only into the bound vault, § 7).
 `quota.refresh`
 is gated on `AppSettings.mcpServer.allowRefreshTools` and throttled to
-one forced refresh per 20 s. `skills.install` is gated on
+one forced refresh per 20 s. The optional Cursor account-events probe in
+`status.get` is also gated on `allowRefreshTools`. It may contact Cursor
+and display the macOS Keychain prompt. It allows one probe in flight and
+uses the same 20 s minimum between its own starts, including explicit retry
+requests. `skills.install` is gated on
 `AppSettings.mcpServer.allowSkillInstall` and is the only tool that
 writes: it parses its `source` into a `SkillInstallSource` (a
 `SkillRepoRef` or an absolute local directory — a github.com URL is
@@ -1347,10 +1351,18 @@ The misc-providers feature (see § 12 below) needs:
 - to read other browsers' cookie SQLite databases from
   `~/Library/Application Support/...` and decrypt them via the
   Keychain "Chrome Safe Storage" entry;
+- to read Cursor.app's `cursorAuth/accessToken` from `state.vscdb`
+  in read-only mode for the explicit account-events diagnostic. Only
+  when SpaceXAI and agent refresh tools are enabled, Cost Privacy Mode
+  is off, and the envelope and macOS ciphertext are recognized does
+  the probe read the Keychain "Cursor Safe Storage" item. The password
+  and plaintext token stay in memory. The app opens Cursor files and
+  the Keychain item for reading. If the person chooses Always Allow,
+  macOS updates the Keychain item's access control;
 - to spawn `lsof -p <pid>` and parse another process's command line,
   so we can find the AntiGravity language-server port and CSRF token.
 
-Both capabilities are blocked by `com.apple.security.app-sandbox`
+These capabilities are blocked by `com.apple.security.app-sandbox`
 even with file-access exceptions; the Keychain is identity-scoped and
 the process introspection requires entitlements Apple does not
 publicly grant. Codexbar (the reference project) explicitly drops the
@@ -2683,10 +2695,32 @@ leaves it out unless `tools` names `cursor`; the Grok account answers
 `subProvider: "X Subscription"`. Its cached data and Keychain items stay.
 A Grok account that is not unified keeps the legacy behaviour, including
 the pairing with a unified Cursor seat by reset (`SharedPoolSummary.make(grok:cursor:)`).
-Cursor 3.32+ encrypts its stored token at rest; `CursorAppAuthStore`
-recognises the shape (`x:y:<base64>`) and the adapter reports
-`QuotaError.cursorSessionEncrypted` instead of "No account found". Vibe Bar
-does not decrypt it and never reads the "Cursor Safe Storage" Keychain item.
+Cursor can wrap its stored token as `cursor-safe-storage:v1:<base64>`.
+Quota refresh reports `QuotaError.cursorSessionEncrypted` when that is
+the only session. MCP `status.get` with `cursorAccountEvents: true`
+explicitly runs the account-events probe for the last seven days. With
+SpaceXAI and agent refresh tools enabled and Cost Privacy Mode off, a valid
+macOS `v10` blob can use the "Cursor Safe Storage" Keychain grant. The app
+reads the item. macOS can update its access control when the person chooses
+Always Allow. User cancellation and authentication failure are held for the
+app run or until an accepted `status.get` request with
+`cursorAccountEventsRetry: true` resets them. Network
+work is bounded to 90 s and 4 MiB per page. When a WAL exists without its
+shared-memory index, the SQLite reader can fall back to the last checkpoint.
+The probe reads `POST https://cursor.com/api/dashboard/get-filtered-usage-events`.
+When the legacy response is empty or cannot be decoded, the probe can also read
+`GET https://cursor.com/api/dashboard/v2/query-billing-items` for personal usage.
+Both requests share the 90 s deadline and the 20-page budget. Each page is
+limited to 4 MiB, and redirects are refused. Only a first-page empty JSON
+object is classified as a legacy omission. An empty object during pagination
+produces a typed decode error. Billing continuations are limited to 1–4096 ASCII
+bytes from the Base64 and Base64URL alphabets and checked for reflected
+credentials before they enter a request URL. Response shape reports known
+schema keys and counts unknown keys. A complete v2 run adds fixed enum
+buckets, cross-counts, timestamp format and frequency counts, and aggregate
+billing-ID, token and price checks. Billing IDs stay in memory and are used
+only to count repeats. Account events do not enter history, the usage ledger,
+or device sync.
 
 Every company and misc provider starts **hidden**: a fresh install shows
 none until onboarding or Settings turns one on

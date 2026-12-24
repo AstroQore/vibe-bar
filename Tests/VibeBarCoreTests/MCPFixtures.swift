@@ -403,6 +403,10 @@ final class FakeMCPDataSource: MCPDataSource, @unchecked Sendable {
 
     // MARK: Status and pricing
 
+    func cursorAccountEventsDiagnostic(retry: Bool) async -> CursorAccountEventsDiagnostic? {
+        .init(retry ? .empty : .keychainDenied)
+    }
+
     func serviceStatus(tools: [ToolType]?) async throws -> MCPServiceStatusDTO {
         let wanted = tools.map { Set($0.compactMap { $0.coreProviderRepresentative }) }
         let rows = ToolType.combinedStatusPageProviders

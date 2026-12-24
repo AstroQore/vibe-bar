@@ -71,11 +71,8 @@ enum CursorAppAuthError: Error {
 enum CursorAppStoredSession: Sendable, Equatable {
     /// A readable, unexpired JWT.
     case usable(CursorAppAuthSession)
-    /// Cursor encrypts its token at rest (Cursor 3.32+,
-    /// `cursor.storage.authTokenEncryptionAtRest`): `cursorAuth/accessToken`
-    /// holds `<a>:<b>:<base64 ciphertext>` instead of a JWT. Vibe Bar does
-    /// not decrypt it and never reads the "Cursor Safe Storage" Keychain
-    /// item; browser cookies or The X Subscription pool are the way in.
+    /// The store detected a wrapped token. Only the account-events probe
+    /// can request Keychain access to unwrap it.
     case encrypted
     /// No database, no token, or an expired / unreadable one.
     case unavailable
@@ -101,15 +98,17 @@ struct CursorAppAuthStore: Sendable {
 
     /// `loadSession`, telling an encrypted token apart from a missing one.
     func loadStoredSession(now: Date = Date()) throws -> CursorAppStoredSession {
-        guard FileManager.default.fileExists(atPath: dbPath),
-              let token = try value(for: "cursorAuth/accessToken")?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !token.isEmpty
-        else {
-            return .unavailable
-        }
+        guard let token = try storedToken() else { return .unavailable }
         let session = CursorAppAuthSession(accessToken: token)
         if session.isUsable(now: now) { return .usable(session) }
         return Self.isEncryptedAtRest(token) ? .encrypted : .unavailable
+    }
+
+    func storedToken() throws -> String? {
+        guard FileManager.default.fileExists(atPath: dbPath),
+              let token = try value(for: "cursorAuth/accessToken")?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !token.isEmpty else { return nil }
+        return token
     }
 
     /// The shape Cursor writes when it encrypts its token at rest: three or
@@ -129,12 +128,19 @@ struct CursorAppAuthStore: Sendable {
     }
 
     private func value(for key: String) throws -> String? {
+        let files = FileManager.default
+        let sharedMemoryPath = dbPath + "-shm"
+        if files.fileExists(atPath: dbPath + "-wal"), !files.fileExists(atPath: sharedMemoryPath) {
+            // SQLite may create a WAL index on some system builds even
+            // with readonly_shm. Read the checkpoint directly in this case.
+            return try value(for: key, immutable: true)
+        }
         do {
             return try value(for: key, immutable: false)
         } catch {
-            let walMissing = !FileManager.default.fileExists(atPath: dbPath + "-wal")
-                && !FileManager.default.fileExists(atPath: dbPath + "-shm")
-            guard walMissing else { throw error }
+            // Without a readable WAL index, immutable mode reads the last
+            // checkpoint without constructing a shared-memory sidecar.
+            guard !files.fileExists(atPath: sharedMemoryPath) else { throw error }
             return try value(for: key, immutable: true)
         }
     }
@@ -142,8 +148,12 @@ struct CursorAppAuthStore: Sendable {
     private func value(for key: String, immutable: Bool) throws -> String? {
         var database: OpaquePointer?
         let databaseURL = URL(fileURLWithPath: dbPath, isDirectory: false).absoluteURL
-        let filename = immutable ? "\(databaseURL.absoluteString)?immutable=1" : dbPath
-        let flags = immutable ? SQLITE_OPEN_READONLY | SQLITE_OPEN_URI : SQLITE_OPEN_READONLY
+        // Prevent SQLite from opening the other process's WAL index for
+        // writes. With no SHM, the immutable fallback can use the last
+        // checkpoint without reading pending WAL changes.
+        let query = immutable ? "mode=ro&immutable=1" : "mode=ro&readonly_shm=1"
+        let filename = "\(databaseURL.absoluteString)?\(query)"
+        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI
         guard sqlite3_open_v2(filename, &database, flags, nil) == SQLITE_OK else {
             let message = database.map { String(cString: sqlite3_errmsg($0)) } ?? "unknown error"
             sqlite3_close(database)
