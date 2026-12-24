@@ -107,7 +107,13 @@ public struct DeviceSyncQuotaSnapshot: Equatable, Sendable {
             bucket.notStarted = remote.notStarted
             bucket.hasRollingReset = remote.hasRollingReset
             if keepMeasurement { return bucket }
-            if let measured = localBuckets[remote.id] { bucket.reconcileAmount(with: measured) }
+            if let measured = localBuckets[remote.id] {
+                if source.isRemote {
+                    bucket.dropLocalFigures(publishedGroupTitle: remote.groupTitle)
+                } else {
+                    bucket.reconcileAmount(with: measured)
+                }
+            }
             let quantity = bucket.quantity
             if source.isRemote || quantity?.usedPercent.map({ abs($0 - bucket.usedPercent) > 0.00005 }) == true {
                 bucket.shares = nil

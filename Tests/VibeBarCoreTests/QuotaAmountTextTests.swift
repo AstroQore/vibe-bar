@@ -68,11 +68,17 @@ final class QuotaAmountTextTests: XCTestCase {
         XCTAssertEqual(caption(over, .used), "$520.00 / $500.00 used", "The overage itself stays visible")
     }
 
-    func testCountedQuantityFeedsTheSameCaption() {
-        let estimated = bucket(nil, quantity: .init(used: 6, remaining: 194, limit: 200, isEstimated: true))
-        XCTAssertEqual(caption(estimated, .remaining), "≈194 / 200 remaining")
-        XCTAssertNil(caption(bucket(nil, quantity: .init(remaining: 30)), .remaining), "No total yet")
-        XCTAssertNil(caption(bucket(nil, quantity: .init(used: 7, limit: 40, coverageComplete: false)), .used))
+    /// ChatGPT Chat's allowances are counted or learned on this Mac; the
+    /// provider reports no total, so no sentence claims one.
+    func testLocallyCountedAllowanceHasNoCaption() {
+        for estimated in [true, false] {
+            let counted = bucket(nil, quantity: .init(used: 6, remaining: 194, limit: 200, isEstimated: estimated))
+            XCTAssertNil(caption(counted, .remaining))
+            XCTAssertNil(caption(counted, .used))
+        }
+        let chat = MockDataProvider.sampleQuota(for: .init(id: "chat", tool: .chatgptChat, source: .oauthCLI))
+        XCTAssertTrue(chat.buckets.contains { $0.quantity?.limit != nil })
+        XCTAssertTrue(chat.buckets.allSatisfy { caption($0, .remaining) == nil })
     }
 
     func testCostPrivacyWithholdsMoneyOnly() {
@@ -83,7 +89,7 @@ final class QuotaAmountTextTests: XCTestCase {
     @MainActor
     func testLanguageSwitchRerendersPreparedCaptions() {
         let row = bucket(QuotaAmount(used: 3, limit: 8))
-        QuotaAmountText.prepare([row])
+        QuotaAmountText.prepare(AccountQuota(accountId: "a", tool: .kimi, buckets: [row]))
         XCTAssertEqual(caption(row, .remaining), "5 / 8 remaining")
         AppLocalization.languageOverride = .simplifiedChinese
         QuotaAmountText.languageDidChange()
@@ -94,7 +100,7 @@ final class QuotaAmountTextTests: XCTestCase {
 
     func testGroupTitleDropsOnlyWhatTheCaptionRepeats() {
         func detail(_ group: String, _ amount: QuotaAmount?) -> String? {
-            QuotaAmountText.groupDetail(for: bucket(amount, group: group))
+            QuotaAmountText.groupDetail(for: bucket(amount, group: group), hidesMoney: false)
         }
         XCTAssertNil(detail("600 / 1500 credits", QuotaAmount(used: 600, limit: 1500)))
         XCTAssertNil(detail("$74.50 left", QuotaAmount(used: 25.5, limit: 100, currencyCode: "USD")))
@@ -102,6 +108,58 @@ final class QuotaAmountTextTests: XCTestCase {
         XCTAssertEqual(detail("$3 / $19 (+ $9.50 bonus)", QuotaAmount(used: 3, limit: 28.5)), "$3 / $19 (+ $9.50 bonus)")
         XCTAssertEqual(detail("Team · Standard", QuotaAmount(used: 3, limit: 5)), "Team · Standard")
         XCTAssertEqual(detail("12 / 100 credits", nil), "12 / 100 credits")
+    }
+
+    func testCostPrivacyWithholdsMoneyInGroupTitles() {
+        func detail(_ group: String, _ amount: QuotaAmount?) -> String? {
+            QuotaAmountText.groupDetail(for: bucket(amount, group: group), hidesMoney: true)
+        }
+        XCTAssertNil(detail("$5 / $50 (+ $10 bonus)", QuotaAmount(used: 5, limit: 60, currencyCode: "USD")))
+        XCTAssertNil(detail("7/90 credits", QuotaAmount(used: 5, limit: 60, currencyCode: "USD")))
+        XCTAssertNil(detail("$74.50 left", nil), "Averaged copies have no amount, only the first copy's title")
+        XCTAssertEqual(detail("$74.50 left · Team", nil), "Team")
+        XCTAssertEqual(detail("12 / 100 credits", nil), "12 / 100 credits", "Counts stay")
+        XCTAssertEqual(detail("Team · Standard", nil), "Team · Standard")
+        XCTAssertEqual(QuotaAmountText.planLabel("Pro · Auto top-up: $50", hidesMoney: true), "Pro")
+        XCTAssertEqual(QuotaAmountText.planLabel("Pro · Auto top-up: $50", hidesMoney: false), "Pro · Auto top-up: $50")
+    }
+
+    func testAveragedCopiesShowNoMoneyUnderCostPrivacy() throws {
+        let copies = [25.5, 60].map { used in
+            AccountQuota(accountId: "a", tool: .openRouter, buckets: [
+                bucket(QuotaAmount(used: used, limit: 100, currencyCode: "USD"), percent: used, group: "$\(100 - used) left")
+            ], queriedAt: now)
+        }
+        let average = try XCTUnwrap(MiscQuotaAggregator.aggregate(
+            tool: .openRouter, account: .init(id: "a", tool: .openRouter, source: .apiToken),
+            results: copies.map { .init(slotID: nil, sourceLabel: "copy", outcome: .success($0)) }, queriedAt: now
+        ).buckets.first)
+        XCTAssertNil(average.amount)
+        XCTAssertNil(QuotaAmountText.groupDetail(for: average, hidesMoney: true))
+    }
+
+    func testOllamaWalletUnderCostPrivacy() {
+        let wallet = OllamaCreditUsage(balanceUSD: 12, monthlyUsedUSD: 8, refillText: "Refills in 3 days")
+        XCTAssertEqual(wallet.displayed(hidesMoney: false), wallet)
+        XCTAssertEqual(wallet.displayed(hidesMoney: true),
+                       OllamaCreditUsage(balanceUSD: nil, monthlyUsedUSD: nil, refillText: "Refills in 3 days"))
+        XCTAssertNil(OllamaCreditUsage(balanceUSD: 12, monthlyUsedUSD: 8, refillText: "Refills $20 soon")
+            .displayed(hidesMoney: true))
+    }
+
+    // MARK: Cache
+
+    func testAFullCacheForgetsOnlyWhatNothingAsksFor() {
+        var cache = RecentValues<Int, Int>(limit: 4)
+        var made: [Int] = []
+        func value(_ key: Int) -> Int { cache.value(for: key) { made.append(key); return key * 10 } }
+        for key in 0..<40 {
+            XCTAssertEqual(value(key), key * 10)
+            XCTAssertEqual(value(0), 0)
+        }
+        XCTAssertEqual(made, Array(0..<40), "A row still on screen is never worked out twice")
+        XCTAssertEqual(value(1), 10)
+        XCTAssertEqual(made.last, 1, "An old figure is")
     }
 
     // MARK: Model
@@ -116,18 +174,85 @@ final class QuotaAmountTextTests: XCTestCase {
     }
 
     func testAnotherDevicesReadingDropsThisMacsFigures() throws {
-        let mine = AccountQuota(accountId: "a", tool: .kimi, buckets: [
-            bucket(QuotaAmount(used: 33, limit: 100))
-        ], queriedAt: now)
-        func drawn(_ percent: Double, resetAt: Date) throws -> QuotaBucket {
+        let local = bucket(QuotaAmount(used: 50, limit: 100), percent: 50, group: "50/100 · 5 hours",
+                           quantity: .init(used: 50, remaining: 50, limit: 100))
+        let mine = AccountQuota(accountId: "a", tool: .kimi, buckets: [local], queriedAt: now)
+        func drawn(_ percent: Double, resetAt: Date, group: String?) throws -> [QuotaBucket] {
             let snapshot = DeviceSyncQuotaSnapshot(accountHash: "h", tool: .kimi, plan: nil, buckets: [
-                .init(id: "b", title: "Monthly", shortLabel: "Monthly", usedPercent: percent, resetAt: resetAt)
+                .init(id: "b", title: "Monthly", shortLabel: "Monthly", groupTitle: group,
+                      usedPercent: percent, resetAt: resetAt)
             ], fetchedAt: now, source: .init(deviceID: "peer", isRemote: true))
-            return try XCTUnwrap(snapshot.overlay(on: mine, accountID: "a").buckets.first)
+            return try [XCTUnwrap(snapshot.overlay(on: mine, accountID: "a").buckets.first),
+                        XCTUnwrap(DeviceSyncQuotaOverlay.buckets(mine.buckets, remote: snapshot).first)]
         }
-        XCTAssertNotNil(try drawn(33, resetAt: now).amount, "The same reading keeps them")
-        XCTAssertNil(try drawn(40, resetAt: now).amount)
-        XCTAssertNil(try drawn(33, resetAt: now.addingTimeInterval(86_400)).amount)
+        // 100 of 200 is the same 50% in the same cycle.
+        for (percent, reset) in [(50.0, now), (40, now), (50, now.addingTimeInterval(86_400))] {
+            for row in try drawn(percent, resetAt: reset, group: "100/200 · 5 hours") {
+                XCTAssertEqual(row.usedPercent, percent)
+                XCTAssertNil(row.amount)
+                XCTAssertNil(row.quantity)
+                XCTAssertNil(caption(row, .remaining))
+                XCTAssertEqual(row.groupTitle, "100/200 · 5 hours", "The figures published with that percentage")
+            }
+            XCTAssertTrue(try drawn(percent, resetAt: reset, group: nil).allSatisfy { $0.groupTitle == nil })
+        }
+    }
+
+    func testAnotherDevicesReadingKeepsAModelGroupsName() throws {
+        for name in ["GPT-5.3 Codex Spark", "Team · Standard", "Sonnet"] {
+            var row = bucket(QuotaAmount(used: 1, limit: 2), group: name)
+            row.dropLocalFigures(publishedGroupTitle: nil)
+            XCTAssertEqual(row.groupTitle, name)
+        }
+        for figures in ["$5 / $50 (+ $10 bonus)", "50% left · weekly", "50 bonus credits left", "12 / 100 credits"] {
+            XCTAssertTrue(QuotaFigureTitle.carriesFigures(figures), figures)
+        }
+    }
+
+    func testThisMacsOwnPublishedReadingKeepsItsAmount() throws {
+        let mine = AccountQuota(accountId: "a", tool: .kimi, buckets: [bucket(QuotaAmount(used: 33, limit: 100))],
+                                queriedAt: now)
+        func amount(_ percent: Double) throws -> QuotaAmount? {
+            let own = DeviceSyncQuotaSnapshot(accountHash: "h", tool: .kimi, plan: nil, buckets: [
+                .init(id: "b", title: "Monthly", shortLabel: "Monthly", usedPercent: percent, resetAt: now)
+            ], fetchedAt: now, source: .init(deviceID: "me", isRemote: false))
+            return try XCTUnwrap(own.overlay(on: mine, accountID: "a").buckets.first).amount
+        }
+        XCTAssertNotNil(try amount(33))
+        XCTAssertNil(try amount(40))
+    }
+
+    func testDuetDollarsAreNotShownUnderAnotherDevicesPercentage() throws {
+        let weekly = SubscriptionCredits.Promotion(kind: .duetWeekly, limitUSD: 100, remainingUSD: 50,
+                                                   resetsAt: now.addingTimeInterval(86_400), expiresAt: nil)
+        let credits = SubscriptionCredits.claude(prepaidUSD: nil, promotions: [weekly])
+        let row = try XCTUnwrap(weekly.bucket)
+        func synced(_ id: String, remote: Bool = true) -> DeviceSyncQuotaSnapshot {
+            .init(accountHash: "h", tool: .claude, plan: nil, buckets: [
+                .init(id: id, title: "Weekly", shortLabel: "W", usedPercent: 50, resetAt: row.resetAt)
+            ], fetchedAt: now, source: .init(deviceID: "d", isRemote: remote))
+        }
+        XCTAssertEqual(credits.promotion(for: row, at: now, synced: nil), weekly)
+        XCTAssertEqual(credits.promotion(for: row, at: now, synced: synced("duet_weekly", remote: false)), weekly)
+        XCTAssertEqual(credits.promotion(for: row, at: now, synced: synced("weekly")), weekly, "An older peer has no Duet")
+        XCTAssertNil(credits.promotion(for: row, at: now, synced: synced("duet_weekly")))
+    }
+
+    func testAmountStaysOffTheSyncWireAndOutOfMCP() throws {
+        let row = bucket(QuotaAmount(used: 12_345, limit: 67_890, currencyCode: "USD"))
+        let quota = AccountQuota(accountId: "a", tool: .kimi, buckets: [row], queriedAt: now)
+        let stamp = Int64(now.timeIntervalSince1970)
+        let entry = try XCTUnwrap(SyncQuota.entry(
+            .init(identity: .init(id: "a", tool: .kimi, source: .apiToken), snapshot: quota),
+            scalar: Data(repeating: 7, count: 32), device: "peer", now: stamp))
+        let wire = try SyncQuota.Record(publishedAt: stamp, entries: [entry]).wire.encoded()
+        let mcp = try JSONEncoder().encode(MCPQuotaAccountDTO(
+            quota: quota, lastUpdated: now, lastAttempted: now, inFlight: false, error: nil))
+        for output in [wire, mcp] {
+            let text = String(decoding: output, as: UTF8.self)
+            XCTAssertTrue(text.contains("Monthly"), text)
+            for leak in ["amount", "12345", "67890", "USD"] { XCTAssertFalse(text.contains(leak), leak) }
+        }
     }
 
     // MARK: Adapters
@@ -141,6 +266,32 @@ final class QuotaAmountTextTests: XCTestCase {
         XCTAssertEqual(buckets.map { caption($0, .remaining) },
                        ["$0.00 / $50.00 remaining", "$74.50 / $100.00 remaining"])
         XCTAssertEqual(caption(buckets[0], .used), "$60.00 / $50.00 used")
+    }
+
+    func testKiloMicroDollarsAreMoneyAndPlainKeysAreCounts() throws {
+        func buckets(_ credits: String, pass: String = "null") throws -> [QuotaBucket] {
+            let json = #"[{"result":{"data":\#(credits)}},{"result":{"data":{"subscription":\#(pass)}}},{"result":{"data":null}}]"#
+            return try KiloResponseParser.parse(data: Data(json.utf8), now: now).buckets
+        }
+        let blocks = #"{"creditBlocks":[{"balance_mUsd":75000000,"amount_mUsd":100000000}]}"#
+        let pass = #"{"tier":"tier_49","currentPeriodUsageUsd":5,"currentPeriodBaseCreditsUsd":50,"currentPeriodBonusCreditsUsd":10}"#
+        let money = try buckets(blocks, pass: pass)
+        XCTAssertEqual(money.map { caption($0, .remaining) }, ["$75.00 / $100.00 remaining", "$55.00 / $60.00 remaining"])
+        XCTAssertEqual(money.map { QuotaAmountText.groupDetail(for: $0, hidesMoney: false) }, [nil, "$5 / $50 (+ $10 bonus)"])
+        for row in money + (try buckets(#"{"totalBalance_mUsd":5000000}"#)) {
+            XCTAssertEqual(row.amount?.currencyCode, "USD")
+            XCTAssertNil(caption(row, .remaining, hidesMoney: true))
+            XCTAssertNil(QuotaAmountText.groupDetail(for: row, hidesMoney: true))
+        }
+        let plain = try XCTUnwrap(try buckets(#"{"used":25,"total":100}"#).first)
+        XCTAssertEqual(plain.amount, QuotaAmount(used: 25, limit: 100))
+        XCTAssertEqual(caption(plain, .used, hidesMoney: true), "25 / 100 used")
+    }
+
+    func testMimoCarriesReportedTokens() throws {
+        let usage = #"{"code":0,"data":{"usage":{"items":[{"name":"plan_total_token","used":1000,"limit":4000}]}}}"#
+        let row = try XCTUnwrap(MimoResponseParser.parse(usageData: Data(usage.utf8), detailData: nil, now: now).buckets.first)
+        XCTAssertEqual(row.amount, QuotaAmount(used: 1000, limit: 4000))
     }
 
     func testCopilotNeedsBothFigures() throws {
@@ -173,7 +324,7 @@ final class QuotaAmountTextTests: XCTestCase {
             bonusNextExpiration: nil, bonusNextExpirationRemaining: 0, updatedAt: now
         )).buckets
         XCTAssertEqual(warp.map(\.amount), [QuotaAmount(used: 600, limit: 1500), QuotaAmount(used: 100, limit: 150)])
-        XCTAssertEqual(warp.map { QuotaAmountText.groupDetail(for: $0) }, [nil, nil])
+        XCTAssertEqual(warp.map { QuotaAmountText.groupDetail(for: $0, hidesMoney: false) }, [nil, nil])
 
         let kiro = try KiroResponseParser.parse(output: "(12.5 of 50 covered in plan) 25%", now: now).buckets
         XCTAssertEqual(kiro.first?.amount, QuotaAmount(used: 12.5, limit: 50))

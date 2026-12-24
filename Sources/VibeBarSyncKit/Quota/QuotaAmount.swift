@@ -42,41 +42,60 @@ public struct QuotaAmount: Codable, Hashable, Sendable {
         case .remaining: return remaining
         }
     }
+}
 
-    /// `groupTitle` without a leading part that only repeats these figures.
-    /// Several adapters write "12 / 100 credits" or "$3.00 left" there, which
-    /// would sit right under the caption saying the same thing; anything the
-    /// title adds ("… · 5 hours") is kept.
-    public func detail(from groupTitle: String) -> String? {
-        var parts = groupTitle.components(separatedBy: " · ")
-        let first = parts[0]
-        guard first.contains("/") || first.hasSuffix(" left") else { return groupTitle }
-        let numbers = first.split { !($0.isASCII && $0.isNumber) && $0 != "." }.compactMap { Double($0) }
-        let known = [used, remaining, limit]
-        guard !numbers.isEmpty,
-              numbers.allSatisfy({ number in known.contains { abs($0 - number) < 0.0051 } })
-        else { return groupTitle }
-        parts.removeFirst()
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+/// Several adapters write their figures into the group title: "12 / 100
+/// credits", "$3.00 left", "900/1500 · 5 hours".
+public enum QuotaFigureTitle {
+    private static let separator = " · "
+
+    /// True when the title opens with figures, or names a sum of money
+    /// anywhere, rather than being the name of a model group.
+    public static func carriesFigures(_ title: String) -> Bool {
+        let first = title.components(separatedBy: separator)[0].trimmingCharacters(in: .whitespaces)
+        let digits = first.drop { $0.isCurrencySymbol }
+        return holdsMoney(title)
+            || (digits.first.map { $0.isASCII && $0.isNumber } == true && (first.contains("/") || first.hasSuffix(" left")))
+    }
+
+    /// `title` without the leading part that only repeats `amount`, which the
+    /// caption above it already says, and with `hidesMoney` without any part
+    /// that names a sum of money. What the title adds ("… · 5 hours") is kept.
+    public static func detail(_ title: String, repeating amount: QuotaAmount?, hidesMoney: Bool) -> String? {
+        var parts = title.components(separatedBy: separator)
+        if let amount, repeats(parts[0], amount)
+            || (hidesMoney && amount.currencyCode != nil && carriesFigures(parts[0])) {
+            parts.removeFirst()
+        }
+        if hidesMoney { parts.removeAll(where: holdsMoney) }
+        return parts.isEmpty ? nil : parts.joined(separator: separator)
+    }
+
+    private static func holdsMoney(_ text: String) -> Bool { text.contains(where: \.isCurrencySymbol) }
+
+    private static func repeats(_ part: String, _ amount: QuotaAmount) -> Bool {
+        guard part.contains("/") || part.hasSuffix(" left") else { return false }
+        let numbers = part.split { !($0.isASCII && $0.isNumber) && $0 != "." }.compactMap { Double($0) }
+        let known = [amount.used, amount.remaining, amount.limit]
+        return !numbers.isEmpty && numbers.allSatisfy { number in known.contains { abs($0 - number) < 0.0051 } }
     }
 }
 
 extension QuotaBucket {
-    /// `amount`, or the same figures from a counted `quantity`. A partial
-    /// count, or one whose total is still unknown, has none.
-    public var absoluteAmount: QuotaAmount? {
-        if let amount { return amount }
-        guard let quantity, quantity.coverageComplete, let limit = quantity.limit else { return nil }
-        return QuotaAmount(used: quantity.used ?? quantity.remaining.map { limit - $0 }, limit: limit,
-                           isEstimated: quantity.isEstimated)
+    /// The bucket now shows another device's percentage. The wire carries no
+    /// absolute figures, and an equal percentage proves nothing about them
+    /// (50 of 100 and 100 of 200 are both 50%), so this Mac's never survive:
+    /// not the amount, not the count, not the ones in its group title, which
+    /// gives way to the title published with the percentage.
+    public mutating func dropLocalFigures(publishedGroupTitle: String?) {
+        amount = nil
+        quantity = nil
+        if let title = groupTitle, QuotaFigureTitle.carriesFigures(title) { groupTitle = publishedGroupTitle }
     }
-}
 
-extension QuotaBucket {
-    /// Drop the amount once the bucket shows another device's reading: the
-    /// wire carries only the percentage, so this Mac's figures survive only
-    /// while that reading is the same one. Wire percentages are rounded to
-    /// four places and dates to seconds.
+    /// This Mac's own reading came back through sync: its amount stays only
+    /// while it is the reading `measured` holds. Wire percentages are rounded
+    /// to four places and dates to seconds.
     public mutating func reconcileAmount(with measured: QuotaBucket) {
         guard amount != nil else { return }
         let sameReset = resetAt.map { floor($0.timeIntervalSince1970) }

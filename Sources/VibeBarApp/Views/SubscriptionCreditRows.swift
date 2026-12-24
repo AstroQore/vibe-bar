@@ -94,11 +94,10 @@ struct QuotaCreditCaption: View {
 
     var body: some View {
         if !settingsStore.settings.costData.privacyModeEnabled, let accountId,
-           case let .claude(_, promotions) = quotaService.cachedQuota(for: accountId)?.providerExtras?.subscriptionCredits,
-           let credit = SubscriptionCredits.currentPromotions(promotions, at: now)
-               .first(where: { $0.matches(bucket) }) {
+           let credit = quotaService.cachedQuota(for: accountId)?.providerExtras?.subscriptionCredits?
+               .promotion(for: bucket, at: now, synced: quotaService.selectedSyncSnapshot(for: accountId)) {
             HStack(spacing: 4) {
-                if let amount = QuotaAmount(remaining: credit.remainingUSD, limit: credit.limitUSD, currencyCode: "USD") {
+                if let amount = credit.amount {
                     Text(QuotaAmountText.text(amount, mode: mode))
                 }
                 if bucket.resetAt == nil, let expiry = credit.expiresAt {

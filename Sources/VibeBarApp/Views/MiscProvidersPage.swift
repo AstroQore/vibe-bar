@@ -102,7 +102,11 @@ private struct MiscProviderCard: View {
 
     private var headerSubtitle: (text: String, isPrimary: Bool)? {
         let plan = settingsStore.settings.planBadgeLabel(
-            for: tool, quotaPlan: environment.quota(for: instance)?.plan
+            for: tool,
+            quotaPlan: QuotaAmountText.planLabel(
+                environment.quota(for: instance)?.plan,
+                hidesMoney: settingsStore.settings.costData.privacyModeEnabled
+            )
         )
         if let displayName = instance.displayName {
             if let plan {
@@ -352,12 +356,12 @@ private struct MiscQuotaBody: View {
                     miscBucketRow(bucket)
                 }
                 .opacity(readingIsSuperseded ? 0.5 : 1)
-                if let credits {
+                if let credits = credits?.displayed(hidesMoney: hidesMoney) {
                     if !quota.buckets.isEmpty { Divider().opacity(0.2) }
                     ollamaCreditDetails(credits)
                 }
                 if let pass {
-                    if let remaining = pass.remainingUSD, !settingsStore.settings.costData.privacyModeEnabled {
+                    if let remaining = pass.remainingUSD, !hidesMoney {
                         creditAmountRow(L10n.Quota.Misc.creditBalance, usd: remaining)
                     }
                     if !quota.buckets.contains(where: { $0.id == "vercel.monthly" }),
@@ -384,6 +388,8 @@ private struct MiscQuotaBody: View {
             setupState
         }
     }
+
+    private var hidesMoney: Bool { settingsStore.settings.costData.privacyModeEnabled }
 
     private func displayableError(_ error: QuotaError?, with quota: AccountQuota?) -> QuotaError? {
         guard let error else { return nil }
@@ -475,7 +481,8 @@ private struct MiscQuotaBody: View {
                 bucket: bucket, mode: mode,
                 fontSize: density.resetCountdownFontSize - (isCompact ? 1 : 0)
             )
-            if let group = QuotaAmountText.groupDetail(for: bucket), !group.isEmpty, group != bucket.title {
+            if let group = QuotaAmountText.groupDetail(for: bucket, hidesMoney: hidesMoney),
+               !group.isEmpty, group != bucket.title {
                 Text(QuotaGroupLabelLocalizer.displayComposed(group))
                     .font(.system(size: density.resetCountdownFontSize))
                     .foregroundStyle(.tertiary)

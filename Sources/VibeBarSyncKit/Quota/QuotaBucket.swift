@@ -27,7 +27,7 @@ public struct QuotaBucket: Codable, Identifiable, Hashable, Sendable {
     public var groupTitle: String?
     public var quantity: QuotaQuantity?
     /// The absolute figures behind `usedPercent`, when the provider reports
-    /// them. Read `absoluteAmount`, which also covers a counted `quantity`.
+    /// them. A locally counted or learned allowance stays in `quantity`.
     public var amount: QuotaAmount?
     /// True when `resetAt` is the moment this bucket's count next *falls*
     /// rather than the moment its cycle ends.

@@ -202,14 +202,16 @@ enum KiloResponseParser {
         var buckets: [QuotaBucket] = []
         if let total = credits.total ?? credits.used.flatMap({ used in credits.remaining.map { used + $0 } }) {
             let used = credits.used ?? credits.remaining.map { max(0, total - $0) } ?? 0
+            let figure = credits.isUSD ? money : compact
             buckets.append(QuotaBucket(
                 id: "kilo.credits",
                 title: "Credits",
                 shortLabel: "Credits",
                 usedPercent: total > 0 ? used / total * 100 : 100,
-                groupTitle: "\(compact(used))/\(compact(total)) credits",
+                groupTitle: "\(figure(used))/\(figure(total)) credits",
                 amount: QuotaAmount(
-                    used: credits.used ?? credits.remaining.map { total - $0 }, limit: total
+                    used: credits.used ?? credits.remaining.map { total - $0 }, limit: total,
+                    currencyCode: credits.isUSD ? "USD" : nil
                 )
             ))
         }
@@ -297,7 +299,10 @@ enum KiloResponseParser {
         return nil
     }
 
-    private static func creditFields(from payload: Any?) -> (used: Double?, total: Double?, remaining: Double?) {
+    /// `isUSD` marks the `_mUsd` fields; the plain keys do not say their unit.
+    private static func creditFields(
+        from payload: Any?
+    ) -> (used: Double?, total: Double?, remaining: Double?, isUSD: Bool) {
         let contexts = dictionaryContexts(from: payload)
         if let blocks = firstArray(forKeys: ["creditBlocks"], in: contexts) {
             var total = 0.0
@@ -318,7 +323,8 @@ enum KiloResponseParser {
                 return (
                     sawTotal && sawRemaining ? max(0, total - remaining) : nil,
                     sawTotal ? max(0, total) : nil,
-                    sawRemaining ? max(0, remaining) : nil
+                    sawRemaining ? max(0, remaining) : nil,
+                    true
                 )
             }
         }
@@ -338,9 +344,9 @@ enum KiloResponseParser {
         if used == nil, total == nil, remaining == nil,
            let balance = firstDouble(forKeys: ["totalBalance_mUsd"], in: contexts) {
             let dollars = max(0, balance / 1_000_000)
-            return (0, dollars, dollars)
+            return (0, dollars, dollars, true)
         }
-        return (used, total, remaining)
+        return (used, total, remaining, false)
     }
 
     private struct PassFields {

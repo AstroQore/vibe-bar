@@ -1,16 +1,17 @@
 import Foundation
 
-/// The "remaining / total" sentence under a quota bar.
+/// The "remaining / total" sentence under a quota bar, and the group line below
+/// it.
 ///
-/// `QuotaService` prepares both modes as a reading is stored and
-/// `SettingsStore` prepares them again when the language changes, so a view
-/// body does one dictionary lookup. A miss — a figure drawn before anything
-/// prepared it — formats once and is remembered.
+/// `QuotaService` prepares both as a reading is stored or another device's
+/// replaces it, and `SettingsStore` renders the sentences again when the
+/// language changes, so a view body does dictionary lookups. A miss — a figure
+/// drawn before anything prepared it — is worked out once and remembered.
 public enum QuotaAmountText {
     /// `hidesMoney` is the cost-privacy switch: it withholds currency
     /// amounts, never request or token counts.
     public static func caption(for bucket: QuotaBucket, mode: DisplayMode, hidesMoney: Bool) -> String? {
-        guard let amount = bucket.absoluteAmount, !(hidesMoney && amount.currencyCode != nil) else { return nil }
+        guard let amount = bucket.amount, !(hidesMoney && amount.currencyCode != nil) else { return nil }
         return text(amount, mode: mode)
     }
 
@@ -20,16 +21,40 @@ public enum QuotaAmountText {
         return cache.withLock { $0.text(key, code: code) }
     }
 
-    /// The bucket's group title once the figures the caption already shows
-    /// are taken out of it.
-    public static func groupDetail(for bucket: QuotaBucket) -> String? {
-        guard let group = bucket.groupTitle, let amount = bucket.absoluteAmount else { return bucket.groupTitle }
-        return amount.detail(from: group)
+    /// The bucket's group title once the figures the caption already shows,
+    /// and with `hidesMoney` any sum of money, are taken out of it.
+    public static func groupDetail(for bucket: QuotaBucket, hidesMoney: Bool) -> String? {
+        bucket.groupTitle.flatMap { detail($0, repeating: bucket.amount, hidesMoney: hidesMoney) }
     }
 
-    public static func prepare(_ buckets: [QuotaBucket]) {
-        for amount in buckets.compactMap(\.absoluteAmount) {
-            for mode in DisplayMode.allCases { _ = text(amount, mode: mode) }
+    /// A provider's plan label without the parts that name a sum of money
+    /// (Kilo's "Auto top-up: $50") when `hidesMoney`.
+    public static func planLabel(_ plan: String?, hidesMoney: Bool) -> String? {
+        guard hidesMoney, let plan else { return plan }
+        return detail(plan, repeating: nil, hidesMoney: true)
+    }
+
+    public static func prepare(_ quota: AccountQuota) {
+        for bucket in quota.buckets {
+            if let amount = bucket.amount { prepare(amount) }
+            for hidesMoney in [false, true] { _ = groupDetail(for: bucket, hidesMoney: hidesMoney) }
+        }
+        _ = planLabel(quota.plan, hidesMoney: true)
+        if case let .claude(_, promotions) = quota.providerExtras?.subscriptionCredits {
+            for amount in promotions.compactMap(\.amount) { prepare(amount) }
+        }
+    }
+
+    private static func prepare(_ amount: QuotaAmount) {
+        for mode in DisplayMode.allCases { _ = text(amount, mode: mode) }
+    }
+
+    private static func detail(_ title: String, repeating amount: QuotaAmount?, hidesMoney: Bool) -> String? {
+        let key = DetailKey(title: title, amount: amount, hidesMoney: hidesMoney)
+        return cache.withLock { storage in
+            storage.details.value(for: key) {
+                QuotaFigureTitle.detail(title, repeating: amount, hidesMoney: hidesMoney)
+            }
         }
     }
 
@@ -63,25 +88,26 @@ public enum QuotaAmountText {
         let mode: DisplayMode
     }
 
+    private struct DetailKey: Hashable {
+        let title: String
+        let amount: QuotaAmount?
+        let hidesMoney: Bool
+    }
+
     private struct Storage {
         var code = ""
-        var texts: [Key: String] = [:]
+        var texts = RecentValues<Key, String>(limit: 512)
+        var details = RecentValues<DetailKey, String?>(limit: 1_024)
 
         mutating func adopt(code: String) {
             guard code != self.code else { return }
             self.code = code
-            for key in texts.keys { texts[key] = QuotaAmountText.render(key) }
+            texts.refresh(QuotaAmountText.render)
         }
 
         mutating func text(_ key: Key, code: String) -> String {
             adopt(code: code)
-            if let known = texts[key] { return known }
-            // Every refresh brings new figures; the old ones are never asked
-            // for again.
-            if texts.count >= 512 { texts.removeAll(keepingCapacity: true) }
-            let text = QuotaAmountText.render(key)
-            texts[key] = text
-            return text
+            return texts.value(for: key) { QuotaAmountText.render(key) }
         }
     }
 
@@ -96,4 +122,31 @@ public enum QuotaAmountText {
     }
 
     private static let cache = Box()
+}
+
+/// A bounded memo in two generations. When the recent one fills up it becomes
+/// the older one, and only what nothing asked for during a whole generation is
+/// forgotten; a value still on screen moves along with each lookup.
+struct RecentValues<Key: Hashable, Value> {
+    let limit: Int
+    private var recent: [Key: Value] = [:]
+    private var older: [Key: Value] = [:]
+
+    init(limit: Int) { self.limit = limit }
+
+    mutating func value(for key: Key, make: () -> Value) -> Value {
+        if let known = recent[key] { return known }
+        let value = older[key] ?? make()
+        if recent.count >= limit {
+            older = recent
+            recent = [:]
+        }
+        recent[key] = value
+        return value
+    }
+
+    mutating func refresh(_ make: (Key) -> Value) {
+        for key in recent.keys { recent[key] = make(key) }
+        for key in older.keys { older[key] = make(key) }
+    }
 }
