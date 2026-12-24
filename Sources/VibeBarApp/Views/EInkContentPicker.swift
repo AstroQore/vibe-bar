@@ -10,6 +10,7 @@ struct EInkContentPicker: View {
         let id = UUID()
         let slideID: String
         let initial: [String]
+        let preserved: Set<String>
         let sections: [Section]
     }
 
@@ -21,7 +22,7 @@ struct EInkContentPicker: View {
 
     init(request: Request, onSave: @escaping ([String]) -> Void, onCancel: @escaping () -> Void) {
         self.request = request; self.onSave = onSave; self.onCancel = onCancel
-        _selection = State(initialValue: Set(request.initial))
+        _selection = State(initialValue: Set(request.initial).subtracting(request.preserved))
     }
 
     var body: some View {
@@ -31,7 +32,7 @@ struct EInkContentPicker: View {
                 Spacer()
                 Button(L10n.Common.cancel, action: onCancel)
                 Button(L10n.Common.done) {
-                    let kept = request.initial.filter(selection.contains)
+                    let kept = request.initial.filter { selection.contains($0) || request.preserved.contains($0) }
                     let added = request.sections.flatMap(\.choices).map(\.id).filter { selection.contains($0) && !kept.contains($0) }
                     onSave(kept + added)
                 }.disabled(selection.isEmpty)

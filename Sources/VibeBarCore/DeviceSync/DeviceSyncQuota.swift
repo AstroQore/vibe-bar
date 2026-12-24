@@ -107,6 +107,11 @@ public struct DeviceSyncQuotaSnapshot: Equatable, Sendable {
             bucket.notStarted = remote.notStarted
             bucket.hasRollingReset = remote.hasRollingReset
             if keepMeasurement { return bucket }
+            if source.isRemote {
+                bucket.dropLocalFigures(publishedGroupTitle: remote.groupTitle)
+            } else if let measured = localBuckets[remote.id] {
+                bucket.reconcileAmount(with: measured)
+            }
             let quantity = bucket.quantity
             if source.isRemote || quantity?.usedPercent.map({ abs($0 - bucket.usedPercent) > 0.00005 }) == true {
                 bucket.shares = nil
@@ -449,7 +454,7 @@ enum SyncQuota {
     static func publishableEntry(_ local: DeviceSyncLocalQuota, scalar: Data, device: String, now: Int64) -> Entry? {
         // Phase one has account-level observation time only. replaceBucket
         // advances queriedAt for the whole snapshot, including untouched buckets.
-        guard local.isPublishableAccount,
+        guard !RetiredQuotaProviders.contains(local.identity.tool), local.isPublishableAccount,
               let entry = entry(local, scalar: scalar, device: device, now: now),
               isRecent(entry.fetchedAt, now: now) else { return nil }
         return entry

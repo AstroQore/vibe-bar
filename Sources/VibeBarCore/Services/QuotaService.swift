@@ -179,6 +179,7 @@ public final class QuotaService: ObservableObject {
             self.isolatedPersistence = nil
         }
         let cached = QuotaCacheStore.loadAll(accountIds: initialAccountIds, base: base)
+        for quota in cached.values { QuotaAmountText.prepare(quota) }
         self.lastSuccessByAccount = cached
         restoredQuotaIDs = Set(cached.keys)
         self.readingsWhileDisabled = Set(cached.values.filter(\.breaksSubjectContinuity).map(\.accountId))
@@ -222,7 +223,7 @@ public final class QuotaService: ObservableObject {
             let samples = await history.allSamples()
             self?.applyInitialSubscriptionHistory(samples)
             await self?.reloadResetCredits()
-            self?.featureResetHistory = await history.allFeatureResets()
+            self?.featureResetHistory = await history.allFeatureResets().filter { !RetiredQuotaProviders.contains($0.tool) }
             self?.capacityEvidenceRevision &+= 1
         }
     }
@@ -232,14 +233,12 @@ public final class QuotaService: ObservableObject {
         retentionProvider: @escaping () -> Int = { CostDataSettings.defaultRetentionDays },
         initialAccountIds: [String] = [],
         initialSubjectAccountIDs: [String]? = nil,
-        chatGPTChatWebFallback: ChatGPTChatQuotaAdapter.WebFallback? = nil,
         geminiWebFallback: (@Sendable (AccountIdentity, String) async throws -> AccountQuota)? = nil,
         persistQuotaSubjects: @escaping () -> Bool = { false }
     ) -> QuotaService {
         QuotaService(
             adapters: [
                 .codex: CodexQuotaAdapter(),
-                .chatgptChat: ChatGPTChatQuotaAdapter(webFallback: chatGPTChatWebFallback),
                 .claude: ClaudeQuotaAdapter(),
                 .zai: ZaiQuotaAdapter(),
                 .copilot: CopilotQuotaAdapter(),
@@ -283,6 +282,9 @@ public final class QuotaService: ObservableObject {
     /// if the live call failed and we have prior data.
     @discardableResult
     public func refresh(_ account: AccountIdentity) async -> AccountQuota {
+        guard !RetiredQuotaProviders.contains(account.tool) else {
+            return AccountQuota(accountId: account.id, tool: account.tool, buckets: [], queriedAt: Date())
+        }
         if inFlightAccountIds.contains(account.id) {
             return lastSuccessByAccount[account.id]
                 ?? AccountQuota(accountId: account.id, tool: account.tool, buckets: [], queriedAt: Date(), error: nil)
@@ -358,6 +360,16 @@ public final class QuotaService: ObservableObject {
             if quota.tool == .claude, !switched, quota.resetCredits == nil,
                let known = lastSuccessByAccount[account.id]?.resetCredits {
                 quota.resetCredits = known.carriedForward(now: Date())
+            }
+            // The prepaid wallet is web-only too, and its own request can
+            // fail while the usage windows refresh. Keep the last balance
+            // under its own time, beside this refresh's reason. Another
+            // mailbox's balance is never carried.
+            if quota.tool == .claude, !switched {
+                quota.providerExtras = ProviderExtras.keepingPrepaidReading(
+                    quota.providerExtras,
+                    previous: lastSuccessByAccount[account.id]?.providerExtras
+                )
             }
             // Claude leaves a window that has not started out of the payload;
             // keep one this account was seen with, as not started, instead of
@@ -465,7 +477,7 @@ public final class QuotaService: ObservableObject {
         // A sync pass may have started before the latest provider read. The
         // wire clock has second precision, including for our own snapshots.
         func current(_ id: String, _ snapshot: DeviceSyncQuotaSnapshot) -> Bool {
-            guard !clearedSyncAccounts.contains(id) else { return false }
+            guard !RetiredQuotaProviders.contains(snapshot.tool), !clearedSyncAccounts.contains(id) else { return false }
             guard let local = lastSuccessByAccount[id] else { return true }
             if let readingID = incoming.boundReadingIDs[id], readingID != local.readingID { return false }
             return snapshot.fetchedAt.timeIntervalSince1970 >= floor(local.queriedAt.timeIntervalSince1970)
@@ -474,7 +486,7 @@ public final class QuotaService: ObservableObject {
         let selection = DeviceSyncQuotaSelection(
             localDevice: incoming.localDevice,
             preferredRemoteByLocalAccountID: incoming.preferredRemoteByLocalAccountID.filter { current($0.key, $0.value) },
-            remoteOnly: incoming.remoteOnly, sharedSnapshots: shared,
+            remoteOnly: incoming.remoteOnly.filter { !RetiredQuotaProviders.contains($0.tool) }, sharedSnapshots: shared,
             forecastEvidence: incoming.forecastEvidence.filter { shared[$0.key.accountId] != nil }
         )
         guard synchronizedSelection != selection else { return }
@@ -485,6 +497,7 @@ public final class QuotaService: ObservableObject {
         })
         var buckets: [SubscriptionHistoryKey: QuotaBucket] = [:]
         for (id, quota) in synchronizedQuotas {
+            QuotaAmountText.prepare(quota)
             for bucket in quota.buckets { buckets[.init(accountId: id, bucketId: bucket.id)] = bucket }
         }
         synchronizedBuckets = buckets
@@ -1056,6 +1069,7 @@ public final class QuotaService: ObservableObject {
                        skipCacheWrite: Bool = false,
                        persistBeforeSampling: @escaping @MainActor () async -> Bool = { true }) {
         let restored = clearedSyncAccounts.remove(success.accountId) != nil
+        QuotaAmountText.prepare(success)
         lastSuccessByAccount[success.accountId] = success
         if restored || selectedSyncSnapshot(for: success.accountId) != nil { updateVisibleSyncQuota() }
         lastErrorByAccount.removeValue(forKey: success.accountId)
@@ -1216,7 +1230,7 @@ public final class QuotaService: ObservableObject {
 
     private func applyInitialObservations(_ points: [FillTimelinePoint]) {
         var grouped: [SubscriptionHistoryKey: [FillTimelinePoint]] = [:]
-        for point in points {
+        for point in points where !RetiredQuotaProviders.contains(point.tool) {
             let key = SubscriptionHistoryKey(accountId: point.accountId, bucketId: point.bucketId)
             grouped[key, default: []].append(point)
         }
@@ -1249,7 +1263,7 @@ public final class QuotaService: ObservableObject {
 
     private func applyInitialSubscriptionHistory(_ samples: [SubscriptionWindowSample]) {
         var grouped: [SubscriptionHistoryKey: [SubscriptionWindowSample]] = [:]
-        for sample in samples {
+        for sample in samples where !RetiredQuotaProviders.contains(sample.tool) {
             let key = SubscriptionHistoryKey(accountId: sample.accountId, bucketId: sample.bucketId)
             grouped[key, default: []].append(sample)
         }
@@ -1272,8 +1286,8 @@ public final class QuotaService: ObservableObject {
     /// Publishes only on change: every refresh lands here, and an equal
     /// assignment would still re-render every card that reads the record.
     private func reloadResetCredits() async {
-        let redemptions = await historyStore.allRedemptions()
-        let grants = await historyStore.allResetCreditGrants()
+        let redemptions = await historyStore.allRedemptions().filter { !RetiredQuotaProviders.contains($0.resolvedTool) }
+        let grants = await historyStore.allResetCreditGrants().filter { !RetiredQuotaProviders.contains($0.resolvedTool) }
         if redemptions != resetRedemptions { resetRedemptions = redemptions }
         if grants != resetCreditGrants { resetCreditGrants = grants }
         let ledger = ResetCreditLedgerEntry.ledger(redemptions: redemptions, grants: grants)
@@ -1288,10 +1302,10 @@ public final class QuotaService: ObservableObject {
         guard !bucketIds.isEmpty else { return }
         let all = await historyStore.allSamples()
         await reloadResetCredits()
-        featureResetHistory = await historyStore.allFeatureResets()
+        featureResetHistory = await historyStore.allFeatureResets().filter { !RetiredQuotaProviders.contains($0.tool) }
         var grouped: [String: [SubscriptionWindowSample]] = [:]
         for sample in all
-        where sample.accountId == quota.accountId && bucketIds.contains(sample.bucketId) {
+        where !RetiredQuotaProviders.contains(sample.tool) && sample.accountId == quota.accountId && bucketIds.contains(sample.bucketId) {
             grouped[sample.bucketId, default: []].append(sample)
         }
         for bucketId in grouped.keys {

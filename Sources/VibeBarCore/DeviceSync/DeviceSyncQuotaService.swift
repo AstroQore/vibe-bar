@@ -96,7 +96,7 @@ public actor DeviceSyncQuotaService {
             let rows = try await engine.store.visible(owner: device.id, collection: SyncQuota.collection,
                                                       limit: 2, maximumPayloadBytes: SyncQuota.limit)
             let entries = rows.count == 1 ? SyncQuota.Record(rows[0], now: time)?.entries ?? [] : []
-            peers[device.id] = Peer(head: head, entries: entries)
+            peers[device.id] = Peer(head: head, entries: entries.filter { !RetiredQuotaProviders.contains($0.tool) })
         }
 
         var nextChange = Int64.max
@@ -261,7 +261,12 @@ public actor DeviceSyncQuotaService {
                 changed = true
             }
         }
-        var arrangement = enabled ? presentation : nil
+        func withRetiredProviders(_ presentation: SyncQuotaPresentation?) -> SyncQuotaPresentation {
+            var result = presentation ?? SyncQuotaPresentation()
+            result.hiddenProviders = (result.hiddenProviders ?? []).union(RetiredQuotaProviders.tools)
+            return result
+        }
+        var arrangement = enabled ? withRetiredProviders(presentation) : nil
         let localGrok = local.first { $0.identity.tool == .grok }?.snapshot
         let unified = XSubscriptionPolicy.isUnified(grok: localGrok)
         let decision = localGrok?.xSubscription == false && sharedPool?.name == SyncQuotaSharedPool.xSubscriptionName
@@ -292,7 +297,7 @@ public actor DeviceSyncQuotaService {
             }
             deferred = changed || !retagged.isEmpty || entries.count > retained.count
             entries = Dictionary(uniqueKeysWithValues: retained.map { ($0.key, $0) })
-            arrangement = publication.presentation
+            arrangement = enabled ? withRetiredProviders(publication.presentation) : nil
             // Keep the previous pool when all its rows survive. When Cursor
             // leaves a unified pool, derive the current Grok-only decision
             // from the retained entries before deferring the other changes.

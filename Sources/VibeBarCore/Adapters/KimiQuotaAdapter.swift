@@ -689,11 +689,12 @@ enum KimiResponseParser {
     ) -> QuotaBucket? {
         let limit = Int(detail.limit) ?? 0
         guard limit > 0 else { return nil }
-        let used: Int = {
+        let reportedUsed: Int? = {
             if let usedStr = detail.used, let n = Int(usedStr) { return n }
             if let remStr = detail.remaining, let r = Int(remStr) { return max(0, limit - r) }
-            return 0
+            return nil
         }()
+        let used = reportedUsed ?? 0
         let percent = max(0, min(100, Double(used) / Double(limit) * 100))
         let resetAt = parseResetTime(detail.resetTime)
         return QuotaBucket(
@@ -702,7 +703,8 @@ enum KimiResponseParser {
             shortLabel: shortLabel,
             usedPercent: percent,
             resetAt: resetAt,
-            rawWindowSeconds: windowSeconds
+            rawWindowSeconds: windowSeconds,
+            amount: QuotaAmount(used: reportedUsed, limit: limit)
         )
     }
 

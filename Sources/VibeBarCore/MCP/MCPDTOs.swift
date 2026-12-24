@@ -183,6 +183,10 @@ public struct MCPQuotaAccountDTO: Codable, Equatable, Sendable {
     public let error: String?
     public let chatAllowance: MCPChatAllowanceDTO?
     public let ollamaCredits: MCPOllamaCreditUsageDTO?
+    /// Claude's prepaid wallet. Present for every Claude account this Mac
+    /// holds, `unread` included; absent for other providers and for accounts
+    /// only another device reads.
+    public let prepaidCredits: MCPPrepaidCreditsDTO?
     /// Manual usage-limit resets the account can still spend. Absent when
     /// the provider has no such credits or its source did not report them.
     public let resetCredits: MCPResetCreditsDTO?
@@ -205,6 +209,7 @@ public struct MCPQuotaAccountDTO: Codable, Equatable, Sendable {
         error: String?,
         chatAllowance: MCPChatAllowanceDTO? = nil,
         ollamaCredits: MCPOllamaCreditUsageDTO? = nil,
+        prepaidCredits: MCPPrepaidCreditsDTO? = nil,
         resetCredits: MCPResetCreditsDTO? = nil,
         usageBreakdown: MCPUsageBreakdownDTO? = nil,
         source: MCPQuotaSourceDTO? = nil
@@ -224,6 +229,7 @@ public struct MCPQuotaAccountDTO: Codable, Equatable, Sendable {
         self.error = error
         self.chatAllowance = chatAllowance
         self.ollamaCredits = ollamaCredits
+        self.prepaidCredits = prepaidCredits
         self.resetCredits = resetCredits
         self.usageBreakdown = usageBreakdown
     }
@@ -337,6 +343,56 @@ public struct MCPOllamaCreditUsageDTO: Codable, Equatable, Sendable {
     }
 }
 
+/// Claude's prepaid credit wallet. `state` is `available` (with
+/// `balanceUSD`), `empty` (read, nothing in it) or `unread`. Unread is not
+/// zero: it carries `unreadReason` (`notRequested`, `timedOut`, `network`,
+/// `http` with `httpStatus`, `unrecognized`) and, when an earlier refresh did
+/// read the wallet, that reading in `lastReading` under its own time.
+public struct MCPPrepaidCreditsDTO: Codable, Equatable, Sendable {
+    public struct Reading: Codable, Equatable, Sendable {
+        public let state: String
+        public let balanceUSD: Double?
+        public let readAt: Date
+    }
+
+    public let state: String
+    public let balanceUSD: Double?
+    public let readAt: Date?
+    public let unreadReason: String?
+    public let httpStatus: Int?
+    public let lastReading: Reading?
+
+    /// Nil unless `quota` is a Claude account. An account with no recorded
+    /// wallet and one whose refresh never asked are both `notRequested`.
+    /// `includeAmounts: false` (privacy mode) keeps the states only.
+    init?(_ quota: AccountQuota, includeAmounts: Bool) {
+        guard quota.tool == .claude else { return nil }
+        var credits = PrepaidCredits.unread(.notRequested)
+        if case let .claude(prepaid, _) = quota.providerExtras?.subscriptionCredits { credits = prepaid }
+        // The extras' own time: a synced overlay moves `queriedAt` to the
+        // peer's reading, which never included this wallet.
+        let reading = credits.lastReading(readAt: quota.providerExtras?.updatedAt ?? quota.queriedAt).map {
+            Reading(state: $0.usd > 0 ? "available" : "empty",
+                    balanceUSD: includeAmounts && $0.usd > 0 ? $0.usd : nil, readAt: $0.readAt)
+        }
+        if case .unread(let reason, _) = credits {
+            state = "unread"
+            balanceUSD = nil
+            readAt = nil
+            unreadReason = reason.code
+            httpStatus = reason.httpStatus
+            lastReading = reading
+        } else {
+            state = reading?.state ?? "empty"
+            balanceUSD = reading?.balanceUSD
+            readAt = reading?.readAt
+            unreadReason = nil
+            httpStatus = nil
+            lastReading = nil
+        }
+    }
+}
+
 public struct MCPQuotaSnapshotDTO: Codable, Equatable, Sendable {
     public let generatedAt: Date
     public let accounts: [MCPQuotaAccountDTO]
@@ -393,6 +449,7 @@ extension MCPQuotaAccountDTO {
         error: QuotaError?,
         forecastsByBucketID: [String: QuotaPaceForecast] = [:],
         capacityByBucketID: [String: QuotaCapacityEstimate] = [:],
+        includeCreditAmounts: Bool = true,
         source: MCPQuotaSourceDTO? = nil
     ) {
         self.init(
@@ -416,6 +473,7 @@ extension MCPQuotaAccountDTO {
             error: error?.agentFacingMessage,
             chatAllowance: quota.chatGPTChat.map(MCPChatAllowanceDTO.init),
             ollamaCredits: quota.ollamaCredits.map(MCPOllamaCreditUsageDTO.init),
+            prepaidCredits: MCPPrepaidCreditsDTO(quota, includeAmounts: includeCreditAmounts),
             resetCredits: quota.resetCredits.map(MCPResetCreditsDTO.init),
             usageBreakdown: quota.usageBreakdown.map(MCPUsageBreakdownDTO.init),
             source: source

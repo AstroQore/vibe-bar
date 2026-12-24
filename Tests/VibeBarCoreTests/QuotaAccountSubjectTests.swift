@@ -693,13 +693,18 @@ final class QuotaAccountSubjectTests: XCTestCase {
         let first = service(home, vault.store())
         let old = AccountQuota(accountId: account.id, tool: .claude, buckets: [
             .init(id: bucketID, title: "Five hours", shortLabel: "5h", usedPercent: 0, notStarted: true)
-        ], email: "old@example.com", resetCredits: .init(availableCount: 2))
+        ], email: "old@example.com",
+            providerExtras: ProviderExtras(tool: .claude, updatedAt: Date(), subscriptionCredits:
+                .claude(prepaid: .available(usd: 12.9), promotions: [])),
+            resetCredits: .init(availableCount: 2))
         first.storeReading(old, identity: account)
         await first.finishPersistence()
 
         let entered = expectation(description: "Waiting for quota subject vault")
         let release = DispatchSemaphore(value: 0)
-        let next = AccountQuota(accountId: account.id, tool: .claude, buckets: [], email: "new@example.com")
+        let next = AccountQuota(accountId: account.id, tool: .claude, buckets: [], email: "new@example.com",
+            providerExtras: ProviderExtras(tool: .claude, updatedAt: Date(), subscriptionCredits:
+                .claude(prepaid: .unread(.timedOut), promotions: [])))
         let restarted = service(home, vault.store(beforeRead: {
             entered.fulfill()
             _ = release.wait(timeout: .now() + 5)
@@ -708,6 +713,7 @@ final class QuotaAccountSubjectTests: XCTestCase {
         let fresh = await restarted.refresh(account)
         XCTAssertNil(fresh.resetCredits)
         XCTAssertTrue(fresh.buckets.isEmpty)
+        XCTAssertEqual(fresh.providerExtras?.subscriptionCredits, .claude(prepaid: .unread(.timedOut), promotions: []))
         release.signal()
         await restarted.finishPersistence()
     }

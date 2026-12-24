@@ -10,12 +10,13 @@ final class TimelineSQLite {
     let handle: OpaquePointer
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
-    init?(url: URL) {
+    init?(url: URL, readOnly: Bool = false) {
+        let access = readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
         var opened: OpaquePointer?
         guard sqlite3_open_v2(
             url.path,
             &opened,
-            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
+            access | SQLITE_OPEN_FULLMUTEX,
             nil
         ) == SQLITE_OK, let opened else {
             if opened != nil { sqlite3_close_v2(opened) }
@@ -43,16 +44,16 @@ final class TimelineSQLite {
         return statement
     }
 
+    func readUserVersion() -> Int32? {
+        guard let statement = prepare("PRAGMA user_version") else { return nil }
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+        return sqlite3_column_int(statement, 0)
+    }
+
     var userVersion: Int32 {
-        get {
-            guard let statement = prepare("PRAGMA user_version") else { return 0 }
-            defer { sqlite3_finalize(statement) }
-            guard sqlite3_step(statement) == SQLITE_ROW else { return 0 }
-            return sqlite3_column_int(statement, 0)
-        }
-        set {
-            exec("PRAGMA user_version = \(newValue)")
-        }
+        get { readUserVersion() ?? 0 }
+        set { exec("PRAGMA user_version = \(newValue)") }
     }
 
     func bindText(_ statement: OpaquePointer, _ index: Int32, _ value: String) {

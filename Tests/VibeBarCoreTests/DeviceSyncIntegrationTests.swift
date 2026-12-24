@@ -976,8 +976,27 @@ final class DeviceSyncIntegrationTests: XCTestCase {
             snapshot: .init(accountId: "first-local", tool: .codex, buckets: [bucket], queriedAt: now.addingTimeInterval(-20)),
             evidence: ["weekly": .init(observations: samples, cycles: cycles)])
         let firstQuota = DeviceSyncQuotaService(engine: first)
-        try await firstQuota.publish(local: [published], enabled: true, now: now)
-        try await firstQuota.publishForecast(local: [published], enabled: true, now: now)
+        let oldChat = DeviceSyncLocalQuota(
+            identity: .init(id: "web-chatgpt-chat", tool: .chatgptChat, source: .webCookie),
+            snapshot: .init(accountId: "web-chatgpt-chat", tool: .chatgptChat, buckets:
+                ["image_gen", "deep_research", "gpt6_pro_weekly", "sol_pro_daily", "pro_daily", "pro_weekly"].map {
+                    QuotaBucket(id: $0, title: $0, shortLabel: $0, usedPercent: 93)
+                }, queriedAt: now)
+        )
+        // Submit the older wire format directly. The current Mac publisher
+        // would remove this entry before serialization.
+        let epoch = Int64(now.timeIntervalSince1970)
+        let collectionKey = await first.collectionKey(SyncQuota.collection)
+        let scalar = try XCTUnwrap(collectionKey)
+        let context = await first.context
+        let device = try XCTUnwrap(context?.device)
+        let chatEntry = try XCTUnwrap(SyncQuota.entry(oldChat, scalar: scalar, device: device, now: epoch))
+        let codexEntry = try XCTUnwrap(SyncQuota.entry(published, scalar: scalar, device: device, now: epoch))
+        let record = SyncQuota.Record(publishedAt: epoch, entries: [chatEntry, codexEntry])
+        try await first.submit(collection: SyncQuota.collection, changes: [
+            .init(identifier: SyncQuota.identifier, payload: record.wire)
+        ])
+        try await firstQuota.publishForecast(local: [published, oldChat], enabled: true, now: now)
 
         // A second Mac signed in to the same account, with an older reading
         // and no history of its own, shows the first Mac's snapshot and lane.
@@ -989,6 +1008,7 @@ final class DeviceSyncIntegrationTests: XCTestCase {
             snapshot: .init(accountId: "second-local", tool: .codex, buckets: [older], queriedAt: now.addingTimeInterval(-600)))
         let selection = try await DeviceSyncQuotaService(engine: second).read(local: [reading], enabled: true, now: now)
         XCTAssertNotNil(selection.sharedSnapshots["second-local"])
+        XCTAssertTrue(selection.remoteOnly.isEmpty)
         let service = try makeQuotaService(adapters: [:], mockProvider: { false }, homeDirectory: root)
         service.applyDeviceSyncQuota(selection)
         let expected = service.paceForecast(accountId: "second-local", bucket: older, now: now)
@@ -996,6 +1016,7 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         try await phone.pull()
         let viewer = SyncViewer(engine: phone, wallSeconds: { 1_800_000_000 })
         let accounts = try await viewer.quota()
+        XCTAssertEqual(accounts.map(\.tool), [.codex])
         let account = try XCTUnwrap(accounts.first)
         let shown = try await viewer.quotaForecast(account: account, bucket: try XCTUnwrap(account.buckets.first))
         XCTAssertNotNil(shown.forecast)

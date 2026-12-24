@@ -202,13 +202,14 @@ final class MCPController: ObservableObject, MCPDataSource {
                 error: quotaService.lastErrorByAccount[identity.id],
                 forecastsByBucketID: forecasts,
                 capacityByBucketID: capacity,
+                includeCreditAmounts: !environment.settingsStore.settings.costData.privacyModeEnabled,
                 source: selected.map { .init(device: $0.source, fetchedAt: $0.fetchedAt) }
                     ?? selection.localDevice.flatMap { quota.queriedAt.timeIntervalSince1970 > 0
                         ? .init(device: $0, fetchedAt: quota.queriedAt) : nil }
             )
         }
         return accounts + selection.remoteOnly.compactMap { remote in
-            guard tools?.contains(remote.tool) ?? true else { return nil }
+            guard !RetiredQuotaProviders.contains(remote.tool), tools?.contains(remote.tool) ?? true else { return nil }
             return MCPQuotaAccountDTO(synced: remote)
         }
     }

@@ -213,7 +213,9 @@ enum CopilotResponseParser {
             shortLabel: shortLabel,
             usedPercent: percent,
             resetAt: resetAt,
-            rawWindowSeconds: nil
+            rawWindowSeconds: nil,
+            amount: snapshot.hasRemaining
+                ? QuotaAmount(remaining: snapshot.remaining, limit: snapshot.entitlement) : nil
         )
     }
 }
@@ -421,6 +423,8 @@ struct CopilotAPISnapshot: Decodable {
     let percentRemaining: Double
     let quotaId: String
     let hasPercentRemaining: Bool
+    /// `remaining` defaults to 0 when the payload leaves it out.
+    let hasRemaining: Bool
 
     var isPlaceholder: Bool {
         entitlement == 0 && remaining == 0 && percentRemaining == 0 && quotaId.isEmpty
@@ -445,6 +449,7 @@ struct CopilotAPISnapshot: Decodable {
         self.percentRemaining = percentRemaining
         self.quotaId = quotaId
         self.hasPercentRemaining = hasPercentRemaining
+        hasRemaining = true
     }
 
     init(from decoder: Decoder) throws {
@@ -453,6 +458,7 @@ struct CopilotAPISnapshot: Decodable {
         let decodedRemaining = Self.decodeNumberIfPresent(container: c, key: .remaining)
         entitlement = decodedEntitlement ?? 0
         remaining = decodedRemaining ?? 0
+        hasRemaining = decodedRemaining != nil
         let decodedPercent = Self.decodeNumberIfPresent(container: c, key: .percentRemaining)
         if let decodedPercent {
             percentRemaining = max(0, min(100, decodedPercent))

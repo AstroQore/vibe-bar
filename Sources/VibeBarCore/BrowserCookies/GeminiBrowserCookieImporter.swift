@@ -23,20 +23,23 @@ public enum GeminiBrowserCookieImporter {
     }
 
     public static let cookieDomains = ["gemini.google.com", ".google.com"]
+    static let loginCookies = BrowserLoginCookies(names: ["__Secure-1PSID"])
 
     public static func importAndStoreFromBrowsers(
         allowKeychainPrompt: Bool = false,
         importOrder: BrowserCookieImportOrder = BrowserCookieImportPreference.order,
         detection: BrowserDetection = BrowserDetection(),
         client: BrowserCookieClient = BrowserCookieClient(),
-        logger: ((String) -> Void)? = nil
+        logger: ((String) -> Void)? = nil,
+        report: BrowserCookieImportReport? = nil
     ) throws -> Result? {
         guard let result = importFromBrowsers(
             allowKeychainPrompt: allowKeychainPrompt,
             importOrder: importOrder,
             detection: detection,
             client: client,
-            logger: logger
+            logger: logger,
+            report: report
         ) else {
             return nil
         }
@@ -49,14 +52,16 @@ public enum GeminiBrowserCookieImporter {
         importOrder: BrowserCookieImportOrder = BrowserCookieImportPreference.order,
         detection: BrowserDetection = BrowserDetection(),
         client: BrowserCookieClient = BrowserCookieClient(),
-        logger: ((String) -> Void)? = nil
+        logger: ((String) -> Void)? = nil,
+        report: BrowserCookieImportReport? = nil
     ) -> Result? {
         importCandidatesFromBrowsers(
             allowKeychainPrompt: allowKeychainPrompt,
             importOrder: importOrder,
             detection: detection,
             client: client,
-            logger: logger
+            logger: logger,
+            report: report
         ).first
     }
 
@@ -71,12 +76,14 @@ public enum GeminiBrowserCookieImporter {
         importOrder: BrowserCookieImportOrder = BrowserCookieImportPreference.order,
         detection: BrowserDetection = BrowserDetection(),
         client: BrowserCookieClient = BrowserCookieClient(),
-        logger: ((String) -> Void)? = nil
+        logger: ((String) -> Void)? = nil,
+        report: BrowserCookieImportReport? = nil
     ) -> [Result] {
         let candidates = importOrder.cookieImportCandidates(
             using: detection,
             allowKeychainPrompt: allowKeychainPrompt
         )
+        report?.recordHidden(in: importOrder, detection: detection)
         guard !candidates.isEmpty else { return [] }
 
         let query = BrowserCookieQuery(domains: cookieDomains)
@@ -94,6 +101,7 @@ public enum GeminiBrowserCookieImporter {
                 )
             } catch {
                 BrowserCookieAccessGate.recordIfNeeded(error)
+                report?.recordError(error, browser: browser)
                 logger?("\(browser.displayName) Gemini cookie import failed: \(SafeLog.sanitize(error.localizedDescription))")
                 continue
             }
@@ -108,6 +116,13 @@ public enum GeminiBrowserCookieImporter {
                     cookieCount: store.records.count
                 ))
             }
+            report?.recordNoSession(
+                in: browser,
+                read: stores,
+                login: loginCookies,
+                domains: cookieDomains,
+                client: client
+            )
         }
         return results
     }
@@ -128,12 +143,13 @@ public enum GeminiBrowserCookieImporter {
         isSignedOut: (@Sendable (String) async -> Bool)? = nil,
         validate: (@Sendable (String) async -> QuotaError?)? = nil,
         candidates: (@Sendable () -> [Result])? = nil,
+        report: BrowserCookieImportReport? = nil,
         store: @Sendable (String) throws -> Void = { header in
             try GeminiWebCookieStore.writeCookieHeader(header, source: .browser)
         }
     ) async throws -> Result? {
         let found = candidates?()
-            ?? importCandidatesFromBrowsers(allowKeychainPrompt: allowKeychainPrompt)
+            ?? importCandidatesFromBrowsers(allowKeychainPrompt: allowKeychainPrompt, report: report)
         guard let first = found.first else { return nil }
         var chosen = first
         chosen.validationError = .needsLogin
