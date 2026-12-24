@@ -4,6 +4,9 @@ import VibeBarCore
 /// What the last browser import did, drawn under its Import button.
 struct BrowserCookieImportStatusText: View {
     let status: BrowserCookieImportStatus
+    /// The inputs are data and do not move with the language; this does, so
+    /// SwiftUI redraws the line when it changes.
+    private let language = LanguageStamp.current
 
     var body: some View {
         Text(status.message)

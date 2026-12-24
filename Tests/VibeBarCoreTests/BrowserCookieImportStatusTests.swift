@@ -81,11 +81,46 @@ final class BrowserCookieImportStatusTests: XCTestCase {
 
         let unverified = BrowserCookieImportStatus.importedUnverified(
             site: "gemini.google.com", sourceLabel: "Safari",
-            reason: "Rejected synthetic-token-0123456789abcdef at \(secretPath)"
+            reason: .credentialRejected("Rejected synthetic-token-0123456789abcdef at \(secretPath)")
         )
         XCTAssertEqual(unverified.tone, .attention)
         XCTAssertFalse(unverified.message.contains("0123456789abcdef"))
         XCTAssertFalse(unverified.message.contains("/Users/example"))
+    }
+
+    /// One stored value, read under both languages: what the views keep must
+    /// be the reason, so the line on screen follows a language change.
+    func testAStoredFailureReadsInTheCurrentLanguage() throws {
+        func inLanguage(_ language: AppLanguage, _ read: () -> String) -> String {
+            let restore = AppLocalization.languageOverride
+            defer { AppLocalization.languageOverride = restore }
+            AppLocalization.languageOverride = language
+            return read()
+        }
+        func check(_ read: () -> String, _ expected: () -> String, line: UInt = #line) {
+            let english = inLanguage(.english, read)
+            let chinese = inLanguage(.simplifiedChinese, read)
+            XCTAssertNotEqual(english, chinese, line: line)
+            XCTAssertEqual(english, inLanguage(.english, expected), line: line)
+            XCTAssertEqual(chinese, inLanguage(.simplifiedChinese, expected), line: line)
+        }
+
+        let misc = MiscCookieResolver.AttemptedImport(
+            session: nil, blockedByCooldown: [], failure: .storeUnreadable(.safari)
+        ).emptyOutcome
+        guard case let .browserUnreadable(failure) = misc else { return XCTFail("\(misc)") }
+        check({ failure.message }, { "Safari · \(L10n.Settings.Browsers.cookieStoreUnavailable)" })
+
+        let failed = BrowserCookieImportStatus.failed(site: "claude.ai", [.noSession, .dataUnusable(.chrome)])
+        check({ failed.message }, { "claude.ai · \(L10n.Onboarding.Cookies.signInFirst)" })
+
+        let unverified = BrowserCookieImportStatus.importedUnverified(
+            site: "gemini.google.com", sourceLabel: "Safari", reason: .needsLogin
+        )
+        check({ unverified.message }, { "gemini.google.com · Safari · \(L10n.Error.needsReLogin)" })
+
+        let rejection = try XCTUnwrap(MiscManualCookieRules.rejection(for: .ollama, header: "theme=dark"))
+        check({ rejection.message }, { L10n.Settings.Misc.ollamaCookieMissing })
     }
 
     func testABrowserHiddenByMacOSIsReportedWithoutAnError() {

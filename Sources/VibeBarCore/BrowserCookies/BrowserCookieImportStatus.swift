@@ -269,7 +269,7 @@ public enum BrowserCookieImportStatus: Equatable, Sendable {
     case importing
     case imported(site: String, sourceLabel: String)
     /// Stored, but the provider's live check of the session failed.
-    case importedUnverified(site: String, sourceLabel: String, reason: String)
+    case importedUnverified(site: String, sourceLabel: String, reason: QuotaError)
     case failed(site: String, [BrowserCookieImportFailure])
 
     public var tone: Tone {
@@ -286,7 +286,7 @@ public enum BrowserCookieImportStatus: Equatable, Sendable {
         case let .imported(site, source):
             "\(site) · \(Self.safe(source)) · \(L10n.Onboarding.Cookies.saved)"
         case let .importedUnverified(site, source, reason):
-            "\(site) · \(Self.safe(source)) · \(Self.safe(reason))"
+            "\(site) · \(Self.safe(source)) · \(Self.safe(reason.userFacingMessage))"
         case let .failed(site, failures):
             (failures.first ?? .noSession).message(site: site)
         }

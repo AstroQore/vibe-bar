@@ -170,6 +170,9 @@ struct MiscProviderLandingView: View {
 private struct OutcomeRow: View {
     let title: String
     let outcome: MiscCookieResolver.BatchImportOutcome.Result
+    /// The inputs are data and do not move with the language; this does, so
+    /// SwiftUI redraws the line when it changes.
+    private let language = LanguageStamp.current
 
     var body: some View {
         HStack(spacing: 6) {

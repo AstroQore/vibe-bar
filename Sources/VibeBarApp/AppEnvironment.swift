@@ -1397,7 +1397,7 @@ final class AppEnvironment: ObservableObject {
                     self.geminiBrowserCookieImportStatus = .importedUnverified(
                         site: "gemini.google.com",
                         sourceLabel: result.sourceLabel,
-                        reason: error.userFacingMessage
+                        reason: error
                     )
                 } else {
                     self.geminiBrowserCookieImportStatus = .imported(site: "gemini.google.com", sourceLabel: result.sourceLabel)
