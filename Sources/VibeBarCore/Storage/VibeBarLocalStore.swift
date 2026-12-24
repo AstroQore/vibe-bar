@@ -18,28 +18,84 @@ public enum VibeBarLocalStore {
             .appendingPathComponent(directoryName, isDirectory: true)
     }
 
+    private static let isTestProcess = NSClassFromString("XCTestCase") != nil
+
+    private static let systemStoreRoot = baseDirectory(homeDirectory: RealHomeDirectory.systemPath)
+
+    /// Tests must use a fixture home for quota paths and for file I/O through this store.
+    static func allowsStoreAccess(_ url: URL) -> Bool {
+        guard isTestProcess else { return true }
+        return !isStorePath(url, under: systemStoreRoot)
+    }
+
+    /// Check both spellings of the store root, including a symlink at the root itself.
+    static func isStorePath(_ url: URL, under storeRoot: URL) -> Bool {
+        let normalized = url.standardizedFileURL
+        let root = storeRoot.standardizedFileURL
+        let path = normalized.path
+        if path == root.path || path.hasPrefix(root.path + "/") { return true }
+
+        let canonicalRoot = root.resolvingSymlinksInPath().path
+        // Foundation may leave a symlink unresolved when the requested leaf
+        // does not exist or its metadata is inaccessible. Check its ancestors too.
+        var ancestor = normalized
+        while ancestor.pathComponents.count > 1 {
+            let canonical = ancestor.resolvingSymlinksInPath().path
+            if canonical == canonicalRoot || canonical.hasPrefix(canonicalRoot + "/") {
+                return true
+            }
+            ancestor = ancestor.deletingLastPathComponent()
+        }
+        return false
+    }
+
+    private static func requireStoreAccess(_ url: URL) {
+        precondition(allowsStoreAccess(url), "Tests must inject a temporary Vibe Bar home")
+    }
+
+    struct QuotaPaths: Sendable {
+        let base: URL
+
+        init(base: URL) {
+            requireStoreAccess(base)
+            self.base = base
+        }
+
+        var quotaDirectory: URL { base.appendingPathComponent("quotas", isDirectory: true) }
+        var subscriptionHistoryURL: URL { base.appendingPathComponent("subscription_history.json") }
+        var fillTimelineURL: URL { base.appendingPathComponent("fill_timeline.json") }
+        var fillTimelineDatabaseURL: URL { base.appendingPathComponent("fill_timeline.sqlite3") }
+        var forecastTimelineURL: URL { base.appendingPathComponent("forecast_timeline.json") }
+        var forecastTimelineDatabaseURL: URL { base.appendingPathComponent("forecast_timeline.sqlite3") }
+        var quotaFieldRegistryURL: URL { base.appendingPathComponent("quota_field_registry.json") }
+    }
+
     public static var settingsURL: URL {
         baseDirectory.appendingPathComponent("settings.json")
+    }
+
+    @TaskLocal static var legacyCookieTestHome: String?
+
+    private static var legacyCookieDirectory: URL {
+        baseDirectory(homeDirectory: legacyCookieTestHome ?? RealHomeDirectory.path)
+            .appendingPathComponent("cookies", isDirectory: true)
     }
 
     // Legacy plaintext cookie paths from short-lived builds. Current code
     // migrates these into Keychain and deletes them; do not write new cookies
     // here.
     public static var claudeCookieURL: URL {
-        baseDirectory
-            .appendingPathComponent("cookies", isDirectory: true)
+        legacyCookieDirectory
             .appendingPathComponent("claude-web.txt")
     }
 
     public static var claudeWebViewCookieURL: URL {
-        baseDirectory
-            .appendingPathComponent("cookies", isDirectory: true)
+        legacyCookieDirectory
             .appendingPathComponent("claude-webview.txt")
     }
 
     public static var claudeBrowserCookieURL: URL {
-        baseDirectory
-            .appendingPathComponent("cookies", isDirectory: true)
+        legacyCookieDirectory
             .appendingPathComponent("claude-browser.txt")
     }
 
@@ -54,25 +110,22 @@ public enum VibeBarLocalStore {
     }
 
     public static var openAIWebViewCookieURL: URL {
-        baseDirectory
-            .appendingPathComponent("cookies", isDirectory: true)
+        legacyCookieDirectory
             .appendingPathComponent("openai-webview.txt")
     }
 
     public static var openAIBrowserCookieURL: URL {
-        baseDirectory
-            .appendingPathComponent("cookies", isDirectory: true)
+        legacyCookieDirectory
             .appendingPathComponent("openai-browser.txt")
     }
 
     public static var claudeOrganizationIDURL: URL {
-        baseDirectory
-            .appendingPathComponent("cookies", isDirectory: true)
+        legacyCookieDirectory
             .appendingPathComponent("claude-organization-id.txt")
     }
 
     public static var quotaDirectory: URL {
-        baseDirectory.appendingPathComponent("quotas", isDirectory: true)
+        QuotaPaths(base: baseDirectory).quotaDirectory
     }
 
     public static var costSnapshotDirectory: URL {
@@ -84,18 +137,18 @@ public enum VibeBarLocalStore {
     }
 
     public static var subscriptionHistoryURL: URL {
-        baseDirectory.appendingPathComponent("subscription_history.json")
+        QuotaPaths(base: baseDirectory).subscriptionHistoryURL
     }
 
     /// Legacy whole-file JSON fill timeline. Imported once into
     /// `fillTimelineDatabaseURL` and removed; kept only so the migration can
     /// find it.
     public static var fillTimelineURL: URL {
-        baseDirectory.appendingPathComponent("fill_timeline.json")
+        QuotaPaths(base: baseDirectory).fillTimelineURL
     }
 
     public static var fillTimelineDatabaseURL: URL {
-        baseDirectory.appendingPathComponent("fill_timeline.sqlite3")
+        QuotaPaths(base: baseDirectory).fillTimelineDatabaseURL
     }
 
     /// Companion to `fillTimelineDatabaseURL`: what the pace forecast
@@ -103,11 +156,11 @@ public enum VibeBarLocalStore {
     /// projection that was actually shown instead of recomputing it with
     /// hindsight. The `.json` variant is the legacy file, imported once.
     public static var forecastTimelineURL: URL {
-        baseDirectory.appendingPathComponent("forecast_timeline.json")
+        QuotaPaths(base: baseDirectory).forecastTimelineURL
     }
 
     public static var forecastTimelineDatabaseURL: URL {
-        baseDirectory.appendingPathComponent("forecast_timeline.sqlite3")
+        QuotaPaths(base: baseDirectory).forecastTimelineDatabaseURL
     }
 
     /// Per-page card layout chosen in the layout editor: column ratio, the two
@@ -165,7 +218,7 @@ public enum VibeBarLocalStore {
     /// geometry: discovery happens on quota refreshes, and rewriting the
     /// settings blob from that path would fan out to every subscriber.
     public static var quotaFieldRegistryURL: URL {
-        baseDirectory.appendingPathComponent("quota_field_registry.json")
+        QuotaPaths(base: baseDirectory).quotaFieldRegistryURL
     }
 
     /// Non-secret workspace, Relay, and registered Probe metadata. Relay
@@ -245,7 +298,8 @@ public enum VibeBarLocalStore {
     }
 
     public static func readData(from url: URL) throws -> Data {
-        try Data(contentsOf: url)
+        requireStoreAccess(url)
+        return try Data(contentsOf: url)
     }
 
     public static func writeData(_ data: Data, to url: URL) throws {
@@ -256,6 +310,7 @@ public enum VibeBarLocalStore {
     /// parameter: same atomic write and 0600 mode, but it creates
     /// `<home>/.vibebar` instead of the real-home one.
     public static func writeData(_ data: Data, to url: URL, base: URL) throws {
+        requireStoreAccess(url)
         try ensureDirectory(base)
         let parent = url.deletingLastPathComponent()
         if parent.path != base.path {
@@ -316,6 +371,7 @@ public enum VibeBarLocalStore {
     }
 
     public static func deleteFile(at url: URL) throws {
+        requireStoreAccess(url)
         let fm = FileManager.default
         guard fm.fileExists(atPath: url.path) else { return }
         try fm.removeItem(at: url)
@@ -326,6 +382,7 @@ public enum VibeBarLocalStore {
     }
 
     public static func ensureDirectory(_ url: URL) throws {
+        requireStoreAccess(url)
         let fm = FileManager.default
         var isDirectory: ObjCBool = false
         if fm.fileExists(atPath: url.path, isDirectory: &isDirectory) {

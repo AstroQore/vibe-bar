@@ -15,7 +15,8 @@ final class PrivacyPersistenceTests: XCTestCase {
     }
 
     func testClaudeStoredHeadersUseKeychainBackedSources() throws {
-        try SecureCookieHeaderStore.withInMemoryStoreForTesting {
+        let home = try makeTemporaryVibeBarHome()
+        try SecureCookieHeaderStore.withInMemoryStoreForTesting(homeDirectory: home.path) {
             try ClaudeWebCookieStore.writeCookieHeader(
                 "sessionKey=sk-ant-webview",
                 source: .webView

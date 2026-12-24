@@ -18,7 +18,8 @@ final class OpenAIWebCookieStoreTests: XCTestCase {
     }
 
     func testStoredHeadersUseBrowserBeforeWebView() throws {
-        try SecureCookieHeaderStore.withInMemoryStoreForTesting {
+        let home = try makeTemporaryVibeBarHome()
+        try SecureCookieHeaderStore.withInMemoryStoreForTesting(homeDirectory: home.path) {
             try OpenAIWebCookieStore.writeCookieHeader(
                 "__Secure-next-auth.session-token=webview",
                 source: .webView

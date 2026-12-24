@@ -925,6 +925,7 @@ final class DeviceSyncIntegrationTests: XCTestCase {
         await other.stop()
     }
 
+    @MainActor
     func testViewerForecastMatchesAMacReadingTheSameAccountThroughLoopbackRelay() async throws {
         let root = try temporaryRoot()
         let relay = try LocalDeviceSyncRelay(root: root)
@@ -988,11 +989,9 @@ final class DeviceSyncIntegrationTests: XCTestCase {
             snapshot: .init(accountId: "second-local", tool: .codex, buckets: [older], queriedAt: now.addingTimeInterval(-600)))
         let selection = try await DeviceSyncQuotaService(engine: second).read(local: [reading], enabled: true, now: now)
         XCTAssertNotNil(selection.sharedSnapshots["second-local"])
-        let expected = try await MainActor.run { () -> QuotaPaceForecast? in
-            let service = QuotaService(adapters: [:], mockProvider: { false })
-            service.applyDeviceSyncQuota(selection)
-            return service.paceForecast(accountId: "second-local", bucket: older, now: now)
-        }
+        let service = try makeQuotaService(adapters: [:], mockProvider: { false }, homeDirectory: root)
+        service.applyDeviceSyncQuota(selection)
+        let expected = service.paceForecast(accountId: "second-local", bucket: older, now: now)
 
         try await phone.pull()
         let viewer = SyncViewer(engine: phone, wallSeconds: { 1_800_000_000 })

@@ -103,7 +103,7 @@ final class XSubscriptionPolicyTests: XCTestCase {
                                                 account: grok, plan: nil, email: nil, credits: credits, now: reset)
         XCTAssertNil(silent.xSubscription, "No flag supplied anywhere: unknown, not false")
 
-        let service = QuotaService(
+        let service = try makeQuotaService(
             adapters: [.grok: GrokQuotaSequence(quotas: [grokQuota(flag: true, shares: shares), silent])],
             mockProvider: { false }
         )
@@ -115,12 +115,12 @@ final class XSubscriptionPolicyTests: XCTestCase {
     }
 
     @MainActor
-    func testInferredUnifiedStateOfAPreFlagCacheIsCarriedForward() async {
+    func testInferredUnifiedStateOfAPreFlagCacheIsCarriedForward() async throws {
         let grok = account("oauth-grok", .grok)
         // A cache written before the flag: no `xSubscription`, but shares.
         let legacyCache = grokQuota(flag: nil, shares: shares)
         let silent = grokQuota(flag: nil, shares: nil, percent: 60)
-        let service = QuotaService(
+        let service = try makeQuotaService(
             adapters: [.grok: GrokQuotaSequence(quotas: [legacyCache, silent])],
             mockProvider: { false }
         )
@@ -129,7 +129,7 @@ final class XSubscriptionPolicyTests: XCTestCase {
         XCTAssertEqual(service.cachedQuota(for: grok.id)?.xSubscription, true,
                        "The inferred unified state survives a refresh with no signal and no shares")
 
-        let unknown = QuotaService(
+        let unknown = try makeQuotaService(
             adapters: [.grok: GrokQuotaSequence(quotas: [grokQuota(flag: nil), silent])],
             mockProvider: { false }
         )
