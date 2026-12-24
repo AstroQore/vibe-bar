@@ -32,18 +32,17 @@ public enum StateFileRead<Value> {
     }
 }
 
-/// Last-good protection for a small JSON state file under `~/.vibebar/` that
-/// cannot be rebuilt — history, learned values, anything whose loss means the
-/// user starts over. Caches that a refresh rebuilds do not use this: every
-/// write here costs a hard link and every corrupt read a copy, which is
-/// overhead a cache has no reason to pay.
+/// Last-good protection for small JSON state files under `~/.vibebar/`
+/// such as history and learned values. Rebuildable quota caches use only the
+/// quarantine helper to preserve undecodable bytes before replacement.
 ///
 /// - Before each write, a file that is there now and *valid* becomes
 ///   `<file>.bak` (a hard link, so no bytes are copied; the atomic write that
 ///   follows replaces the primary's inode and leaves the old one to the link).
 /// - A file that is there and *not* valid is copied aside as
 ///   `<file>.bad-<UTC time>` before anything replaces it, and only the newest
-///   `retainedQuarantineCount` such copies are kept.
+///   `retainedQuarantineCount` such copies are kept. A failed copy or a
+///   primary that cannot be read within the size cap blocks replacement.
 /// - A read of an invalid file returns the `.bak`'s value instead, and when
 ///   that is unusable too, `.unreadable` — never an empty default.
 /// - A file that is not there reads as `.missing` without looking at the
@@ -57,10 +56,15 @@ public enum StateFileRead<Value> {
 public struct LastGoodStateFile: Sendable {
     public static let retainedQuarantineCount = 3
 
+    enum WriteError: Error {
+        case unreadablePrimary
+    }
+
     public let url: URL
     /// Larger than this is treated as corrupt without being read.
     public let maxBytes: Int
     private var verified: Fingerprint?
+    private(set) var primaryCouldNotBeRead = false
 
     public init(url: URL, maxBytes: Int) {
         self.url = url
@@ -78,25 +82,27 @@ public struct LastGoodStateFile: Sendable {
     /// Read and decode the file, falling back to its last good generation.
     ///
     /// `decode` defines "valid": anything it throws on is corrupt. An
-    /// unusable primary is copied aside as `.bad-<time>` (once per distinct
-    /// content) but left in place, so it stays unknown until a write that has
-    /// something better to put there replaces it.
+    /// primary that can be read but fails decoding is copied aside as
+    /// `.bad-<time>` unless the latest copy already holds the same bytes.
+    /// The primary stays in place until a write can safely replace it.
     public mutating func read<Value>(
         now: Date = Date(),
         _ decode: (Data) throws -> Value
     ) -> StateFileRead<Value> {
         let fm = FileManager.default
+        primaryCouldNotBeRead = false
         guard fm.fileExists(atPath: url.path) else {
             verified = nil
             return .missing
         }
-        if let data = Self.boundedRead(url, maxBytes: maxBytes),
-           let value = try? decode(data) {
+        let data = Self.boundedRead(url, maxBytes: maxBytes)
+        if let data, let value = try? decode(data) {
             verified = Fingerprint(url)
             return .loaded(value)
         }
         verified = nil
-        quarantine(now: now)
+        primaryCouldNotBeRead = data == nil
+        if !primaryCouldNotBeRead { quarantine(now: now) }
         if let data = Self.boundedRead(backupURL, maxBytes: maxBytes),
            let value = try? decode(data) {
             SafeLog.warn("\(url.lastPathComponent) is unreadable; using its last good backup")
@@ -113,20 +119,26 @@ public struct LastGoodStateFile: Sendable {
     /// a `.bad-<time>` copy when it is not.
     ///
     /// `isValid` is consulted only when the file on disk is not the one this
-    /// value last read or wrote.
+    /// value last read or wrote. Throwing from it stops the replacement.
     public mutating func write(
         _ data: Data,
         now: Date = Date(),
-        isValid: (Data) -> Bool
+        isValid: (Data) throws -> Bool
     ) throws {
         let fm = FileManager.default
         if fm.fileExists(atPath: url.path) {
             let current = Fingerprint(url)
-            let known = current != nil && current == verified
-            if known || (Self.boundedRead(url, maxBytes: maxBytes).map(isValid) ?? false) {
+            if let current, current == verified, current.size <= UInt64(clamping: maxBytes) {
                 keepAsBackup()
             } else {
-                quarantine(now: now)
+                guard let previous = Self.boundedRead(url, maxBytes: maxBytes) else {
+                    throw WriteError.unreadablePrimary
+                }
+                if try isValid(previous) {
+                    keepAsBackup()
+                } else {
+                    try copyToQuarantine(now: now)
+                }
             }
         }
         try data.write(to: url, options: .atomic)
@@ -174,31 +186,51 @@ public struct LastGoodStateFile: Sendable {
     /// Internal so a file with its own write rules (`settings.json`) can keep
     /// a copy of damage without adopting the rest of this type.
     func quarantine(now: Date) {
-        let fm = FileManager.default
-        let directory = url.deletingLastPathComponent()
-        let existing = quarantinedNames()
-        if let newest = existing.last,
-           Self.sameContents(url, directory.appendingPathComponent(newest), maxBytes: maxBytes) {
-            return
-        }
-        let stamp = Self.quarantineStamp(now)
-        var name = quarantinePrefix + stamp
-        var suffix = 2
-        while fm.fileExists(atPath: directory.appendingPathComponent(name).path) {
-            name = quarantinePrefix + stamp + "-\(suffix)"
-            suffix += 1
-        }
-        let target = directory.appendingPathComponent(name)
         do {
-            try fm.copyItem(at: url, to: target)
-            try? fm.setAttributes([.posixPermissions: NSNumber(value: Int16(0o600))], ofItemAtPath: target.path)
+            try copyToQuarantine(now: now)
         } catch {
             SafeLog.warn("Could not keep a copy of unreadable \(url.lastPathComponent): \(SafeLog.sanitize(error.localizedDescription))")
+        }
+    }
+
+    /// Preserve the source bytes before replacing or removing the file.
+    /// The optional source shares the primary's quarantine names and limit.
+    func copyToQuarantine(from source: URL? = nil, now: Date) throws {
+        let fm = FileManager.default
+        let source = source ?? url
+        let directory = url.deletingLastPathComponent()
+        let previous = quarantinedNames()
+        if let newest = previous.last,
+           fm.contentsEqual(atPath: source.path, andPath: directory.appendingPathComponent(newest).path) {
             return
         }
-        let all = quarantinedNames()
-        for stale in all.dropLast(Self.retainedQuarantineCount) {
-            try? fm.removeItem(at: directory.appendingPathComponent(stale))
+        let target = quarantineDestination(now: now, previous: previous)
+        try fm.copyItem(at: source, to: target)
+        try? fm.setAttributes([.posixPermissions: NSNumber(value: Int16(0o600))], ofItemAtPath: target.path)
+        trimQuarantine(previous: previous)
+    }
+
+    func quarantineDestination(now: Date, previous: [String]) -> URL {
+        let stem = quarantinePrefix + Self.quarantineStamp(now)
+        let numberedPrefix = stem + "-"
+        let previousSuffix = previous
+            .filter { $0.hasPrefix(numberedPrefix) }
+            .compactMap { Int($0.dropFirst(numberedPrefix.count)) }
+            .max()
+        var suffix = (previousSuffix ?? 0) + 1
+        let directory = url.deletingLastPathComponent()
+        var target = directory.appendingPathComponent(suffix == 1 ? stem : numberedPrefix + String(suffix))
+        while FileManager.default.fileExists(atPath: target.path) {
+            suffix += 1
+            target = directory.appendingPathComponent(numberedPrefix + String(suffix))
+        }
+        return target
+    }
+
+    func trimQuarantine(previous: [String]) {
+        let directory = url.deletingLastPathComponent()
+        for stale in previous.dropLast(Self.retainedQuarantineCount - 1) {
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent(stale))
         }
     }
 
@@ -207,7 +239,9 @@ public struct LastGoodStateFile: Sendable {
     func quarantinedNames() -> [String] {
         let directory = url.deletingLastPathComponent()
         let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
-        return names.filter { $0.hasPrefix(quarantinePrefix) }.sorted()
+        return names.filter { $0.hasPrefix(quarantinePrefix) }.sorted {
+            $0.compare($1, options: .numeric) == .orderedAscending
+        }
     }
 
     static func quarantineStamp(_ date: Date) -> String {
@@ -221,19 +255,8 @@ public struct LastGoodStateFile: Sendable {
         guard let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber,
               size.intValue <= maxBytes
         else { return nil }
-        return try? Data(contentsOf: url)
-    }
-
-    private static func sameContents(_ left: URL, _ right: URL, maxBytes: Int) -> Bool {
-        let fm = FileManager.default
-        guard let leftSize = (try? fm.attributesOfItem(atPath: left.path))?[.size] as? NSNumber,
-              let rightSize = (try? fm.attributesOfItem(atPath: right.path))?[.size] as? NSNumber,
-              leftSize == rightSize
-        else { return false }
-        // Past the cap the bytes are not worth reading twice; equal length is
-        // as close as this gets, and the cost of being wrong is one fewer copy.
-        guard leftSize.intValue <= maxBytes else { return true }
-        return (try? Data(contentsOf: left)) == (try? Data(contentsOf: right))
+        guard let data = try? Data(contentsOf: url), data.count <= maxBytes else { return nil }
+        return data
     }
 
     /// Identity of one generation of the file. An atomic write always
@@ -242,16 +265,19 @@ public struct LastGoodStateFile: Sendable {
         let inode: UInt64
         let size: UInt64
         let modified: Date
+        let permissions: UInt16
 
         init?(_ url: URL) {
             guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
                   let inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value,
                   let size = (attributes[.size] as? NSNumber)?.uint64Value,
+                  let permissions = (attributes[.posixPermissions] as? NSNumber)?.uint16Value,
                   let modified = attributes[.modificationDate] as? Date
             else { return nil }
             self.inode = inode
             self.size = size
             self.modified = modified
+            self.permissions = permissions
         }
     }
 }
