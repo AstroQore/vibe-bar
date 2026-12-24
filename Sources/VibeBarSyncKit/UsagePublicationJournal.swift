@@ -486,11 +486,24 @@ extension SyncStore {
         try journalWrite(db, category: "run", id: stop.plan.runID, value: updated)
     }
 
-    static func invalidateDisplacedPublication(_ key: UsagePublicationKey, in db: SyncDatabase) throws {
+    #if DEBUG
+    func usagePublicationSendHeader(_ link: PublicationEnvelope) throws -> UsagePublicationPlan.Header {
+        let db = try db()
+        guard let run = try Self.journalRead(db, category: "run", id: link.key.runID, as: UsagePublicationRun.self),
+              run.plan == link.key, run.invalidationReason == nil, run.storageStop == nil,
+              run.phase == (link.operation == .manifest ? .manifestPending : .writingRecords),
+              try Self.isCurrentPublicationClaim(db, run: run) else {
+            throw UsageSettlementError.retryInvalidated
+        }
+        return try Self.journalHeader(db, key: link.key)
+    }
+    #endif
+
+    static func invalidatePublication(_ key: UsagePublicationKey, reason: String, in db: SyncDatabase) throws {
         guard var run = try journalRead(db, category: "run", id: key.runID, as: UsagePublicationRun.self),
               run.plan == key else { throw UsagePublicationRecovery.damagedJournal }
         if run.phase == .retired { return }
-        run.invalidationReason = "displaced"
+        run.invalidationReason = run.invalidationReason ?? reason
         try journalWrite(db, category: "run", id: key.runID, value: run)
     }
 

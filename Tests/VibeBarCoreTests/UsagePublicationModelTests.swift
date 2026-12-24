@@ -190,6 +190,9 @@ extension UsagePublicationModelTests {
             } else { transport = .clear }
             let eligibility: UsagePublicationEligibility
             if !state.observed.authority { eligibility = .authorityLost }
+            else if let plan = state.plan, plan.target.controls != state.relevant && plan.phase != .retired {
+                eligibility = .invalidated
+            }
             else if !state.mirrorReady { eligibility = .waitingEvidence }
             else { eligibility = .eligible }
             return UsagePublicationAction.select(phase: phase, transport: transport, eligibility: eligibility,
@@ -202,9 +205,15 @@ extension UsagePublicationModelTests {
         apply([.crash, .restart, .restoreLocalWrites, .ack, .crash, .restart])
         XCTAssertEqual(action(), .advanceConfirmed)
         apply([.advance, .prepareBatch, .persistSigned, .markAttempted, .relayAccept, .ack, .advance,
-               .prepareManifest, .persistSigned, .markAttempted, .relayAccept, .ack, .crash, .restart])
+               .prepareManifest, .persistSigned, .markAttempted, .timeoutAfterAcceptance, .crash, .restart, .pull])
+        XCTAssertEqual(action(), .settleAndMayRetry)
+        apply([.readerAdopt, .crash, .restart])
+        XCTAssertEqual(state.readerAccepted, state.plan?.target)
+        XCTAssertNil(state.accepted)
+        XCTAssertEqual(action(), .settleAndMayRetry)
+        apply([.ack])
         XCTAssertEqual(action(), .advanceConfirmed)
-        apply([.advance, .pull, .failAcceptance, .retryVerification])
+        apply([.advance, .crash, .restart, .failAcceptance, .retryVerification])
         XCTAssertNil(state.accepted)
         XCTAssertEqual(action(), .verifyAdoption)
         apply([.restoreLocalWrites, .retryVerification])
@@ -218,5 +227,20 @@ extension UsagePublicationModelTests {
         apply([.plan])
         XCTAssertEqual(state.plan?.target.batchTwo, 0)
         XCTAssertEqual(Model.recover(state), .adopted)
+
+        state = Model.State()
+        apply([.plan, .advance, .prepareBatch, .persistSigned, .withdraw, .markAttempted])
+        XCTAssertEqual(state.pending?.attempted, false)
+        XCTAssertEqual(action(), .retireAndSettle)
+
+        state = Model.State()
+        apply([.plan, .advance, .prepareBatch, .persistSigned, .markAttempted, .timeoutBeforeAcceptance, .withdraw])
+        XCTAssertEqual(action(), .retireAndSettle)
+        apply([.invalidate, .crash, .restart, .retire, .changeAuthority, .beginNewTerm, .pull])
+        XCTAssertEqual(action(), .settlePassively)
+        XCTAssertFalse(state.observed.secondTerm)
+        apply([.lateAcceptance, .ack, .retire, .beginNewTerm, .pull, .rebuildOwnerMirror])
+        XCTAssertTrue(state.observed.secondTerm)
+        XCTAssertEqual(action(), .createPlan)
     }
 }

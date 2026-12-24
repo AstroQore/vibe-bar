@@ -1178,6 +1178,7 @@ public actor SyncStore {
                   try usagePublicationStorageStop(for: key) == nil else {
                 throw UsagePublicationJournalError.invalidTransition
             }
+            try requireUsagePublicationSendEvidence(progress.header)
             let expectedIndex = link.operation == .manifest ? progress.header.batches.count : progress.receivedRecords
             guard progress.run.phase == (link.operation == .manifest ? .manifestPending : .writingRecords),
                   link.projection.batchIndex == expectedIndex,
@@ -1186,6 +1187,45 @@ public actor SyncStore {
             }
             try db.run("INSERT INTO outbox VALUES (?,?,?)",
                        [.text(pending.collection), .bytes(pending.body), .bytes(pending.plaintext)])
+        }
+    }
+
+    func requireUsagePublicationSendEvidence(_ header: UsagePublicationPlan.Header) throws {
+        try syncRequire(acceptedUsageSummary(workspace: header.key.workspace)?.manifest.digest ==
+            header.evidence.referenceManifestDigest && closedUsageGrants(workspace: header.key.workspace)
+                .isDisjoint(with: header.evidence.consentGenerations.values), "usage_projector_evidence_changed")
+    }
+
+    /// Repair a writer that fell behind while its outbox envelope was
+    /// displaced. Restore the full encrypted collection, including controls.
+    func restoreUsagePublicationWriter(for key: UsagePublicationKey, mark: UsageSummaryReadMark) throws {
+        let scope = SyncScope(workspace: key.workspace, collection: SyncCollection.usageSummary, owner: key.device)
+        let db = try db()
+        try db.transaction {
+            let writer = try head(scope, phase: .writer)
+            let verified = try head(scope, phase: .staged)
+            let visible = try head(scope, phase: .visible)
+            if writer?.checkpoint == verified?.checkpoint { return }
+            let keys = Self.scope(scope)
+            guard try usageSummaryReadMark() == mark, let verified, verified.checkpoint == visible?.checkpoint,
+                  verified.complete, verified.number > (writer?.number ?? 0),
+                  mark.summaryStates[key.device] == "current",
+                  try db.all("SELECT dirty FROM streams WHERE collection=? AND owner=?", keys).first?.first?.int == 0,
+                  try pending(scope.collection).isEmpty else {
+                throw SyncProtocolError("usage_publication_writer_unverified")
+            }
+            let prefix: [Value] = [.int(Phase.writer.rawValue)] + keys
+            try db.run("DELETE FROM records WHERE phase=? AND collection=? AND owner=?", prefix)
+            try db.run("DELETE FROM buckets WHERE phase=? AND collection=? AND owner=?", prefix)
+            try db.run("""
+                INSERT INTO records
+                SELECT ?,collection,owner,bucket,key,head,generation,digest_entry,body,NULL,0 FROM records
+                WHERE phase=? AND collection=? AND owner=?
+                """, [.int(Phase.writer.rawValue), .int(Phase.visible.rawValue)] + keys)
+            let buckets = try db.all("SELECT DISTINCT bucket FROM records WHERE phase=? AND collection=? AND owner=?", prefix)
+            let digest = try Self.digest(db, phase: .writer, scope: scope, dirty: Set(buckets.compactMap { $0[0].int.map(Int.init) }))
+            try digest.verify(verified)
+            try db.run("INSERT OR REPLACE INTO writers VALUES (?,?)", [.text(scope.collection), .bytes(verified.wire.encoded())])
         }
     }
 
@@ -1274,12 +1314,41 @@ public actor SyncStore {
                 }
             case let .displaced(head):
                 if let plan = try PublicationEnvelope(SyncJSON.parse(pending.plaintext), scope: head.scope) {
-                    try Self.invalidateDisplacedPublication(plan.key, in: db)
+                    try Self.invalidatePublication(plan.key, reason: "displaced", in: db)
                 }
             }
             try Self.clear(db, pending: pending)
         }
     }
+
+    #if DEBUG
+    func invalidateUsagePublicationRetry(_ pending: Pending, link: PublicationEnvelope) throws {
+        let db = try db()
+        try db.transaction {
+            guard let stored = try self.pending(pending.collection).first, stored.body == pending.body else { return }
+            let work = try SyncJSON.parse(stored.plaintext)
+            try Self.invalidatePublication(link.key, reason: "retry_invalidated", in: db)
+            if work["transport_attempted"] == .bool(true) {
+                try updatePending(stored, plaintext: work.setting("retry_invalidated", .bool(true)).encoded())
+            } else {
+                try Self.clear(db, pending: stored)
+            }
+        }
+    }
+
+    func discardUnattemptedRetiredPublication(_ envelope: Pending, scope: SyncScope) throws -> Bool {
+        let db = try db()
+        return try db.transaction {
+            guard let stored = try pending(envelope.collection).first, stored.body == envelope.body else { return true }
+            let work = try SyncJSON.parse(stored.plaintext)
+            guard work["transport_attempted"] != .bool(true),
+                  let link = try PublicationEnvelope(work, scope: scope),
+                  try publicationOwner(link.key, current: nil) == .retiredPlan else { return false }
+            try Self.clear(db, pending: stored)
+            return true
+        }
+    }
+    #endif
 
     private static func contains(_ db: SyncDatabase, pending: Pending) throws -> Bool {
         try !db.all("SELECT 1 FROM outbox WHERE collection=? AND body=?",

@@ -330,14 +330,20 @@ extension SyncViewer {
         package let inputOwners: [String: SyncUsageSummary.InputOwner]
         package let usageOwners: [String]
 
-        /// D2 passes the frozen manifest after re-reading live input evidence.
-        /// The reader owns the A8 decision and its protocol-specific inputs.
-        func acceptUsagePublicationInputs(_ manifest: SyncUsageSummary.Manifest, owner: String,
-                                          previous: SyncUsageSummary.Manifest?) -> SyncUsageSummary.Acceptance {
-            SyncUsageSummary.manifestInputAcceptance(manifest, owner: owner, authority: authority,
-                previousInputs: previous?.inputs ?? [], omittable: omittable, revokedInputsPending: false,
-                usageOwners: inputOwners)
+        /// The planner and replay checker use the same validated decision set.
+        package func usagePublicationHandoffDigest(previous: SyncUsageSummary.PublishedResult?) throws -> String {
+            var input = UsageSummaryInput(now: 0, pricing: .init(revision: "", digest: ""), handoffs: handoffs,
+                validClaims: authority.validClaims,
+                reference: .init(states: try previous?.states.map(SyncUsageSummary.state) ?? []),
+                unavailableSummaryOwners: unavailableSummaryOwners)
+            input.bindingReceipts = bindingReceipts
+            return try Self.handoffDigest(SyncUsageSummary.validHandoffs(input).keys.sorted())
         }
+
+        static func handoffDigest(_ decisions: [String]) throws -> String {
+            try SyncCrypto.b64(SyncCrypto.sha(SyncJSON.array(decisions.map(SyncJSON.string)).encoded()))
+        }
+
     }
 
     package func usageSummaryControls(pin: SyncRosterPin, mark: SyncStore.UsageSummaryReadMark,

@@ -23,12 +23,35 @@ extension SyncStore {
                      [.bytes(plaintext), .text(pending.collection), .bytes(pending.body)])
     }
 
-    package func markUsageTransportAttempt(_ envelope: Pending) throws -> Bool {
-        guard let stored = try pending(envelope.collection).first, stored.body == envelope.body else { return false }
-        let work = try SyncJSON.parse(stored.plaintext)
-        if work["transport_attempted"] == .bool(true) { return true }
-        try updatePending(stored, plaintext: work.setting("transport_attempted", .bool(true)).encoded())
-        return false
+    package func markUsageTransportAttempt(_ envelope: Pending, publicationMark: UsageSummaryReadMark? = nil) throws -> Bool {
+        let db = try db()
+        return try db.transaction {
+            guard let stored = try pending(envelope.collection).first, stored.body == envelope.body else {
+                #if DEBUG
+                if try SyncJSON.parse(envelope.plaintext)["publication_plan"] == .bool(true) {
+                    throw SyncProtocolError("usage_authority_outcome_pending")
+                }
+                #endif
+                return false
+            }
+            let work = try SyncJSON.parse(stored.plaintext)
+            #if DEBUG
+            if work["publication_plan"] == .bool(true) {
+                let head = try SyncHead(SyncJSON.parse(envelope.body)["head"] ?? .null)
+                guard let publicationMark, try usageSummaryReadMark() == publicationMark else {
+                    throw SyncProtocolError("usage_projector_evidence_changed")
+                }
+                guard let link = try PublicationEnvelope(work, scope: head.scope),
+                      work["retry_invalidated"] != .bool(true) else {
+                    throw UsageSettlementError.retryInvalidated
+                }
+                try requireUsagePublicationSendEvidence(usagePublicationSendHeader(link))
+            }
+            #endif
+            if work["transport_attempted"] == .bool(true) { return true }
+            try updatePending(stored, plaintext: work.setting("transport_attempted", .bool(true)).encoded())
+            return false
+        }
     }
 
     package enum UsageEnvelopeOutcome: Equatable, Sendable {

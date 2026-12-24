@@ -1354,15 +1354,20 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             throw SyncProtocolError("usage_claim_restart_required")
         }
         if outcome == .waitingEvidence { throw SyncProtocolError("usage_authority_outcome_pending") }
+        #if DEBUG
+        if !allowReplay, try await store.discardUnattemptedRetiredPublication(pending, scope: head.scope) { return }
+        #endif
         guard allowReplay, legacyUsageEnabled, !usageAuthorityReadsPaused else {
             throw SyncProtocolError("usage_authority_outcome_pending")
         }
         let work = try SyncJSON.parse(pending.plaintext)
         let operation = work["operation_kind"]?.text.flatMap(SyncStore.UsageOperationKind.init(rawValue:)) ?? .claim
+        #if DEBUG
+        let link = try SyncStore.PublicationEnvelope(work, scope: head.scope)
         if work["retry_invalidated"] == .bool(true) || work["claim_retry_invalidated"] == .bool(true) {
+            if let link { try await store.invalidateUsagePublicationRetry(pending, link: link) }
             throw SyncStore.UsageSettlementError.retryInvalidated
         }
-        #if DEBUG
         guard allowLoopback, current.configuration.origin.url.host == "127.0.0.1",
               !stoppedWriting, current.pin?.forked == false,
               (verified?.number ?? 0) == head.number - 1,
@@ -1381,8 +1386,8 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             valid = try await grant.validate()
         } else if let evidence = work["claim_retry_evidence"] {
             valid = try await store.validatePersistedClaim(evidence)
-        } else if let projection = try SyncStore.PublicationEnvelope(work, scope: head.scope) {
-            switch try await usagePublicationReplayVerdict(projection, current: current, mark: mark) {
+        } else if let link {
+            switch try await usagePublicationReplayVerdict(link, current: current, mark: mark) {
             case .valid: valid = true
             case .invalid: valid = false
             case .waitingEvidence: throw SyncProtocolError("usage_authority_outcome_pending")
@@ -1398,13 +1403,17 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             valid = false
         }
         if outcome.mayRetry(operation: operation, evidenceValid: valid) {
-            try await send(pending, replaying: true)
+            try await send(pending, publicationMark: link == nil ? nil : mark)
             usageClaimRetry = nil
             try await catchUp()
             return
         }
         if usageClaimRetry?.body == pending.body { usageClaimRetry = nil }
-        try await store.updatePending(pending, plaintext: work.setting("retry_invalidated", .bool(true)).encoded())
+        if let link {
+            try await store.invalidateUsagePublicationRetry(pending, link: link)
+        } else {
+            try await store.updatePending(pending, plaintext: work.setting("retry_invalidated", .bool(true)).encoded())
+        }
         throw SyncStore.UsageSettlementError.retryInvalidated
         #else
         throw SyncProtocolError("usage_authority_outcome_pending")
@@ -1425,7 +1434,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         return grant.generation == record.grant && grant.verifiedWithdrawals.isEmpty && closed.contains(record.grant)
     }
 
-    package func send(_ initial: SyncStore.Pending, replaying: Bool = false) async throws {
+    package func send(_ initial: SyncStore.Pending, publicationMark: SyncStore.UsageSummaryReadMark? = nil) async throws {
         var pending = initial
         for _ in 0..<3 {
             let current = try await member(writing: true)
@@ -1433,7 +1442,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
             let head = try SyncHead(body["head"]!)
             let records = try body["records"]!.items!.map(SyncRecord.init)
             let summary = pending.collection == SyncCollection.usageSummary
-            let earlierAttempt = summary ? try await store.markUsageTransportAttempt(pending) : false
+            let earlierAttempt = summary ? try await store.markUsageTransportAttempt(pending, publicationMark: publicationMark) : false
             do {
                 // Summary retries must re-enter settlement so a later refusal
                 // cannot hide an earlier request whose result is still unknown.
@@ -1449,7 +1458,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 switch error {
                 case .storagePressure where summary, .staleGeneration where summary, .rosterConflict where summary:
                     let outcome = SyncStore.UsageEnvelopeOutcome.reconcile(expected: head.checkpoint, verified: nil,
-                        successorPrevious: nil, last: nil, incomplete: false, refused: !earlierAttempt && !replaying)
+                        successorPrevious: nil, last: nil, incomplete: false, refused: !earlierAttempt)
                     if outcome == .definitelyRefused {
                         try await store.discardRefused(pending, reason: error == .storagePressure ? .storage(head) : .definite)
                     }

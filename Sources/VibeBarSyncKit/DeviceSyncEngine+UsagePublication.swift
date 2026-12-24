@@ -76,7 +76,11 @@ extension DeviceSyncEngine {
                 case .verifyTargetAndWriteManifest:
                     guard let mirror = try await store.verifiedUsagePublicationMirror(for: header.key, mark: mark),
                           try await store.usagePublicationTargetMatches(header, mirror: mirror) else {
-                        throw SyncProtocolError("usage_publication_target_unverified")
+                        guard try await store.usageSummaryReadMark() == mark else { return .waitForEvidence }
+                        next.phase = .retired
+                        next.invalidationReason = "usage_publication_target_unverified"
+                        try await store.saveUsagePublicationRun(next, replacing: run)
+                        return .retire
                     }
                     let manifest = try SyncJSON.parse(header.manifest)
                     try await sendUsagePublication(header, index: header.batches.count,
@@ -121,6 +125,7 @@ extension DeviceSyncEngine {
             guard let mirror = try await store.verifiedUsagePublicationMirror(for: probe, mark: mark) else {
                 throw SyncProtocolError("usage_publication_mirror_unverified")
             }
+            try await store.restoreUsagePublicationWriter(for: probe, mark: mark)
             try await store.replaceUsagePublicationOwnerMirror(mirror, for: probe)
             return mirror
         }
@@ -138,7 +143,7 @@ extension DeviceSyncEngine {
             work: Self.plaintext(batch, reset: false, complete: true), authorizeUsageAuthority: .projector(run),
             projectionEnvelope: header.envelope(index: index), publicationMark: mark)
         try await store.saveUsagePublicationEnvelope(pending, key: key, mark: mark)
-        try await send(pending)
+        try await send(pending, publicationMark: mark)
     }
 
     private func publicationEligibility(_ key: UsageProjectorRunKey,
@@ -147,20 +152,28 @@ extension DeviceSyncEngine {
         guard !usagePublicationSuspended else { return .suspended }
         guard let pin = current.pin, pin.forked == false,
               let device = pin.latest?.devices[key.device], device.active, device.kind == .full else { return .authorityLost }
-        if progress?.run.invalidationReason != nil { return .invalidated }
         let previous = try await store.acceptedUsageSummary(workspace: key.workspace)
         if try await store.usageAdoptionRecoveryRequired(workspace: key.workspace, result: previous) {
             return .recoveryRequired
         }
+        let alreadyAdopted = progress.map {
+            ($0.run.phase == .manifestPending || $0.run.phase == .verifying) &&
+                previous?.manifest.digest == $0.header.manifestDigest && previous?.manifest.claim == key.claimDigest
+        } ?? false
+        if progress?.run.invalidationReason != nil && !alreadyAdopted { return .invalidated }
         guard let controls = try await SyncViewer(engine: self).usageSummaryControls(pin: pin, mark: mark, previous: previous),
-              try await store.usageSummaryReadMark() == mark,
-              context?.pin?.latest?.hash == pin.latest?.hash,
-              mark.summary[key.device] == mark.visibleSummary[key.device],
-              !["incomplete", "conflict"].contains(mark.summaryStates[key.device] ?? "") else { return .waitingEvidence }
+              try await store.withUsageEvidence({ store in
+                  try store.usageSummaryReadMark() == mark &&
+                      store.acceptedUsageSummary(workspace: key.workspace)?.manifest.digest == previous?.manifest.digest
+              }),
+              context?.pin?.latest?.hash == pin.latest?.hash else { return .waitingEvidence }
         if controls.authority.restartConflict { return .recoveryRequired }
         guard controls.authority.current?.digest == key.claimDigest else {
             return controls.authority.current == nil ? .waitingEvidence : .authorityLost
         }
+        if alreadyAdopted { return .eligible }
+        guard mark.summary[key.device] == mark.visibleSummary[key.device],
+              !["incomplete", "conflict"].contains(mark.summaryStates[key.device] ?? "") else { return .waitingEvidence }
         guard let progress else { return .eligible }
         let (run, header) = (progress.run, progress.header)
         guard run.phase != .retired, run.phase != .adopted else { return .eligible }
@@ -194,6 +207,10 @@ extension DeviceSyncEngine {
               link.projection.batchIndex == index else { return .invalid }
         guard let pin = current.pin else { return .waitingEvidence }
         let previous = try await store.acceptedUsageSummary(workspace: key.workspace)
+        if link.operation == .manifest, previous?.manifest.digest == header.manifestDigest,
+           previous?.manifest.claim == key.claimDigest {
+            return .waitingEvidence
+        }
         if try await store.usageAdoptionRecoveryRequired(workspace: key.workspace, result: previous) {
             return .waitingEvidence
         }
@@ -208,7 +225,9 @@ extension DeviceSyncEngine {
                                     mark: SyncStore.UsageSummaryReadMark,
                                     previous: SyncUsageSummary.PublishedResult?) async throws -> UsagePublicationReplayEvidence {
         let (stable, closed) = try await store.withUsageEvidence { store in
-            try (store.usageSummaryReadMark() == mark, store.closedUsageGrants(workspace: key.workspace))
+            try (store.usageSummaryReadMark() == mark &&
+                 store.acceptedUsageSummary(workspace: key.workspace)?.manifest.digest == previous?.manifest.digest,
+                 store.closedUsageGrants(workspace: key.workspace))
         }
         let roster = pin.latest
         let heads = try mark.visibleUsage.mapValues { try SyncHead(SyncJSON.parse($0)) }
@@ -216,14 +235,19 @@ extension DeviceSyncEngine {
             guard !device.active, let last = device.last?[SyncCollection.usage] else { return false }
             return heads[device.id]?.checkpoint != last && !controls.unavailableUsageOwners.contains(device.id)
         } ?? []).map(\.id))
-        let unsettled = mark.usage.keys.filter {
-            mark.usage[$0] != mark.visibleUsage[$0] && !controls.unavailableUsageOwners.contains($0)
+        let unsettled = Set(mark.usage.keys).union(mark.usageStates.keys).filter {
+            mark.usage[$0] != mark.visibleUsage[$0] || ["incomplete", "conflict"].contains(mark.usageStates[$0] ?? "")
         }
+        let handoffSourcesStable = controls.authority.validClaims.keys.allSatisfy { owner in
+            controls.unavailableSummaryOwners.contains(owner) ||
+                (mark.summary[owner] == mark.visibleSummary[owner] &&
+                    !["incomplete", "conflict"].contains(mark.summaryStates[owner] ?? ""))
+        }
+        let handoffDigest = try controls.usagePublicationHandoffDigest(previous: previous)
         return UsagePublicationReplayEvidence(authority: controls.authority, previous: previous?.manifest,
-            omittable: controls.omittable, heads: heads, missing: missing.union(mark.pendingUsageOwners).union(unsettled),
-            closed: closed, stable: stable, acceptInputs: { manifest in
-                controls.acceptUsagePublicationInputs(manifest, owner: key.device, previous: previous?.manifest)
-            })
+            omittable: controls.omittable, heads: heads,
+            missing: missing.union(mark.pendingUsageOwners).union(unsettled).subtracting(controls.unavailableUsageOwners),
+            closed: closed, stable: stable && handoffSourcesStable, handoffDigest: handoffDigest, inputOwners: controls.inputOwners)
     }
 }
 #endif
@@ -237,8 +261,7 @@ extension UsagePublicationPlan.Header {
     }
 }
 
-/// D2's protocol evidence. D3 can add application evidence (pricing, handoff
-/// and configuration changes) before offering another step to the transport.
+/// D2's protocol evidence. D3 supplies live pricing and configuration evidence.
 struct UsagePublicationReplayEvidence: UsagePublicationReplayChecking {
     let authority: SyncUsageSummary.Authority
     let previous: SyncUsageSummary.Manifest?
@@ -247,7 +270,8 @@ struct UsagePublicationReplayEvidence: UsagePublicationReplayChecking {
     let missing: Set<String>
     let closed: Set<String>
     let stable: Bool
-    let acceptInputs: @Sendable (SyncUsageSummary.Manifest) -> SyncUsageSummary.Acceptance
+    let handoffDigest: String
+    let inputOwners: [String: SyncUsageSummary.InputOwner]
 
     func verdict(for envelope: SyncStore.UsageProjectionEnvelope,
                  against plan: UsagePublicationPlan.Header) throws -> UsagePublicationReplayVerdict {
@@ -256,7 +280,8 @@ struct UsagePublicationReplayEvidence: UsagePublicationReplayChecking {
               envelope.inputEvidence == plan.envelope(index: 0).inputEvidence,
               closed.isDisjoint(with: plan.evidence.consentGenerations.values) else { return .invalid }
         guard stable, !authority.restartConflict, let claim = authority.current else { return .waitingEvidence }
-        guard claim.digest == plan.key.claimDigest, previous?.digest == plan.evidence.referenceManifestDigest else { return .invalid }
+        guard claim.digest == plan.key.claimDigest, previous?.digest == plan.evidence.referenceManifestDigest,
+              handoffDigest == plan.evidence.handoffDigest else { return .invalid }
         let manifest = try SyncUsageSummary.Manifest(SyncJSON.parse(plan.manifest))
         let relevant = Set(manifest.inputs.map(\.owner) + Array(plan.evidence.inputBases.keys) +
             (previous?.inputs ?? []).map(\.owner) + authority.checkpoints.values.flatMap {
@@ -277,7 +302,9 @@ struct UsagePublicationReplayEvidence: UsagePublicationReplayChecking {
                 // latest visible input-owner evidence and the reader's A8.
             }
         }
-        switch acceptInputs(manifest) {
+        switch SyncUsageSummary.manifestInputAcceptance(manifest, owner: plan.key.device, authority: authority,
+            previousInputs: previous?.inputs ?? [], omittable: omittable, revokedInputsPending: false,
+            usageOwners: inputOwners) {
         case .accepted: return .valid
         case .awaitingFloor: return .waitingEvidence
         default: return .invalid

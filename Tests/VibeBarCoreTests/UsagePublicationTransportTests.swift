@@ -150,6 +150,23 @@ final class UsagePublicationTransportTests: XCTestCase {
             XCTAssertEqual(usage, [try XCTUnwrap(nativeUsage().payload)])
             let pending = try await restarted.store.pending(SyncCollection.usageSummary)
             XCTAssertTrue(pending.isEmpty)
+            if fault == .conflict {
+                await restarted.stop()
+                let replacement = makeEngine(directory, vault: vault, transport: transport)
+                try await replacement.debugEnableLegacyUsage()
+                let recovered = try await replacement.debugRebuildUsagePublicationOwnerMirror(key)
+                XCTAssertEqual(recovered.verifiedHead, base + 1)
+                XCTAssertEqual(recovered.records.map(\.id), [try XCTUnwrap(dayPayload("2026-01-02")["id"]?.text)])
+                let input = try await replacement.store.head(usageScope, phase: .visible)
+                let nextPlan = try makePlan(key, mirror: recovered, inputs: [XCTUnwrap(input)])
+                try await install(nextPlan, on: replacement)
+                try await step(.prepareRecords, replacement, key)
+                try await step(.writeRecords, replacement, key)
+                let nextReceipt = try await replacement.store.usagePublicationReceipt(for: nextPlan.key, batch: 0)
+                XCTAssertEqual(nextReceipt?.confirmedHead, base + 2)
+                await replacement.stop()
+                return
+            }
         } else {
             if fault == .loseReceipt {
                 let db = try await restarted.store.db()
@@ -251,22 +268,6 @@ final class UsagePublicationTransportTests: XCTestCase {
         let latest = try await publisher.store.head(scope, phase: .visible)
         let resetHead = try XCTUnwrap(latest)
         XCTAssertGreaterThan(resetHead.base, input.base)
-        let controls = try await publisher.store.visible(owner: key.device, collection: SyncCollection.usageSummary)
-        let claimWire = try XCTUnwrap(controls.first { $0["kind"] == .string("usage_summary_authority") })
-        let signedClaim = try SyncUsageSummary.Claim(claimWire, owner: key.device)
-        let authority = SyncUsageSummary.Authority(chain: [signedClaim], validClaims: [:], checkpoints: [:], orphaned: [])
-        let outcomes: [(SyncUsageSummary.Acceptance, UsagePublicationReplayVerdict)] = [
-            (.accepted, .valid), (.awaitingFloor, .waitingEvidence), (.watermark, .invalid)
-        ]
-        for (acceptance, expected) in outcomes {
-            let evidence = UsagePublicationReplayEvidence(authority: authority, previous: nil, omittable: [],
-                heads: [sourceContext.device: resetHead], missing: [], closed: [], stable: true, acceptInputs: { frozen in
-                    XCTAssertEqual(frozen.digest, plan.manifestDigest)
-                    XCTAssertEqual(frozen.inputs.first?.number, input.number)
-                    return acceptance
-                })
-            XCTAssertEqual(try evidence.verdict(for: plan.header.envelope(index: 1), against: plan.header), expected)
-        }
         let retained = try await publisher.store.pending(SyncCollection.usageSummary).first
         XCTAssertEqual(retained?.body, signedManifest.body)
         let restored = try await publisher.store.usagePublicationProgress(for: key)?.header
@@ -282,6 +283,396 @@ final class UsagePublicationTransportTests: XCTestCase {
         XCTAssertEqual(sent, [signedManifest.body, signedManifest.body])
         await source.stop()
         await publisher.stop()
+    }
+
+    func testReaderAdoptionSurvivesRestartWhileVerifying() async throws {
+        try await exerciseReaderAdoption(loseManifestReceipt: false)
+    }
+
+    func testReaderAdoptsBeforeLostManifestReceiptIsReconciled() async throws {
+        try await exerciseReaderAdoption(loseManifestReceipt: true)
+    }
+
+    private func exerciseReaderAdoption(loseManifestReceipt: Bool) async throws {
+        let f = try await publicationFixture()
+        defer { f.cleanUp() }
+        try await writeRecords(f)
+        if loseManifestReceipt {
+            await f.transport.arm(.loseReceipt, competitor: nil)
+            do {
+                try await f.engine.debugStepUsagePublication(f.key)
+                XCTFail("Expected the manifest receipt to be lost")
+            } catch is CancellationError {}
+        } else {
+            try await step(.verifyTargetAndWriteManifest, f.engine, f.key)
+            try await step(.advanceConfirmed, f.engine, f.key)
+        }
+        try await f.engine.catchUp()
+        let read = try await SyncViewer(engine: f.engine).debugUsageSummary()
+        XCTAssertEqual(read?.accepted?.manifest.digest, f.plan.manifestDigest)
+        let before = try await f.engine.store.usagePublicationProgress(for: f.key)?.run.phase
+        XCTAssertEqual(before, loseManifestReceipt ? .manifestPending : .verifying)
+        await f.engine.stop()
+
+        let restarted = try await restart(f)
+        if loseManifestReceipt {
+            try await step(.settleAndMayRetry, restarted, f.key)
+            try await step(.advanceConfirmed, restarted, f.key)
+            let sent = await f.transport.sent
+            XCTAssertEqual(sent.count, 1)
+        }
+        try await step(.verifyAdoption, restarted, f.key)
+        let progress = try await restarted.store.usagePublicationProgress(for: f.key)
+        let verifying = try XCTUnwrap(progress?.run)
+        var adopted = verifying
+        adopted.phase = .adopted
+        try await restarted.store.saveUsagePublicationRun(adopted, replacing: verifying)
+        try await step(.reclaimAdopted, restarted, f.key)
+        await restarted.stop()
+    }
+
+    func testRecoveredUnattemptedEnvelopeSettlesFirst507() async throws {
+        let f = try await publicationFixture()
+        defer { f.cleanUp() }
+        let (envelope, mark) = try await signedFirstBatch(f)
+        try await f.engine.store.saveUsagePublicationEnvelope(envelope, key: f.plan.key, mark: mark)
+        await f.engine.stop()
+        try constrainRelay(f.root, workspace: f.key.workspace, stopped: true)
+        await f.transport.arm(.storage, competitor: nil)
+        let restarted = try await restart(f)
+        do {
+            try await restarted.debugStepUsagePublication(f.key)
+            XCTFail("Expected the first transport to receive a real 507")
+        } catch SyncRelayError.storagePressure {}
+        let sent = await f.transport.sent
+        XCTAssertEqual(sent, [envelope.body])
+        let pending = try await restarted.store.pending(SyncCollection.usageSummary)
+        XCTAssertTrue(pending.isEmpty)
+        let stop = try await restarted.store.usagePublicationStorageStop(for: f.plan.key)
+        XCTAssertEqual(stop?.batchIndex, 0)
+        XCTAssertEqual(stop?.reason, "storage_pressure")
+        try await step(.waitForStorageResume, restarted, f.key)
+        await restarted.stop()
+    }
+
+    func testWithdrawalLatchBlocksEnqueueAndFirstAttempt() async throws {
+        for enqueued in [false, true] {
+            let f = try await publicationFixture(grant: true)
+            defer { f.cleanUp() }
+            let (envelope, mark) = try await signedFirstBatch(f)
+            if enqueued {
+                try await f.engine.store.saveUsagePublicationEnvelope(envelope, key: f.plan.key, mark: mark)
+                let verdict = try await replayVerdict(f, publicationLink(envelope, key: f.key))
+                XCTAssertEqual(verdict, .valid)
+            }
+            let subject = UsageSummaryInput.subjectID(workspace: f.key.workspace, producer: UPF.producer)
+            let digest = UPF.claimA
+            let wire: SyncJSON = .object(["schema": .int(1), "kind": .string("usage_summary_consent"),
+                "id": .string("withdraw/\(subject)/\(digest)"), "subject": .string(subject),
+                "root": .string(digest), "grant": .string(digest), "action": .string("withdraw")])
+            try await f.engine.store.latchLocalUsageWithdrawal(workspace: f.key.workspace, device: f.key.device, wire: wire,
+                                                                operation: "fixture")
+            await assertSendGate(f, envelope: envelope, mark: mark, enqueued: enqueued)
+            try await step(enqueued ? .retireAndSettle : .retire, f.engine, f.key)
+            let pending = try await f.engine.store.pending(SyncCollection.usageSummary)
+            XCTAssertTrue(pending.isEmpty)
+            await f.engine.stop()
+        }
+    }
+
+    func testAdoptedReferenceChangeBlocksEnqueueAndFirstAttempt() async throws {
+        for enqueued in [false, true] {
+            let f = try await publicationFixture()
+            defer { f.cleanUp() }
+            let (envelope, mark) = try await signedFirstBatch(f)
+            if enqueued {
+                try await f.engine.store.saveUsagePublicationEnvelope(envelope, key: f.plan.key, mark: mark)
+                let verdict = try await replayVerdict(f, publicationLink(envelope, key: f.key))
+                XCTAssertEqual(verdict, .valid)
+            }
+            // Adoption writes its own tables and leaves the stream read mark unchanged.
+            let manifest = try SyncUsageSummary.Manifest(SyncJSON.parse(f.plan.manifest)
+                .setting("generated_at", .int(now - 1)))
+            let adopted = SyncUsageSummary.PublishedResult(owner: f.key.device, manifest: manifest,
+                                                           days: [dayPayload("2026-01-01")], states: [])
+            let db = try await f.engine.store.db()
+            try db.run("INSERT INTO usage_summary_accepted VALUES (?,?)",
+                       [.text(f.key.workspace), .bytes(adopted.payload.encoded())])
+            await assertSendGate(f, envelope: envelope, mark: mark, enqueued: enqueued)
+            await f.engine.stop()
+        }
+    }
+
+    private func assertSendGate(_ f: PublicationFixture, envelope: SyncStore.Pending,
+                                mark: SyncStore.UsageSummaryReadMark, enqueued: Bool) async {
+        do {
+            await f.transport.arm(.network, competitor: nil)
+            if enqueued {
+                try await f.engine.send(envelope, publicationMark: mark)
+            } else {
+                try await f.engine.store.saveUsagePublicationEnvelope(envelope, key: f.plan.key, mark: mark)
+            }
+            XCTFail("A changed authorization witness must stop the operation")
+        } catch let error as SyncProtocolError {
+            XCTAssertEqual(error.code, "usage_projector_evidence_changed")
+        } catch {
+            XCTFail("Unexpected error \(error)")
+        }
+        do {
+            let sent = await f.transport.sent
+            XCTAssertTrue(sent.isEmpty)
+            let pending = try await f.engine.store.pending(SyncCollection.usageSummary)
+            XCTAssertEqual(pending.count, enqueued ? 1 : 0)
+            if let saved = pending.first {
+                XCTAssertNil(try SyncJSON.parse(saved.plaintext)["transport_attempted"])
+            }
+        } catch {
+            XCTFail("Could not inspect the outbox \(error)")
+        }
+    }
+
+    func testFlushInvalidationPersistsAfterEvidenceReturnsAndRetiresPendingRun() async throws {
+        let f = try await publicationFixture()
+        defer { f.cleanUp() }
+        let (envelope, mark) = try await signedFirstBatch(f)
+        try await f.engine.store.saveUsagePublicationEnvelope(envelope, key: f.plan.key, mark: mark)
+        await f.transport.arm(.network, competitor: nil)
+        do { try await f.engine.send(envelope, publicationMark: mark); XCTFail("Expected a timeout") }
+        catch SyncRelayError.unavailable {}
+
+        let db = try await f.engine.store.db()
+        let manifest = try SyncUsageSummary.Manifest(SyncJSON.parse(f.plan.manifest))
+        let result = SyncUsageSummary.PublishedResult(owner: f.key.device, manifest: manifest,
+                                                       days: [dayPayload("2026-01-01")], states: [])
+        try db.run("INSERT INTO usage_summary_accepted VALUES (?,?)",
+                   [.text(f.key.workspace), .bytes(result.payload.encoded())])
+        do { try await f.engine.flush(SyncCollection.usageSummary); XCTFail("Expected invalidation") }
+        catch SyncStore.UsageSettlementError.retryInvalidated {}
+        try db.run("DELETE FROM usage_summary_accepted WHERE workspace=?", [.text(f.key.workspace)])
+        let progress = try await f.engine.store.usagePublicationProgress(for: f.key)
+        XCTAssertEqual(progress?.run.invalidationReason, "retry_invalidated")
+        try await step(.retireAndSettle, f.engine, f.key)
+        try await step(.settlePassively, f.engine, f.key)
+        let sent = await f.transport.sent
+        XCTAssertEqual(sent, [envelope.body])
+        let stillPending = try await f.engine.store.pending(SyncCollection.usageSummary)
+        XCTAssertEqual(stillPending.first?.body, envelope.body)
+        await f.engine.stop()
+    }
+
+    func testUnverifiedTargetRetiresInsteadOfRepeatedlyThrowing() async throws {
+        let f = try await publicationFixture()
+        defer { f.cleanUp() }
+        try await writeRecords(f)
+        try await publishFixture(dayPayload("2026-01-02"), on: f.engine)
+        try await step(.retire, f.engine, f.key)
+        let run = try await f.engine.store.usagePublicationProgress(for: f.key)?.run
+        XCTAssertEqual(run?.invalidationReason, "usage_publication_target_unverified")
+        try await step(.reconcileRetired, f.engine, f.key)
+        await f.engine.stop()
+    }
+
+    func testFrozenManifestWaitsAfterUsageHeadVerificationFails() async throws {
+        let f = try await publicationFixture(withUsage: true)
+        defer { f.cleanUp() }
+        try await writeRecords(f)
+        let link = try await signedManifest(f)
+        let before = try await replayVerdict(f, link)
+        XCTAssertEqual(before, .valid)
+        let current = try await f.engine.member()
+        let pin = try XCTUnwrap(current.pin)
+        let scope = SyncScope(workspace: f.key.workspace, collection: SyncCollection.usage, owner: f.key.device)
+        let stored = try await f.engine.store.head(scope, phase: .visible)
+        let old = try XCTUnwrap(stored)
+        let edit = DeviceSyncEngine.plaintext([nativeUsage(tokens: 19)], reset: false, complete: true)
+        let missingRecord = try await f.engine.makeCommit(SyncCollection.usage, work: edit)
+        let next = try XCTUnwrap(SyncJSON.parse(missingRecord.body)["head"])
+        let fork = old.wire.setting("complete", .bool(false)).setting("signature", nil)
+        let signedFork = try fork.setting("signature", SyncCrypto.sign(current.identity.signing, label: SyncHead.label, object: fork))
+        let candidates: [(SyncJSON, String)] = [(next, "incomplete"), (signedFork, "conflict")]
+        for (head, state) in candidates {
+            let cursor = try await f.engine.store.cursor()
+            let feed = try SyncFeedPage(.object(["changes": .array([.object([
+                "type": .string("head"), "sequence": .int(1), "ordinal": .int(0), "object": head
+            ])]), "next_after": .string(cursor), "drained": .bool(true)]))
+            _ = try await f.engine.store.apply(feed, workspace: f.key.workspace, device: f.key.device, pin: pin, floors: [:]) { _ in
+                XCTFail("The failed fixture head should not decode records")
+                return nil
+            }
+            let mark = try await f.engine.store.usageSummaryReadMark()
+            XCTAssertEqual(mark.usageStates[f.key.device], state)
+            XCTAssertEqual(mark.usage[f.key.device], mark.visibleUsage[f.key.device])
+            XCTAssertFalse(mark.pendingUsageOwners.contains(f.key.device))
+            let verdict = try await replayVerdict(f, link)
+            XCTAssertEqual(verdict, .waitingEvidence)
+        }
+        await f.engine.stop()
+    }
+
+    func testNewVerifiedHandoffInvalidatesFrozenManifest() async throws {
+        let f = try await publicationFixture()
+        defer { f.cleanUp() }
+        try await writeRecords(f)
+        let link = try await signedManifest(f)
+        let before = try await replayVerdict(f, link)
+        XCTAssertEqual(before, .valid)
+        let via = UPF.producer
+        let writer = UPF.w1
+        let hour = "2026-01-01T00:00:00Z"
+        let handoff: SyncJSON = .object([
+            "schema": .int(1), "kind": .string("usage_summary_handoff"),
+            "id": .string("handoff/\(via)/\(writer)/1"), "authority_claim": .string(f.key.claimDigest),
+            "via": .string(via), "subject": .string(UsageSummaryInput.subjectID(workspace: f.key.workspace, producer: via)),
+            "writer": .string(writer), "binding": .string("bind"), "hour": .string(hour), "start": .string(hour),
+            "sequence": .int(1), "previous_writer": .null, "decision": .int(1), "resolves": .array([]),
+            "marker_head": .int(1), "marker_hash": .string(UPF.markerHash), "recorded_at": .int(now)
+        ])
+        try await publishFixture(handoff, on: f.engine)
+        let changed = try await replayVerdict(f, link)
+        XCTAssertEqual(changed, .invalid)
+        try await step(.retire, f.engine, f.key)
+        await f.engine.stop()
+    }
+
+    func testA8WaitsForCheckpointAndRejectsMissingInputOwner() async throws {
+        let f = try await publicationFixture()
+        defer { f.cleanUp() }
+        let claimWire = try await f.engine.store.visible(owner: f.key.device, collection: SyncCollection.usageSummary)
+        let initial = try XCTUnwrap(claimWire.first { $0["kind"] == .string("usage_summary_authority") })
+        let owner = f.key.device
+        let claim = try SyncUsageSummary.Claim(initial, owner: owner)
+        let restart = try SyncUsageSummary.Claim(initial.setting("reason", .string("restart"))
+            .setting("predecessor_manifest", .string(UPF.claimA)), owner: owner)
+        let mirror = try await f.engine.debugRebuildUsagePublicationOwnerMirror(f.key)
+        let checkpointPlan = try makePlan(.init(workspace: f.key.workspace, device: owner, claimDigest: restart.digest), mirror: mirror)
+        let missingCheckpoint = UsagePublicationReplayEvidence(
+            authority: .init(chain: [restart], validClaims: [:], checkpoints: [:], orphaned: []),
+            previous: nil, omittable: [], heads: [:], missing: [], closed: [], stable: true,
+            handoffDigest: checkpointPlan.evidence.handoffDigest, inputOwners: [:])
+        XCTAssertEqual(try missingCheckpoint.verdict(for: checkpointPlan.header.envelope(index: 1),
+                                                     against: checkpointPlan.header), .waitingEvidence)
+        let missingOwner = UsagePublicationReplayEvidence(
+            authority: .init(chain: [claim], validClaims: [:], checkpoints: [:], orphaned: []),
+            previous: nil, omittable: [], heads: [:], missing: [], closed: [], stable: true,
+            handoffDigest: f.plan.evidence.handoffDigest,
+            inputOwners: [owner: .init(revoked: false, verified: true, complete: true, contributes: true)])
+        XCTAssertEqual(try missingOwner.verdict(for: f.plan.header.envelope(index: 1), against: f.plan.header), .invalid)
+        await f.engine.stop()
+    }
+
+    private struct PublicationFixture {
+        let root: URL
+        let relay: LocalDeviceSyncRelay
+        let directory: URL
+        let vault: DeviceSyncTestVault
+        let transport: FaultTransport
+        let engine: DeviceSyncEngine
+        let key: UsageProjectorRunKey
+        let plan: UsagePublicationPlan
+
+        func cleanUp() {
+            relay.kill()
+            try? FileManager.default.removeItem(at: root)
+        }
+    }
+
+    private func publicationFixture(withUsage: Bool = false, grant: Bool = false) async throws -> PublicationFixture {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let relay = try LocalDeviceSyncRelay(root: root)
+        do {
+            try relay.start()
+            let directory = root.appendingPathComponent("publisher")
+            let vault = DeviceSyncTestVault()
+            let transport = FaultTransport()
+            let engine = makeEngine(directory, vault: vault, transport: transport)
+            let draft = try await engine.prepareBootstrap()
+            try await engine.bootstrap(draft, credential: relay.provision(draft), origin: relay.origin, recoverySaved: true)
+            try await engine.debugEnableLegacyUsage()
+            guard case let .ready(claim) = try await engine.debugPrepareUsageClaim(now: now) else {
+                throw SyncProtocolError("fixture_initial_claim")
+            }
+            let key = try await engine.debugCommitUsageClaim(claim)
+            var inputs: [SyncHead] = []
+            if withUsage {
+                try await engine.submit(collection: SyncCollection.usage, changes: [nativeUsage()])
+                let head = try await engine.store.head(.init(workspace: key.workspace, collection: SyncCollection.usage,
+                                                            owner: key.device), phase: .writer)
+                inputs = [try XCTUnwrap(head)]
+            }
+            let mirror = try await engine.debugRebuildUsagePublicationOwnerMirror(key)
+            let subject = UsageSummaryInput.subjectID(workspace: key.workspace, producer: UPF.producer)
+            let plan = try makePlan(key, mirror: mirror, inputs: inputs, consentGenerations: grant ? [subject: UPF.claimA] : [:])
+            try await install(plan, on: engine)
+            return .init(root: root, relay: relay, directory: directory, vault: vault, transport: transport,
+                         engine: engine, key: key, plan: plan)
+        } catch {
+            relay.kill()
+            try? FileManager.default.removeItem(at: root)
+            throw error
+        }
+    }
+
+    private func restart(_ f: PublicationFixture) async throws -> DeviceSyncEngine {
+        let engine = makeEngine(f.directory, vault: f.vault, transport: f.transport)
+        try await engine.debugEnableLegacyUsage()
+        return engine
+    }
+
+    private func install(_ plan: UsagePublicationPlan, on engine: DeviceSyncEngine) async throws {
+        try await engine.store.installUsagePublicationPlan(plan, fingerprints: .init(
+            targetManifestDigest: plan.manifestDigest, fingerprints: [:], scopeSnapshots: [:]))
+    }
+
+    private func step(_ expected: UsagePublicationAction, _ engine: DeviceSyncEngine, _ key: UsageProjectorRunKey,
+                      file: StaticString = #filePath, line: UInt = #line) async throws {
+        let action = try await engine.debugStepUsagePublication(key)
+        XCTAssertEqual(action, expected, file: file, line: line)
+    }
+
+    private func writeRecords(_ f: PublicationFixture) async throws {
+        for action in [UsagePublicationAction.prepareRecords, .writeRecords, .advanceConfirmed] {
+            try await step(action, f.engine, f.key)
+        }
+    }
+
+    private func signedFirstBatch(_ f: PublicationFixture) async throws -> (SyncStore.Pending, SyncStore.UsageSummaryReadMark) {
+        try await step(.prepareRecords, f.engine, f.key)
+        let mark = try await f.engine.store.usageSummaryReadMark()
+        let batch = try await f.engine.store.usagePublicationBatch(f.plan.header, index: 0)
+        let envelope = try await f.engine.makeCommit(SyncCollection.usageSummary,
+            work: DeviceSyncEngine.plaintext(batch, reset: false, complete: true),
+            authorizeUsageAuthority: .projector(f.key), projectionEnvelope: f.plan.header.envelope(index: 0), publicationMark: mark)
+        return (envelope, mark)
+    }
+
+    private func signedManifest(_ f: PublicationFixture) async throws -> SyncStore.PublicationEnvelope {
+        let mark = try await f.engine.store.usageSummaryReadMark()
+        let batch: [SyncMutation] = [.init(identifier: "manifest", payload: try SyncJSON.parse(f.plan.manifest))]
+        let envelope = try await f.engine.makeCommit(SyncCollection.usageSummary,
+            work: DeviceSyncEngine.plaintext(batch, reset: false, complete: true),
+            authorizeUsageAuthority: .projector(f.key),
+            projectionEnvelope: f.plan.header.envelope(index: f.plan.batches.count), publicationMark: mark)
+        return try publicationLink(envelope, key: f.key)
+    }
+
+    private func publicationLink(_ envelope: SyncStore.Pending, key: UsageProjectorRunKey) throws -> SyncStore.PublicationEnvelope {
+        let scope = SyncScope(workspace: key.workspace, collection: SyncCollection.usageSummary, owner: key.device)
+        return try XCTUnwrap(SyncStore.PublicationEnvelope(SyncJSON.parse(envelope.plaintext), scope: scope))
+    }
+
+    private func replayVerdict(_ f: PublicationFixture, _ link: SyncStore.PublicationEnvelope) async throws -> UsagePublicationReplayVerdict {
+        let current = try await f.engine.member()
+        let mark = try await f.engine.store.usageSummaryReadMark()
+        return try await f.engine.usagePublicationReplayVerdict(link, current: current, mark: mark)
+    }
+
+    private func publishFixture(_ payload: SyncJSON, on engine: DeviceSyncEngine) async throws {
+        let change = SyncMutation(identifier: try XCTUnwrap(payload["id"]?.text), payload: payload)
+        let pending = try await engine.makeCommit(SyncCollection.usageSummary,
+            work: DeviceSyncEngine.plaintext([change], reset: false, complete: true), authorizeUsageAuthority: .loopbackFixture)
+        try await engine.store.save(pending)
+        try await engine.send(pending)
+        try await engine.catchUp()
     }
 
     private func nativeUsage(tokens: Int64 = 3) -> SyncMutation {
@@ -306,7 +697,7 @@ final class UsagePublicationTransportTests: XCTestCase {
     }
 
     private func makePlan(_ key: UsageProjectorRunKey, mirror: UsagePublicationOwnerMirror,
-                          inputs: [SyncHead] = []) throws -> UsagePublicationPlan {
+                          inputs: [SyncHead] = [], consentGenerations: [String: String] = [:]) throws -> UsagePublicationPlan {
         let days = [dayPayload("2026-01-01")]
         let digest = SyncCrypto.b64(Data(repeating: 1, count: 32))
         let manifest: SyncJSON = .object(["schema": .int(1), "id": .string("manifest"),
@@ -321,7 +712,7 @@ final class UsagePublicationTransportTests: XCTestCase {
         let evidence = UsagePublicationEvidence(createdAt: now, snapshotNow: now,
             inputBases: Dictionary(uniqueKeysWithValues: inputs.map { ($0.scope.owner, $0.base) }),
             requiredFloorDigest: digest, referenceManifestDigest: nil, configurationDigest: digest,
-            consentGenerations: [:], handoffDigest: digest, pricingGeneration: nil, priceConfirmationReference: nil)
+            consentGenerations: consentGenerations, handoffDigest: try SyncViewer.UsageSummaryControls.handoffDigest([]), pricingGeneration: nil, priceConfirmationReference: nil)
         return try .init(key: .init(run: key), evidence: evidence, manifest: manifest, days: days, states: [], mirror: mirror)
     }
 
