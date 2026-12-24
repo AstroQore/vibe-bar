@@ -1182,10 +1182,10 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         try await phone.completeJoin()
         let membership = await first.membership()
         let macID = try XCTUnwrap(membership?.device)
-        func heartbeat(_ name: String) async throws {
+        func heartbeat(_ name: String, at: Int64 = Int64(Date().timeIntervalSince1970)) async throws {
             try await first.sendHeartbeat(.object([
                 "name": .string(name), "platform": .string("macos"), "app_version": .string("1"),
-                "time_zone": .string("UTC"), "sleep": .bool(false), "sources": .object([:])
+                "time_zone": .string("UTC"), "sleep": .bool(false), "sources": .object([:]), "at": .int(at)
             ]))
         }
         try await heartbeat("Mac")
@@ -1193,7 +1193,7 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         await phone.stop()
 
         // A backlog published while the phone was offline.
-        try await heartbeat("Mac again")
+        try await heartbeat("Mac again", at: 1)
 
         // The same disk, twice: one launch reads it before starting, the
         // other only starts.
@@ -1203,7 +1203,7 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         let restored = phoneEngine(phoneDirectory)
         _ = try await restored.restoreFromDisk()
         let offline = await restored.devices().first { $0.id == macID }?.state
-        XCTAssertEqual(offline, .unknown, "nothing read from disk counts as observed")
+        XCTAssertEqual(offline, .current, "the cached heartbeat is recent")
         _ = try await restored.start(automaticPull: false)
         let afterRestore = await restored.devices().first { $0.id == macID }
         await restored.stop()
@@ -1216,6 +1216,6 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
 
         XCTAssertEqual(afterRestore?.name, "Mac again", "the backlog arrived")
         XCTAssertEqual(afterRestore?.state, afterStart?.state)
-        XCTAssertNotEqual(afterRestore?.state, .current, "a backlog is not a live device")
+        XCTAssertEqual(afterRestore?.state, .stale, "the newly fetched heartbeat is already old")
     }
 }

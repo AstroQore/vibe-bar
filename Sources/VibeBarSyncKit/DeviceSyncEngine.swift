@@ -112,6 +112,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         package var head: Int64?
         package var freshAt: Duration?
         package let since: Duration
+        var baselineSleeping = false
     }
 
     private var operating = false
@@ -354,11 +355,9 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     /// (`.keysUnavailable` is published and the error thrown). Only then are
     /// the device list and its states computed from verified, visible
     /// records — the reads `devices()` and `SyncViewer` serve — exactly as
-    /// `start()` does when its first network request cannot connect. Device
-    /// states read `.unknown` until a synchronization observes them, and
-    /// nothing read here counts as an observation: the first synchronization
-    /// after it sets the freshness baseline, exactly as after a plain
-    /// `start()`.
+    /// `start()` does when its first network request cannot connect. Remote
+    /// presence can use the stored heartbeat time for display. The first
+    /// synchronization establishes the observation baseline independently.
     ///
     /// Safe to call before or after `start()`: once the device list is known
     /// it is left alone. A device still joining, or one with no stored
@@ -372,10 +371,8 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 return .notConfigured
             }
             guard current.configuration.phase == .member, current.pin?.latest != nil else { return snapshot.local }
-            // The heads read here are not observations: the first real
-            // synchronization sets the freshness baseline, as after `start()`
-            // alone, so a backlog published while this device was offline
-            // never reads as current merely because the disk was read first.
+            // The first synchronization establishes its own baseline using
+            // the heartbeats available after draining the feed.
             if snapshot.details.isEmpty {
                 _ = try await refreshStates(current, revision: pollRevision, observing: false)
             }
@@ -882,8 +879,7 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
     /// - Parameter observing: false computes the states from disk without
     ///   recording anything about them: no head is remembered and no
     ///   freshness baseline is set, so the next synchronization classifies
-    ///   every device exactly as if this call had not happened. Nothing is
-    ///   counted as fresh in this mode.
+    ///   every device exactly as if this call had not happened.
     private func refreshStates(_ current: Context, revision: UInt64, observing: Bool = true) async throws -> Bool {
         guard revision == pollRevision, !sleeping else { return false }
         if let hook = Self.beforePresenceRefresh { await hook() }
@@ -895,13 +891,25 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
         var states: [String: SyncDeviceState] = [:]
         var details: [SyncDeviceInfo] = []
         let now = timing.now()
+        let wallNow = Duration.seconds(timing.wallSeconds())
         for owner in latest.devices.values.sorted(by: { $0.id < $1.id }) {
             let scope = SyncScope(workspace: current.workspace, collection: "device", owner: owner.id)
             let payload = try await store.visible(owner: owner.id, collection: "device").first
             let visibleHead = try await store.head(scope, phase: .visible)?.number
+            let interval = Duration.seconds(payload?["interval"]?.number ?? 600)
+            let maxAge = interval + interval
             var observation = nextObserved[owner.id] ?? Observation(head: nil, freshAt: nil, since: now)
-            if !baseline, let visibleHead, visibleHead > (observation.head ?? 0) {
+            if baseline, owner.id != current.device, let at = payload?["at"]?.number {
+                let wallAge = wallNow - .seconds(at)
+                if wallAge >= .seconds(-60) {
+                    // Spend the remaining freshness budget on the monotonic clock.
+                    let age = max(.zero, wallAge)
+                    observation = Observation(head: nil, freshAt: age <= maxAge ? now - age : nil,
+                                              since: now - age, baselineSleeping: payload?["sleep"] == .bool(true))
+                }
+            } else if !baseline, let visibleHead, visibleHead > (observation.head ?? 0) {
                 observation.freshAt = now
+                observation.baselineSleeping = false
             }
             observation.head = visibleHead
             nextObserved[owner.id] = observation
@@ -912,7 +920,6 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 latest.devices[current.device]?.reads(key.text) == true &&
                     (checkpoints[owner.id]?[key.text]?.number ?? 0) < (value.number ?? 0)
             }
-            let interval = Duration.seconds(2 * (payload?["interval"]?.number ?? 600))
             let state: SyncDeviceState
             if !owner.active {
                 state = .revoked
@@ -920,9 +927,11 @@ public actor DeviceSyncEngine: DeviceSyncControlling {
                 state = .conflict
             } else if stream.contains("incomplete") || withheld {
                 state = .incomplete
-            } else if let fresh = observation.freshAt, now - fresh <= interval {
+            } else if observation.baselineSleeping {
+                state = .asleep
+            } else if let fresh = observation.freshAt, now - fresh <= maxAge {
                 state = .current
-            } else if now - (observation.freshAt ?? observation.since) <= interval {
+            } else if now - (observation.freshAt ?? observation.since) <= maxAge {
                 state = .unknown
             } else {
                 state = payload?["sleep"] == .bool(true) ? .asleep : .stale

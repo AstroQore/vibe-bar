@@ -698,7 +698,11 @@ Relay roster. A durable retirement marker allows deletion of the old
 vault entry after a locked vault becomes accessible or the process
 restarts. The sync directory is owner-only and its database and WAL
 sidecars are mode 0600. UI callers use `DeviceSyncControlling` and
-`SyncDeviceInfo`. Device timestamps are display metadata.
+`SyncDeviceInfo`. At startup and after a presence reset, a peer's heartbeat
+timestamp seeds monotonic freshness for up to twice its heartbeat interval,
+with up to 60 seconds of future skew treated as age zero. Older heartbeats
+already count as stale, and a usable sleep heartbeat counts as asleep until
+the peer's visible device head advances.
 
 Tests use temporary homes, synthetic credentials, injected transport and
 clock, and a loopback Relay when `VIBEBAR_RELAY_SOURCE` is set. With it,
