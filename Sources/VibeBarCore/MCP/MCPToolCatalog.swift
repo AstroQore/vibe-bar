@@ -456,7 +456,16 @@ public enum MCPToolCatalog {
             no public status page). Useful when a provider looks broken and you want to know whether it is them or the \
             local setup.
             """,
-        inputSchema: object(properties: ["tools": toolFilter])
+        inputSchema: object(properties: [
+            "tools": toolFilter,
+            "cursorAccountEvents": boolean(
+                "Probe the last seven days of Cursor account events when agent refresh tools and SpaceXAI "
+                    + "are enabled. Can request Keychain access. Returns status and field coverage counts."
+            ),
+            "cursorAccountEventsRetry": boolean(
+                "Explicitly retry Cursor Keychain access and run the probe. Uses the same permission and throttle."
+            )
+        ])
     )
 
     public static let pricingEffective = MCPTool(

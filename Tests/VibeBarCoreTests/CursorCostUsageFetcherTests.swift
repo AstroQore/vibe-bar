@@ -4,6 +4,7 @@ import XCTest
 final class CursorCostUsageFetcherTests: XCTestCase {
     override func tearDown() {
         CursorCostStubURLProtocol.handler = nil
+        CursorCostStubURLProtocol.contentType = "application/json"
         super.tearDown()
     }
 
@@ -30,6 +31,644 @@ final class CursorCostUsageFetcherTests: XCTestCase {
             await eventSink.consume(batch)
         }
         return prepared.snapshot
+    }
+
+    func testProbeUsesDecryptedCredentialAndExportsOnlyFieldCounts() async throws {
+        let keychain = CursorFakeSafeStorage(.password(CursorAppAuthTests.fixturePassword))
+        let probe = makeProbe(keychain: keychain) { CursorAppAuthTests.fixtureEncrypted }
+        CursorCostStubURLProtocol.handler = { request in
+            XCTAssertEqual(request.url?.host, "cursor.test")
+            XCTAssertTrue(request.value(forHTTPHeaderField: "Cookie")?.hasSuffix(CursorAppAuthTests.fixtureToken) == true)
+            return Self.response("""
+            {"totalUsageEventsCount": 4, "usageEventsDisplay": [
+              {"clientType":"desktop","eventId":"fixture-event-body","deviceId":"private-device",
+               "timestamp":"1900000000000","model":"private-model-name","tokenUsage":{"inputTokens":0}},
+              {"clientType":"cli","requestId":7,"clientId":"fixture-client","email":"fixture-email@example.invalid",
+               "tokenUsage":{"outputTokens":"17","cacheReadTokens":null}},
+              {"clientType":"grok-bot","model":"bot-model"},
+              {"clientType":"fixture-account","eventId":null,"body":"fixture-event-body"}
+            ]}
+            """)
+        }
+
+        let result = await probe.run(sourceEnabled: true, now: CursorAppAuthTests.fixtureNow)
+        XCTAssertEqual(result.state, .events)
+        XCTAssertEqual(result.coverage?.map(\.source), [.desktop, .cli, .botOrCloud, .unknown])
+        XCTAssertEqual(result.coverage?.map(\.eventCount), [1, 1, 1, 1])
+        XCTAssertEqual(result.coverage?.first?.fields,
+                       ["clientType": 1, "eventId": 1, "deviceId": 1, "model": 1,
+                        "timestamp": 1, "tokenUsage.inputTokens": 1])
+        XCTAssertEqual(result.coverage?.dropFirst().first?.fields,
+                       ["clientType": 1, "requestId": 1, "clientId": 1, "tokenUsage.outputTokens": 1])
+        let output = String(decoding: try JSONEncoder().encode(result), as: UTF8.self)
+        for secret in [CursorAppAuthTests.fixtureToken, CursorAppAuthTests.fixturePassword,
+                       "fixture-email@example.invalid", "fixture-event-body", "fixture-account",
+                       "private-device", "private-model-name", "fixture-client"] {
+            XCTAssertFalse(output.contains(secret))
+        }
+    }
+
+    func testProbeSeparatesHTTPDecodeTruncatedAndValidEmptyResponses() async {
+        let probe = makeProbe { CursorAppAuthTests.fixtureToken }
+        let cases: [(Int, String, CursorAccountEventsDiagnostic.State)] = [
+            (401, "fixture-secret-error-body", .httpError),
+            (503, "fixture-secret-error-body", .httpError),
+            (200, "fixture-secret-error-body", .decodeError),
+            (200, "{\"totalUsageEventsCount\":-1,\"usageEventsDisplay\":[]}", .decodeError),
+            (200, "{\"totalUsageEventsCount\":1,\"usageEventsDisplay\":[]}", .truncated),
+            (206, "fixture-secret-error-body", .truncated),
+            (200, "{\"totalUsageEventsCount\":0,\"usageEventsDisplay\":[]}", .empty)
+        ]
+        for (status, body, expected) in cases {
+            CursorCostStubURLProtocol.handler = { _ in (status, Data(body.utf8)) }
+            let result = await probe.run(sourceEnabled: true, now: CursorAppAuthTests.fixtureNow)
+            XCTAssertEqual(result.state, expected)
+            XCTAssertEqual(result.httpStatus, status)
+            if expected == .httpError {
+                XCTAssertNil(result.responseShape)
+            } else {
+                XCTAssertNotNil(result.responseShape)
+            }
+            if expected == .empty {
+                XCTAssertEqual(result.coverage, [])
+            } else {
+                XCTAssertNil(result.coverage)
+            }
+        }
+        CursorCostStubURLProtocol.handler = { _ in throw URLError(.notConnectedToInternet) }
+        let transportFailure = await probe.run(sourceEnabled: true, now: CursorAppAuthTests.fixtureNow)
+        XCTAssertEqual(transportFailure.state, .transportError)
+    }
+
+    func testDecodeShapeExportsOnlyKeysFromTheirSchema() async throws {
+        let raw = """
+        {"model":"private-account","rootAccountABC123":true,
+         "usageEventsDisplay":[{"timestamp":1900000000000,
+           "eventAccountABC123":"private-event-body","tokenUsage":{"inputTokens":"bad-number",
+           "meterAccountABC123":23}}]}
+        """
+        let result = await shapeProbe(raw)
+        XCTAssertEqual(result.state, .decodeError)
+        let shape = try XCTUnwrap(result.responseShape)
+        XCTAssertEqual(result.httpStatus, 200)
+        XCTAssertEqual(shape.contentType, "application/json")
+        XCTAssertEqual(shape.responseBytes, raw.utf8.count)
+        XCTAssertEqual(shape.isJSON, true)
+        XCTAssertEqual(shape.topLevelType, .object)
+        XCTAssertEqual(shape.topLevelKeys?.map(\.name), ["usageEventsDisplay"])
+        XCTAssertEqual(shape.topLevelRedactedKeyCount, 2)
+        let item = try XCTUnwrap(shape.topLevelKeys?.first)
+        XCTAssertEqual(item.arrayLength, 1)
+        XCTAssertEqual(item.firstElementType, .object)
+        XCTAssertEqual(item.firstElementKeys?.keys.map(\.name), ["timestamp", "tokenUsage"])
+        XCTAssertEqual(item.firstElementKeys?.redactedKeyCount, 1)
+        let tokenUsage = try XCTUnwrap(item.firstElementKeys?.keys.last?.objectKeys)
+        XCTAssertEqual(tokenUsage.keys, [.init(name: "inputTokens", type: .string)])
+        XCTAssertEqual(tokenUsage.redactedKeyCount, 1)
+        let output = String(decoding: try JSONEncoder().encode(result), as: UTF8.self)
+        for secret in ["rootAccountABC123", "eventAccountABC123", "meterAccountABC123",
+                       "private-account", "private-event-body", "bad-number"] {
+            XCTAssertFalse(output.contains(secret))
+        }
+    }
+
+    func testDecodeFailureIdentifiesLaterElementFieldAndAcceptsKnownNumericStrings() async {
+        let malformed = await shapeProbe("""
+        {"usageEventsDisplay":[{"model":"fixture"},{"tokenUsage":{"inputTokens":"private-invalid-number"}}]}
+        """)
+        XCTAssertEqual(malformed.state, .decodeError)
+        XCTAssertEqual(malformed.decodeFailure, .init(
+            layer: .eventElement, field: "inputTokens", expected: [.number, .string], actual: .string
+        ))
+        let valid = await shapeProbe("""
+        {"usageEventsDisplay":[{"timestamp":"1900000000000","tokenUsage":{"inputTokens":"42"},"futureField":{}}]}
+        """)
+        XCTAssertEqual(valid.state, .events)
+        XCTAssertNil(valid.responseShape)
+        let arrayRoot = await shapeProbe("[{}]")
+        XCTAssertEqual(arrayRoot.decodeFailure, .init(
+            layer: .topLevel, field: nil, expected: [.object], actual: .array
+        ))
+    }
+
+    func testShapeOnlyClassifiesHTMLAndEmptyBodyAndDropsHeaderParameters() async throws {
+        CursorCostStubURLProtocol.contentType = "text/html; charset=utf-8; account=private-header-value"
+        let html = "<html>fixture-login-secret</html>"
+        let result = await shapeProbe(html)
+        XCTAssertEqual(result.responseShape?.contentType, "text/html")
+        XCTAssertEqual(result.responseShape?.firstByteCategory, .html)
+        XCTAssertEqual(result.responseShape?.isJSON, false)
+        XCTAssertEqual(result.responseShape?.responseBytes, html.utf8.count)
+        XCTAssertEqual(result.decodeFailure?.layer, .invalidJSON)
+        let output = String(decoding: try JSONEncoder().encode(result), as: UTF8.self)
+        XCTAssertFalse(output.contains("fixture-login-secret"))
+        XCTAssertFalse(output.contains("private-header-value"))
+        let empty = await shapeProbe("")
+        XCTAssertEqual(empty.state, .decodeError)
+        XCTAssertEqual(empty.responseShape?.responseBytes, 0)
+        XCTAssertEqual(empty.responseShape?.isJSON, false)
+        XCTAssertNil(empty.responseShape?.firstByteCategory)
+    }
+
+    func testShapeDescribesEmptyAndTruncatedPages() async {
+        let empty = await shapeProbe("{\"usageEventsDisplay\":[]}")
+        XCTAssertEqual(empty.state, .empty)
+        XCTAssertEqual(empty.responseShape?.topLevelKeys?.first?.arrayLength, 0)
+        let partial = await shapeProbe("{\"usageEventsDisplay\":[]}", status: 206)
+        XCTAssertEqual(partial.state, .truncated)
+        XCTAssertEqual(partial.httpStatus, 206)
+        XCTAssertEqual(partial.responseShape?.isJSON, true)
+    }
+
+    private func shapeProbe(_ body: String, status: Int = 200) async -> CursorAccountEventsDiagnostic {
+        let probe = makeProbe { CursorAppAuthTests.fixtureToken }
+        CursorCostStubURLProtocol.handler = { _ in (status, Data(body.utf8)) }
+        return await probe.run(sourceEnabled: true, now: CursorAppAuthTests.fixtureNow)
+    }
+
+    func testInitialEmptyLegacyObjectIsOmittedAndProbesV2() async {
+        let result = await billingProbe(legacy: "{}") { _ in
+            Self.response("{\"data\":[],\"pagination\":{\"hasMore\":false}}")
+        }
+        XCTAssertEqual(result.state, .legacyEndpointEmpty)
+        XCTAssertNil(result.decodeFailure)
+        XCTAssertNil(result.coverage)
+        XCTAssertEqual(result.billingItems?.state, .empty)
+        XCTAssertEqual(result.billingItems?.responseShape?.topLevelType, .object)
+    }
+
+    func testLegacyCountOnlyResponsePreservesTypedDecodeErrors() async {
+        let badCounts: [(String, CursorResponseShape.JSONType)] = [
+            ("true", .boolean), ("{}", .object), ("[]", .array), ("null", .null),
+            ("\"bad-count\"", .string), ("-1", .number)
+        ]
+        for (payload, type) in badCounts {
+            let result = await shapeProbe("{\"totalUsageEventsCount\":\(payload)}")
+            XCTAssertEqual(result.state, .decodeError)
+            XCTAssertEqual(result.decodeFailure, .init(
+                layer: .topLevel, field: "totalUsageEventsCount", expected: [.number, .string], actual: type
+            ))
+        }
+
+        let result = await shapeProbe("{\"totalUsageEventsCount\":17}")
+        XCTAssertEqual(result.state, .decodeError)
+        XCTAssertEqual(result.decodeFailure, .init(
+            layer: .topLevel, field: "usageEventsDisplay", expected: [.array], actual: .missing
+        ))
+    }
+
+    func testEmptyLegacyObjectDuringPaginationIsADecodeError() async {
+        let probe = makeProbe(pageSize: 1) { CursorAppAuthTests.fixtureToken }
+        var legacyRequests = 0
+        CursorCostStubURLProtocol.handler = { request in
+            if request.url?.path == "/api/dashboard/get-filtered-usage-events" {
+                legacyRequests += 1
+                return Self.response(legacyRequests == 1 ? "{\"usageEventsDisplay\":[{}]}" : "{}")
+            }
+            return Self.response("{\"data\":[]}")
+        }
+        let result = await probe.run(sourceEnabled: true, now: CursorAppAuthTests.fixtureNow)
+        XCTAssertEqual(legacyRequests, 2)
+        XCTAssertEqual(result.state, .decodeError)
+        XCTAssertNil(result.coverage)
+        XCTAssertEqual(result.decodeFailure, .init(
+            layer: .topLevel, field: "usageEventsDisplay", expected: [.array], actual: .missing
+        ))
+    }
+
+    func testV2SuccessProjectsNestedShapeAndCoverageWithoutResponseValues() async throws {
+        let secretFields = ["private-billing-item", "private-event-timestamp", "private-request", "private-email@example.invalid",
+                            "private-device", "private-model", "86753091", "private-event-body",
+                            "private-team-id", "userEmail", "details", CursorAppAuthTests.fixtureToken]
+        let result = await billingProbe(legacy: "{}") { request in
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertEqual(request.url?.host, "cursor.test")
+            XCTAssertNil(request.httpBody)
+            XCTAssertNil(request.httpBodyStream)
+            XCTAssertTrue(request.value(forHTTPHeaderField: "Cookie")?.hasSuffix(CursorAppAuthTests.fixtureToken) == true)
+            let components = try XCTUnwrap(URLComponents(url: XCTUnwrap(request.url), resolvingAgainstBaseURL: false))
+            let query = Dictionary(uniqueKeysWithValues: components.queryItems?.map { ($0.name, $0.value) } ?? [])
+            XCTAssertEqual(Set(query.keys), ["scope", "startTime", "endTime", "pageSize"])
+            XCTAssertEqual(query["scope"], "user")
+            XCTAssertEqual(query["pageSize"], "500")
+            XCTAssertNotNil(ISO8601DateFormatter().date(from: (query["startTime"] ?? nil) ?? ""))
+            XCTAssertNotNil(ISO8601DateFormatter().date(from: (query["endTime"] ?? nil) ?? ""))
+            for secret in secretFields { XCTAssertFalse(components.percentEncodedQuery?.contains(secret) == true) }
+            return Self.response("""
+            {"data":[{"billingItemId":"private-billing-item","eventTime":"private-event-timestamp","product":"grok-bot",
+              "requestId":"private-request","deviceId":"private-device",
+              "principal":{"id":"private-team-id"},"displayExtras":{"model":"private-model","userEmail":"private-email@example.invalid"},
+              "pricing":{"contracted":"86753091"},"usage":{"prompt-text-tokens":"86753091"},
+              "details":[{"body":"private-event-body"}]},
+              {"clientType":"cli","totalTokens":"3"}, {"clientType":"desktop"}, {"product":"cursor"}]}
+            """)
+        }
+        let v2 = try XCTUnwrap(result.billingItems)
+        XCTAssertEqual(v2.state, .events)
+        XCTAssertEqual(v2.coverage?.map(\.source), [.desktop, .cli, .botOrCloud, .unknown])
+        XCTAssertEqual(v2.coverage?.first { $0.source == .botOrCloud }?.fields["usage.inputTokens"], 1)
+        let data = try XCTUnwrap(v2.responseShape?.topLevelKeys?.first { $0.name == "data" })
+        let fields = try XCTUnwrap(data.firstElementKeys?.keys)
+        XCTAssertEqual(data.arrayLength, 4)
+        XCTAssertEqual(fields.first { $0.name == "displayExtras" }?.objectKeys?.keys.map(\.name), ["model"])
+        XCTAssertEqual(fields.first { $0.name == "displayExtras" }?.objectKeys?.redactedKeyCount, 1)
+        XCTAssertEqual(fields.first { $0.name == "principal" }?.objectKeys?.redactedKeyCount, 1)
+        XCTAssertEqual(data.firstElementKeys?.redactedKeyCount, 1)
+        XCTAssertEqual(fields.first { $0.name == "usage" }?.objectKeys?.keys.map(\.name), ["prompt-text-tokens"])
+        XCTAssertEqual(fields.first { $0.name == "usage" }?.objectKeys?.redactedKeyCount, 0)
+        let output = String(decoding: try JSONEncoder().encode(result), as: UTF8.self)
+        for secret in secretFields { XCTAssertFalse(output.contains(secret)) }
+    }
+
+    func testV2StatisticsCountEnumsCrossTabsAndUnknownSources() async throws {
+        let fixture = """
+        {"data":[
+          {"product":"cursor","usageType":"included","chargeCategory":"usage","hasTokenMeters":true,
+           "principal":{"type":"user","id":"private-principal-id"},"billingItemId":"private-billing-id",
+           "eventTime":"2026-12-02T00:00:00.123+02:00",
+           "displayExtras":{"userEmail":"fixture-email@example.invalid","displayLabel":"private-label-text"},
+           "pricing":{"currency":"USD","contracted":"0.000"},
+           "totalTokens":"10","usage":{"prompt-text-tokens":"1","cached-prompt-text-tokens":2,
+             "cache-write-text-tokens":"3","completion-text-tokens":"4","meter.extra":1,"9private-meter":2}},
+          {"product":"cursor","usageType":"on_demand","chargeCategory":"usage","hasTokenMeters":false,
+           "principal":{"type":"team"},"billingItemId":"private-billing-id","eventTime":"2026-12-01T22:00:00Z",
+           "displayExtras":{"model":"fixture-model"},"pricing":{"currency":"EUR","contracted":"86753091"},
+           "totalTokens":"9","usage":{"Prompt text tokens":"1","Cached prompt text tokens":"2",
+             "Cache write text tokens":"3","Completion text tokens":"4"}},
+          {"product":"grok-bot","usageType":"included","chargeCategory":"grant","billingItemId":"private-unique-id",
+           "eventTime":1796256000,"pricing":{"currency":"USD","contracted":"0oops"}},
+          {"product":"cursor","eventTime":"1796256000123","clientType":"fixture-unmapped-client"}
+        ]}
+        """
+        let result = await billingProbe(legacy: "{}") { _ in Self.response(fixture) }
+        let stats = try XCTUnwrap(result.billingItems?.statistics)
+        XCTAssertEqual(stats.enumCounts["product"], ["cursor": 3, "grok-bot": 1])
+        XCTAssertEqual(stats.enumCounts["usageType"], ["included": 2, "on_demand": 1, "<missing>": 1])
+        XCTAssertEqual(stats.enumCounts["chargeCategory"], ["usage": 2, "grant": 1, "<missing>": 1])
+        XCTAssertEqual(stats.enumCounts["principal.type"], ["user": 1, "team": 1, "<missing>": 2])
+        XCTAssertEqual(stats.enumCounts["pricing.currency"], ["USD": 2, "EUR": 1, "<missing>": 1])
+        XCTAssertEqual(stats.enumCounts["hasTokenMeters"], ["true": 1, "false": 1, "<missing>": 2])
+        XCTAssertEqual(stats.productByUsageType["cursor"], ["included": 1, "on_demand": 1, "<missing>": 1])
+        XCTAssertEqual(stats.productByModelPresence["cursor"], ["present": 1, "missing": 2])
+        XCTAssertEqual(stats.productByPrincipalType["cursor"], ["user": 1, "team": 1, "<missing>": 1])
+        XCTAssertEqual(stats.unknownProductByUsageType, ["cursor": ["included": 1, "on_demand": 1, "<missing>": 1]])
+        XCTAssertEqual(stats.unknownSourceReasons, ["noClientTypeOrBotHint": 2, "unrecognizedClientType": 1])
+        XCTAssertEqual(result.billingItems?.coverage?.first { $0.source == .botOrCloud }?.eventCount, 1)
+        XCTAssertEqual(result.billingItems?.coverage?.first { $0.source == .unknown }?.eventCount, 3)
+
+        XCTAssertEqual(stats.eventTime.formats, [
+            "iso8601FractionalSeconds": 1, "iso8601Seconds": 1, "epochSeconds": 1, "epochMilliseconds": 1
+        ])
+        XCTAssertEqual(stats.eventTime.maxRowsInOneSecond, 2)
+        XCTAssertEqual(stats.billingItemIDs, .init(
+            rowsWithID: 3, distinctIDs: 2, repeatedRows: 1, uniqueAcrossAllRows: false
+        ))
+        XCTAssertEqual(stats.tokenTotalsMatch, .init(matchingRows: 1, comparableRows: 2))
+        XCTAssertEqual(stats.contractedPriceIsZero, .init(matchingRows: 1, comparableRows: 2))
+        let fields = try XCTUnwrap(result.billingItems?.responseShape?.topLevelKeys?.first?.firstElementKeys?.keys)
+        let usage = try XCTUnwrap(fields.first { $0.name == "usage" }?.objectKeys)
+        XCTAssertEqual(usage.keys.map(\.name), [
+            "cache-write-text-tokens", "cached-prompt-text-tokens", "completion-text-tokens", "prompt-text-tokens"
+        ])
+        XCTAssertEqual(usage.redactedKeyCount, 2)
+
+        let output = String(decoding: try JSONEncoder().encode(result), as: UTF8.self)
+        for secret in ["private-principal-id", "private-billing-id", "private-unique-id", "fixture-email@example.invalid",
+                       "private-label-text", "fixture-model", "fixture-unmapped-client", "86753091", "2026-12-02T00:00", "1796256000123", "9private-meter", "meter.extra",
+                       "earliestUTCDate", "latestUTCDate", "2026-12-01", "2026-12-03"] {
+            XCTAssertFalse(output.contains(secret))
+        }
+    }
+
+    func testV2EnumBucketsNeverExportUnknownValuesOrCrossTabLabels() async throws {
+        let fixture = """
+        {"data":[{"product":"grok-chat","usageType":"included","principal":{"type":"user"}},
+          {"product":"AccountABC123","usageType":"PlanABC123","principal":{"type":"PrincipalABC123"},
+           "chargeCategory":"ChargeABC123","pricing":{"currency":"CurrencyABC123"},"hasTokenMeters":"true"},
+          {"product":true,"usageType":7,"principal":{"type":"cursor"},"hasTokenMeters":true}]}
+        """
+        let result = await billingProbe(legacy: "{}") { _ in Self.response(fixture) }
+        let stats = try XCTUnwrap(result.billingItems?.statistics)
+        XCTAssertEqual(stats.enumCounts["product"], ["grok-chat": 1, "<other>": 2])
+        XCTAssertEqual(stats.enumCounts["usageType"], ["included": 1, "<other>": 2])
+        XCTAssertEqual(stats.enumCounts["principal.type"], ["user": 1, "<other>": 2])
+        XCTAssertEqual(stats.enumCounts["chargeCategory"], ["<other>": 1, "<missing>": 2])
+        XCTAssertEqual(stats.enumCounts["pricing.currency"], ["<other>": 1, "<missing>": 2])
+        XCTAssertEqual(stats.enumCounts["hasTokenMeters"], ["<other>": 1, "true": 1, "<missing>": 1])
+        XCTAssertEqual(stats.productByUsageType["<other>"], ["<other>": 2])
+        XCTAssertEqual(stats.productByPrincipalType["<other>"], ["<other>": 2])
+        XCTAssertEqual(stats.unknownProductByUsageType, stats.productByUsageType)
+        let serialized = String(decoding: try JSONEncoder().encode(result), as: UTF8.self)
+        XCTAssertFalse(serialized.contains("ABC123"))
+    }
+
+    func testV2StatisticsCombinePagesAndReportMissingDenominators() async throws {
+        let unique = await billingProbe(legacy: "{}") { req in
+            if URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?.queryItems?.last?.name != "cursor" {
+                return Self.response("""
+                {"data":[{"billingItemId":"fixture-a","product":"cursor","usageType":"included"}],
+                 "pagination":{"hasMore":true,"nextCursor":"fixture-next"}}
+                """)
+            }
+            return Self.response("""
+            {"data":[{"billingItemId":"fixture-b","product":"cursor","usageType":"included"}]}
+            """)
+        }
+        let uniqueStats = try XCTUnwrap(unique.billingItems?.statistics)
+        XCTAssertEqual(uniqueStats.billingItemIDs.uniqueAcrossAllRows, true)
+        XCTAssertEqual(uniqueStats.productByUsageType["cursor"]?["included"], 2)
+        XCTAssertNil(uniqueStats.tokenTotalsMatch.fraction)
+        XCTAssertNil(uniqueStats.contractedPriceIsZero.fraction)
+
+        let missing = await billingProbe(legacy: "{}") { _ in
+            Self.response("{\"data\":[{}, {\"billingItemId\":\"fixture-c\",\"eventTime\":\"malformed\",\"pricing\":{\"contracted\":\"-0e+999\"}}]}")
+        }
+        let missingStats = try XCTUnwrap(missing.billingItems?.statistics)
+        XCTAssertNil(missingStats.billingItemIDs.uniqueAcrossAllRows)
+        XCTAssertEqual(missingStats.eventTime.formats, ["missing": 1, "unrecognized": 1])
+        XCTAssertEqual(missingStats.contractedPriceIsZero, .init(matchingRows: 1, comparableRows: 1))
+    }
+
+    func testV2PaginationUsesOpaqueCursorAndSharesLegacyPageBudget() async throws {
+        var v2Requests = 0
+        let result = await billingProbe(legacy: "{\"unexpected\":1}", maxPages: 4) { request in
+            v2Requests += 1
+            let query = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems
+            if v2Requests == 1 {
+                XCTAssertNil(query?.first { $0.name == "cursor" })
+                return Self.response("""
+                {"data":[{"clientType":"cli"}],"pagination":{"hasMore":true,"nextCursor":"private+page="}}
+                """)
+            }
+            if v2Requests == 2 {
+                XCTAssertEqual(query?.first { $0.name == "cursor" }?.value, "private+page=")
+                XCTAssertTrue(request.url?.absoluteString.contains("private%2Bpage") == true)
+                return Self.response("""
+                {"data":[{"clientType":"cli"}],"pagination":{"hasMore":true,"nextCursor":"terminal-page"}}
+                """)
+            }
+            XCTAssertEqual(query?.first { $0.name == "cursor" }?.value, "terminal-page")
+            return Self.response("{\"data\":[],\"pagination\":{\"hasMore\":false}}")
+        }
+        XCTAssertEqual(result.state, .decodeError)
+        XCTAssertEqual(result.billingItems?.coverage?.first?.eventCount, 2)
+        XCTAssertEqual(v2Requests, 3)
+        XCTAssertEqual(result.billingItems?.responseShape?.topLevelKeys?.first?.arrayLength, 1)
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(result), as: UTF8.self).contains("private+page="))
+
+        let capped = await billingProbe(legacy: "{}", maxPages: 2) { _ in
+            Self.response("{\"data\":[{}],\"pagination\":{\"hasMore\":true,\"nextCursor\":\"fixture-next\"}}")
+        }
+        XCTAssertEqual(capped.billingItems?.state, .truncated)
+        XCTAssertNil(capped.billingItems?.coverage)
+        XCTAssertEqual(capped.billingItems?.responseShape?.topLevelType, .object)
+    }
+
+    func testV2RejectsInvalidCursorLengthAndCharactersBeforeAnotherRequest() async throws {
+        for cursor in ["", String(repeating: "c", count: 4097), "has space", "has%20escape", "非ASCII", "a&b", "a.b"] {
+            try await assertRejectedCursor(cursor)
+        }
+    }
+
+    func testV2RejectsRawAndEncodedTokenReflectionsBeforeAnotherRequest() async throws {
+        let token = CursorAppAuthTests.fixtureToken
+        let opaque = "fixture-opaque-token"
+        let opaqueCookie = "WorkosCursorSessionToken=fixture-user%3A%3A" + opaque
+        try await assertRejectedCursor(token)
+        try await assertRejectedCursor(opaque, cookieHeader: opaqueCookie)
+        try await assertRejectedCursor("prefix-" + opaque + "-suffix", cookieHeader: opaqueCookie)
+
+        // This fixture's encoding contains +, / and padding, so the variants differ.
+        let alternate = "aa>aa?x"
+        let alternateCookie = "WorkosCursorSessionToken=fixture-user%3A%3Aaa%3Eaa%3Fx"
+        let base64 = Data(alternate.utf8).base64EncodedString()
+        let base64URL = base64.replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+        for encoding in [base64, base64URL] {
+            try await assertRejectedCursor(encoding, cookieHeader: alternateCookie)
+            try await assertRejectedCursor("prefix-" + encoding.replacingOccurrences(of: "=", with: "") + "-suffix",
+                                           cookieHeader: alternateCookie)
+        }
+    }
+
+    private func assertRejectedCursor(_ cursor: String, cookieHeader: String? = nil) async throws {
+        let page = try JSONSerialization.data(withJSONObject: [
+            "data": [], "pagination": ["hasMore": true, "nextCursor": cursor]
+        ])
+        var requests = 0
+        let result = await billingProbe(legacy: "{}", cookieHeader: cookieHeader) { _ in
+            requests += 1
+            return (200, page)
+        }
+        XCTAssertEqual(requests, 1)
+        XCTAssertEqual(result.billingItems?.state, .decodeError)
+        XCTAssertEqual(result.billingItems?.decodeFailure?.field, "nextCursor")
+    }
+
+    func testV2MalformedHTMLAndOversizeReturnShapeWithoutCoverage() async {
+        let invalid = await billingProbe(legacy: "{}") { _ in
+            Self.response("{\"data\":[{\"displayExtras\":{\"model\":23}}]}")
+        }
+        XCTAssertEqual(invalid.billingItems?.state, .decodeError)
+        XCTAssertEqual(invalid.billingItems?.decodeFailure, .init(
+            layer: .eventElement, field: "model", expected: [.string], actual: .number
+        ))
+        XCTAssertNil(invalid.billingItems?.coverage)
+        XCTAssertNotNil(invalid.billingItems?.responseShape)
+
+        let html = await billingProbe(legacy: "{}") { _ in Self.response("<html>private-login</html>") }
+        XCTAssertEqual(html.billingItems?.state, .decodeError)
+        XCTAssertEqual(html.billingItems?.responseShape?.firstByteCategory, .html)
+        XCTAssertEqual(html.billingItems?.responseShape?.isJSON, false)
+
+        let oversized = await billingProbe(legacy: "{}", pageBytes: 64) { _ in
+            (200, Data(repeating: 65, count: 65))
+        }
+        XCTAssertEqual(oversized.billingItems?.state, .truncated)
+        XCTAssertEqual(oversized.billingItems?.responseShape?.responseBytes, 65)
+        XCTAssertNil(oversized.billingItems?.responseShape?.isJSON)
+    }
+
+    func testV2IsSkippedForPopulatedLegacyAndHTTPFailure() async {
+        for (status, legacy) in [(200, "{\"usageEventsDisplay\":[{}]}"), (403, "{}")] {
+            let result = await billingProbe(legacy: legacy, legacyStatus: status) { _ in
+                XCTFail("V2 must not run for this legacy result")
+                return (500, Data())
+            }
+            XCTAssertNil(result.billingItems)
+        }
+    }
+
+    private func billingProbe(
+        legacy: String, legacyStatus: Int = 200, maxPages: Int = 20, pageBytes: Int = 4 * 1024 * 1024,
+        cookieHeader: String? = nil,
+        handler: @escaping (URLRequest) throws -> (Int, Data)
+    ) async -> CursorAccountEventsDiagnostic {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [CursorCostStubURLProtocol.self]
+        let fetcher = CursorCostUsageFetcher(
+            session: URLSession(configuration: config, delegate: CursorProbeRedirectPolicy(), delegateQueue: nil),
+            baseURL: URL(string: "https://cursor.test")!, maxPages: maxPages, diagnosticPageByteLimit: pageBytes
+        )
+        CursorCostStubURLProtocol.handler = { request in
+            if request.url?.path == "/api/dashboard/get-filtered-usage-events" {
+                return (legacyStatus, Data(legacy.utf8))
+            }
+            XCTAssertEqual(request.url?.path, "/api/dashboard/v2/query-billing-items")
+            return try handler(request)
+        }
+        return await fetcher.diagnose(
+            cookieHeader: cookieHeader ?? ("WorkosCursorSessionToken=fixture-user%3A%3A" + CursorAppAuthTests.fixtureToken),
+            since: CursorAppAuthTests.fixtureNow.addingTimeInterval(-86_400), until: CursorAppAuthTests.fixtureNow
+        )
+    }
+
+    func testDisabledOrMissingCredentialProbeDoesNotUseTransportOrKeychain() async {
+        let keychain = CursorFakeSafeStorage(.failed)
+        CursorCostStubURLProtocol.handler = { _ in
+            XCTFail("The probe must not open a connection without a credential")
+            throw URLError(.cancelled)
+        }
+        let probe = makeProbe(keychain: keychain) {
+            XCTFail("The disabled probe must not open the database")
+            return CursorAppAuthTests.fixtureEncrypted
+        }
+        let disabled = await probe.run(sourceEnabled: false)
+        let missing = await makeProbe(keychain: keychain) { nil }.run(sourceEnabled: true)
+        let readFailure = await makeProbe(keychain: keychain) { throw CocoaError(.fileReadNoPermission) }
+            .run(sourceEnabled: true)
+        XCTAssertEqual(disabled.state, .disabled)
+        XCTAssertEqual(missing.state, .noCredential)
+        XCTAssertEqual(readFailure.state, .credentialReadFailed)
+        XCTAssertTrue(keychain.interactions.isEmpty)
+    }
+
+    func testProbeSettingsGateAndThrottle() async {
+        let guardedProbe = makeProbe {
+            XCTFail("A disabled probe must not open the credential store")
+            return nil
+        }
+        var settings = AppSettings.default
+        settings.setCoreProviderVisible(true, for: .cursor)
+        settings.mcpServer.allowRefreshTools = false
+        let time = CursorAppAuthTests.fixtureNow
+        let disabled = await guardedProbe.run(settings: settings, mock: false, demo: false, retry: true, now: time)
+        XCTAssertEqual(disabled.state, .disabled)
+        settings.mcpServer.allowRefreshTools = true
+        settings.costData.privacyModeEnabled = true
+        let privacy = await guardedProbe.run(settings: settings, mock: false, demo: false, now: time)
+        XCTAssertEqual(privacy.state, .disabled)
+        settings.costData.privacyModeEnabled = false
+        let mock = await guardedProbe.run(settings: settings, mock: true, demo: false, now: time)
+        let demo = await guardedProbe.run(settings: settings, mock: false, demo: true, now: time)
+        XCTAssertEqual(mock.state, .disabled)
+        XCTAssertEqual(demo.state, .disabled)
+        settings.setCoreProviderVisible(false, for: .cursor)
+        let hidden = await guardedProbe.run(settings: settings, mock: false, demo: false, now: time)
+        XCTAssertEqual(hidden.state, .disabled)
+        settings.setCoreProviderVisible(true, for: .cursor)
+        let probe = makeProbe { nil }
+        let accepted = await probe.run(settings: settings, mock: false, demo: false, now: time)
+        let throttled = await probe.run(settings: settings, mock: false, demo: false, retry: true, now: time)
+        let later = await probe.run(settings: settings, mock: false, demo: false, now: time.addingTimeInterval(20))
+        XCTAssertEqual(accepted.state, .noCredential)
+        XCTAssertEqual(throttled.state, .throttled)
+        XCTAssertEqual(later.state, .noCredential)
+    }
+
+    func testProbeSingleFlightRejectsRetryWhileKeychainReadIsPending() async {
+        let entered = expectation(description: "fake Keychain read entered")
+        let release = DispatchSemaphore(value: 0)
+        let keychain = CursorBlockingKeychain(entered: entered, release: release)
+        let probe = CursorAccountEventsProbe(
+            auth: CursorDiagnosticAuth(keychain: keychain),
+            readToken: { CursorAppAuthTests.fixtureEncrypted },
+            fetcher: CursorCostUsageFetcher(baseURL: URL(string: "https://cursor.test")!)
+        )
+        var settings = AppSettings.default
+        settings.mcpServer.allowRefreshTools = true
+        settings.setCoreProviderVisible(true, for: .cursor)
+        let enabled = settings
+        let now = CursorAppAuthTests.fixtureNow
+        async let first = probe.run(settings: enabled, mock: false, demo: false, now: now)
+        await fulfillment(of: [entered], timeout: 2)
+        let concurrent = await probe.run(settings: enabled, mock: false, demo: false, retry: true, now: now)
+        release.signal()
+        let result = await first
+        XCTAssertEqual(concurrent.state, .inProgress)
+        XCTAssertEqual(result.state, .keychainDenied)
+    }
+
+    func testProbeMarksOversizedPageAndTwentyPageCapTruncated() async {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [CursorCostStubURLProtocol.self]
+        let fetcher = CursorCostUsageFetcher(
+            session: URLSession(configuration: config), baseURL: URL(string: "https://cursor.test")!,
+            pageSize: 1, maxPages: 20, diagnosticPageByteLimit: 128
+        )
+        CursorCostStubURLProtocol.handler = { _ in (200, Data(repeating: 65, count: 129)) }
+        let now = CursorAppAuthTests.fixtureNow
+        let oversized = await fetcher.diagnose(cookieHeader: "fixture", since: now, until: now)
+        XCTAssertEqual(oversized.state, .truncated)
+        XCTAssertEqual(oversized.responseShape?.responseBytes, 129)
+        XCTAssertEqual(oversized.responseShape?.bodyComplete, false)
+        XCTAssertNil(oversized.responseShape?.isJSON)
+        var pages = 0
+        CursorCostStubURLProtocol.handler = { _ in
+            pages += 1
+            return Self.response("{\"usageEventsDisplay\":[{}]}")
+        }
+        let capped = await fetcher.diagnose(cookieHeader: "fixture", since: now, until: now)
+        XCTAssertEqual(capped.state, .truncated)
+        XCTAssertEqual(pages, 20)
+    }
+
+    func testProbeTotalNetworkDeadlineCancelsStalledPage() async {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [CursorStalledPageURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let probe = CursorAccountEventsProbe(
+            auth: CursorDiagnosticAuth(keychain: CursorFakeSafeStorage(.failed)),
+            readToken: { CursorAppAuthTests.fixtureToken },
+            fetcher: CursorCostUsageFetcher(session: session, baseURL: URL(string: "https://cursor.test")!),
+            networkTimeout: 0.05
+        )
+        let result = await probe.run(sourceEnabled: true, now: CursorAppAuthTests.fixtureNow)
+        XCTAssertEqual(result.state, .timedOut)
+    }
+
+    func testCursorProbeRedirectPolicyRefusesForwardingCredential() async throws {
+        let from = try XCTUnwrap(URL(string: "https://cursor.test/api/dashboard/v2/query-billing-items"))
+        let to = try XCTUnwrap(URL(string: "https://other.test"))
+        let response = try XCTUnwrap(HTTPURLResponse(url: from, statusCode: 302, httpVersion: nil, headerFields: nil))
+        let session = URLSession(configuration: .ephemeral)
+        let task = session.dataTask(with: from)
+        defer { task.cancel(); session.invalidateAndCancel() }
+        var redirect = URLRequest(url: to)
+        redirect.setValue("fixture", forHTTPHeaderField: "Cookie")
+        let request: URLRequest? = await withCheckedContinuation { continuation in
+            CursorProbeRedirectPolicy().urlSession(
+                session, task: task, willPerformHTTPRedirection: response, newRequest: redirect
+            ) { continuation.resume(returning: $0) }
+        }
+        XCTAssertNil(request)
+    }
+
+    private func makeProbe(
+        keychain: CursorFakeSafeStorage = CursorFakeSafeStorage(.failed),
+        pageSize: Int = 1_000,
+        readToken: @escaping @Sendable () throws -> String?
+    ) -> CursorAccountEventsProbe {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [CursorCostStubURLProtocol.self]
+        return CursorAccountEventsProbe(
+            auth: CursorDiagnosticAuth(keychain: keychain),
+            readToken: readToken,
+            fetcher: CursorCostUsageFetcher(
+                session: URLSession(configuration: configuration),
+                baseURL: URL(string: "https://cursor.test")!, pageSize: pageSize
+            )
+        )
     }
 
     func testBuildsSnapshotFromCursorEventsAndAttributesGrokBotRows() async throws {
@@ -457,6 +1096,7 @@ final class CursorCostUsageFetcherTests: XCTestCase {
 
 private final class CursorCostStubURLProtocol: URLProtocol {
     static var handler: ((URLRequest) throws -> (Int, Data))?
+    static var contentType = "application/json"
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -469,7 +1109,7 @@ private final class CursorCostStubURLProtocol: URLProtocol {
                 url: request.url!,
                 statusCode: status,
                 httpVersion: nil,
-                headerFields: ["Content-Type": "application/json"]
+                headerFields: ["Content-Type": Self.contentType]
             )!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: body)
@@ -489,4 +1129,24 @@ private final class CursorCostStubURLProtocol: URLProtocol {
         XCTAssertFalse(CursorCostUsageFetcher.isGrokBot(clientType: "cursor", model: "cursor-grok-4.6-xhigh-fast"))
         XCTAssertFalse(CursorCostUsageFetcher.isGrokBot(clientType: nil, model: "gpt-5.6-luna-high"))
     }
+}
+
+
+private struct CursorBlockingKeychain: CursorSafeStorageReading {
+    let entered: XCTestExpectation
+    let release: DispatchSemaphore
+
+    func read(allowInteraction: Bool) -> CursorSafeStorageResult {
+        entered.fulfill()
+        _ = release.wait(timeout: .now() + 3)
+        return .denied
+    }
+}
+
+
+private final class CursorStalledPageURLProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {}
+    override func stopLoading() {}
 }

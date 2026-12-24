@@ -444,7 +444,8 @@ private final class Pass {
             } || Set(named.filter { $0.binding == "bind" }.map(\.writer)).count > 1
             let keeps = named.contains {
                 $0.writer == r.writer && $0.binding == r.binding && $0.hour == r.hour && $0.start == r.start
-                    && $0.markerHead == r.markerHead && $0.markerHash == r.markerHash
+                    && (r.markerHead == 0 || $0.markerHead == r.markerHead)
+                    && (r.markerHash.isEmpty || $0.markerHash == r.markerHash)
             }
             let cited = Set(r.resolves)
             let byDigest = Dictionary(input.handoffs.map { ($0.digest, $0.resolves) }, uniquingKeysWith: { lhs, _ in lhs })
