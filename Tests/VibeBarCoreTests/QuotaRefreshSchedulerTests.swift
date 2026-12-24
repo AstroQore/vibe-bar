@@ -3,9 +3,9 @@ import XCTest
 
 @MainActor
 final class QuotaRefreshSchedulerTests: XCTestCase {
-    func testTriggerRefreshRunsSupplementalRefreshEvenWithoutAccounts() {
+    func testTriggerRefreshRunsSupplementalRefreshEvenWithoutAccounts() throws {
         var supplementalRefreshCount = 0
-        let service = QuotaService(adapters: [:], mockProvider: { false })
+        let service = try makeQuotaService(adapters: [:], mockProvider: { false })
         let scheduler = QuotaRefreshScheduler(
             service: service,
             accountsProvider: { [] },
@@ -20,9 +20,9 @@ final class QuotaRefreshSchedulerTests: XCTestCase {
         XCTAssertEqual(supplementalRefreshCount, 1)
     }
 
-    func testPopoverOpenRefreshHonorsToggleAndCooldown() {
+    func testPopoverOpenRefreshHonorsToggleAndCooldown() throws {
         var refreshCount = 0
-        let service = QuotaService(adapters: [:], mockProvider: { false })
+        let service = try makeQuotaService(adapters: [:], mockProvider: { false })
         let scheduler = QuotaRefreshScheduler(
             service: service,
             accountsProvider: { [] },
@@ -54,9 +54,9 @@ final class QuotaRefreshSchedulerTests: XCTestCase {
         XCTAssertEqual(refreshCount, 2)
     }
 
-    func testCredentialFailureDoesNotPoisonVisibleCachedQuota() async {
+    func testCredentialFailureDoesNotPoisonVisibleCachedQuota() async throws {
         let account = AccountIdentity(id: "cached-claude", tool: .claude, source: .oauthCLI)
-        let service = QuotaService(
+        let service = try makeQuotaService(
             adapters: [.claude: SequenceAdapter(results: [
                 .success(AccountQuota(
                     accountId: account.id,
@@ -81,10 +81,10 @@ final class QuotaRefreshSchedulerTests: XCTestCase {
         XCTAssertNil(service.lastErrorByAccount[account.id])
     }
 
-    func testCredentialFailureSurfacesWhenCachedQuotaIsStale() async {
+    func testCredentialFailureSurfacesWhenCachedQuotaIsStale() async throws {
         let account = AccountIdentity(id: "stale-gemini", tool: .gemini, source: .webCookie)
         let staleDate = Date().addingTimeInterval(-2 * 3_600)
-        let service = QuotaService(
+        let service = try makeQuotaService(
             adapters: [.gemini: SequenceAdapter(tool: .gemini, results: [
                 .success(AccountQuota(
                     accountId: account.id,
@@ -108,10 +108,10 @@ final class QuotaRefreshSchedulerTests: XCTestCase {
         XCTAssertEqual(fallback.buckets.count, 1)
     }
 
-    func testExpiredResetMakesFreshCacheRefreshable() async {
+    func testExpiredResetMakesFreshCacheRefreshable() async throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let account = AccountIdentity(id: "expired-reset", tool: .antigravity, source: .localProbe)
-        let service = QuotaService(
+        let service = try makeQuotaService(
             adapters: [.antigravity: SequenceAdapter(tool: .antigravity, results: [
                 .success(AccountQuota(
                     accountId: account.id,
@@ -153,7 +153,7 @@ final class QuotaRefreshSchedulerTests: XCTestCase {
             resetAt: now.addingTimeInterval(18_000),
             rawWindowSeconds: 18_000
         )
-        let service = QuotaService(
+        let service = try makeQuotaService(
             adapters: [.antigravity: SequenceAdapter(tool: .antigravity, results: [
                 .success(AccountQuota(
                     accountId: account.id,
@@ -191,7 +191,7 @@ final class QuotaRefreshSchedulerTests: XCTestCase {
     /// The X Subscription stops *polling* Cursor's account, never a refresh
     /// a caller asked for by name: MCP `quota.refresh` with `tools: ["cursor"]`
     /// must still reach a missing or expired Cursor cache.
-    func testAutomaticFilterSparesARefreshThatNamesTheTool() async {
+    func testAutomaticFilterSparesARefreshThatNamesTheTool() async throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let grok = AccountIdentity(id: "oauth-grok", tool: .grok, source: .oauthCLI)
         let cursor = AccountIdentity(id: "misc-cursor", tool: .cursor, source: .cliDetected)
@@ -201,7 +201,7 @@ final class QuotaRefreshSchedulerTests: XCTestCase {
                                   resetAt: now.addingTimeInterval(86_400), rawWindowSeconds: 604_800)],
             queriedAt: now, xSubscription: true)
         let cursorQuota = AccountQuota(accountId: cursor.id, tool: .cursor, buckets: [], queriedAt: now)
-        let service = QuotaService(
+        let service = try makeQuotaService(
             adapters: [
                 .grok: SequenceAdapter(tool: .grok, results: [.success(unifiedGrok)]),
                 .cursor: SequenceAdapter(tool: .cursor, results: [.success(cursorQuota)])
@@ -228,7 +228,7 @@ final class QuotaRefreshSchedulerTests: XCTestCase {
         XCTAssertNotNil(service.cachedQuota(for: cursor.id))
     }
 
-    func testFullRefreshQueuesAccountsMissingFromActiveStaleWalk() async {
+    func testFullRefreshQueuesAccountsMissingFromActiveStaleWalk() async throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let stale = AccountIdentity(id: "stale-a", tool: .antigravity, source: .localProbe)
         let other = AccountIdentity(id: "full-b", tool: .claude, source: .oauthCLI)
@@ -246,7 +246,7 @@ final class QuotaRefreshSchedulerTests: XCTestCase {
                 queriedAt: now
             )
         }
-        let service = QuotaService(
+        let service = try makeQuotaService(
             adapters: [
                 .antigravity: SequenceAdapter(tool: .antigravity, results: [
                     .success(quota(stale, reset: now.addingTimeInterval(-1))),
@@ -278,12 +278,12 @@ final class QuotaRefreshSchedulerTests: XCTestCase {
     /// `quota.refresh {tools:[...]}` without `force` reaches this method, so a
     /// scoped ask must not sweep the providers the caller did not name — and
     /// an explicitly empty list must select nothing rather than everything.
-    func testStaleCacheRefreshHonorsTheToolsFilter() async {
+    func testStaleCacheRefreshHonorsTheToolsFilter() async throws {
         let claude = AccountIdentity(id: "scoped-claude", tool: .claude, source: .oauthCLI)
         let gemini = AccountIdentity(id: "scoped-gemini", tool: .gemini, source: .webCookie)
         let claudeAdapter = CountingQuotaAdapter(tool: .claude)
         let geminiAdapter = CountingQuotaAdapter(tool: .gemini)
-        let service = QuotaService(
+        let service = try makeQuotaService(
             adapters: [.claude: claudeAdapter, .gemini: geminiAdapter],
             mockProvider: { false }
         )
@@ -302,12 +302,12 @@ final class QuotaRefreshSchedulerTests: XCTestCase {
         XCTAssertEqual(geminiAdapter.fetchCount, 0, "A scoped refresh must leave the others alone.")
     }
 
-    func testBoundaryRefreshRequeuesAccountCompletedEarlierInActiveWalk() async {
+    func testBoundaryRefreshRequeuesAccountCompletedEarlierInActiveWalk() async throws {
         let first = AccountIdentity(id: "finished-a", tool: .claude, source: .oauthCLI)
         let blocking = AccountIdentity(id: "blocking-b", tool: .gemini, source: .webCookie)
         let counter = CountingQuotaAdapter(tool: .claude)
         let gate = QuotaRefreshGate()
-        let service = QuotaService(
+        let service = try makeQuotaService(
             adapters: [
                 .claude: counter,
                 .gemini: GatedQuotaAdapter(tool: .gemini, gate: gate)
@@ -331,13 +331,13 @@ final class QuotaRefreshSchedulerTests: XCTestCase {
         XCTAssertEqual(counter.fetchCount, 2)
     }
 
-    func testTimedOutAccountDoesNotBlockFollowingAccount() async {
+    func testTimedOutAccountDoesNotBlockFollowingAccount() async throws {
         let blocking = AccountIdentity(id: "blocking-antigravity", tool: .antigravity, source: .localProbe)
         let following = AccountIdentity(id: "following-claude", tool: .claude, source: .oauthCLI)
         let gate = QuotaRefreshGate()
         let blockingAdapter = GatedQuotaAdapter(tool: .antigravity, gate: gate)
         let counter = CountingQuotaAdapter(tool: .claude)
-        let service = QuotaService(
+        let service = try makeQuotaService(
             adapters: [
                 .antigravity: blockingAdapter,
                 .claude: counter,

@@ -723,6 +723,7 @@ final class EInkSyncServiceTests: XCTestCase {
             store: EInkSyncStateStore(homeDirectory: temporaryHome.path),
             apiKeyProvider: { .key("synthetic-key") },
             snapshotProvider: { _ in EInkAssemblyOutcome(snapshot: EInkFixtures.snapshot()) },
+            remoteDashboardURL: { nil },
             retryDelays: [],
             snapshotReuseWindow: .zero
         )
@@ -849,6 +850,7 @@ final class EInkSyncServiceTests: XCTestCase {
             store: EInkSyncStateStore(homeDirectory: temporaryHome.path),
             apiKeyProvider: { .key("synthetic-key") },
             snapshotProvider: { _ in EInkAssemblyOutcome(snapshot: EInkFixtures.snapshot()) },
+            remoteDashboardURL: { nil },
             retryDelays: [],
             snapshotReuseWindow: .zero
         )
@@ -893,6 +895,7 @@ final class EInkSyncServiceTests: XCTestCase {
                 try? await Task.sleep(for: .milliseconds(80))
                 return EInkAssemblyOutcome(snapshot: EInkFixtures.snapshot())
             },
+            remoteDashboardURL: { nil },
             retryDelays: [],
             snapshotReuseWindow: .zero
         )
@@ -1041,6 +1044,7 @@ final class EInkSyncServiceTests: XCTestCase {
                 requested.record(request)
                 return EInkAssemblyOutcome(snapshot: EInkFixtures.snapshot())
             },
+            remoteDashboardURL: { nil },
             retryDelays: [],
             snapshotReuseWindow: .zero
         )
@@ -1074,6 +1078,7 @@ final class EInkSyncServiceTests: XCTestCase {
                 snapshot.trend = []
                 return EInkAssemblyOutcome(snapshot: snapshot, usageUnavailable: true)
             },
+            remoteDashboardURL: { nil },
             retryDelays: [],
             snapshotReuseWindow: .zero
         )
@@ -1578,6 +1583,7 @@ final class EInkSyncServiceTests: XCTestCase {
                 requested.record(request)
                 return EInkAssemblyOutcome(snapshot: EInkFixtures.snapshot())
             },
+            remoteDashboardURL: { nil },
             retryDelays: [],
             snapshotReuseWindow: .zero
         )
@@ -1706,6 +1712,7 @@ final class EInkSyncServiceTests: XCTestCase {
                 snapshot.generatedAtISO = ISO8601DateFormatter().string(from: now)
                 return EInkAssemblyOutcome(snapshot: snapshot)
             },
+            remoteDashboardURL: { nil },
             retryDelays: [],
             snapshotReuseWindow: .zero
         )
@@ -1941,6 +1948,7 @@ final class EInkSyncServiceTests: XCTestCase {
             store: EInkSyncStateStore(homeDirectory: temporaryHome.path),
             apiKeyProvider: { probes.next() },
             snapshotProvider: { _ in EInkAssemblyOutcome(snapshot: EInkFixtures.snapshot()) },
+            remoteDashboardURL: { nil },
             retryDelays: [],
             snapshotReuseWindow: .zero
         )

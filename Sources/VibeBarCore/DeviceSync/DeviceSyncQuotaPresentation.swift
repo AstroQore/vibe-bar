@@ -56,8 +56,8 @@ public struct DeviceSyncQuotaSharedPool: Equatable, Sendable {
         self.members = members
     }
 
-    /// The SpaceXAI card's own decision (`GrokCombinedCard`), from the same
-    /// inputs it reads, so what a viewer is told matches what this Mac draws:
+    /// Applies the SpaceXAI card's grouping rules to this Mac's own readings,
+    /// so the published pool and the entries in the same record agree:
     ///
     /// - The X Subscription — the Grok account is unified
     ///   (`XSubscriptionPolicy`), or the legacy pairing resolves a pool

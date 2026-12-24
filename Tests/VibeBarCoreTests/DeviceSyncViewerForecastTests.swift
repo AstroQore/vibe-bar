@@ -56,7 +56,7 @@ final class DeviceSyncViewerForecastTests: XCTestCase {
         let decoded = lanes.compactMap { SyncQuotaForecast.Lane($0, now: time) }
         let accountID = "mac-local-account"
         let key = SubscriptionHistoryKey(accountId: accountID, bucketId: "weekly")
-        let service = QuotaService(adapters: [:], mockProvider: { false })
+        let service = try makeQuotaService(adapters: [:], mockProvider: { false })
         service.applyDeviceSyncQuota(.init(
             sharedSnapshots: [accountID: snapshot],
             forecastEvidence: [key: SyncQuotaForecast.Lane.merged(decoded, accountID: accountID, now: time)]))

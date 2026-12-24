@@ -170,11 +170,16 @@ public actor UsageFillTimelineStore {
         return readPoints(db, statement)
     }
 
-    public func eraseAll() {
+    /// Release the SQLite connection. A later operation can reopen it.
+    func close() {
         database?.close()
         database = nil
         openAttempted = false
         sidecarPermissionsSet = false
+    }
+
+    public func eraseAll() {
+        close()
         lastPrunedAt = nil
         removeDatabaseFiles()
         if let legacyJSONURL {
