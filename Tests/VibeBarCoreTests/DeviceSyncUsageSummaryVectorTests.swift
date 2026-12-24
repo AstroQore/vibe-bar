@@ -20,7 +20,7 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
             XCTAssertEqual(actual, payload, kind.text)
         }
         let cases = try XCTUnwrap(vector["cases"]?.dictionary)
-        XCTAssertEqual(cases.count, 153)
+        XCTAssertEqual(cases.count, 209)
         for (key, item) in cases.sorted(by: { $0.key.text < $1.key.text }) {
             let name = key.text
             let input = try XCTUnwrap(item["input"], name)
@@ -100,6 +100,57 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
             return try acceptance(input)
         case "select_revision":
             return try selectRevision(input)
+        case "revision_selection_stage4c":
+            let result = try selectRevision(input)
+            return .object(["paused": result["paused"] ?? .bool(false), "selected": result["selected"] ?? .null])
+        case "control_payload", "subject_payload":
+            return Summary.validate(input, collection: collection) ?? .null
+        case "resolve_consent", "revision_policy":
+            let root = try XCTUnwrap(input["root"])
+            let importer = try text(root["importer"])
+            let revision = try XCTUnwrap(UsageSummaryInput.subjectRevision(root, owner: importer))
+            let records = try items(input["records"]).compactMap {
+                try? Summary.Consent(XCTUnwrap($0["payload"]), owner: text($0["owner"]))
+            }
+            let roster = try owners(input["owners"])
+            let full = Set((input["owners"]?.dictionary ?? [:]).compactMap { key, value in
+                value["kind"] == .string("full") && (roster[key.text]?.revoked != true || roster[key.text]?.complete == true)
+                    ? key.text : nil
+            })
+            let closed = Set(input["closed_grant"]?.text.map { [$0] } ?? [])
+            let grant = Summary.resolveGrant(root: revision, records: records, fullOwners: full, closed: closed)
+            if operation == "revision_policy" {
+                return .bool(input["entry"]?["owner"]?.text == importer && grant.status == .open &&
+                    input["entry"]?["payload"]?["grant"]?.text == grant.generation)
+            }
+            return .object(["grant": .string(grant.generation), "status": .string(grant.status.rawValue)])
+        case "writer_root":
+            let entry = try XCTUnwrap(input["entry"])
+            let owner = try text(entry["owner"])
+            guard let root = UsageSummaryInput.subjectRevision(try XCTUnwrap(entry["payload"]), owner: owner) else { return .bool(false) }
+            let selection = try selectClaims(input)
+            let valid = Set(selection["valid"]?.items?.compactMap(\.text) ?? [])
+            var claimHeads: [String: Int64] = [:]
+            for row in try items(input["claims"]) where row["owner"]?.text == owner {
+                guard let payload = row["payload"], let claim = try? Summary.Claim(payload, owner: owner) else { continue }
+                claimHeads[claim.digest] = row["head"]?.number
+            }
+            return .bool(Summary.writerRootAuthorized(root, head: entry["head"]?.number ?? 0,
+                                                    claimHeads: claimHeads, validClaims: [owner: valid]))
+        case "continuity":
+            return try continuity(input, states: items(input["states"]))
+        case "bind_eligible":
+            return .bool(try Summary.bindEligible(subject: text(input["subject"]), via: text(input["via"]),
+                                                  identities: items(input["legacy_subjects"])))
+        case "confirm_marker":
+            let marker = try XCTUnwrap(input["marker"])
+            let confirmed = try XCTUnwrap(input["confirmed_marker"])
+            let same = marker["eligible"] == .bool(true) && ["writer", "via", "hour", "eligible"].allSatisfy { marker[$0] == confirmed[$0] }
+            if input["binding"] != .string("bind") { return .bool(same) }
+            return .bool(try same && Summary.bindEligible(subject: text(input["subject"]), via: text(marker["via"]),
+                                                           identities: items(input["legacy_subjects"])))
+        case "contract":
+            return try contract(input)
         case "handoff_decisions":
             return try handoffDecisions(input, subjectPayload: XCTUnwrap(payloads["usage_summary_subject"]))
         default:
@@ -184,7 +235,9 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
             supportedVersion: items(input["supported_versions"]).compactMap(\.number).max() ?? 0,
             revokedInputsPending: pending)
         switch accepted {
-        case .accepted: return .null
+        case .accepted:
+            if let context = input["continuity"] { return try continuity(context, states: items(input["states"])) }
+            return .null
         case .wrongAuthority: return .string("wrong_authority")
         case .unsupportedVersion: return .string("unsupported_projection")
         case .watermark: return .string("watermark")
@@ -195,6 +248,44 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
         }
     }
 
+    private func continuity(_ input: SyncJSON, states: [SyncJSON]) throws -> SyncJSON {
+        Summary.continuityVerdict(pins: try items(input["pins"]), states: states,
+            verified: input["verified"] ?? .object([:]), closedLatches: input["closed_latches"] ?? .object([:]),
+            missingAccepted: input["adopted_result_missing"] == .bool(true)).map(SyncJSON.string) ?? .null
+    }
+
+    private func contract(_ input: SyncJSON) throws -> SyncJSON {
+        let via = try text(input["via"])
+        let subject = try text(input["subject"])
+        var claims: [String: Set<String>] = [:]
+        for (digest, owner) in input["claims"]?.dictionary ?? [:] {
+            claims[try text(owner), default: []].insert(digest.text)
+        }
+        let handoffs = try items(input["records"]).compactMap {
+            UsageSummaryInput.handoff(try XCTUnwrap($0["payload"]), owner: try text($0["owner"]))
+        }
+        let receipts = try items(input["receipts"]).compactMap {
+            try? Summary.BindingReceipt(XCTUnwrap($0["payload"]), owner: text($0["owner"]))
+        }
+        let confirmed = input["confirmed"].flatMap { try? Summary.BindingEvidence($0) }
+        let prior = UsageSummaryState(subject: subject, handoffs: input["applied"]?.items?.compactMap(\.text) ?? [],
+            requestDetail: "partial", bindingEvidence: confirmed)
+        var projection = UsageSummaryInput(now: 0, pricing: UPF.pricing, handoffs: handoffs,
+            validClaims: claims, reference: .init(states: [prior]))
+        projection.bindingReceipts = receipts
+        let resolved = Summary.resolve(projection).vias[via]
+        let evidence = resolved?.evidence
+        let others = (input["other_bindings"]?.items ?? []).compactMap { try? Summary.BindingEvidence($0) }
+        if let evidence, others.contains(where: { $0.binding == "bind" && $0.writer == evidence.writer && $0.subject != subject }) {
+            return .object(["binding": .null, "status": .string("conflict")])
+        }
+        let status: String
+        if resolved?.conflict == true { status = "conflict" }
+        else if resolved?.awaitingEvidence == true { status = "awaiting_evidence" }
+        else { status = evidence == nil ? "recovery" : "confirmed" }
+        return .object(["binding": evidence?.payload ?? .null, "status": .string(status)])
+    }
+
     private func selectRevision(_ input: SyncJSON) throws -> SyncJSON {
         let subject = try text(input["subject"])
         let roster = try XCTUnwrap(input["owners"]?.dictionary)
@@ -203,15 +294,31 @@ final class DeviceSyncUsageSummaryVectorTests: XCTestCase {
         let devices = roster.map { key, owner in
             UsageSummaryInput.Device(id: key.text, kind: owner["kind"] == .string("full") ? .full : .writer)
         }
-        let revisions = try items(input["revisions"]).compactMap { record in
-            UsageSummaryInput.subjectRevision(try XCTUnwrap(record["payload"]), owner: try text(record["owner"]))
+        var claimsByOwner: [String: Set<String>] = [:]
+        var claimHeadsByOwner: [String: [String: Int64]] = [:]
+        if input["claims"] != nil {
+            let selected = try selectClaims(input)
+            let valid = Set(selected["valid"]?.items?.compactMap(\.text) ?? [])
+            for entry in input["claims"]?.items ?? [] {
+                guard let body = entry["payload"], let claim = try? Summary.Claim(body), valid.contains(claim.digest) else { continue }
+                claimsByOwner[claim.publisher, default: []].insert(claim.digest)
+                claimHeadsByOwner[claim.publisher, default: [:]][claim.digest] = entry["head"]?.number
+            }
+        }
+        let revisions = try items(input["revisions"]).compactMap { record -> UsageSummaryInput.SubjectRevision? in
+            let owner = try text(record["owner"])
+            guard let revision = UsageSummaryInput.subjectRevision(try XCTUnwrap(record["payload"]), owner: owner) else { return nil }
+            if revision.origin == "writer", revision.operationID != nil, revision.revision == 1,
+               !Summary.writerRootAuthorized(revision, head: record["head"]?.number ?? 0,
+                    claimHeads: claimHeadsByOwner[owner] ?? [:], validClaims: claimsByOwner) { return nil }
+            return revision
         }
         let applied = input["applied_revision"]?.text
         let withdrawal = input["observed_withdrawal"]?.text
         let state = UsageSummaryState(subject: subject, revision: applied.map { .init(number: 1, digest: $0) },
                                       requestDetail: "none")
         let selected = Summary.selectSubjects(.init(now: 0, pricing: .init(revision: "", digest: ""), devices: devices,
-            subjects: revisions, reference: .init(states: [state]),
+            subjects: revisions, validClaims: claimsByOwner, reference: .init(states: [state]),
             unavailableSummaryOwners: unavailable, observedWithdrawals: withdrawal.map { [subject: $0] } ?? [:]))
         let tip = selected.selected[subject]
         return .object(["chain": strings(selected.chains[subject, default: []].map(\.digest)),
