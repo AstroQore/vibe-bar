@@ -739,12 +739,11 @@ final class MCPController: ObservableObject, MCPDataSource {
 
     private let cursorEventsProbe = CursorAccountEventsProbe()
 
-    func cursorAccountEventsDiagnostic() async -> CursorAccountEventsDiagnostic? {
+    func cursorAccountEventsDiagnostic(retry: Bool) async -> CursorAccountEventsDiagnostic? {
         guard let store = environment?.settingsStore else { return nil }
         let settings = store.settings
         return await cursorEventsProbe.run(
-            sourceEnabled: settings.isCoreProviderVisible(.cursor)
-                && !settings.costData.privacyModeEnabled && !store.mockEnabled && !DemoMode.isEnabled
+            settings: settings, mock: store.mockEnabled, demo: DemoMode.isEnabled, retry: retry
         )
     }
 

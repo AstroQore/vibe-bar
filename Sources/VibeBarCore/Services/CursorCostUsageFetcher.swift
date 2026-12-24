@@ -24,17 +24,20 @@ struct CursorCostUsageFetcher: Sendable {
     private let baseURL: URL
     private let pageSize: Int
     private let maxPages: Int
+    private let diagnosticPageByteLimit: Int
 
     init(
         session: URLSession = .shared,
         baseURL: URL = URL(string: "https://cursor.com")!,
         pageSize: Int = 1_000,
-        maxPages: Int = 200
+        maxPages: Int = 200,
+        diagnosticPageByteLimit: Int = 4 * 1024 * 1024
     ) {
         self.session = session
         self.baseURL = baseURL
         self.pageSize = pageSize
         self.maxPages = maxPages
+        self.diagnosticPageByteLimit = diagnosticPageByteLimit
     }
 
     static func fetch(
@@ -306,6 +309,8 @@ struct CursorCostUsageFetcher: Sendable {
             return .init(.httpError, httpStatus: error.status)
         } catch let error as CursorAccountEventsDiagnostic.State {
             return .init(error)
+        } catch let error as URLError where error.code == .timedOut {
+            return .init(.timedOut)
         } catch let error as URLError where error.code == .dataLengthExceedsMaximum {
             return .init(.truncated)
         } catch {
@@ -408,13 +413,17 @@ struct CursorCostUsageFetcher: Sendable {
             endDate: Self.millisString(until)
         ))
 
-        let (data, response) = try await session.data(for: request)
+        let data: Data
+        let response: URLResponse
+        if diagnostic {
+            (data, response) = try await boundedDiagnosticPage(request)
+        } else {
+            (data, response) = try await session.data(for: request)
+        }
         guard let http = response as? HTTPURLResponse else {
             throw QuotaError.network("Cursor usage returned an invalid response")
         }
         if diagnostic {
-            if http.statusCode == 206 { throw CursorAccountEventsDiagnostic.State.truncated }
-            guard http.statusCode == 200 else { throw CursorDiagnosticHTTPError(status: http.statusCode) }
             if http.value(forHTTPHeaderField: "Content-Encoding") == nil,
                let length = http.value(forHTTPHeaderField: "Content-Length").flatMap(Int.init),
                data.count < length {
@@ -433,6 +442,27 @@ struct CursorCostUsageFetcher: Sendable {
             if diagnostic { throw CursorAccountEventsDiagnostic.State.decodeError }
             throw QuotaError.parseFailure("Cursor usage events are not parseable: \(error.localizedDescription)")
         }
+    }
+
+    private func boundedDiagnosticPage(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        let (bytes, response) = try await session.bytes(for: request)
+        defer { bytes.task.cancel() }
+        guard let http = response as? HTTPURLResponse else {
+            throw CursorAccountEventsDiagnostic.State.transportError
+        }
+        if http.statusCode == 206 { throw CursorAccountEventsDiagnostic.State.truncated }
+        guard http.statusCode == 200 else { throw CursorDiagnosticHTTPError(status: http.statusCode) }
+        guard response.expectedContentLength <= Int64(diagnosticPageByteLimit) else {
+            throw CursorAccountEventsDiagnostic.State.truncated
+        }
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < diagnosticPageByteLimit else {
+                throw CursorAccountEventsDiagnostic.State.truncated
+            }
+            data.append(byte)
+        }
+        return (data, response)
     }
 
     private static func millisString(_ date: Date?) -> String? {

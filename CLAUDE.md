@@ -75,9 +75,11 @@ ignored. The full reasoning and grep recipes live in `AGENTS.md`.
    license for casual filesystem access — read only the credential /
    cookie / config files you actually need. Alongside "Chrome Safe Storage"
    for browser cookies, the explicit Cursor account-events probe can read
-   "Cursor Safe Storage" only with SpaceXAI enabled and a recognized
-   encrypted token in Cursor's database. The file and Keychain access
-   are read-only. The password and decrypted token stay in memory.
+   "Cursor Safe Storage" only when SpaceXAI and agent refresh tools
+   are enabled, Cost Privacy Mode is off, and Cursor's database holds
+   a recognized encrypted token. The app reads the file and Keychain
+   item. macOS updates the item's access control if the person chooses
+   Always Allow. The password and decrypted token stay in memory.
    Never write outside
    `~/.vibebar/`, never log raw secrets. There are exactly seven
    documented exceptions: whole-session removal — to the Trash through

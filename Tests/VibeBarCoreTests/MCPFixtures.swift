@@ -403,8 +403,8 @@ final class FakeMCPDataSource: MCPDataSource, @unchecked Sendable {
 
     // MARK: Status and pricing
 
-    func cursorAccountEventsDiagnostic() async -> CursorAccountEventsDiagnostic? {
-        .init(.keychainDenied)
+    func cursorAccountEventsDiagnostic(retry: Bool) async -> CursorAccountEventsDiagnostic? {
+        .init(retry ? .empty : .keychainDenied)
     }
 
     func serviceStatus(tools: [ToolType]?) async throws -> MCPServiceStatusDTO {

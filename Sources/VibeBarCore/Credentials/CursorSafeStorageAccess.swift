@@ -1,7 +1,7 @@
 import Foundation
 import Security
 
-enum CursorSafeStorageResult: Sendable {
+enum CursorSafeStorageResult: Equatable, Sendable {
     case password(String)
     case denied
     case interactionRequired
@@ -14,32 +14,59 @@ protocol CursorSafeStorageReading: Sendable {
 }
 
 struct CursorSystemSafeStorage: CursorSafeStorageReading {
-    func read(allowInteraction: Bool) -> CursorSafeStorageResult {
-        guard !DemoMode.isEnabled, !KeychainAccessGate.isDisabled else { return .failed }
-        // Match Electron's service, independent of the account label.
+    static func query(account: String?) -> [String: Any] {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "Cursor Safe Storage",
-            kSecMatchLimit as String: kSecMatchLimitOne,
-            kSecReturnData as String: true
+            kSecAttrService as String: "Cursor Safe Storage"
         ]
-        if !allowInteraction { KeychainNoUIQuery.apply(to: &query) }
-        var result: CFTypeRef?
-        switch SecItemCopyMatching(query as CFDictionary, &result) {
-        case errSecSuccess:
-            guard let bytes = result as? Data,
-                  let password = String(data: bytes, encoding: .utf8),
-                  !password.isEmpty else { return .failed }
-            return .password(password)
-        case errSecUserCanceled, errSecAuthFailed:
-            return .denied
-        case errSecInteractionNotAllowed:
-            return .interactionRequired
-        case errSecItemNotFound:
-            return .notFound
-        default:
-            return .failed
+        if let account {
+            query[kSecAttrAccount as String] = account
+            query[kSecMatchLimit as String] = kSecMatchLimitOne
+            query[kSecReturnData as String] = true
+        } else {
+            query[kSecMatchLimit as String] = kSecMatchLimitAll
+            query[kSecReturnAttributes as String] = true
         }
+        return query
+    }
+
+    static func selectAccount(_ accounts: [String]) -> String? {
+        let unique = Set(accounts.filter { !$0.isEmpty })
+        // Electron's reported current label, followed by the legacy label.
+        if unique.contains("Cursor Key") { return "Cursor Key" }
+        if unique.contains("Cursor") { return "Cursor" }
+        return unique.count == 1 ? unique.first : nil
+    }
+
+    static func mapStatus(_ status: OSStatus) -> CursorSafeStorageResult {
+        switch status {
+        case errSecUserCanceled: return .denied
+        case errSecInteractionNotAllowed: return .interactionRequired
+        case errSecItemNotFound: return .notFound
+        default: return .failed
+        }
+    }
+
+    func read(allowInteraction: Bool) -> CursorSafeStorageResult {
+        guard !DemoMode.isEnabled, !KeychainAccessGate.isDisabled else { return .failed }
+        var metadata = Self.query(account: nil)
+        KeychainNoUIQuery.apply(to: &metadata)
+        var result: CFTypeRef?
+        let metadataStatus = SecItemCopyMatching(metadata as CFDictionary, &result)
+        guard metadataStatus == errSecSuccess else { return Self.mapStatus(metadataStatus) }
+        let items = result as? [[String: Any]] ?? []
+        let accounts = items.compactMap { $0[kSecAttrAccount as String] as? String }
+        guard let account = Self.selectAccount(accounts) else { return accounts.isEmpty ? .notFound : .failed }
+
+        var query = Self.query(account: account)
+        if !allowInteraction { KeychainNoUIQuery.apply(to: &query) }
+        result = nil
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess else { return Self.mapStatus(status) }
+        guard let bytes = result as? Data,
+              let password = String(data: bytes, encoding: .utf8),
+              !password.isEmpty else { return .failed }
+        return .password(password)
     }
 }
 
@@ -48,24 +75,26 @@ enum CursorDiagnosticCredential: Sendable {
     case failure(CursorAccountEventsDiagnostic.State)
 }
 
-/// Serializes concurrent probes. Keeps Keychain failures and the interactive
-/// allowance for this run. A successful read retains neither key nor token.
+/// Coalesces concurrent reads and moves Security.framework's synchronous
+/// wait onto a GCD queue. Only an explicit user denial survives the read.
 actor CursorDiagnosticAuth {
     private static let envelope = "cursor-safe-storage:v1:"
     private let keychain: any CursorSafeStorageReading
-    private var failure: CursorAccountEventsDiagnostic.State?
-    private var attemptedInteraction = false
+    private let keychainQueue = DispatchQueue(label: "com.astroqore.VibeBar.cursor-keychain")
+    private var denied = false
+    private var authorized = false
+    private var pendingRead: Task<CursorSafeStorageResult, Never>?
 
     init(keychain: any CursorSafeStorageReading = CursorSystemSafeStorage()) {
         self.keychain = keychain
     }
 
     func retryKeychainAccess() {
-        failure = nil
-        attemptedInteraction = false
+        denied = false
+        authorized = false
     }
 
-    func resolve(_ token: String?, now: Date) -> CursorDiagnosticCredential {
+    func resolve(_ token: String?, now: Date) async -> CursorDiagnosticCredential {
         guard let token else { return .failure(.noCredential) }
         let plain = CursorAppAuthSession(accessToken: token)
         if Self.isCompactJWT(token), plain.isUsable(now: now) { return .usable(plain) }
@@ -77,11 +106,7 @@ actor CursorDiagnosticAuth {
         guard let data = Data(base64Encoded: encoded), ChromiumSafeStorage.supports(data) else {
             return .failure(.unsupportedFormat)
         }
-        if let failure { return .failure(failure) }
-        let allowInteraction = !attemptedInteraction
-        attemptedInteraction = true
-        let state: CursorAccountEventsDiagnostic.State
-        switch keychain.read(allowInteraction: allowInteraction) {
+        switch await readKeychain() {
         case .password(let password):
             guard let token = ChromiumSafeStorage.decrypt(data, password: password),
                   Self.isCompactJWT(token),
@@ -89,13 +114,38 @@ actor CursorDiagnosticAuth {
                   let expiresAt = identity.expiresAt else { return .failure(.decryptionFailed) }
             guard expiresAt.timeIntervalSince(now) > 60 else { return .failure(.noCredential) }
             return .usable(CursorAppAuthSession(accessToken: token))
-        case .denied: state = .keychainDenied
-        case .interactionRequired: state = .keychainInteractionRequired
-        case .notFound: state = .keychainNotFound
-        case .failed: state = .keychainFailed
+        case .denied: return .failure(.keychainDenied)
+        case .interactionRequired: return .failure(.keychainInteractionRequired)
+        case .notFound: return .failure(.keychainNotFound)
+        case .failed: return .failure(.keychainFailed)
         }
-        failure = state
-        return .failure(state)
+    }
+
+    private func readKeychain() async -> CursorSafeStorageResult {
+        if denied { return .denied }
+        if let pendingRead { return await pendingRead.value }
+
+        let readSilently = authorized
+        let queue = keychainQueue
+        let reader = keychain
+        let task = Task {
+            await withCheckedContinuation { (continuation: CheckedContinuation<CursorSafeStorageResult, Never>) in
+                queue.async {
+                    let result = reader.read(allowInteraction: !readSilently)
+                    if readSilently, result == .interactionRequired {
+                        continuation.resume(returning: reader.read(allowInteraction: true))
+                    } else {
+                        continuation.resume(returning: result)
+                    }
+                }
+            }
+        }
+        pendingRead = task
+        let result = await task.value
+        if result == .denied { denied = true }
+        if case .password = result { authorized = true }
+        pendingRead = nil
+        return result
     }
 
     private static func isCompactJWT(_ token: String) -> Bool {

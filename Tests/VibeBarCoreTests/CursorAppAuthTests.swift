@@ -1,5 +1,6 @@
 import XCTest
 import SQLite3
+import Security
 @testable import VibeBarCore
 
 final class CursorAppAuthTests: XCTestCase {
@@ -105,6 +106,76 @@ final class CursorAppAuthTests: XCTestCase {
         XCTAssertEqual(before, after)
     }
 
+    func testWALWithoutSharedMemoryReadsCheckpointWithoutCreatingFiles() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let database = directory.appendingPathComponent("state.vscdb")
+        try writeDatabase(database, token: Self.fixtureEncrypted)
+        let wal = directory.appendingPathComponent("state.vscdb-wal")
+        let (checkpoint, pendingWAL): (Data, Data) = try {
+            var writer: OpaquePointer?
+            XCTAssertEqual(sqlite3_open(database.path, &writer), SQLITE_OK)
+            defer { sqlite3_close(writer) }
+            let sql = "PRAGMA journal_mode=WAL; UPDATE ItemTable SET value = 'fixture-uncheckpointed';"
+            XCTAssertEqual(sqlite3_exec(writer, sql, nil, nil, nil), SQLITE_OK)
+            return (try Data(contentsOf: database), try Data(contentsOf: wal))
+        }()
+        XCTAssertGreaterThan(pendingWAL.count, 32)
+        try checkpoint.write(to: database)
+        try pendingWAL.write(to: wal)
+        let sharedMemory = directory.appendingPathComponent("state.vscdb-shm")
+        if FileManager.default.fileExists(atPath: sharedMemory.path) {
+            try FileManager.default.removeItem(at: sharedMemory)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sharedMemory.path))
+        XCTAssertEqual(try CursorAppAuthStore(dbPath: database.path).storedToken(), Self.fixtureEncrypted)
+        XCTAssertEqual(try Data(contentsOf: database), checkpoint)
+        XCTAssertEqual(try Data(contentsOf: wal), pendingWAL)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: database.path + "-shm"))
+    }
+
+    func testKeychainQueriesAndStatusMappingAreAccountScoped() {
+        let metadata = CursorSystemSafeStorage.query(account: nil)
+        let secret = CursorSystemSafeStorage.query(account: "Cursor Key")
+        XCTAssertEqual(metadata[kSecAttrService as String] as? String, "Cursor Safe Storage")
+        XCTAssertEqual(metadata[kSecReturnAttributes as String] as? Bool, true)
+        XCTAssertEqual(metadata[kSecMatchLimit as String] as? String, kSecMatchLimitAll as String)
+        XCTAssertNil(metadata[kSecReturnData as String])
+        XCTAssertEqual(secret[kSecAttrAccount as String] as? String, "Cursor Key")
+        XCTAssertEqual(secret[kSecReturnData as String] as? Bool, true)
+        XCTAssertEqual(CursorSystemSafeStorage.selectAccount(["other", "Cursor Key"]), "Cursor Key")
+        XCTAssertEqual(CursorSystemSafeStorage.selectAccount(["only"]), "only")
+        XCTAssertNil(CursorSystemSafeStorage.selectAccount(["one", "two"]))
+        XCTAssertEqual(CursorSystemSafeStorage.mapStatus(errSecUserCanceled), .denied)
+        XCTAssertEqual(CursorSystemSafeStorage.mapStatus(errSecAuthFailed), .failed)
+        XCTAssertEqual(CursorSystemSafeStorage.mapStatus(errSecInteractionNotAllowed), .interactionRequired)
+        XCTAssertEqual(CursorSystemSafeStorage.mapStatus(errSecItemNotFound), .notFound)
+    }
+
+    func testSuccessThenSilentInteractionRequiredAllowsAnotherPrompt() async {
+        let keychain = CursorFakeSafeStorage([
+            .password(Self.fixturePassword), .interactionRequired, .password(Self.fixturePassword)
+        ])
+        let auth = CursorDiagnosticAuth(keychain: keychain)
+        for _ in 0..<2 {
+            let result = await auth.resolve(Self.fixtureEncrypted, now: Self.fixtureNow)
+            guard case .usable = result else { return XCTFail("Expected a usable session") }
+        }
+        XCTAssertEqual(keychain.interactions, [true, false, true])
+    }
+
+    func testMissingAndUnavailableKeychainRecoverWithoutRetry() async {
+        let keychain = CursorFakeSafeStorage([.notFound, .failed, .password(Self.fixturePassword)])
+        let auth = CursorDiagnosticAuth(keychain: keychain)
+        let first = await auth.resolve(Self.fixtureEncrypted, now: Self.fixtureNow)
+        let second = await auth.resolve(Self.fixtureEncrypted, now: Self.fixtureNow)
+        let third = await auth.resolve(Self.fixtureEncrypted, now: Self.fixtureNow)
+        assertFailure(first, .keychainNotFound)
+        assertFailure(second, .keychainFailed)
+        guard case .usable = third else { return XCTFail("Expected recovery") }
+    }
+
     func testKeychainDenialIsStickyUntilExplicitEngineRetry() async {
         let keychain = CursorFakeSafeStorage(.denied)
         let auth = CursorDiagnosticAuth(keychain: keychain)
@@ -197,16 +268,19 @@ final class CursorAppAuthTests: XCTestCase {
 
 final class CursorFakeSafeStorage: CursorSafeStorageReading, @unchecked Sendable {
     private let lock = NSLock()
-    private let result: CursorSafeStorageResult
+    private var results: [CursorSafeStorageResult]
     private var attempts: [Bool] = []
 
-    init(_ result: CursorSafeStorageResult) { self.result = result }
+    init(_ result: CursorSafeStorageResult) { self.results = [result] }
+    init(_ results: [CursorSafeStorageResult]) { self.results = results }
 
     var interactions: [Bool] { lock.withLock { attempts } }
 
     func read(allowInteraction: Bool) -> CursorSafeStorageResult {
-        lock.withLock { attempts.append(allowInteraction) }
-        return result
+        lock.withLock {
+            attempts.append(allowInteraction)
+            return results.count > 1 ? results.removeFirst() : results[0]
+        }
     }
 }
 

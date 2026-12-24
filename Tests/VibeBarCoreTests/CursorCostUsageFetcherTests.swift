@@ -114,6 +114,115 @@ final class CursorCostUsageFetcherTests: XCTestCase {
         XCTAssertTrue(keychain.interactions.isEmpty)
     }
 
+    func testProbeSettingsGateAndThrottle() async {
+        let guardedProbe = makeProbe {
+            XCTFail("A disabled probe must not open the credential store")
+            return nil
+        }
+        var settings = AppSettings.default
+        settings.setCoreProviderVisible(true, for: .cursor)
+        settings.mcpServer.allowRefreshTools = false
+        let time = CursorAppAuthTests.fixtureNow
+        let disabled = await guardedProbe.run(settings: settings, mock: false, demo: false, retry: true, now: time)
+        XCTAssertEqual(disabled.state, .disabled)
+        settings.mcpServer.allowRefreshTools = true
+        settings.costData.privacyModeEnabled = true
+        let privacy = await guardedProbe.run(settings: settings, mock: false, demo: false, now: time)
+        XCTAssertEqual(privacy.state, .disabled)
+        settings.costData.privacyModeEnabled = false
+        let mock = await guardedProbe.run(settings: settings, mock: true, demo: false, now: time)
+        let demo = await guardedProbe.run(settings: settings, mock: false, demo: true, now: time)
+        XCTAssertEqual(mock.state, .disabled)
+        XCTAssertEqual(demo.state, .disabled)
+        settings.setCoreProviderVisible(false, for: .cursor)
+        let hidden = await guardedProbe.run(settings: settings, mock: false, demo: false, now: time)
+        XCTAssertEqual(hidden.state, .disabled)
+        settings.setCoreProviderVisible(true, for: .cursor)
+        let probe = makeProbe { nil }
+        let accepted = await probe.run(settings: settings, mock: false, demo: false, now: time)
+        let throttled = await probe.run(settings: settings, mock: false, demo: false, retry: true, now: time)
+        let later = await probe.run(settings: settings, mock: false, demo: false, now: time.addingTimeInterval(20))
+        XCTAssertEqual(accepted.state, .noCredential)
+        XCTAssertEqual(throttled.state, .throttled)
+        XCTAssertEqual(later.state, .noCredential)
+    }
+
+    func testProbeSingleFlightRejectsRetryWhileKeychainReadIsPending() async {
+        let entered = expectation(description: "fake Keychain read entered")
+        let release = DispatchSemaphore(value: 0)
+        let keychain = CursorBlockingKeychain(entered: entered, release: release)
+        let probe = CursorAccountEventsProbe(
+            auth: CursorDiagnosticAuth(keychain: keychain),
+            readToken: { CursorAppAuthTests.fixtureEncrypted },
+            fetcher: CursorCostUsageFetcher(baseURL: URL(string: "https://cursor.test")!)
+        )
+        var settings = AppSettings.default
+        settings.mcpServer.allowRefreshTools = true
+        settings.setCoreProviderVisible(true, for: .cursor)
+        let enabled = settings
+        let now = CursorAppAuthTests.fixtureNow
+        async let first = probe.run(settings: enabled, mock: false, demo: false, now: now)
+        await fulfillment(of: [entered], timeout: 2)
+        let concurrent = await probe.run(settings: enabled, mock: false, demo: false, retry: true, now: now)
+        release.signal()
+        let result = await first
+        XCTAssertEqual(concurrent.state, .inProgress)
+        XCTAssertEqual(result.state, .keychainDenied)
+    }
+
+    func testProbeMarksOversizedPageAndTwentyPageCapTruncated() async {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [CursorCostStubURLProtocol.self]
+        let fetcher = CursorCostUsageFetcher(
+            session: URLSession(configuration: config), baseURL: URL(string: "https://cursor.test")!,
+            pageSize: 1, maxPages: 20, diagnosticPageByteLimit: 128
+        )
+        CursorCostStubURLProtocol.handler = { _ in (200, Data(repeating: 65, count: 129)) }
+        let now = CursorAppAuthTests.fixtureNow
+        let oversized = await fetcher.diagnose(cookieHeader: "fixture", since: now, until: now)
+        XCTAssertEqual(oversized.state, .truncated)
+        var pages = 0
+        CursorCostStubURLProtocol.handler = { _ in
+            pages += 1
+            return Self.response("{\"usageEventsDisplay\":[{}]}")
+        }
+        let capped = await fetcher.diagnose(cookieHeader: "fixture", since: now, until: now)
+        XCTAssertEqual(capped.state, .truncated)
+        XCTAssertEqual(pages, 20)
+    }
+
+    func testProbeTotalNetworkDeadlineCancelsStalledPage() async {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [CursorStalledPageURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let probe = CursorAccountEventsProbe(
+            auth: CursorDiagnosticAuth(keychain: CursorFakeSafeStorage(.failed)),
+            readToken: { CursorAppAuthTests.fixtureToken },
+            fetcher: CursorCostUsageFetcher(session: session, baseURL: URL(string: "https://cursor.test")!),
+            networkTimeout: 0.05
+        )
+        let result = await probe.run(sourceEnabled: true, now: CursorAppAuthTests.fixtureNow)
+        XCTAssertEqual(result.state, .timedOut)
+    }
+
+    func testCursorProbeRedirectPolicyRefusesForwardingCredential() async throws {
+        let from = try XCTUnwrap(URL(string: "https://cursor.test"))
+        let to = try XCTUnwrap(URL(string: "https://other.test"))
+        let response = try XCTUnwrap(HTTPURLResponse(url: from, statusCode: 302, httpVersion: nil, headerFields: nil))
+        let session = URLSession(configuration: .ephemeral)
+        let task = session.dataTask(with: from)
+        defer { task.cancel(); session.invalidateAndCancel() }
+        var redirect = URLRequest(url: to)
+        redirect.setValue("fixture", forHTTPHeaderField: "Cookie")
+        let request: URLRequest? = await withCheckedContinuation { continuation in
+            CursorProbeRedirectPolicy().urlSession(
+                session, task: task, willPerformHTTPRedirection: response, newRequest: redirect
+            ) { continuation.resume(returning: $0) }
+        }
+        XCTAssertNil(request)
+    }
+
     private func makeProbe(
         keychain: CursorFakeSafeStorage = CursorFakeSafeStorage(.failed),
         readToken: @escaping @Sendable () throws -> String?
@@ -587,4 +696,24 @@ private final class CursorCostStubURLProtocol: URLProtocol {
         XCTAssertFalse(CursorCostUsageFetcher.isGrokBot(clientType: "cursor", model: "cursor-grok-4.6-xhigh-fast"))
         XCTAssertFalse(CursorCostUsageFetcher.isGrokBot(clientType: nil, model: "gpt-5.6-luna-high"))
     }
+}
+
+
+private struct CursorBlockingKeychain: CursorSafeStorageReading {
+    let entered: XCTestExpectation
+    let release: DispatchSemaphore
+
+    func read(allowInteraction: Bool) -> CursorSafeStorageResult {
+        entered.fulfill()
+        _ = release.wait(timeout: .now() + 3)
+        return .denied
+    }
+}
+
+
+private final class CursorStalledPageURLProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {}
+    override func stopLoading() {}
 }

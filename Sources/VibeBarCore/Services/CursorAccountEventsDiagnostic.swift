@@ -4,7 +4,8 @@ import Foundation
 /// cross this boundary. Each field count is a count of rows with that field.
 public struct CursorAccountEventsDiagnostic: Codable, Equatable, Sendable {
     public enum State: String, Codable, Sendable, Error {
-        case disabled, noCredential, credentialReadFailed, unsupportedFormat
+        case disabled, inProgress, throttled, timedOut
+        case noCredential, credentialReadFailed, unsupportedFormat
         case keychainDenied, keychainInteractionRequired, keychainNotFound, keychainFailed
         case decryptionFailed, httpError, transportError, decodeError, truncated, empty, events
     }
@@ -32,13 +33,18 @@ public struct CursorAccountEventsDiagnostic: Codable, Equatable, Sendable {
 
 /// Explicit read-only account-events probe. Its fetcher never receives a
 /// cost-history store or event sink.
-public final class CursorAccountEventsProbe: Sendable {
+public actor CursorAccountEventsProbe {
+    private static let defaultNetworkTimeout: TimeInterval = 90
+    private let networkTimeout: TimeInterval
+    private var running = false
+    private var lastStart: Date?
     private let auth: CursorDiagnosticAuth
     private let readToken: @Sendable () throws -> String?
     private let fetcher: CursorCostUsageFetcher
 
-    public convenience init() {
+    public init() {
         let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForResource = Self.defaultNetworkTimeout
         configuration.httpShouldSetCookies = false
         configuration.httpCookieStorage = nil
         configuration.urlCredentialStorage = nil
@@ -54,20 +60,42 @@ public final class CursorAccountEventsProbe: Sendable {
     init(
         auth: CursorDiagnosticAuth,
         readToken: @escaping @Sendable () throws -> String?,
-        fetcher: CursorCostUsageFetcher
+        fetcher: CursorCostUsageFetcher,
+        networkTimeout: TimeInterval = CursorAccountEventsProbe.defaultNetworkTimeout
     ) {
         self.auth = auth
         self.readToken = readToken
         self.fetcher = fetcher
+        self.networkTimeout = networkTimeout
     }
 
-    /// Called by an explicit retry action. The next enabled probe gets one
-    /// fresh interactive attempt.
-    public func retryKeychainAccess() async {
+    /// The MCP controller passes its live settings before any private read.
+    /// An accepted retry clears the denial only after claiming the probe.
+    public func run(
+        settings: AppSettings,
+        mock: Bool,
+        demo: Bool,
+        retry: Bool = false,
+        now: Date = Date()
+    ) async -> CursorAccountEventsDiagnostic {
+        guard settings.mcpServer.allowRefreshTools, settings.isCoreProviderVisible(.cursor),
+              !settings.costData.privacyModeEnabled, !mock, !demo else { return .init(.disabled) }
+        guard !running else { return .init(.inProgress) }
+        if let lastStart, now.timeIntervalSince(lastStart) < MCPServer.forcedRefreshMinimumInterval {
+            return .init(.throttled)
+        }
+        running = true
+        lastStart = now
+        defer { running = false }
+        if retry { await retryKeychainAccess() }
+        return await run(sourceEnabled: true, now: now)
+    }
+
+    func retryKeychainAccess() async {
         await auth.retryKeychainAccess()
     }
 
-    public func run(sourceEnabled: Bool, now: Date = Date()) async -> CursorAccountEventsDiagnostic {
+    func run(sourceEnabled: Bool, now: Date = Date()) async -> CursorAccountEventsDiagnostic {
         guard sourceEnabled else { return .init(.disabled) }
         let token: String?
         do { token = try readToken() }
@@ -77,16 +105,23 @@ public final class CursorAccountEventsProbe: Sendable {
             return .init(state)
         case .usable(let session):
             guard let header = try? session.cookieHeader() else { return .init(.noCredential) }
-            return await fetcher.diagnose(
-                cookieHeader: header,
-                since: now.addingTimeInterval(-7 * 24 * 60 * 60),
-                until: now
-            )
+            let fetcher = self.fetcher
+            let outcome = await AsyncTimeout.run(seconds: networkTimeout) {
+                await fetcher.diagnose(
+                    cookieHeader: header,
+                    since: now.addingTimeInterval(-7 * 24 * 60 * 60),
+                    until: now
+                )
+            }
+            switch outcome {
+            case .completed(let result): return result
+            case .timedOut: return .init(.timedOut)
+            }
         }
     }
 }
 
-private final class CursorProbeRedirectPolicy: NSObject, URLSessionTaskDelegate {
+final class CursorProbeRedirectPolicy: NSObject, URLSessionTaskDelegate {
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,

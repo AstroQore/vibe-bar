@@ -698,6 +698,11 @@ final class MCPToolCallTests: XCTestCase {
         XCTAssertEqual(explicit["companies"], ordinary["companies"])
     }
 
+    func testCursorRetryFlagAloneRunsExplicitProbe() async throws {
+        let result = try await call("status.get", .object(["cursorAccountEventsRetry": .bool(true)]))
+        XCTAssertEqual(result["cursorAccountEvents"]?["state"]?.stringValue, "empty")
+    }
+
     /// AntiGravity has no feed of its own; asking for it must resolve to the
     /// Google AI row rather than to nothing.
     func testStatusGetResolvesAMemberToItsCompanyRow() async throws {

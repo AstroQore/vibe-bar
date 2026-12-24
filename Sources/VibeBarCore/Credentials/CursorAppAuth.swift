@@ -128,12 +128,19 @@ struct CursorAppAuthStore: Sendable {
     }
 
     private func value(for key: String) throws -> String? {
+        let files = FileManager.default
+        let sharedMemoryPath = dbPath + "-shm"
+        if files.fileExists(atPath: dbPath + "-wal"), !files.fileExists(atPath: sharedMemoryPath) {
+            // SQLite may create a WAL index on some system builds even
+            // with readonly_shm. Read the checkpoint directly in this case.
+            return try value(for: key, immutable: true)
+        }
         do {
             return try value(for: key, immutable: false)
         } catch {
-            let walMissing = !FileManager.default.fileExists(atPath: dbPath + "-wal")
-                && !FileManager.default.fileExists(atPath: dbPath + "-shm")
-            guard walMissing else { throw error }
+            // Without a readable WAL index, immutable mode reads the last
+            // checkpoint without constructing a shared-memory sidecar.
+            guard !files.fileExists(atPath: sharedMemoryPath) else { throw error }
             return try value(for: key, immutable: true)
         }
     }
@@ -142,8 +149,8 @@ struct CursorAppAuthStore: Sendable {
         var database: OpaquePointer?
         let databaseURL = URL(fileURLWithPath: dbPath, isDirectory: false).absoluteURL
         // Prevent SQLite from opening the other process's WAL index for
-        // writes. The immutable fallback is reserved for stores without
-        // either WAL sidecar.
+        // writes. With no SHM, the immutable fallback can use the last
+        // checkpoint without reading pending WAL changes.
         let query = immutable ? "mode=ro&immutable=1" : "mode=ro&readonly_shm=1"
         let filename = "\(databaseURL.absoluteString)?\(query)"
         let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI

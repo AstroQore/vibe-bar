@@ -18,9 +18,8 @@ public enum QuotaError: Error, Equatable, Hashable, Sendable {
     case openCodeGoSubscriptionRequired
     /// Cursor.app is signed in, but stores its token encrypted at rest
     /// (Cursor 3.32+). Quota refresh leaves the encrypted token to the
-    /// explicit account-events probe. Keep this distinct from `.noCredential`:
-    /// import cursor.com browser cookies, or read the pool through Grok's
-    /// account on The X Subscription.
+    /// explicit account-events probe. Quota can still use Cursor browser
+    /// cookies or the shared pool through Grok on The X Subscription.
     case cursorSessionEncrypted
     case parseFailure(String)
     case notImplemented
