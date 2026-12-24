@@ -48,6 +48,8 @@ extension SyncStore {
     typealias IndexedMutation = LegacyUsageForwarding.IndexedMutation
     typealias Evidence = LegacyUsageForwarding.Evidence
 
+    // The existing SQLite "via" columns hold the subject key for scoped parts.
+    // Version the binding so the derived producer-keyed index is rebuilt.
     static let legacyForwardingIndexSchema = """
         CREATE TABLE IF NOT EXISTS legacy_forward_index_scope (binding BLOB PRIMARY KEY) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS legacy_forward_index_parts (
@@ -77,7 +79,7 @@ extension SyncStore {
     func prepareLegacyForwardingIndex(binding: SyncJSON) throws {
         let db = try db()
         try db.exec(Self.legacyForwardingIndexSchema)
-        let encoded = try binding.encoded()
+        let encoded = try binding.setting("index_version", .int(2)).encoded()
         if try db.all("SELECT 1 FROM legacy_forward_index_scope WHERE binding=?", [.bytes(encoded)]).isEmpty {
             try db.transaction {
                 try db.exec("""
@@ -91,10 +93,10 @@ extension SyncStore {
         }
     }
 
-    func legacyForwardingPartDigests(via: String) throws -> [String: Data]? {
+    func legacyForwardingPartDigests(subject: String) throws -> [String: Data]? {
         let db = try db()
-        let key: [SyncDatabase.Value] = [.text(via)]
-        let actual = try legacyForwardingIndexedCount(via: via)
+        let key: [SyncDatabase.Value] = [.text(subject)]
+        let actual = try legacyForwardingIndexedCount(subject: subject)
         let expected = try db.all("SELECT COALESCE(SUM(count),0) FROM legacy_forward_index_integrity WHERE via=?", key)
             .first?.first?.int
         guard actual == expected else { return nil }
@@ -107,19 +109,19 @@ extension SyncStore {
         })
     }
 
-    func legacyForwardingIndexedParts(via: String, hours: Set<Int64>? = nil, includeFacts: Bool = true) throws -> [String: IndexedPart] {
+    func legacyForwardingIndexedParts(subject: String, hours: Set<Int64>? = nil, includeFacts: Bool = true) throws -> [String: IndexedPart] {
         let db = try db()
         var facts: [String: [LegacyUsageForwarding.IndexedFact]] = [:]
         if includeFacts { try db.rows("""
             SELECT f.id,f.lid,f.hash,f.t,p.tool FROM legacy_forward_index_facts f
             JOIN legacy_forward_index_parts p ON p.via=f.via AND p.id=f.id WHERE f.via=?
-            """, [.text(via)]) { row in
+            """, [.text(subject)]) { row in
             guard let id = row[0].text, let lid = row[1].text, let hash = row[2].text,
                   let t = row[3].int, let tool = row[4].text else { throw SyncProtocolError("legacy_index") }
             facts[id, default: []].append(.init(lid: lid, hash: hash, t: t, tool: tool))
         } }
         return try Dictionary(uniqueKeysWithValues: db.all(
-            "SELECT id,subject,tool,hour FROM legacy_forward_index_parts WHERE via=?", [.text(via)]
+            "SELECT id,subject,tool,hour FROM legacy_forward_index_parts WHERE via=?", [.text(subject)]
         ).compactMap { row in
             guard let id = row[0].text, let subject = row[1].text, let tool = row[2].text,
                   let hour = row[3].int, hours?.contains(hour) != false else { return nil }
@@ -127,34 +129,34 @@ extension SyncStore {
         })
     }
 
-    func replaceLegacyForwardingIndex(via: String, parts: [IndexedMutation]) throws {
+    func replaceLegacyForwardingIndex(subject: String, parts: [IndexedMutation]) throws {
         let db = try db()
         try db.transaction {
-            try db.run("DELETE FROM legacy_forward_index_facts WHERE via=?", [.text(via)])
-            try db.run("DELETE FROM legacy_forward_index_parts WHERE via=?", [.text(via)])
-            try db.run("DELETE FROM legacy_forward_index_integrity WHERE via=?", [.text(via)])
-            try Self.applyLegacyForwardingIndex(db, via: via, changes: parts)
+            try db.run("DELETE FROM legacy_forward_index_facts WHERE via=?", [.text(subject)])
+            try db.run("DELETE FROM legacy_forward_index_parts WHERE via=?", [.text(subject)])
+            try db.run("DELETE FROM legacy_forward_index_integrity WHERE via=?", [.text(subject)])
+            try Self.applyLegacyForwardingIndex(db, subject: subject, changes: parts)
         }
     }
 
-    func finishIndexedLegacyJournal(via: String, changes: [IndexedMutation]) throws {
+    func finishIndexedLegacyJournal(subject: String, changes: [IndexedMutation]) throws {
         let db = try db()
         try db.transaction {
-            try Self.applyLegacyForwardingIndex(db, via: via, changes: changes)
+            try Self.applyLegacyForwardingIndex(db, subject: subject, changes: changes)
             try db.exec("DELETE FROM usage_legacy_journal; DELETE FROM usage_legacy_journal_plan;")
         }
     }
 
-    func legacyForwardingIndexedCount(via: String) throws -> Int64 {
-        try db().all("SELECT COUNT(*) FROM legacy_forward_index_facts WHERE via=?", [.text(via)])
+    func legacyForwardingIndexedCount(subject: String) throws -> Int64 {
+        try db().all("SELECT COUNT(*) FROM legacy_forward_index_facts WHERE via=?", [.text(subject)])
             .first?.first?.int ?? 0
     }
 
-    func projectedLegacyEvidence(via: String, changes: [IndexedMutation]) throws -> Evidence {
+    func projectedLegacyEvidence(subject: String, changes: [IndexedMutation]) throws -> Evidence {
         let db = try db()
         try db.exec("SAVEPOINT project_forwarded_facts")
         defer { try? db.exec("ROLLBACK TO project_forwarded_facts; RELEASE project_forwarded_facts;") }
-        try Self.applyLegacyForwardingIndex(db, via: via, changes: changes)
+        try Self.applyLegacyForwardingIndex(db, subject: subject, changes: changes)
         var hasher = SHA256()
         var count: Int64 = 0
         var first: Int64?
@@ -164,7 +166,7 @@ extension SyncStore {
         buffer.reserveCapacity(64 * 1024)
         try db.rows("""
             SELECT lid,digest_input,t FROM legacy_forward_index_facts WHERE via=? ORDER BY lid,id
-            """, [.text(via)]) { row in
+            """, [.text(subject)]) { row in
             guard let lid = row[0].text, let input = row[1].bytes, let t = row[2].int,
                   previous != lid else { throw SyncProtocolError("legacy_index_duplicate") }
             previous = lid
@@ -181,9 +183,9 @@ extension SyncStore {
         return .init(count: count, first: first, last: last, digest: SyncCrypto.b64(Data(hasher.finalize())))
     }
 
-    private static func applyLegacyForwardingIndex(_ db: SyncDatabase, via: String, changes: [IndexedMutation]) throws {
+    private static func applyLegacyForwardingIndex(_ db: SyncDatabase, subject: String, changes: [IndexedMutation]) throws {
         for change in changes {
-            let key: [SyncDatabase.Value] = [.text(via), .text(change.id)]
+            let key: [SyncDatabase.Value] = [.text(subject), .text(change.id)]
             try db.run("DELETE FROM legacy_forward_index_facts WHERE via=? AND id=?", key)
             try db.run("DELETE FROM legacy_forward_index_parts WHERE via=? AND id=?", key)
             try db.run("DELETE FROM legacy_forward_index_integrity WHERE via=? AND id=?", key)
