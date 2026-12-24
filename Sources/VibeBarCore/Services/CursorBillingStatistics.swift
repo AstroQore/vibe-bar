@@ -1,7 +1,7 @@
 import Foundation
 
 /// A completed probe's counts. No event, account, device, or cursor ID is
-/// encoded, and timestamp extrema are rounded down to UTC calendar dates.
+/// encoded. Event times contribute only to format and frequency counts.
 public struct CursorBillingStatistics: Codable, Equatable, Sendable {
     public struct Fraction: Codable, Equatable, Sendable {
         public let matchingRows: Int
@@ -17,8 +17,6 @@ public struct CursorBillingStatistics: Codable, Equatable, Sendable {
 
     public struct Time: Codable, Equatable, Sendable {
         public let formats: [String: Int]
-        public let earliestUTCDate: String?
-        public let latestUTCDate: String?
         public let maxRowsInOneSecond: Int
     }
 
@@ -44,37 +42,20 @@ public struct CursorBillingStatistics: Codable, Equatable, Sendable {
 
 struct CursorBillingStatisticsAccumulator {
     private struct Distribution {
-        private var distinct = Set<String>()
         private(set) var counts: [String: Int] = [:]
 
-        mutating func add(_ field: CursorBillingItemsPage.Category?, boolean: Bool = false) -> String {
+        mutating func add(
+            _ field: CursorBillingItemsPage.Category?, allowed: Set<String> = [], boolean: Bool = false
+        ) -> String {
             let bucket: String
             switch field {
-            case .none:
-                bucket = "<missing>"
-            case .boolean(let value) where boolean:
-                bucket = value ? "true" : "false"
-            case .string(let value) where !boolean && Self.isSafe(value):
-                if distinct.contains(value) || distinct.count < 20 {
-                    distinct.insert(value)
-                    bucket = value
-                } else {
-                    bucket = "<other>"
-                }
-            default:
-                bucket = "<redacted>"
+            case .none: bucket = "<missing>"
+            case .boolean(let value) where boolean: bucket = value ? "true" : "false"
+            case .string(let value): bucket = allowed.first { $0 == value } ?? "<other>"
+            default: bucket = "<other>"
             }
             counts[bucket, default: 0] += 1
             return bucket
-        }
-
-        private static func isSafe(_ text: String) -> Bool {
-            func letter(_ byte: UInt8) -> Bool { (65...90).contains(byte) || (97...122).contains(byte) }
-            let bytes = text.utf8
-            guard let first = bytes.first, bytes.count <= 48, letter(first) else { return false }
-            return bytes.dropFirst().allSatisfy {
-                letter($0) || (48...57).contains($0) || $0 == 95 || $0 == 46 || $0 == 58 || $0 == 45
-            }
         }
     }
 
@@ -89,8 +70,6 @@ struct CursorBillingStatisticsAccumulator {
     private var unknownReasons: [String: Int] = [:]
     private var formats: [String: Int] = [:]
     private var bySecond: [Int64: Int] = [:]
-    private var firstDate: Date?
-    private var lastDate: Date?
     private var billingIDs = Set<String>()
     private var rows = 0
     private var rowsWithID = 0
@@ -108,11 +87,11 @@ struct CursorBillingStatisticsAccumulator {
 
     mutating func add(_ item: CursorBillingItemsPage.Item, source: CursorAccountEventsDiagnostic.SourceCoverage.Source) {
         rows += 1
-        let product = enums["product", default: Distribution()].add(item.product)
-        let usage = enums["usageType", default: Distribution()].add(item.usageType)
-        let principal = enums["principal.type", default: Distribution()].add(item.principal?.type)
-        _ = enums["chargeCategory", default: Distribution()].add(item.chargeCategory)
-        _ = enums["pricing.currency", default: Distribution()].add(item.pricing?.currency)
+        let product = enums["product", default: Distribution()].add(item.product, allowed: ["cursor", "grok-bot", "grok-chat"])
+        let usage = enums["usageType", default: Distribution()].add(item.usageType, allowed: ["included", "on_demand"])
+        let principal = enums["principal.type", default: Distribution()].add(item.principal?.type, allowed: ["user", "team"])
+        _ = enums["chargeCategory", default: Distribution()].add(item.chargeCategory, allowed: ["usage", "grant"])
+        _ = enums["pricing.currency", default: Distribution()].add(item.pricing?.currency, allowed: ["USD", "EUR"])
         _ = enums["hasTokenMeters", default: Distribution()].add(item.hasTokenMeters, boolean: true)
         productUsage[product, default: [:]][usage, default: 0] += 1
         let modelPresent = item.displayExtras?.model?.isEmpty == false ? "present" : "missing"
@@ -140,9 +119,6 @@ struct CursorBillingStatisticsAccumulator {
     }
 
     func snapshot() -> CursorBillingStatistics {
-        let dateOnly = ISO8601DateFormatter()
-        dateOnly.timeZone = TimeZone(secondsFromGMT: 0)
-        dateOnly.formatOptions = [.withFullDate]
         let repeated = rowsWithID - billingIDs.count
         let unique: Bool? = repeated > 0 ? false : (rows > 0 && rowsWithID == rows ? true : nil)
         return .init(
@@ -150,10 +126,7 @@ struct CursorBillingStatisticsAccumulator {
             productByUsageType: productUsage, productByModelPresence: productModel,
             productByPrincipalType: productPrincipal, unknownProductByUsageType: unknownProductUsage,
             unknownSourceReasons: unknownReasons,
-            eventTime: .init(
-                formats: formats, earliestUTCDate: firstDate.map(dateOnly.string(from:)),
-                latestUTCDate: lastDate.map(dateOnly.string(from:)), maxRowsInOneSecond: bySecond.values.max() ?? 0
-            ),
+            eventTime: .init(formats: formats, maxRowsInOneSecond: bySecond.values.max() ?? 0),
             billingItemIDs: .init(
                 rowsWithID: rowsWithID, distinctIDs: billingIDs.count, repeatedRows: repeated, uniqueAcrossAllRows: unique
             ),
@@ -169,8 +142,6 @@ struct CursorBillingStatisticsAccumulator {
         let seconds = date.timeIntervalSince1970
         guard seconds >= 0, seconds < 253_402_300_800 else { return }
         bySecond[Int64(seconds.rounded(.down)), default: 0] += 1
-        firstDate = firstDate.map { min($0, date) } ?? date
-        lastDate = lastDate.map { max($0, date) } ?? date
     }
 
     private func time(_ value: CursorBillingItemsPage.EventTime?) -> (String, Date?) {

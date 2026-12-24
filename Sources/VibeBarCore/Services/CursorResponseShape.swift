@@ -80,7 +80,7 @@ struct CursorDiagnosticBody {
         guard complete, let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             return false
         }
-        return object.isEmpty || (object.count == 1 && object["totalUsageEventsCount"] != nil)
+        return object.isEmpty
     }
 
     func diagnostic(
@@ -92,21 +92,14 @@ struct CursorDiagnosticBody {
         let root = complete ? try? JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed) : nil
         let object = root as? [String: Any]
         let top = object.map { object in
-            let keys = Self.visibleKeys(object)
-            let fields = keys.names.map { name in
-                let value = object[name]
-                let array = value as? [Any]
-                return CursorResponseShape.TopLevelKey(
-                    name: name, type: Self.jsonType(value),
-                    arrayLength: array?.count,
-                    firstElementType: array.flatMap { $0.first }.map { Self.jsonType($0) },
-                    firstElementKeys: (array?.first as? [String: Any]).map {
-                        Self.keyList($0, expandChildren: billingItems)
-                    },
-                    objectKeys: (value as? [String: Any]).map { Self.keyList($0) }
+            let keys = Self.keyList(object, schema: billingItems ? .billingPage : .legacyPage)
+            return (keys.keys.map {
+                CursorResponseShape.TopLevelKey(
+                    name: $0.name, type: $0.type, arrayLength: $0.arrayLength,
+                    firstElementType: $0.firstElementType, firstElementKeys: $0.firstElementKeys,
+                    objectKeys: $0.objectKeys
                 )
-            }
-            return (fields, keys.redacted)
+            }, keys.redactedKeyCount)
         }
         let shape = CursorResponseShape(
             contentType: Self.mediaType(http.mimeType),
@@ -137,43 +130,65 @@ struct CursorDiagnosticBody {
         }
     }
 
-    private static func isSafeKey(_ name: String, allowMeterPunctuation: Bool = false) -> Bool {
-        func initial(_ byte: UInt8) -> Bool {
-            (65...90).contains(byte) || (97...122).contains(byte) || byte == 95
+    private enum Schema: CaseIterable {
+        case legacyPage, legacyEvent, tokenUsage
+        case billingPage, billingItem, pagination, displayExtras, pricing, principal, meters
+
+        var names: Set<String> {
+            switch self {
+            case .legacyPage: ["totalUsageEventsCount", "usageEventsDisplay"]
+            case .legacyEvent:
+                ["timestamp", "model", "tokenUsage", "kind", "isHeadless", "clientType",
+                 "id", "eventId", "usageEventId", "requestId", "deviceId", "machineId", "clientId"]
+            case .tokenUsage: ["inputTokens", "outputTokens", "cacheWriteTokens", "cacheReadTokens", "totalCents"]
+            case .billingPage: ["data", "pagination"]
+            case .billingItem:
+                ["billingItemId", "eventTime", "product", "usageType", "chargeCategory", "principal",
+                 "hasTokenMeters", "clientType", "deviceId", "clientId", "requestId", "machineId",
+                 "displayExtras", "pricing", "totalTokens", "usage"]
+            case .pagination: ["hasMore", "nextCursor"]
+            case .displayExtras: ["model"]
+            case .pricing: ["contracted", "currency"]
+            case .principal: ["type"]
+            case .meters: CursorBillingItemsPage.Item.meterKeys
+            }
         }
-        let bytes = name.utf8
-        guard let first = bytes.first, bytes.count <= 64, initial(first) else { return false }
-        return bytes.dropFirst().allSatisfy {
-            initial($0) || (48...57).contains($0) || (allowMeterPunctuation && ($0 == 45 || $0 == 46))
+
+        func child(for name: String) -> Schema? {
+            switch (self, name) {
+            case (.legacyPage, "usageEventsDisplay"): .legacyEvent
+            case (.legacyEvent, "tokenUsage"): .tokenUsage
+            case (.billingPage, "data"): .billingItem
+            case (.billingPage, "pagination"): .pagination
+            case (.billingItem, "displayExtras"): .displayExtras
+            case (.billingItem, "pricing"): .pricing
+            case (.billingItem, "principal"): .principal
+            case (.billingItem, "usage"): .meters
+            default: nil
+            }
         }
+
+        static let knownNames = allCases.reduce(into: Set<String>()) { $0.formUnion($1.names) }
     }
 
-    private static func visibleKeys(
-        _ object: [String: Any], allowMeterPunctuation: Bool = false
-    ) -> (names: [String], redacted: Int) {
-        let allowed = object.keys.filter { isSafeKey($0, allowMeterPunctuation: allowMeterPunctuation) }
-        return (Array(allowed.sorted().prefix(40)), object.count - allowed.count)
-    }
-
-    private static func keyList(
-        _ object: [String: Any], expandChildren: Bool = false, allowMeterPunctuation: Bool = false
-    ) -> CursorResponseShape.Keys {
-        let keys = visibleKeys(object, allowMeterPunctuation: allowMeterPunctuation)
-        return .init(keys: keys.names.map { name in
+    private static func keyList(_ object: [String: Any], schema: Schema) -> CursorResponseShape.Keys {
+        let names = schema.names.filter { object[$0] != nil }.sorted()
+        return .init(keys: names.map { name in
             let value = object[name]
             var key = CursorResponseShape.Key(name: name, type: jsonType(value))
-            if expandChildren {
-                key.objectKeys = (value as? [String: Any]).map {
-                    keyList($0, allowMeterPunctuation: name == "usage")
-                }
-                if let array = value as? [Any] {
-                    key.arrayLength = array.count
-                    key.firstElementType = array.first.map { jsonType($0) }
-                    key.firstElementKeys = (array.first as? [String: Any]).map { keyList($0) }
+            let child = schema.child(for: name)
+            if let child, let object = value as? [String: Any] {
+                key.objectKeys = keyList(object, schema: child)
+            }
+            if let array = value as? [Any] {
+                key.arrayLength = array.count
+                key.firstElementType = array.first.map { jsonType($0) }
+                if let child, let first = array.first as? [String: Any] {
+                    key.firstElementKeys = keyList(first, schema: child)
                 }
             }
             return key
-        }, redactedKeyCount: keys.redacted)
+        }, redactedKeyCount: object.count - names.count)
     }
 
     private static func jsonType(_ value: Any?) -> JSONType {
@@ -200,8 +215,10 @@ struct CursorDiagnosticBody {
         let eventKey = billingItems ? "data" : "usageEventsDisplay"
         let isEvent = path.first?.stringValue == eventKey && path.dropFirst().first?.intValue != nil
         let isMeter = billingItems && path.dropLast().last?.stringValue == "usage"
-        let field = path.last.flatMap { key in
-            key.intValue == nil ? (isSafeKey(key.stringValue) && !isMeter ? key.stringValue : "<redacted-key>") : nil
+        let field: String? = path.last.flatMap { key in
+            guard key.intValue == nil else { return nil }
+            if isMeter { return "<redacted-key>" }
+            return Schema.knownNames.first { $0 == key.stringValue } ?? "<redacted-key>"
         }
         let value: Any? = path.reduce(Optional(root)) { value, key in
             if let index = key.intValue, let array = value as? [Any], array.indices.contains(index) {

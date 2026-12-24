@@ -148,7 +148,7 @@ final class CursorAppAuthTests: XCTestCase {
         XCTAssertEqual(CursorSystemSafeStorage.selectAccount(["only"]), "only")
         XCTAssertNil(CursorSystemSafeStorage.selectAccount(["one", "two"]))
         XCTAssertEqual(CursorSystemSafeStorage.mapStatus(errSecUserCanceled), .denied)
-        XCTAssertEqual(CursorSystemSafeStorage.mapStatus(errSecAuthFailed), .failed)
+        XCTAssertEqual(CursorSystemSafeStorage.mapStatus(errSecAuthFailed), .denied)
         XCTAssertEqual(CursorSystemSafeStorage.mapStatus(errSecInteractionNotAllowed), .interactionRequired)
         XCTAssertEqual(CursorSystemSafeStorage.mapStatus(errSecItemNotFound), .notFound)
     }
@@ -176,18 +176,21 @@ final class CursorAppAuthTests: XCTestCase {
         guard case .usable = third else { return XCTFail("Expected recovery") }
     }
 
-    func testKeychainDenialIsStickyUntilExplicitEngineRetry() async {
-        let keychain = CursorFakeSafeStorage(.denied)
-        let auth = CursorDiagnosticAuth(keychain: keychain)
-        async let first = auth.resolve(Self.fixtureEncrypted, now: Self.fixtureNow)
-        async let second = auth.resolve(Self.fixtureEncrypted, now: Self.fixtureNow)
-        let results = await [first, second]
-        for result in results { assertFailure(result, .keychainDenied) }
-        XCTAssertEqual(keychain.interactions, [true])
-        await auth.retryKeychainAccess()
-        let replay = await auth.resolve(Self.fixtureEncrypted, now: Self.fixtureNow)
-        assertFailure(replay, .keychainDenied)
-        XCTAssertEqual(keychain.interactions, [true, true])
+    func testKeychainDenialAndAuthFailureStayStickyUntilExplicitRetry() async {
+        for status in [errSecUserCanceled, errSecAuthFailed] {
+            let keychain = CursorFakeSafeStorage(CursorSystemSafeStorage.mapStatus(status))
+            let auth = CursorDiagnosticAuth(keychain: keychain)
+            async let first = auth.resolve(Self.fixtureEncrypted, now: Self.fixtureNow)
+            async let second = auth.resolve(Self.fixtureEncrypted, now: Self.fixtureNow)
+            for result in await [first, second] { assertFailure(result, .keychainDenied) }
+            let subsequent = await auth.resolve(Self.fixtureEncrypted, now: Self.fixtureNow)
+            assertFailure(subsequent, .keychainDenied)
+            XCTAssertEqual(keychain.interactions, [true])
+            await auth.retryKeychainAccess()
+            let replay = await auth.resolve(Self.fixtureEncrypted, now: Self.fixtureNow)
+            assertFailure(replay, .keychainDenied)
+            XCTAssertEqual(keychain.interactions, [true, true])
+        }
     }
 
     func testOnlyRecognizedCiphertextReadsKeychainAndErrorsStayDistinct() async {

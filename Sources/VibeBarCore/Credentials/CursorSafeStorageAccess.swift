@@ -40,7 +40,7 @@ struct CursorSystemSafeStorage: CursorSafeStorageReading {
 
     static func mapStatus(_ status: OSStatus) -> CursorSafeStorageResult {
         switch status {
-        case errSecUserCanceled: return .denied
+        case errSecUserCanceled, errSecAuthFailed: return .denied
         case errSecInteractionNotAllowed: return .interactionRequired
         case errSecItemNotFound: return .notFound
         default: return .failed
@@ -76,7 +76,7 @@ enum CursorDiagnosticCredential: Sendable {
 }
 
 /// Coalesces concurrent reads and moves Security.framework's synchronous
-/// wait onto a GCD queue. Only an explicit user denial survives the read.
+/// wait onto a GCD queue. A denial or authentication failure stays sticky until retry.
 actor CursorDiagnosticAuth {
     private static let envelope = "cursor-safe-storage:v1:"
     private let keychain: any CursorSafeStorageReading

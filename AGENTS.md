@@ -2692,20 +2692,25 @@ explicitly runs the account-events probe for the last seven days. With
 SpaceXAI and agent refresh tools enabled and Cost Privacy Mode off, a valid
 macOS `v10` blob can use the "Cursor Safe Storage" Keychain grant. The app
 reads the item. macOS can update its access control when the person chooses
-Always Allow. A user denial is held for the app run or until an accepted
-`status.get` request with `cursorAccountEventsRetry: true` resets it. Network
+Always Allow. User cancellation and authentication failure are held for the
+app run or until an accepted `status.get` request with
+`cursorAccountEventsRetry: true` resets them. Network
 work is bounded to 90 s and 4 MiB per page. When a WAL exists without its
 shared-memory index, the SQLite reader can fall back to the last checkpoint.
 The probe reads `POST https://cursor.com/api/dashboard/get-filtered-usage-events`.
 When the legacy response is empty or cannot be decoded, the probe can also read
 `GET https://cursor.com/api/dashboard/v2/query-billing-items` for personal usage.
 Both requests share the 90 s deadline and the 20-page budget. Each page is
-limited to 4 MiB, and redirects are refused. The probe returns status, response
-shape and field presence counts. A complete v2 run adds bounded distributions
-for explicit enum fields, cross-counts, UTC calendar dates and aggregate
-billing-ID, timing, token and price checks. Billing IDs stay in memory and
-are used only to count repeats. Its account
-events do not enter history, the usage ledger, or device sync.
+limited to 4 MiB, and redirects are refused. Only a first-page empty JSON
+object is classified as a legacy omission. An empty object during pagination
+produces a typed decode error. Billing continuations are limited to 1–4096 ASCII
+bytes from the Base64 and Base64URL alphabets and checked for reflected
+credentials before they enter a request URL. Response shape reports known
+schema keys and counts unknown keys. A complete v2 run adds fixed enum
+buckets, cross-counts, timestamp format and frequency counts, and aggregate
+billing-ID, token and price checks. Billing IDs stay in memory and are used
+only to count repeats. Account events do not enter history, the usage ledger,
+or device sync.
 
 Every company and misc provider starts **hidden**: a fresh install shows
 none until onboarding or Settings turns one on

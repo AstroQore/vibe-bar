@@ -250,11 +250,15 @@ struct CursorCostUsageFetcher: Sendable {
         )
     }
 
-    private static func accountFingerprint(_ header: String) -> String? {
+    private static func sessionCookie(in header: String) -> String? {
         let name = "WorkosCursorSessionToken="
-        let token = header.split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces) }
-            .first { $0.hasPrefix(name) }?.dropFirst(name.count)
-        guard let decoded = token.flatMap({ String($0).removingPercentEncoding }),
+        let cookie = header.split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { $0.hasPrefix(name) }
+        return cookie.map { String($0.dropFirst(name.count)) }
+    }
+
+    private static func accountFingerprint(_ header: String) -> String? {
+        guard let decoded = sessionCookie(in: header)?.removingPercentEncoding,
               let jwt = decoded.components(separatedBy: "::").last,
               let identity = try? CursorAppAuthIdentity(jwt: jwt) else { return nil }
         return PrivacyPreservingHash.fileComponent(prefix: "cursor-account-v1", rawValue: identity.userID)
@@ -328,12 +332,11 @@ struct CursorCostUsageFetcher: Sendable {
         } catch let error as CursorDiagnosticHTTPError {
             return .init(.httpError, httpStatus: error.status)
         } catch let error as CursorAccountEventsDiagnostic.State {
-            if error == .truncated, let responseBody { return responseBody.diagnostic(.truncated) }
+            if let responseBody, error == .truncated || error == .legacyEndpointEmpty {
+                return responseBody.diagnostic(error)
+            }
             return .init(error)
         } catch let error as DecodingError {
-            if let responseBody, responseBody.isOmittedLegacyPage {
-                return responseBody.diagnostic(.legacyEndpointEmpty)
-            }
             return responseBody?.diagnostic(.decodeError, decodingError: error) ?? .init(.decodeError)
         } catch let error as URLError where error.code == .timedOut {
             return .init(.timedOut)
@@ -449,6 +452,9 @@ struct CursorCostUsageFetcher: Sendable {
         if diagnostic {
             responseBody = nil
             (data, response) = try await boundedDiagnosticPage(request, responseBody: &responseBody)
+            if page == 1, responseBody?.isOmittedLegacyPage == true {
+                throw CursorAccountEventsDiagnostic.State.legacyEndpointEmpty
+            }
         } else {
             (data, response) = try await session.data(for: request)
         }
@@ -601,13 +607,26 @@ struct CursorCostUsageFetcher: Sendable {
     }
 
     private static func isSafePageCursor(_ cursor: String, cookieHeader: String) -> Bool {
+        // Opaque continuation: 1–4096 ASCII bytes from the Base64 and Base64URL alphabets.
         let bytes = cursor.utf8
-        guard !bytes.isEmpty, bytes.count <= 4096,
-              bytes.count < 8 || !cookieHeader.contains(cursor) else { return false }
-        return bytes.allSatisfy { byte in
+        guard !bytes.isEmpty, bytes.count <= 4096, bytes.allSatisfy({ byte in
             (65...90).contains(byte) || (97...122).contains(byte) || (48...57).contains(byte)
                 || byte == 45 || byte == 95 || byte == 43 || byte == 47 || byte == 61
+        }), let cookie = sessionCookie(in: cookieHeader),
+            let decoded = cookie.removingPercentEncoding,
+            let token = decoded.components(separatedBy: "::").last, !token.isEmpty else { return false }
+
+        // A reflected credential must never become part of the request URL.
+        for secret in Set([cookie, decoded, token]) {
+            let base64 = Data(secret.utf8).base64EncodedString()
+            let unpadded = base64.replacingOccurrences(of: "=", with: "")
+            let base64URL = unpadded.replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_")
+            if cursor.contains(secret) || cursor.contains(unpadded) || cursor.contains(base64URL) {
+                return false
+            }
         }
+        return true
     }
 
     private static func millisString(_ date: Date?) -> String? {
@@ -654,17 +673,18 @@ private struct CursorUsageEventsPage: Decodable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        let rawCount = try? container.decode(CursorFlexibleNumber.self, forKey: .totalUsageEventsCount)
         if decoder.userInfo[.cursorFieldCoverage] as? Bool == true {
-            self.totalUsageEventsCount = rawCount?.validNonnegativeInt
-            if container.contains(.totalUsageEventsCount),
-               try !container.decodeNil(forKey: .totalUsageEventsCount),
-               totalUsageEventsCount == nil {
+            let count = container.contains(.totalUsageEventsCount)
+                ? try container.decode(CursorFlexibleNumber.self, forKey: .totalUsageEventsCount)
+                : nil
+            totalUsageEventsCount = count?.validNonnegativeInt
+            if count != nil, totalUsageEventsCount == nil {
                 throw DecodingError.dataCorruptedError(forKey: .totalUsageEventsCount, in: container,
                                                        debugDescription: "Invalid Cursor event count")
             }
         } else {
-            self.totalUsageEventsCount = rawCount?.nonnegativeInt
+            totalUsageEventsCount = (try? container.decode(CursorFlexibleNumber.self, forKey: .totalUsageEventsCount))?
+                .nonnegativeInt
         }
         self.usageEventsDisplay = try container.decode(
             [CursorUsageEvent].self,

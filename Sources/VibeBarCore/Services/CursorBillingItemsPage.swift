@@ -85,6 +85,8 @@ struct CursorBillingItemsPage: Decodable {
         }
 
         // These output names are fixed, even if the server adds meters.
+        static let meterKeys = Set(meters.flatMap { wire, alias, _ in [wire, alias] })
+
         private static let meters = [
             ("prompt-text-tokens", "Prompt text tokens", "usage.inputTokens"),
             ("cached-prompt-text-tokens", "Cached prompt text tokens", "usage.cacheReadTokens"),
