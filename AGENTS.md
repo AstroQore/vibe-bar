@@ -2705,7 +2705,12 @@ Always Allow. A user denial is held for the app run or until an accepted
 `status.get` request with `cursorAccountEventsRetry: true` resets it. Network
 work is bounded to 90 s and 4 MiB per page. When a WAL exists without its
 shared-memory index, the SQLite reader can fall back to the last checkpoint.
-The probe returns only status and field presence counts. Its account
+The probe reads `POST https://cursor.com/api/dashboard/get-filtered-usage-events`.
+When the legacy response is empty or cannot be decoded, the probe can also read
+`GET https://cursor.com/api/dashboard/v2/query-billing-items` for personal usage.
+Both requests share the 90 s deadline and the 20-page budget. Each page is
+limited to 4 MiB, and redirects are refused. The probe returns status, response
+shape and field presence counts. Its account
 events do not enter history, the usage ledger, or device sync.
 
 Every company and misc provider starts **hidden**: a fresh install shows

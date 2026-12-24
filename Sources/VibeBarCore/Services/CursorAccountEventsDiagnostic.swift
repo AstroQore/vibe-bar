@@ -8,6 +8,7 @@ public struct CursorAccountEventsDiagnostic: Codable, Equatable, Sendable {
         case noCredential, credentialReadFailed, unsupportedFormat
         case keychainDenied, keychainInteractionRequired, keychainNotFound, keychainFailed
         case decryptionFailed, httpError, transportError, decodeError, truncated, empty, events
+        case legacyEndpointEmpty
     }
 
     public struct SourceCoverage: Codable, Equatable, Sendable {
@@ -20,6 +21,23 @@ public struct CursorAccountEventsDiagnostic: Codable, Equatable, Sendable {
         public var fields: [String: Int] = [:]
     }
 
+    public struct BillingItems: Codable, Equatable, Sendable {
+        public let state: State
+        public let httpStatus: Int?
+        public let coverage: [SourceCoverage]?
+        public let responseShape: CursorResponseShape?
+        public let decodeFailure: CursorDecodeFailure?
+
+        init(_ diagnostic: CursorAccountEventsDiagnostic) {
+            state = diagnostic.state
+            httpStatus = diagnostic.httpStatus
+            coverage = diagnostic.coverage
+            responseShape = diagnostic.responseShape
+            decodeFailure = diagnostic.decodeFailure
+        }
+    }
+
+    public internal(set) var billingItems: BillingItems? = nil
     public let state: State
     public let httpStatus: Int?
     public let coverage: [SourceCoverage]?

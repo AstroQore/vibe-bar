@@ -9,6 +9,10 @@ public struct CursorResponseShape: Codable, Equatable, Sendable {
     public struct Key: Codable, Equatable, Sendable {
         public let name: String
         public let type: JSONType
+        public var objectKeys: Keys? = nil
+        public var arrayLength: Int? = nil
+        public var firstElementType: JSONType? = nil
+        public var firstElementKeys: Keys? = nil
     }
 
     public struct Keys: Codable, Equatable, Sendable {
@@ -72,10 +76,18 @@ struct CursorDiagnosticBody {
     let complete: Bool
     var observedBytes: Int? = nil
 
+    var isOmittedLegacyPage: Bool {
+        guard complete, let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return false
+        }
+        return object.isEmpty || (object.count == 1 && object["totalUsageEventsCount"] != nil)
+    }
+
     func diagnostic(
         _ state: CursorAccountEventsDiagnostic.State,
         coverage: [CursorAccountEventsDiagnostic.SourceCoverage]? = nil,
-        decodingError: (any Error)? = nil
+        decodingError: (any Error)? = nil,
+        billingItems: Bool = false
     ) -> CursorAccountEventsDiagnostic {
         let root = complete ? try? JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed) : nil
         let object = root as? [String: Any]
@@ -88,8 +100,10 @@ struct CursorDiagnosticBody {
                     name: name, type: Self.jsonType(value),
                     arrayLength: array?.count,
                     firstElementType: array.flatMap { $0.first }.map { Self.jsonType($0) },
-                    firstElementKeys: (array?.first as? [String: Any]).map(Self.keyList),
-                    objectKeys: (value as? [String: Any]).map(Self.keyList)
+                    firstElementKeys: (array?.first as? [String: Any]).map {
+                        Self.keyList($0, expandChildren: billingItems)
+                    },
+                    objectKeys: (value as? [String: Any]).map { Self.keyList($0) }
                 )
             }
             return (fields, keys.redacted)
@@ -107,7 +121,7 @@ struct CursorDiagnosticBody {
         )
         return .init(
             state, httpStatus: http.statusCode, coverage: coverage, responseShape: shape,
-            decodeFailure: decodingError.map { Self.failure($0, root: root) }
+            decodeFailure: decodingError.map { Self.failure($0, root: root, billingItems: billingItems) }
         )
     }
 
@@ -137,12 +151,21 @@ struct CursorDiagnosticBody {
         return (Array(allowed.sorted().prefix(40)), object.count - allowed.count)
     }
 
-    private static func keyList(_ object: [String: Any]) -> CursorResponseShape.Keys {
+    private static func keyList(_ object: [String: Any], expandChildren: Bool = false) -> CursorResponseShape.Keys {
         let keys = visibleKeys(object)
-        return .init(
-            keys: keys.names.map { .init(name: $0, type: jsonType(object[$0])) },
-            redactedKeyCount: keys.redacted
-        )
+        return .init(keys: keys.names.map { name in
+            let value = object[name]
+            var key = CursorResponseShape.Key(name: name, type: jsonType(value))
+            if expandChildren {
+                key.objectKeys = (value as? [String: Any]).map { keyList($0) }
+                if let array = value as? [Any] {
+                    key.arrayLength = array.count
+                    key.firstElementType = array.first.map { jsonType($0) }
+                    key.firstElementKeys = (array.first as? [String: Any]).map { keyList($0) }
+                }
+            }
+            return key
+        }, redactedKeyCount: keys.redacted)
     }
 
     private static func jsonType(_ value: Any?) -> JSONType {
@@ -156,7 +179,7 @@ struct CursorDiagnosticBody {
         return .object
     }
 
-    private static func failure(_ error: any Error, root: Any?) -> CursorDecodeFailure {
+    private static func failure(_ error: any Error, root: Any?, billingItems: Bool) -> CursorDecodeFailure {
         guard let root else { return .init(layer: .invalidJSON, field: nil, expected: nil, actual: nil) }
         let path: [any CodingKey]
         switch error {
@@ -166,9 +189,11 @@ struct CursorDiagnosticBody {
              DecodingError.dataCorrupted(let context): path = context.codingPath
         default: path = []
         }
-        let isEvent = path.first?.stringValue == "usageEventsDisplay" && path.dropFirst().first?.intValue != nil
+        let eventKey = billingItems ? "data" : "usageEventsDisplay"
+        let isEvent = path.first?.stringValue == eventKey && path.dropFirst().first?.intValue != nil
+        let isMeter = billingItems && path.dropLast().last?.stringValue == "usage"
         let field = path.last.flatMap { key in
-            key.intValue == nil ? (isSafeKey(key.stringValue) ? key.stringValue : "<redacted-key>") : nil
+            key.intValue == nil ? (isSafeKey(key.stringValue) && !isMeter ? key.stringValue : "<redacted-key>") : nil
         }
         let value: Any? = path.reduce(Optional(root)) { value, key in
             if let index = key.intValue, let array = value as? [Any], array.indices.contains(index) {
@@ -178,13 +203,15 @@ struct CursorDiagnosticBody {
         }
         let expected: [JSONType]?
         switch field {
-        case nil, "tokenUsage": expected = [.object]
-        case "usageEventsDisplay": expected = [.array]
-        case "model", "kind", "clientType": expected = [.string]
-        case "isHeadless": expected = [.boolean]
+        case nil, "tokenUsage", "usage", "pricing", "pagination", "displayExtras": expected = [.object]
+        case "usageEventsDisplay", "data": expected = [.array]
+        case "model", "kind", "clientType", "nextCursor", "billingItemId", "eventTime", "product",
+             "deviceId", "clientId", "requestId", "machineId", "contracted": expected = [.string]
+        case "isHeadless", "hasMore": expected = [.boolean]
+        case "totalTokens": expected = [.number, .string]
         case "totalUsageEventsCount", "timestamp", "inputTokens", "outputTokens", "cacheWriteTokens",
              "cacheReadTokens", "totalCents": expected = [.number, .string]
-        default: expected = nil
+        default: expected = billingItems && path.dropLast().last?.stringValue == "usage" ? [.number, .string] : nil
         }
         return .init(layer: isEvent ? .eventElement : .topLevel, field: field, expected: expected, actual: jsonType(value))
     }
