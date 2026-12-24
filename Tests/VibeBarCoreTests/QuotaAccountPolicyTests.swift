@@ -56,10 +56,20 @@ final class QuotaAccountPolicyTests: XCTestCase {
         XCTAssertTrue(local.isPublishableAccount)
         XCTAssertNotNil(SyncQuota.entry(local, scalar: Data(repeating: 1, count: 32), device: "synthetic-device", now: now))
         XCTAssertNil(entry(local))
+        let empty = AccountQuota(accountId: identity.id, tool: .deepSeek, buckets: [], queriedAt: observedAt)
+        XCTAssertEqual(try XCTUnwrap(entry(.init(identity: identity, snapshot: empty))).buckets, [])
+    }
 
-        let other = AccountIdentity(id: "fixture", tool: .codex, source: .oauthCLI)
-        let empty = AccountQuota(accountId: other.id, tool: .codex, buckets: [], queriedAt: observedAt)
-        XCTAssertEqual(try XCTUnwrap(entry(.init(identity: other, snapshot: empty))).buckets, [])
+    func testWalletOnlyCodexIsExcludedButItsBucketsStillPublish() throws {
+        let observedAt = Date(timeIntervalSince1970: Double(now))
+        let identity = AccountIdentity(id: "fixture-codex", tool: .codex, source: .oauthCLI)
+        // A partial wallet with no display rows is still an API wallet.
+        let credits = APICredits(wallets: [.init(unit: "USD", observedAt: observedAt, granted: 1)], source: .manual)
+        var quota = AccountQuota(accountId: identity.id, tool: .codex, buckets: [], queriedAt: observedAt,
+                                 providerExtras: .init(tool: .codex, updatedAt: observedAt, apiCredits: credits))
+        XCTAssertNil(entry(.init(identity: identity, snapshot: quota)))
+        quota.buckets = [bucket]
+        XCTAssertEqual(try XCTUnwrap(entry(.init(identity: identity, snapshot: quota))).buckets.map(\.id), [bucket.id])
     }
 
     func testThirtyDayBoundaryUsesObservation() {

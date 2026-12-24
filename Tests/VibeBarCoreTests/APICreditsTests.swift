@@ -96,6 +96,24 @@ final class APICreditsTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testDisplayCacheReusesRowsUntilWalletLocaleOrExpiryChanges() {
+        let cache = APICreditDisplayCache()
+        let locale = Locale(identifier: "en_US")
+        let near = grant("near", expiresInDays: 1)
+        let credits = APICredits(wallets: [.init(unit: "USD", observedAt: now, total: 1, grants: [near])],
+                                 source: .manual)
+        let first = cache.reading(for: credits, locale: locale, now: now)
+        XCTAssertEqual(first.rows.count, 2)
+        XCTAssertTrue(first === cache.reading(for: credits, locale: locale, now: now.addingTimeInterval(1)))
+        XCTAssertFalse(first === cache.reading(for: credits, locale: Locale(identifier: "fr_FR"), now: now))
+        let changed = APICredits(wallets: [.init(unit: "USD", observedAt: now, total: 2)], source: .manual)
+        XCTAssertFalse(first === cache.reading(for: changed, locale: locale, now: now))
+        let expired = cache.reading(for: credits, locale: locale, now: now.addingTimeInterval(86_400))
+        XCTAssertFalse(first === expired)
+        XCTAssertEqual(expired.rows.count, 1)
+    }
+
     private func grant(_ id: String, state: APICreditGrant.State = .available, expiresInDays: Int? = nil) -> APICreditGrant {
         APICreditGrant(provider: .codex, providerID: id, kind: .subscriptionGrant, state: state,
                        name: "Sample Grant", remaining: 1, limit: 3,
