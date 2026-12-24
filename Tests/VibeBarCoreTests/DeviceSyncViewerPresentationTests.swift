@@ -1203,7 +1203,7 @@ final class DeviceSyncViewerPresentationTests: XCTestCase {
         let restored = phoneEngine(phoneDirectory)
         _ = try await restored.restoreFromDisk()
         let offline = await restored.devices().first { $0.id == macID }?.state
-        XCTAssertEqual(offline, .current, "the cached heartbeat is recent")
+        XCTAssertEqual(offline, .unknown, "the cached heartbeat has not been observed online")
         _ = try await restored.start(automaticPull: false)
         let afterRestore = await restored.devices().first { $0.id == macID }
         await restored.stop()
