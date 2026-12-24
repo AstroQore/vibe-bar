@@ -519,6 +519,10 @@ public actor DeviceSyncTranscriptService {
     /// as "not now", while pruning keeps what is already shared, because a
     /// transient read failure is not an exclusion.
     private func currentBodyVerdict(_ row: SessionSummary, rules: DeviceSyncPreferences.ProjectRules) -> Bool? {
+        // The body's location is known from the indexed row, so an excluded
+        // path is a definite no even when the card cannot be read.
+        let pathAllowed = registry.transcriptFileURL(for: row).map { rules.allowsSessionPath($0.path) } ?? true
+        guard pathAllowed else { return false }
         if SessionVisibleRows.isHostSource(provider: row.provider, path: row.sourcePath, sessionID: row.sessionID) {
             guard let adapter = registry.adapter(for: row.provider),
                   let live = try? adapter.extractMetadata(fileURL: URL(fileURLWithPath: row.sourcePath)) else {
@@ -527,7 +531,7 @@ public actor DeviceSyncTranscriptService {
             guard live.sessionID == row.sessionID, !SessionVisibleRows.isArchivedHost(live),
                   rules.allowsSession(live, home: homeDirectory) else { return false }
         }
-        return registry.transcriptFileURL(for: row).map { rules.allowsSessionPath($0.path) } ?? true
+        return true
     }
 
     private func allowsCurrentBody(_ row: SessionSummary, rules: DeviceSyncPreferences.ProjectRules) -> Bool {
