@@ -198,7 +198,10 @@ boundaries may overlap by up to 60 seconds to allow for rounding.
 The observation interval also allows 60 seconds of rounding at either end.
 A crossed window supplies no evidence of agreement, even for short windows
 or when a window length is missing. Equal observation times are ordered by
-account ID for comparison.
+account ID for comparison. Otherwise eligible readings from distinct accounts
+with the same plan, quota buckets and calendar-aligned resets fold into one
+row, even if one device slept through a window, because those readings are
+indistinguishable from two readings of one account.
 
 Each connected component folds only if every pair corroborates and
 each account's reader devices are disjoint from the others, including

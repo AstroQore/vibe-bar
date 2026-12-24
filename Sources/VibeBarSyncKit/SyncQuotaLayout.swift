@@ -668,6 +668,11 @@ public struct SyncQuotaLayout: Sendable, Equatable {
         for (id, before) in beforeBuckets {
             guard let after = afterBuckets[id] else { return .indeterminate }
             if before.hasRollingReset || after.hasRollingReset || before.notStarted || after.notStarted { continue }
+            if let old = before.resetAt, let new = after.resetAt,
+               old <= older, new <= older, abs(old.timeIntervalSince(new)) <= resetAgreement {
+                agrees = true
+                continue
+            }
             if crossedWindow(before: before, after: after, older: older, newer: newer) { continue }
             switch (before.resetAt, after.resetAt) {
             case (nil, nil):

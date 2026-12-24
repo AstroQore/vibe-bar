@@ -316,6 +316,21 @@ final class SyncQuotaLayoutFoldTests: XCTestCase {
         XCTAssertEqual(SyncQuotaLayout.folded(overlap.with(accounts: missing.accounts)).count, 2)
     }
 
+    func testMatchingAlreadyExpiredResetsCorroborateAloneAndWithLiveBucket() {
+        let month = 30 * 86_400
+        let expired = bucket("mimo.month", reset: -86_400, window: month)
+        let a = reading("a", on: "A", at: -200, tool: .mimo, buckets: [expired])
+        let b = reading("b", on: "B", at: -20, tool: .mimo, buckets: [expired])
+
+        XCTAssertEqual(SyncQuotaLayout.folded([a, b]).count, 1)
+        XCTAssertEqual(SyncQuotaLayout.folded([a.with(buckets: [expired, bucket()]),
+                                               b.with(buckets: [expired, bucket()])]).count, 1)
+
+        let rounded = bucket("short", reset: -200, window: 60)
+        let earlierReset = bucket("short", reset: -260, window: 60)
+        XCTAssertEqual(SyncQuotaLayout.folded([a.with(buckets: [earlierReset]), b.with(buckets: [rounded])]).count, 1)
+    }
+
     func testRolloverWithEitherWindowLengthMissingIsNotEvidence() {
         for (beforeLength, afterLength) in [(nil, 60), (60, nil), (nil, nil)] as [(Int?, Int?)] {
             let a = reading("a", on: "A", at: -91, buckets: [bucket("short", reset: -90, window: beforeLength)])
