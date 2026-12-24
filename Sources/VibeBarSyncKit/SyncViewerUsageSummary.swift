@@ -32,6 +32,7 @@ extension SyncUsageSummary {
     public struct ReadResult: Sendable {
         public enum Status: Equatable, Sendable {
             case current, waiting, updating, stale, behind, unsupportedVersion, stopped, authorityConflict
+            case waitingForEvidence, recoveryRequired
         }
 
         public let status: Status
@@ -40,6 +41,11 @@ extension SyncUsageSummary {
         public let subjects: SubjectSelection?
         public let droppedOwners: Set<String>
         public let handoffs: [String: UsageSummaryInput.HandoffRecord]
+        public struct MissingEvidence: Equatable, Sendable {
+            public let owner: String
+            public let collection: String
+        }
+        public package(set) var missingEvidence: [MissingEvidence] = []
     }
 }
 
@@ -102,18 +108,43 @@ extension SyncViewer {
         var status: SyncUsageSummary.ReadResult.Status = previous == nil ? .waiting : .updating
         var accepted = previous
         var dropped = Set<String>()
-        if try await store.hasReturnedUsageClaim(in: scan.authority) {
+        if scan.authority.restartConflict {
             return .init(status: .authorityConflict, accepted: previous, authority: nil, subjects: scan.subjects,
                          droppedOwners: [], handoffs: scan.handoffs)
         }
-        let revokedInputPending = try pin.latest?.devices.values.contains { device in
-            guard !device.active, let last = device.last?[SyncCollection.usage] else { return false }
-            let verified = try scan.mark.usage[device.id].map { try SyncHead(SyncJSON.parse($0)) }
-            return verified?.checkpoint != last
-        } ?? false
-        if revokedInputPending {
-            status = .behind
-        } else if let candidate = scan.candidate {
+        if let roster = pin.latest {
+            let related = Set((scan.candidate?.manifest.inputs ?? []).map(\.owner) +
+                (previous?.manifest.inputs ?? []).map(\.owner) + scan.authority.chain.flatMap {
+                    guard let checkpoint = scan.authority.checkpoints[$0.digest] else { return [String]() }
+                    return (checkpoint.requiredInputs + checkpoint.predecessorInputs).map(\.owner)
+                })
+            var missing: [SyncUsageSummary.ReadResult.MissingEvidence] = []
+            for device in roster.devices.values.sorted(by: { $0.id < $1.id }) where !device.active {
+                let collections = (related.contains(device.id) ? [SyncCollection.usage] : []) +
+                    (device.kind == .full ? [SyncCollection.usageSummary] : [])
+                for collection in collections {
+                    guard let last = device.last?[collection] else { continue }
+                    let heads = collection == SyncCollection.usage ? scan.mark.usage : scan.mark.summary
+                    let verified = try heads[device.id].map { try SyncHead(SyncJSON.parse($0)) }
+                    if verified?.checkpoint != last {
+                        missing.append(.init(owner: device.id, collection: collection))
+                    }
+                }
+            }
+            for claim in scan.authority.chain where claim.reason == "takeover" || claim.predecessorManifest != nil {
+                if scan.authority.checkpoints[claim.digest] == nil {
+                    let evidence = SyncUsageSummary.ReadResult.MissingEvidence(owner: claim.publisher, collection: SyncCollection.usageSummary)
+                    if !missing.contains(evidence) { missing.append(evidence) }
+                }
+            }
+            if !missing.isEmpty {
+                guard let exhausted = try await store.usageSummaryDrainExhausted(roster: roster, mark: scan.mark) else { return nil }
+                return .init(status: exhausted ? .recoveryRequired : .waitingForEvidence,
+                             accepted: previous, authority: nil, subjects: scan.subjects,
+                             droppedOwners: [], handoffs: scan.handoffs, missingEvidence: missing)
+            }
+        }
+        if let candidate = scan.candidate {
             switch SyncUsageSummary.acceptance(candidate.manifest, owner: candidate.owner, authority: scan.authority,
                                               days: candidate.days, states: candidate.states, previousInputs: previous?.manifest.inputs ?? [],
                                               omittable: scan.omittable) {
@@ -306,9 +337,26 @@ extension SyncViewer {
             return state == "incomplete" || state == "conflict" ||
                 mark.summary[$0.publisher] != mark.visibleSummary[$0.publisher]
         }.map(\.digest))
+        var verifiedRestartHistory = Set<String>()
+        if claims.contains(where: { $0.reason == "restart" }) {
+            for root in claims where root.epoch == 1 && root.reason != "restart" {
+                let rootAuthority = SyncUsageSummary.Authority(chain: [root], validClaims: [:], checkpoints: [:], orphaned: [])
+                let candidate: SyncUsageSummary.PublishedResult?
+                if previous?.manifest.claim == root.digest && previous?.owner == root.publisher {
+                    candidate = previous
+                } else {
+                    do { candidate = try await usageSummaryCandidate(authority: rootAuthority, connection: connection) }
+                    catch let error as SyncProtocolError where error.code == "usage_summary_scan_changed" { return nil }
+                }
+                if let candidate, SyncUsageSummary.acceptance(candidate.manifest, owner: candidate.owner,
+                    authority: rootAuthority, days: candidate.days, states: candidate.states, omittable: omittable) == .accepted {
+                    verifiedRestartHistory.insert(root.digest)
+                }
+            }
+        }
         let authority = SyncUsageSummary.authority(claims: claims, checkpoints: checkpoints,
             manifests: predecessors, roster: pin,
-            unavailableOwners: summaryOwners.unavailable, omittableInputs: omittable, unreadCheckpoints: unreadCheckpoints)
+            unavailableOwners: summaryOwners.unavailable, omittableInputs: omittable, unreadCheckpoints: unreadCheckpoints, verifiedRestartHistory: verifiedRestartHistory)
         var handoffs: [UsageSummaryInput.HandoffRecord] = []
         guard try await controlsPages(Array(authority.validClaims.keys), kinds: [.handoff], consume: { owner, payload in
             if let handoff = UsageSummaryInput.handoff(payload, owner: owner) { handoffs.append(handoff) }

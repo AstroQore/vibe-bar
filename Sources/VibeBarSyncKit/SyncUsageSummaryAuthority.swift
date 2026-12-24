@@ -194,7 +194,7 @@ extension SyncUsageSummary {
     public static func authority(claims: [Claim], checkpoints: [String: [Checkpoint]],
                                  manifests: [Manifest] = [], roster: SyncRosterPin,
                                  unavailableOwners: Set<String> = [], omittableInputs: Set<String> = [],
-                                 unreadCheckpoints: Set<String> = []) -> Authority {
+                                 unreadCheckpoints: Set<String> = [], verifiedRestartHistory: Set<String> = []) -> Authority {
         var revoked: [String: Int64] = [:]
         for (version, snapshot) in roster.history {
             for entry in snapshot.devices.values where !entry.active {
@@ -203,7 +203,7 @@ extension SyncUsageSummary {
         }
         return authority(claims: claims, checkpoints: checkpoints, manifests: manifests,
                          unavailableOwners: unavailableOwners, omittableInputs: omittableInputs, revokedAt: revoked,
-                         unreadCheckpoints: unreadCheckpoints) {
+                         unreadCheckpoints: unreadCheckpoints, verifiedRestartHistory: verifiedRestartHistory) {
             roster.latest?.devices[$0.publisher]?.kind == .full &&
                 roster.history[$0.rosterVersion]?.devices[$0.publisher].map { $0.kind == .full && $0.active } == true
         }
@@ -211,7 +211,7 @@ extension SyncUsageSummary {
 
     package static func authority(claims: [Claim], checkpoints: [String: [Checkpoint]], manifests: [Manifest] = [],
                                   unavailableOwners: Set<String>, omittableInputs: Set<String> = [],
-                                  revokedAt: [String: Int64], unreadCheckpoints: Set<String> = [], activeFullAtClaim: (Claim) -> Bool) -> Authority {
+                                  revokedAt: [String: Int64], unreadCheckpoints: Set<String> = [], verifiedRestartHistory: Set<String> = [], activeFullAtClaim: (Claim) -> Bool) -> Authority {
         var valid: [String: Claim] = [:]
         var floors: [String: Checkpoint] = [:]
         var orphans = Set<String>()
@@ -250,7 +250,10 @@ extension SyncUsageSummary {
         }
         let byOwner = Dictionary(grouping: valid.values, by: \.publisher).mapValues { Set($0.map(\.digest)) }
         let roots = siblingsByParent[nil] ?? []
-        let restartConflict = roots.count > 1 && roots.contains { $0.reason == "restart" }
+        let restartConflict = roots.contains { $0.reason == "restart" } && roots.contains { root in
+            root.reason != "restart" && (verifiedRestartHistory.contains(root.digest) ||
+                siblingsByParent[root.digest]?.contains { floors[$0.digest]?.predecessorManifest != nil } == true)
+        }
         return Authority(chain: chain, validClaims: byOwner, checkpoints: floors, orphaned: orphans,
                          restartConflict: restartConflict)
     }

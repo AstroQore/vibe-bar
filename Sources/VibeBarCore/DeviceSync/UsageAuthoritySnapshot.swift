@@ -9,13 +9,13 @@ package enum UsageAuthoritySnapshotError: Error, Equatable, Sendable {
     case revokedOwnerNotDrained(owner: String, collection: String)
 }
 
-struct UsageAuthorityLocalEvidence: Equatable, Sendable {
+struct UsageAuthorityLocalEvidence: Equatable, Sendable, Codable {
     let usageGeneration: String?
     let legacyGeneration: String?
     let retentionStart: Int64?
     let devices: [String: Device]
 
-    struct Device: Equatable, Sendable {
+    struct Device: Equatable, Sendable, Codable {
         let verified: Bool
         let name: String?
         let timeZone: String?
