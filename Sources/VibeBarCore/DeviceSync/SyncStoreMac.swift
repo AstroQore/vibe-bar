@@ -46,7 +46,14 @@ extension SyncStore {
                 DELETE FROM usage_replacements;
                 """,
         rereadIndexes: ["usage": "usage_index_heads", SyncCollection.usageSummary: "usage_legacy_index_heads",
-                        SyncSession.collection: "remote_session_heads"]
+                        SyncSession.collection: "remote_session_heads"],
+        claimReplay: { store, evidence in
+            #if DEBUG
+            return try store.matchesPersistedAuthorityClaim(evidence)
+            #else
+            return false
+            #endif
+        }
     )
 
     public init(homeDirectory: String = RealHomeDirectory.path) {
